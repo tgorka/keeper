@@ -357,6 +357,11 @@ mod daemon_service;
 // one audited `unsafe` function of that concern, first in `main`.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod shell_fd;
+// Standalone unlock window process on Linux (Story 2.5, E02-REQ-23..26).
+#[cfg(target_os = "linux")]
+pub mod unlock_mode;
+// Window-local lock state and Story 2.6 polkit seam (E02-REQ-26, Q3 Option B).
+mod window_lock;
 // keeper's window as keeperd's client, and the launcher path before the app
 // is built (story E02 S3).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -467,6 +472,7 @@ pub fn run() {
 /// has no key yet: what is closed stays closed, and nothing is made anew. Built
 /// with another SQLite, or where the directory cannot be read, keeper does not
 /// start.
+#[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
 pub(crate) fn tell_how_the_data_stands(
     untold: Result<keeper_keyed::Untold, keeper_keyed::Failed>,
     data_dir: Option<std::path::PathBuf>,
@@ -498,16 +504,20 @@ pub(crate) fn tell_how_the_data_stands(
     }
 }
 
-/// How this process was started (story E02 S3, KD/AD-7).
+/// How this process was started (story E02 S3, KD/AD-7, story 2.5).
 pub enum Mode {
     /// From a launcher, the Dock or a link: the launcher path decides
     /// whether `keeperd` opens keeper's window or this app hosts keeper's
     /// core.
     Launch,
-    /// By `keeperd`, with one end of a socket pair (`shell_fd::adopt`):
-    /// keeper's window, `keeperd`'s client.
+    /// By `keeperd`, with one end of a socket pair (`shell_fd::adopt_mode`)
+    /// and, on a protected installation, the one-shot derived-key pipe
+    /// (`KEEPER_SHELL_KEY_FD`).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Shell(std::os::fd::OwnedFd),
+    Shell {
+        pair: std::os::fd::OwnedFd,
+        keys: Option<std::os::fd::OwnedFd>,
+    },
 }
 
 /// What [`hosting`] decided before the app is built.
@@ -550,6 +560,196 @@ fn embed_launch(
     }
 }
 
+/// Decide protection standing, unlock `keeper-keyed` + `keeper-sealed` for a
+/// protected `Mode::Shell` (BEFORE `AppState::new()`), install the sealed port
+/// side once per process, and resolve hosting (`E02-REQ-14`, `E02-REQ-25`,
+/// `E02-REQ-26`, `INV-2`, `INV-6`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn boot_desktop_protection_and_host(
+    untold: Result<keeper_keyed::Untold, keeper_keyed::Failed>,
+    mode: Mode,
+) -> Hosted {
+    use keeper_core::platform::Platform as _;
+
+    let data_dir = ipc::DesktopPlatform.data_dir().ok();
+    let device = data_dir
+        .as_ref()
+        .map(|dir| keeper_keyed::Device::new(dir, keeper_daemon::state::CORE).with_store_scan());
+    let standing = device.as_ref().map_or(
+        keeper_keyed::ProtectionStanding::Never,
+        keeper_keyed::inspect,
+    );
+
+    if standing == keeper_keyed::ProtectionStanding::Never {
+        // Hard requirement #2: fail closed if an unexpected key pipe arrived in `Never` mode.
+        if matches!(&mode, Mode::Shell { keys: Some(_), .. }) {
+            launch::say(|| {
+                tracing::error!(
+                    "KEEPER_SHELL_KEY_FD was handed to an unprotected installation; refusing to start"
+                );
+            });
+            return Hosted::Exit(1);
+        }
+        match untold.and_then(|u| u.never_protected()) {
+            Ok(()) => {}
+            Err(error) => {
+                launch::say(|| tracing::error!("{error}"));
+                return Hosted::Exit(1);
+            }
+        }
+        keeper_ports::sealed::install_plain();
+        wire::prepare_data_dir();
+        return hosting(mode, standing);
+    }
+
+    // Protected installation (`Locked` or `Recovery`).
+    match mode {
+        Mode::Shell { pair, keys } => {
+            let Some(data_dir) = data_dir else {
+                launch::say(|| tracing::error!("keeper's window cannot name its data directory"));
+                return Hosted::Exit(1);
+            };
+            let Some(device) = device else {
+                return Hosted::Exit(1);
+            };
+            #[cfg(target_os = "linux")]
+            {
+                if standing != keeper_keyed::ProtectionStanding::Locked {
+                    let sentence = keeper_wire_api::sentence(
+                        keeper_wire_api::Code::Unavailable,
+                        keeper_wire_api::STATE_RECOVERY,
+                    );
+                    launch::say(|| {
+                        tracing::error!(
+                            reason = keeper_wire_api::STATE_RECOVERY,
+                            "keeper's window cannot open in recovery state: {sentence}"
+                        );
+                    });
+                    return Hosted::Exit(1);
+                }
+                let Some(key_fd) = keys else {
+                    let sentence = keeper_wire_api::sentence(
+                        keeper_wire_api::Code::Unavailable,
+                        keeper_wire_api::STATE_LOCKED,
+                    );
+                    launch::say(|| {
+                        tracing::error!(
+                            reason = keeper_wire_api::STATE_LOCKED,
+                            "keeper's window cannot open without derived keys: {sentence}"
+                        );
+                    });
+                    return Hosted::Exit(1);
+                };
+                let keyed = match untold.and_then(|u| u.locked(&device)) {
+                    Ok(keyed) => keyed,
+                    Err(error) => {
+                        launch::say(|| tracing::error!("{error}"));
+                        return Hosted::Exit(1);
+                    }
+                };
+                let sealed = std::sync::Arc::new(keeper_sealed::SealedPort::locked());
+                keeper_ports::sealed::install_side(std::sync::Arc::clone(&sealed)
+                    as std::sync::Arc<dyn keeper_ports::sealed::SmallFiles>);
+
+                // Decode `WindowKeysBundle` and unlock SQLite + SealedPort BEFORE
+                // `AppState::new()` (`E02-REQ-25`).
+                let mut pipe = std::fs::File::from(key_fd);
+                let bundle = match keeper_key::WindowKeysBundle::read_from(&mut pipe) {
+                    Ok(bundle) => bundle,
+                    Err(error) => {
+                        launch::say(|| {
+                            tracing::error!(%error, "keeper's window key bundle was invalid");
+                        });
+                        return Hosted::Exit(1);
+                    }
+                };
+                drop(pipe);
+                let (starts_locked, db_key, sealing_keys) = match bundle.into_keys() {
+                    Ok(parts) => parts,
+                    Err(error) => {
+                        launch::say(|| {
+                            tracing::error!(%error, "keeper's window key bundle keys were invalid");
+                        });
+                        return Hosted::Exit(1);
+                    }
+                };
+                let sql_key = match keeper_keyed::Key::raw(db_key.raw()) {
+                    Ok(key) => key,
+                    Err(error) => {
+                        launch::say(|| {
+                            tracing::error!(%error, "keeper's window database key was invalid");
+                        });
+                        return Hosted::Exit(1);
+                    }
+                };
+                if let Err(error) = keyed.unlock(sql_key, keeper_keyed::Core::MustBeThere) {
+                    launch::say(|| {
+                        tracing::error!(%error, "keeper's window could not unlock its databases");
+                    });
+                    return Hosted::Exit(1);
+                }
+                if let Err(error) = sealed.unlock_keys(sealing_keys) {
+                    keyed.lock();
+                    launch::say(|| {
+                        tracing::error!(%error, "keeper's window could not unlock its sealed files");
+                    });
+                    return Hosted::Exit(1);
+                }
+                shell_mode::store_protection_handles(keyed, sealed);
+                if starts_locked {
+                    window_lock::set_locked(
+                        true,
+                        Some(window_lock::WindowLockReason::StartedLocked),
+                    );
+                }
+                match shell_mode::enter(&data_dir, pair) {
+                    Ok(()) => Hosted::Build,
+                    Err(shell_mode::EnterError::Held(sentence)) => {
+                        shell_mode::wipe_protection_keys();
+                        launch::say(|| {
+                            tracing::error!("keeper's window is open already: {sentence}");
+                        });
+                        Hosted::Exit(3)
+                    }
+                    Err(shell_mode::EnterError::Other(sentence)) => {
+                        shell_mode::wipe_protection_keys();
+                        launch::say(|| tracing::error!("keeper's window cannot open: {sentence}"));
+                        Hosted::Exit(1)
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (pair, keys, device, untold, data_dir);
+                let reason = match standing {
+                    keeper_keyed::ProtectionStanding::Locked => keeper_wire_api::STATE_LOCKED,
+                    keeper_keyed::ProtectionStanding::Recovery => keeper_wire_api::STATE_RECOVERY,
+                    keeper_keyed::ProtectionStanding::Never => keeper_wire_api::STATE_LOCKED,
+                };
+                let sentence =
+                    keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, reason);
+                launch::say(|| {
+                    tracing::error!(
+                        reason,
+                        "keeper's window cannot open without a key: {sentence}"
+                    );
+                });
+                Hosted::Exit(1)
+            }
+        }
+        Mode::Launch => {
+            if let Err(error) = untold.and_then(|u| u.without_a_key(device.as_slice())) {
+                launch::say(|| tracing::error!("{error}"));
+                return Hosted::Exit(1);
+            }
+            keeper_ports::sealed::install_side(std::sync::Arc::new(
+                keeper_sealed::SealedPort::locked(),
+            ));
+            hosting(Mode::Launch, standing)
+        }
+    }
+}
+
 /// Decide who hosts keeper's core, before anything opens the data
 /// directory: `keeperd`'s window takes `shell.lock`; a launch runs the
 /// launcher path (`launch::decide_for`). When protection stands (`Locked` or
@@ -560,14 +760,14 @@ fn hosting(mode: Mode, standing: keeper_keyed::ProtectionStanding) -> Hosted {
     use keeper_core::platform::Platform as _;
     let Ok(data_dir) = ipc::DesktopPlatform.data_dir() else {
         // A window keeperd started never becomes the core's host.
-        if matches!(mode, Mode::Shell(_)) {
+        if matches!(mode, Mode::Shell { .. }) {
             launch::say(|| tracing::error!("keeper's window cannot name its data directory"));
             return Hosted::Exit(1);
         }
         return Hosted::Build;
     };
     match mode {
-        Mode::Shell(pair) => {
+        Mode::Shell { pair, .. } => {
             if standing != keeper_keyed::ProtectionStanding::Never {
                 let reason = match standing {
                     keeper_keyed::ProtectionStanding::Locked => keeper_wire_api::STATE_LOCKED,
@@ -619,23 +819,12 @@ pub fn run_with(mode: Mode) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let untold = keeper_keyed::begin();
     let context = tauri::generate_context!();
-    // Protection first (D-118, E02-REQ-14, INV-6): inspect latch, envelope and
-    // core databases BEFORE creating or chmodding the data directory, reading
-    // `wire/state.db`, or building `AppState`. When unprotected (`Never`),
-    // `prepare_data_dir()` runs identically to before (`INV-2`).
+    // Protection + daemon hosting first (D-118, E02-REQ-14, E02-REQ-25, INV-6):
+    // inspect latch, envelope and stores, adopt & verify `WindowKeysBundle`
+    // (when `Mode::Shell` on protected Linux) and unlock `keeper-keyed` +
+    // `keeper-sealed` BEFORE creating `AppState::new()` or `tauri::Builder`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let standing = {
-        let data_dir = keeper_core::platform::Platform::data_dir(&ipc::DesktopPlatform).ok();
-        let standing = tell_how_the_data_stands(untold, data_dir);
-        if standing == keeper_keyed::ProtectionStanding::Never {
-            wire::prepare_data_dir();
-        }
-        standing
-    };
-    // Daemon mode (story E02 S3): keeperd's window, or a launch keeperd
-    // answers, never takes `keeper.lock`.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    match hosting(mode, standing) {
+    match boot_desktop_protection_and_host(untold, mode) {
         Hosted::Build => {}
         Hosted::Exit(code) => std::process::exit(code),
         Hosted::Unavailable(sentence) => {
@@ -779,6 +968,10 @@ pub fn run_with(mode: Mode) {
         // protocol, served from the SDK media cache — never as base64/JSON over
         // IPC. The handler runs the async SDK fetch off-thread.
         .register_asynchronous_uri_scheme_protocol("keeper-media", |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             media_protocol::handle(ctx.app_handle().clone(), &request, responder);
         });
     // Vault-local assets — pasted images, embedded attachments, linked files —
@@ -790,6 +983,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         "keeper-note",
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             note_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -802,6 +999,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         recording_protocol::SCHEME,
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             recording_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -816,6 +1017,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         file_protocol::SCHEME,
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             file_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -826,6 +1031,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         keeper_hq_client::attachments::SCHEME,
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             hq_blob_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -836,6 +1045,10 @@ pub fn run_with(mode: Mode) {
     let builder = builder.register_asynchronous_uri_scheme_protocol(
         keeper_files::readonly::FILE_SCHEME,
         |ctx, request, responder| {
+            if window_lock::is_locked() {
+                responder.respond(window_lock::locked_protocol_response());
+                return;
+            }
             hq_file_protocol::handle(ctx.app_handle().clone(), &request, responder);
         },
     );
@@ -1507,6 +1720,8 @@ pub fn run_with(mode: Mode) {
             #[cfg(desktop)]
             quitting::exiting(app_handle);
             hq_ipc::settle_for_quit();
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            shell_mode::wipe_protection_keys();
             // Android's own libraries do not survive an ordinary exit beside
             // the UI thread that still runs in them.
             #[cfg(target_os = "android")]

@@ -22,7 +22,7 @@ use super::*;
 use crate::daemon_hq::DaemonHq;
 use crate::ports::DaemonPorts;
 use crate::shell::ShellLink;
-use crate::{Core, HostState, Start};
+use crate::{Core, HostState, Start, StateSlot};
 
 const ENV: &str = "env-1";
 
@@ -72,7 +72,7 @@ fn history_remembers_across_restarts() {
     let project = || ConsentScope::Project("p1".to_owned());
     {
         let slot = slot();
-        let history = StateHistory(Some(slot));
+        let history = StateHistory(Some(StateHandle::Slot(slot)));
         assert!(history.consents(ENV).is_err(), "not held yet, not empty");
         let (store, _lock) = fill(slot, dir.path());
         let changes = store.changes();
@@ -106,7 +106,7 @@ fn history_remembers_across_restarts() {
     // The next start: the lock was let go, and the store is opened again.
     let again = slot();
     let (_store, _lock) = fill(again, dir.path());
-    let history = StateHistory(Some(again));
+    let history = StateHistory(Some(StateHandle::Slot(again)));
     assert_eq!(history.consents(ENV).unwrap().len(), 2);
     assert_eq!(history.homes().unwrap(), [ENV, "env-2"]);
     assert_eq!(
@@ -162,7 +162,7 @@ fn a_chosen_project_is_named_in_an_earlier_keepers_store_too() {
     {
         let slot = slot();
         let (_store, _lock) = fill(slot, dir.path());
-        let history = StateHistory(Some(slot));
+        let history = StateHistory(Some(StateHandle::Slot(slot)));
         assert_eq!(history.consents(ENV).unwrap(), [one(), all()]);
         history.name_project(ENV, "mcp:1", "Harbor plan").unwrap();
         history.name_project(ENV, "gone", "Nobody's").unwrap();
@@ -175,7 +175,7 @@ fn a_chosen_project_is_named_in_an_earlier_keepers_store_too() {
     // Opened again, the table is as it is; and a new yes says its own name.
     let slot = slot();
     let (_store, _lock) = fill(slot, dir.path());
-    let history = StateHistory(Some(slot));
+    let history = StateHistory(Some(StateHandle::Slot(slot)));
     assert_eq!(history.consents(ENV).unwrap()[0], named("Harbor plan"));
     history.set_consent(ENV, &named("Harbor")).unwrap();
     assert_eq!(history.consents(ENV).unwrap()[0], named("Harbor"));
@@ -197,7 +197,7 @@ fn a_choice_that_does_not_read_is_no_consent() {
     let dir = tempfile::tempdir().unwrap();
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
-    let history = StateHistory(Some(slot));
+    let history = StateHistory(Some(StateHandle::Slot(slot)));
     let all = choice(ConsentScope::All, &["ana"]);
     for spoil in [
         "UPDATE companion_consents SET since_ms = -1",
@@ -225,7 +225,7 @@ fn a_choice_that_does_not_read_is_no_consent() {
 async fn the_switch_is_read_from_the_state_store() {
     let dir = tempfile::tempdir().unwrap();
     let slot = slot();
-    let switch = StateSwitch(Some(slot));
+    let switch = StateSwitch(Some(StateHandle::Slot(slot)));
     assert!(!StateSwitch(None).on(), "no store of its own");
     assert!(!switch.on(), "not open yet");
     keeper_core::registry::set_setting(dir.path(), "companion.enabled", "1").expect("keeper.db");
@@ -410,7 +410,7 @@ async fn a_saved_conversation_is_clean_and_reads_as_keepers_own() {
             sessions: Some("60-sessions".to_owned()),
         }]);
         drives.keep(hq, "60-sessions");
-        let memory = StateHistory(Some(slot));
+        let memory = StateHistory(Some(StateHandle::Slot(slot)));
         memory
             .set_consent(
                 keeper_testkit::companion::ENVIRONMENT,
@@ -2498,10 +2498,10 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
     let clock = FakeClock::at(1_766_400_500_000);
     let companion = Companion::new(Lent {
         server: Some(Arc::new(fake_server)),
-        switch: Arc::new(StateSwitch(Some(slot))),
+        switch: Arc::new(StateSwitch(Some(StateHandle::Slot(slot)))),
         redactor: Arc::new(KeeperRedactor),
         clock: Arc::new(clock),
-        history: Arc::new(StateHistory(Some(slot))),
+        history: Arc::new(StateHistory(Some(StateHandle::Slot(slot)))),
         drives: Arc::clone(&drives) as Arc<dyn Drives>,
     });
     let (_, dispatcher) = Runtime::build(
@@ -2957,10 +2957,10 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
     let clock = FakeClock::at(1_766_400_500_000);
     let companion = Companion::new(Lent {
         server: Some(Arc::new(fake_server)),
-        switch: Arc::new(StateSwitch(Some(slot))),
+        switch: Arc::new(StateSwitch(Some(StateHandle::Slot(slot)))),
         redactor: Arc::new(KeeperRedactor),
         clock: Arc::new(clock.clone()),
-        history: Arc::new(StateHistory(Some(slot))),
+        history: Arc::new(StateHistory(Some(StateHandle::Slot(slot)))),
         drives: Arc::clone(&drives) as Arc<dyn Drives>,
     });
     let (_, dispatcher) = Runtime::build(
@@ -4705,10 +4705,10 @@ esac
 
     let companion = Companion::new(Lent {
         server: t3_provider,
-        switch: Arc::new(StateSwitch(Some(slot))),
+        switch: Arc::new(StateSwitch(Some(StateHandle::Slot(slot)))),
         redactor: Arc::new(KeeperRedactor),
         clock: Arc::new(clock.clone()),
-        history: Arc::new(StateHistory(Some(slot))),
+        history: Arc::new(StateHistory(Some(StateHandle::Slot(slot)))),
         drives: Arc::clone(&drives) as Arc<dyn Drives>,
     });
     let (_, dispatcher) = Runtime::build(
@@ -4952,7 +4952,7 @@ esac
         ],
     );
     assert!(
-        StateHistory(Some(slot))
+        StateHistory(Some(StateHandle::Slot(slot)))
             .all_written(CV_AD2_ENV)
             .expect("reads companion_written")
             .is_empty(),
@@ -5116,10 +5116,10 @@ async fn explicit_companion_save_works_independently_over_real_hq_drives() {
 
     let companion = Companion::new(Lent {
         server: Some(Arc::new(server)),
-        switch: Arc::new(StateSwitch(Some(slot))),
+        switch: Arc::new(StateSwitch(Some(StateHandle::Slot(slot)))),
         redactor: Arc::new(KeeperRedactor),
         clock: Arc::new(SystemClock),
-        history: Arc::new(StateHistory(Some(slot))),
+        history: Arc::new(StateHistory(Some(StateHandle::Slot(slot)))),
         drives,
     });
     let (_, dispatcher) = Runtime::build(
@@ -5166,7 +5166,7 @@ async fn explicit_companion_save_works_independently_over_real_hq_drives() {
         "{saved_link}"
     );
 
-    let written = StateHistory(Some(slot))
+    let written = StateHistory(Some(StateHandle::Slot(slot)))
         .written(FAKE_ENV, thread_id)
         .expect("reads written")
         .expect("written recorded");
@@ -5397,7 +5397,10 @@ async fn watch_drives_bumps_drives_revision_on_parent_lifecycle_and_ignores_unre
         ..Script::connected()
     });
 
-    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(server))));
+    let host = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot)),
+        Some(Arc::new(server)),
+    ));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -5613,7 +5616,10 @@ async fn watch_drives_bumps_drives_revision_on_files_entry_sources_label_insert(
         ..Script::connected()
     });
 
-    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(server))));
+    let host = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot)),
+        Some(Arc::new(server)),
+    ));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -5869,7 +5875,7 @@ async fn watch_drives_bumps_drives_revision_when_newly_held_domain_appears() {
     let (store, _lock) = fill(slot, dir.path());
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
 
-    let host = Arc::new(CompanionHost::new(Some(slot), None));
+    let host = Arc::new(CompanionHost::new(Some(StateHandle::Slot(slot)), None));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -5914,7 +5920,7 @@ async fn watch_drives_bumps_drives_revision_when_newly_held_domain_appears() {
 
     // Part B: Unbound `CompanionHost` (0 domains) transitions via `bound()` to
     // holding `work`, bumping `drives_revision()`.
-    let unbound_host = Arc::new(CompanionHost::new(Some(slot), None));
+    let unbound_host = Arc::new(CompanionHost::new(Some(StateHandle::Slot(slot)), None));
     let (quit_b, watching_b) = tokio::sync::watch::channel(false);
     let mut synced_b = unbound_host.watch_synced();
     let watch_b = tokio::spawn({
@@ -6032,7 +6038,10 @@ async fn watch_drives_detects_same_length_position_3_rename_and_single_batch_lab
         ..Script::connected()
     });
 
-    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(server))));
+    let host = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot)),
+        Some(Arc::new(server)),
+    ));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -6341,7 +6350,7 @@ async fn watch_drives_wakes_on_local_only_invalidation_without_hq_tick() {
     let (store, _lock) = fill(slot, dir.path());
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
 
-    let host = Arc::new(CompanionHost::new(Some(slot), None));
+    let host = Arc::new(CompanionHost::new(Some(StateHandle::Slot(slot)), None));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -6447,7 +6456,7 @@ async fn watch_drives_suspends_when_companion_is_off_and_baselines_on_enable() {
     let (store, _lock) = fill(slot, dir.path());
     store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
 
-    let host = Arc::new(CompanionHost::new(Some(slot), None));
+    let host = Arc::new(CompanionHost::new(Some(StateHandle::Slot(slot)), None));
     assert!(!host.companion().switched_on());
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
@@ -6666,7 +6675,10 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         ..Script::connected()
     });
 
-    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(fake_server))));
+    let host = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot)),
+        Some(Arc::new(fake_server)),
+    ));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -7098,7 +7110,10 @@ async fn watch_drives_invalidates_transient_foreground_mount_aba_and_pre_baselin
     let (store_a, _lock_a) = fill(slot_a, dir.path());
     store_a.set(crate::state::COMPANION_ENABLED, "1").unwrap();
 
-    let host = Arc::new(CompanionHost::new(Some(slot_a), Some(Arc::new(fake))));
+    let host = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot_a)),
+        Some(Arc::new(fake)),
+    ));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -7235,7 +7250,10 @@ async fn watch_drives_invalidates_transient_foreground_mount_aba_and_pre_baselin
     let (store_b, _lock_b) = fill(slot_b, dir.path());
     store_b.set(crate::state::COMPANION_ENABLED, "1").unwrap();
 
-    let host_b = Arc::new(CompanionHost::new(Some(slot_b), Some(Arc::new(fake_b))));
+    let host_b = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot_b)),
+        Some(Arc::new(fake_b)),
+    ));
     let shell_b: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -7359,7 +7377,10 @@ async fn watch_drives_invalidates_transient_foreground_mount_aba_and_pre_baselin
     let (store_c, _lock_c) = fill(slot_c, dir.path());
     store_c.set(crate::state::COMPANION_ENABLED, "1").unwrap();
 
-    let host_c = Arc::new(CompanionHost::new(Some(slot_c), Some(Arc::new(fake_c))));
+    let host_c = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot_c)),
+        Some(Arc::new(fake_c)),
+    ));
     let shell_c: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -7488,7 +7509,7 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
     let (store, _lock) = fill(slot, dir.path());
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
 
-    let host = Arc::new(CompanionHost::new(Some(slot), None));
+    let host = Arc::new(CompanionHost::new(Some(StateHandle::Slot(slot)), None));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -7769,7 +7790,10 @@ async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_moun
     let (store, _lock) = fill(slot, dir.path());
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
 
-    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(fake_server))));
+    let host = Arc::new(CompanionHost::new(
+        Some(StateHandle::Slot(slot)),
+        Some(Arc::new(fake_server)),
+    ));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),

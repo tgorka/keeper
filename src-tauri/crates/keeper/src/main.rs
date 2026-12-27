@@ -8,12 +8,33 @@ fn main() {
     if let Some(code) = keeper_lib::companion_process::run_if_asked() {
         std::process::exit(code);
     }
-    // Then, before anything spawns a thread (story E02 S3, KD/AD-7): the
-    // pair end keeperd handed this process, if it did.
+    // Before anything spawns a thread (story E02 S3, story 2.5): adopt the
+    // descriptors keeperd handed down (`unlock_mode` or `Mode::Shell`), if any.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let mode = match keeper_lib::shell_fd::adopt() {
-        Ok(Some(pair)) => keeper_lib::Mode::Shell(pair),
-        Ok(None) => keeper_lib::Mode::Launch,
+    let mode = match keeper_lib::shell_fd::adopt_mode() {
+        Ok(keeper_lib::shell_fd::AdoptedMode::Unlock(adopted)) => {
+            #[cfg(target_os = "linux")]
+            {
+                std::process::exit(keeper_lib::unlock_mode::run(adopted));
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = adopted;
+                let subscriber = tracing_subscriber::fmt()
+                    .with_writer(std::io::stderr)
+                    .with_ansi(false)
+                    .finish();
+                tracing::subscriber::with_default(subscriber, || {
+                    tracing::error!("standalone unlock mode is not supported on this platform");
+                });
+                std::process::exit(2);
+            }
+        }
+        Ok(keeper_lib::shell_fd::AdoptedMode::Shell(adopted)) => keeper_lib::Mode::Shell {
+            pair: adopted.pair,
+            keys: adopted.keys,
+        },
+        Ok(keeper_lib::shell_fd::AdoptedMode::Launch) => keeper_lib::Mode::Launch,
         Err(error) => {
             // No subscriber exists yet: this one line goes to stderr, and
             // keeper draws nothing.

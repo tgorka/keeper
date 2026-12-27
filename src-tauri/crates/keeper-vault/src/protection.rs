@@ -245,6 +245,30 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         self.open(key.kind(), key.secret())
     }
 
+    /// Read-only unwrap of the root key with a person's key: checks envelope
+    /// structure, unwraps the slot, verifies the envelope MAC, and validates
+    /// the latch, without writing or syncing a single byte (`INV-6`, `E02-REQ-24`).
+    ///
+    /// Used by the separate unlock window so it can hand `K` straight to
+    /// `keeper-key` while guaranteeing zero disk mutations even if the latch
+    /// is missing/behind or `keeper-key` refuses later.
+    pub fn unwrap_read_only(&self, key: &PersonKey) -> Result<RootInHand, VaultError> {
+        let envelope = self.envelope()?;
+        let (_, root) = envelope
+            .unwrap(key.kind(), key.secret())
+            .ok_or(VaultError::KeyRefused)?;
+        if !envelope.mac_fits(&root) {
+            return Err(Recovery::EnvelopeDamaged.into());
+        }
+        match self.latch(&root, &envelope.header)? {
+            LatchState::Missing => {}
+            LatchState::Proven(seq) if seq <= envelope.seq => {}
+            LatchState::Proven(_) => return Err(Recovery::EnvelopeOlder.into()),
+            LatchState::Differs(_) => return Err(Recovery::LatchDiffers.into()),
+        }
+        Ok(RootInHand(root))
+    }
+
     /// The same with the key that the hardware gave after a finger, a face or
     /// a PIN. It is good for this one try.
     pub fn unlock_by_hardware(&mut self, key: HardwareKey) -> Result<Unlocked, VaultError> {
