@@ -65,6 +65,7 @@
   "keeper-vault": "leaf",
   "keeper-sealed": "provider",
   "keeper-key": "provider",
+  "keeper-migrate": "provider",
   "keeper-wire": "transport",
   "keeper-wire-api": "transport",
   "keeper-transcribe": "composition-root"

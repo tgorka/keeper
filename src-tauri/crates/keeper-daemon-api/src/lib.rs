@@ -15,6 +15,7 @@
 //! A contract (MA-G1): no `tokio`, no storage, no transport.
 
 pub mod catalogue;
+pub mod manifest;
 pub mod window;
 
 /// The module's id.

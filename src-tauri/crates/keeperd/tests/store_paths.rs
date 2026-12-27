@@ -209,6 +209,8 @@ fn outside(package: &str, name: &str) -> bool {
         "keeper-graph-protocol" => matches!(name, "transcript.json" | ".transcript.json"),
         "keeper-hq-client" => matches!(name, "*-*.toml" | "keeper.toml" | "settings/keeper.toml" |
             "tokenizer.json"),
+        "keeper-migrate" => matches!(name, ".keeper/search.db" | "/.keeper/search.db" |
+            ".keeper/agents.db" | "/.keeper/agents.db" | ".kseal.new"),
         "keeper-notes" => matches!(name, "*-*.db" | ".keeper-spaces.json" | ".keeper-templates.json" |
             "search.db"),
         "keeper-notes-api" => matches!(name, "notes.search"),
@@ -273,6 +275,15 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "wire.sock" | "key.sock" => format!("wire/{name}"),
         "folder.json" if file == "keeper-paths/src/protection.rs" => {
             "protection/folder.json".into()
+        }
+        "migration.json" if file == "keeper-paths/src/protection.rs" => {
+            "protection/migration.json".into()
+        }
+        "migration.json.new" if file == "keeper-paths/src/protection.rs" => {
+            "protection/migration.json.new".into()
+        }
+        "migration.lock" if file == "keeper-paths/src/protection.rs" => {
+            "protection/migration.lock".into()
         }
         "a2ui.db" => "a2ui/a2ui.db".into(),
         "notes.json" | "notes.part" => format!("device-source/{name}"),
@@ -407,6 +418,7 @@ fn scan(crates: &Path, dir: &Path, found: &mut Patterns) {
             scan(crates, &path, found);
         } else if path.extension().is_some_and(|ext| ext == "rs")
             && file != "keeper-daemon/src/manifest.rs"
+            && file != "keeper-daemon-api/src/manifest.rs"
         {
             let source = std::fs::read_to_string(&path).unwrap();
             if !EXTENSIONS
@@ -452,6 +464,8 @@ fn computed(found: &mut Patterns) {
         "hq/servers/*/*/*.files/cache/sha256/",
         "hq/servers/*/*/*.files/cache/sha256/.evicting/.lock", "hq/servers/*/*.projection/current",
         "hq/servers/*/*/*.projection/current", "protection/pair.kseal",
+        "protection/envelope", "protection/envelope.previous", "protection/envelope.new",
+        "protection/migration.reserve",
     ] {
         found.insert(path.to_owned());
     }
