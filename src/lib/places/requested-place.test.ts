@@ -14,10 +14,12 @@ import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 import {
   COMPANION_PLACE_ID,
+  currentPlaceViewActionId,
   type LocatedRiverNode,
   landOnRiverNodeNow,
   landOnRiverNow,
   openCompanionConversations,
+  openOnRiver,
   requestedNodeStore,
   requestedPlaceStore,
   requestRiverNode,
@@ -25,6 +27,7 @@ import {
   resetRequestedPlaceForTest,
   useRequestedNode,
   useRequestedPlace,
+  withPlaceViewAction,
 } from "./requested-place";
 
 const DESKTOP = { ...DEFAULT_CAPABILITIES, trayIcon: true };
@@ -374,5 +377,27 @@ describe("useRequestedNode", () => {
 
     placeHook.unmount();
     nodeHook.unmount();
+  });
+
+  it("carries actionId through openOnRiver/useRequestedPlace and tags synchronous full-screen view switches", () => {
+    const goPlace = vi.fn(async () => true);
+    const places = new Map([
+      ["conversation", { id: "conversation", title: "Conversation" } as PlaceVm],
+    ]);
+    expect(openOnRiver("conversation", { actionId: 42 })).toBe(true);
+    expect(requestedPlaceStore.getState().actionId).toBe(42);
+    renderHook(() => useRequestedPlace(places, goPlace, false));
+    expect(goPlace).toHaveBeenCalledWith("conversation", { actionId: 42 });
+
+    // Ordinary visit carries no actionId.
+    goPlace.mockClear();
+    act(() => requestRiverPlace("conversation"));
+    expect(goPlace).toHaveBeenCalledWith("conversation");
+
+    // Synchronous full-screen view tag scopes strictly to the callback.
+    expect(currentPlaceViewActionId()).toBeUndefined();
+    const seen = withPlaceViewAction(99, () => currentPlaceViewActionId());
+    expect(seen).toBe(99);
+    expect(currentPlaceViewActionId()).toBeUndefined();
   });
 });

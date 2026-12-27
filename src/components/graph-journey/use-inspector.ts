@@ -363,6 +363,8 @@ interface Saved {
 
 interface InspectorState {
   node: string | null;
+  /** `${server} ${domain}` of the drive `model` was actually loaded from; `null` until ready. */
+  driveKey: string | null;
   status: InspectorStatus;
   model: GraphViewNodeOutput | null;
   /** The panel's error line (a failed read), or `null`. */
@@ -383,6 +385,7 @@ interface InspectorState {
 
 const IDLE: InspectorState = {
   node: null,
+  driveKey: null,
   status: "idle",
   model: null,
   error: null,
@@ -411,6 +414,7 @@ export interface Inspector extends InspectorState {
 /** The node a read or a save belongs to, and its generation: a new object per generation. */
 interface Generation {
   node: string | null;
+  driveKey: string | null;
 }
 
 /** The inspector of `node` on `domain`, or nothing (`null`). */
@@ -424,7 +428,8 @@ export function useInspector(
   const latest = useRef(state);
   latest.current = state;
   const seq = useRef(0);
-  const generation = useRef<Generation>({ node: null });
+  const domainKey = domain === null ? null : `${domain.server} ${domain.domain}`;
+  const generation = useRef<Generation>({ node: null, driveKey: null });
   /** Whether any read since the last one applied was for a tick naming this node. */
   const touchedSince = useRef(false);
 
@@ -452,7 +457,7 @@ export function useInspector(
             const key = pendingKey(field);
             if (key === null ? !touchedAny : waiting(model, key)) saved[field] = entry;
           }
-          return { ...s, status: "ready", model, error: null, saved };
+          return { ...s, driveKey: of.driveKey, status: "ready", model, error: null, saved };
         });
       } catch (error) {
         if (mine !== seq.current || of !== generation.current) return;
@@ -461,7 +466,14 @@ export function useInspector(
         const gone = isCoreError(error) && GONE_REASONS.has(error.reason);
         setState((s) =>
           gone
-            ? { ...s, status: "gone", model: null, editing: false, error: GONE_SENTENCE }
+            ? {
+                ...s,
+                driveKey: null,
+                status: "gone",
+                model: null,
+                editing: false,
+                error: GONE_SENTENCE,
+              }
             : {
                 ...s,
                 status: s.model === null ? "failed" : "ready",
@@ -475,16 +487,16 @@ export function useInspector(
 
   // A new node (or the panel back on the same one): a new generation, nothing of the old kept.
   useEffect(() => {
-    const of: Generation = { node };
+    const of: Generation = { node, driveKey: domainKey };
     generation.current = of;
     touchedSince.current = false;
     setState(node === null ? IDLE : { ...IDLE, node, status: "loading" });
     void read(false, of);
     return () => {
       // The panel closed: what it was still saving stops with it, as on another node.
-      generation.current = { node: null };
+      generation.current = { node: null, driveKey: null };
     };
-  }, [node, read]);
+  }, [node, domainKey, read]);
 
   // Every watch tick re-reads in place; an edit in progress keeps its draft. A tick touches this
   // node when it names it, or says `more` changed than it names.

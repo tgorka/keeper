@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -1162,6 +1162,9 @@ struct Owner {
     /// Rounds run over the current socket.
     rounds_on_socket: u32,
     state: watch::Sender<ReplicaState>,
+    /// Lock-free atomic source-change generation shared with readers
+    /// (`even` = idle, `odd` = SQLite write/apply commit in progress).
+    source_write_gen: Arc<AtomicU64>,
     /// The most bytes of blob bodies kept beyond what the outbox pins.
     cache_max: u64,
     cache: BlobCache,
@@ -1200,6 +1203,8 @@ impl Owner {
         let mut client =
             SyncClient::open_path_with_identity(spec.client_id.clone(), schema()?, limits, path)
                 .map_err(ReplicaError::Client)?;
+        let source_write_gen = Arc::new(AtomicU64::new(0));
+        client.set_write_generation(Arc::clone(&source_write_gen));
         let cache = BlobCache::open(&spec.path)?;
         cache.recover().map_err(|error| {
             ReplicaError::Client(format!("the replica's unfinished commit: {error}"))
@@ -1271,6 +1276,7 @@ impl Owner {
             gate: PresenceGate::watching(spec.watch_presence.clone()),
             rounds_on_socket: 0,
             state,
+            source_write_gen,
             cache_max: BLOB_CACHE_MAX_BYTES,
             cache,
             upload_refusals: Arc::new(Mutex::new(refusals)),
@@ -1893,6 +1899,7 @@ impl Owner {
         }
         self.settle_superseded();
         self.absorb_changes();
+        self.publish();
         // An outcome may have made an upload refusal moot.
         self.prune_refusals();
         // A commit the server took no longer pins its blobs.
@@ -2185,6 +2192,7 @@ pub struct SyncularReplica {
     stopped: Arc<AtomicBool>,
     reader: ReaderPool,
     state: watch::Receiver<ReplicaState>,
+    source_write_gen: Arc<AtomicU64>,
     remote: Option<Remote>,
     upload_refusals: Arc<Mutex<Vec<UploadRefusal>>>,
     superseded_waiting: Arc<Mutex<HashMap<String, String>>>,
@@ -2307,6 +2315,7 @@ impl SyncularReplica {
                     Ok(owner) => {
                         let _ = ready.send(Ok((
                             owner.state.subscribe(),
+                            Arc::clone(&owner.source_write_gen),
                             Arc::clone(&owner.upload_refusals),
                             Arc::clone(&owner.superseded_waiting),
                         )));
@@ -2320,7 +2329,7 @@ impl SyncularReplica {
                 }
             })
             .map_err(|error| ReplicaError::Client(format!("owner thread: {error}")))?;
-        let (state, upload_refusals, superseded_waiting) =
+        let (state, source_write_gen, upload_refusals, superseded_waiting) =
             opened.recv().map_err(|_| ReplicaError::Closed)??;
         Ok(SyncularReplica {
             commands,
@@ -2329,6 +2338,7 @@ impl SyncularReplica {
             stopped,
             reader: ReaderPool::new(path),
             state,
+            source_write_gen,
             remote,
             upload_refusals,
             superseded_waiting,
@@ -2865,6 +2875,10 @@ impl Replica for SyncularReplica {
         let _ = self.commands.send(Command::SyncNow);
     }
 
+    fn source_write_gen(&self) -> u64 {
+        self.source_write_gen.load(Ordering::SeqCst)
+    }
+
     fn state(&self) -> ReplicaState {
         *self.state.borrow()
     }
@@ -2929,6 +2943,200 @@ fn replica_files(replica: &Path) -> Vec<std::path::PathBuf> {
         files.push(base);
     }
     files
+}
+
+/// Test-only SSP2 wire framing helpers for driving real HTTP pull and realtime
+/// WebSocket delta servers against [`SyncularReplica`].
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_wire {
+    use syncular_client::ssp2::decode::WIRE_VERSION;
+    use syncular_client::ssp2::model::{
+        Change, Frame, LiveStatus, Message, MsgKind, Op, SubStatus,
+    };
+    use syncular_client::ssp2::{decode_message, encode_message};
+
+    pub const REALTIME_TAG_DELTA: u8 = syncular_client::realtime_round::REALTIME_TAG_DELTA;
+    pub const REALTIME_TAG_ROUND: u8 = syncular_client::realtime_round::REALTIME_TAG_ROUND;
+
+    /// Extract catching-up unit ids from an SSP2 sync request payload.
+    pub fn decode_sync_request_progress_ids(request: &[u8]) -> Result<Vec<String>, String> {
+        let message = decode_message(request).map_err(|error| format!("{error:?}"))?;
+        Ok(message
+            .frames
+            .into_iter()
+            .filter_map(|frame| match frame {
+                Frame::Progress { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect())
+    }
+
+    /// Encode an SSP2 response completing bootstrap for `progress_ids` and
+    /// establishing `log_epoch` and `through_seq` with an active live section.
+    pub fn encode_bootstrap_live_response(
+        log_epoch: &str,
+        progress_ids: &[String],
+        through_seq: i64,
+    ) -> Result<Vec<u8>, String> {
+        let mut frames = vec![Frame::RespHeader {
+            required_schema_version: None,
+            latest_schema_version: None,
+            log_epoch: log_epoch.to_owned(),
+            reset_required: false,
+        }];
+        for id in progress_ids {
+            frames.push(Frame::SubStart {
+                id: id.clone(),
+                status: SubStatus::Active,
+                reason_code: String::new(),
+                bootstrap: true,
+                fenced: Vec::new(),
+            });
+            frames.push(Frame::SubEnd {
+                next_cursor: through_seq,
+                bootstrap_state: None,
+            });
+        }
+        frames.push(Frame::LiveStart {
+            status: LiveStatus::Active,
+            reason_code: String::new(),
+        });
+        frames.push(Frame::LiveEnd {
+            through_seq,
+            echo_digest: None,
+        });
+        Ok(encode_message(&Message {
+            wire_version: WIRE_VERSION,
+            msg_kind: MsgKind::Response,
+            frames,
+        }))
+    }
+
+    /// Encode an SSP2 live response (usable as either an HTTP pull response or
+    /// a realtime binary delta) containing one `Op::Delete` commit.
+    pub fn encode_delete_row_response(
+        log_epoch: &str,
+        commit_seq: i64,
+        table: &str,
+        row_id: &str,
+        row_version: i64,
+        scopes: Vec<(String, String)>,
+    ) -> Result<Vec<u8>, String> {
+        Ok(encode_message(&Message {
+            wire_version: WIRE_VERSION,
+            msg_kind: MsgKind::Response,
+            frames: vec![
+                Frame::RespHeader {
+                    required_schema_version: None,
+                    latest_schema_version: None,
+                    log_epoch: log_epoch.to_owned(),
+                    reset_required: false,
+                },
+                Frame::LiveStart {
+                    status: LiveStatus::Active,
+                    reason_code: String::new(),
+                },
+                Frame::Commit {
+                    commit_seq,
+                    created_at_ms: 1,
+                    actor_id: "remote-writer".to_owned(),
+                    tables: vec![table.to_owned()],
+                    changes: vec![Change {
+                        table_index: 0,
+                        row_id: row_id.to_owned(),
+                        op: Op::Delete,
+                        row_version,
+                        scopes,
+                        row: None,
+                    }],
+                },
+                Frame::LiveEnd {
+                    through_seq: commit_seq,
+                    echo_digest: None,
+                },
+            ],
+        }))
+    }
+
+    /// Encode an SSP2 realtime binary delta that commits one `Op::Delete` and
+    /// immediately closes with an in-band `Frame::Error`, so the client commits
+    /// the applied delete in SQLite and raises `sync_needed` inside the same
+    /// `on_realtime_binary` call (forcing `Owner::drive()` straight into a
+    /// follow-up round before outer watch publication).
+    pub fn encode_delete_row_delta_requiring_sync(
+        log_epoch: &str,
+        commit_seq: i64,
+        table: &str,
+        row_id: &str,
+        row_version: i64,
+        scopes: Vec<(String, String)>,
+    ) -> Result<Vec<u8>, String> {
+        Ok(encode_message(&Message {
+            wire_version: WIRE_VERSION,
+            msg_kind: MsgKind::Response,
+            frames: vec![
+                Frame::RespHeader {
+                    required_schema_version: None,
+                    latest_schema_version: None,
+                    log_epoch: log_epoch.to_owned(),
+                    reset_required: false,
+                },
+                Frame::LiveStart {
+                    status: LiveStatus::Active,
+                    reason_code: String::new(),
+                },
+                Frame::Commit {
+                    commit_seq,
+                    created_at_ms: 1,
+                    actor_id: "remote-writer".to_owned(),
+                    tables: vec![table.to_owned()],
+                    changes: vec![Change {
+                        table_index: 0,
+                        row_id: row_id.to_owned(),
+                        op: Op::Delete,
+                        row_version,
+                        scopes,
+                        row: None,
+                    }],
+                },
+                Frame::Error {
+                    code: "sync.transient".to_owned(),
+                    message: "follow-up round required".to_owned(),
+                    category: "internal".to_owned(),
+                    retryable: true,
+                    recommended_action: "retryLater".to_owned(),
+                    details: None,
+                },
+            ],
+        }))
+    }
+
+    /// Encode an empty SSP2 live response at `through_seq`.
+    pub fn encode_empty_live_response(
+        log_epoch: &str,
+        through_seq: i64,
+    ) -> Result<Vec<u8>, String> {
+        Ok(encode_message(&Message {
+            wire_version: WIRE_VERSION,
+            msg_kind: MsgKind::Response,
+            frames: vec![
+                Frame::RespHeader {
+                    required_schema_version: None,
+                    latest_schema_version: None,
+                    log_epoch: log_epoch.to_owned(),
+                    reset_required: false,
+                },
+                Frame::LiveStart {
+                    status: LiveStatus::Active,
+                    reason_code: String::new(),
+                },
+                Frame::LiveEnd {
+                    through_seq,
+                    echo_digest: None,
+                },
+            ],
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -3944,6 +4152,7 @@ pub(crate) mod tests {
             stopped: Arc::new(AtomicBool::new(false)),
             reader: ReaderPool::new(spec.path.to_str().expect("UTF-8 path")),
             state: owner.state.subscribe(),
+            source_write_gen: Arc::clone(&owner.source_write_gen),
             remote: None,
             upload_refusals: Arc::clone(&owner.upload_refusals),
             superseded_waiting: Arc::clone(&owner.superseded_waiting),
@@ -4991,5 +5200,181 @@ pub(crate) mod tests {
         owner.absorb_changes();
         assert_eq!(owner.rows, base_rows + 4);
         owner.stop();
+    }
+
+    /// Watch read-guard deadlock & semantics regression: holding a `rx.borrow()`
+    /// guard across an ordinary mutation AND across a blob/superseding commit
+    /// on another thread MUST NOT deadlock the mutation reply (which updates
+    /// `source_write_gen` before replying and delivers watch notifications only
+    /// after replying). Subsequent watch delivery still updates once the guard
+    /// drops, and claims-only commits keep bumping `claims` without `rows`.
+    #[test]
+    fn watch_read_guard_does_not_deadlock_ordinary_or_blob_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let replica = Arc::new(
+            SyncularReplica::open(local(dir.path().join("watch-guard.sqlite"))).expect("opens"),
+        );
+
+        // Wait for the initial open publication so the owner is idle.
+        let mut rx = replica.watch();
+        let initial = *rx.borrow_and_update();
+
+        // 1. Ordinary mutation while holding `rx.borrow()` on this thread.
+        let gen_before_ordinary = replica.source_write_gen();
+        assert_eq!(gen_before_ordinary & 1, 0, "idle write_gen must be even");
+        let ordinary_reply = {
+            let guard = rx.borrow();
+            let (tx, done) = mpsc::sync_channel(1);
+            let writer = Arc::clone(&replica);
+            let handle = std::thread::spawn(move || {
+                let res = writer.mutate(vec![message("m-guard-1")]);
+                let _ = tx.send(res);
+            });
+            let res = done.recv_timeout(Duration::from_millis(500));
+            // Always release `guard` BEFORE any assertion can panic so the
+            // owner thread never hangs on test failure.
+            let gen_while_guarded = replica.source_write_gen();
+            let state_while_guarded = *guard;
+            drop(guard);
+            handle.join().expect("ordinary writer thread joined");
+            (res, gen_while_guarded, state_while_guarded)
+        };
+        let (ordinary_res, gen_while_guarded, state_while_guarded) = ordinary_reply;
+        let commit_1 = ordinary_res
+            .expect("ordinary mutate reply must complete while rx.borrow() is held")
+            .expect("ordinary mutate succeeded");
+        assert_eq!(
+            gen_while_guarded & 1,
+            0,
+            "write_gen must be even after mutate reply"
+        );
+        assert!(
+            gen_while_guarded > gen_before_ordinary,
+            "write_gen must advance before mutate reply ({gen_while_guarded} <= {gen_before_ordinary})"
+        );
+        assert_eq!(
+            state_while_guarded.rows, initial.rows,
+            "watch value could not change while borrow guard was held"
+        );
+
+        // After dropping the guard, watch delivery updates cleanly.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let after_ordinary = loop {
+            let cur = *rx.borrow_and_update();
+            if cur.rows > initial.rows && cur.outbox > initial.outbox {
+                break cur;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watch did not deliver ordinary commit after guard drop: {cur:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(after_ordinary.rows, initial.rows + 1);
+        assert_eq!(after_ordinary.outbox, initial.outbox + 1);
+
+        // 2. Blob + superseding commit while holding `rx.borrow()` on this thread.
+        let payload = b"hello-guarded-blob".to_vec();
+        let blob = BlobBody {
+            id: content_address(&payload),
+            bytes: payload,
+            media_type: Some("text/plain".to_owned()),
+        };
+        let gen_before_blob = replica.source_write_gen();
+        assert_eq!(gen_before_blob & 1, 0);
+        let blob_reply = {
+            let guard = rx.borrow();
+            let (tx, done) = mpsc::sync_channel(1);
+            let writer = Arc::clone(&replica);
+            let earlier = vec![commit_1.clone()];
+            let handle = std::thread::spawn(move || {
+                let res = writer.commit_with_blobs_superseding(
+                    vec![blob],
+                    vec![message("m-guard-blob")],
+                    earlier,
+                );
+                let _ = tx.send(res);
+            });
+            let res = done.recv_timeout(Duration::from_millis(500));
+            let gen_while_guarded = replica.source_write_gen();
+            drop(guard);
+            handle.join().expect("blob writer thread joined");
+            (res, gen_while_guarded)
+        };
+        let (blob_res, gen_while_blob_guarded) = blob_reply;
+        let _commit_2 = blob_res
+            .expect("commit_with_blobs_superseding reply must complete while rx.borrow() is held")
+            .expect("commit_with_blobs_superseding succeeded");
+        assert_eq!(gen_while_blob_guarded & 1, 0);
+        assert!(
+            gen_while_blob_guarded > gen_before_blob,
+            "write_gen must advance before blob commit reply"
+        );
+        assert!(
+            replica.superseded_in_advance(&commit_1),
+            "superseding bookkeeping must stay recorded before reply"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let after_blob = loop {
+            let cur = *rx.borrow_and_update();
+            if cur.rows > after_ordinary.rows && cur.outbox > after_ordinary.outbox {
+                break cur;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watch did not deliver blob commit after guard drop: {cur:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(after_blob.rows, after_ordinary.rows + 1);
+        assert_eq!(after_blob.outbox, after_ordinary.outbox + 1);
+
+        // 3. Claims-only commit still bumps `claims` without bumping `rows`,
+        //    while advancing `source_write_gen`.
+        let gen_before_claim = replica.source_write_gen();
+        let Value::Object(claim_values) = json!({
+            "session_id": "local.1",
+            "holder_actor": "agent-a",
+            "holder_client": "agent-a.box",
+            "epoch": 1,
+            "renewed_at_ms": 1_792_000_009_000_i64,
+            "released": false,
+            "author_actor": "agent-a",
+            "author_client": "agent-a.box",
+        }) else {
+            unreachable!("literal object");
+        };
+        replica
+            .mutate(vec![RowOp::Upsert {
+                table: "claims".to_owned(),
+                values: claim_values,
+                base_version: None,
+            }])
+            .expect("claims commit");
+        let gen_after_claim = replica.source_write_gen();
+        assert_eq!(gen_after_claim & 1, 0);
+        assert!(gen_after_claim > gen_before_claim);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let after_claim = loop {
+            let cur = *rx.borrow_and_update();
+            if cur.claims > after_blob.claims {
+                break cur;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watch did not deliver claims commit: {cur:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            after_claim.rows, after_blob.rows,
+            "claims-only commit must not bump rows"
+        );
+        assert_eq!(after_claim.claims, after_blob.claims + 1);
+
+        replica.close();
+        assert!(replica.join());
     }
 }

@@ -11,6 +11,12 @@ pub trait Switch: Send + Sync {
     /// writes from the moment it is **called**, not from its first poll: ask
     /// for it, then read [`Switch::on`], and no change falls between the two.
     fn changed(&self) -> BoxFuture<'static, ()>;
+    /// Cheap, non-blocking monotonic generation bumped synchronously whenever
+    /// the switch or its backing store changes. Never locks a database or
+    /// performs blocking I/O.
+    fn generation(&self) -> u64 {
+        0
+    }
 }
 
 /// A text with every secret taken out, and how many there were.

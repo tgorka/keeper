@@ -10,7 +10,7 @@
 //! and 30 s per-identity cooldown, and only the current in-memory view model
 //! (never raw `NeighbourFacts`) is cached.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -22,9 +22,11 @@ use keeper_companion_api::{
 };
 use keeper_link_api::{Link, LinkError, Resource};
 use keeper_ports::companion::{
-    NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts, NeighbourFileRequest,
-    NeighbourNoteRequest, NeighbourNoteTarget, ProjectRecord, ResolvedNeighbourKind, ThreadRecord,
-    WorktreeBase, THREAD_ID_MAX,
+    about_subject_is_unredacted, is_forbidden_subject_escape, is_valid_subject_node_id,
+    AboutDriveTarget, AboutSubjectLink, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts,
+    NeighbourFileRequest, NeighbourNoteRequest, NeighbourNoteTarget, ProjectRecord,
+    ResolvedNeighbourKind, ResolvedNeighbourSubject, ThreadRecord, WorktreeBase,
+    ABOUT_SUBJECT_MAX_BYTES, THREAD_ID_MAX,
 };
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
@@ -74,7 +76,609 @@ const MAX_NOTE_CANDIDATES: usize = 32;
 /// Maximum positive JavaScript safe integer (`2^53 - 1`).
 const MAX_JS_SAFE_INT: u64 = 9_007_199_254_740_991;
 
+/// Maximum local thread entries held in the in-memory subject evidence index
+/// (Story 3.4).
+pub const MAX_SUBJECT_THREADS: usize = 64;
+
+/// Maximum distinct newest subjects stored per local thread entry (Story 3.4).
+pub const MAX_SUBJECTS_PER_THREAD: usize = 8;
+
+/// Maximum estimated byte footprint of the in-memory subject evidence index
+/// (256 KiB; Story 3.4).
+pub const MAX_SUBJECT_INDEX_BYTES: usize = 256 * 1024;
+
 type Outcome = Result<CompanionNeighboursVm, Fault>;
+
+/// Canonical validated subject node identity retained in memory for reverse
+/// lookup (`companion.about_node`, Story 3.4). Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SubjectNodeKey {
+    /// Mandatory bound server origin confirmed by `Drives::resolve_neighbours`
+    /// using the same active-target verifier as `Drives::about_node`.
+    pub(crate) server: String,
+    pub(crate) domain: String,
+    pub(crate) node_id: String,
+}
+
+impl std::fmt::Debug for SubjectNodeKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubjectNodeKey").finish_non_exhaustive()
+    }
+}
+
+/// Row freshness fields stored for one local thread in the subject evidence
+/// index (Story 3.4): never stores titles, messages, paths, PRs, or URLs.
+/// Redacted in [`std::fmt::Debug`] so `project_id` and `finished_run_id` never
+/// enter debug logs.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct SubjectThreadFreshness {
+    pub(crate) project_id: String,
+    pub(crate) updated_at_ms: u64,
+    pub(crate) active: bool,
+    pub(crate) finished_run_id: Option<String>,
+    pub(crate) archived: bool,
+}
+
+impl std::fmt::Debug for SubjectThreadFreshness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubjectThreadFreshness")
+            .field("updated_at_ms", &self.updated_at_ms)
+            .field("active", &self.active)
+            .field("has_finished_run", &self.finished_run_id.is_some())
+            .field("archived", &self.archived)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SubjectThreadFreshness {
+    #[must_use]
+    pub(crate) fn from_record(row: &ThreadRecord, from_archive: bool) -> Self {
+        Self {
+            project_id: row.project_id.clone(),
+            updated_at_ms: row.updated_at_ms,
+            active: row.active,
+            finished_run_id: row.finished.as_ref().map(|run| run.id.clone()),
+            archived: from_archive || row.archived_at_ms.is_some(),
+        }
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.project_id.shrink_to_fit();
+        if let Some(run_id) = &mut self.finished_run_id {
+            run_id.shrink_to_fit();
+        }
+    }
+}
+
+/// One candidate local thread entry copied out under the neighbours leaf lock
+/// for revalidation by `companion.about_node`.
+#[derive(Clone)]
+pub(crate) struct LocalSubjectMatch {
+    pub(crate) environment_id: String,
+    pub(crate) thread_id: String,
+    pub(crate) freshness: SubjectThreadFreshness,
+    pub(crate) from_archive: bool,
+}
+
+/// Snapshot of matching local subject evidence copied under the leaf lock,
+/// paired with the index's monotonic mutation generation (Story 3.4).
+#[derive(Clone, Default)]
+pub(crate) struct SubjectSnapshot {
+    pub(crate) matches: Vec<LocalSubjectMatch>,
+    pub(crate) partial: bool,
+    pub(crate) mutation_gen: u64,
+}
+
+/// Connected-mode leaf-lock checks performed by [`Slot::verify_about_leaf`]
+/// without ever acquiring `listing` or `index` locks (Story 3.4).
+pub(crate) struct AboutLeafConnectedCheck<'a> {
+    pub(crate) target: &'a AboutDriveTarget,
+    pub(crate) env: &'a str,
+    pub(crate) refusal_seq: u64,
+    pub(crate) subject_mutation_gen: u64,
+    pub(crate) live_subject_checks: &'a [(String, SubjectThreadFreshness, bool)],
+}
+
+/// Conservative per-heap-allocation allocator metadata/alignment overhead.
+const ALLOC_OVERHEAD: usize = 16;
+
+fn string_heap_bytes(s: &String) -> usize {
+    if s.capacity() == 0 {
+        0
+    } else {
+        s.capacity().saturating_add(ALLOC_OVERHEAD)
+    }
+}
+
+/// Conservative retained byte cost of a `HashMap<K, V>` table for `cap` entries
+/// (hashbrown SwissTable: power-of-two bucket count at 7/8 load factor, entry
+/// slots, control bytes, alignment padding, and allocator header).
+fn hashmap_table_bytes<K, V>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let min_buckets = cap.saturating_mul(8).div_ceil(7).max(4);
+    let buckets = min_buckets
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    buckets
+        .saturating_mul(size_of::<(K, V)>().saturating_add(1))
+        .saturating_add(16)
+        .saturating_add(64)
+}
+
+fn predicted_hashmap_table_bytes<K, V>(next_len: usize, cur_cap: usize) -> usize {
+    if next_len == 0 && cur_cap == 0 {
+        return 0;
+    }
+    let cap = if next_len > cur_cap {
+        if cur_cap == 0 {
+            4
+        } else {
+            cur_cap.saturating_mul(2).max(next_len)
+        }
+    } else {
+        cur_cap
+    };
+    hashmap_table_bytes::<K, V>(cap)
+}
+
+#[derive(Clone)]
+struct SubjectThreadEntry {
+    observed_seq: u64,
+    connection_gen: u64,
+    drives_gen: u64,
+    binding_rev: u64,
+    drives_revision: u64,
+    freshness: SubjectThreadFreshness,
+    from_archive: bool,
+    subjects: Vec<SubjectNodeKey>,
+    heap_bytes: usize,
+}
+
+impl SubjectThreadEntry {
+    fn retained_heap_bytes(
+        key: &(String, String),
+        freshness: &SubjectThreadFreshness,
+        subjects: &[SubjectNodeKey],
+        subjects_cap: usize,
+    ) -> usize {
+        let mut total = string_heap_bytes(&key.0)
+            .saturating_add(string_heap_bytes(&key.1))
+            .saturating_add(string_heap_bytes(&freshness.project_id))
+            .saturating_add(
+                freshness
+                    .finished_run_id
+                    .as_ref()
+                    .map_or(0, string_heap_bytes),
+            );
+        if subjects_cap > 0 {
+            total = total
+                .saturating_add(subjects_cap.saturating_mul(size_of::<SubjectNodeKey>()))
+                .saturating_add(ALLOC_OVERHEAD);
+        }
+        for subject in subjects {
+            total = total
+                .saturating_add(string_heap_bytes(&subject.server))
+                .saturating_add(string_heap_bytes(&subject.domain))
+                .saturating_add(string_heap_bytes(&subject.node_id));
+        }
+        total
+    }
+}
+
+/// Bounded in-memory index of explicit node subjects from checked local
+/// conversations, lasting at most the connected session (Story 3.4).
+#[derive(Default)]
+struct SubjectIndex {
+    entries: HashMap<(String, String), SubjectThreadEntry>,
+    entries_heap_bytes: usize,
+    total_bytes: usize,
+    next_seq: u64,
+    /// Monotonic counter incremented on EVERY mutation, clear, replacement, or
+    /// eviction of `entries` so in-flight `about_node` reads reject evicted
+    /// evidence.
+    mutation_gen: u64,
+    partial: bool,
+    domain_coverage_partial: bool,
+}
+
+impl SubjectIndex {
+    fn bump_mutation(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
+    }
+
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(hashmap_table_bytes::<(String, String), SubjectThreadEntry>(
+                self.entries.capacity(),
+            ))
+            .saturating_add(self.entries_heap_bytes)
+    }
+
+    fn refresh_total_bytes(&mut self) {
+        self.total_bytes = self.retained_bytes();
+    }
+
+    fn clear_all(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.entries_heap_bytes = 0;
+        self.partial = false;
+        self.domain_coverage_partial = false;
+        self.bump_mutation();
+        self.refresh_total_bytes();
+    }
+
+    fn remove_key(&mut self, key: &(String, String)) -> bool {
+        if let Some(old) = self.entries.remove(key) {
+            self.entries_heap_bytes = self.entries_heap_bytes.saturating_sub(old.heap_bytes);
+            if self.entries.is_empty() {
+                self.entries.shrink_to_fit();
+            }
+            self.bump_mutation();
+            self.refresh_total_bytes();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_thread(
+        &mut self,
+        connection_gen: u64,
+        drives_gen: u64,
+        binding_rev: u64,
+        drives_revision: u64,
+        mut environment_id: String,
+        mut thread_id: String,
+        mut freshness: SubjectThreadFreshness,
+        from_archive: bool,
+        mut subjects: Vec<SubjectNodeKey>,
+        subjects_partial: bool,
+        domain_coverage_partial: bool,
+    ) {
+        environment_id.shrink_to_fit();
+        thread_id.shrink_to_fit();
+        freshness.shrink_to_fit();
+        let map_key = (environment_id, thread_id);
+        let _ = self.remove_key(&map_key);
+        // Always advance mutation_gen on a replacement (including replacing with
+        // empty) so any concurrent `about_node` read re-verifies.
+        self.bump_mutation();
+        if subjects_partial {
+            self.partial = true;
+        }
+        if domain_coverage_partial {
+            self.domain_coverage_partial = true;
+        }
+        if subjects.is_empty() {
+            self.refresh_total_bytes();
+            return;
+        }
+        if subjects.len() > MAX_SUBJECTS_PER_THREAD {
+            subjects.truncate(MAX_SUBJECTS_PER_THREAD);
+            self.partial = true;
+        }
+        for subj in &mut subjects {
+            subj.server.shrink_to_fit();
+            subj.domain.shrink_to_fit();
+            subj.node_id.shrink_to_fit();
+        }
+        subjects.shrink_to_fit();
+
+        let min_single_table =
+            predicted_hashmap_table_bytes::<(String, String), SubjectThreadEntry>(1, 0);
+        let mut entry_heap_bytes = SubjectThreadEntry::retained_heap_bytes(
+            &map_key,
+            &freshness,
+            &subjects,
+            subjects.capacity(),
+        );
+        while size_of::<Self>()
+            .saturating_add(min_single_table)
+            .saturating_add(entry_heap_bytes)
+            > MAX_SUBJECT_INDEX_BYTES
+            && !subjects.is_empty()
+        {
+            subjects.pop();
+            subjects.shrink_to_fit();
+            self.partial = true;
+            entry_heap_bytes = SubjectThreadEntry::retained_heap_bytes(
+                &map_key,
+                &freshness,
+                &subjects,
+                subjects.capacity(),
+            );
+        }
+        if subjects.is_empty()
+            || size_of::<Self>()
+                .saturating_add(min_single_table)
+                .saturating_add(entry_heap_bytes)
+                > MAX_SUBJECT_INDEX_BYTES
+        {
+            self.partial = true;
+            self.refresh_total_bytes();
+            return;
+        }
+
+        loop {
+            let next_table = predicted_hashmap_table_bytes::<(String, String), SubjectThreadEntry>(
+                self.entries.len().saturating_add(1),
+                self.entries.capacity(),
+            );
+            let predicted_total = size_of::<Self>()
+                .saturating_add(next_table)
+                .saturating_add(self.entries_heap_bytes)
+                .saturating_add(entry_heap_bytes);
+            if self.entries.len() < MAX_SUBJECT_THREADS
+                && predicted_total <= MAX_SUBJECT_INDEX_BYTES
+            {
+                break;
+            }
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.observed_seq)
+                .map(|(k, _)| k.clone());
+            let Some(oldest_key) = oldest_key else {
+                break;
+            };
+            let _ = self.remove_key(&oldest_key);
+            // Reclaim excess HashMap table storage after evictions so table
+            // capacity cannot strand the index above the 256 KiB budget.
+            if self.entries.capacity() > self.entries.len().saturating_mul(2).max(4) {
+                self.entries.shrink_to_fit();
+                self.refresh_total_bytes();
+            }
+            self.partial = true;
+        }
+
+        // Final check after evictions (if HashMap capacity was still oversized).
+        let final_next_table = predicted_hashmap_table_bytes::<(String, String), SubjectThreadEntry>(
+            self.entries.len().saturating_add(1),
+            self.entries.capacity(),
+        );
+        if size_of::<Self>()
+            .saturating_add(final_next_table)
+            .saturating_add(self.entries_heap_bytes)
+            .saturating_add(entry_heap_bytes)
+            > MAX_SUBJECT_INDEX_BYTES
+        {
+            self.entries.shrink_to_fit();
+            self.refresh_total_bytes();
+            let shrunk_table = predicted_hashmap_table_bytes::<(String, String), SubjectThreadEntry>(
+                self.entries.len().saturating_add(1),
+                self.entries.capacity(),
+            );
+            if size_of::<Self>()
+                .saturating_add(shrunk_table)
+                .saturating_add(self.entries_heap_bytes)
+                .saturating_add(entry_heap_bytes)
+                > MAX_SUBJECT_INDEX_BYTES
+            {
+                self.partial = true;
+                return;
+            }
+        }
+
+        self.next_seq = self.next_seq.saturating_add(1);
+        let observed_seq = self.next_seq;
+        self.entries_heap_bytes = self.entries_heap_bytes.saturating_add(entry_heap_bytes);
+        self.entries.insert(
+            map_key,
+            SubjectThreadEntry {
+                observed_seq,
+                connection_gen,
+                drives_gen,
+                binding_rev,
+                drives_revision,
+                freshness,
+                from_archive,
+                subjects,
+                heap_bytes: entry_heap_bytes,
+            },
+        );
+        self.refresh_total_bytes();
+    }
+
+    fn touch(&mut self, environment_id: &str, thread_id: &str) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&(environment_id.to_owned(), thread_id.to_owned()))
+        {
+            self.next_seq = self.next_seq.saturating_add(1);
+            entry.observed_seq = self.next_seq;
+        }
+    }
+
+    fn remove_thread(&mut self, thread_id: &str) -> bool {
+        let keys: Vec<(String, String)> = self
+            .entries
+            .keys()
+            .filter(|(_, tid)| tid == thread_id)
+            .cloned()
+            .collect();
+        let mut removed = false;
+        for key in keys {
+            removed |= self.remove_key(&key);
+        }
+        removed
+    }
+
+    fn remove_thread_if_changed(&mut self, row: &ThreadRecord) -> bool {
+        let expected = SubjectThreadFreshness::from_record(row, false);
+        let keys: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|((_, tid), entry)| {
+                tid == &row.id && (entry.from_archive || entry.freshness != expected)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = false;
+        for key in keys {
+            removed |= self.remove_key(&key);
+        }
+        removed
+    }
+
+    fn remove_archived(&mut self) -> bool {
+        let keys: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.from_archive)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = false;
+        for key in keys {
+            removed |= self.remove_key(&key);
+        }
+        removed
+    }
+
+    fn reconcile_archive(&mut self, rows: &HashMap<String, SubjectThreadFreshness>) -> bool {
+        let keys: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|((_, tid), entry)| {
+                entry.from_archive && rows.get(tid) != Some(&entry.freshness)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = false;
+        for key in keys {
+            removed |= self.remove_key(&key);
+        }
+        removed
+    }
+
+    fn reconcile_listing(
+        &mut self,
+        env: &str,
+        live_rows: &HashMap<String, SubjectThreadFreshness>,
+    ) -> bool {
+        let keys: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|((entry_env, tid), entry)| {
+                entry_env != env
+                    || entry.from_archive
+                    || live_rows.get(tid) != Some(&entry.freshness)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut removed = false;
+        for key in keys {
+            removed |= self.remove_key(&key);
+        }
+        removed
+    }
+
+    fn remove_stale_for_env(&mut self, env: &str, stale_threads: &[String]) -> bool {
+        let mut removed = false;
+        for tid in stale_threads {
+            removed |= self.remove_key(&(env.to_owned(), tid.clone()));
+        }
+        removed
+    }
+
+    fn snapshot_for_target(
+        &mut self,
+        target: &AboutDriveTarget,
+        env: &str,
+        conn_gen: u64,
+        drives_gen: u64,
+        binding_rev: u64,
+        drives_revision: u64,
+    ) -> SubjectSnapshot {
+        let stale_keys: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|((entry_env, _), entry)| {
+                entry.connection_gen != conn_gen
+                    || entry.drives_gen != drives_gen
+                    || entry.binding_rev != binding_rev
+                    || entry.drives_revision != drives_revision
+                    || entry_env != env
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale_keys {
+            let _ = self.remove_key(&key);
+        }
+        let matches = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.subjects.iter().any(|subject| {
+                    subject.server == target.server
+                        && subject.domain == target.domain
+                        && subject.node_id == target.node_id
+                })
+            })
+            .map(|((entry_env, entry_tid), entry)| LocalSubjectMatch {
+                environment_id: entry_env.clone(),
+                thread_id: entry_tid.clone(),
+                freshness: entry.freshness.clone(),
+                from_archive: entry.from_archive,
+            })
+            .collect();
+        SubjectSnapshot {
+            matches,
+            partial: self.partial || self.domain_coverage_partial,
+            mutation_gen: self.mutation_gen,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_live_subjects_unchanged(
+        &self,
+        target: &AboutDriveTarget,
+        env: &str,
+        conn_gen: u64,
+        drives_gen: u64,
+        binding_rev: u64,
+        drives_revision: u64,
+        expected_mutation_gen: u64,
+        live_subject_checks: &[(String, SubjectThreadFreshness, bool)],
+    ) -> bool {
+        if self.mutation_gen != expected_mutation_gen {
+            return false;
+        }
+        for (thread_id, expected_freshness, expected_from_archive) in live_subject_checks {
+            let Some(entry) = self.entries.get(&(env.to_owned(), thread_id.clone())) else {
+                return false;
+            };
+            if entry.connection_gen != conn_gen
+                || entry.drives_gen != drives_gen
+                || entry.binding_rev != binding_rev
+                || entry.drives_revision != drives_revision
+                || entry.from_archive != *expected_from_archive
+                || entry.freshness != *expected_freshness
+            {
+                return false;
+            }
+            let has_target = entry.subjects.iter().any(|subject| {
+                subject.server == target.server
+                    && subject.domain == target.domain
+                    && subject.node_id == target.node_id
+            });
+            if !has_target {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct ResolvedNeighbours {
+    vm: CompanionNeighboursVm,
+    subjects: Vec<SubjectNodeKey>,
+    subjects_partial: bool,
+    domain_coverage_partial: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RowSnapshot {
@@ -83,16 +687,30 @@ struct RowSnapshot {
     active: bool,
     finished_run_id: Option<String>,
     workspace_root: Option<String>,
+    archived: bool,
+    from_archive: bool,
 }
 
 impl RowSnapshot {
-    fn from_local(row: &ThreadRecord, project: Option<&ProjectRecord>) -> Self {
+    fn from_local(row: &ThreadRecord, project: Option<&ProjectRecord>, from_archive: bool) -> Self {
         Self {
             project_id: row.project_id.clone(),
             updated_at_ms: row.updated_at_ms,
             active: row.active,
             finished_run_id: row.finished.as_ref().map(|run| run.id.clone()),
             workspace_root: project.and_then(|p| p.workspace_root.clone()),
+            archived: from_archive || row.archived_at_ms.is_some(),
+            from_archive,
+        }
+    }
+
+    fn freshness(&self) -> SubjectThreadFreshness {
+        SubjectThreadFreshness {
+            project_id: self.project_id.clone(),
+            updated_at_ms: self.updated_at_ms,
+            active: self.active,
+            finished_run_id: self.finished_run_id.clone(),
+            archived: self.archived,
         }
     }
 }
@@ -102,6 +720,7 @@ struct CacheKey {
     connection_gen: u64,
     drives_gen: u64,
     binding_rev: u64,
+    drives_revision: u64,
     environment_id: String,
     project_id: String,
     thread_id: String,
@@ -109,6 +728,8 @@ struct CacheKey {
     active: bool,
     finished_run_id: Option<String>,
     workspace_root: Option<String>,
+    archived: bool,
+    from_archive: bool,
     drives_stamp: String,
 }
 
@@ -117,6 +738,7 @@ struct StampKey {
     connection_gen: u64,
     drives_gen: u64,
     binding_rev: u64,
+    drives_revision: u64,
     environment_id: String,
     project_id: String,
     thread_id: String,
@@ -124,6 +746,8 @@ struct StampKey {
     active: bool,
     finished_run_id: Option<String>,
     workspace_root: Option<String>,
+    archived: bool,
+    from_archive: bool,
 }
 
 impl StampKey {
@@ -132,6 +756,7 @@ impl StampKey {
             connection_gen: ctx.gen_before,
             drives_gen: ctx.drives_gen_before,
             binding_rev: ctx.binding_rev_before,
+            drives_revision: ctx.drives_revision_before,
             environment_id: ctx.env.to_owned(),
             project_id: ctx.expected_row.project_id.clone(),
             thread_id: ctx.thread_id.to_owned(),
@@ -139,6 +764,8 @@ impl StampKey {
             active: ctx.expected_row.active,
             finished_run_id: ctx.expected_row.finished_run_id.clone(),
             workspace_root: ctx.expected_row.workspace_root.clone(),
+            archived: ctx.expected_row.archived,
+            from_archive: ctx.expected_row.from_archive,
         }
     }
 }
@@ -189,22 +816,30 @@ struct State {
     starts: Vec<StartRecord>,
     /// Coalescing flag ensuring at most one idle expiry timer task runs at a time (S2).
     prune_scheduled: bool,
+    /// Bounded in-memory local subject evidence index for `companion.about_node`
+    /// (Story 3.4); lasts at most the connected session.
+    subjects: SubjectIndex,
 }
+
+#[cfg(test)]
+type FinishSwitchHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Cached neighbour state, coalescing slot and cooldown timestamps owned by [`Companion`].
 pub struct Slot {
     state: Mutex<State>,
-    /// Monotonic generation incremented on every drive/shell rebind (B2).
+    /// Monotonic generation incremented on every drive/shell rebind.
     drives_gen: AtomicU64,
     /// Monotonic counter advanced on every fence/refusal so an earlier
-    /// in-flight positive grant check cannot clear a later refusal (B3).
+    /// in-flight positive grant check cannot clear a later refusal.
     refusal_seq: AtomicU64,
     /// Single blocking permit held inside the `spawn_blocking` closure running
-    /// `neighbours_stamp` until that closure actually exits (S2).
+    /// `neighbours_stamp` until that closure actually exits.
     blocking_stamp_permit: Arc<Semaphore>,
     /// Bumped on stop, connect, disconnect, stream loss, row/project change,
     /// drive rebind, or server environment switch to wake and cancel in-flight work.
     invalidated: watch::Sender<u64>,
+    #[cfg(test)]
+    before_finish_switch_hook: Mutex<Option<FinishSwitchHook>>,
 }
 
 impl Default for Slot {
@@ -215,6 +850,8 @@ impl Default for Slot {
             refusal_seq: AtomicU64::new(0),
             blocking_stamp_permit: Arc::new(Semaphore::new(1)),
             invalidated: watch::Sender::new(0),
+            #[cfg(test)]
+            before_finish_switch_hook: Mutex::new(None),
         }
     }
 }
@@ -276,6 +913,7 @@ fn key_matches_without_stamp(key: &CacheKey, ctx: &CallContext<'_>) -> bool {
     key.connection_gen == ctx.gen_before
         && key.drives_gen == ctx.drives_gen_before
         && key.binding_rev == ctx.binding_rev_before
+        && key.drives_revision == ctx.drives_revision_before
         && key.environment_id == ctx.env
         && key.project_id == ctx.expected_row.project_id
         && key.thread_id == ctx.thread_id
@@ -283,6 +921,8 @@ fn key_matches_without_stamp(key: &CacheKey, ctx: &CallContext<'_>) -> bool {
         && key.active == ctx.expected_row.active
         && key.finished_run_id == ctx.expected_row.finished_run_id
         && key.workspace_root == ctx.expected_row.workspace_root
+        && key.archived == ctx.expected_row.archived
+        && key.from_archive == ctx.expected_row.from_archive
 }
 
 /// Schedule at most one lightweight weak-ref timer task to prune expired
@@ -330,12 +970,14 @@ impl Slot {
     }
 
     /// Record a drive binding change: advance `drives_gen`, clear cached
-    /// results, cancel any in-flight lookup, and wake waiters (B2).
+    /// results and local subject evidence, cancel any in-flight lookup, and
+    /// wake waiters (Story 3.4).
     pub(crate) fn rebound(&self) {
         self.drives_gen.fetch_add(1, Ordering::SeqCst);
         let (active, stamp) = {
             let mut state = lock(&self.state);
             state.cached = None;
+            state.subjects.clear_all();
             (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
@@ -358,8 +1000,8 @@ impl Slot {
     }
 
     /// Close admission synchronously, keep it closed against concurrent
-    /// `unfence()` calls until the returned guard drops, clear cached state
-    /// and timestamps, and cancel any in-flight work immediately.
+    /// `unfence()` calls until the returned guard drops, clear cached state,
+    /// subject evidence and timestamps, and cancel any in-flight work immediately.
     pub(crate) fn hold_fence_and_clear(&self, reason: CompanionReason) -> FenceHold<'_> {
         let (active, stamp) = {
             let mut state = lock(&self.state);
@@ -368,6 +1010,7 @@ impl Slot {
             self.refusal_seq.fetch_add(1, Ordering::SeqCst);
             state.cached = None;
             state.starts.clear();
+            state.subjects.clear_all();
             (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
@@ -386,8 +1029,8 @@ impl Slot {
         FenceHold { slot: self }
     }
 
-    /// Close admission synchronously with `reason`, clear cached state and
-    /// timestamps, and cancel any in-flight work immediately.
+    /// Close admission synchronously with `reason`, clear cached state,
+    /// subject evidence and timestamps, and cancel any in-flight work immediately.
     pub(crate) fn fence_and_clear(&self, reason: CompanionReason) {
         let (active, stamp) = {
             let mut state = lock(&self.state);
@@ -395,6 +1038,7 @@ impl Slot {
             self.refusal_seq.fetch_add(1, Ordering::SeqCst);
             state.cached = None;
             state.starts.clear();
+            state.subjects.clear_all();
             (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
@@ -415,13 +1059,15 @@ impl Slot {
     /// Close admission and clear cached/in-flight state only if `companion` is
     /// still on `expected_gen` (B3). A stale refusal from an earlier connection
     /// generation never fences a newer reconnection.
-    /// Clear any cached neighbours entry for `expected_gen` without altering
-    /// `fenced` or in-flight waiter outcomes (used when local switch-off aborts
-    /// `until_off` while `stopped()` owns the full lifecycle fence).
+    /// Clear any cached neighbours entry and local subject evidence for
+    /// `expected_gen` without altering `fenced` or in-flight waiter outcomes
+    /// (used when local switch-off aborts `until_off` while `stopped()` owns
+    /// the full lifecycle fence).
     fn clear_cached_for_generation(&self, companion: &Companion, expected_gen: u64) {
         let mut state = lock(&self.state);
         if companion.connection_generation() == expected_gen {
             state.cached = None;
+            state.subjects.clear_all();
         }
     }
 
@@ -451,6 +1097,7 @@ impl Slot {
             self.refusal_seq.fetch_add(1, Ordering::SeqCst);
             state.cached = None;
             state.starts.clear();
+            state.subjects.clear_all();
             (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
@@ -512,13 +1159,14 @@ impl Slot {
         }
     }
 
-    /// Clear cached VM, timestamps, and any in-flight read without altering
-    /// the current fence (called on generation bumps).
+    /// Clear cached VM, subject evidence, timestamps, and any in-flight read
+    /// without altering the current fence (called on generation bumps).
     pub(crate) fn clear(&self) {
         let (active, stamp, reason) = {
             let mut state = lock(&self.state);
             state.cached = None;
             state.starts.clear();
+            state.subjects.clear_all();
             let reason = state.fenced.unwrap_or(CompanionReason::NotConnected);
             (state.in_flight.take(), state.stamp_in_flight.take(), reason)
         };
@@ -537,12 +1185,14 @@ impl Slot {
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
     }
 
-    /// Clear cached VM and cancel any in-flight work without fencing
-    /// permanently (e.g. on transient stream loss, resync, or project change).
+    /// Clear cached VM and subject evidence and cancel any in-flight work
+    /// without fencing permanently (e.g. on transient stream loss, resync, or
+    /// project change).
     pub(crate) fn invalidate_and_clear(&self) {
         let (active, stamp) = {
             let mut state = lock(&self.state);
             state.cached = None;
+            state.subjects.clear_all();
             (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
@@ -556,11 +1206,13 @@ impl Slot {
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
     }
 
-    /// Clear cached VM and cancel any in-flight read for a removed conversation.
+    /// Clear cached VM, evict local subject evidence independently of forward
+    /// cache keys, and cancel any in-flight read for a removed conversation.
     pub(crate) fn invalidate_thread(&self, thread_id: &str, now_ms: u64) {
         let (active, stamp) = {
             let mut state = lock(&self.state);
             prune_starts(&mut state.starts, now_ms);
+            let _ = state.subjects.remove_thread(thread_id);
             if state
                 .cached
                 .as_ref()
@@ -599,9 +1251,10 @@ impl Slot {
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
     }
 
-    /// Clear cached VM and cancel any in-flight read for a conversation whose
-    /// freshness snapshot changed while live, without cancelling a newer lookup
-    /// that already read `row`'s updated freshness fields.
+    /// Clear cached VM, evict changed local subject evidence independently of
+    /// forward cache keys, and cancel any in-flight read for a conversation
+    /// whose freshness snapshot changed while live, without cancelling a newer
+    /// lookup that already read `row`'s updated freshness fields.
     pub(crate) fn invalidate_thread_changed(
         &self,
         row: &keeper_ports::companion::ThreadRecord,
@@ -613,19 +1266,21 @@ impl Slot {
                 && (key.project_id != row.project_id
                     || key.updated_at_ms != row.updated_at_ms
                     || key.active != row.active
-                    || key.finished_run_id.as_deref() != finished_run_id)
+                    || key.finished_run_id.as_deref() != finished_run_id
+                    || key.from_archive)
         };
         let stale_stamp_key = |key: &StampKey| {
             key.thread_id == row.id
                 && (key.project_id != row.project_id
                     || key.updated_at_ms != row.updated_at_ms
                     || key.active != row.active
-                    || key.finished_run_id.as_deref() != finished_run_id)
+                    || key.finished_run_id.as_deref() != finished_run_id
+                    || key.from_archive)
         };
         let (touched, active, stamp) = {
             let mut state = lock(&self.state);
             prune_starts(&mut state.starts, now_ms);
-            let mut touched = false;
+            let mut touched = state.subjects.remove_thread_if_changed(row);
             if state
                 .cached
                 .as_ref()
@@ -669,17 +1324,344 @@ impl Slot {
         }
     }
 
+    /// Evict local subject evidence and forward cache/in-flight reads backed
+    /// by the archive when the archive becomes stale/behind (Story 3.4).
+    pub(crate) fn invalidate_archived(&self) {
+        let (touched, active, stamp) = {
+            let mut state = lock(&self.state);
+            let mut touched = state.subjects.remove_archived();
+            if state
+                .cached
+                .as_ref()
+                .is_some_and(|entry| entry.key.from_archive)
+            {
+                state.cached = None;
+                touched = true;
+            }
+            let active = if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|active| active.key.from_archive)
+            {
+                touched = true;
+                state.in_flight.take()
+            } else {
+                None
+            };
+            let stamp = if state
+                .stamp_in_flight
+                .as_ref()
+                .is_some_and(|stamp| stamp.key.from_archive)
+            {
+                touched = true;
+                state.stamp_in_flight.take()
+            } else {
+                None
+            };
+            (touched, active, stamp)
+        };
+        if let Some(active) = active {
+            active.cancelled.store(true, Ordering::Release);
+            let _ = active.done.send_replace(Some(Err(Fault::UnknownThread)));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp.done.send_replace(Some(Err(Fault::Busy)));
+        }
+        if touched {
+            self.invalidated.send_modify(|n| *n = n.saturating_add(1));
+        }
+    }
+
+    /// Reconcile archived local subject evidence against a freshly fetched
+    /// archive snapshot, evicting deleted or changed archived rows (Story 3.4).
+    pub(crate) fn reconcile_archive(&self, rows: &HashMap<String, SubjectThreadFreshness>) {
+        let touched = {
+            let mut state = lock(&self.state);
+            state.subjects.reconcile_archive(rows)
+        };
+        if touched {
+            self.invalidated.send_modify(|n| *n = n.saturating_add(1));
+        }
+    }
+
+    /// Reconcile local subject evidence and forward cache against a
+    /// replacement snapshot listing, synchronously evicting lost, archived,
+    /// or changed entries (Story 3.4).
+    pub(crate) fn reconcile_listing(
+        &self,
+        env: &str,
+        live_rows: &HashMap<String, SubjectThreadFreshness>,
+    ) {
+        let stale_cache = |key: &CacheKey| {
+            key.environment_id != env
+                || key.from_archive
+                || live_rows.get(&key.thread_id).is_none_or(|f| {
+                    f.project_id != key.project_id
+                        || f.updated_at_ms != key.updated_at_ms
+                        || f.active != key.active
+                        || f.finished_run_id != key.finished_run_id
+                        || f.archived != key.archived
+                })
+        };
+        let stale_stamp = |key: &StampKey| {
+            key.environment_id != env
+                || key.from_archive
+                || live_rows.get(&key.thread_id).is_none_or(|f| {
+                    f.project_id != key.project_id
+                        || f.updated_at_ms != key.updated_at_ms
+                        || f.active != key.active
+                        || f.finished_run_id != key.finished_run_id
+                        || f.archived != key.archived
+                })
+        };
+        let (touched, active, stamp) = {
+            let mut state = lock(&self.state);
+            let mut touched = state.subjects.reconcile_listing(env, live_rows);
+            if state
+                .cached
+                .as_ref()
+                .is_some_and(|entry| stale_cache(&entry.key))
+            {
+                state.cached = None;
+                touched = true;
+            }
+            let active = if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|active| stale_cache(&active.key))
+            {
+                touched = true;
+                state.in_flight.take()
+            } else {
+                None
+            };
+            let stamp = if state
+                .stamp_in_flight
+                .as_ref()
+                .is_some_and(|stamp| stale_stamp(&stamp.key))
+            {
+                touched = true;
+                state.stamp_in_flight.take()
+            } else {
+                None
+            };
+            (touched, active, stamp)
+        };
+        if let Some(active) = active {
+            active.cancelled.store(true, Ordering::Release);
+            let _ = active.done.send_replace(Some(Err(Fault::Busy)));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp.done.send_replace(Some(Err(Fault::Busy)));
+        }
+        if touched {
+            self.invalidated.send_modify(|n| *n = n.saturating_add(1));
+        }
+    }
+
+    /// Copy matching local subject evidence for `target` under the leaf lock
+    /// and release immediately (Story 3.4). Also evicts any entry whose
+    /// connection/drive/binding/revision no longer matches.
+    pub(crate) fn snapshot_subjects_for_target(
+        &self,
+        target: &AboutDriveTarget,
+        env: &str,
+        conn_gen: u64,
+        drives_gen: u64,
+        binding_rev: u64,
+        drives_revision: u64,
+    ) -> SubjectSnapshot {
+        let mut state = lock(&self.state);
+        state.subjects.snapshot_for_target(
+            target,
+            env,
+            conn_gen,
+            drives_gen,
+            binding_rev,
+            drives_revision,
+        )
+    }
+
+    /// Evict subject entries discovered to be stale/missing during listing
+    /// revalidation (called strictly AFTER releasing `listing`), confirming
+    /// that `SubjectIndex::mutation_gen` has not advanced concurrently and
+    /// returning the updated `mutation_gen` (Story 3.4).
+    pub(crate) fn evict_stale_subjects_checked(
+        &self,
+        env: &str,
+        stale_threads: &[String],
+        expected_mutation_gen: u64,
+    ) -> Result<u64, Fault> {
+        let mut state = lock(&self.state);
+        if state.subjects.mutation_gen != expected_mutation_gen {
+            if !stale_threads.is_empty() {
+                let _ = state.subjects.remove_stale_for_env(env, stale_threads);
+            }
+            return Err(Fault::Busy);
+        }
+        if !stale_threads.is_empty() {
+            let _ = state.subjects.remove_stale_for_env(env, stale_threads);
+        }
+        Ok(state.subjects.mutation_gen)
+    }
+
+    /// Evict subject entries discovered to be stale/missing during pre-scan
+    /// revalidation (called strictly AFTER releasing `listing`).
+    pub(crate) fn evict_stale_subjects(&self, env: &str, stale_threads: &[String]) {
+        if stale_threads.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        let _ = state.subjects.remove_stale_for_env(env, stale_threads);
+    }
+
+    /// Leaf-lock final verification before `companion.about_node` publishes a
+    /// result (Story 3.4). NEVER acquires `listing` or `index` locks and NEVER
+    /// calls `companion.switched_on()` (SQLite) while holding `self.state`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_about_leaf(
+        &self,
+        companion: &Companion,
+        expected_switch_gen: (u64, u64),
+        expected_conn_gen: u64,
+        expected_drives_gen: u64,
+        expected_binding_rev: u64,
+        expected_drives_revision: u64,
+        connected_check: Option<AboutLeafConnectedCheck<'_>>,
+    ) -> Result<(), Fault> {
+        let state = lock(&self.state);
+        if state.fenced == Some(CompanionReason::Off) {
+            return Err(Fault::Unavailable(CompanionReason::Off));
+        }
+        if companion.switch_generation() != expected_switch_gen {
+            return Err(Fault::Busy);
+        }
+        if let Some(check) = connected_check {
+            if let Some(reason) = state.fenced {
+                return Err(Fault::Unavailable(reason));
+            }
+            if companion.connection_generation() != expected_conn_gen
+                || self.refusal_seq.load(Ordering::SeqCst) != check.refusal_seq
+            {
+                return Err(Fault::Unavailable(CompanionReason::NotConnected));
+            }
+            if self.drives_gen() != expected_drives_gen
+                || companion.drives().binding_revision() != expected_binding_rev
+                || companion.notices().drives_revision() != expected_drives_revision
+            {
+                return Err(Fault::Busy);
+            }
+            if !state.subjects.verify_live_subjects_unchanged(
+                check.target,
+                check.env,
+                expected_conn_gen,
+                expected_drives_gen,
+                expected_binding_rev,
+                expected_drives_revision,
+                check.subject_mutation_gen,
+                check.live_subject_checks,
+            ) {
+                return Err(Fault::Busy);
+            }
+        } else {
+            if companion.connection_generation() != expected_conn_gen {
+                return Err(Fault::Busy);
+            }
+            if self.drives_gen() != expected_drives_gen
+                || companion.drives().binding_revision() != expected_binding_rev
+                || companion.notices().drives_revision() != expected_drives_revision
+            {
+                return Err(Fault::Busy);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subject_index_stats(&self) -> (usize, usize, bool, bool) {
+        let state = lock(&self.state);
+        (
+            state.subjects.entries.len(),
+            state.subjects.total_bytes,
+            state.subjects.partial,
+            state.subjects.domain_coverage_partial,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replace_thread_subjects_for_test(
+        &self,
+        connection_gen: u64,
+        drives_gen: u64,
+        binding_rev: u64,
+        drives_revision: u64,
+        environment_id: &str,
+        thread_id: &str,
+        freshness: SubjectThreadFreshness,
+        from_archive: bool,
+        subjects: Vec<SubjectNodeKey>,
+    ) {
+        let mut state = lock(&self.state);
+        state.subjects.replace_thread(
+            connection_gen,
+            drives_gen,
+            binding_rev,
+            drives_revision,
+            environment_id.to_owned(),
+            thread_id.to_owned(),
+            freshness,
+            from_archive,
+            subjects,
+            false,
+            false,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_finish_switch_hook(&self, hook: Option<FinishSwitchHook>) {
+        *lock(&self.before_finish_switch_hook) = hook;
+    }
+
+    #[cfg(test)]
+    fn invoke_before_finish_switch_hook(&self) {
+        let hook = lock(&self.before_finish_switch_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_waiters_count(&self) -> Option<usize> {
+        lock(&self.state)
+            .in_flight
+            .as_ref()
+            .map(|f| f.waiters.load(Ordering::SeqCst))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_in_flight(&self) -> bool {
+        lock(&self.state).in_flight.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached(&self) -> bool {
+        lock(&self.state).cached.is_some()
+    }
+
     /// Drop recent-start records older than the 30 s cooldown window.
     pub(crate) fn prune_starts(&self, now_ms: u64) {
         let mut state = lock(&self.state);
         prune_starts(&mut state.starts, now_ms);
     }
 
-    fn subscribe_invalidated(&self) -> watch::Receiver<u64> {
+    pub(crate) fn subscribe_invalidated(&self) -> watch::Receiver<u64> {
         self.invalidated.subscribe()
     }
 
-    /// Single-flight stamp admission (S2): reserve the one blocking
+    /// Single-flight stamp admission: reserve the one blocking
     /// `neighbours_stamp` slot before spawning, coalesce identical callers and
     /// same-generation verifiers onto it, and refuse conflicting cold callers
     /// with `Fault::Busy` before any blocking walk starts.
@@ -692,8 +1674,11 @@ impl Slot {
     ) -> Result<StampPlan, Fault> {
         let mut state = lock(&self.state);
         prune_starts(&mut state.starts, now_ms);
-        if !companion.switched_on() {
+        if state.fenced == Some(CompanionReason::Off) {
             return Err(Fault::Unavailable(CompanionReason::Off));
+        }
+        if companion.switch_generation() != ctx.switch_gen {
+            return Err(Fault::Busy);
         }
         if let Some(reason) = state.fenced {
             return Err(Fault::Unavailable(reason));
@@ -703,6 +1688,7 @@ impl Slot {
         }
         if self.drives_gen() != ctx.drives_gen_before
             || companion.drives().binding_revision() != ctx.binding_rev_before
+            || companion.notices().drives_revision() != ctx.drives_revision_before
         {
             return Err(Fault::Busy);
         }
@@ -750,6 +1736,7 @@ impl Slot {
             if sf.key.connection_gen == ctx.gen_before
                 && sf.key.drives_gen == ctx.drives_gen_before
                 && sf.key.binding_rev == ctx.binding_rev_before
+                && sf.key.drives_revision == ctx.drives_revision_before
             {
                 #[cfg(test)]
                 sf.waiters.fetch_add(1, Ordering::SeqCst);
@@ -776,6 +1763,7 @@ impl Slot {
         &self,
         companion: &Companion,
         key: &CacheKey,
+        expected_switch_gen: (u64, u64),
         now_ms: u64,
         stamp_guard: Option<StampFlightGuard<'_>>,
     ) -> Result<Plan, Fault> {
@@ -785,14 +1773,17 @@ impl Slot {
                 guard.clear_under_lock(&mut state);
             }
             prune_starts(&mut state.starts, now_ms);
-            if !companion.switched_on() {
+            if state.fenced == Some(CompanionReason::Off) {
                 Err(Fault::Unavailable(CompanionReason::Off))
+            } else if companion.switch_generation() != expected_switch_gen {
+                Err(Fault::Busy)
             } else if let Some(reason) = state.fenced {
                 Err(Fault::Unavailable(reason))
             } else if companion.connection_generation() != key.connection_gen {
                 Err(Fault::Unavailable(CompanionReason::NotConnected))
             } else if self.drives_gen() != key.drives_gen
                 || companion.drives().binding_revision() != key.binding_rev
+                || companion.notices().drives_revision() != key.drives_revision
             {
                 Err(Fault::Busy)
             } else if let Some(vm) = state.cached.as_ref().and_then(|entry| {
@@ -800,6 +1791,7 @@ impl Slot {
                     && now_ms - entry.cached_at_ms < IDENTITY_COOLDOWN_MS;
                 (entry.key == *key && fresh).then(|| entry.value.clone())
             }) {
+                state.subjects.touch(&key.environment_id, &key.thread_id);
                 Ok((Plan::Hit(vm), false))
             } else {
                 acquire_miss_under_lock(&mut state, key, now_ms)
@@ -947,63 +1939,137 @@ struct InFlightGuard<'a> {
 }
 
 impl InFlightGuard<'_> {
-    fn finish(
+    #[allow(clippy::too_many_arguments)]
+    async fn finish(
         mut self,
         companion: &Companion,
         key: &CacheKey,
+        expected_switch_gen: (u64, u64),
+        deadline: tokio::time::Instant,
         expected_row: &RowSnapshot,
         started_at_ms: u64,
-        outcome: Outcome,
+        outcome: Result<ResolvedNeighbours, Fault>,
     ) -> Outcome {
-        self.finished = true;
+        // Keep `self.finished = false` (guard armed) across EVERY `.await` so
+        // cancellation/drop during any awaited switch check always runs `Drop`
+        // to clear `state.in_flight` and wake joined waiters.
+        #[cfg(test)]
+        if outcome.is_ok() {
+            self.slot.invoke_before_finish_switch_hook();
+        }
+        // Read authoritative switch OUTSIDE all locks via bounded coalesced
+        // `spawn_blocking` (Story 3.4).
+        let switch_check = if outcome.is_ok() {
+            match companion
+                .check_switched_on_before_deadline(
+                    deadline,
+                    Fault::Unavailable(CompanionReason::NotRunning),
+                )
+                .await
+            {
+                Ok(gen_now) if gen_now == expected_switch_gen => Ok(()),
+                Ok(_) => Err(Fault::Busy),
+                Err(fault) => Err(fault),
+            }
+        } else {
+            Ok(())
+        };
         // Revalidate listing/row/binding state BEFORE locking `self.slot.state`
         // so `neighbours.state` always remains a leaf lock.
-        let post_check = recheck_still_valid(companion, key.connection_gen, &key.environment_id)
+        let post_check = switch_check
+            .and_then(|()| {
+                recheck_still_valid(
+                    companion,
+                    expected_switch_gen,
+                    key.connection_gen,
+                    &key.environment_id,
+                )
+            })
             .and_then(|()| ensure_local_row_unchanged(companion, &key.thread_id, expected_row))
-            .and_then(|()| recheck_drives_binding(companion, key.drives_gen, key.binding_rev));
-        let mut state = lock(&self.slot.state);
-        let still_ours = state
-            .in_flight
-            .as_ref()
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.in_flight));
-        if still_ours {
-            state.in_flight = None;
-        }
-        let cancelled = self.in_flight.cancelled.load(Ordering::Acquire);
-        let binding_unchanged = self.slot.drives_gen() == key.drives_gen
-            && companion.drives().binding_revision() == key.binding_rev;
-        let valid = still_ours
-            && !cancelled
-            && state.fenced.is_none()
-            && companion.switched_on()
-            && companion.connection_generation() == key.connection_gen
-            && binding_unchanged
-            && post_check.is_ok();
-        let final_outcome = match outcome {
-            Ok(vm) if valid => {
-                state.cached = Some(CachedEntry {
-                    key: key.clone(),
-                    value: vm.clone(),
-                    cached_at_ms: started_at_ms,
-                });
-                Ok(vm)
+            .and_then(|()| {
+                recheck_drives_binding(
+                    companion,
+                    key.drives_gen,
+                    key.binding_rev,
+                    key.drives_revision,
+                )
+            });
+        let (final_outcome, need_off_check) = {
+            let mut state = lock(&self.slot.state);
+            let still_ours = state
+                .in_flight
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.in_flight));
+            if still_ours {
+                state.in_flight = None;
             }
-            Ok(_) => {
-                if let Err(fault) = post_check {
-                    Err(fault)
-                } else if !companion.switched_on() {
-                    Err(Fault::Unavailable(CompanionReason::Off))
-                } else if let Some(reason) = state.fenced {
-                    Err(Fault::Unavailable(reason))
-                } else if companion.connection_generation() != key.connection_gen {
-                    Err(Fault::Unavailable(CompanionReason::NotConnected))
-                } else {
-                    Err(Fault::Busy)
+            let cancelled = self.in_flight.cancelled.load(Ordering::Acquire);
+            let binding_unchanged = self.slot.drives_gen() == key.drives_gen
+                && companion.drives().binding_revision() == key.binding_rev
+                && companion.notices().drives_revision() == key.drives_revision;
+            let switch_unchanged = companion.switch_generation() == expected_switch_gen;
+            let valid = still_ours
+                && !cancelled
+                && state.fenced.is_none()
+                && switch_unchanged
+                && companion.connection_generation() == key.connection_gen
+                && binding_unchanged
+                && post_check.is_ok();
+            let mut need_off_check = false;
+            let final_outcome = match outcome {
+                Ok(resolved) if valid => {
+                    state.cached = Some(CachedEntry {
+                        key: key.clone(),
+                        value: resolved.vm.clone(),
+                        cached_at_ms: started_at_ms,
+                    });
+                    state.subjects.replace_thread(
+                        key.connection_gen,
+                        key.drives_gen,
+                        key.binding_rev,
+                        key.drives_revision,
+                        key.environment_id.clone(),
+                        key.thread_id.clone(),
+                        expected_row.freshness(),
+                        expected_row.from_archive,
+                        resolved.subjects,
+                        resolved.subjects_partial,
+                        resolved.domain_coverage_partial,
+                    );
+                    Ok(resolved.vm)
                 }
-            }
-            Err(fault) => Err(fault),
+                Ok(_) => {
+                    if let Err(fault) = post_check {
+                        Err(fault)
+                    } else if let Some(reason) = state.fenced {
+                        Err(Fault::Unavailable(reason))
+                    } else if !switch_unchanged {
+                        need_off_check = true;
+                        Err(Fault::Busy)
+                    } else if companion.connection_generation() != key.connection_gen {
+                        Err(Fault::Unavailable(CompanionReason::NotConnected))
+                    } else {
+                        Err(Fault::Busy)
+                    }
+                }
+                Err(fault) => Err(fault),
+            };
+            (final_outcome, need_off_check)
         };
-        drop(state);
+        let final_outcome = if need_off_check {
+            match companion
+                .check_switched_on_before_deadline(
+                    deadline,
+                    Fault::Unavailable(CompanionReason::NotRunning),
+                )
+                .await
+            {
+                Err(fault) => Err(fault),
+                Ok(_) => final_outcome,
+            }
+        } else {
+            final_outcome
+        };
         let _ = self.in_flight.done.send_if_modified(|slot| {
             if slot.is_none() {
                 *slot = Some(final_outcome.clone());
@@ -1012,6 +2078,8 @@ impl InFlightGuard<'_> {
                 false
             }
         });
+        // Disarm ONLY synchronously after slot cleanup and terminal notification.
+        self.finished = true;
         final_outcome
     }
 }
@@ -1045,6 +2113,7 @@ impl Drop for InFlightGuard<'_> {
 /// Fence admission, clear cached neighbours and cancel in-flight work when
 /// the companion run stops.
 pub fn stopped(companion: &Companion) {
+    companion.bump_switch_generation();
     companion.neighbours().fence_and_clear(CompanionReason::Off);
     companion.bump_connection_generation();
 }
@@ -1063,9 +2132,11 @@ pub async fn neighbours(
 }
 
 struct CallContext<'a> {
+    switch_gen: (u64, u64),
     gen_before: u64,
     drives_gen_before: u64,
     binding_rev_before: u64,
+    drives_revision_before: u64,
     env: &'a str,
     thread_id: &'a str,
     expected_row: &'a RowSnapshot,
@@ -1078,7 +2149,12 @@ async fn neighbours_inner(
 ) -> Result<CompanionNeighboursVm, Fault> {
     let deadline = tokio::time::Instant::now() + DEADLINE;
     companion.neighbours().prune_starts(companion.now_ms());
-    companion.server().map_err(Fault::Unavailable)?;
+    let switch_gen = companion
+        .check_switched_on_before_deadline(
+            deadline,
+            Fault::Unavailable(CompanionReason::NotRunning),
+        )
+        .await?;
     let env = check_id("environmentId", &input.environment_id)?;
     let thread_id = check_id("threadId", &input.thread_id)?;
 
@@ -1096,12 +2172,13 @@ async fn neighbours_inner(
     let gen_before = companion.connection_generation();
     let drives_gen_before = companion.neighbours().drives_gen();
     let binding_rev_before = companion.drives().binding_revision();
+    let drives_revision_before = companion.notices().drives_revision();
 
     let (is_live, listed_env, local) = companion.listing(|listing| {
         let is_live = listing.live();
         let listed_env = listing.environment().to_owned();
         let local = if is_live {
-            companion.index().lookup_local(listing, thread_id)
+            companion.index().lookup_local_state(listing, thread_id)
         } else {
             None
         };
@@ -1124,14 +2201,16 @@ async fn neighbours_inner(
         return Err(Fault::OtherMachine);
     }
 
-    let Some((row, project)) = local else {
+    let Some((row, project, from_archive)) = local else {
         return Err(Fault::UnknownThread);
     };
-    let expected_row = RowSnapshot::from_local(&row, project.as_ref());
+    let expected_row = RowSnapshot::from_local(&row, project.as_ref(), from_archive);
     let ctx = CallContext {
+        switch_gen,
         gen_before,
         drives_gen_before,
         binding_rev_before,
+        drives_revision_before,
         env,
         thread_id,
         expected_row: &expected_row,
@@ -1147,6 +2226,7 @@ async fn neighbours_inner(
         connection_gen: gen_before,
         drives_gen: drives_gen_before,
         binding_rev: binding_rev_before,
+        drives_revision: drives_revision_before,
         environment_id: env.to_owned(),
         project_id: expected_row.project_id.clone(),
         thread_id: thread_id.to_owned(),
@@ -1154,58 +2234,130 @@ async fn neighbours_inner(
         active: expected_row.active,
         finished_run_id: expected_row.finished_run_id.clone(),
         workspace_root: expected_row.workspace_root.clone(),
+        archived: expected_row.archived,
+        from_archive: expected_row.from_archive,
         drives_stamp,
     };
     let now_ms = companion.now_ms();
 
-    match companion
-        .neighbours()
-        .acquire(companion, &key, now_ms, stamp_guard)?
-    {
+    let plan =
+        match companion
+            .neighbours()
+            .acquire(companion, &key, ctx.switch_gen, now_ms, stamp_guard)
+        {
+            Ok(plan) => plan,
+            Err(Fault::Busy) if companion.switch_generation() != ctx.switch_gen => {
+                let _ = companion
+                    .check_switched_on_before_deadline(
+                        deadline,
+                        Fault::Unavailable(CompanionReason::NotRunning),
+                    )
+                    .await?;
+                return Err(Fault::Busy);
+            }
+            Err(fault) => return Err(fault),
+        };
+
+    match plan {
         Plan::Hit(vm) => {
+            let gen_now = companion
+                .check_switched_on_before_deadline(
+                    deadline,
+                    Fault::Unavailable(CompanionReason::NotRunning),
+                )
+                .await?;
+            if gen_now != ctx.switch_gen {
+                return Err(Fault::Busy);
+            }
             recheck_all_valid(companion, &ctx)?;
             Ok(vm)
         }
         Plan::Wait(mut rx) => {
             let waited: Outcome = {
                 let rx_peek = rx.clone();
-                let wait_fut = tokio::time::timeout_at(
-                    deadline,
-                    companion.until_off(rx.wait_for(Option::is_some)),
-                );
-                tokio::pin!(wait_fut);
+                let sleep_deadline = tokio::time::sleep_until(deadline);
+                tokio::pin!(sleep_deadline);
                 loop {
+                    let switch_changed = companion.switch_changed();
+                    if companion.neighbours().fenced_reason() == Some(CompanionReason::Off) {
+                        break Err(Fault::Unavailable(CompanionReason::Off));
+                    }
+                    if companion.switch_generation() != ctx.switch_gen {
+                        let _ = companion
+                            .check_switched_on_before_deadline(
+                                deadline,
+                                Fault::Unavailable(CompanionReason::NotRunning),
+                            )
+                            .await?;
+                        break Err(Fault::Busy);
+                    }
                     tokio::select! {
                         biased;
                         changed = invalidated.changed() => {
                             let done = rx_peek.borrow().clone();
                             if let Some(Err(fault)) = done {
-                                return Err(fault);
+                                break Err(fault);
                             }
                             if changed.is_err() {
-                                return Err(invalidated_fault(companion, gen_before, env));
+                                break Err(invalidated_fault(companion, ctx.switch_gen, gen_before, env));
                             }
-                            recheck_all_valid(companion, &ctx)?;
+                            if let Err(fault) = recheck_all_valid(companion, &ctx) {
+                                break Err(fault);
+                            }
                         }
-                        res = &mut wait_fut => {
+                        () = switch_changed => {
+                            match companion
+                                .check_switched_on_before_deadline(
+                                    deadline,
+                                    Fault::Unavailable(CompanionReason::NotRunning),
+                                )
+                                .await
+                            {
+                                Ok(gen_now) if gen_now == ctx.switch_gen => {}
+                                Ok(_) => break Err(Fault::Busy),
+                                Err(fault) => break Err(fault),
+                            }
+                        }
+                        () = &mut sleep_deadline => {
+                            break Err(Fault::Unavailable(CompanionReason::NotRunning));
+                        }
+                        res = async {
+                            rx.wait_for(Option::is_some)
+                                .await
+                                .map(|guard| guard.as_ref().cloned())
+                        } => {
                             break match res {
-                                Err(_) => Err(Fault::Unavailable(CompanionReason::NotRunning)),
-                                Ok(Err(reason)) => Err(Fault::Unavailable(reason)),
-                                Ok(Ok(Ok(guard))) => guard
-                                    .as_ref()
-                                    .cloned()
+                                Ok(value) => value
                                     .unwrap_or(Err(Fault::Unavailable(CompanionReason::NotConnected))),
-                                Ok(Ok(Err(_))) => Err(invalidated_fault(companion, gen_before, env)),
+                                Err(_) => Err(invalidated_fault(companion, ctx.switch_gen, gen_before, env)),
                             };
                         }
                     }
                 }
             };
             let vm = waited?;
+            let gen_now = companion
+                .check_switched_on_before_deadline(
+                    deadline,
+                    Fault::Unavailable(CompanionReason::NotRunning),
+                )
+                .await?;
+            if gen_now != ctx.switch_gen {
+                return Err(Fault::Busy);
+            }
             recheck_all_valid(companion, &ctx)?;
             let (fresh_stamp, _) =
                 acquire_and_read_drives_stamp(companion, &ctx, &mut invalidated, true).await?;
             if fresh_stamp != key.drives_stamp {
+                return Err(Fault::Busy);
+            }
+            let gen_final = companion
+                .check_switched_on_before_deadline(
+                    deadline,
+                    Fault::Unavailable(CompanionReason::NotRunning),
+                )
+                .await?;
+            if gen_final != ctx.switch_gen {
                 return Err(Fault::Busy);
             }
             recheck_all_valid(companion, &ctx)?;
@@ -1226,7 +2378,17 @@ async fn neighbours_inner(
                 &mut invalidated,
             )
             .await;
-            guard.finish(companion, &key, &expected_row, now_ms, outcome)
+            guard
+                .finish(
+                    companion,
+                    &key,
+                    ctx.switch_gen,
+                    deadline,
+                    &expected_row,
+                    now_ms,
+                    outcome,
+                )
+                .await
         }
     }
 }
@@ -1237,12 +2399,25 @@ async fn acquire_and_read_drives_stamp<'a>(
     invalidated: &mut watch::Receiver<u64>,
     verification_only: bool,
 ) -> Result<(String, Option<StampFlightGuard<'a>>), Fault> {
-    match companion.neighbours().acquire_stamp(
+    let plan = match companion.neighbours().acquire_stamp(
         companion,
         ctx,
         companion.now_ms(),
         verification_only,
-    )? {
+    ) {
+        Ok(plan) => plan,
+        Err(Fault::Busy) if companion.switch_generation() != ctx.switch_gen => {
+            let _ = companion
+                .check_switched_on_before_deadline(
+                    ctx.deadline,
+                    Fault::Unavailable(CompanionReason::NotRunning),
+                )
+                .await?;
+            return Err(Fault::Busy);
+        }
+        Err(fault) => return Err(fault),
+    };
+    match plan {
         StampPlan::Wait(rx) => {
             let stamp = wait_for_stamp(companion, ctx, rx, invalidated).await?;
             Ok((stamp, None))
@@ -1298,7 +2473,7 @@ async fn run_stamp_lead(
             changed = invalidated.changed() => {
                 if changed.is_err() {
                     flight.cancelled.store(true, Ordering::Release);
-                    return Err(invalidated_fault(companion, ctx.gen_before, ctx.env));
+                    return Err(invalidated_fault(companion, ctx.switch_gen, ctx.gen_before, ctx.env));
                 }
                 if let Err(fault) = recheck_all_valid(companion, ctx) {
                     flight.cancelled.store(true, Ordering::Release);
@@ -1342,7 +2517,11 @@ async fn wait_for_stamp(
         let rx_peek = rx.clone();
         let wait_fut = tokio::time::timeout_at(
             ctx.deadline,
-            companion.until_off(rx.wait_for(Option::is_some)),
+            companion.until_off(async {
+                rx.wait_for(Option::is_some)
+                    .await
+                    .map(|guard| guard.as_ref().cloned())
+            }),
         );
         tokio::pin!(wait_fut);
         loop {
@@ -1360,7 +2539,7 @@ async fn wait_for_stamp(
                         };
                     }
                     if changed.is_err() {
-                        return Err(invalidated_fault(companion, ctx.gen_before, ctx.env));
+                        return Err(invalidated_fault(companion, ctx.switch_gen, ctx.gen_before, ctx.env));
                     }
                     recheck_all_valid(companion, ctx)?;
                 }
@@ -1368,12 +2547,10 @@ async fn wait_for_stamp(
                     break match res {
                         Err(_) => Err(Fault::Unavailable(CompanionReason::Disk)),
                         Ok(Err(reason)) => Err(Fault::Unavailable(reason)),
-                        Ok(Ok(Ok(guard))) => guard
-                            .as_ref()
-                            .cloned()
+                        Ok(Ok(Ok(value))) => value
                             .unwrap_or(Err(Fault::Unavailable(CompanionReason::NotConnected))),
                         Ok(Ok(Err(_))) => {
-                            Err(invalidated_fault(companion, ctx.gen_before, ctx.env))
+                            Err(invalidated_fault(companion, ctx.switch_gen, ctx.gen_before, ctx.env))
                         }
                     };
                 }
@@ -1399,16 +2576,20 @@ fn build_still_eligible(
     cancelled: Arc<AtomicBool>,
 ) -> Arc<dyn Fn() -> bool + Send + Sync> {
     let switch = Arc::clone(&companion.lent.switch);
+    let local_switch_gen = Arc::clone(&companion.switch_gen);
     let drives = companion.drives();
     let neighbours_slot = Arc::clone(&companion.neighbours);
     let connection_gen = Arc::clone(&companion.connection_gen);
     let connection_rx = companion.notices.connection();
+    let drives_rev_rx = companion.notices.subscribe_drives_revision();
     let index_slot = Arc::clone(&companion.index);
     let facts_slot = Arc::clone(&companion.facts);
     let listing_slot = Arc::clone(&companion.listing);
+    let expected_switch_gen = ctx.switch_gen;
     let expected_gen = ctx.gen_before;
     let expected_drives_gen = ctx.drives_gen_before;
     let expected_binding_rev = ctx.binding_rev_before;
+    let expected_drives_rev = ctx.drives_revision_before;
     let expected_env = ctx.env.to_owned();
     let expected_thread_id = ctx.thread_id.to_owned();
     let expected_row = ctx.expected_row.clone();
@@ -1417,7 +2598,7 @@ fn build_still_eligible(
         if cancelled.load(Ordering::Acquire) {
             return false;
         }
-        if !switch.on() {
+        if (local_switch_gen.load(Ordering::SeqCst), switch.generation()) != expected_switch_gen {
             return false;
         }
         if neighbours_slot.is_fenced() {
@@ -1438,6 +2619,9 @@ fn build_still_eligible(
         if drives.binding_revision() != expected_binding_rev {
             return false;
         }
+        if *drives_rev_rx.borrow() != expected_drives_rev {
+            return false;
+        }
         let env_ok = lock(facts_slot.as_ref())
             .as_ref()
             .is_some_and(|facts| facts.environment_id == expected_env);
@@ -1449,9 +2633,9 @@ fn build_still_eligible(
             return false;
         }
         index_slot
-            .lookup_local(&listing, &expected_thread_id)
-            .is_some_and(|(row, project)| {
-                RowSnapshot::from_local(&row, project.as_ref()) == expected_row
+            .lookup_local_state(&listing, &expected_thread_id)
+            .is_some_and(|(row, project, from_archive)| {
+                RowSnapshot::from_local(&row, project.as_ref(), from_archive) == expected_row
             })
     })
 }
@@ -1462,7 +2646,7 @@ async fn fetch_and_resolve(
     drives_stamp: &str,
     cancelled: &Arc<AtomicBool>,
     invalidated: &mut watch::Receiver<u64>,
-) -> Outcome {
+) -> Result<ResolvedNeighbours, Fault> {
     if cancelled.load(Ordering::Acquire) {
         return Err(cancelled_fault(companion, ctx));
     }
@@ -1476,18 +2660,17 @@ async fn fetch_and_resolve(
     let still_eligible = build_still_eligible(companion, ctx, Arc::clone(cancelled));
 
     let facts = {
-        let fetch = tokio::time::timeout_at(
-            ctx.deadline,
-            companion.ask(|server| {
-                server.neighbour_facts(
-                    ctx.env,
-                    ctx.thread_id,
-                    &ctx.expected_row.project_id,
-                    remaining,
-                    still_eligible,
-                )
-            }),
+        let Some(server) = companion.lent.server.as_ref() else {
+            return Err(Fault::Unavailable(CompanionReason::Unavailable));
+        };
+        let rpc = server.neighbour_facts(
+            ctx.env,
+            ctx.thread_id,
+            &ctx.expected_row.project_id,
+            remaining,
+            still_eligible,
         );
+        let fetch = tokio::time::timeout_at(ctx.deadline, companion.until_off(rpc));
         tokio::pin!(fetch);
         loop {
             tokio::select! {
@@ -1504,8 +2687,9 @@ async fn fetch_and_resolve(
                 }
                 outcome = &mut fetch => {
                     break match outcome {
-                        Ok(Ok(facts)) => facts,
-                        Ok(Err(fault)) => {
+                        Ok(Ok(Ok(facts))) => facts,
+                        Ok(Ok(Err(err))) => {
+                            let fault = companion.fault(err);
                             let precedence = if cancelled.load(Ordering::Acquire) {
                                 Err(cancelled_fault(companion, ctx))
                             } else {
@@ -1517,20 +2701,32 @@ async fn fetch_and_resolve(
                                 Ok(()) => fault,
                             };
                             if let Some(reason) = refusal {
-                                if reason == CompanionReason::Off && !companion.switched_on() {
-                                    companion
-                                        .neighbours()
-                                        .clear_cached_for_generation(companion, ctx.gen_before);
-                                } else {
-                                    companion
-                                        .neighbours()
-                                        .fence_and_clear_for_generation_with_outcome(
-                                            companion,
-                                            ctx.gen_before,
-                                            reason,
-                                            Some((cancelled, final_fault.clone())),
-                                        );
-                                }
+                                companion
+                                    .neighbours()
+                                    .fence_and_clear_for_generation_with_outcome(
+                                        companion,
+                                        ctx.gen_before,
+                                        reason,
+                                        Some((cancelled, final_fault.clone())),
+                                    );
+                            }
+                            return Err(final_fault);
+                        }
+                        Ok(Err(reason)) => {
+                            let fault = Fault::Unavailable(reason);
+                            let precedence = if cancelled.load(Ordering::Acquire) {
+                                Err(cancelled_fault(companion, ctx))
+                            } else {
+                                recheck_all_valid(companion, ctx)
+                            };
+                            let final_fault = match precedence {
+                                Err(prec) => prec,
+                                Ok(()) => fault,
+                            };
+                            if reason == CompanionReason::Off {
+                                companion
+                                    .neighbours()
+                                    .clear_cached_for_generation(companion, ctx.gen_before);
                             }
                             return Err(final_fault);
                         }
@@ -1549,11 +2745,14 @@ async fn fetch_and_resolve(
     }
     recheck_all_valid(companion, ctx)?;
 
-    let (query, pulls, mut partial) = evaluate_facts(
+    let (mut query, pulls, mut partial) = evaluate_facts(
         companion,
         &facts,
         ctx.expected_row.workspace_root.as_deref(),
     );
+    let (validated_subjects, candidates_truncated) =
+        validate_explicit_subjects(companion, &facts.explicit_subjects);
+    query.subjects = validated_subjects.clone();
 
     let reply = {
         let drives = companion.drives();
@@ -1606,10 +2805,20 @@ async fn fetch_and_resolve(
         return Err(Fault::Busy);
     }
 
+    let (bound_subjects, subjects_truncated, subjects_ambiguous, domain_coverage_partial) =
+        bind_explicit_subjects(companion, &validated_subjects, &reply, drives_stamp);
+    let subjects_partial =
+        facts.partial || candidates_truncated || subjects_truncated || subjects_ambiguous;
+
     partial = partial || reply.partial;
     let mut vm = assemble_vm(companion, reply, pulls, partial);
     enforce_encoded_ceiling(&mut vm);
-    Ok(vm)
+    Ok(ResolvedNeighbours {
+        vm,
+        subjects: bound_subjects,
+        subjects_partial,
+        domain_coverage_partial,
+    })
 }
 
 fn check_id<'a>(field: &'static str, value: &'a str) -> Result<&'a str, Fault> {
@@ -1623,10 +2832,20 @@ fn check_id<'a>(field: &'static str, value: &'a str) -> Result<&'a str, Fault> {
     Ok(value)
 }
 
-fn recheck_still_valid(companion: &Companion, gen_before: u64, env: &str) -> Result<(), Fault> {
-    companion.server().map_err(Fault::Unavailable)?;
+fn recheck_still_valid(
+    companion: &Companion,
+    expected_switch_gen: (u64, u64),
+    gen_before: u64,
+    env: &str,
+) -> Result<(), Fault> {
+    if !companion.has_server() {
+        return Err(Fault::Unavailable(CompanionReason::Unavailable));
+    }
     if let Some(reason) = companion.neighbours().fenced_reason() {
         return Err(Fault::Unavailable(reason));
+    }
+    if companion.switch_generation() != expected_switch_gen {
+        return Err(Fault::Unavailable(CompanionReason::Off));
     }
     if *companion.notices().connection().borrow() == Connection::Disconnected {
         return Err(Fault::Unavailable(CompanionReason::NotConnected));
@@ -1663,9 +2882,11 @@ fn recheck_drives_binding(
     companion: &Companion,
     drives_gen_before: u64,
     binding_rev_before: u64,
+    drives_revision_before: u64,
 ) -> Result<(), Fault> {
     if companion.neighbours().drives_gen() != drives_gen_before
         || companion.drives().binding_revision() != binding_rev_before
+        || companion.notices().drives_revision() != drives_revision_before
     {
         return Err(Fault::Busy);
     }
@@ -1673,20 +2894,30 @@ fn recheck_drives_binding(
 }
 
 fn recheck_all_valid(companion: &Companion, ctx: &CallContext<'_>) -> Result<(), Fault> {
-    recheck_still_valid(companion, ctx.gen_before, ctx.env)?;
+    recheck_still_valid(companion, ctx.switch_gen, ctx.gen_before, ctx.env)?;
     ensure_local_row_unchanged(companion, ctx.thread_id, ctx.expected_row)?;
-    recheck_drives_binding(companion, ctx.drives_gen_before, ctx.binding_rev_before)?;
+    recheck_drives_binding(
+        companion,
+        ctx.drives_gen_before,
+        ctx.binding_rev_before,
+        ctx.drives_revision_before,
+    )?;
     Ok(())
 }
 
-fn invalidated_fault(companion: &Companion, gen_before: u64, env: &str) -> Fault {
-    recheck_still_valid(companion, gen_before, env)
+fn invalidated_fault(
+    companion: &Companion,
+    expected_switch_gen: (u64, u64),
+    gen_before: u64,
+    env: &str,
+) -> Fault {
+    recheck_still_valid(companion, expected_switch_gen, gen_before, env)
         .err()
         .unwrap_or(Fault::Unavailable(CompanionReason::NotConnected))
 }
 
 fn cancelled_fault(companion: &Companion, ctx: &CallContext<'_>) -> Fault {
-    if let Err(fault) = recheck_still_valid(companion, ctx.gen_before, ctx.env) {
+    if let Err(fault) = recheck_still_valid(companion, ctx.switch_gen, ctx.gen_before, ctx.env) {
         return fault;
     }
     if let Err(fault) = ensure_local_row_unchanged(companion, ctx.thread_id, ctx.expected_row) {
@@ -1706,8 +2937,10 @@ fn ensure_local_row_unchanged(
         }
         Ok(companion
             .index()
-            .lookup_local(listing, thread_id)
-            .map(|(row, project)| RowSnapshot::from_local(&row, project.as_ref())))
+            .lookup_local_state(listing, thread_id)
+            .map(|(row, project, from_archive)| {
+                RowSnapshot::from_local(&row, project.as_ref(), from_archive)
+            }))
     });
     match current {
         Err(()) => {
@@ -1722,6 +2955,119 @@ fn ensure_local_row_unchanged(
         Ok(Some(actual)) if actual != *expected => Err(Fault::Busy),
         Ok(Some(_)) => Ok(()),
     }
+}
+
+/// Validate bounded canonical explicit node subjects from
+/// `facts.explicit_subjects` BEFORE drive verification and BEFORE applying the
+/// 8-valid-subject cap (Story 3.4): deduplicates newest-first up to
+/// [`MAX_NOTE_CANDIDATES`] (32) so nonexistent references never displace valid
+/// older matches from the 8 stored slots.
+fn validate_explicit_subjects(
+    companion: &Companion,
+    explicit_subjects: &[AboutSubjectLink],
+) -> (Vec<AboutSubjectLink>, bool) {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut truncated = false;
+    for subject in explicit_subjects {
+        if subject.uri.len() > ABOUT_SUBJECT_MAX_BYTES
+            || is_forbidden_subject_escape(&subject.uri)
+            || !is_valid_subject_node_id(&subject.node_id)
+        {
+            continue;
+        }
+        let Ok(Link::Resource(Resource::Node { domain, node })) =
+            keeper_link_api::parse(&subject.uri)
+        else {
+            continue;
+        };
+        if domain != subject.domain
+            || node != subject.node_id
+            || keeper_link_api::node_link(&domain, &node) != subject.uri
+        {
+            continue;
+        }
+        if !about_subject_is_unredacted(subject, companion.lent.redactor.as_ref()) {
+            continue;
+        }
+        let key = (domain.clone(), node.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        if out.len() >= MAX_NOTE_CANDIDATES {
+            truncated = true;
+            continue;
+        }
+        out.push(AboutSubjectLink {
+            domain,
+            node_id: node,
+            uri: subject.uri.clone(),
+        });
+    }
+    (out, truncated)
+}
+
+/// Bind each verified explicit subject from `reply.subjects` to its EXACT
+/// uniquely held server (never borrowing another domain's server, never storing
+/// a wildcard, and never retaining absent/unverified targets), applying the
+/// [`MAX_SUBJECTS_PER_THREAD`] (8) cap ONLY after verification (Story 3.4).
+fn bind_explicit_subjects(
+    companion: &Companion,
+    validated: &[AboutSubjectLink],
+    reply: &NeighbourDriveReply,
+    drives_stamp: &str,
+) -> (Vec<SubjectNodeKey>, bool, bool, bool) {
+    let unbound = drives_stamp == "unbound";
+    let domain_coverage_partial = reply.partial || unbound;
+    if unbound || validated.is_empty() {
+        return (Vec::new(), false, false, domain_coverage_partial);
+    }
+
+    let mut bound = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut truncated = false;
+    let mut ambiguous = reply.subjects.len() != validated.len();
+
+    for (subject, outcome) in validated.iter().zip(reply.subjects.iter()) {
+        match outcome {
+            ResolvedNeighbourSubject::Verified(target) => {
+                if target.domain != subject.domain
+                    || target.node_id != subject.node_id
+                    || !valid_resolved_identity(
+                        companion,
+                        &target.server,
+                        &target.domain,
+                        &target.node_id,
+                    )
+                {
+                    ambiguous = true;
+                    continue;
+                }
+                let dedup = (
+                    target.server.clone(),
+                    target.domain.clone(),
+                    target.node_id.clone(),
+                );
+                if !seen.insert(dedup) {
+                    continue;
+                }
+                if bound.len() >= MAX_SUBJECTS_PER_THREAD {
+                    truncated = true;
+                    continue;
+                }
+                bound.push(SubjectNodeKey {
+                    server: target.server.clone(),
+                    domain: target.domain.clone(),
+                    node_id: target.node_id.clone(),
+                });
+            }
+            ResolvedNeighbourSubject::Absent => {}
+            ResolvedNeighbourSubject::Ambiguous => {
+                ambiguous = true;
+            }
+        }
+    }
+    (bound, truncated, ambiguous, domain_coverage_partial)
 }
 
 /// Apply all companion-side security and redaction policies to raw provider
@@ -1915,7 +3261,15 @@ fn evaluate_facts(
         });
     }
 
-    (NeighbourDriveQuery { files, notes }, pulls, partial)
+    (
+        NeighbourDriveQuery {
+            files,
+            notes,
+            subjects: Vec::new(),
+        },
+        pulls,
+        partial,
+    )
 }
 
 fn assemble_vm(
@@ -3124,6 +4478,7 @@ mod tests {
                         at_ms: 87,
                     },
                 ],
+                explicit_subjects: Vec::new(),
                 partial: false,
             },
         );
@@ -3420,7 +4775,10 @@ mod tests {
     #[cfg(feature = "module")]
     #[test]
     fn busy_fault_maps_to_refused_neighbours_busy_and_operation_is_bound() {
-        use keeper_companion_api::{NEIGHBOURS, NEIGHBOURS_BUSY, OPERATIONS};
+        use keeper_companion_api::{
+            ABOUT_NODE, ABOUT_NODE_UNAVAILABLE, ABOUT_TIMEOUT, NEIGHBOURS, NEIGHBOURS_BUSY,
+            OPERATIONS,
+        };
         use keeper_runtime_api::{Bindings, Effect, ErrorCode, Module as _};
 
         assert_eq!(Fault::Busy.word(), NEIGHBOURS_BUSY);
@@ -3432,9 +4790,19 @@ mod tests {
             "The companion is busy checking links; try again in a moment."
         );
 
+        assert_eq!(Fault::AboutNodeUnavailable.word(), ABOUT_NODE_UNAVAILABLE);
+        let unavail = crate::module::op_error(Fault::AboutNodeUnavailable);
+        assert_eq!(unavail.code, ErrorCode::NotFound);
+        assert_eq!(unavail.reason, ABOUT_NODE_UNAVAILABLE);
+
+        assert_eq!(Fault::AboutTimeout.word(), ABOUT_TIMEOUT);
+        let timeout = crate::module::op_error(Fault::AboutTimeout);
+        assert_eq!(timeout.code, ErrorCode::Unavailable);
+        assert_eq!(timeout.reason, ABOUT_TIMEOUT);
+
         let bench = Bench::new(Script::connected());
         let module = crate::module::CompanionModule::new(Arc::clone(&bench.companion));
-        assert_eq!(module.manifest().operations.len(), 23);
+        assert_eq!(module.manifest().operations.len(), 24);
         let mut bindings = Bindings::new();
         module.bind(&mut bindings);
         let entries: std::collections::HashMap<_, _> =
@@ -3442,6 +4810,8 @@ mod tests {
         assert_eq!(entries.len(), OPERATIONS.len());
         let handler = entries.get(NEIGHBOURS).expect("companion.neighbours bound");
         assert_eq!(handler.effect(), Effect::Secret);
+        let about_handler = entries.get(ABOUT_NODE).expect("companion.about_node bound");
+        assert_eq!(about_handler.effect(), Effect::Secret);
     }
 
     /// Logs emit only fixed failure codes (`fault.word()`), never raw paths,
@@ -4022,6 +5392,7 @@ mod tests {
                 token: "keeper://d/work/node/n1".to_owned(),
                 at_ms: 100,
             }],
+            explicit_subjects: Vec::new(),
             partial: false,
         };
         let invalid_facts = make_facts(WorktreeBase::Invalid);
@@ -4230,6 +5601,7 @@ mod tests {
                 NeighbourDriveReply {
                     files: vec![None; query.files.len()],
                     notes: vec![None; query.notes.len()],
+                    subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
                     partial: false,
                     stale: true,
                     stamp_after: "stamp-slow".to_owned(),
@@ -4990,6 +6362,18 @@ mod tests {
         assert!(lock(&bench.companion.neighbours().state).cached.is_none());
         assert_eq!(bench.fake.neighbour_calls().len(), 1);
         release();
+        soon(async {
+            while bench
+                .companion
+                .neighbours()
+                .blocking_stamp_permit
+                .available_permits()
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
 
         // 2. Warm hit paused in `hold_neighbours_stamp`, invalidated by
         //    `bump_binding_revision()` even when the stamp string is unchanged.
@@ -5950,6 +7334,7 @@ mod tests {
                         token: "keeper://d/work/node/n1".to_owned(),
                         at_ms: 100,
                     }],
+                    explicit_subjects: Vec::new(),
                     partial: false,
                 },
             );
@@ -6946,5 +8331,1010 @@ mod tests {
         assert_eq!(vm.pulls.len(), 1);
         assert_eq!(stamp_calls.load(Ordering::SeqCst), 2);
         assert_eq!(fake.neighbour_calls().len(), 1);
+    }
+
+    /// Story 3.4: local subject evidence is captured BEFORE the Markdown
+    /// filter (so non-Markdown / collection / graph-only nodes with `None` in
+    /// `reply.notes` are still retained), keeps the public `CompanionNeighboursVm`
+    /// unchanged, replaces a thread's entire entry (including clearing on empty),
+    /// never populates on refused/cancelled reads, and evicts synchronously
+    /// independently of the single forward cache/in-flight key.
+    #[tokio::test]
+    async fn subject_index_captures_pre_markdown_replaces_and_evicts_independently() {
+        use keeper_ports::companion::{AboutDriveTarget, AboutSubjectLink};
+
+        let subj = |domain: &str, id: &str| AboutSubjectLink {
+            domain: domain.to_owned(),
+            node_id: id.to_owned(),
+            uri: keeper_link_api::node_link(domain, id),
+        };
+        let target_of = |domain: &str, id: &str| AboutDriveTarget {
+            server: "https://hq.example".to_owned(),
+            domain: domain.to_owned(),
+            node_id: id.to_owned(),
+        };
+
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![
+            thread("t1", "p1", 100),
+            thread("t2", "p1", 200),
+            thread("t3", "p1", 300),
+        ];
+        // t1 references a non-Markdown collection node (`col-1`): NOT resolved in
+        // `reply.notes` (Markdown filter), yet MUST still enter the subject index.
+        script.neighbour_facts.insert(
+            "t1".to_owned(),
+            NeighbourFacts {
+                note_tokens: vec![NeighbourNoteToken {
+                    token: "keeper://d/work/node/col-1".to_owned(),
+                    at_ms: 100,
+                }],
+                explicit_subjects: vec![subj("work", "col-1")],
+                ..NeighbourFacts::default()
+            },
+        );
+        script.neighbour_facts.insert(
+            "t2".to_owned(),
+            NeighbourFacts {
+                explicit_subjects: vec![subj("work", "col-2")],
+                ..NeighbourFacts::default()
+            },
+        );
+        // t3 will fail transport -> must NEVER populate the subject index.
+        script.neighbour_facts.insert(
+            "t3".to_owned(),
+            NeighbourFacts {
+                explicit_subjects: vec![subj("work", "col-3")],
+                ..NeighbourFacts::default()
+            },
+        );
+
+        let bench = ready_bench(script, vec!["SECRET-NODE"]).await;
+        bench.drives.set_neighbours_stamp("stamp-1");
+        bench
+            .drives
+            .verify_subject("https://hq.example", "work", "col-1");
+        bench
+            .drives
+            .verify_subject("https://hq.example", "work", "col-2");
+        bench
+            .drives
+            .verify_subject("https://hq.example", "work", "col-3");
+
+        // 1. Check t1: public VM has 0 nodes (not Markdown), subject index has t1 -> col-1.
+        let vm1 = neighbours(&bench.companion, input(ENVIRONMENT, "t1"))
+            .await
+            .expect("t1 ok");
+        assert!(vm1.nodes.is_empty(), "public VM unchanged for non-Markdown");
+        let snap1 = bench.companion.neighbours().snapshot_subjects_for_target(
+            &target_of("work", "col-1"),
+            ENVIRONMENT,
+            bench.companion.connection_generation(),
+            bench.companion.neighbours().drives_gen(),
+            bench.drives.binding_revision(),
+            bench.companion.notices().drives_revision(),
+        );
+        assert_eq!(snap1.matches.len(), 1);
+        assert_eq!(snap1.matches[0].thread_id, "t1");
+        assert!(!snap1.partial);
+
+        // 2. Check t2 after global cooldown -> forward cache now holds ONLY t2,
+        //    NOT t1, while subject index holds BOTH t1 and t2!
+        bench.clock.advance(GLOBAL_COOLDOWN_MS + 1);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t2"))
+            .await
+            .expect("t2 ok");
+        assert_eq!(bench.companion.neighbours().subject_index_stats().0, 2);
+
+        // 3. Refused read on t3 must NEVER populate subject index.
+        bench.clock.advance(GLOBAL_COOLDOWN_MS + 1);
+        bench
+            .fake
+            .fail_next("neighbour_facts", CompanionError::Unreachable);
+        assert!(neighbours(&bench.companion, input(ENVIRONMENT, "t3"))
+            .await
+            .is_err());
+        assert_eq!(bench.companion.neighbours().subject_index_stats().0, 2);
+
+        // 4. `invalidate_thread("t1")` evicts t1 from subject index EVEN THOUGH
+        //    forward cache holds t2!
+        bench
+            .companion
+            .neighbours()
+            .invalidate_thread("t1", bench.companion.now_ms());
+        assert_eq!(bench.companion.neighbours().subject_index_stats().0, 1);
+        let after_gone = bench.companion.neighbours().snapshot_subjects_for_target(
+            &target_of("work", "col-1"),
+            ENVIRONMENT,
+            bench.companion.connection_generation(),
+            bench.companion.neighbours().drives_gen(),
+            bench.drives.binding_revision(),
+            bench.companion.notices().drives_revision(),
+        );
+        assert!(after_gone.matches.is_empty());
+
+        // 5. Re-populate t1, then re-populate t2 so forward cache holds t2 again.
+        //    Mutate t1's freshness (active/finished/project) via
+        //    `invalidate_thread_changed`: evicts t1 independently of forward cache!
+        bench.clock.advance(IDENTITY_COOLDOWN_MS + 1);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t1"))
+            .await
+            .expect("t1 re-checked");
+        bench.clock.advance(GLOBAL_COOLDOWN_MS + 1);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t2"))
+            .await
+            .expect("t2 re-checked");
+        let changed_t1 = ThreadRecord {
+            finished: Some(FinishedRun {
+                id: "run-new".to_owned(),
+                ended_at_ms: 100,
+            }),
+            ..thread("t1", "p1", 100)
+        };
+        bench
+            .companion
+            .neighbours()
+            .invalidate_thread_changed(&changed_t1, bench.companion.now_ms());
+        assert_eq!(bench.companion.neighbours().subject_index_stats().0, 1);
+
+        // 6. Replacement with empty explicit_subjects removes t2's stale subject entry!
+        bench.fake.script(|s| {
+            s.neighbour_facts
+                .insert("t2".to_owned(), NeighbourFacts::default());
+        });
+        bench.clock.advance(IDENTITY_COOLDOWN_MS + 1);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t2"))
+            .await
+            .expect("t2 empty");
+        assert_eq!(bench.companion.neighbours().subject_index_stats().0, 0);
+
+        // 7. Redacted subject and freshness Debug never leak sensitive canaries.
+        let key = SubjectNodeKey {
+            server: "https://SENTINEL-SRV.example".to_owned(),
+            domain: "SENTINEL-DOM".to_owned(),
+            node_id: "SENTINEL-NODE".to_owned(),
+        };
+        let printed = format!("{key:?}");
+        assert!(!printed.contains("SENTINEL"), "{printed}");
+
+        let freshness = SubjectThreadFreshness {
+            project_id: "SENTINEL-PROJECT-ID".to_owned(),
+            updated_at_ms: 42,
+            active: true,
+            finished_run_id: Some("SENTINEL-RUN-ID".to_owned()),
+            archived: false,
+        };
+        let fresh_printed = format!("{freshness:?}");
+        for canary in ["SENTINEL-PROJECT-ID", "SENTINEL-RUN-ID"] {
+            assert!(!fresh_printed.contains(canary), "{fresh_printed}");
+        }
+        assert!(
+            fresh_printed.contains("has_finished_run: true"),
+            "{fresh_printed}"
+        );
+    }
+
+    /// Story 3.4: Explicit subjects are resolved against held servers BEFORE
+    /// the 8-valid-subject cap; never borrow an unrelated server or store a
+    /// wildcard; nonexistent targets never displace valid older matches and
+    /// creating a previously missing node later creates zero evidence without
+    /// another observation.
+    #[tokio::test]
+    async fn story_3_4_explicit_subjects_verify_server_and_ignore_missing_before_cap() {
+        use keeper_ports::companion::{
+            AboutDriveTarget, AboutSubjectLink, NeighbourNoteRequest, NeighbourNoteTarget,
+            ResolvedNeighbourKind, ResolvedNeighbourNode,
+        };
+
+        let subj = |domain: &str, id: &str| AboutSubjectLink {
+            domain: domain.to_owned(),
+            node_id: id.to_owned(),
+            uri: keeper_link_api::node_link(domain, id),
+        };
+        let target_of = |server: &str, domain: &str, id: &str| AboutDriveTarget {
+            server: server.to_owned(),
+            domain: domain.to_owned(),
+            node_id: id.to_owned(),
+        };
+
+        let srv_a = "https://srv-a.example";
+        let srv_b = "https://srv-b.example";
+
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t-mix", "p1", 100), thread("t-nine", "p1", 200)];
+
+        // t-mix has:
+        // - an unrelated Markdown note on srv-a / dom-a (in `note_tokens`)
+        // - 8 nonexistent/missing explicit subjects FIRST (newest)
+        // - a duplicate-domain subject on `dup` (Ambiguous)
+        // - a verified graph-only node on srv-b / dom-b
+        // - a verified directory/collection node on srv-b / dom-b
+        // - a verified file node on srv-a / dom-a
+        let mut mix_subjects: Vec<AboutSubjectLink> = (0..8)
+            .map(|i| subj("domb", &format!("missing-{i}")))
+            .collect();
+        mix_subjects.push(subj("dup", "dup-node"));
+        mix_subjects.push(subj("domb", "graph-only-1"));
+        mix_subjects.push(subj("domb", "dir-1"));
+        mix_subjects.push(subj("doma", "file-a-1"));
+        script.neighbour_facts.insert(
+            "t-mix".to_owned(),
+            NeighbourFacts {
+                note_tokens: vec![NeighbourNoteToken {
+                    token: "keeper://d/doma/node/unrelated-note-a".to_owned(),
+                    at_ms: 100,
+                }],
+                explicit_subjects: mix_subjects,
+                ..NeighbourFacts::default()
+            },
+        );
+
+        // t-nine has 9 verified subjects + 2 missing newer ones ->
+        // the 2 missing MUST NOT take slots, so the 8 newest verified survive
+        // and the 9th verified is truncated with partial=true!
+        let mut nine_subjects = vec![subj("domb", "ghost-a"), subj("domb", "ghost-b")];
+        for i in 0..9 {
+            nine_subjects.push(subj("domb", &format!("real-{i}")));
+        }
+        script.neighbour_facts.insert(
+            "t-nine".to_owned(),
+            NeighbourFacts {
+                explicit_subjects: nine_subjects,
+                ..NeighbourFacts::default()
+            },
+        );
+
+        let bench = ready_bench(script, Vec::new()).await;
+        bench.drives.set_neighbours_stamp("stamp-verified-subjects");
+        // Unrelated note lives on srv-a / doma.
+        bench.drives.resolve_note(
+            NeighbourNoteRequest {
+                domain: "doma".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "unrelated-note-a".to_owned(),
+                },
+            },
+            ResolvedNeighbourNode {
+                server: srv_a.to_owned(),
+                domain: "doma".to_owned(),
+                node_id: "unrelated-note-a".to_owned(),
+                title: "Unrelated A".to_owned(),
+                kind: ResolvedNeighbourKind::Note,
+            },
+        );
+        bench.drives.ambiguous_subject("dup", "dup-node");
+        bench.drives.verify_subject(srv_b, "domb", "graph-only-1");
+        bench.drives.verify_subject(srv_b, "domb", "dir-1");
+        bench.drives.verify_subject(srv_a, "doma", "file-a-1");
+        for i in 0..9 {
+            bench
+                .drives
+                .verify_subject(srv_b, "domb", format!("real-{i}"));
+        }
+
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t-mix"))
+            .await
+            .expect("t-mix ok");
+
+        let conn_gen = bench.companion.connection_generation();
+        let drives_gen = bench.companion.neighbours().drives_gen();
+        let binding_rev = bench.drives.binding_revision();
+        let drives_rev = bench.companion.notices().drives_revision();
+
+        // Verified subjects survive with EXACT servers (NEVER borrowing srv-a for domb!).
+        for (srv, dom, id) in [
+            (srv_b, "domb", "graph-only-1"),
+            (srv_b, "domb", "dir-1"),
+            (srv_a, "doma", "file-a-1"),
+        ] {
+            let snap = bench.companion.neighbours().snapshot_subjects_for_target(
+                &target_of(srv, dom, id),
+                ENVIRONMENT,
+                conn_gen,
+                drives_gen,
+                binding_rev,
+                drives_rev,
+            );
+            assert_eq!(
+                snap.matches.len(),
+                1,
+                "expected match for ({srv}, {dom}, {id})"
+            );
+            assert!(
+                snap.partial,
+                "duplicate domain `dup` must mark index partial"
+            );
+            let wrong_srv = if srv == srv_a { srv_b } else { srv_a };
+            let wrong = bench.companion.neighbours().snapshot_subjects_for_target(
+                &target_of(wrong_srv, dom, id),
+                ENVIRONMENT,
+                conn_gen,
+                drives_gen,
+                binding_rev,
+                drives_rev,
+            );
+            assert!(
+                wrong.matches.is_empty(),
+                "wrong server {wrong_srv} must NEVER match ({dom}, {id})"
+            );
+        }
+
+        // Duplicate domain and missing targets are NOT retained.
+        assert!(bench
+            .companion
+            .neighbours()
+            .snapshot_subjects_for_target(
+                &target_of(srv_a, "dup", "dup-node"),
+                ENVIRONMENT,
+                conn_gen,
+                drives_gen,
+                binding_rev,
+                drives_rev,
+            )
+            .matches
+            .is_empty());
+
+        // Creating a previously missing node later MUST NOT create evidence without
+        // another observation!
+        bench.drives.verify_subject(srv_b, "domb", "missing-0");
+        assert!(
+            bench
+                .companion
+                .neighbours()
+                .snapshot_subjects_for_target(
+                    &target_of(srv_b, "domb", "missing-0"),
+                    ENVIRONMENT,
+                    conn_gen,
+                    drives_gen,
+                    binding_rev,
+                    drives_rev,
+                )
+                .matches
+                .is_empty(),
+            "previously missing node must not materialize evidence retroactively"
+        );
+
+        // 9 verified + 2 missing -> missing take 0 slots; newest 8 verified (real-0..real-7)
+        // survive and real-8 is truncated with partial=true.
+        bench.clock.advance(GLOBAL_COOLDOWN_MS + 1);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t-nine"))
+            .await
+            .expect("t-nine ok");
+        for i in 0..8 {
+            let snap = bench.companion.neighbours().snapshot_subjects_for_target(
+                &target_of(srv_b, "domb", &format!("real-{i}")),
+                ENVIRONMENT,
+                conn_gen,
+                drives_gen,
+                binding_rev,
+                drives_rev,
+            );
+            assert_eq!(snap.matches.len(), 1, "real-{i} must survive");
+        }
+        assert!(bench
+            .companion
+            .neighbours()
+            .snapshot_subjects_for_target(
+                &target_of(srv_b, "domb", "real-8"),
+                ENVIRONMENT,
+                conn_gen,
+                drives_gen,
+                binding_rev,
+                drives_rev,
+            )
+            .matches
+            .is_empty());
+    }
+
+    /// Story 3.4: A stalled settings database reader (`Switch::on`) never
+    /// holds `neighbours.state`; concurrent `rebound()` / invalidation acquires
+    /// the leaf lock immediately, and releasing after deadline produces zero
+    /// late success or index publication.
+    #[tokio::test(start_paused = true)]
+    async fn story_3_4_stalled_settings_reader_never_blocks_leaf_lock_or_publishes_late() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct BarrierSwitch {
+            on: AtomicBool,
+            gen: AtomicU64,
+            block_on_call: AtomicUsize,
+            calls: AtomicUsize,
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            changed: watch::Sender<u64>,
+        }
+
+        impl keeper_ports::companion::Switch for BarrierSwitch {
+            fn on(&self) -> bool {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == self.block_on_call.load(Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    let (m, cv) = &*self.gate;
+                    let mut released = lock(m);
+                    while !*released {
+                        released = cv
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                self.on.load(Ordering::SeqCst)
+            }
+            fn changed(&self) -> keeper_ports::companion::BoxFuture<'static, ()> {
+                let mut rx = self.changed.subscribe();
+                Box::pin(async move {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                })
+            }
+            fn generation(&self) -> u64 {
+                self.gen.load(Ordering::SeqCst)
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let switch = Arc::new(BarrierSwitch {
+            on: AtomicBool::new(true),
+            gen: AtomicU64::new(1),
+            block_on_call: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+            changed: watch::Sender::new(0),
+        });
+
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t1", "p1", 100)];
+        script.neighbour_facts.insert(
+            "t1".to_owned(),
+            NeighbourFacts {
+                explicit_subjects: vec![AboutSubjectLink {
+                    domain: "work".to_owned(),
+                    node_id: "n1".to_owned(),
+                    uri: keeper_link_api::node_link("work", "n1"),
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+        let fake = FakeCompanionServer::new(script);
+        let clock = FakeClock::at(100_000);
+        let drives = Arc::new(keeper_testkit::companion::FixedDrives::default());
+        drives.set_neighbours_stamp("stamp-stalled-switch");
+        drives.verify_subject("https://hq.example", "work", "n1");
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(fake)),
+            switch: Arc::clone(&switch) as Arc<dyn keeper_ports::companion::Switch>,
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::new(clock),
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&drives) as Arc<dyn keeper_ports::companion::Drives>,
+        });
+        // Prime probe & live listing before arming the barrier on call index `calls`.
+        switch.block_on_call.store(usize::MAX, Ordering::SeqCst);
+        companion.probe().await.expect("probe");
+        companion.listing(|listing| {
+            listing.replace(
+                Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1", Some("/drives/work/repo"))],
+                    threads: vec![thread("t1", "p1", 100)],
+                    older_settled: 0,
+                },
+                100_000,
+            );
+            listing.set_live(true, 100_000);
+        });
+
+        // Arm barrier on the VERY NEXT `Switch::on()` call (entry check of `neighbours`).
+        let arm_at = switch.calls.load(Ordering::SeqCst);
+        switch.block_on_call.store(arm_at, Ordering::SeqCst);
+
+        let mut entered_wait = Box::pin(entered.notified());
+        entered_wait.as_mut().enable();
+        let c = Arc::clone(&companion);
+        let task = tokio::spawn(async move { neighbours(&c, input(ENVIRONMENT, "t1")).await });
+        entered_wait.await;
+
+        // While settings reader is stalled, concurrent rebind & invalidation MUST
+        // obtain the leaf lock IMMEDIATELY without stalling!
+        companion.neighbours_rebound();
+        companion.neighbours().invalidate_thread("t1", 100_000);
+
+        // Advance past deadline while settings reader is still blocked -> fails with timeout!
+        tokio::time::advance(DEADLINE + Duration::from_millis(50)).await;
+        settle().await;
+        assert_eq!(
+            task.await.expect("join"),
+            Err(Fault::Unavailable(CompanionReason::NotRunning))
+        );
+
+        // Release stalled reader AFTER deadline -> zero late publication!
+        {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        companion.wait_switch_probe_idle().await;
+        assert_eq!(companion.neighbours().subject_index_stats().0, 0);
+    }
+
+    /// Story 3.4: Cancelling/aborting a forward lookup leader while suspended
+    /// inside `InFlightGuard::finish`'s final `Switch::on()` read MUST clear
+    /// the forward flight slot via `Drop`, wake any joined waiter promptly,
+    /// publish zero stale cache/subject entries, and allow a subsequent lookup
+    /// for a different key after cooldown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn story_3_4_cancel_during_finish_settings_read_releases_slot_and_wakes_waiter() {
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                *lock(m) = true;
+                cv.notify_all();
+            }
+        }
+
+        struct ArmableBarrierSwitch {
+            on: AtomicBool,
+            gen: AtomicU64,
+            armed: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            changed: watch::Sender<u64>,
+        }
+
+        impl keeper_ports::companion::Switch for ArmableBarrierSwitch {
+            fn on(&self) -> bool {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    let (m, cv) = &*self.gate;
+                    let mut released = lock(m);
+                    while !*released {
+                        released = cv
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                self.on.load(Ordering::SeqCst)
+            }
+            fn changed(&self) -> keeper_ports::companion::BoxFuture<'static, ()> {
+                let mut rx = self.changed.subscribe();
+                Box::pin(async move {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                })
+            }
+            fn generation(&self) -> u64 {
+                self.gen.load(Ordering::SeqCst)
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let _release_guard = ReleaseOnDrop(Arc::clone(&gate));
+        let switch = Arc::new(ArmableBarrierSwitch {
+            on: AtomicBool::new(true),
+            gen: AtomicU64::new(1),
+            armed: AtomicBool::new(false),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+            changed: watch::Sender::new(0),
+        });
+
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t1", "p1", 100), thread("t2", "p1", 200)];
+        script.neighbour_facts.insert(
+            "t1".to_owned(),
+            NeighbourFacts {
+                explicit_subjects: vec![AboutSubjectLink {
+                    domain: "work".to_owned(),
+                    node_id: "n1".to_owned(),
+                    uri: keeper_link_api::node_link("work", "n1"),
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+        script.neighbour_facts.insert(
+            "t2".to_owned(),
+            NeighbourFacts {
+                explicit_subjects: vec![AboutSubjectLink {
+                    domain: "work".to_owned(),
+                    node_id: "n2".to_owned(),
+                    uri: keeper_link_api::node_link("work", "n2"),
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+
+        let fake = FakeCompanionServer::new(script);
+        let clock = Arc::new(FakeClock::at(100_000));
+        let drives = Arc::new(keeper_testkit::companion::FixedDrives::default());
+        drives.set_neighbours_stamp("stamp-cancel-finish");
+        drives.verify_subject("https://hq.example", "work", "n1");
+        drives.verify_subject("https://hq.example", "work", "n2");
+
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(fake)),
+            switch: Arc::clone(&switch) as Arc<dyn keeper_ports::companion::Switch>,
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&drives) as Arc<dyn keeper_ports::companion::Drives>,
+        });
+
+        companion.probe().await.expect("probe");
+        companion.listing(|listing| {
+            listing.replace(
+                Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1", Some("/drives/work/repo"))],
+                    threads: vec![thread("t1", "p1", 100), thread("t2", "p1", 200)],
+                    older_settled: 0,
+                },
+                100_000,
+            );
+            listing.set_live(true, 100_000);
+        });
+
+        // Arm the switch barrier specifically when `InFlightGuard::finish` enters
+        // its final `check_switched_on_before_deadline`!
+        let sw_arm = Arc::clone(&switch);
+        companion
+            .neighbours()
+            .set_before_finish_switch_hook(Some(Arc::new(move || {
+                sw_arm.armed.store(true, Ordering::SeqCst);
+            })));
+
+        // Hold `resolve_neighbours` so a waiter can deterministically join `t1`'s
+        // forward flight before the leader enters `InFlightGuard::finish`.
+        let (resolve_entered, release_resolve) = drives.hold_resolve_neighbours();
+        let mut resolve_wait = Box::pin(resolve_entered.notified());
+        resolve_wait.as_mut().enable();
+
+        let mut finish_switch_wait = Box::pin(entered.notified());
+        finish_switch_wait.as_mut().enable();
+
+        let c1 = Arc::clone(&companion);
+        let c2 = Arc::clone(&companion);
+        let leader = tokio::spawn(async move { neighbours(&c1, input(ENVIRONMENT, "t1")).await });
+        tokio::time::timeout(Duration::from_secs(2), resolve_wait)
+            .await
+            .expect("leader entered resolve_neighbours");
+
+        let waiter = tokio::spawn(async move { neighbours(&c2, input(ENVIRONMENT, "t1")).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if companion.neighbours().in_flight_waiters_count() == Some(1) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter joined t1 in-flight slot");
+
+        // Release resolve_neighbours -> leader enters `InFlightGuard::finish` and
+        // suspends in the final `Switch::on()` read!
+        release_resolve();
+        tokio::time::timeout(Duration::from_secs(2), finish_switch_wait)
+            .await
+            .expect("leader paused in InFlightGuard::finish Switch::on()");
+        assert!(
+            companion.neighbours().has_in_flight(),
+            "in-flight slot is held while leader awaits finish switch check"
+        );
+
+        // Abort/drop the leader future while suspended in `InFlightGuard::finish`!
+        leader.abort();
+        let _ = leader.await;
+
+        // 1. Waiter MUST complete promptly (even while Switch::on() barrier is still held!).
+        let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must not hang after leader abort")
+            .expect("waiter join");
+        assert!(
+            waiter_res.is_err(),
+            "aborted leader must never publish stale VM to waiter: {waiter_res:?}"
+        );
+
+        // 2. Slot MUST be cleared and ZERO stale cache/subject entries published!
+        assert!(
+            !companion.neighbours().has_in_flight(),
+            "forward lookup slot must NOT be stranded after leader abort"
+        );
+        assert!(
+            !companion.neighbours().has_cached(),
+            "aborted leader must not populate neighbour cache"
+        );
+        assert_eq!(
+            companion.neighbours().subject_index_stats().0,
+            0,
+            "aborted leader must not publish stale subject index entries"
+        );
+
+        // 3. Release barrier, clear test hook, advance past cooldown -> lookup for
+        //    a DIFFERENT key (`t2`) succeeds cleanly!
+        companion.neighbours().set_before_finish_switch_hook(None);
+        {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        companion.wait_switch_probe_idle().await;
+        clock.advance(GLOBAL_COOLDOWN_MS + 1);
+        let t2_res = neighbours(&companion, input(ENVIRONMENT, "t2"))
+            .await
+            .expect("subsequent lookup for different key must succeed after cooldown");
+        assert!(!t2_res.partial);
+        assert_eq!(companion.neighbours().subject_index_stats().0, 1);
+    }
+
+    /// Story 3.4: subject index enforces 64-thread LRU cap, 8-subject-per-thread
+    /// cap, conservative 256 KiB retained RAM cap, and marks `partial = true`
+    /// on truncation/eviction; `rebound()`, `fence_and_clear()`,
+    /// `invalidate_archived()`, and `reconcile_listing()` evict synchronously.
+    #[test]
+    fn subject_index_bounds_lru_eviction_and_reconciliation() {
+        let mut idx = SubjectIndex::default();
+        let fresh = |p: &str, ts: u64| SubjectThreadFreshness {
+            project_id: p.to_owned(),
+            updated_at_ms: ts,
+            active: false,
+            finished_run_id: None,
+            archived: false,
+        };
+        let key = |id: &str| SubjectNodeKey {
+            server: "https://hq.example".to_owned(),
+            domain: "work".to_owned(),
+            node_id: id.to_owned(),
+        };
+
+        // Independent conservative retained allocation calculator verifying
+        // `SubjectIndex` never undercounts map table, cloned keys, or Vec/String capacity.
+        let independent_retained_bytes = |idx: &SubjectIndex| -> usize {
+            let table =
+                hashmap_table_bytes::<(String, String), SubjectThreadEntry>(idx.entries.capacity());
+            let mut heap = size_of::<SubjectIndex>().saturating_add(table);
+            for ((env, tid), entry) in &idx.entries {
+                heap += string_heap_bytes(env)
+                    + string_heap_bytes(tid)
+                    + string_heap_bytes(&entry.freshness.project_id)
+                    + entry
+                        .freshness
+                        .finished_run_id
+                        .as_ref()
+                        .map_or(0, string_heap_bytes);
+                if entry.subjects.capacity() > 0 {
+                    heap +=
+                        entry.subjects.capacity() * size_of::<SubjectNodeKey>() + ALLOC_OVERHEAD;
+                }
+                for s in &entry.subjects {
+                    heap += string_heap_bytes(&s.server)
+                        + string_heap_bytes(&s.domain)
+                        + string_heap_bytes(&s.node_id);
+                }
+            }
+            heap
+        };
+
+        // 1. > 8 subjects on one thread truncates to 8 and marks partial.
+        let many: Vec<SubjectNodeKey> = (0..12).map(|i| key(&format!("n-{i}"))).collect();
+        idx.replace_thread(
+            0,
+            0,
+            0,
+            0,
+            ENVIRONMENT.to_owned(),
+            "t-many".to_owned(),
+            fresh("p1", 1),
+            false,
+            many,
+            false,
+            false,
+        );
+        assert!(idx.partial);
+        assert_eq!(
+            idx.entries
+                .get(&(ENVIRONMENT.to_owned(), "t-many".to_owned()))
+                .expect("stored")
+                .subjects
+                .len(),
+            MAX_SUBJECTS_PER_THREAD
+        );
+        assert_eq!(idx.total_bytes, independent_retained_bytes(&idx));
+        assert!(idx.total_bytes <= MAX_SUBJECT_INDEX_BYTES);
+
+        // 2. 64-thread LRU eviction: insert t0..t63, touch t0, insert t64 -> t1 evicted, t0 kept!
+        idx.clear_all();
+        for i in 0..MAX_SUBJECT_THREADS {
+            idx.replace_thread(
+                0,
+                0,
+                0,
+                0,
+                ENVIRONMENT.to_owned(),
+                format!("t-{i:03}"),
+                fresh("p1", i as u64),
+                false,
+                vec![key(&format!("node-{i}"))],
+                false,
+                false,
+            );
+            assert!(independent_retained_bytes(&idx) <= MAX_SUBJECT_INDEX_BYTES);
+        }
+        assert_eq!(idx.entries.len(), MAX_SUBJECT_THREADS);
+        assert!(!idx.partial);
+        idx.touch(ENVIRONMENT, "t-000");
+        idx.replace_thread(
+            0,
+            0,
+            0,
+            0,
+            ENVIRONMENT.to_owned(),
+            "t-064".to_owned(),
+            fresh("p1", 64),
+            false,
+            vec![key("node-64")],
+            false,
+            false,
+        );
+        assert_eq!(idx.entries.len(), MAX_SUBJECT_THREADS);
+        assert!(idx.partial);
+        assert!(independent_retained_bytes(&idx) <= MAX_SUBJECT_INDEX_BYTES);
+        assert!(
+            idx.entries
+                .contains_key(&(ENVIRONMENT.to_owned(), "t-000".to_owned())),
+            "touched LRU entry must survive"
+        );
+        assert!(
+            !idx.entries
+                .contains_key(&(ENVIRONMENT.to_owned(), "t-001".to_owned())),
+            "least recently observed entry must be evicted"
+        );
+
+        // 3. 256 KiB total retained allocation cap with maximal keys & 1-element
+        //    buckets AND 8-element maximal buckets.
+        idx.clear_all();
+        let max_env = "e".repeat(128);
+        let max_proj = "p".repeat(512);
+        let max_run = "r".repeat(512);
+        let max_srv = "s".repeat(1_024);
+        let max_node = "x".repeat(900);
+        for i in 0..64 {
+            let subjects: Vec<SubjectNodeKey> = (0..8)
+                .map(|j| SubjectNodeKey {
+                    server: max_srv.clone(),
+                    domain: "work".to_owned(),
+                    node_id: format!("{max_node}-{i:02}-{j}"),
+                })
+                .collect();
+            idx.replace_thread(
+                0,
+                0,
+                0,
+                0,
+                max_env.clone(),
+                format!("{}-{i:02}", "t".repeat(500)),
+                SubjectThreadFreshness {
+                    project_id: max_proj.clone(),
+                    updated_at_ms: i as u64,
+                    active: true,
+                    finished_run_id: Some(max_run.clone()),
+                    archived: false,
+                },
+                false,
+                subjects,
+                false,
+                false,
+            );
+            let actual = independent_retained_bytes(&idx);
+            assert_eq!(idx.total_bytes, actual);
+            assert!(
+                actual <= MAX_SUBJECT_INDEX_BYTES,
+                "independent retained bytes exceeded 256 KiB: {actual}"
+            );
+        }
+        assert!(idx.partial);
+        assert!(idx.entries.len() < 64);
+
+        // Many 1-element buckets with maximal thread/project/server/node keys.
+        idx.clear_all();
+        for i in 0..64 {
+            idx.replace_thread(
+                0,
+                0,
+                0,
+                0,
+                max_env.clone(),
+                format!("{}-{i:02}", "u".repeat(500)),
+                SubjectThreadFreshness {
+                    project_id: max_proj.clone(),
+                    updated_at_ms: i as u64,
+                    active: false,
+                    finished_run_id: Some(max_run.clone()),
+                    archived: false,
+                },
+                false,
+                vec![SubjectNodeKey {
+                    server: max_srv.clone(),
+                    domain: "work".to_owned(),
+                    node_id: format!("{max_node}-{i:02}"),
+                }],
+                false,
+                false,
+            );
+            let actual = independent_retained_bytes(&idx);
+            assert_eq!(idx.total_bytes, actual);
+            assert!(
+                actual <= MAX_SUBJECT_INDEX_BYTES,
+                "1-element maximal buckets exceeded 256 KiB: {actual}"
+            );
+        }
+
+        // 4. `remove_archived` and `reconcile_listing` evict archived/lost/changed entries
+        //    and advance `mutation_gen`.
+        idx.clear_all();
+        let gen_before = idx.mutation_gen;
+        idx.replace_thread(
+            0,
+            0,
+            0,
+            0,
+            ENVIRONMENT.to_owned(),
+            "t-live-keep".to_owned(),
+            fresh("p1", 10),
+            false,
+            vec![key("n1")],
+            false,
+            false,
+        );
+        idx.replace_thread(
+            0,
+            0,
+            0,
+            0,
+            ENVIRONMENT.to_owned(),
+            "t-live-lost".to_owned(),
+            fresh("p1", 11),
+            false,
+            vec![key("n1")],
+            false,
+            false,
+        );
+        idx.replace_thread(
+            0,
+            0,
+            0,
+            0,
+            ENVIRONMENT.to_owned(),
+            "t-arch".to_owned(),
+            SubjectThreadFreshness {
+                archived: true,
+                ..fresh("p1", 12)
+            },
+            true,
+            vec![key("n1")],
+            false,
+            false,
+        );
+        assert!(idx.mutation_gen > gen_before);
+        let mut live_map = HashMap::new();
+        live_map.insert("t-live-keep".to_owned(), fresh("p1", 10));
+        let gen_before_reconcile = idx.mutation_gen;
+        assert!(idx.reconcile_listing(ENVIRONMENT, &live_map));
+        assert!(idx.mutation_gen > gen_before_reconcile);
+        assert_eq!(idx.entries.len(), 1);
+        assert!(idx
+            .entries
+            .contains_key(&(ENVIRONMENT.to_owned(), "t-live-keep".to_owned())));
     }
 }

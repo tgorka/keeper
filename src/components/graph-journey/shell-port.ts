@@ -16,10 +16,18 @@ import type { DeletePlanVm } from "@/lib/ipc/gen/DeletePlanVm";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
+import type { AboutSectionProps, AskAttemptOptions } from "@/lib/places/about-section";
 import type { SourcesPort } from "@/lib/sources/port";
 import type { PendingConnectionDraft } from "@/lib/stores/pending-connection";
 import type { OpenCompanion, ReadPinnedCompanion } from "./commands/nixi";
 
+export type {
+  AboutActivationToken,
+  AboutNodeTarget,
+  AboutOpenContext,
+  AboutSectionProps,
+  AskAttemptOptions,
+} from "@/lib/places/about-section";
 export type { ReadPinnedCompanion };
 
 import type { DrivePictures } from "./drive-icons";
@@ -123,19 +131,37 @@ export interface FolderTextsStoneProps {
   onChanged(): void;
 }
 
-/** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17). */
+/** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17; story 3.4). */
 export interface JourneyConversationShell {
   /** This device's connected T3 environment id; `null` while disconnected or unknown. */
   localEnvironment(): string | null;
   /** Whether keeper's own chat view can talk to local T3 right now. */
   canChat(): boolean;
+  /** Subscribe to changes in desktop companion Ask availability (returns unsubscribe). */
+  subscribeAvailability?(listener: () => void): () => void;
+  /** Whether Linux `Alt+A` shortcuts are active in this desktop main window. */
+  linuxShortcuts?(): boolean;
+  /**
+   * Queue `run` until held keys are released via `keyup` (or run immediately when none are held).
+   * Returns a cancel function; window blur cancels queued waiters rather than firing them.
+   */
+  afterKeysReleased?(run: () => void): () => void;
+  /** Fence off and discard a specific (or active) pending one-shot Ask draft without touching unrelated drafts. */
+  discardPendingDraft?(actionId?: number): void;
   /**
    * Begin a new conversation with one line in its draft that names `subject`, by title and link and nothing
    * more; the person writes on and sends it. Absent where there is no new one to begin.
    */
-  ask?(subject: TalkSubject): Promise<boolean>;
+  ask?(subject: TalkSubject, options?: AskAttemptOptions): Promise<boolean>;
   /** Open a local or linked conversation in T3's window (`companion_open`). */
   openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
+  /** Open a verified "Conversations about this" live row without moving keyboard focus into T3. */
+  openAboutRow?(
+    target: { environmentId: string; threadId: string },
+    options?: AskAttemptOptions,
+  ): Promise<boolean>;
+  /** Lazily load the desktop "Conversations about this" Inspector section (story 3.4). */
+  aboutSection?(): Promise<ComponentType<AboutSectionProps>>;
   elsewhere?: typeof import("@/lib/places/companion-elsewhere").companionElsewhere;
   /** Lazily load keeper's own chat view (`CompanionChat`), when reachable here. */
   chat?(): Promise<ComponentType<ConversationChatProps>>;

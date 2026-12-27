@@ -451,6 +451,48 @@ describe("one person", () => {
     expect(go.person).toHaveBeenCalledWith(null);
     expect(place.face.note).toContain("Only the newest conversations were looked through.");
   });
+
+  it("carries typed nodeRef on People list rows, chosen face, Their note, bank link, and sessions (story 3.4)", () => {
+    const listed = here();
+    expect(rowOf(listed, "person:harbor/n-ada")?.nodeRef).toEqual({
+      server: SERVER,
+      domain: "harbor",
+      nodeId: "n-ada",
+      title: "Ada",
+    });
+
+    const chosen = here({ chosen: ADA, about: known() });
+    // Chosen face & "Their note" row carry the person's name ("Ada"), never "Their note".
+    expect(chosen.face.nodeRef).toEqual({
+      server: SERVER,
+      domain: "harbor",
+      nodeId: "n-ada",
+      title: "Ada",
+    });
+    expect(rowOf(chosen, "note")?.title).toBe("Their note");
+    expect(rowOf(chosen, "note")?.nodeRef).toEqual({
+      server: SERVER,
+      domain: "harbor",
+      nodeId: "n-ada",
+      title: "Ada",
+    });
+    expect(chosen.face.links[0]?.nodeRef).toEqual({
+      server: SERVER,
+      domain: "harbor",
+      nodeId: "n-ada",
+      title: "Ada",
+    });
+    expect(rowOf(chosen, "session:harbor/s-Plan")?.nodeRef).toEqual({
+      server: SERVER,
+      domain: "harbor",
+      nodeId: "s-Plan",
+      title: "Plan",
+    });
+    // Handle, room, and conversation rows carry no nodeRef.
+    expect(rowOf(chosen, "handle:0")?.nodeRef).toBeUndefined();
+    expect(rowOf(chosen, "room:0:acct-1:!harbor:example.org")?.nodeRef).toBeUndefined();
+    expect(rowOf(chosen, "thread:Dates")?.nodeRef).toBeUndefined();
+  });
 });
 
 describe("People's stone", () => {

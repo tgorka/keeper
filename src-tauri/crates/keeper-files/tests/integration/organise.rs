@@ -4,14 +4,15 @@
 //! stand-in, with no live server.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_accounts_api::Role;
 use keeper_files::organise::{
-    Collide, OrganiseError, UploadOutcomeKind, UploadProgressVm, NO_FOLDER_SENTENCE,
+    Collide, OrganiseError, UploadOutcomeKind, UploadProgressVm, UploadRunVm, NO_FOLDER_SENTENCE,
 };
+use keeper_files::picked::{Left, Picked};
 use keeper_files::readonly::{Writes, SHADOW_REASON};
 use keeper_files::{Files, Layout};
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -57,7 +58,7 @@ struct Device {
     replica: Arc<FilesReplica>,
     files: Files,
     /// The device's state; kept alive for the test's length.
-    _state: TempDir,
+    state: TempDir,
     picks: TempDir,
 }
 
@@ -110,7 +111,7 @@ fn device_over(world: &World, source: impl FnOnce(&Arc<FilesReplica>) -> Source)
     Device {
         replica,
         files,
-        _state: dir,
+        state: dir,
         picks: TempDir::new().expect("picks"),
     }
 }
@@ -351,6 +352,286 @@ fn offline_a_file_waits_in_the_queue_and_a_folder_that_cannot_be_made_sends_noth
     dev.replica.set_online(true);
     dev.files.flush().expect("flush");
     assert_eq!(content_at(&dev, "Docs/a.txt"), Some(sha(b"a")));
+}
+
+/// A phone's folders for picked copies, under `dev.picks`.
+fn phone_picks(dev: &Device) -> Picked {
+    let at = |rel: &str| dev.picks.path().join(rel);
+    for folder in ["tmp/dev.example-Inbox", "Caches"] {
+        fs::create_dir_all(at(folder)).expect("folder");
+    }
+    Picked::new(at("picked"), at("tmp"), at("Caches"))
+}
+
+/// A person picks a document `name`, as a phone's chooser hands it: a copy, by its `file://` address
+/// or its path; where keeper has it after.
+fn pick(dev: &Device, picked: &Picked, name: &str, bytes: &[u8]) -> String {
+    let rel = format!("tmp/dev.example-Inbox/{name}");
+    write(dev.picks.path(), &rel, bytes);
+    picked
+        .take(&dev.picks.path().join(rel))
+        .display()
+        .to_string()
+}
+
+fn upload(dev: &Device, picked: &Picked, sources: &[String]) -> UploadRunVm {
+    let plan = dev
+        .files
+        .upload_plan(OPEN, DRIVE, "Docs", sources)
+        .expect("plan");
+    let run = dev
+        .files
+        .upload_run(plan, Collide::Skip, &mut |_| {}, &|| false)
+        .expect("run");
+    dev.replica.pull();
+    let _ = dev.files.let_go_sent(picked, sources, &run, &[]);
+    run
+}
+
+/// The names of what stays of all that lies there, the domain and the queues of `states` asked.
+fn settled(dev: &Device, picked: &Picked, states: &[PathBuf]) -> Vec<String> {
+    let left = picked.settle(picked.left(), std::slice::from_ref(&dev.files), states);
+    let paths =
+        |left: &[Left]| -> Vec<PathBuf> { left.iter().map(|one| one.path.clone()).collect() };
+    assert_eq!(
+        paths(&left),
+        paths(&picked.left()),
+        "the others are off the disk"
+    );
+    let name = |path: &PathBuf| Some(path.file_name()?.to_string_lossy().into_owned());
+    paths(&left).iter().filter_map(name).collect()
+}
+
+#[test]
+fn a_picked_copy_goes_once_the_drive_has_it_and_a_refused_or_skipped_one_stays() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    let first = pick(&dev, &picked, "a.txt", b"one");
+    let run = upload(&dev, &picked, std::slice::from_ref(&first));
+    assert_eq!(run.sent, 1);
+    assert_eq!(content_at(&dev, "Docs/a.txt"), Some(sha(b"one")));
+    assert!(!Path::new(&first).exists(), "the drive has it");
+
+    // The next file of that name is not sent on the person's word; its bytes are nowhere else.
+    let skipped = pick(&dev, &picked, "a.txt", b"two");
+    let sent = pick(&dev, &picked, "b.txt", b"three");
+    let refused = pick(&dev, &picked, "b.txt", b"four");
+    let run = upload(
+        &dev,
+        &picked,
+        &[skipped.clone(), sent.clone(), refused.clone()],
+    );
+    assert_eq!((run.sent, run.skipped, run.refused), (1, 1, 1));
+    assert_eq!(fs::read(&skipped).expect("skipped"), b"two");
+    assert_eq!(fs::read(&refused).expect("refused"), b"four");
+    assert!(!Path::new(&sent).exists());
+
+    // A person's own file is never a copy.
+    write(dev.picks.path(), "mine.txt", b"mine");
+    let mine = source(&dev, "mine.txt");
+    assert_eq!(upload(&dev, &picked, std::slice::from_ref(&mine)).sent, 1);
+    assert!(Path::new(&mine).exists());
+}
+
+#[test]
+fn a_copy_a_put_waits_to_send_stays_until_the_drive_has_it() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    // Its content is in the drive already, under another name: what waits still reads the copy.
+    let first = pick(&dev, &picked, "first.txt", b"same");
+    upload(&dev, &picked, &[first]);
+    dev.replica.set_online(false);
+    world.store.set_reachable(false);
+    let copy = pick(&dev, &picked, "a.txt", b"same");
+    let sources = std::slice::from_ref(&copy);
+    let run = upload(&dev, &picked, sources);
+    assert_eq!(run.waiting, 1);
+    assert!(Path::new(&copy).exists());
+    // This run settles it, or, once keeper is closed and opened again, the next one does.
+    let told = dev.files.let_go_sent(&picked, sources, &run, &[]);
+    let domains = std::slice::from_ref(&dev.files);
+    let left = picked.settle(picked.left(), domains, &[]);
+    assert!(left.len() == 1 && left[0].waits);
+    assert_eq!(told, left);
+    dev.replica.set_online(true);
+    world.store.set_reachable(true);
+    let left = picked.settle(left, domains, &[]);
+    assert!(left.len() == 1 && left[0].waits, "it is not sent yet");
+    assert_eq!(fs::read(&copy).expect("copy"), b"same");
+
+    dev.files.flush().expect("flush");
+    assert_eq!(content_at(&dev, "Docs/a.txt"), Some(sha(b"same")));
+    assert!(picked.settle(left, domains, &[]).is_empty());
+    assert!(!Path::new(&copy).exists());
+}
+
+#[test]
+fn a_copy_stays_while_the_server_does_not_say_it_has_it() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    write(dev.picks.path(), "kept.txt", b"1234");
+    upload(&dev, &picked, &[source(&dev, "kept.txt")]);
+    write(dev.picks.path(), "Caches/photo.jpg", b"1234");
+
+    // The device's own rows may be old: no link, a refused grant, or a store without the bytes.
+    dev.replica.set_online(false);
+    assert_eq!(settled(&dev, &picked, &[]), ["photo.jpg"]);
+    dev.replica.set_online(true);
+    world.store.refuse_grant("*", 403, "files.download_refused");
+    assert_eq!(settled(&dev, &picked, &[]), ["photo.jpg"]);
+    world.store.allow_grants();
+    world.store.set_reachable(false);
+    assert_eq!(settled(&dev, &picked, &[]), ["photo.jpg"]);
+    world.store.set_reachable(true);
+    assert!(settled(&dev, &picked, &[]).is_empty());
+}
+
+#[test]
+fn a_server_that_does_not_answer_is_asked_once_for_all_copies() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    write(dev.picks.path(), "kept.txt", b"1234");
+    upload(&dev, &picked, &[source(&dev, "kept.txt")]);
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        write(dev.picks.path(), &format!("Caches/{name}"), b"1234");
+    }
+    let asked = |settle: &dyn Fn() -> usize| {
+        let before = world.store.grant_requests().len();
+        (settle(), world.store.grant_requests().len() - before)
+    };
+    let settle = || settled(&dev, &picked, &[]).len();
+    world.store.set_reachable(false);
+    assert_eq!(asked(&settle), (3, 1));
+    // A refusal is an answer, of this copy alone.
+    world.store.set_reachable(true);
+    world.store.refuse_grant("*", 403, "files.download_refused");
+    assert_eq!(asked(&settle), (3, 3));
+    dev.replica.set_online(false);
+    assert_eq!(asked(&settle), (3, 0));
+}
+
+#[test]
+fn a_waiting_put_that_spells_the_name_another_way_keeps_its_copy() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    write(dev.picks.path(), "kept.txt", b"same");
+    upload(&dev, &picked, &[source(&dev, "kept.txt")]);
+    // An older keeper sent it from where the system put it, by the name the chooser said.
+    let inbox = dev.picks.path().join("tmp/dev.example-Inbox");
+    write(&inbox, "Z\u{f3}\u{142}.txt", b"same");
+    let said = inbox.join("Z\u{f3}\u{142}.txt").display().to_string();
+    world.store.set_reachable(false);
+    let run = upload(&dev, &picked, std::slice::from_ref(&said));
+    assert_eq!(run.waiting, 1);
+    world.store.set_reachable(true);
+    fs::rename(said, inbox.join("Zo\u{301}\u{142}.txt")).expect("rename");
+    assert_eq!(settled(&dev, &picked, &[]), ["Zo\u{301}\u{142}.txt"]);
+}
+
+#[test]
+fn a_copy_stays_while_a_queue_of_another_domain_names_it_or_cannot_be_read() {
+    let world = World::new();
+    let dev = device(&world);
+    let other = device(&world);
+    let picked = phone_picks(&dev);
+    let copy = pick(&dev, &picked, "a.txt", b"same");
+    let sources = std::slice::from_ref(&copy);
+    let send = |dev: &Device| {
+        let plan = dev.files.upload_plan(OPEN, DRIVE, "Docs", sources);
+        dev.files
+            .upload_run(plan.expect("plan"), Collide::Skip, &mut |_| {}, &|| false)
+            .expect("run")
+    };
+    // It waits in a domain this device does not have open now.
+    other.replica.set_online(false);
+    world.store.set_reachable(false);
+    assert_eq!(send(&other).waiting, 1);
+    world.store.set_reachable(true);
+    let sent = send(&dev);
+    assert_eq!(sent.sent, 1);
+    dev.replica.pull();
+
+    let states = [&dev, &other].map(|dev| dev.state.path().to_path_buf());
+    let queue = Layout::under(&states[1]).queue_file;
+    let waits = fs::read(&queue).expect("the queue");
+    for bytes in [&waits[..], b"not a queue"] {
+        fs::write(&queue, bytes).expect("write");
+        let told = dev.files.let_go_sent(&picked, sources, &sent, &states);
+        assert!(told.iter().all(|copy| !copy.waits), "no put of this domain");
+        assert_eq!(settled(&dev, &picked, &states), ["a.txt"]);
+    }
+    fs::write(&queue, b"[]").expect("write");
+    let _ = dev.files.let_go_sent(&picked, sources, &sent, &states);
+    assert!(!Path::new(&copy).exists());
+    write(dev.picks.path(), "Caches/photo.jpg", b"same");
+    assert!(settled(&dev, &picked, &states).is_empty());
+}
+
+#[test]
+fn a_put_that_begins_to_wait_while_the_drives_are_asked_keeps_its_copy() {
+    let world = World::new();
+    let other = device(&world);
+    let picked = phone_picks(&other);
+    let copy = pick(&other, &picked, "a.txt", b"same");
+    world.store.set_reachable(false);
+    assert_eq!(upload(&other, &picked, &[copy]).waiting, 1);
+    world.store.set_reachable(true);
+    // Its put is not in the queue when that is first read, and is once a drive was asked.
+    let states = [other.state.path().to_path_buf()];
+    let queue = Layout::under(&states[0]).queue_file;
+    let waits = fs::read(&queue).expect("the queue");
+    fs::write(&queue, b"[]").expect("write");
+    let late = queue.clone();
+    let then: Box<dyn FnOnce() + Send> = Box::new(move || fs::write(late, waits).expect("write"));
+    let dev = device_over(&world, |replica| Source {
+        database: DOMAIN.to_owned(),
+        replica: Arc::new(Racing {
+            inner: Arc::clone(replica),
+            watched: DOMAIN.to_owned(),
+            then: std::sync::Mutex::new(Some(then)),
+            sent: std::sync::Mutex::new(Vec::new()),
+        }),
+        actor: "ana".to_owned(),
+        client: "ana.1".to_owned(),
+    });
+    write(dev.picks.path(), "mine.txt", b"same");
+    upload(&dev, &picked, &[source(&dev, "mine.txt")]);
+
+    assert_eq!(settled(&dev, &picked, &states), ["a.txt"]);
+    assert_ne!(fs::read(&queue).expect("the queue"), b"[]", "it began then");
+    fs::write(&queue, b"[]").expect("write");
+    assert!(settled(&dev, &picked, &states).is_empty());
+}
+
+#[test]
+fn an_old_copy_goes_only_when_a_live_file_has_its_very_content() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    let upload_own = |name: &str, bytes: &[u8]| {
+        write(dev.picks.path(), name, bytes);
+        upload(&dev, &picked, &[source(&dev, name)]);
+    };
+    upload_own("kept.txt", b"1234");
+    upload_own("deleted.txt", b"5678");
+    dev.files
+        .delete_entry(OPEN, DRIVE, "Docs/deleted.txt")
+        .expect("delete");
+    dev.replica.pull();
+
+    // What an older keeper left, each of one length.
+    let inbox = "tmp/dev.example-Inbox";
+    write(dev.picks.path(), &format!("{inbox}/renamed.txt"), b"1234");
+    write(dev.picks.path(), "Caches/photo.jpg", b"1234");
+    write(dev.picks.path(), &format!("{inbox}/other.txt"), b"4321");
+    write(dev.picks.path(), &format!("{inbox}/gone.txt"), b"5678");
+    assert_eq!(settled(&dev, &picked, &[]), ["gone.txt", "other.txt"]);
+    assert!(dev.picks.path().join("kept.txt").exists());
 }
 
 #[test]
@@ -707,8 +988,9 @@ fn a_drive_with_a_put_waiting_to_be_sent_into_it_is_not_offered_for_delete_and_n
 }
 
 /// A replica that, the first time this device reads the live children of
-/// the folder `watched`, lets `then` run once the read is answered — a pull
-/// landing between two reads — and records each command it is asked to send.
+/// the folder `watched`, or the live files of one size of the domain `watched`,
+/// lets `then` run once the read is answered — a pull landing between two
+/// reads — and records each command it is asked to send.
 struct Racing {
     inner: Arc<FilesReplica>,
     watched: String,
@@ -726,9 +1008,11 @@ impl Replica for Racing {
         params: &[serde_json::Value],
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, ReplicaError> {
         let rows = self.inner.query(sql, params)?;
-        let children = sql.contains("lifecycle = 'live' ORDER BY name_fold, id")
+        let read = sql.contains("lifecycle = 'live' ORDER BY name_fold, id")
+            || sql.contains("AND size = ? AND lifecycle = 'live'");
+        let watched = read
             && params.first().and_then(serde_json::Value::as_str) == Some(self.watched.as_str());
-        if children {
+        if watched {
             let then = self
                 .then
                 .lock()

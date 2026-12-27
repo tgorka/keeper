@@ -26,7 +26,7 @@ import {
   notHere,
   type SoFar,
 } from "./atlas";
-import { type CypherVocabulary, NOT_ASKED_HERE } from "./cypher/contract";
+import { type CypherTitle, type CypherVocabulary, NOT_ASKED_HERE } from "./cypher/contract";
 import type { SearchQuestion } from "./search-question";
 import type { AnswerCell, AnswerPage, AnswerPart, Asked, Question } from "./use-search";
 
@@ -400,6 +400,97 @@ function pageOf(
 /** The four the bar offers first (EXPERIENCE.md › States of the bar), of those the drives have. */
 const FIRST_ASKED = ["linked-from", "fullest-folders", "tagged", "connected"];
 const MOST_ASKED = 4;
+
+/** Names that say `text`; with `collection`, of folders alone or of files alone. */
+const MOST_TITLES = 10;
+const TITLES_PAGE = 100;
+const MAX_TITLE_ASKED = 512;
+
+export async function cypherTitles(
+  atlas: Atlas,
+  where: AskedWhere,
+  text: string,
+  collection?: boolean,
+): Promise<CypherTitle[]> {
+  const kind = collection === undefined ? null : collection ? "Collection" : "Resource";
+  const { hidden, drives, under } = where;
+  const placed =
+    text.trim() === ""
+      ? // Nothing said yet: what changed last.
+        (
+          await atlas.search({
+            priorities: ["high", "normal", "low"],
+            ...(kind === null ? {} : { kind }),
+            sort: "date",
+            limit: MOST_TITLES,
+            hidden:
+              drives === null
+                ? hidden
+                : atlas.drives.map(driveKey).filter((one) => !drives.includes(one)),
+            ...(under === null ? {} : { collection: under.id, direct: false }),
+          })
+        ).hits
+      : (
+          await atlas.searchAll({
+            text: text.trim().slice(0, MAX_TITLE_ASKED),
+            mode: "words",
+            drives,
+            hidden,
+            under,
+            kind,
+            priorities: [],
+            tags: [],
+            properties: [],
+            limit: TITLES_PAGE,
+          })
+        ).hits.flatMap((hit) =>
+          hit.placed !== null && hit.reasons.includes("name") ? [hit.placed] : [],
+        );
+  return placed.slice(0, MOST_TITLES).map(({ node, path }) => ({
+    title: node.title,
+    where:
+      path
+        .slice(1)
+        .map((one) => one.title)
+        .join(" › ") ||
+      (path[0]?.title ?? ""),
+    collection: node.kind === "Collection",
+  }));
+}
+
+const logHelp = logFailure("journey.cypherHelp");
+const NO_WORDS: CypherVocabulary = {
+  kinds: [],
+  relations: [],
+  joins: [],
+  properties: [],
+  tags: [],
+  functions: [],
+};
+
+/** Load Cypher vocabulary and starter questions for `where`. */
+export async function loadCypherHelp(
+  atlas: Atlas,
+  where: AskedWhere,
+  onVocabulary: (vocabulary: CypherVocabulary) => void,
+  onQuestions: (questions: readonly Question[]) => void,
+): Promise<void> {
+  let names = NO_WORDS;
+  if (atlas.queries) {
+    try {
+      names = await vocabulary(atlas, where);
+    } catch (error: unknown) {
+      logHelp(error);
+    }
+  }
+  onVocabulary(names);
+  try {
+    onQuestions(await questionsOf(names));
+  } catch (error: unknown) {
+    logHelp(error);
+    onQuestions([]);
+  }
+}
 
 /** The panel's questions that these names can ask. */
 export async function questionsOf(vocabulary: CypherVocabulary): Promise<Question[]> {
