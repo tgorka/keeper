@@ -6,6 +6,7 @@
  */
 import { useSyncExternalStore } from "react";
 import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
+import { keepNow } from "@/lib/keep-now";
 
 /** Whose the setting is while nobody has an account here. */
 export const NO_ACCOUNT = "device";
@@ -28,10 +29,11 @@ export function keptChoices(account: string): Record<string, unknown> {
   }
 }
 
-/** Remembers `choices` beside what is kept already. */
+/** Remembers `choices` beside what is kept already, also when keeper is ended right after. */
 export function keepChoices(account: string, choices: Record<string, unknown>): void {
   const value = encodeURIComponent(JSON.stringify({ ...keptChoices(account), ...choices }));
   writeCookie(`${cookieName(account)}=${value}; path=/; max-age=${YEAR}; samesite=lax`);
+  keepNow();
 }
 
 const known = new Map<string, boolean>();

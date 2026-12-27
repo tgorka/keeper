@@ -3,15 +3,17 @@ import { type Ref, useImperativeHandle, useRef } from "react";
 import type { PageSurfaceProps, SurfaceHandle } from "@/lib/keeperbook/tools";
 
 export const surfaceCalls: { name: string; args: readonly unknown[] }[] = [];
-export const surface: { props: PageSurfaceProps | null; gesture: boolean } = {
+export const surface: { props: PageSurfaceProps | null; gesture: boolean; pen: boolean } = {
   props: null,
   gesture: false,
+  pen: false,
 };
 
 export function resetSurface(): void {
   surfaceCalls.length = 0;
   surface.props = null;
   surface.gesture = false;
+  surface.pen = false;
 }
 
 export const callsOf = (name: string) =>
@@ -48,6 +50,7 @@ export function PageSurface(props: PageSurfaceProps & { readonly ref?: Ref<Surfa
         surface.gesture = false;
         return was;
       },
+      penIsDown: () => surface.pen,
       toPage: (x, y) => ({ x, y }),
     };
   }, []);

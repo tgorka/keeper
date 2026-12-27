@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   isPageText,
+  looseTokens,
   newElementId,
   newPageText,
   pageWords,
@@ -10,7 +11,7 @@ import {
   writeElement,
 } from "./format";
 import { createPageModel } from "./page-model";
-import { growsWithLength } from "./page-model-harness";
+import { randomFrom } from "./page-model-harness";
 import { TEMPLATE_IDS } from "./templates";
 import type { ImageElement, StrokeElement, TextElement } from "./types";
 
@@ -214,21 +215,57 @@ describe("reading what a merge left", () => {
     expect(unreadLines(newPageText({ title: "x" }))).toBe(0);
   });
 
-  it.each([
-    'a" class="s ',
-    '<svg id="a" class="s"',
-    "<svg id=",
-    '<div id="a" class="t">',
-    '<section id="a">\n',
-    "<section ",
-    " a",
-    "a",
-    '<div id="a" class="t">x</div>\n',
-    '" class="t',
-    "</section>",
-  ])("takes no longer than its length for a hostile file of %j", (part) => {
-    for (const lead of ["", "<svg id=x", '<div id="a" class="t">'])
-      growsWithLength(parsePage, part, lead);
+  it("finds attributes without their tag as one plain expression would, whatever blanks there are", () => {
+    // Slow for many blanks, and so only the measure here.
+    const plain =
+      /\s*(?:class="[a-z0-9 -]*"|data-r="\d*"|id="[\w.-]*"|style="(?:(?:left|top|width|height):-?[\d.]*px;?)*")/g;
+    const random = randomFrom(12);
+    const pieces = [
+      " ",
+      "  ",
+      "\t",
+      "\u00a0",
+      "\n",
+      "x",
+      "milk",
+      '"',
+      "=",
+      "class=",
+      'class="t"',
+      'id="a"',
+    ];
+    pieces.push(
+      'id="',
+      'data-r="3"',
+      'style="left:8px;top:3px"',
+      'style="left:',
+      ' class="t blue"',
+    );
+    for (let i = 0; i < 4_000; i += 1) {
+      const text = Array.from(
+        { length: 1 + Math.floor(random() * 14) },
+        () => pieces[Math.floor(random() * pieces.length)],
+      ).join("");
+      const tokens: string[] = [];
+      let at = 0;
+      for (const m of text.matchAll(plain)) {
+        tokens.push(...text.slice(at, m.index), m[0]);
+        at = m.index + m[0].length;
+      }
+      expect(looseTokens(text), JSON.stringify(text)).toEqual([...tokens, ...text.slice(at)]);
+    }
+  });
+
+  it("still finds a stroke and a box behind many that have no end", () => {
+    const torn = "<svg class=s id=torn>".repeat(200);
+    const whole = writeElement(stroke).trimEnd() + writeElement(text).trimEnd();
+    expect(ids(page(`${torn}${whole}\n`))).toEqual([text.id, stroke.id]);
+  });
+
+  it("tells it when a line has too many beginnings without an end to look for more", () => {
+    const torn = "<svg class=s id=torn>".repeat(400);
+    // Attributes alone are nobody's work and would not be told.
+    expect(unreadLines(`${torn}<div class=t id=far> class="t"${" ".repeat(2_500)}\n`)).toBe(1);
   });
 
   it("never fails, whatever is cut out of a page", () => {

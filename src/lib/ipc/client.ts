@@ -8379,6 +8379,22 @@ export async function wetInk(step: WetInkStepVm): Promise<WetInkStateVm> {
   return await invoke<WetInkStateVm>("wet_ink", { step });
 }
 
+/**
+ * Writes what the page keeps in cookies to the disk now; does nothing but on Android. Ask it through `keepNow` in
+ * `@/lib/keep-now`.
+ */
+export async function choicesKeep(): Promise<void> {
+  await invoke<void>("choices_keep");
+}
+
+/**
+ * Says whether the ground is dark under Android's clock (`top`) and under its bar at the foot (`bottom`), so that what it draws
+ * there can be read; does nothing but on Android. `@/lib/system-bars` asks it.
+ */
+export async function systemBars(top: boolean, bottom: boolean): Promise<void> {
+  await invoke<void>("system_bars", { top, bottom });
+}
+
 /** The event the shell sends when the wet ink layer went or came back. Must match `STATE_EVENT` in `wet_ink_ipc.rs`. */
 export const WET_INK_STATE_EVENT = "wet-ink://state";
 

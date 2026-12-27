@@ -127,10 +127,12 @@ export function mount(
     clipboard?: PageClipboard;
     children?: React.ReactNode;
     front?: React.ReactNode;
+    /** How long the page has been open when the test begins: by itself long enough for a dot to be meant. */
+    openFor?: number;
   } = {},
 ) {
   const ref = createRef<SurfaceHandle>();
-  const { native, clipboard, writable = true, ...props } = more;
+  const { native, clipboard, writable = true, openFor = 600, ...props } = more;
   const ui = (now: Partial<ToolState>, extra: Again = {}) => {
     const { clipboard: pages = clipboard, ...others } = extra;
     return (
@@ -151,7 +153,7 @@ export function mount(
   const view = render(ui(tools));
   node = view.getByRole("region", { name: "Writing area" });
   handle = ref.current as SurfaceHandle;
-  wait(400);
+  wait(openFor);
   return {
     ...view,
     with: (now: Partial<ToolState>, extra: Again = {}) => view.rerender(ui(now, extra)),
