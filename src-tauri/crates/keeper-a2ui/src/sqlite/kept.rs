@@ -816,8 +816,7 @@ fn strip_live_typed_secrets(
         } else {
             let ordered = crate::store::keys_in_order(map);
             let json = serde_json::to_string(&ordered).map_err(storage)?;
-            let (stored_json, stored_bytes) = if crate::validate::typed_map(&ordered).is_ok()
-                && u64::try_from(json.len()).unwrap_or(u64::MAX) <= LIMITS.typed_max_bytes
+            let (stored_json, stored_bytes) = if crate::validate::typed_map_stored(&ordered).is_ok()
             {
                 let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
                 (json, bytes)
@@ -911,9 +910,8 @@ fn strip_kept_typed_secrets(
                 } else {
                     let ordered = crate::store::keys_in_order(map);
                     let json = serde_json::to_string(&ordered).map_err(storage)?;
-                    let (stored_json, stored_bytes) = if crate::validate::typed_map(&ordered)
+                    let (stored_json, stored_bytes) = if crate::validate::typed_map_stored(&ordered)
                         .is_ok()
-                        && u64::try_from(json.len()).unwrap_or(u64::MAX) <= LIMITS.typed_max_bytes
                     {
                         let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
                         (json, bytes)
@@ -1415,12 +1413,14 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
     let mut corrupt_typed_seqs: BTreeSet<i64> = BTreeSet::new();
     {
         let mut stmt = tx
-            .prepare("SELECT kept_seq, length(CAST(typed AS BLOB)), typed FROM kept_typed")
+            .prepare(
+                "SELECT kept_seq, length(CAST(typed AS BLOB)), typed, owner_server, owner_person \
+                 FROM kept_typed",
+            )
             .map_err(storage)?;
         let mut rows = stmt.query([]).map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
             if let Ok(kept_seq) = row.get::<_, i64>(0) {
-                has_typed_seqs.insert(kept_seq);
                 let len = row
                     .get::<_, Option<i64>>(1)
                     .ok()
@@ -1429,11 +1429,15 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                     .unwrap_or(0);
                 let total = typed_bytes.entry(kept_seq).or_insert(0);
                 *total = total.saturating_add(len);
-                let intact = matches!(
-                    text_column(row, 2),
-                    TextColumn::Text(ref text) if crate::store::parse_kept_typed(text).is_some()
-                );
-                if !intact {
+                let owner_ok = readable(row, 3).is_some() && readable(row, 4).is_some();
+                let intact = owner_ok
+                    && matches!(
+                        text_column(row, 2),
+                        TextColumn::Text(ref text) if crate::store::parse_kept_typed(text).is_some()
+                    );
+                if intact {
+                    has_typed_seqs.insert(kept_seq);
+                } else {
                     corrupt_typed_seqs.insert(kept_seq);
                 }
             }
@@ -1909,6 +1913,28 @@ pub(super) fn remove_of(
     }
     owe_a_wipe(tx, BY_THE_PERSON)?;
     Ok(deleted_kept)
+}
+
+/// Refuse `Change::RemoveLeft` with [`PortError::OtherOwnerTyped`] when any
+/// live `typed` row on `surface_id` belongs to another account (including
+/// malformed `NULL`-owner rows, using null-safe `IS NOT`).
+pub(super) fn ensure_left_removable(
+    tx: &Transaction<'_>,
+    surface_id: &str,
+    owner: &TypedOwner,
+) -> Result<(), PortError> {
+    let has_other_owner: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM typed WHERE surface_id = ?1 \
+             AND (owner_server IS NOT ?2 OR owner_person IS NOT ?3))",
+            params![surface_id, owner.server, owner.person],
+            |r| r.get(0),
+        )
+        .map_err(storage)?;
+    if has_other_owner {
+        return Err(PortError::OtherOwnerTyped);
+    }
+    Ok(())
 }
 
 /// A surface that was left where it lay went at the person's word.

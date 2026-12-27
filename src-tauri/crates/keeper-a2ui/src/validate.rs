@@ -738,10 +738,44 @@ fn minimal_pointer_entries(segs: &[String], value: &Value) -> Option<Vec<(String
     best.map(|(_, entries)| entries)
 }
 
+/// Count every `Value::Null` slot nested inside any `Value::Array` under `value`.
+pub(crate) fn count_array_nulls(value: &Value) -> u64 {
+    match value {
+        Value::Array(items) => items.iter().fold(0_u64, |acc, item| {
+            let here = u64::from(item.is_null());
+            acc.saturating_add(here)
+                .saturating_add(count_array_nulls(item))
+        }),
+        Value::Object(map) => map
+            .values()
+            .fold(0_u64, |acc, val| acc.saturating_add(count_array_nulls(val))),
+        _ => 0,
+    }
+}
+
+/// Effective byte weight of a stored or post-strip typed map: replacing any
+/// JSON array element (length >= 1) with `null` (4 bytes) increases raw JSON
+/// length by at most 3 bytes per array `null`, so `effective_typed_bytes` never
+/// exceeds the original caller-submitted byte count.
+pub(crate) fn effective_typed_bytes(raw_bytes: u64, typed: &Map<String, Value>) -> u64 {
+    let array_nulls = typed
+        .values()
+        .fold(0_u64, |acc, val| acc.saturating_add(count_array_nulls(val)));
+    raw_bytes.saturating_sub(array_nulls.saturating_mul(3))
+}
+
 /// Compact sparse `null`-padded array entries into smaller child pointer
 /// entries when `null` placeholder substitution pushed `typed` past
-/// `a2uiTypedMaxBytes`.
+/// `a2uiTypedMaxBytes`, while guaranteeing compaction never violates
+/// `effective_typed_bytes <= a2uiTypedMaxBytes`.
 fn compact_stripped_typed(typed: &mut Map<String, Value>) {
+    let Ok(initial_bytes) = serde_json::to_vec(typed) else {
+        return;
+    };
+    let mut cur_raw = u64::try_from(initial_bytes.len()).unwrap_or(u64::MAX);
+    let mut cur_nulls = typed
+        .values()
+        .fold(0_u64, |acc, val| acc.saturating_add(count_array_nulls(val)));
     let keys: Vec<String> = typed.keys().cloned().collect();
     for key in keys {
         let Some(val) = typed.get(&key) else {
@@ -768,6 +802,18 @@ fn compact_stripped_typed(typed: &mut Map<String, Value>) {
         if new_len >= current_len {
             continue;
         }
+        let old_nulls = count_array_nulls(val);
+        let new_nulls = replacement.iter().fold(0_u64, |acc, (_, v)| {
+            acc.saturating_add(count_array_nulls(v))
+        });
+        let delta_raw = u64::try_from(current_len - new_len).unwrap_or(u64::MAX);
+        let next_raw = cur_raw.saturating_sub(delta_raw);
+        let next_nulls = cur_nulls
+            .saturating_sub(old_nulls)
+            .saturating_add(new_nulls);
+        if next_raw.saturating_sub(next_nulls.saturating_mul(3)) > LIMITS.typed_max_bytes {
+            continue;
+        }
         let mut unique = BTreeSet::new();
         let safe = replacement.iter().all(|(new_key, _)| {
             unique.insert(new_key.as_str())
@@ -781,45 +827,17 @@ fn compact_stripped_typed(typed: &mut Map<String, Value>) {
         for (new_key, new_val) in replacement {
             typed.insert(new_key, new_val);
         }
-    }
-}
-
-/// Replace `Value::Null` placeholders created at secret array slots with `""`
-/// (2 bytes instead of `null`'s 4 bytes) as a last-resort size-preserving
-/// fallback when a multi-element array would otherwise exceed
-/// `a2uiTypedMaxBytes`.
-fn replace_secret_array_nulls_with_empty_string(value: &mut Value, rest: &[String]) {
-    let Some((head, tail)) = rest.split_first() else {
-        return;
-    };
-    match value {
-        Value::Object(map) => {
-            if let Some(child) = map.get_mut(head) {
-                replace_secret_array_nulls_with_empty_string(child, tail);
-            }
-        }
-        Value::Array(items) => {
-            let Some(index) = parse_array_index(head) else {
-                return;
-            };
-            let Some(item) = items.get_mut(index) else {
-                return;
-            };
-            if item.is_null() {
-                *item = Value::String(String::new());
-            } else if !tail.is_empty() {
-                replace_secret_array_nulls_with_empty_string(item, tail);
-            }
-        }
-        _ => {}
+        cur_raw = next_raw;
+        cur_nulls = next_nulls;
     }
 }
 
 /// Strip every entry (exact path, root `/draft`, descendant path, or nested
 /// object/array descendant under an ancestor pointer) matching `secret_paths`
-/// from `typed`. Compacts sparse `null`-padded arrays into child pointers (and
-/// falls back to `""` placeholders on remaining secret array slots) when
-/// `null` placeholder substitution would otherwise exceed `a2uiTypedMaxBytes`.
+/// from `typed`. Interior secret array slots cleanly remain `null` (trailing
+/// `null`s are popped), and sparse `null`-padded arrays are compacted into
+/// child pointers whenever doing so shrinks raw bytes without violating
+/// `effective_typed_bytes <= a2uiTypedMaxBytes`.
 pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &BTreeSet<String>) {
     if secret_paths.is_empty() || typed.is_empty() {
         return;
@@ -860,18 +878,6 @@ pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &
         };
         if is_oversized(typed) {
             compact_stripped_typed(typed);
-        }
-        if is_oversized(typed) {
-            for (key, value) in typed.iter_mut() {
-                let Ok(key_segs) = segments(key) else {
-                    continue;
-                };
-                for sec in &secrets {
-                    if key_segs.len() < sec.len() && sec[..key_segs.len()] == key_segs[..] {
-                        replace_secret_array_nulls_with_empty_string(value, &sec[key_segs.len()..]);
-                    }
-                }
-            }
         }
     }
 }
@@ -934,10 +940,7 @@ fn typed_value(value: &Value, top_level: bool) -> Result<(), A2uiError> {
     }
 }
 
-/// Validate a panel's unsent typed map against `/draft/` pointers, forbidden
-/// segments, string length, nesting depth, lossless non-null values, and
-/// `a2uiTypedMaxBytes`. Never quotes typed text in error messages (AD-18).
-pub(crate) fn typed_map(typed: &Map<String, Value>) -> Result<(), A2uiError> {
+fn typed_map_structure(typed: &Map<String, Value>) -> Result<u64, A2uiError> {
     json_depth(typed, 0)?;
     scan_map(typed, false)?;
     for (key, value) in typed {
@@ -945,7 +948,32 @@ pub(crate) fn typed_map(typed: &Map<String, Value>) -> Result<(), A2uiError> {
         typed_value(value, true)?;
     }
     let bytes = serde_json::to_vec(typed).map_err(|e| A2uiError::internal(e.to_string()))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMITS.typed_max_bytes {
+    Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+}
+
+/// Validate a caller-submitted unsent typed map (BEFORE secret stripping)
+/// against `/draft/` pointers, forbidden segments, string length, nesting
+/// depth, lossless non-null values, and strict `raw_bytes <= a2uiTypedMaxBytes`.
+/// Never quotes typed text in error messages (AD-18).
+pub(crate) fn typed_map(typed: &Map<String, Value>) -> Result<(), A2uiError> {
+    let raw_bytes = typed_map_structure(typed)?;
+    if raw_bytes > LIMITS.typed_max_bytes {
+        return Err(refuse(
+            reason::TYPED_BYTES,
+            "unsent typed text is larger than a2uiTypedMaxBytes",
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a stored or post-strip unsent typed map: enforces all structural,
+/// depth, pointer, and lossless checks, `effective_typed_bytes <= a2uiTypedMaxBytes`
+/// (accounting for interior `null` placeholders left by secret-slot stripping in
+/// arrays), and a hard raw cap of `2 * a2uiTypedMaxBytes`.
+pub(crate) fn typed_map_stored(typed: &Map<String, Value>) -> Result<(), A2uiError> {
+    let raw_bytes = typed_map_structure(typed)?;
+    let max_raw = LIMITS.typed_max_bytes.saturating_mul(2);
+    if raw_bytes > max_raw || effective_typed_bytes(raw_bytes, typed) > LIMITS.typed_max_bytes {
         return Err(refuse(
             reason::TYPED_BYTES,
             "unsent typed text is larger than a2uiTypedMaxBytes",

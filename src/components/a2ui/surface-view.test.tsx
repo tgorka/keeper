@@ -1368,5 +1368,142 @@ describe("a rendered A2UI surface over the mirror", () => {
       unmount();
       mirror.dispose();
     }
+
+    // 6. Idle mounted sibling hides A's text when B's turn arrives on another surface (R707),
+    //    and a turnless gap with failed state_get blanks a confirmed A draft (R701).
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "idle_sibling_view";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "alpha-only" });
+      fake.agent.upsert("other_live", { components: form });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      expect(screen.getByLabelText("First")).toHaveValue("alpha-only");
+      await act(async () => {
+        fake.setOwner("beta");
+        fake.seedTyped(surfaceId, { "/draft/a": "beta-saved" });
+        fake.agent.patch("other_live", [{ path: "/state/n", value: 1 }]);
+        await flushTick();
+      });
+      expect(screen.getByLabelText("First")).toHaveValue("beta-saved");
+      unmount();
+      mirror.dispose();
+    }
+
+    // 7. Identical text typed independently by B after blanking A's unconfirmed input survives B's
+    //    opening read and persists (R721).
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "same_answer_view";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      let releaseA!: () => void;
+      let releaseB!: () => void;
+      const gateA = new Promise<void>((resolve) => {
+        releaseA = resolve;
+      });
+      const gateB = new Promise<void>((resolve) => {
+        releaseB = resolve;
+      });
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            const answer = await fake.transport.call(op, input);
+            if (n === 1) await gateA;
+            if (n === 2) await gateB;
+            return answer;
+          },
+        },
+        { report: vi.fn() },
+      );
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("First", "yes");
+      await act(async () => {
+        fake.setOwner("beta");
+        fake.agent.patch(surfaceId, [{ path: "/state/item", value: 1 }]);
+        await flushTick();
+      });
+      expect(screen.getByLabelText("First")).toHaveValue("");
+      await type("First", "yes");
+      expect(screen.getByLabelText("First")).toHaveValue("yes");
+      await act(async () => {
+        releaseB();
+        await flushTick();
+        releaseA();
+        await flushTick();
+      });
+      expect(await mirror.flushTyped(surfaceId)).toBe(true);
+      expect(mirror.draft(surfaceId)).toEqual({ a: "yes" });
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/a": "yes" });
+      unmount();
+      mirror.dispose();
+    }
+
+    // 8. Rebinding from mixed `/draft/0` + `/draft/name` to numeric-only `/draft/0` + `/draft/1`
+    //    (both populated and emptied) normalizes the root to an Array on root-bound actions (R718, R729).
+    for (const clearBeforeRebind of [false, true]) {
+      const mixedRoot = [
+        { id: "root", component: "Column", children: ["first", "second", "send"] },
+        { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/0" } },
+        {
+          id: "second",
+          component: "TextField",
+          label: "Second",
+          value: { "@path": "/draft/name" },
+        },
+        {
+          id: "send",
+          component: "Button",
+          label: "Send",
+          action: { event: { name: "send", context: { data: { "@path": "/draft" } } } },
+        },
+      ];
+      const numericOnly = [
+        { id: "root", component: "Column", children: ["first", "second", "send"] },
+        { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/0" } },
+        { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/1" } },
+        {
+          id: "send",
+          component: "Button",
+          label: "Send",
+          action: { event: { name: "send", context: { data: { "@path": "/draft" } } } },
+        },
+      ];
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = clearBeforeRebind ? "rebind_empty_numeric" : "rebind_numeric_root";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: mixedRoot });
+      fake.seedTyped(surfaceId, { "/draft/0": "old" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      if (clearBeforeRebind) {
+        await type("First", "");
+      }
+      await act(async () => {
+        fake.agent.upsert(surfaceId, { components: numericOnly });
+        await flushTick();
+      });
+      await type(clearBeforeRebind ? "First" : "Second", "new");
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        await flushTick();
+      });
+      expect(fake.actions[0]?.context).toEqual({
+        data: clearBeforeRebind ? ["new"] : ["old", "new"],
+      });
+      unmount();
+      mirror.dispose();
+    }
   });
 });

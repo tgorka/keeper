@@ -5,13 +5,19 @@
  * Once keeper ends for certain, the texts of files nobody saved are handed over beside it. None of the two
  * waits for the other: a note that is slow keeps no text from the disk.
  */
-import { draftsWritten, writeAllNow } from "@/lib/draft-writes";
+import {
+  beginWriteAllDrain,
+  draftsWritten,
+  hasPendingRegisteredWrites,
+  writeAllNow,
+} from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { windowEndFollow, windowEndKeep, windowEndSaid } from "@/lib/ipc/client";
 import type { EndingVm } from "@/lib/ipc/gen/EndingVm";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 
 const AGAIN_MS = 5_000;
+const MAX_SHUTDOWN_REDRAINS = 64;
 
 /** What others wrote in a live file is in the file's own document. */
 const unsaved = () =>
@@ -29,6 +35,7 @@ const unsaved = () =>
     }));
 
 async function heard({ page, token, keep }: EndingVm) {
+  const finalize = beginWriteAllDrain();
   const [written] = await Promise.allSettled([
     writeAllNow().then(async (confirmed) => {
       await draftsWritten();
@@ -37,6 +44,16 @@ async function heard({ page, token, keep }: EndingVm) {
     keep ? windowEndKeep(page, token, unsaved()) : null,
   ]);
   if (written.status !== "fulfilled" || !written.value) {
+    return;
+  }
+  for (let round = 0; round < MAX_SHUTDOWN_REDRAINS && hasPendingRegisteredWrites(); round += 1) {
+    const confirmed = await writeAllNow();
+    await draftsWritten();
+    if (!confirmed) {
+      return;
+    }
+  }
+  if (!finalize()) {
     return;
   }
   await windowEndSaid(page, token);

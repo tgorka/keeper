@@ -413,8 +413,13 @@ pub enum Change {
     /// to another account's typing.
     RemoveKeptOf { panel_id: String, owner: TypedOwner },
     /// The person removes a surface the store left where it lies
-    /// ([`StateBackend::set_aside`]), from this device only.
-    RemoveLeft { surface_id: String },
+    /// ([`StateBackend::set_aside`]), from this device only. Fails with
+    /// [`PortError::OtherOwnerTyped`] if another account holds live `typed`
+    /// text on it.
+    RemoveLeft {
+        surface_id: String,
+        owner: TypedOwner,
+    },
     /// Remove every kept state that is `a2uiKeptTtlMs` old at `now_ms`.
     ExpireKept { now_ms: u64 },
     /// Upsert one account's unsent typed text for a live surface on this device

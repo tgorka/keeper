@@ -25,6 +25,7 @@ import {
   JOURNEY_INSPECTOR_AGENT_SLOT,
 } from "./a2ui-slots";
 import type { A2uiTransport } from "./a2ui-transport";
+import { accountStore, NO_ACCOUNT } from "./account";
 import { panelsStore, resetPanelsStoreForTest } from "./panels";
 
 const X: PanelTargetVm = { kind: "a2ui", surfaceId: "surface_x" };
@@ -683,6 +684,54 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
       } finally {
         vi.useRealTimers();
       }
+    }
+  });
+
+  it("synchronously quarantines and revalidates idle surfaces when accountStore transitions accounts (R707)", async () => {
+    const form = [
+      { id: "root", component: "Column", children: ["first"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+    ];
+    accountStore.setState({
+      vm: {
+        ...NO_ACCOUNT,
+        configured: true,
+        id: "org-a",
+        issuerHost: "a.example.test",
+        state: "ready",
+        identity: { login: "alice", displayName: "Alice", email: null, roles: [] },
+        revision: 1,
+      },
+    });
+    try {
+      const base = createMemoryA2uiTransport();
+      base.setOwner("alpha");
+      base.agent.upsert("idle_panel", { components: form });
+      base.seedTyped("idle_panel", { "/draft/a": "alpha-secret" });
+      resetA2uiAppForTest(base.transport);
+      startA2uiSurfaces();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(a2uiApp().draft("idle_panel")).toEqual({ a: "alpha-secret" });
+
+      base.setOwner("beta");
+      base.seedTyped("idle_panel", { "/draft/a": "beta-saved" });
+      accountStore.getState().setVm({
+        ...NO_ACCOUNT,
+        configured: true,
+        id: "org-b",
+        issuerHost: "b.example.test",
+        state: "ready",
+        identity: { login: "bob", displayName: "Bob", email: null, roles: [] },
+        revision: 2,
+      });
+      // Synchronously hidden before revalidation settles.
+      expect(a2uiApp().draft("idle_panel")).toBeUndefined();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(a2uiApp().draft("idle_panel")).toEqual({ a: "beta-saved" });
+    } finally {
+      accountStore.setState({ vm: NO_ACCOUNT });
     }
   });
 });

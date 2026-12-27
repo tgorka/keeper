@@ -14,14 +14,70 @@ import * as core from "@/lib/ipc/client";
  */
 export const DraftsAtOnce = createContext(false);
 
+/** Optional hooks for registered shutdown writers that may accumulate new edits or discards while sibling writers settle. */
+export interface RegisteredDraftWriterOptions {
+  /** Whether this writer currently has new pending work to drain. */
+  hasPending?: () => boolean;
+  /**
+   * Called at the start of a shutdown drain; returns a finalizer invoked once all writers settle
+   * to confirm no intervening unconfirmed discard or pending work remains.
+   */
+  beginDrain?: () => () => boolean;
+}
+
+interface RegisteredWriter {
+  write: () => unknown;
+  options?: RegisteredDraftWriterOptions;
+}
+
 /** What writes the draft a composer still waits to write, by composer. */
-const waiting = new Set<() => unknown>();
+const waiting = new Set<RegisteredWriter>();
 
 /** `write` writes what its composer still waits to write, whenever {@link writeAllNow} asks, until the answer is called. */
-export function writesWhenAsked(write: () => unknown): () => void {
-  waiting.add(write);
+export function writesWhenAsked(
+  write: () => unknown,
+  options?: RegisteredDraftWriterOptions,
+): () => void {
+  const entry: RegisteredWriter = { write, options };
+  waiting.add(entry);
   return () => {
-    waiting.delete(write);
+    waiting.delete(entry);
+  };
+}
+
+/** Whether any registered shutdown writer reports new pending work still to drain. */
+export function hasPendingRegisteredWrites(): boolean {
+  for (const entry of waiting) {
+    if (entry.options?.hasPending?.() === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Capture shutdown-window tracking across every registered writer that supports it. Calling the
+ * returned finalizer returns `true` only when no unconfirmed discard occurred during the window
+ * and no registered writer still reports pending work.
+ */
+export function beginWriteAllDrain(): () => boolean {
+  const finalizers: (() => boolean)[] = [];
+  for (const entry of waiting) {
+    const fin = entry.options?.beginDrain?.();
+    if (fin !== undefined) {
+      finalizers.push(fin);
+    }
+  }
+  return () => {
+    if (hasPendingRegisteredWrites()) {
+      return false;
+    }
+    for (const fin of finalizers) {
+      if (!fin()) {
+        return false;
+      }
+    }
+    return true;
   };
 }
 
@@ -42,15 +98,7 @@ export function isDraftWriteUnconfirmedError(error: unknown): error is DraftWrit
   return error instanceof DraftWriteUnconfirmedError;
 }
 
-/**
- * Hand everything over that still waits: keeper quits. Settles once each that answers with a
- * promise is over. Resolves `false` when any registered writer explicitly signals an unconfirmed
- * write (returning `false` or rejecting with {@link DraftWriteUnconfirmedError}), so shutdown does
- * not acknowledge completion while unsaved text remains in memory only; generic rejections from
- * other writers still settle and return `true`.
- */
-export async function writeAllNow(): Promise<boolean> {
-  const results = await Promise.allSettled([...waiting].map((write) => write()));
+function resultsConfirmed(results: readonly PromiseSettledResult<unknown>[]): boolean {
   for (const result of results) {
     if (result.status === "fulfilled" && result.value === false) {
       return false;
@@ -60,6 +108,37 @@ export async function writeAllNow(): Promise<boolean> {
     }
   }
   return true;
+}
+
+/** Upper bound on post-settlement re-drain rounds to guarantee termination. */
+const MAX_DRAIN_ROUNDS = 64;
+
+/**
+ * Hand everything over that still waits: keeper quits. Settles once each that answers with a
+ * promise is over, re-draining any writers that accumulated new pending edits while sibling
+ * writers were settling. Resolves `false` when any registered writer explicitly signals an
+ * unconfirmed write (returning `false`, rejecting with {@link DraftWriteUnconfirmedError}, or
+ * reporting an intervening unconfirmed discard), so shutdown does not acknowledge completion while
+ * unsaved text remains in memory only; generic rejections from other writers still settle and
+ * return `true`.
+ */
+export async function writeAllNow(): Promise<boolean> {
+  const finalize = beginWriteAllDrain();
+  const initialResults = await Promise.allSettled([...waiting].map((entry) => entry.write()));
+  if (!resultsConfirmed(initialResults)) {
+    return false;
+  }
+  for (let round = 0; round < MAX_DRAIN_ROUNDS; round += 1) {
+    const pending = [...waiting].filter((entry) => entry.options?.hasPending?.() === true);
+    if (pending.length === 0) {
+      break;
+    }
+    const retryResults = await Promise.allSettled(pending.map((entry) => entry.write()));
+    if (!resultsConfirmed(retryResults)) {
+      return false;
+    }
+  }
+  return finalize();
 }
 
 type Write = () => Promise<void>;

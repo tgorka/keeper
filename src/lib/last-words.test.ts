@@ -343,3 +343,81 @@ it("withholds windowEndSaid when a stale successful write resolves after a newer
   stop();
   expect(windowEndSaid).not.toHaveBeenCalled();
 });
+
+it("withholds windowEndSaid when an initially clean sibling panel is edited and discarded during another panel's write (R708)", async () => {
+  const form = [
+    { id: "root", component: "Column", children: ["first"] },
+    { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+  ];
+  const base = createMemoryA2uiTransport();
+  base.setOwner("alpha");
+  base.agent.upsert("panel_one", { components: form });
+  base.agent.upsert("panel_two", { components: form });
+  let releaseKeep!: () => void;
+  const keepGate = new Promise<void>((resolve) => {
+    releaseKeep = resolve;
+  });
+  let keeps = 0;
+  resetA2uiAppForTest({
+    subscribe: base.transport.subscribe,
+    call: async (op, input) => {
+      const answer = await base.transport.call(op, input);
+      if (op === "a2ui.typed_keep" && ++keeps === 1) {
+        await keepGate;
+      }
+      return answer;
+    },
+  });
+  startA2uiSurfaces();
+  await settle();
+  const app = a2uiApp();
+  app.rememberDraft("panel_one", { a: "first" });
+
+  const stop = followEnd();
+  say({ page: 7, token: 24, keep: false });
+  await settle();
+  expect(base.peekTyped("panel_one", "alpha")).toEqual({ "/draft/a": "first" });
+
+  app.rememberDraft("panel_two", { a: "second" });
+  base.setOwner("beta");
+  base.agent.patch("panel_two", [{ path: "/state/n", value: 1 }]);
+  await settle();
+  releaseKeep();
+  await settle();
+  stop();
+
+  expect(base.peekTyped("panel_two", "alpha")).toBeNull();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+});
+
+it("drains late A2UI edits typed while another registered writer is pending before calling windowEndSaid (R725)", async () => {
+  const form = [
+    { id: "root", component: "Column", children: ["first"] },
+    { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+  ];
+  const base = createMemoryA2uiTransport();
+  base.setOwner("alpha");
+  base.agent.upsert("late_panel", { components: form });
+  resetA2uiAppForTest(base.transport);
+  startA2uiSurfaces();
+  await settle();
+
+  let releaseOther!: () => void;
+  const otherGate = new Promise<void>((resolve) => {
+    releaseOther = resolve;
+  });
+  const unregister = writesWhenAsked(() => otherGate);
+  const stop = followEnd();
+  try {
+    say({ page: 7, token: 25, keep: false });
+    await settle();
+    a2uiApp().rememberDraft("late_panel", { a: "late" });
+    releaseOther();
+    await settle();
+    expect(windowEndSaid).toHaveBeenCalledWith(7, 25);
+    expect(base.peekTyped("late_panel")).toEqual({ "/draft/a": "late" });
+  } finally {
+    stop();
+    unregister();
+  }
+});

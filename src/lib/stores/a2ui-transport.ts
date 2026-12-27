@@ -134,6 +134,12 @@ export interface A2uiSubscribeBatchMeta {
    * opening or an automatic reconnect after `fell_behind`), before that watch's opening boundary.
    */
   opening: boolean;
+  /**
+   * Monotonic identifier of the underlying watch stream's opening pass (when known), paired with
+   * the `openingId` passed to `onOpeningComplete` so aborted reconnects cannot leak stale surface
+   * ids into a later opening pass.
+   */
+  openingId?: number;
 }
 
 /** What the mirror needs from the store: one call, and one stream of batches. */
@@ -154,18 +160,24 @@ export interface A2uiTransport {
    * `onBatch` after the unsubscribe, however late it arrives. The mirror ignores such a batch too
    * (`createA2uiMirror`'s `start`), and the in-memory fake's `startAsync` mode behaves this way.
    *
-   * `onOpened` marks the opening boundary: it is called once, right after the last of the opening
-   * batches (one per surface live when the subscription opened) has reached `onBatch`, and at once
-   * when there were none. Every batch after it is a live change. Never called after the unsubscribe
-   * or when the start fails. Transports that reconnect automatically (e.g. after `fell_behind`)
-   * propagate per-watch opening status via `meta.opening` without firing `onOpened` a second time.
+   * `onOpened` marks the initial opening boundary: it is called once, right after the last of the
+   * opening batches (one per surface live when the subscription opened) has reached `onBatch`, and
+   * at once when there were none. Every batch after it is a live change. Never called after the
+   * unsubscribe or when the start fails. Transports that reconnect automatically (e.g. after
+   * `fell_behind`) propagate per-watch opening status via `meta.opening` without firing `onOpened`
+   * a second time, and signal each watch stream's opening completion via `onOpeningComplete`.
    *
    * `onFailed` is called once when the start fails (after the implementation logged it): no
    * opening will come. Never called after the unsubscribe.
+   *
+   * `onOpeningComplete` is called once per underlying watch stream right when that stream's opening
+   * boundary completes (initial opening and every automatic reconnect), allowing callers to
+   * reconcile surfaces absent from that opening set while keeping `onOpened` strictly one-shot.
    */
   subscribe(
     onBatch: (batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => void,
     onOpened?: () => void,
     onFailed?: (error: unknown) => void,
+    onOpeningComplete?: (openingId?: number) => void,
   ): () => void;
 }

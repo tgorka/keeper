@@ -14,8 +14,8 @@ use keeper_a2ui_api::op::{
 };
 use keeper_a2ui_api::saved::{KeptWhy, SavedPanel, FORMAT};
 use keeper_a2ui_api::{
-    reason, Change, Floors, KeptContent, KeptRow, KeptState, KeptWhole, StateBackend, StateCodec,
-    StoredSurface, SurfaceRow, TypedOwner, LIMITS,
+    reason, Change, Floors, KeptContent, KeptRow, KeptState, KeptWhole, OwnerSnapshot,
+    StateBackend, StateCodec, StoredSurface, SurfaceRow, TypedOwner, LIMITS,
 };
 use loro::LoroDoc;
 use serde_json::Value;
@@ -687,7 +687,7 @@ impl Store {
                     })?
             }
             (None, None, Some(surface_id)) => {
-                self.remove_left(surface_id)?;
+                self.remove_left(surface_id, &initial_owner)?;
                 1
             }
             _ => {
@@ -716,15 +716,25 @@ impl Store {
     }
 
     /// Remove a surface that was left where it lay, and give its id back. As an
-    /// eviction it is this device's alone: a replica keeps the surface.
-    fn remove_left(&self, surface_id: &str) -> Result<(), A2uiError> {
+    /// eviction it is this device's alone: a replica keeps the surface. Guarded
+    /// against concurrent account switches and refuses with `OtherOwnerTyped`
+    /// when another account holds live `typed` text on the left surface.
+    fn remove_left(
+        &self,
+        surface_id: &str,
+        initial_owner: &OwnerSnapshot,
+    ) -> Result<(), A2uiError> {
         let mut inner = self.write()?;
         if !inner.left.contains_key(surface_id) {
             return Err(unknown_kept());
         }
-        self.backend.commit(&[Change::RemoveLeft {
-            surface_id: surface_id.to_owned(),
-        }])?;
+        self.backend.commit_guarded(
+            &[Change::RemoveLeft {
+                surface_id: surface_id.to_owned(),
+                owner: initial_owner.owner.clone(),
+            }],
+            &|| self.guard_owner_snapshot(initial_owner),
+        )?;
         if let Some(left) = inner.left.remove(surface_id) {
             inner.removed(&left.row, false);
         }

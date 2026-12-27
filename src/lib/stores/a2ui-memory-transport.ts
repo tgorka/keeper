@@ -21,6 +21,7 @@ import {
   type A2uiActionEmitInput,
   type A2uiActionEmitOutput,
   type A2uiCalls,
+  type A2uiSubscribeBatchMeta,
   type A2uiTransport,
 } from "@/lib/stores/a2ui-transport";
 
@@ -183,7 +184,7 @@ export function createMemoryA2uiTransport(
   } = {},
 ): MemoryA2uiTransport {
   const surfaces = new Map<string, MemorySurface>();
-  const subscribers = new Set<(batch: A2uiBatchVm, meta?: { opening: boolean }) => void>();
+  const subscribers = new Set<(batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => void>();
   const calls: MemoryA2uiCall[] = [];
   const actions: MemoryA2uiAction[] = [];
   const answered = new Map<string, A2uiActionEmitOutput>();
@@ -458,11 +459,12 @@ export function createMemoryA2uiTransport(
       calls.push({ operation, input });
       return handlers[operation](input);
     },
-    subscribe(onBatch, onOpened, onFailed) {
+    subscribe(onBatch, onOpened, onFailed, onOpeningComplete) {
       if (options.startAsync !== true) {
         for (const [surfaceId, surface] of surfaces) {
-          onBatch(fullBatch(surfaceId, surface), { opening: true });
+          onBatch(fullBatch(surfaceId, surface), { opening: true, openingId: 1 });
         }
+        onOpeningComplete?.(1);
         onOpened?.();
         subscribers.add(onBatch);
         return () => {
@@ -470,7 +472,7 @@ export function createMemoryA2uiTransport(
         };
       }
       let live = true;
-      const gated = (batch: A2uiBatchVm, meta?: { opening: boolean }) => {
+      const gated = (batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => {
         if (live) {
           onBatch(batch, meta);
         }
@@ -486,9 +488,10 @@ export function createMemoryA2uiTransport(
             return;
           }
           for (const [surfaceId, surface] of surfaces) {
-            gated(fullBatch(surfaceId, surface), { opening: true });
+            gated(fullBatch(surfaceId, surface), { opening: true, openingId: 1 });
           }
           if (live) {
+            onOpeningComplete?.(1);
             onOpened?.();
           }
           subscribers.add(gated);

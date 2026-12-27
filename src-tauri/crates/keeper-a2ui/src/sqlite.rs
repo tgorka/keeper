@@ -953,7 +953,8 @@ fn apply(
         Change::RemoveKeptOf { panel_id, owner } => {
             let _ = kept::remove_of(tx, panel_id, owner)?;
         }
-        Change::RemoveLeft { surface_id } => {
+        Change::RemoveLeft { surface_id, owner } => {
+            kept::ensure_left_removable(tx, surface_id, owner)?;
             raise_floor(tx, surface_id, false)?;
             tx.execute("DELETE FROM surface WHERE surface_id = ?1", [surface_id])
                 .map_err(storage)?;

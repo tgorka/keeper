@@ -436,7 +436,7 @@ pub(crate) fn parse_kept_json_state(text: &str) -> Option<Map<String, Value>> {
 /// Parse and validate a stored `typed` / `kept_typed` JSON column through the
 /// exact rules live reads, `state_check`, `surface_restore`, and
 /// `sqlite::kept::trim` enforce: non-empty, lossless RFC 8259 numeric literals,
-/// valid non-empty JSON object, and passing [`validate::typed_map`].
+/// valid non-empty JSON object, and passing [`validate::typed_map_stored`].
 pub(crate) fn parse_kept_typed(text: &str) -> Option<Map<String, Value>> {
     if text.is_empty() || !raw_json_numbers_supported(text) {
         return None;
@@ -445,7 +445,7 @@ pub(crate) fn parse_kept_typed(text: &str) -> Option<Map<String, Value>> {
     if typed.is_empty() {
         return None;
     }
-    validate::typed_map(&typed).ok()?;
+    validate::typed_map_stored(&typed).ok()?;
     Some(typed)
 }
 
@@ -519,7 +519,7 @@ fn drawable(panel: &SavedPanel, catalogs: &Validators) -> Result<(Definition, St
     lossless_saved_map(&panel.state)?;
     validate::post_state(&panel.state, &panel.components)?;
     if let Some(typed) = &panel.typed {
-        validate::typed_map(typed)?;
+        validate::typed_map_stored(typed)?;
     }
     Ok((definition, text))
 }
@@ -1225,7 +1225,7 @@ impl Store {
             });
         }
         if let Some(typed) = restored_typed {
-            validate::typed_map(&typed)?;
+            validate::typed_map_stored(&typed)?;
             let json =
                 serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
             let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
@@ -1332,7 +1332,7 @@ impl Store {
             covered: 0,
         });
         if let Some(typed) = restored_typed {
-            validate::typed_map(&typed)?;
+            validate::typed_map_stored(&typed)?;
             let json =
                 serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
             let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);

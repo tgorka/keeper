@@ -1003,7 +1003,7 @@ impl SyncularBackend {
                 | Change::DeleteTyped { .. }
                 | Change::ClearSurfaceTyped { .. }
                 | Change::StripTypedSecrets { .. } => {}
-                Change::RemoveLeft { surface_id } => state.forget(surface_id),
+                Change::RemoveLeft { surface_id, .. } => state.forget(surface_id),
             }
         }
         self.sweep(state, now, policy)?;

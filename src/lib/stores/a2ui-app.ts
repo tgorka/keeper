@@ -20,7 +20,7 @@
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
-import type { PanelTargetVm } from "@/lib/ipc/client";
+import type { OrgAccountVm, PanelTargetVm } from "@/lib/ipc/client";
 import { createCoreA2uiTransport } from "@/lib/stores/a2ui-core-transport";
 import {
   type A2uiMirror,
@@ -32,6 +32,7 @@ import {
 } from "@/lib/stores/a2ui-mirror";
 import { isHostedSlot } from "@/lib/stores/a2ui-slots";
 import { A2UI_PANEL_KIND, type A2uiTransport } from "@/lib/stores/a2ui-transport";
+import { accountStore } from "@/lib/stores/account";
 import { panelsStore } from "@/lib/stores/panels";
 import A2UI_LIMITS from "../../../syncular/limits.json";
 
@@ -65,7 +66,15 @@ let transport: A2uiTransport | null = null;
 let mirror: A2uiMirror | null = null;
 let started = false;
 let unregisterFlush: (() => void) | null = null;
+let unsubscribeAccount: (() => void) | null = null;
 let removeUnloadListeners: (() => void) | null = null;
+
+function accountOwnerKey(vm: OrgAccountVm): string {
+  if (!vm.configured || vm.state === "none" || vm.state === "signedOut" || vm.state === "blocked") {
+    return "";
+  }
+  return `${vm.id ?? ""}\0${vm.issuerHost ?? ""}\0${vm.identity?.login ?? ""}`;
+}
 
 /** The document's transport: the Core API's, unless a test installed another. */
 function appTransport(): A2uiTransport {
@@ -95,7 +104,18 @@ export function startA2uiSurfaces(): void {
     (target) => panelsStore.getState().closeTarget(target),
   );
   // Flush pending debounced A2UI typing immediately before window close / lock (`last-words.ts`).
-  unregisterFlush = writesWhenAsked(() => app.flushTyped());
+  unregisterFlush = writesWhenAsked(() => app.flushTyped(), {
+    hasPending: () => app.hasAnyPendingTyped(),
+    beginDrain: () => app.beginFlushWindow(),
+  });
+  let lastAccountKey = accountOwnerKey(accountStore.getState().vm);
+  unsubscribeAccount = accountStore.subscribe(({ vm }) => {
+    const nextKey = accountOwnerKey(vm);
+    if (nextKey !== lastAccountKey) {
+      lastAccountKey = nextKey;
+      app.invalidateAccount();
+    }
+  });
   if (typeof window !== "undefined") {
     const onHide = () => {
       void app.flushTyped();
@@ -214,6 +234,8 @@ export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
 export function resetA2uiAppForTest(next?: A2uiTransport): void {
   unregisterFlush?.();
   unregisterFlush = null;
+  unsubscribeAccount?.();
+  unsubscribeAccount = null;
   removeUnloadListeners?.();
   removeUnloadListeners = null;
   mirror?.dispose();

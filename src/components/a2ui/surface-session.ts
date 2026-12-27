@@ -83,6 +83,7 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
     let refused: SurfaceRefusal | null = null;
     let draftSubscription: { unsubscribe: () => void } | null = null;
     let applyingHydratedDraft = false;
+    let appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? 0;
 
     const refuse = (message: string) => {
       refused = { code: "CATALOG_REFUSED", message };
@@ -160,7 +161,7 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       if (surface !== undefined) {
         draftSubscription = surface.dataModel.subscribe("/draft", (value) => {
           if (!disposed && !applyingHydratedDraft) {
-            mirror.rememberDraft(surfaceId, value);
+            mirror.rememberDraft(surfaceId, value, appliedDraftGen);
           }
         });
       }
@@ -177,6 +178,7 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const mixed =
         entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
       const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
+      appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? 0;
       const draft = prepareSurfaceDraft(mirror.draft(surfaceId), mixed, numericRoot);
       if (draft !== undefined && processor.getSurface(surfaceId) !== undefined) {
         applyingHydratedDraft = true;
@@ -256,6 +258,7 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       if (disposed || stale() || processor.getSurface(surfaceId) === undefined) {
         return;
       }
+      appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? appliedDraftGen;
       const entry = mirror.store.getState().surfaces[surfaceId];
       const mixed =
         entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();

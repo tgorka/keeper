@@ -180,10 +180,24 @@ export interface A2uiMirror {
   onDraftHydrated(surfaceId: string, listener: A2uiDraftHydratedListener): () => void;
   /** Emits a click; `false` when the surface is gone or an action is still pending. */
   emitAction(surfaceId: string, request: A2uiActionRequest): boolean;
-  rememberDraft(surfaceId: string, value: unknown): void;
+  rememberDraft(surfaceId: string, value: unknown, sourceDraftGen?: number): void;
+  /** Monotonic generation of the latest programmatic `/draft` hydration or reset for `surfaceId`. */
+  draftGeneration(surfaceId: string): number;
   draft(surfaceId: string): unknown;
   /** Whether `surfaceId` has unsent or in-flight typed persistence waiting to be confirmed. */
   hasPendingTyped(surfaceId: string): boolean;
+  /** Whether any live surface has unsent, in-flight, or pending-discard typed persistence. */
+  hasAnyPendingTyped(): boolean;
+  /**
+   * Begin tracking discards across all panels for a shutdown window; the returned finalizer
+   * resolves `true` only when no unconfirmed discard occurred and no pending typing remains.
+   */
+  beginFlushWindow(): () => boolean;
+  /**
+   * Synchronously quarantine visible drafts across all live surfaces, cancel obsolete in-flight
+   * reads, and revalidate every panel under its own authoritative turn on an account transition.
+   */
+  invalidateAccount(): void;
   /**
    * Cancels pending debounce timers, drains any edits arriving while writes are in flight, and
    * awaits durable `a2ui.typed_keep` confirmation for `surfaceId` (or every live surface with
@@ -476,27 +490,63 @@ export function isNumericDraftRoot(components: readonly Record<string, unknown>[
 }
 
 /**
+ * Convert a plain object whose own keys are strictly canonical array indices (e.g. `{}`,
+ * `{"0":"old"}`, `{"0":""}`, `{"2":"two"}`) into a matching Array, preserving indices and sparse
+ * holes. Returns `null` if any non-index named sibling key is present so real named siblings stay
+ * intact as object properties.
+ */
+function normalizeIndexOnlyObjectToArray(obj: Record<string, unknown>): unknown[] | null {
+  const entries = Object.entries(obj);
+  let maxIndex = -1;
+  const indexed: [number, unknown][] = [];
+  for (const [key, value] of entries) {
+    const idx = parseArrayIndex(key);
+    if (idx === null || idx > MAX_DRAFT_ARRAY_INDEX) {
+      return null;
+    }
+    if (idx > maxIndex) {
+      maxIndex = idx;
+    }
+    indexed.push([idx, value]);
+  }
+  if (maxIndex < 0) {
+    return [];
+  }
+  const arr = new Array<unknown>(maxIndex + 1);
+  for (const [idx, value] of indexed) {
+    arr[idx] = value;
+  }
+  return arr;
+}
+
+/**
  * Normalize `draft` for `@a2ui/web_core`'s `DataModel`, initializing any mixed numeric+named
  * container paths as plain objects (and converting any numeric-only Array there to a plain object)
- * while preserving pure numeric-only array roots (`[]`) across empty hydration resets.
+ * while normalizing index-only root objects to arrays when the current root is strictly numeric.
  */
 export function prepareSurfaceDraft(
   draft: unknown,
   mixedContainers: ReadonlySet<string>,
   numericRoot = false,
 ): unknown {
-  if (mixedContainers.size === 0) {
-    if (numericRoot && isRecord(draft) && Object.keys(draft).length === 0) {
-      return [];
+  const normalizeRoot = (value: unknown): unknown => {
+    if (numericRoot && !mixedContainers.has("/draft") && isRecord(value)) {
+      const normalized = normalizeIndexOnlyObjectToArray(value);
+      if (normalized !== null) {
+        return normalized;
+      }
     }
-    return draft;
+    return value;
+  };
+  if (mixedContainers.size === 0) {
+    return normalizeRoot(draft);
   }
   const isEmptyObject = isRecord(draft) && Object.keys(draft).length === 0;
   const isEmptyArray = Array.isArray(draft) && draft.length === 0;
   let current: unknown =
     draft === undefined || ((isEmptyObject || isEmptyArray) && !mixedContainers.has("/draft"))
       ? undefined
-      : jsonClone(draft);
+      : jsonClone(normalizeRoot(draft));
   const paths = [...mixedContainers]
     .map((ptr) => parsePointer(ptr))
     .filter((segs): segs is string[] => segs !== null && segs.length >= 1 && segs[0] === "draft")
@@ -504,7 +554,7 @@ export function prepareSurfaceDraft(
   for (const segs of paths) {
     current = ensureObjectContainerAt(current, segs.slice(1), mixedContainers);
   }
-  return current;
+  return normalizeRoot(current);
 }
 
 /** Every canonical `/draft` or `/draft/...` pointer bound by a secret-marked component in `components`. */
@@ -1199,9 +1249,16 @@ export function createA2uiMirror(
   const buffers = new Map<string, A2uiBatchVm[]>();
   /** Monotonic per-surface generation bumped on delete, forget, recreate, or owner/document change (H7). */
   const surfaceGens = new Map<string, number>();
+  /** Monotonic per-surface programmatic `/draft` reset/hydration generation for distinguishing fresh user input from stale replays. */
+  const draftGens = new Map<string, number>();
   const bumpSurfaceGen = (surfaceId: string): number => {
     const next = (surfaceGens.get(surfaceId) ?? 0) + 1;
     surfaceGens.set(surfaceId, next);
+    return next;
+  };
+  const bumpDraftGen = (surfaceId: string): number => {
+    const next = (draftGens.get(surfaceId) ?? 0) + 1;
+    draftGens.set(surfaceId, next);
     return next;
   };
   interface LocalPointerIntent {
@@ -1233,17 +1290,21 @@ export function createA2uiMirror(
   interface QuarantinedTurnState {
     originTurn: number;
     turnSessionId: number;
+    fromSiblingSweep: boolean;
     localIntents: Map<string, LocalPointerIntent>;
     pendingRetirements: Map<string, PendingRetirement>;
     sentValues: Map<string, string>;
     lastKnownDiskFlat: Map<string, string>;
     dispatchedValues: Map<string, Set<string>>;
+    fieldEditVersions: Map<string, number>;
     dirty: boolean;
     mayBePersisted: boolean;
   }
   interface HydrationTracker {
     gen: number;
     replaceExisting: boolean;
+    fromTurnless: boolean;
+    skipSiblingSweep: boolean;
     priorTurn: number | undefined;
     priorObservedTurn: number | undefined;
     hadUnscopedBeforeStart: boolean;
@@ -1263,8 +1324,12 @@ export function createA2uiMirror(
     dispatchedWriteSeq: number;
     /** Monotonic counter incremented whenever an `a2ui.typed_keep` settles (success or error). */
     settledWriteSeq: number;
+    /** Turn token of the most recently settled `a2ui.typed_keep` write on this surface. */
+    lastSettledWriteTurn: number | undefined;
     /** Highest `state.version` durably acknowledged per `surfaceGen`. */
     ackedVersionByGen: Map<number, number>;
+    /** Highest `state.version` durably acknowledged per `turnSessionId`. */
+    ackedVersionBySession: Map<number, number>;
     /** Highest dirty `state.version` discarded by an owner/document switch per `surfaceGen`. */
     discardedDirtyVersionByGen: Map<number, number>;
     /** Highest watch batch revision whose `turn` was reconciled for this surface instance. */
@@ -1310,6 +1375,11 @@ export function createA2uiMirror(
     /** Local values dispatched via `a2ui.typed_keep` on the active turn before confirmation. */
     dispatchedValues: Map<string, Set<string>>;
     /**
+     * Per-pointer monotonic edit version retained across successful saves and same-turn quarantine
+     * so delayed action acknowledgements never retire a cleared-and-retyped field of identical value.
+     */
+    fieldEditVersions: Map<string, number>;
+    /**
      * Turn-bound edits and retirements quarantined when an authoritative read or action preflight
      * returns `UNAVAILABLE` (e.g. locked/offline), kept separate from the replayable visible draft
      * and restored ONLY after a subsequent `a2ui.typed_get` confirms `originTurn`.
@@ -1323,7 +1393,17 @@ export function createA2uiMirror(
     /** Secret paths ever declared on this surface instance; sticky across definition updates (H8). */
     everSecretPaths: Set<string>;
   }
+  interface DiscardRecord {
+    seq: number;
+    surfaceId: string;
+    state: TypedState;
+    surfaceGen: number;
+    turnSessionId: number;
+    version: number;
+  }
   const typedStates = new Map<string, TypedState>();
+  let globalDiscardSeq = 0;
+  const recentDiscards: DiscardRecord[] = [];
   let stop: (() => void) | null = null;
   let disposed = false;
 
@@ -1337,7 +1417,9 @@ export function createA2uiMirror(
         committedWriteSeq: 0,
         dispatchedWriteSeq: 0,
         settledWriteSeq: 0,
+        lastSettledWriteTurn: undefined,
         ackedVersionByGen: new Map(),
+        ackedVersionBySession: new Map(),
         discardedDirtyVersionByGen: new Map(),
         highestTurnBatchRev: 0,
         turn: undefined,
@@ -1358,6 +1440,7 @@ export function createA2uiMirror(
         localIntents: new Map(),
         lastKnownDiskFlat: new Map(),
         dispatchedValues: new Map(),
+        fieldEditVersions: new Map(),
         quarantined: null,
         staleClearedSnapshot: new Map(),
         everSecretPaths: new Set(),
@@ -1367,7 +1450,33 @@ export function createA2uiMirror(
     return state;
   };
 
-  const recordAckedVersion = (state: TypedState, surfaceGen: number, version: number) => {
+  const fieldEditVersionAt = (versions: ReadonlyMap<string, number>, pointer: string): number => {
+    let best = versions.get(pointer) ?? 0;
+    const targetSegs = parsePointer(pointer);
+    if (targetSegs === null) {
+      return best;
+    }
+    for (const [key, ver] of versions) {
+      if (ver <= best) {
+        continue;
+      }
+      const keySegs = parsePointer(key);
+      if (
+        keySegs !== null &&
+        (pointerCovers(targetSegs, keySegs) || pointerCovers(keySegs, targetSegs))
+      ) {
+        best = ver;
+      }
+    }
+    return best;
+  };
+
+  const recordAckedVersion = (
+    state: TypedState,
+    surfaceGen: number,
+    turnSessionId: number,
+    version: number,
+  ) => {
     const prev = state.ackedVersionByGen.get(surfaceGen) ?? 0;
     if (version > prev) {
       state.ackedVersionByGen.set(surfaceGen, version);
@@ -1379,9 +1488,26 @@ export function createA2uiMirror(
         state.ackedVersionByGen.delete(oldest);
       }
     }
+    const prevSession = state.ackedVersionBySession.get(turnSessionId) ?? 0;
+    if (version > prevSession) {
+      state.ackedVersionBySession.set(turnSessionId, version);
+      while (state.ackedVersionBySession.size > 16) {
+        const oldest = state.ackedVersionBySession.keys().next().value;
+        if (oldest === undefined) {
+          break;
+        }
+        state.ackedVersionBySession.delete(oldest);
+      }
+    }
   };
 
-  const recordDiscardedDirtyVersion = (state: TypedState, surfaceGen: number, version: number) => {
+  const recordDiscardedDirtyVersion = (
+    surfaceId: string,
+    state: TypedState,
+    surfaceGen: number,
+    turnSessionId: number,
+    version: number,
+  ) => {
     if (version <= 0) {
       return;
     }
@@ -1396,6 +1522,47 @@ export function createA2uiMirror(
         state.discardedDirtyVersionByGen.delete(oldest);
       }
     }
+    globalDiscardSeq += 1;
+    recentDiscards.push({
+      seq: globalDiscardSeq,
+      surfaceId,
+      state,
+      surfaceGen,
+      turnSessionId,
+      version,
+    });
+    while (recentDiscards.length > 128) {
+      recentDiscards.shift();
+    }
+  };
+
+  const hasUnconfirmedDiscardsSince = (
+    startSeq: number,
+    targetSurfaceId?: string,
+    startState?: TypedState,
+  ): boolean => {
+    for (const rec of recentDiscards) {
+      if (rec.seq <= startSeq) {
+        continue;
+      }
+      if (targetSurfaceId !== undefined && rec.surfaceId !== targetSurfaceId) {
+        continue;
+      }
+      if (
+        targetSurfaceId !== undefined &&
+        startState !== undefined &&
+        rec.state !== startState &&
+        rec.state !== typedStates.get(targetSurfaceId)
+      ) {
+        continue;
+      }
+      const ackedBySession = rec.state.ackedVersionBySession.get(rec.turnSessionId) ?? 0;
+      const ackedByGen = rec.state.ackedVersionByGen.get(rec.surfaceGen) ?? 0;
+      if (Math.max(ackedBySession, ackedByGen) < rec.version) {
+        return true;
+      }
+    }
+    return false;
   };
 
   const emptyDraftFor = (surfaceId: string): Record<string, unknown> | unknown[] => {
@@ -1445,12 +1612,34 @@ export function createA2uiMirror(
   };
 
   const notifyDraftHydrated = (surfaceId: string, draft: unknown) => {
+    bumpDraftGen(surfaceId);
     for (const listener of [...(draftHydrationListeners.get(surfaceId) ?? [])]) {
       try {
         listener(jsonClone(draft));
       } catch {
         // AD-18 / M3: never forward listener exception messages or stacks that may quote draft text.
         report("a2ui.listener_failed", new Error("a2ui: draft hydration listener failed"));
+      }
+    }
+  };
+
+  /** Normalize a retained index-only root `/draft` object into an array when the new definition is numeric-only. */
+  const normalizeSurfaceDraftContainer = (
+    surfaceId: string,
+    components: readonly Record<string, unknown>[],
+  ) => {
+    if (!drafts.has(surfaceId)) {
+      return;
+    }
+    const mixedContainers = mixedDraftContainersOf(components);
+    if (!isNumericDraftRoot(components) || mixedContainers.has("/draft")) {
+      return;
+    }
+    const current = drafts.get(surfaceId);
+    if (isRecord(current)) {
+      const normalized = normalizeIndexOnlyObjectToArray(current);
+      if (normalized !== null) {
+        drafts.set(surfaceId, normalized);
       }
     }
   };
@@ -1540,6 +1729,7 @@ export function createA2uiMirror(
     version: number,
     originTurn: number | null,
     mixedContainers: ReadonlySet<string>,
+    skipStaleEchoCheck = false,
   ) => {
     const prevMap = flattenRawDraft(prevDraft, mixedContainers);
     const nextMap = flattenRawDraft(nextDraft, mixedContainers);
@@ -1570,13 +1760,19 @@ export function createA2uiMirror(
             version,
             originTurn,
           });
+          state.fieldEditVersions.set(ptr, version);
         }
       } else {
         const prevVal = prevMap.get(ptr);
         const nextSerialized = JSON.stringify(nextVal);
         // Skip unchanged echoes of a discarded unscoped draft while the replacement account's
-        // hydration is still completing.
-        if (prevVal === undefined && state.staleClearedSnapshot.get(ptr) === nextSerialized) {
+        // hydration is still completing, unless the input came from a renderer already synced to
+        // the current reset generation.
+        if (
+          !skipStaleEchoCheck &&
+          prevVal === undefined &&
+          state.staleClearedSnapshot.get(ptr) === nextSerialized
+        ) {
           continue;
         }
         if (state.staleClearedSnapshot.has(ptr)) {
@@ -1596,6 +1792,7 @@ export function createA2uiMirror(
             version,
             originTurn,
           });
+          state.fieldEditVersions.set(ptr, version);
         }
       }
     }
@@ -1611,6 +1808,7 @@ export function createA2uiMirror(
           version,
           originTurn,
         });
+        state.fieldEditVersions.set(ptr, version);
       }
     }
   };
@@ -1640,7 +1838,11 @@ export function createA2uiMirror(
    * allowing the original turn (confirmed or watch-scoped) to restore its latest pending edits if
    * it later unlocks and confirms.
    */
-  const quarantineDraft = (surfaceId: string, state: TypedState) => {
+  const quarantineDraft = (
+    surfaceId: string,
+    state: TypedState,
+    quarantineOptions?: { fromSiblingSweep?: boolean },
+  ) => {
     const hadConfirmedTurn = state.turn !== undefined;
     const effectiveTurn = state.turn ?? state.observedBatchTurn;
     if (effectiveTurn !== undefined) {
@@ -1672,6 +1874,13 @@ export function createA2uiMirror(
       if (base !== null) {
         for (const [ptr, values] of base.dispatchedValues) {
           savedDispatched.set(ptr, new Set(values));
+        }
+      }
+      const savedFieldEditVersions = new Map<string, number>(base?.fieldEditVersions);
+      for (const [ptr, ver] of state.fieldEditVersions) {
+        const prevVer = savedFieldEditVersions.get(ptr) ?? 0;
+        if (ver > prevVer) {
+          savedFieldEditVersions.set(ptr, ver);
         }
       }
       for (const [ptr, intent] of state.localIntents) {
@@ -1773,16 +1982,21 @@ export function createA2uiMirror(
         base !== null ||
         savedIntents.size > 0 ||
         savedRetirements.size > 0 ||
+        savedFieldEditVersions.size > 0 ||
         dirty
       ) {
         state.quarantined = {
           originTurn: effectiveTurn,
           turnSessionId: base?.turnSessionId ?? state.turnSessionId,
+          fromSiblingSweep:
+            quarantineOptions?.fromSiblingSweep === true &&
+            (base === null || base.fromSiblingSweep),
           localIntents: savedIntents,
           pendingRetirements: savedRetirements,
           sentValues: savedSentValues,
           lastKnownDiskFlat: savedLastKnownDiskFlat,
           dispatchedValues: savedDispatched,
+          fieldEditVersions: savedFieldEditVersions,
           dirty,
           mayBePersisted,
         };
@@ -1804,6 +2018,7 @@ export function createA2uiMirror(
     state.localIntents.clear();
     state.lastKnownDiskFlat.clear();
     state.dispatchedValues.clear();
+    state.fieldEditVersions.clear();
     state.staleClearedSnapshot.clear();
     if (hadVisibleOrState) {
       bumpSurfaceGen(surfaceId);
@@ -1853,7 +2068,13 @@ export function createA2uiMirror(
         state.pendingOwnerDiscard ||
         state.discardingOnHydrationGen !== null;
       if (hadUnconfirmedDirty) {
-        recordDiscardedDirtyVersion(state, surfaceGens.get(surfaceId) ?? 0, state.version);
+        recordDiscardedDirtyVersion(
+          surfaceId,
+          state,
+          surfaceGens.get(surfaceId) ?? 0,
+          state.turnSessionId,
+          state.version,
+        );
       }
       bumpSurfaceGen(surfaceId);
       state.turnSessionId += 1;
@@ -1873,6 +2094,7 @@ export function createA2uiMirror(
       state.pendingRetirements.clear();
       state.lastKnownDiskFlat.clear();
       state.dispatchedValues.clear();
+      state.fieldEditVersions.clear();
       state.staleClearedSnapshot.clear();
       state.quarantined = null;
       if (drafts.has(surfaceId)) {
@@ -1882,6 +2104,7 @@ export function createA2uiMirror(
       if (hadUnconfirmedDirty && hasDraftSurface) {
         state.pendingOwnerDiscard = true;
       }
+      revalidateSiblings(surfaceId);
       return true;
     }
     if (
@@ -1906,12 +2129,22 @@ export function createA2uiMirror(
         hadWatchBoundDirty ||
         discardedQuarantineDirty;
       if (hadWatchBoundDirty || discardedQuarantineDirty) {
-        recordDiscardedDirtyVersion(state, surfaceGens.get(surfaceId) ?? 0, state.version);
+        const discardSession =
+          discardedQuarantineDirty && state.quarantined !== null
+            ? state.quarantined.turnSessionId
+            : state.turnSessionId;
+        recordDiscardedDirtyVersion(
+          surfaceId,
+          state,
+          surfaceGens.get(surfaceId) ?? 0,
+          discardSession,
+          state.version,
+        );
       }
-      snapshotStaleDraftLeaves(state, surfaceId, mixedContainers);
       bumpSurfaceGen(surfaceId);
       if (state.quarantined === null || state.quarantined.originTurn !== batchTurn) {
         state.turnSessionId += 1;
+        state.fieldEditVersions.clear();
       }
       if (state.timer !== null) {
         clearTimeout(state.timer);
@@ -1928,6 +2161,7 @@ export function createA2uiMirror(
       state.pendingRetirements.clear();
       state.lastKnownDiskFlat.clear();
       state.dispatchedValues.clear();
+      state.staleClearedSnapshot.clear();
       if (state.quarantined !== null && state.quarantined.originTurn !== batchTurn) {
         state.quarantined = null;
       }
@@ -1938,11 +2172,16 @@ export function createA2uiMirror(
       if (hadPendingDiscard && hasDraftSurface) {
         state.pendingOwnerDiscard = true;
       }
+      revalidateSiblings(surfaceId);
       return true;
     }
     if (state.turn === undefined && state.observedBatchTurn === undefined) {
       const matchingQuarantine =
         state.quarantined !== null && state.quarantined.originTurn === batchTurn;
+      const shouldSweepSiblings =
+        state.quarantined !== null &&
+        state.quarantined.originTurn !== batchTurn &&
+        !state.quarantined.fromSiblingSweep;
       const discardedQuarantineDirty =
         state.quarantined !== null &&
         state.quarantined.originTurn !== batchTurn &&
@@ -1961,13 +2200,20 @@ export function createA2uiMirror(
           state.pendingOwnerDiscard ||
           state.discardingOnHydrationGen !== null ||
           discardedQuarantineDirty;
-        if (discardedQuarantineDirty) {
-          recordDiscardedDirtyVersion(state, surfaceGens.get(surfaceId) ?? 0, state.version);
+        if (discardedQuarantineDirty && state.quarantined !== null) {
+          recordDiscardedDirtyVersion(
+            surfaceId,
+            state,
+            surfaceGens.get(surfaceId) ?? 0,
+            state.quarantined.turnSessionId,
+            state.version,
+          );
         }
         if (!matchingQuarantine) {
           snapshotStaleDraftLeaves(state, surfaceId, mixedContainers);
           state.quarantined = null;
           state.turnSessionId += 1;
+          state.fieldEditVersions.clear();
         }
         bumpSurfaceGen(surfaceId);
         if (state.timer !== null) {
@@ -1992,6 +2238,9 @@ export function createA2uiMirror(
         if (hadPendingDiscard && hasDraftSurface) {
           state.pendingOwnerDiscard = true;
         }
+        if (shouldSweepSiblings) {
+          revalidateSiblings(surfaceId);
+        }
         return true;
       }
       state.observedBatchTurn = batchTurn;
@@ -2000,9 +2249,15 @@ export function createA2uiMirror(
     return false;
   };
 
-  const hydrateTyped = (surfaceId: string, replaceExisting: boolean) => {
+  const hydrateTyped = (
+    surfaceId: string,
+    replaceExisting: boolean,
+    hydrateOptions?: { fromTurnless?: boolean; skipSiblingSweep?: boolean },
+  ) => {
     const state = getTypedState(surfaceId);
     const effectiveReplace = replaceExisting || state.activeHydration?.replaceExisting === true;
+    const fromTurnless = hydrateOptions?.fromTurnless === true;
+    const skipSiblingSweep = hydrateOptions?.skipSiblingSweep === true;
     const priorTurn = state.turn;
     const priorObservedTurn = state.observedBatchTurn;
     const hadUnscopedBeforeStart =
@@ -2025,6 +2280,8 @@ export function createA2uiMirror(
     const tracker: HydrationTracker = {
       gen,
       replaceExisting: effectiveReplace,
+      fromTurnless,
+      skipSiblingSweep,
       priorTurn,
       priorObservedTurn,
       hadUnscopedBeforeStart,
@@ -2095,14 +2352,22 @@ export function createA2uiMirror(
           }
 
           // A same-turn `a2ui.typed_keep` settled (committed or lost its reply) after this read
-          // started. Discard the stale snapshot and re-read so acknowledged writes and retirements
-          // are never rolled back.
+          // started — including while restoring from same-turn quarantine. Discard the stale
+          // snapshot and re-read so acknowledged writes, clears, and retirements are never rolled
+          // back.
+          const matchesSettledWriteTurn =
+            sameConfirmedTurn ||
+            (state.quarantined !== null && state.quarantined.originTurn === answer.turn) ||
+            state.lastSettledWriteTurn === answer.turn;
           if (
-            sameConfirmedTurn &&
+            matchesSettledWriteTurn &&
             (state.committedWriteSeq > tracker.writeSeqAtStart ||
               state.settledWriteSeq > tracker.settledWriteSeqAtStart)
           ) {
-            hydrateTyped(surfaceId, tracker.replaceExisting);
+            hydrateTyped(surfaceId, tracker.replaceExisting, {
+              fromTurnless: tracker.fromTurnless,
+              skipSiblingSweep: tracker.skipSiblingSweep,
+            });
             return;
           }
 
@@ -2121,14 +2386,26 @@ export function createA2uiMirror(
           }
 
           let restoredFromQuarantine = false;
+          let restoredDirty = false;
           let discardedQuarantine = false;
           let discardedQuarantineDirty = false;
+          let discardedQuarantineSessionId = state.turnSessionId;
           if (state.quarantined !== null) {
             if (state.quarantined.originTurn === answer.turn) {
               const q = state.quarantined;
               state.quarantined = null;
               restoredFromQuarantine = true;
+              restoredDirty = q.dirty;
               state.turnSessionId = q.turnSessionId;
+              if (q.dirty) {
+                state.dirty = true;
+              }
+              for (const [ptr, ver] of q.fieldEditVersions) {
+                const liveVer = state.fieldEditVersions.get(ptr) ?? 0;
+                if (ver > liveVer) {
+                  state.fieldEditVersions.set(ptr, ver);
+                }
+              }
               for (const [ptr, intent] of q.localIntents) {
                 const qSegs = parsePointer(ptr);
                 let shadowedByNewer = false;
@@ -2195,6 +2472,7 @@ export function createA2uiMirror(
                 state.mayBePersisted = true;
               }
             } else {
+              discardedQuarantineSessionId = state.quarantined.turnSessionId;
               discardedQuarantineDirty =
                 state.quarantined.dirty ||
                 state.quarantined.localIntents.size > 0 ||
@@ -2235,11 +2513,18 @@ export function createA2uiMirror(
 
           if (ownerOrDocChanged) {
             if (turnChanged && (state.dirty || discardedScopedIntent || discardedQuarantineDirty)) {
-              recordDiscardedDirtyVersion(state, surfaceGens.get(surfaceId) ?? 0, state.version);
+              recordDiscardedDirtyVersion(
+                surfaceId,
+                state,
+                surfaceGens.get(surfaceId) ?? 0,
+                discardedQuarantineDirty ? discardedQuarantineSessionId : state.turnSessionId,
+                state.version,
+              );
             }
             bumpSurfaceGen(surfaceId);
             if (turnChanged) {
               state.turnSessionId += 1;
+              state.fieldEditVersions.clear();
             }
             if (state.timer !== null) {
               clearTimeout(state.timer);
@@ -2257,6 +2542,9 @@ export function createA2uiMirror(
           state.observedBatchTurn = answer.turn;
           state.hydrationFailed = false;
           state.staleClearedSnapshot.clear();
+          if (turnChanged && !tracker.skipSiblingSweep) {
+            revalidateSiblings(surfaceId);
+          }
           const entry = store.getState().surfaces[surfaceId];
           if (entry === undefined) {
             return;
@@ -2345,10 +2633,17 @@ export function createA2uiMirror(
               state.sentValues.clear();
             }
             if (
-              (ownerOrDocChanged || tracker.replaceExisting || restoredFromQuarantine) &&
-              (ownerOrDocChanged || (readCanConfirmAbsence && state.pendingRetirements.size === 0))
+              ownerOrDocChanged ||
+              ((tracker.replaceExisting || restoredFromQuarantine) &&
+                readCanConfirmAbsence &&
+                state.pendingRetirements.size === 0)
             ) {
               state.dirty = false;
+            } else if (
+              restoredFromQuarantine &&
+              (restoredDirty || state.pendingRetirements.size > 0)
+            ) {
+              state.dirty = true;
             }
             if (hydratedDraft !== undefined) {
               drafts.set(surfaceId, hydratedDraft);
@@ -2429,7 +2724,11 @@ export function createA2uiMirror(
           }
 
           const mergedTyped = draftToTyped(finalDraft, secretPaths, state.sentValues);
-          if (canonicalTypedString(mergedTyped) !== canonicalTypedString(hydratedFlat)) {
+          if (
+            canonicalTypedString(mergedTyped) !== canonicalTypedString(hydratedFlat) ||
+            (!readCanConfirmAbsence &&
+              (state.dirty || restoredDirty || state.pendingRetirements.size > 0))
+          ) {
             state.dirty = true;
             if (state.timer === null && state.writing === null) {
               state.timer = setTimeout(() => {
@@ -2437,7 +2736,10 @@ export function createA2uiMirror(
                 void sendTyped(surfaceId);
               }, A2UI_TYPED_DEBOUNCE_MS);
             }
-          } else if (ownerOrDocChanged || restoredFromQuarantine) {
+          } else if (
+            ownerOrDocChanged ||
+            (restoredFromQuarantine && readCanConfirmAbsence && state.pendingRetirements.size === 0)
+          ) {
             state.dirty = false;
           }
         },
@@ -2476,6 +2778,86 @@ export function createA2uiMirror(
     state.hydrating = waitable;
     prevWake?.();
   };
+
+  /**
+   * Synchronously quarantine visible drafts across sibling surfaces, cancel obsolete in-flight
+   * reads, and revalidate each sibling under its own authoritative turn (without comparing opaque
+   * turn tokens across panels).
+   */
+  function revalidateSiblings(excludeSurfaceId: string | null): void {
+    if (disposed) {
+      return;
+    }
+    for (const [otherId, otherEntry] of Object.entries(store.getState().surfaces)) {
+      if (otherId === excludeSurfaceId) {
+        continue;
+      }
+      if (!otherEntry.catalogKnown || !hasDraftBinding(otherEntry.components)) {
+        const otherState = typedStates.get(otherId);
+        if (otherState !== undefined) {
+          cancelHydration(otherState);
+        }
+        if (drafts.has(otherId)) {
+          drafts.delete(otherId);
+          notifyDraftHydrated(otherId, emptyDraftFor(otherId));
+        }
+        continue;
+      }
+      const otherState = getTypedState(otherId);
+      cancelHydration(otherState);
+      quarantineDraft(otherId, otherState, { fromSiblingSweep: true });
+      hydrateTyped(otherId, true, { skipSiblingSweep: true });
+    }
+  }
+
+  /**
+   * Invalidate a surface that was absent from a completed watch opening (e.g. after `fell_behind`
+   * missed a deletion or reopened empty): cancel pending reads and clear all private draft state.
+   */
+  function invalidateOmittedSurface(surfaceId: string): void {
+    const state = typedStates.get(surfaceId);
+    if (state !== undefined) {
+      const hadDirty = state.dirty || state.quarantined?.dirty === true;
+      if (hadDirty) {
+        const discardSession =
+          state.quarantined?.dirty === true ? state.quarantined.turnSessionId : state.turnSessionId;
+        recordDiscardedDirtyVersion(
+          surfaceId,
+          state,
+          surfaceGens.get(surfaceId) ?? 0,
+          discardSession,
+          state.version,
+        );
+      }
+      cancelHydration(state);
+      if (state.timer !== null) {
+        clearTimeout(state.timer);
+        state.timer = null;
+      }
+      state.turn = undefined;
+      state.observedBatchTurn = undefined;
+      state.hydrationFailed = true;
+      state.hydratedOnce = false;
+      state.pendingOwnerDiscard = false;
+      state.discardingOnHydrationGen = null;
+      state.dirty = false;
+      state.mayBePersisted = false;
+      state.localIntents.clear();
+      state.sentValues.clear();
+      state.pendingRetirements.clear();
+      state.lastKnownDiskFlat.clear();
+      state.dispatchedValues.clear();
+      state.fieldEditVersions.clear();
+      state.quarantined = null;
+      state.staleClearedSnapshot.clear();
+      state.turnSessionId += 1;
+      bumpSurfaceGen(surfaceId);
+    }
+    if (drafts.has(surfaceId) || state !== undefined) {
+      drafts.delete(surfaceId);
+      notifyDraftHydrated(surfaceId, emptyDraftFor(surfaceId));
+    }
+  }
 
   /**
    * Reconcile secret-field reclassifications on definition updates before `notify` replays `/draft`:
@@ -2559,6 +2941,12 @@ export function createA2uiMirror(
           state.staleClearedSnapshot.delete(ptr);
         }
       }
+      for (const ptr of [...state.fieldEditVersions.keys()]) {
+        const segs = parsePointer(ptr);
+        if (segs !== null && isSecretPointer(segs, changedSegments)) {
+          state.fieldEditVersions.delete(ptr);
+        }
+      }
       if (state.quarantined !== null) {
         scrubSecretsFromLocalIntents(state.quarantined.localIntents, changedSegments);
         for (const ptr of [...state.quarantined.sentValues.keys()]) {
@@ -2583,6 +2971,12 @@ export function createA2uiMirror(
           const segs = parsePointer(ptr);
           if (segs !== null && isSecretPointer(segs, changedSegments)) {
             state.quarantined.dispatchedValues.delete(ptr);
+          }
+        }
+        for (const ptr of [...state.quarantined.fieldEditVersions.keys()]) {
+          const segs = parsePointer(ptr);
+          if (segs !== null && isSecretPointer(segs, changedSegments)) {
+            state.quarantined.fieldEditVersions.delete(ptr);
           }
         }
       }
@@ -2625,6 +3019,7 @@ export function createA2uiMirror(
           existing.pendingRetirements.clear();
           existing.lastKnownDiskFlat.clear();
           existing.dispatchedValues.clear();
+          existing.fieldEditVersions.clear();
           existing.quarantined = null;
           existing.staleClearedSnapshot.clear();
           existing.everSecretPaths.clear();
@@ -2651,21 +3046,25 @@ export function createA2uiMirror(
       return;
     }
     const existingTyped = typedStates.get(surfaceId);
+    const supersedesTurnlessRead =
+      batchTurn !== undefined && existingTyped?.activeHydration?.fromTurnless === true;
     if (turnChangedByBatch) {
-      hydrateTyped(surfaceId, true);
+      hydrateTyped(surfaceId, true, { skipSiblingSweep: true });
     } else if (hasCreate) {
-      hydrateTyped(surfaceId, hadExisting);
+      hydrateTyped(surfaceId, hadExisting, { fromTurnless: batchTurn === undefined });
     } else if (
       hasDefinition ||
       existingTyped === undefined ||
       !existingTyped.hydratedOnce ||
       (existingTyped.turn === undefined && existingTyped.hydrating === null) ||
-      batchTurn === undefined
+      batchTurn === undefined ||
+      supersedesTurnlessRead
     ) {
       // Re-validate authoritative owner/turn on incremental definition updates, returning
-      // bindings, or any turnless `/state` update (superseding in-flight reads).
+      // bindings, any turnless `/state` update, or when an authoritative watch turn arrives while
+      // a prior turnless hydration read is still in flight.
       const shouldReplace = existingTyped !== undefined && existingTyped.turn === undefined;
-      hydrateTyped(surfaceId, shouldReplace);
+      hydrateTyped(surfaceId, shouldReplace, { fromTurnless: batchTurn === undefined });
     }
   };
 
@@ -2679,12 +3078,14 @@ export function createA2uiMirror(
       state.timer = null;
     }
     const queuedSurfaceGen = surfaceGens.get(surfaceId) ?? 0;
+    const queuedTurnSessionId = state.turnSessionId;
     const callerHadPendingDiscard =
       state.pendingOwnerDiscard ||
       (state.hydrating !== null && state.discardingOnHydrationGen === state.hydrationGen);
     const callerHadDirty =
       state.dirty || callerHadPendingDiscard || state.quarantined?.dirty === true;
     const callerTurn = state.turn;
+    let exitedForPriorTurn = false;
     const prev = state.writing ?? Promise.resolve(true);
     const run: Promise<boolean> = prev
       .catch(() => false)
@@ -2692,6 +3093,7 @@ export function createA2uiMirror(
         // H3: never let a queued follow-up write (such as an action retirement queued before an
         // owner conflict) conceal a predecessor's failure or mutate the new owner's state.
         if (!prevOk && (surfaceGens.get(surfaceId) ?? 0) !== queuedSurfaceGen) {
+          exitedForPriorTurn = true;
           return false;
         }
         while (state.hydrating !== null) {
@@ -2701,13 +3103,15 @@ export function createA2uiMirror(
         // document change while waiting on hydration, report unconfirmed (`false`) instead of
         // treating the newly clean state as saved.
         if (callerHadPendingDiscard) {
+          exitedForPriorTurn = true;
           return false;
         }
         if (
           callerHadDirty &&
-          ((surfaceGens.get(surfaceId) ?? 0) !== queuedSurfaceGen ||
+          (state.turnSessionId !== queuedTurnSessionId ||
             (callerTurn !== undefined && state.turn !== callerTurn))
         ) {
+          exitedForPriorTurn = true;
           return false;
         }
         const writeLoop = async (): Promise<boolean> => {
@@ -2734,12 +3138,13 @@ export function createA2uiMirror(
             }
             const writeVersion = state.version;
             const sendSurfaceGen = surfaceGens.get(surfaceId) ?? 0;
+            const sendTurnSessionId = state.turnSessionId;
             const sendTurn = state.turn;
             const secretPaths = effectiveSecretPaths(surfaceId, entry.components);
             const typed = draftToTyped(drafts.get(surfaceId), secretPaths, state.sentValues);
             const isNonEmpty = Object.keys(typed).length > 0;
             if (!isNonEmpty && !state.mayBePersisted) {
-              recordAckedVersion(state, sendSurfaceGen, writeVersion);
+              recordAckedVersion(state, sendSurfaceGen, sendTurnSessionId, writeVersion);
               if (state.version === writeVersion) {
                 state.dirty = false;
                 for (const [ptr, intent] of [...state.localIntents]) {
@@ -2776,19 +3181,38 @@ export function createA2uiMirror(
                 answer = await transport.call("a2ui.typed_keep", input);
               } finally {
                 state.settledWriteSeq += 1;
+                state.lastSettledWriteTurn = sendTurn;
               }
-              // Record the exact version durably acknowledged for `sendSurfaceGen` so concurrent
-              // waiters requiring a newer version (`state.version > writeVersion`) know it was
+              // Record the exact version durably acknowledged for `sendSurfaceGen` and
+              // `sendTurnSessionId` so concurrent waiters requiring a newer version know it was
               // NOT confirmed if an owner/document switch discarded newer edits (High #4).
-              recordAckedVersion(state, sendSurfaceGen, writeVersion);
-              // H6: discard stale acknowledgements that resolve after the surface was disposed,
-              // replaced, or switched to a newer turn/generation.
-              if (
-                disposed ||
-                typedStates.get(surfaceId) !== state ||
-                (surfaceGens.get(surfaceId) ?? 0) !== sendSurfaceGen ||
-                state.turn !== sendTurn
-              ) {
+              recordAckedVersion(state, sendSurfaceGen, sendTurnSessionId, writeVersion);
+              if (disposed || typedStates.get(surfaceId) !== state) {
+                return true;
+              }
+              const sameActiveSession =
+                state.turn === sendTurn && state.turnSessionId === sendTurnSessionId;
+              if (!sameActiveSession) {
+                // If this same session is currently quarantined while the pre-lock write just
+                // landed on disk, record the persisted evidence on the quarantined state so unlock
+                // reconciliation always re-writes clears, reverts, or retirements over it.
+                if (
+                  state.turn === undefined &&
+                  state.quarantined !== null &&
+                  state.quarantined.originTurn === sendTurn &&
+                  state.quarantined.turnSessionId === sendTurnSessionId
+                ) {
+                  if (isNonEmpty) {
+                    state.quarantined.mayBePersisted = true;
+                  }
+                  state.quarantined.dirty = true;
+                  state.quarantined.lastKnownDiskFlat.clear();
+                  for (const [ptr, val] of Object.entries(typed)) {
+                    state.quarantined.lastKnownDiskFlat.set(ptr, JSON.stringify(val));
+                  }
+                } else {
+                  exitedForPriorTurn = true;
+                }
                 return true;
               }
               state.committedWriteSeq += 1;
@@ -2814,13 +3238,6 @@ export function createA2uiMirror(
                   state.pendingRetirements.delete(ptr);
                 }
               }
-              if (state.version === writeVersion) {
-                state.dirty = false;
-                return true;
-              }
-              // A newer edit arrived while `a2ui.typed_keep` was in flight. If the draft became
-              // empty (cleared during flight) or no debounce timer is pending, immediately loop and
-              // persist the latest state so clears and flushes are never dropped.
               const latestEntry = store.getState().surfaces[surfaceId];
               if (latestEntry === undefined) {
                 state.dirty = false;
@@ -2831,8 +3248,23 @@ export function createA2uiMirror(
                 effectiveSecretPaths(surfaceId, latestEntry.components),
                 state.sentValues,
               );
+              const latestMatchesWritten =
+                canonicalTypedString(latestTyped) === canonicalTypedString(typed);
+              if (
+                state.version === writeVersion &&
+                latestMatchesWritten &&
+                state.pendingRetirements.size === 0
+              ) {
+                state.dirty = false;
+                return true;
+              }
+              // A newer edit, revert, clear, or retirement arrived while `a2ui.typed_keep` was in
+              // flight (including across a same-turn lock/unlock cycle). Mark dirty and immediately
+              // loop whenever the desired state is empty, diverges from what just landed, or no
+              // debounce timer is pending.
+              state.dirty = true;
               const latestIsEmpty = Object.keys(latestTyped).length === 0;
-              if (latestIsEmpty || state.timer === null) {
+              if (latestIsEmpty || !latestMatchesWritten || state.timer === null) {
                 if (state.timer !== null) {
                   clearTimeout(state.timer);
                   state.timer = null;
@@ -2847,7 +3279,10 @@ export function createA2uiMirror(
               // H6: if a newer generation/turn already superseded this in-flight write, do NOT
               // clobber the new owner's draft or turn, while still reporting unconfirmed on conflict
               // or lock so callers from the old turn know it did not commit.
-              if ((surfaceGens.get(surfaceId) ?? 0) !== sendSurfaceGen || state.turn !== sendTurn) {
+              const stillSameSession =
+                state.turn === sendTurn && state.turnSessionId === sendTurnSessionId;
+              if (!stillSameSession) {
+                exitedForPriorTurn = true;
                 return isUnknownSurfaceError(error);
               }
               if (isLockedError(error)) {
@@ -2858,7 +3293,13 @@ export function createA2uiMirror(
                 // H3: owner (or panel document) changed. Retire the stale draft from view and memory,
                 // trigger fresh hydration for the new owner so subsequent edits save cleanly, and
                 // report unconfirmed (`false`) so dismissal and `window_end` are not acknowledged.
-                recordDiscardedDirtyVersion(state, sendSurfaceGen, state.version);
+                recordDiscardedDirtyVersion(
+                  surfaceId,
+                  state,
+                  sendSurfaceGen,
+                  sendTurnSessionId,
+                  state.version,
+                );
                 drafts.delete(surfaceId);
                 notifyDraftHydrated(surfaceId, emptyDraftFor(surfaceId));
                 cancelHydration(state);
@@ -2871,6 +3312,7 @@ export function createA2uiMirror(
                 state.pendingRetirements.clear();
                 state.lastKnownDiskFlat.clear();
                 state.dispatchedValues.clear();
+                state.fieldEditVersions.clear();
                 state.quarantined = null;
                 state.staleClearedSnapshot.clear();
                 if (state.timer !== null) {
@@ -2879,9 +3321,10 @@ export function createA2uiMirror(
                 }
                 state.turnSessionId += 1;
                 bumpSurfaceGen(surfaceId);
+                revalidateSiblings(surfaceId);
                 const latestEntry = store.getState().surfaces[surfaceId];
                 if (latestEntry?.catalogKnown && hasDraftBinding(latestEntry.components)) {
-                  hydrateTyped(surfaceId, true);
+                  hydrateTyped(surfaceId, true, { skipSiblingSweep: true });
                 }
                 return false;
               }
@@ -2902,6 +3345,24 @@ export function createA2uiMirror(
       .finally(() => {
         if (state.writing === run) {
           state.writing = null;
+        }
+        // When an obsolete prior-turn writer exits while the confirmed current turn still holds
+        // dirty edits or pending retirements with no active timer, re-arm debounce so the current
+        // turn's automatic save is never stranded.
+        if (
+          exitedForPriorTurn &&
+          !disposed &&
+          typedStates.get(surfaceId) === state &&
+          store.getState().surfaces[surfaceId] !== undefined &&
+          state.writing === null &&
+          state.timer === null &&
+          state.turn !== undefined &&
+          (state.dirty || state.pendingRetirements.size > 0)
+        ) {
+          state.timer = setTimeout(() => {
+            state.timer = null;
+            void sendTyped(surfaceId);
+          }, A2UI_TYPED_DEBOUNCE_MS);
         }
       });
     state.writing = run;
@@ -2926,9 +3387,24 @@ export function createA2uiMirror(
     );
   };
 
+  const hasAnyPendingTyped = (): boolean => {
+    for (const id of typedStates.keys()) {
+      if (hasPendingTyped(id)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const beginFlushWindow = (): (() => boolean) => {
+    const startSeq = globalDiscardSeq;
+    return () => !hasAnyPendingTyped() && !hasUnconfirmedDiscardsSince(startSeq);
+  };
+
   interface FlushRequirement {
     state: TypedState;
     surfaceGen: number;
+    turnSessionId: number;
     requiredVersion: number;
     sawDirty: boolean;
     sawOwnerDiscard: boolean;
@@ -2938,6 +3414,8 @@ export function createA2uiMirror(
     if (disposed) {
       return true;
     }
+    const startGlobalDiscardSeq = globalDiscardSeq;
+    const startState = surfaceId !== undefined ? typedStates.get(surfaceId) : undefined;
     let allConfirmed = true;
     const failedVersions = new Map<string, number>();
     const requirements = new Map<string, FlushRequirement>();
@@ -2950,12 +3428,13 @@ export function createA2uiMirror(
         requirements.set(id, {
           state,
           surfaceGen: currentGen,
+          turnSessionId: state.turnSessionId,
           requiredVersion: state.version,
           sawDirty: isDirtyOrWriting,
           sawOwnerDiscard: awaitingOwnerDiscard,
         });
       } else {
-        if (existing.state === state && existing.surfaceGen === currentGen) {
+        if (existing.state === state && existing.turnSessionId === state.turnSessionId) {
           existing.requiredVersion = Math.max(existing.requiredVersion, state.version);
           if (isDirtyOrWriting) {
             existing.sawDirty = true;
@@ -3056,13 +3535,20 @@ export function createA2uiMirror(
         }
       }
       if (currentState !== req.state || currentGen !== req.surfaceGen) {
-        const acked = req.state.ackedVersionByGen.get(req.surfaceGen) ?? 0;
-        if (acked < req.requiredVersion) {
+        const ackedByGen = req.state.ackedVersionByGen.get(req.surfaceGen) ?? 0;
+        const ackedBySession =
+          currentState === req.state && req.state.turnSessionId === req.turnSessionId
+            ? (req.state.ackedVersionBySession.get(req.turnSessionId) ?? 0)
+            : 0;
+        if (Math.max(ackedByGen, ackedBySession) < req.requiredVersion) {
           allConfirmed = false;
         }
       } else if (req.state.dirty || req.state.quarantined?.dirty === true) {
         allConfirmed = false;
       }
+    }
+    if (hasUnconfirmedDiscardsSince(startGlobalDiscardSeq, surfaceId, startState)) {
+      allConfirmed = false;
     }
     const finalTargets = surfaceId !== undefined ? [surfaceId] : [...typedStates.keys()];
     for (const id of finalTargets) {
@@ -3266,6 +3752,9 @@ export function createA2uiMirror(
         bumpSurfaceGen(batch.surfaceId);
       }
       reconcileDefinitionSecrets(batch.surfaceId, current?.components ?? null, result.entry);
+      if (definesSurface(batch)) {
+        normalizeSurfaceDraftContainer(batch.surfaceId, result.entry.components);
+      }
       turnChangedByBatch = reconcileBatchTurn(
         batch.surfaceId,
         result.entry,
@@ -3319,6 +3808,15 @@ export function createA2uiMirror(
       const kept = buffered.filter(definesSurface);
       if (kept.length > 0 && entry !== undefined) {
         buffers.set(surfaceId, kept);
+      }
+      if (entry?.catalogKnown && hasDraftBinding(entry.components)) {
+        const state = typedStates.get(surfaceId);
+        if (state !== undefined && state.turn === undefined && state.hydrating === null) {
+          const hadAuthoritativeTurn = buffered.some(
+            (candidate) => extractBatchTurn(candidate) !== undefined,
+          );
+          hydrateTyped(surfaceId, true, { fromTurnless: !hadAuthoritativeTurn });
+        }
       }
       return;
     }
@@ -3399,6 +3897,9 @@ export function createA2uiMirror(
       const state = jsonClone(answer.value);
       next = { ...next, state, revision: covered, resyncing: false };
       reconcileDefinitionSecrets(surfaceId, entry.components, next);
+      if (defined) {
+        normalizeSurfaceDraftContainer(surfaceId, next.components);
+      }
       const turnChangedByBatch = reconcileBatchTurn(
         surfaceId,
         next,
@@ -3568,12 +4069,17 @@ export function createA2uiMirror(
             hydrateTyped(
               surfaceId,
               existingTyped === undefined || existingTyped.turn === undefined,
+              { fromTurnless: true },
             );
           } else if (
             existingTyped === undefined ||
-            (existingTyped.turn === undefined && existingTyped.hydrating === null)
+            (existingTyped.turn === undefined && existingTyped.hydrating === null) ||
+            existingTyped.activeHydration?.fromTurnless === true
           ) {
-            hydrateTyped(surfaceId, true);
+            hydrateTyped(
+              surfaceId,
+              existingTyped === undefined || existingTyped.turn === undefined,
+            );
           }
         }
       }
@@ -3583,11 +4089,32 @@ export function createA2uiMirror(
       // Immediately reconcile an authoritative turn change before buffering so A's view is hidden
       // while resync waits and stays hidden if `a2ui.state_get` fails (Critical #3).
       const gapBatchTurn = extractBatchTurn(batch);
-      reconcileBatchTurn(surfaceId, entry, gapBatchTurn, batch.revision, false);
+      const gapTurnChanged = reconcileBatchTurn(
+        surfaceId,
+        entry,
+        gapBatchTurn,
+        batch.revision,
+        false,
+      );
       if (gapBatchTurn === undefined) {
-        const existingTyped = typedStates.get(surfaceId);
-        if (existingTyped !== undefined && existingTyped.hydrating !== null) {
+        // Turnless revision gap (e.g. locked B during a gap): immediately quarantine any confirmed
+        // visible draft on a draft-bearing surface (preserving scoped edits for same-turn
+        // recovery); `resynced` or `resyncFailed` will then revalidate independently via
+        // `a2ui.typed_get`.
+        const hasDraftSurface = entry.catalogKnown && hasDraftBinding(entry.components);
+        if (hasDraftSurface) {
+          const existingTyped = getTypedState(surfaceId);
           cancelHydration(existingTyped);
+          quarantineDraft(surfaceId, existingTyped);
+        }
+      } else if (!gapTurnChanged) {
+        const existingTyped = typedStates.get(surfaceId);
+        if (
+          existingTyped?.activeHydration?.fromTurnless === true &&
+          entry.catalogKnown &&
+          hasDraftBinding(entry.components)
+        ) {
+          hydrateTyped(surfaceId, existingTyped.turn === undefined);
         }
       }
       // Behind any definitions a failed resync kept for this one.
@@ -3609,11 +4136,28 @@ export function createA2uiMirror(
         // here as well as there.
         let live = true;
         let inOpening = true;
+        let completedOpenings = 0;
+        let currentOpeningId: number | null = null;
+        const openingSeen = new Set<string>();
+        const surfacesFromSubscription = new Set<string>();
         const unsubscribe = transport.subscribe(
           (batch, meta) => {
-            if (live) {
-              receiveWithOrigin(batch, meta?.opening ?? inOpening);
+            if (!live) {
+              return;
             }
+            const isOpening = meta?.opening ?? inOpening;
+            if (isRecord(batch) && typeof batch.surfaceId === "string") {
+              surfacesFromSubscription.add(batch.surfaceId);
+              if (isOpening) {
+                const oid = meta?.openingId ?? 0;
+                if (currentOpeningId !== oid) {
+                  currentOpeningId = oid;
+                  openingSeen.clear();
+                }
+                openingSeen.add(batch.surfaceId);
+              }
+            }
+            receiveWithOrigin(batch, isOpening);
           },
           () => {
             if (live && !disposed) {
@@ -3626,6 +4170,25 @@ export function createA2uiMirror(
               inOpening = false;
               store.setState({ subscribeFailed: true });
             }
+          },
+          (openingId) => {
+            if (!live || disposed) {
+              return;
+            }
+            const oid = openingId ?? 0;
+            const seen = currentOpeningId === oid ? new Set(openingSeen) : new Set<string>();
+            openingSeen.clear();
+            currentOpeningId = null;
+            inOpening = false;
+            if (completedOpenings > 0 || surfacesFromSubscription.size > seen.size) {
+              for (const sid of [...surfacesFromSubscription]) {
+                if (!seen.has(sid)) {
+                  invalidateOmittedSurface(sid);
+                  surfacesFromSubscription.delete(sid);
+                }
+              }
+            }
+            completedOpenings += 1;
           },
         );
         stop = () => {
@@ -3741,6 +4304,15 @@ export function createA2uiMirror(
             draftToTyped(snapshotDraft, effectiveSecretPaths(surfaceId, entry.components)),
           )
         : new Map<string, string>();
+      const sentFieldVersions = new Map<string, number>();
+      for (const path of sentSnapshot.keys()) {
+        sentFieldVersions.set(
+          path,
+          actionTypedState !== undefined
+            ? fieldEditVersionAt(actionTypedState.fieldEditVersions, path)
+            : 0,
+        );
+      }
       const needsTurnCheck =
         sentSnapshot.size > 0 ||
         actionReferencesDraft(entry.components, request.sourceComponentId, request.event);
@@ -3783,7 +4355,10 @@ export function createA2uiMirror(
           const nextVersion = state.version + 1;
           let retiredAny = false;
           for (const [path, serialized] of sentSnapshot) {
+            const capturedVer = sentFieldVersions.get(path) ?? 0;
+            const currentVer = fieldEditVersionAt(state.fieldEditVersions, path);
             if (
+              currentVer === capturedVer &&
               Object.getOwnPropertyDescriptor(currentFlat, path) !== undefined &&
               JSON.stringify(currentFlat[path]) === serialized
             ) {
@@ -3815,7 +4390,8 @@ export function createA2uiMirror(
           return;
         }
         // If the originating turn was quarantined while the accepted action reply was in flight,
-        // apply matching retirements to the quarantined turn while preserving newer edits.
+        // apply matching retirements to the quarantined turn while preserving newer edits (even
+        // when the person changed or cleared and retyped the same text).
         if (
           expectedTurn !== undefined &&
           state.quarantined !== null &&
@@ -3831,6 +4407,14 @@ export function createA2uiMirror(
           for (const [path, serialized] of sentSnapshot) {
             const segs = parsePointer(path);
             if (segs !== null && isSecretPointer(segs, secretSegments)) {
+              continue;
+            }
+            const capturedVer = sentFieldVersions.get(path) ?? 0;
+            const currentVer = Math.max(
+              fieldEditVersionAt(state.fieldEditVersions, path),
+              fieldEditVersionAt(q.fieldEditVersions, path),
+            );
+            if (currentVer !== capturedVer) {
               continue;
             }
             const liveIntent = state.localIntents.get(path);
@@ -3910,8 +4494,10 @@ export function createA2uiMirror(
           ) {
             if (actionTypedState.dirty) {
               recordDiscardedDirtyVersion(
+                surfaceId,
                 actionTypedState,
                 actionSurfaceGen,
+                actionTurnSessionId,
                 actionTypedState.version,
               );
             }
@@ -3927,6 +4513,7 @@ export function createA2uiMirror(
             actionTypedState.pendingRetirements.clear();
             actionTypedState.lastKnownDiskFlat.clear();
             actionTypedState.dispatchedValues.clear();
+            actionTypedState.fieldEditVersions.clear();
             actionTypedState.quarantined = null;
             actionTypedState.staleClearedSnapshot.clear();
             if (actionTypedState.timer !== null) {
@@ -3935,9 +4522,10 @@ export function createA2uiMirror(
             }
             actionTypedState.turnSessionId += 1;
             bumpSurfaceGen(surfaceId);
+            revalidateSiblings(surfaceId);
             const latest = store.getState().surfaces[surfaceId];
             if (latest?.catalogKnown && hasDraftBinding(latest.components)) {
-              hydrateTyped(surfaceId, true);
+              hydrateTyped(surfaceId, true, { skipSiblingSweep: true });
             }
           }
           return;
@@ -4021,8 +4609,10 @@ export function createA2uiMirror(
             release();
             if (actionTypedState.dirty) {
               recordDiscardedDirtyVersion(
+                surfaceId,
                 actionTypedState,
                 actionSurfaceGen,
+                actionTurnSessionId,
                 actionTypedState.version,
               );
             }
@@ -4042,8 +4632,10 @@ export function createA2uiMirror(
             actionTypedState.pendingRetirements.clear();
             actionTypedState.lastKnownDiskFlat.clear();
             actionTypedState.dispatchedValues.clear();
+            actionTypedState.fieldEditVersions.clear();
             actionTypedState.quarantined = null;
             actionTypedState.staleClearedSnapshot.clear();
+            revalidateSiblings(surfaceId);
             const secretPaths = effectiveSecretPaths(surfaceId, latest.components);
             const mixedContainers = mixedDraftContainersOf(latest.components);
             const hydratedDraft = isRecord(answer.typed)
@@ -4086,11 +4678,16 @@ export function createA2uiMirror(
       );
       return true;
     },
-    rememberDraft(surfaceId, value) {
+    rememberDraft(surfaceId, value, sourceDraftGen) {
       const entry = store.getState().surfaces[surfaceId];
       if (disposed || entry === undefined) {
         return;
       }
+      const currentDraftGen = draftGens.get(surfaceId) ?? 0;
+      if (sourceDraftGen !== undefined && sourceDraftGen < currentDraftGen) {
+        return;
+      }
+      const skipStaleEchoCheck = sourceDraftGen !== undefined && sourceDraftGen === currentDraftGen;
       const prevDraft = drafts.get(surfaceId);
       const cloned = jsonClone(value);
       drafts.set(surfaceId, cloned);
@@ -4122,7 +4719,15 @@ export function createA2uiMirror(
           : state.observedBatchTurn !== undefined
             ? state.observedBatchTurn
             : null;
-      recordLocalIntents(state, prevDraft, cloned, state.version, originTurn, mixedContainers);
+      recordLocalIntents(
+        state,
+        prevDraft,
+        cloned,
+        state.version,
+        originTurn,
+        mixedContainers,
+        skipStaleEchoCheck,
+      );
       if (state.timer !== null) {
         clearTimeout(state.timer);
         state.timer = null;
@@ -4143,10 +4748,18 @@ export function createA2uiMirror(
         void sendTyped(surfaceId);
       }, A2UI_TYPED_DEBOUNCE_MS);
     },
+    draftGeneration(surfaceId) {
+      return draftGens.get(surfaceId) ?? 0;
+    },
     draft(surfaceId) {
       return jsonClone(drafts.get(surfaceId));
     },
     hasPendingTyped,
+    hasAnyPendingTyped,
+    beginFlushWindow,
+    invalidateAccount() {
+      revalidateSiblings(null);
+    },
     flushTyped,
     recordError,
     reportPaint({ surfaceId, revision, receivedAt }) {

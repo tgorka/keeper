@@ -4109,9 +4109,9 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
 
     // 1. `typed_keep` at exact `TYPED_MAX_BYTES`:
     //    - 2-element array with secret `""` or `0` at index 0 compacts to `/draft/items/1`
-    //    - multi-element array with secret `""` or `"s"` at index 0 stays readable & <= max_bytes
+    //    - multi-element array with secret `""`, `"s"`, or 1-byte `0` at index 0 strips cleanly to
+    //      `null` (never `[damaged]`, zero secret bytes on disk, `effective_typed_bytes <= max_bytes`)
     //    - trailing secret `""` at index 1 trims cleanly
-    //    - uncompactable 1-byte secret `0` in multi-element array is refused before disk write
     {
         let dir = tempfile::tempdir().expect("tmp");
         let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
@@ -4147,8 +4147,9 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
             assert!(serde_json::to_string(&got.typed).expect("json").len() <= max_bytes);
         }
 
-        // Multi-element array with secret `""` and `"s"` at index 0 stays readable.
-        for secret_val in [json!(""), json!("s")] {
+        // Multi-element array with secret `""`, `"s"`, and 1-byte `0` at index 0 strips cleanly to
+        // `null` while staying 100% readable under `typed_map_stored`.
+        for secret_val in [json!(""), json!("s"), json!(0)] {
             let draft = pad_to_max(json!([secret_val, "first-public", "second-public"]));
             let turn = turn_for(&store, "max_keep_arr");
             store
@@ -4165,9 +4166,13 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                 .expect("typed_get multi-element must succeed cleanly");
             assert_eq!(
                 got.typed.get("/draft/items"),
-                Some(&json!(["", "first-public", "second-public"]))
+                Some(&json!([null, "first-public", "second-public"]))
             );
-            assert!(serde_json::to_string(&got.typed).expect("json").len() <= max_bytes);
+            let raw = serde_json::to_string(&got.typed).expect("json");
+            assert!(
+                validate::effective_typed_bytes(u64::try_from(raw.len()).expect("u64"), &got.typed)
+                    <= LIMITS.typed_max_bytes
+            );
         }
 
         // Trailing secret element at index 1 shrinks by popping trailing null.
@@ -4199,42 +4204,57 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
             .expect("typed_get trail");
         assert_eq!(got_t.typed.get("/draft/items"), Some(&json!(["keep-head"])));
 
-        // Uncompactable multi-element 65,536-byte array where 1-byte `0` cannot fit
-        // must be refused by `typed_keep` with `a2ui_typed_bytes` and never stored.
-        let multi_draft = pad_to_max(json!([0, "a", "b"]));
-        let turn_m = turn_for(&store, "max_keep_arr");
+        // Caller write admission still strictly refuses > 65,536 raw bytes even with array nulls.
+        let mut over_with_null = pad_to_max(json!([null, "a", "b"]));
+        over_with_null.insert("/draft/extra".to_owned(), json!("x"));
         let err = store
             .typed_keep(TypedKeepInput {
                 surface_id: "max_keep_arr".to_owned(),
-                typed: multi_draft,
-                turn: turn_m,
+                typed: over_with_null,
+                turn: turn_for(&store, "max_keep_arr"),
             })
-            .expect_err("uncompactable expansion refused before disk write");
+            .expect_err("caller write > 65536 raw bytes refused");
         assert_eq!(err.code(), Code::ResourceExhausted);
         assert_eq!(err.reason(), Some(reason::TYPED_BYTES));
     }
 
-    // 2. Reclassification of BOTH live (`typed`) and historical (`kept_typed`) rows
-    //    at exact `TYPED_MAX_BYTES` keeps every non-secret field readable and bounded,
-    //    with zero secret bytes remaining on disk.
+    // 2. Reclassification of BOTH live (`typed`) and historical (`kept_typed`) rows at exact
+    //    `TYPED_MAX_BYTES` with `[0, "a", "b"]` keeps both live and kept rows 100% readable
+    //    (NEVER `[damaged]`), preserves every non-secret element & index, erases all secret bytes,
+    //    and round-trips through `state_export(include_typed: true)` -> `state_check` ->
+    //    `surface_restore`.
     {
+        let v1_components = || -> Vec<Map<String, Value>> {
+            serde_json::from_value(json!([
+                {"id": "root", "component": "Column", "children": ["f0", "f1", "f2"]},
+                {"id": "f0", "component": "TextField", "label": "Zero", "value": {"@path": "/draft/items/0"}},
+                {"id": "f1", "component": "TextField", "label": "One", "value": {"@path": "/draft/items/1"}},
+                {"id": "f2", "component": "TextField", "label": "Two", "value": {"@path": "/draft/items/2"}},
+            ]))
+            .expect("v1 components")
+        };
+
         let dir = tempfile::tempdir().expect("tmp");
         let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
-        assert_eq!(
-            store.arrive(Arrival {
-                surface_id: "reclass_max_arr".to_owned(),
-                remote: Remote::Surface {
-                    epoch: 1,
-                    definition_rev: 1,
+        let token = store
+            .surface_upsert(
+                Caller::Agent,
+                SurfaceUpsertInput {
+                    surface_id: "reclass_max_arr".to_owned(),
+                    owner_token: None,
                     title: Some("Reclass Max".to_owned()),
-                    definition: Some(build_surface_def(false, false)),
+                    catalog_id: CATALOG_ID.to_owned(),
+                    slot: None,
+                    send_data_model: None,
+                    components: v1_components(),
+                    state: Some(Map::new()),
                 },
-            }),
-            Receipt::Applied
-        );
+            )
+            .expect("upsert v1")
+            .owner_token;
 
-        // Kept row: exact 65,536 bytes with multi-element array holding 1-char secret `"Z"`!
-        let kept_draft = pad_to_max(json!(["Z", "kept-a", "kept-b"]));
+        // Kept row: exact 65,536 bytes with `[0, "kept-a", "kept-b"]`.
+        let kept_draft = pad_to_max(json!([0, "kept-a", "kept-b"]));
         store
             .typed_keep(TypedKeepInput {
                 surface_id: "reclass_max_arr".to_owned(),
@@ -4244,21 +4264,24 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
             .expect("seed kept draft");
 
         // Replace definition (still non-secret) so the draft moves into `kept_typed`.
-        assert_eq!(
-            store.arrive(Arrival {
-                surface_id: "reclass_max_arr".to_owned(),
-                remote: Remote::Surface {
-                    epoch: 1,
-                    definition_rev: 2,
+        store
+            .surface_upsert(
+                Caller::Agent,
+                SurfaceUpsertInput {
+                    surface_id: "reclass_max_arr".to_owned(),
+                    owner_token: token.clone(),
                     title: Some("Reclass Max v2".to_owned()),
-                    definition: Some(build_surface_def(false, false)),
+                    catalog_id: CATALOG_ID.to_owned(),
+                    slot: None,
+                    send_data_model: None,
+                    components: v1_components(),
+                    state: None,
                 },
-            }),
-            Receipt::Applied
-        );
+            )
+            .expect("upsert v2");
 
-        // Live row: exact 65,536 bytes with 2-element array holding `0` at index 0.
-        let live_draft = pad_to_max(json!([0, "live-public"]));
+        // Live row: exact 65,536 bytes with `[0, "a", "b"]`.
+        let live_draft = pad_to_max(json!([0, "a", "b"]));
         store
             .typed_keep(TypedKeepInput {
                 surface_id: "reclass_max_arr".to_owned(),
@@ -4267,12 +4290,23 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
             })
             .expect("seed live draft");
 
-        // Reclassify `/draft/items/0` as secret!
+        // Reclassify `/draft/items/0` as secret via a newer-catalog definition arrival!
+        let live_epoch: u64 = {
+            let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+            let e: i64 = conn
+                .query_row(
+                    "SELECT epoch FROM surface WHERE surface_id = 'reclass_max_arr'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("epoch");
+            u64::try_from(e).expect("u64")
+        };
         assert_eq!(
             store.arrive(Arrival {
                 surface_id: "reclass_max_arr".to_owned(),
                 remote: Remote::Surface {
-                    epoch: 1,
+                    epoch: live_epoch,
                     definition_rev: 3,
                     title: Some("Reclass Max v3".to_owned()),
                     definition: Some(build_surface_def(true, false)),
@@ -4281,20 +4315,19 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
             Receipt::Applied
         );
 
-        // Live row remains readable with public field verbatim and size <= TYPED_MAX_BYTES.
+        // Live row stays readable with `[null, "a", "b"]` (NEVER `[damaged]`).
         let got_live = store
             .typed_get(TypedGetInput {
                 surface_id: "reclass_max_arr".to_owned(),
             })
             .expect("live typed_get must stay readable after reclassification");
         assert_eq!(
-            got_live.typed.get("/draft/items/1"),
-            Some(&json!("live-public"))
+            got_live.typed.get("/draft/items"),
+            Some(&json!([null, "a", "b"]))
         );
 
-        // Kept row also remains readable (no `SavedPart::Typed` loss) with public fields verbatim.
+        // Kept row stays readable with `[null, "kept-a", "kept-b"]` (no `SavedPart::Typed` loss).
         let listed = store.kept_list(&KeptListInput::default()).expect("list");
-        assert!(!listed.kept.is_empty());
         let kept_with_typed = listed
             .kept
             .iter()
@@ -4305,34 +4338,140 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                 text: None,
                 kept_id: Some(kept_with_typed.kept_id.clone()),
             })
-            .expect("state_check");
-        assert_eq!(checked.reason.as_deref(), Some(reason::SAVED_NEWER));
+            .expect("state_check kept");
+        assert!(checked.drawable);
         assert!(checked.parts.is_none());
         let checked_typed = checked.saved.and_then(|p| p.typed).expect("kept typed");
         assert_eq!(
             checked_typed.get("/draft/items"),
-            Some(&json!(["", "kept-a", "kept-b"]))
+            Some(&json!([null, "kept-a", "kept-b"]))
         );
-        assert!(!raw_disk_contains(dir.path(), "\"Z\""));
 
-        // Verify stored bytes in SQLite never exceed `TYPED_MAX_BYTES`.
+        // Neither live nor kept SQLite row became `[damaged]`.
         let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
-        let live_len: i64 = conn
+        let live_raw: String = conn
             .query_row(
-                "SELECT length(CAST(typed AS BLOB)) FROM typed WHERE surface_id = 'reclass_max_arr'",
+                "SELECT typed FROM typed WHERE surface_id = 'reclass_max_arr'",
                 [],
                 |r| r.get(0),
             )
-            .expect("live len");
-        assert!(usize::try_from(live_len).expect("usize") <= max_bytes);
-        let kept_len: i64 = conn
-            .query_row(
-                "SELECT length(CAST(typed AS BLOB)) FROM kept_typed LIMIT 1",
-                [],
-                |r| r.get(0),
+            .expect("live raw");
+        assert_ne!(live_raw, "[damaged]");
+        let kept_raw: String = conn
+            .query_row("SELECT typed FROM kept_typed LIMIT 1", [], |r| r.get(0))
+            .expect("kept raw");
+        assert_ne!(kept_raw, "[damaged]");
+
+        // Update back to drawable `keeper:a2ui/v1` (preserving the 65,536+3-byte reclassified live
+        // row) and verify `state_export(include_typed: true)` -> `state_check` -> `surface_restore`
+        // round-trips `[null, "a", "b"]` cleanly.
+        store
+            .surface_upsert(
+                Caller::Agent,
+                SurfaceUpsertInput {
+                    surface_id: "reclass_max_arr".to_owned(),
+                    owner_token: token,
+                    title: Some("Reclass Max v4".to_owned()),
+                    catalog_id: CATALOG_ID.to_owned(),
+                    slot: None,
+                    send_data_model: None,
+                    components: v1_components(),
+                    state: None,
+                },
             )
-            .expect("kept len");
-        assert!(usize::try_from(kept_len).expect("usize") <= max_bytes);
+            .expect("upsert back to v1");
+
+        let exported = store
+            .state_export(
+                Caller::Person,
+                StateExportInput {
+                    surface_id: "reclass_max_arr".to_owned(),
+                    owner_token: None,
+                    tags: None,
+                    include_typed: Some(true),
+                },
+            )
+            .expect("state_export include_typed");
+        let checked_export = store
+            .state_check(&StateCheckInput {
+                text: Some(exported.text.clone()),
+                kept_id: None,
+            })
+            .expect("state_check exported file");
+        assert!(checked_export.drawable);
+        assert!(checked_export.parts.is_none());
+        assert_eq!(
+            checked_export
+                .saved
+                .as_ref()
+                .and_then(|s| s.typed.as_ref())
+                .and_then(|t| t.get("/draft/items")),
+            Some(&json!([null, "a", "b"]))
+        );
+        let restored = store
+            .surface_restore(&SurfaceRestoreInput {
+                text: Some(exported.text),
+                kept_id: None,
+                here: None,
+            })
+            .expect("surface_restore beside");
+        let restored_typed = store
+            .typed_get(TypedGetInput {
+                surface_id: restored.surface_id,
+            })
+            .expect("typed_get restored");
+        assert_eq!(
+            restored_typed.typed.get("/draft/items"),
+            Some(&json!([null, "a", "b"]))
+        );
+    }
+
+    // 3. Alternating worst-case `[0, 1, 0, 1, ...]` at exact 65,536 bytes stripped on every even
+    //    index (~114,688 raw bytes, effective <= 65,536) passes `typed_map_stored`, while tampered
+    //    > 65,536 plain strings (0 array nulls) and > 131,072 raw bytes are strictly rejected.
+    {
+        use std::collections::BTreeSet;
+        let prefix = r#"{"/draft/items":["#;
+        let suffix = "]}";
+        let pair_count = (max_bytes - prefix.len() - suffix.len() - 2) / 4;
+        let mut arr = Vec::with_capacity(pair_count * 2 + 1);
+        for _ in 0..pair_count {
+            arr.push(json!(0));
+            arr.push(json!(1));
+        }
+        let mut alt = Map::new();
+        alt.insert("/draft/items".to_owned(), Value::Array(arr));
+        let cur_len = serde_json::to_string(&alt).expect("json").len();
+        assert!(cur_len <= max_bytes);
+        validate::typed_map(&alt).expect("initial alternating array fits 65536");
+
+        let secrets: BTreeSet<String> = (0..pair_count)
+            .map(|i| format!("/draft/items/{}", i * 2))
+            .collect();
+        validate::strip_secret_typed(&mut alt, &secrets);
+        let stripped_json = serde_json::to_string(&alt).expect("json");
+        assert!(stripped_json.len() > max_bytes);
+        assert!(stripped_json.len() <= max_bytes * 2);
+        validate::typed_map_stored(&alt).expect("stripped alternating array stays readable");
+        assert!(crate::store::parse_kept_typed(&stripped_json).is_some());
+
+        // Tampered plain strings > 65,536 bytes (0 array nulls) must still be rejected.
+        let mut plain_over = pad_to_max(json!(["plain"]));
+        plain_over.insert("/draft/over".to_owned(), json!("x"));
+        assert!(validate::typed_map_stored(&plain_over).is_err());
+        assert!(
+            crate::store::parse_kept_typed(&serde_json::to_string(&plain_over).expect("json"))
+                .is_none()
+        );
+
+        // Tampered payload > 131,072 raw bytes (even filled with array nulls) must be rejected.
+        let huge_nulls: Vec<Value> = std::iter::repeat_n(Value::Null, 27_000).collect();
+        let mut raw_over = Map::new();
+        raw_over.insert("/draft/items".to_owned(), Value::Array(huge_nulls));
+        let raw_over_json = serde_json::to_string(&raw_over).expect("json");
+        assert!(raw_over_json.len() > max_bytes * 2);
+        assert!(validate::typed_map_stored(&raw_over).is_err());
+        assert!(crate::store::parse_kept_typed(&raw_over_json).is_none());
     }
 }
 
@@ -4534,4 +4673,372 @@ fn malformed_null_owner_columns_preserve_byte_isolation_and_removal_protection()
         )
         .expect("null typed count");
     assert_eq!(surviving_null_typed, 2);
+}
+
+/// `kept_remove(surface_id)` (`remove_left`) must refuse with `OtherOwnerTyped`
+/// when another account (or a malformed `NULL`-owner row) holds live `typed`
+/// text on the left surface, and must guard against a concurrent account switch
+/// inside the SQLite `BEGIN IMMEDIATE` transaction via `commit_guarded`.
+#[test]
+fn kept_remove_surface_id_guards_owner_and_blocks_cross_account_or_null_owner_typed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use keeper_a2ui_api::{Change, PortError, RemoteCallback, StateBackend};
+
+    use crate::LocalSqliteBackend;
+
+    type GuardHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    struct LeftGuardBackend {
+        inner: LocalSqliteBackend,
+        fail_refused_keep: Arc<AtomicBool>,
+        on_guarded: GuardHook,
+    }
+
+    impl StateBackend for LeftGuardBackend {
+        fn peer_id(&self) -> Result<keeper_a2ui_api::PeerId, PortError> {
+            self.inner.peer_id()
+        }
+        fn load(&self) -> Result<Vec<keeper_a2ui_api::StoredSurface>, PortError> {
+            self.inner.load()
+        }
+        fn surface(
+            &self,
+            surface_id: &str,
+        ) -> Result<Option<keeper_a2ui_api::StoredSurface>, PortError> {
+            self.inner.surface(surface_id)
+        }
+        fn floors(&self) -> Result<keeper_a2ui_api::Floors, PortError> {
+            self.inner.floors()
+        }
+        fn kept(
+            &self,
+            now_ms: u64,
+            owner: &TypedOwner,
+        ) -> Result<Vec<keeper_a2ui_api::KeptRow>, PortError> {
+            self.inner.kept(now_ms, owner)
+        }
+        fn kept_whole(
+            &self,
+            kept_id: &str,
+            now_ms: u64,
+            owner: &TypedOwner,
+        ) -> Result<Option<keeper_a2ui_api::KeptWhole>, PortError> {
+            self.inner.kept_whole(kept_id, now_ms, owner)
+        }
+        fn typed_get(
+            &self,
+            surface_id: &str,
+            owner: &TypedOwner,
+        ) -> Result<Option<String>, PortError> {
+            self.inner.typed_get(surface_id, owner)
+        }
+        fn surface_typed_raw(&self, surface_id: &str) -> Result<Vec<Option<String>>, PortError> {
+            self.inner.surface_typed_raw(surface_id)
+        }
+        fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
+            self.inner.typed_dropped(owner)
+        }
+        fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+            self.inner.remove_kept(kept_id, owner)
+        }
+        fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+            self.inner.remove_kept_of(panel_id, owner)
+        }
+        fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
+            self.inner.wipe(now_ms)
+        }
+        fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
+            if self.fail_refused_keep.load(Ordering::SeqCst)
+                && changes
+                    .iter()
+                    .any(|c| matches!(c, Change::KeepState(s) if s.why == KeptWhy::Refused))
+            {
+                return Err(PortError::Storage(
+                    "simulated disk full on refused keep".to_owned(),
+                ));
+            }
+            self.inner.commit(changes)
+        }
+        fn commit_guarded(
+            &self,
+            changes: &[Change],
+            guard: &dyn Fn() -> Result<(), PortError>,
+        ) -> Result<(), PortError> {
+            if let Some(hook) = self.on_guarded.lock().expect("hook").take() {
+                hook();
+            }
+            self.inner.commit_guarded(changes, guard)
+        }
+        fn on_remote(&self, callback: RemoteCallback) {
+            self.inner.on_remote(callback);
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let alpha = TypedOwner::paired("https://example.test", "alpha");
+    let beta = TypedOwner::paired("https://example.test", "beta");
+    let owner = Arc::new(SwitchableOwner::new(alpha.clone()));
+
+    // Seed a live surface with alpha's typed text, then corrupt its stored definition so reopening
+    // puts it into `inner.left` while its `surface` + `typed` rows remain on disk.
+    {
+        let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+            .expect("open seed");
+        store
+            .surface_upsert(Caller::Agent, form_upsert("left_panel"))
+            .expect("upsert");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "left_panel".to_owned(),
+                typed: object(json!({"/draft/name": "alpha-left-secret"})),
+                turn: turn_for(&store, "left_panel"),
+            })
+            .expect("seed alpha typed");
+    }
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    conn.execute(
+        "UPDATE surface SET definition = '{\"catalog_id\":\"unknown:bad/v1\",\"components\":[]}' \
+         WHERE surface_id = 'left_panel'",
+        [],
+    )
+    .expect("corrupt definition");
+
+    let on_guarded: GuardHook = Arc::new(Mutex::new(None));
+    let fail_refused_keep = Arc::new(AtomicBool::new(true));
+    let backend = LeftGuardBackend {
+        inner: LocalSqliteBackend::open(dir.path()).expect("sqlite"),
+        fail_refused_keep: Arc::clone(&fail_refused_keep),
+        on_guarded: Arc::clone(&on_guarded),
+    };
+    let store = Store::open_with_owner(Box::new(backend), ManualClock::at(T0), owner.provider())
+        .expect("reopen with left");
+    fail_refused_keep.store(false, Ordering::SeqCst);
+
+    let listed = store.kept_list(&KeptListInput::default()).expect("list");
+    assert_eq!(listed.left.len(), 1);
+    assert_eq!(listed.left[0].surface_id, "left_panel");
+
+    // 1. Account B cannot delete the left surface while Account A holds live `typed` text on it.
+    owner.set(beta.clone());
+    let err_b = store
+        .kept_remove(&KeptRemoveInput {
+            kept_id: None,
+            panel_id: None,
+            surface_id: Some("left_panel".to_owned()),
+        })
+        .expect_err("beta must not delete left surface holding alpha typed");
+    assert_eq!(err_b.code(), Code::Conflict);
+    assert_eq!(err_b.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    let typed_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM typed WHERE surface_id = 'left_panel'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("typed count");
+    assert_eq!(typed_count, 1);
+
+    // 2. Concurrent account switch inside `BEGIN IMMEDIATE` rolls back `remove_left` cleanly.
+    owner.set(alpha.clone());
+    {
+        let owner_clone = Arc::clone(&owner);
+        let beta_clone = beta.clone();
+        *on_guarded.lock().expect("hook") = Some(Box::new(move || owner_clone.set(beta_clone)));
+    }
+    let err_race = store
+        .kept_remove(&KeptRemoveInput {
+            kept_id: None,
+            panel_id: None,
+            surface_id: Some("left_panel".to_owned()),
+        })
+        .expect_err("concurrent switch must roll back remove_left");
+    assert_eq!(err_race.code(), Code::Conflict);
+    assert_eq!(err_race.reason(), Some(reason::TYPED_OWNER_CHANGED));
+    assert_eq!(
+        store
+            .kept_list(&KeptListInput::default())
+            .expect("list")
+            .left
+            .len(),
+        1
+    );
+    let typed_after_race: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM typed WHERE surface_id = 'left_panel'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("typed after race");
+    assert_eq!(typed_after_race, 1);
+
+    // 3. A malformed `NULL`-owner row in `typed` also blocks removal even by Account A.
+    owner.set(alpha.clone());
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         ALTER TABLE typed RENAME TO typed_old;
+         CREATE TABLE typed (
+             surface_id TEXT NOT NULL,
+             owner_server TEXT,
+             owner_person TEXT,
+             typed TEXT NOT NULL,
+             bytes INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL
+         );
+         INSERT INTO typed SELECT * FROM typed_old;
+         DROP TABLE typed_old;
+         PRAGMA foreign_keys = ON;",
+    )
+    .expect("relax typed");
+    conn.execute(
+        "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, updated_at_ms) \
+         VALUES ('left_panel', ?1, NULL, '{\"/draft/name\":\"orphan\"}', 25, ?2)",
+        rusqlite::params![alpha.server, i64::try_from(T0).expect("i64")],
+    )
+    .expect("insert null-owner typed");
+    let err_null = store
+        .kept_remove(&KeptRemoveInput {
+            kept_id: None,
+            panel_id: None,
+            surface_id: Some("left_panel".to_owned()),
+        })
+        .expect_err("null-owner typed row must block remove_left");
+    assert_eq!(err_null.code(), Code::Conflict);
+    assert_eq!(err_null.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    // 4. Removing the malformed row allows Account A to cleanly remove its own left surface.
+    conn.execute("DELETE FROM typed WHERE owner_person IS NULL", [])
+        .expect("cleanup null row");
+    let out = store
+        .kept_remove(&KeptRemoveInput {
+            kept_id: None,
+            panel_id: None,
+            surface_id: Some("left_panel".to_owned()),
+        })
+        .expect("alpha removes own left surface");
+    assert_eq!(out.removed, 1);
+    assert!(store
+        .kept_list(&KeptListInput::default())
+        .expect("list")
+        .left
+        .is_empty());
+}
+
+/// On malformed (non-STRICT) schemas where a `kept_typed` row has a `NULL`
+/// `owner_server` or `owner_person`, `trim()` must classify that kept row as
+/// corrupt (`rank = -1`, `has_typed = false`) and evict it FIRST before any
+/// readable intact draft.
+#[test]
+fn malformed_null_owner_kept_typed_row_is_evicted_before_readable_draft_during_trim() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let alpha = TypedOwner::paired("https://example.test", "alpha");
+    let owner = Arc::new(SwitchableOwner::new(alpha.clone()));
+    let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+        .expect("open");
+
+    let max_states = usize::try_from(LIMITS.kept_max_states).expect("usize");
+    let token = store
+        .surface_upsert(Caller::Agent, form_upsert("trim_null_owner"))
+        .expect("upsert")
+        .owner_token;
+
+    // Create `max_states - 1` readable kept states with valid alpha drafts, plus 1 newest kept
+    // state whose `kept_typed` row will be given a malformed `NULL` owner column.
+    for i in 0..max_states {
+        if i > 0 {
+            let mut redraw = form_upsert("trim_null_owner");
+            redraw.owner_token = token.clone();
+            store.surface_upsert(Caller::Agent, redraw).expect("redraw");
+        }
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "trim_null_owner".to_owned(),
+                typed: object(json!({"/draft/name": format!("draft-{i}")})),
+                turn: turn_for(&store, "trim_null_owner"),
+            })
+            .expect("seed draft");
+        store
+            .surface_delete(
+                Caller::Person,
+                SurfaceInput {
+                    surface_id: "trim_null_owner".to_owned(),
+                    owner_token: None,
+                },
+            )
+            .expect("dismiss");
+    }
+
+    let before = store.kept_list(&KeptListInput::default()).expect("list");
+    assert_eq!(before.kept.len(), max_states);
+    let newest_kept_id = before.kept[0].kept_id.clone();
+
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    let newest_seq: i64 = conn
+        .query_row(
+            "SELECT seq FROM kept WHERE kept_id = ?1",
+            [&newest_kept_id],
+            |r| r.get(0),
+        )
+        .expect("newest seq");
+
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         ALTER TABLE kept_typed RENAME TO kept_typed_old;
+         CREATE TABLE kept_typed (
+             kept_seq INTEGER NOT NULL,
+             owner_server TEXT,
+             owner_person TEXT,
+             typed TEXT NOT NULL,
+             bytes INTEGER NOT NULL
+         );
+         INSERT INTO kept_typed SELECT * FROM kept_typed_old;
+         DROP TABLE kept_typed_old;
+         PRAGMA foreign_keys = ON;",
+    )
+    .expect("relax kept_typed");
+    conn.execute(
+        "UPDATE kept_typed SET owner_person = NULL WHERE kept_seq = ?1",
+        [newest_seq],
+    )
+    .expect("nullify owner_person on newest kept row");
+
+    // Add one more readable kept state to trigger `trim()` over `a2uiKeptMaxStates`.
+    let mut final_redraw = form_upsert("trim_null_owner");
+    final_redraw.owner_token = token;
+    store
+        .surface_upsert(Caller::Agent, final_redraw)
+        .expect("final redraw");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "trim_null_owner".to_owned(),
+            typed: object(json!({"/draft/name": "draft-final"})),
+            turn: turn_for(&store, "trim_null_owner"),
+        })
+        .expect("seed final draft");
+    store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "trim_null_owner".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("final dismiss");
+
+    // The malformed NULL-owner row (even though it was newer!) must be evicted FIRST, keeping all
+    // `max_states` readable alpha drafts intact.
+    let after = store
+        .kept_list(&KeptListInput::default())
+        .expect("list after");
+    assert_eq!(after.kept.len(), max_states);
+    assert!(
+        after.kept.iter().all(|row| row.kept_id != newest_kept_id),
+        "malformed NULL-owner kept row must be evicted before any readable draft"
+    );
+    assert!(
+        after.kept.iter().all(|row| row.has_typed),
+        "all surviving kept states must be readable drafts"
+    );
+    assert_eq!(after.typed_dropped, 0);
 }

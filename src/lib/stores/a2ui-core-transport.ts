@@ -75,7 +75,7 @@ export function createCoreA2uiTransport(client: () => CoreClient = coreClient): 
       const id = operation as K & CoreCallId;
       return client().call(id, input as CoreInput<typeof id>) as Promise<A2uiCalls[K]["output"]>;
     },
-    subscribe(onBatch, onOpened, onFailed) {
+    subscribe(onBatch, onOpened, onFailed, onOpeningComplete) {
       let live = true;
       let opened = false;
       let current: CoreWatch | null = null;
@@ -119,14 +119,15 @@ export function createCoreA2uiTransport(client: () => CoreClient = coreClient): 
                 return;
               }
               rewatched = false;
-              onBatch(batch, { opening: !watchOpened });
+              onBatch(batch, { opening: !watchOpened, openingId: mySeq });
             },
             onOpeningComplete: () => {
-              if (!live || mySeq !== watchSeq) {
+              if (!live || mySeq !== watchSeq || watchOpened) {
                 return;
               }
               watchOpened = true;
               rewatched = false;
+              onOpeningComplete?.(mySeq);
               if (!opened) {
                 opened = true;
                 onOpened?.();

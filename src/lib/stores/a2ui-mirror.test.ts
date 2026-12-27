@@ -3829,4 +3829,307 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       mirror.dispose();
     }
   });
+
+  it("revalidates idle siblings, quarantines turnless gaps, supersedes turnless reads, reconciles overlapping writes across quarantine, preserves retyped identical text, isolates identical new-owner typing, and reschedules B debounce after A discard (R7)", async () => {
+    const deferred = () => {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { wait, release };
+    };
+    const twoFieldForm: Record<string, unknown>[] = [
+      { id: "root", component: "Column", children: ["first", "second", "send_btn"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+      { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+      {
+        id: "send_btn",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "send", context: { a: { "@path": "/draft/a" } } } },
+      },
+    ];
+    const sendA = (a = "sent") => ({
+      sourceComponentId: "send_btn",
+      event: "send",
+      context: { a },
+    });
+
+    // 1. Finding 1 (R707): idle sibling panel is synchronously quarantined and revalidated when a
+    //    turn change is observed on another panel.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "alpha-only" });
+      fake.agent.upsert("other_panel", { components: twoFieldForm });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "alpha-only" });
+
+      fake.setOwner("beta");
+      fake.seedTyped(ID, { "/draft/a": "beta-saved" });
+      fake.agent.patch("other_panel", [{ path: "/state/n", value: 1 }]);
+      expect(mirror.draft(ID)).toBeUndefined();
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "beta-saved" });
+      mirror.dispose();
+    }
+
+    // 2. Finding 2 (R701): turnless revision gap + failed state_get hides confirmed A draft.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "alpha-only" });
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (op === "a2ui.state_get") {
+              throw new Error("offline");
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "alpha-only" });
+
+      fake.dropNextBatch();
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      fake.setOwner("beta");
+      fake.setLocked(true);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 2 }]);
+      expect(mirror.draft(ID)).toBeUndefined();
+      await flush();
+      expect(mirror.store.getState().errors[0]?.code).toBe("RESYNC_FAILED");
+      expect(mirror.draft(ID)).toBeUndefined();
+      mirror.dispose();
+    }
+
+    // 3. Finding 4 (R702): same-turn authoritative unlock supersedes a delayed locked read from a
+    //    turnless update so the stale rejection cannot blank the unlocked panel.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "old" });
+      const gate = deferred();
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            try {
+              return await fake.transport.call(op, input);
+            } finally {
+              if (n === 2) {
+                await gate.wait;
+              }
+            }
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { a: "new" });
+      fake.setLocked(true);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      await flush();
+      fake.setLocked(false);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 2 }]);
+      await flush();
+      gate.release();
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(mirror.draft(ID)).toEqual({ a: "new" });
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "new" });
+      mirror.dispose();
+    }
+
+    // 4. Finding 5 (R703, R704, R726): delayed pre-lock writes cannot undo retirements, reverts,
+    //    or clears across same-turn lock/unlock (including stale post-write unlock snapshots).
+    for (const mode of ["retire", "revert", "clear-stale-read"] as const) {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      if (mode === "revert") {
+        fake.seedTyped(ID, { "/draft/a": "original" });
+      }
+      const writeGate = deferred();
+      const readGate = deferred();
+      let writes = 0;
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (op === "a2ui.typed_keep" && ++writes === 1) {
+              await writeGate.wait;
+            }
+            const readNum = op === "a2ui.typed_get" ? ++reads : 0;
+            const answer = await fake.transport.call(op, input);
+            if (mode === "clear-stale-read" && readNum === 3) {
+              await readGate.wait;
+            }
+            return answer;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, {
+        a: mode === "retire" ? "sent" : mode === "revert" ? "intermediate" : "temporary",
+      });
+      const firstFlush = mirror.flushTyped(ID);
+      await flush();
+      if (mode === "retire") {
+        expect(mirror.emitAction(ID, sendA("sent"))).toBe(true);
+        await flush();
+      } else if (mode === "revert") {
+        mirror.rememberDraft(ID, { a: "original" });
+      } else {
+        mirror.rememberDraft(ID, { a: "" });
+      }
+      fake.setLocked(true);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      await flush();
+      fake.setLocked(false);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 2 }]);
+      await flush();
+      writeGate.release();
+      await flush();
+      if (mode === "clear-stale-read") {
+        readGate.release();
+        await flush();
+      }
+      await firstFlush;
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual(mode === "revert" ? { "/draft/a": "original" } : null);
+      mirror.dispose();
+    }
+
+    // 5. Finding 6 (R705, R706, R724): delayed action acknowledgements cannot retire a field that
+    //    was changed/cleared and retyped to identical text (active, quarantined, or flushed).
+    for (const mode of ["active", "quarantined", "flushed"] as const) {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "sent" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      fake.setHoldActions(true);
+      expect(mirror.emitAction(ID, sendA("sent"))).toBe(true);
+      await flush();
+      mirror.rememberDraft(ID, { a: mode === "quarantined" ? "different" : "" });
+      if (mode === "flushed") {
+        expect(await mirror.flushTyped(ID)).toBe(true);
+      }
+      mirror.rememberDraft(ID, { a: "sent" });
+      if (mode === "flushed") {
+        expect(await mirror.flushTyped(ID)).toBe(true);
+      }
+      if (mode === "quarantined") {
+        fake.setLocked(true);
+        fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+        await flush();
+      }
+      fake.releaseActions();
+      await flush();
+      if (mode === "quarantined") {
+        fake.setLocked(false);
+        fake.agent.patch(ID, [{ path: "/state/item", value: 2 }]);
+        await flush();
+      }
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "sent" });
+      mirror.dispose();
+    }
+
+    // 6. Finding 7 (R712): a new owner's edit with the same text as an unconfirmed A edit survives
+    //    the new owner's opening read.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      const gateA = deferred();
+      const gateB = deferred();
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            const answer = await fake.transport.call(op, input);
+            if (n === 1) await gateA.wait;
+            if (n === 2) await gateB.wait;
+            return answer;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { a: "yes" });
+      fake.setOwner("beta");
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      await flush();
+      expect(mirror.draft(ID)).toBeUndefined();
+      mirror.rememberDraft(ID, { a: "yes" });
+      gateB.release();
+      await flush();
+      gateA.release();
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "yes" });
+      mirror.dispose();
+    }
+
+    // 7. Finding 8 (R727): an earlier A discard exiting while B's read was held re-arms B's
+    //    debounce so B's edit persists automatically.
+    vi.useFakeTimers();
+    try {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      const readGate = deferred();
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            const answer = await fake.transport.call(op, input);
+            if (n === 2) await readGate.wait;
+            return answer;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await vi.advanceTimersByTimeAsync(0);
+      mirror.rememberDraft(ID, { a: "alpha-pending" });
+      fake.setOwner("beta");
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      mirror.rememberDraft(ID, { a: "beta-only" });
+      await vi.advanceTimersByTimeAsync(2_100);
+      readGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(mirror.draft(ID)).toEqual({ a: "beta-only" });
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "beta-only" });
+      mirror.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
