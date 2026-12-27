@@ -6545,3 +6545,423 @@ async fn watch_drives_suspends_when_companion_is_off_and_baselines_on_enable() {
     quit.send_replace(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
 }
+
+/// Story 3.3 · B2/M2 Physical Mount / Marker Regression Proof:
+/// Moving a mounted drive folder aside (leaving an empty directory at the exact
+/// same canonical path), restoring it, or overwriting its `.keeper-sync` marker
+/// with a foreign generation MUST advance `drives_revision` and invalidate
+/// cached neighbours on the watcher's periodic poll without any database write,
+/// replica tick, or explicit lookup, while intervening stable polls keep
+/// `drives_revision` unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_detects_physical_mount_removal_and_restoration_without_lookup() {
+    use keeper_files::local::LocalStore;
+    use keeper_ports::companion::{
+        NeighbourCheckpointFile, NeighbourFacts, ProjectRecord, ThreadRecord, WorktreeBase,
+    };
+    use keeper_runtime::Runtime;
+    use keeper_runtime_api::ErrorCode;
+    use keeper_testkit::companion::{FakeCompanionServer, Script, ENVIRONMENT as FAKE_ENV};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+
+    let drive_dir = dir.path().join("drive-files");
+    std::fs::create_dir_all(&drive_dir).expect("drive_dir");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open files");
+        files.set_folder("files", &drive_dir).expect("bind files");
+    }
+    // Keep the authorized local store open and completely quiet throughout the
+    // physical unmount/restore transitions.
+    let _held_store = LocalStore::open(&layout.local_db, &server, "work").expect("keep store open");
+
+    let canonical_repo = drive_dir
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let query = NeighbourDriveQuery {
+        files: vec![NeighbourFileRequest {
+            base: canonical_repo.clone(),
+            relative_path: "CaseFile.rs".to_owned(),
+        }],
+        notes: Vec::new(),
+    };
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let thread_id = "watch-physical-mount-1";
+    let row = ThreadRecord {
+        id: thread_id.to_owned(),
+        project_id: "p1".to_owned(),
+        title: "Physical Mount Watch".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let facts = NeighbourFacts {
+        worktree: WorktreeBase::Absent,
+        checkpoint_files: vec![NeighbourCheckpointFile {
+            scope_cwd: canonical_repo.clone(),
+            path: "CaseFile.rs".to_owned(),
+            at_ms: 1_766_400_100_000,
+        }],
+        pulls: Vec::new(),
+        note_tokens: Vec::new(),
+        partial: false,
+    };
+    let fake_server = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Work".to_owned(),
+            workspace_root: Some(canonical_repo),
+            pinned_at_ms: None,
+            archived: false,
+        }],
+        threads: vec![row.clone()],
+        neighbour_facts: std::collections::BTreeMap::from([(row.id.clone(), facts)]),
+        ..Script::connected()
+    });
+
+    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(fake_server))));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host.module()],
+    )
+    .expect("runtime builds");
+
+    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let follow_task = tokio::spawn({
+        let companion = Arc::clone(host.companion());
+        let mut stop = quit_rx.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            host.watch_drives_with_poll(quit_rx, Duration::from_millis(50))
+                .await;
+        }
+    });
+
+    // Wait for baseline pass and live index.
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("baseline watch sync")
+        .expect("watch_synced alive");
+    wait_until_live_indexed(host.companion(), thread_id).await;
+
+    // Warm `companion.neighbours` on `Repo/CaseFile.rs` -> `n_case` and confirm
+    // warm cache hit.
+    let input = json!({"environmentId": FAKE_ENV, "threadId": thread_id});
+    let first = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect("initial companion.neighbours");
+    assert!(
+        first["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["nodeId"] == "n_case"),
+        "expected n_case before unmount: {first}"
+    );
+    let warm_hit = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect("warm cache hit");
+    assert_eq!(warm_hit, first);
+
+    let not_cancelled = AtomicBool::new(false);
+    let warm_stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("warm stamp");
+
+    // Intervening stable polls while mount is intact must NOT bump drives_revision.
+    let rev_baseline = host.companion().notices().drives_revision();
+    let synced_baseline = *synced.borrow();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n >= synced_baseline + 2),
+    )
+    .await
+    .expect("stable intervening polls")
+    .expect("watch_synced alive");
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        rev_baseline,
+        "stable intervening polls must keep drives_revision unchanged"
+    );
+
+    // Transition 1: physical unmount — move mounted folder aside and create an
+    // empty placeholder at the exact same absolute path (zero DB/WAL/replica
+    // writes, zero lookup calls).
+    let aside_dir = dir.path().join("drive-files-aside");
+    std::fs::rename(&drive_dir, &aside_dir).expect("move mounted folder aside");
+    std::fs::create_dir_all(&drive_dir).expect("create empty placeholder dir");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_baseline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("physical unmount must advance drives_revision without lookup or store write");
+
+    // Calling `companion.neighbours` immediately during cooldown must NOT return
+    // the stale cached `n_case` link; it must fail with `neighbours_busy`.
+    let during_cooldown = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect_err("unmount must evict warm cache rather than return stale Changed link");
+    assert_eq!(during_cooldown.code, ErrorCode::Refused);
+    assert_eq!(during_cooldown.reason, "neighbours_busy");
+
+    let rev_after_unmount = host.companion().notices().drives_revision();
+    let unmounted_stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("unmounted stamp");
+    assert_ne!(unmounted_stamp, warm_stamp);
+    let unmounted_reply = host
+        .drives
+        .resolve_neighbours(&query, &unmounted_stamp, &not_cancelled);
+    assert!(!unmounted_reply.stale && unmounted_reply.partial);
+    assert_eq!(
+        unmounted_reply.files,
+        [None],
+        "unmounted folder must reject old Changed link"
+    );
+
+    // Intervening stable polls while unmounted must NOT bump drives_revision.
+    let synced_unmounted = *synced.borrow();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n >= synced_unmounted + 2),
+    )
+    .await
+    .expect("stable unmounted polls")
+    .expect("watch_synced alive");
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        rev_after_unmount,
+        "stable unmounted polls must keep drives_revision unchanged"
+    );
+
+    // Transition 2: physical mount restoration — remove empty placeholder and
+    // restore original mounted folder with its marker.
+    std::fs::remove_dir(&drive_dir).expect("remove placeholder dir");
+    std::fs::rename(&aside_dir, &drive_dir).expect("restore mounted folder");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_after_unmount {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("physical mount restoration must advance drives_revision");
+
+    let rev_after_restore = host.companion().notices().drives_revision();
+    let restored_stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("restored stamp");
+    let restored_reply = host
+        .drives
+        .resolve_neighbours(&query, &restored_stamp, &not_cancelled);
+    assert!(!restored_reply.stale && !restored_reply.partial);
+    assert_eq!(
+        restored_reply.files[0].as_ref().map(|n| n.node_id.as_str()),
+        Some("n_case"),
+        "restored mount must resolve Changed link again"
+    );
+
+    // Intervening stable polls while restored must NOT bump drives_revision.
+    let synced_restored = *synced.borrow();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n >= synced_restored + 2),
+    )
+    .await
+    .expect("stable restored polls")
+    .expect("watch_synced alive");
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        rev_after_restore,
+        "stable restored polls must keep drives_revision unchanged"
+    );
+
+    // Transition 3: corrupting ONLY the on-disk `.keeper-sync` marker with a
+    // foreign generation must also advance `drives_revision` and reject the link.
+    let marker_dir = drive_dir.join(".keeper-sync");
+    let mut marker_found = false;
+    for entry in std::fs::read_dir(&marker_dir).expect("read marker dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+            std::fs::write(&path, r#"{"generation":"foreign-wrong-generation"}"#)
+                .expect("write foreign marker");
+            marker_found = true;
+        }
+    }
+    assert!(marker_found, "expected marker json file");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_after_restore {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("foreign marker overwrite must advance drives_revision");
+
+    let foreign_stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("foreign stamp");
+    let foreign_reply = host
+        .drives
+        .resolve_neighbours(&query, &foreign_stamp, &not_cancelled);
+    assert!(!foreign_reply.stale && foreign_reply.partial);
+    assert_eq!(
+        foreign_reply.files,
+        [None],
+        "foreign marker must reject Changed link"
+    );
+
+    quit.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), follow_task).await;
+}
+
+/// Story 3.3 · Switch-Off Mid-Scan Cancellation Regression Proof:
+/// Turning Companion off while a visibility scan is paused after its first table
+/// query MUST cooperatively cancel the in-progress scan so remaining tables are
+/// never queried, release the single-worker permit cleanly, and keep
+/// `drives_revision` unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
+    struct ResetVisHook;
+    impl Drop for ResetVisHook {
+        fn drop(&mut self) {
+            set_vis_query_hook(None);
+        }
+    }
+    let _reset_hook = ResetVisHook;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let host = Arc::new(CompanionHost::new(Some(slot), None));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let entered_tx = Arc::new(std::sync::Mutex::new(
+        None::<tokio::sync::oneshot::Sender<()>>,
+    ));
+    let (tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    *entered_tx.lock().unwrap() = Some(tx);
+
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let queries_run = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    {
+        let entered_tx = Arc::clone(&entered_tx);
+        let gate = Arc::clone(&gate);
+        let queries_run = Arc::clone(&queries_run);
+        set_vis_query_hook(Some(Arc::new(move |_table| {
+            let n = queries_run.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cvar) = &*gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+            }
+        })));
+    }
+
+    let rev_before = host.companion().notices().drives_revision();
+    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            host.watch_drives(quit_rx).await;
+        }
+    });
+
+    // Wait until the first visibility query is paused inside the worker.
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("first visibility query entered")
+        .expect("entered channel open");
+    assert_eq!(
+        host.watch_worker_permit.available_permits(),
+        0,
+        "single-worker permit must be held while scan is in progress"
+    );
+
+    // Disable Companion while the scan is paused, then wait briefly so
+    // `watch_drives` observes `scan_switch_changed` and sets `cancelled`.
+    store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Release the paused first query and wait for the single-worker permit to return.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.watch_worker_permit.available_permits() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled worker must release its single-worker permit");
+
+    // Allow any stray scheduling turn to settle.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        queries_run.load(Ordering::SeqCst),
+        1,
+        "cooperative cancellation must stop after the first query without scanning remaining tables"
+    );
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        rev_before,
+        "cancelled scan must not publish a drives_revision bump"
+    );
+
+    quit.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
+}

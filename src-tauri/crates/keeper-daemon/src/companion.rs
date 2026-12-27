@@ -61,6 +61,7 @@ pub(crate) struct CompanionHost {
     drives: Arc<HqDrives>,
     has_server: bool,
     bound_notify: tokio::sync::watch::Sender<u64>,
+    watch_worker_permit: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     watch_synced: tokio::sync::watch::Sender<u64>,
 }
@@ -85,6 +86,7 @@ impl CompanionHost {
             drives,
             has_server,
             bound_notify: tokio::sync::watch::Sender::new(0),
+            watch_worker_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             watch_synced: tokio::sync::watch::Sender::new(0),
         }
@@ -135,12 +137,23 @@ impl CompanionHost {
     }
 
     /// Watch the bound `Hq` for held-domain additions/removals, local binding
-    /// changes, external local-store metadata changes, and replica-only
-    /// file/graph visibility changes (`files_head`, `files_entries`,
-    /// `files_entry_sources`, `kg_file_refs`, `kg_nodes`) so viewing windows
-    /// receive a distinct `drives_revision` bump even when `held_drives` and
-    /// `kg_nodes` did not change. Suspends completely while Companion is off.
-    pub(crate) async fn watch_drives(&self, mut quit: tokio::sync::watch::Receiver<bool>) {
+    /// changes, physical mount/marker/volume availability, external local-store
+    /// metadata changes, and replica-only file/graph visibility changes
+    /// (`files_head`, `files_entries`, `files_entry_sources`, `kg_file_refs`,
+    /// `kg_nodes`) so viewing windows receive a distinct `drives_revision` bump
+    /// even when `held_drives` and `kg_nodes` did not change. Suspends
+    /// completely while Companion is off and cooperatively cancels any
+    /// in-progress scan while preserving single-worker ownership.
+    pub(crate) async fn watch_drives(&self, quit: tokio::sync::watch::Receiver<bool>) {
+        self.watch_drives_with_poll(quit, EXTERNAL_BINDINGS_POLL)
+            .await;
+    }
+
+    async fn watch_drives_with_poll(
+        &self,
+        mut quit: tokio::sync::watch::Receiver<bool>,
+        external_poll: Duration,
+    ) {
         let mut bound_rx = self.bound_notify.subscribe();
         let mut last_fp: Option<VisibilityFingerprint> = None;
 
@@ -191,7 +204,8 @@ impl CompanionHost {
             let mut hq_changes = hq.changes();
             let mut hq_status = hq.status();
             let mut bindings_rx = keeper_files::read_only::subscribe_bindings_revision();
-            let mut source_cache: HashMap<SourceVisibilityKey, CachedSourceSig> = HashMap::new();
+            let source_cache: Arc<std::sync::Mutex<HashMap<SourceVisibilityKey, CachedSourceSig>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
 
             loop {
                 if *quit.borrow() {
@@ -207,25 +221,111 @@ impl CompanionHost {
                 hq_status.mark_unchanged();
                 bindings_rx.mark_unchanged();
 
+                // Single-worker permit: never spawn an overlapping blocking pass
+                // if a previously cancelled pass is still finishing on a slow
+                // volume or SQLite read.
+                let permit = tokio::select! {
+                    biased;
+                    _ = quit.wait_for(|done| *done) => return,
+                    () = switch_changed => {
+                        if !self.companion.switched_on() {
+                            last_fp = None;
+                            break;
+                        }
+                        continue;
+                    }
+                    changed = bound_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    acquired = Arc::clone(&self.watch_worker_permit).acquire_owned() => {
+                        match acquired {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        }
+                    }
+                };
+
+                if !self.companion.switched_on() {
+                    drop(permit);
+                    last_fp = None;
+                    break;
+                }
+
                 let hq_for_fp = Arc::clone(&hq);
                 let drives_for_fp = Arc::clone(&self.drives);
-                let Ok((next_fp, returned_cache)) = tokio::task::spawn_blocking(move || {
+                let cache_for_fp = Arc::clone(&source_cache);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancel_flag = Arc::clone(&cancelled);
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let mut cache = cache_for_fp.lock().unwrap_or_else(PoisonError::into_inner);
                     let fp = compute_visibility_fingerprint(
                         &drives_for_fp,
                         &hq_for_fp,
-                        &mut source_cache,
+                        &mut cache,
+                        &cancel_flag,
                     );
-                    (fp, source_cache)
-                })
-                .await
-                else {
-                    return;
+                    drop(cache);
+                    drop(_permit);
+                    fp
+                });
+
+                enum ScanOutcome {
+                    Done(Option<VisibilityFingerprint>),
+                    CancelledOff,
+                    Rebind(bool),
+                    Quit,
+                }
+                let outcome = loop {
+                    // Subscribe before reading `switched_on()` on every turn so
+                    // an OFF transition during the blocking pass always wakes
+                    // and cancels it.
+                    let scan_switch_changed = self.companion.switch_changed();
+                    if !self.companion.switched_on() {
+                        break ScanOutcome::CancelledOff;
+                    }
+                    let step = tokio::select! {
+                        biased;
+                        _ = quit.wait_for(|done| *done) => Some(ScanOutcome::Quit),
+                        () = scan_switch_changed => None,
+                        changed = bound_rx.changed() => Some(ScanOutcome::Rebind(changed.is_err())),
+                        joined = &mut handle => match joined {
+                            Ok(fp) => Some(ScanOutcome::Done(fp)),
+                            Err(_) => Some(ScanOutcome::Quit),
+                        },
+                    };
+                    if let Some(outcome) = step {
+                        break outcome;
+                    }
                 };
-                source_cache = returned_cache;
+                let next_fp = match outcome {
+                    ScanOutcome::Quit => {
+                        cancelled.store(true, Ordering::Release);
+                        return;
+                    }
+                    ScanOutcome::CancelledOff => {
+                        cancelled.store(true, Ordering::Release);
+                        last_fp = None;
+                        break;
+                    }
+                    ScanOutcome::Rebind(err) => {
+                        cancelled.store(true, Ordering::Release);
+                        if err {
+                            return;
+                        }
+                        break;
+                    }
+                    ScanOutcome::Done(Some(fp)) => fp,
+                    ScanOutcome::Done(None) => continue,
+                };
 
                 if *quit.borrow() {
                     return;
                 }
+                let idle_switch_changed = self.companion.switch_changed();
                 if !self.companion.switched_on() {
                     last_fp = None;
                     break;
@@ -244,7 +344,7 @@ impl CompanionHost {
                 tokio::select! {
                     biased;
                     _ = quit.wait_for(|done| *done) => return,
-                    () = switch_changed => {
+                    () = idle_switch_changed => {
                         if !self.companion.switched_on() {
                             last_fp = None;
                             break;
@@ -276,7 +376,7 @@ impl CompanionHost {
                             break;
                         }
                     }
-                    () = tokio::time::sleep(EXTERNAL_BINDINGS_POLL) => {}
+                    () = tokio::time::sleep(external_poll) => {}
                 }
             }
         }
@@ -1142,6 +1242,7 @@ enum TableHashOutcome {
     Hashed,
     MissingTable,
     Conservative,
+    Cancelled,
 }
 
 enum SourceVisibilityDigest {
@@ -1151,6 +1252,35 @@ enum SourceVisibilityDigest {
         state: keeper_ports::ReplicaState,
     },
     Torn([u8; 32]),
+    Cancelled,
+}
+
+#[cfg(test)]
+type VisQueryHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+fn vis_query_hook_slot() -> &'static std::sync::Mutex<Option<VisQueryHook>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<VisQueryHook>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+fn set_vis_query_hook(hook: Option<VisQueryHook>) {
+    *vis_query_hook_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = hook;
+}
+
+#[cfg(test)]
+fn invoke_vis_query_hook(table: &str) {
+    let hook = vis_query_hook_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook(table);
+    }
 }
 
 const VIS_SQL_FILES_HEAD_FIRST: &str =
@@ -1274,14 +1404,19 @@ fn conservative_visibility_digest(state: keeper_ports::ReplicaState) -> [u8; 32]
 fn hash_keyset_by_id(
     source: &Source,
     hasher: &mut Sha256,
+    table_name: &str,
     first_sql: &str,
     next_sql: &str,
     cols: &[&str],
+    cancelled: &AtomicBool,
 ) -> TableHashOutcome {
     let mut cursor: Option<String> = None;
     let mut total_rows: usize = 0;
 
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return TableHashOutcome::Cancelled;
+        }
         let remaining_plus_one = VIS_MAX_ROWS_PER_TABLE
             .saturating_sub(total_rows)
             .saturating_add(1);
@@ -1295,6 +1430,12 @@ fn hash_keyset_by_id(
                 &[json!(&source.database), json!(last_id), json!(limit)],
             ),
         };
+        #[cfg(test)]
+        invoke_vis_query_hook(table_name);
+        let _ = table_name;
+        if cancelled.load(Ordering::Acquire) {
+            return TableHashOutcome::Cancelled;
+        }
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) if absent_graph_table(&error) => return TableHashOutcome::MissingTable,
@@ -1333,11 +1474,18 @@ fn hash_keyset_by_id(
     TableHashOutcome::Hashed
 }
 
-fn hash_keyset_kg_file_refs(source: &Source, hasher: &mut Sha256) -> TableHashOutcome {
+fn hash_keyset_kg_file_refs(
+    source: &Source,
+    hasher: &mut Sha256,
+    cancelled: &AtomicBool,
+) -> TableHashOutcome {
     let mut cursor: Option<(String, String)> = None;
     let mut total_rows: usize = 0;
 
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return TableHashOutcome::Cancelled;
+        }
         let remaining_plus_one = VIS_MAX_ROWS_PER_TABLE
             .saturating_sub(total_rows)
             .saturating_add(1);
@@ -1357,6 +1505,11 @@ fn hash_keyset_kg_file_refs(source: &Source, hasher: &mut Sha256) -> TableHashOu
                 ],
             ),
         };
+        #[cfg(test)]
+        invoke_vis_query_hook("kg_file_refs");
+        if cancelled.load(Ordering::Acquire) {
+            return TableHashOutcome::Cancelled;
+        }
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) if absent_graph_table(&error) => return TableHashOutcome::MissingTable,
@@ -1398,25 +1551,36 @@ fn hash_keyset_kg_file_refs(source: &Source, hasher: &mut Sha256) -> TableHashOu
     TableHashOutcome::Hashed
 }
 
+struct VisTableSpec<'a> {
+    tag: &'a [u8],
+    table_name: &'a str,
+    first_sql: &'a str,
+    next_sql: &'a str,
+    cols: &'a [&'a str],
+}
+
 fn compute_source_visibility_hash(
     source: &Source,
     state_before: keeper_ports::ReplicaState,
+    cancelled: &AtomicBool,
 ) -> SourceVisibilityDigest {
     let mut hasher = Sha256::new();
     hasher.update(b"EXACT");
 
-    let tables_by_id: [(&[u8], &str, &str, &[&str]); 4] = [
-        (
-            b"H",
-            VIS_SQL_FILES_HEAD_FIRST,
-            VIS_SQL_FILES_HEAD_NEXT,
-            &["id", "domain", "seq", "drives"],
-        ),
-        (
-            b"E",
-            VIS_SQL_FILES_ENTRIES_FIRST,
-            VIS_SQL_FILES_ENTRIES_NEXT,
-            &[
+    let tables_by_id = [
+        VisTableSpec {
+            tag: b"H",
+            table_name: "files_head",
+            first_sql: VIS_SQL_FILES_HEAD_FIRST,
+            next_sql: VIS_SQL_FILES_HEAD_NEXT,
+            cols: &["id", "domain", "seq", "drives"],
+        },
+        VisTableSpec {
+            tag: b"E",
+            table_name: "files_entries",
+            first_sql: VIS_SQL_FILES_ENTRIES_FIRST,
+            next_sql: VIS_SQL_FILES_ENTRIES_NEXT,
+            cols: &[
                 "id",
                 "parent_id",
                 "drive_key",
@@ -1427,24 +1591,37 @@ fn compute_source_visibility_hash(
                 "revision",
                 "updated_seq",
             ],
-        ),
-        (
-            b"S",
-            VIS_SQL_FILES_SOURCES_FIRST,
-            VIS_SQL_FILES_SOURCES_NEXT,
-            &["id", "sources"],
-        ),
-        (
-            b"N",
-            VIS_SQL_KG_NODES_FIRST,
-            VIS_SQL_KG_NODES_NEXT,
-            &["id", "lifecycle", "merged_into_id", "title", "properties"],
-        ),
+        },
+        VisTableSpec {
+            tag: b"S",
+            table_name: "files_entry_sources",
+            first_sql: VIS_SQL_FILES_SOURCES_FIRST,
+            next_sql: VIS_SQL_FILES_SOURCES_NEXT,
+            cols: &["id", "sources"],
+        },
+        VisTableSpec {
+            tag: b"N",
+            table_name: "kg_nodes",
+            first_sql: VIS_SQL_KG_NODES_FIRST,
+            next_sql: VIS_SQL_KG_NODES_NEXT,
+            cols: &["id", "lifecycle", "merged_into_id", "title", "properties"],
+        },
     ];
 
-    for (tag, first_sql, next_sql, cols) in tables_by_id {
-        hasher.update(tag);
-        match hash_keyset_by_id(source, &mut hasher, first_sql, next_sql, cols) {
+    for spec in tables_by_id {
+        if cancelled.load(Ordering::Acquire) {
+            return SourceVisibilityDigest::Cancelled;
+        }
+        hasher.update(spec.tag);
+        match hash_keyset_by_id(
+            source,
+            &mut hasher,
+            spec.table_name,
+            spec.first_sql,
+            spec.next_sql,
+            spec.cols,
+            cancelled,
+        ) {
             TableHashOutcome::Hashed => hasher.update(b"H"),
             TableHashOutcome::MissingTable => hasher.update(b"A"),
             TableHashOutcome::Conservative => {
@@ -1454,11 +1631,15 @@ fn compute_source_visibility_hash(
                     state,
                 };
             }
+            TableHashOutcome::Cancelled => return SourceVisibilityDigest::Cancelled,
         }
     }
 
+    if cancelled.load(Ordering::Acquire) {
+        return SourceVisibilityDigest::Cancelled;
+    }
     hasher.update(b"R");
-    match hash_keyset_kg_file_refs(source, &mut hasher) {
+    match hash_keyset_kg_file_refs(source, &mut hasher, cancelled) {
         TableHashOutcome::Hashed => hasher.update(b"H"),
         TableHashOutcome::MissingTable => hasher.update(b"A"),
         TableHashOutcome::Conservative => {
@@ -1468,6 +1649,7 @@ fn compute_source_visibility_hash(
                 state,
             };
         }
+        TableHashOutcome::Cancelled => return SourceVisibilityDigest::Cancelled,
     }
 
     let state_after = source.replica.state();
@@ -1482,7 +1664,11 @@ fn compute_visibility_fingerprint(
     drives: &HqDrives,
     hq: &Hq,
     source_cache: &mut HashMap<SourceVisibilityKey, CachedSourceSig>,
-) -> VisibilityFingerprint {
+    cancelled: &AtomicBool,
+) -> Option<VisibilityFingerprint> {
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
     let keyed_gen = drives.sync_keyed_generation();
     let bindings_rev = keeper_files::read_only::bindings_revision();
     let server = hq.status().borrow().server.clone().unwrap_or_default();
@@ -1504,6 +1690,9 @@ fn compute_visibility_fingerprint(
     });
     let mut seen_keys = HashSet::with_capacity(sources.len());
     for source in sources {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
         let key = (
             source.database.clone(),
             source.actor.clone(),
@@ -1517,21 +1706,72 @@ fn compute_visibility_fingerprint(
         match hq.files_state(&source.database) {
             Some((files_server, state_dir)) => {
                 let layout = Layout::under(&state_dir);
+                let shut = keeper_keyed::is_dir_shut(&state_dir);
                 structural_hasher.update(b"S");
                 feed_bytes(&mut structural_hasher, b"V", files_server.as_bytes());
-                structural_hasher.update([u8::from(keeper_keyed::is_dir_shut(&state_dir))]);
+                structural_hasher.update([u8::from(shut)]);
                 feed_file_stat(&mut structural_hasher, b"B", &layout.local_db);
                 feed_file_stat(
                     &mut structural_hasher,
                     b"W",
                     &sidecar_path(&layout.local_db, "-wal"),
                 );
+                // Strictly read-only, non-adopting mount/volume/marker check so
+                // physical unmount, foreign/removed markers, or mount restoration
+                // advance `drives_revision` even when `local_db` and the replica
+                // stay untouched. Do not mutate `bindings_revision` here when
+                // `shut` is true, or repeated polls while locked would busy-loop.
+                if shut {
+                    structural_hasher.update(b"MS");
+                } else {
+                    match verified_drives_cancellable(
+                        &layout,
+                        &files_server,
+                        &source.database,
+                        cancelled,
+                    ) {
+                        Ok(None) => return None,
+                        Ok(Some(DomainBindings::Left)) => {
+                            structural_hasher.update(b"ML");
+                        }
+                        Ok(Some(DomainBindings::Active(mut ro))) => {
+                            ro.drives.sort_by(|a, b| {
+                                (&a.drive, &a.folder, &a.generation).cmp(&(
+                                    &b.drive,
+                                    &b.folder,
+                                    &b.generation,
+                                ))
+                            });
+                            structural_hasher.update(b"MA");
+                            structural_hasher.update([u8::from(ro.incomplete)]);
+                            for drive in &ro.drives {
+                                feed_bytes(&mut structural_hasher, b"N", drive.drive.as_bytes());
+                                feed_bytes(
+                                    &mut structural_hasher,
+                                    b"P",
+                                    drive.folder.as_os_str().as_encoded_bytes(),
+                                );
+                                feed_bytes(
+                                    &mut structural_hasher,
+                                    b"G",
+                                    drive.generation.as_bytes(),
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            structural_hasher.update(b"ME");
+                        }
+                    }
+                }
             }
             None => {
                 structural_hasher.update(b"M");
             }
         }
 
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
         let state = source.replica.state();
         let cached = source_cache
             .get(&key)
@@ -1546,7 +1786,7 @@ fn compute_visibility_fingerprint(
             .map(|entry| entry.digest);
         let digest = match cached {
             Some(digest) => digest,
-            None => match compute_source_visibility_hash(&source, state) {
+            None => match compute_source_visibility_hash(&source, state, cancelled) {
                 SourceVisibilityDigest::Exact(digest) => {
                     source_cache.insert(
                         key,
@@ -1577,6 +1817,7 @@ fn compute_visibility_fingerprint(
                     source_cache.remove(&key);
                     digest
                 }
+                SourceVisibilityDigest::Cancelled => return None,
             },
         };
         feed_bytes(&mut replica_hasher, b"D", source.database.as_bytes());
@@ -1585,11 +1826,14 @@ fn compute_visibility_fingerprint(
         replica_hasher.update(b"H");
         replica_hasher.update(digest);
     }
+    if cancelled.load(Ordering::Acquire) {
+        return None;
+    }
     source_cache.retain(|k, _| seen_keys.contains(k));
-    VisibilityFingerprint {
+    Some(VisibilityFingerprint {
         structural: structural_hasher.finalize().into(),
         replica_visibility: replica_hasher.finalize().into(),
-    }
+    })
 }
 
 enum DomainDrivesState {

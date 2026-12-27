@@ -87,10 +87,10 @@ pub(crate) fn current_cache_epoch() -> u64 {
 }
 
 fn bump_bindings_revision() {
-    let next = BINDINGS_REVISION
-        .fetch_add(1, Ordering::SeqCst)
-        .wrapping_add(1);
-    bindings_revision_tx().send_replace(next);
+    bindings_revision_tx().send_modify(|revision| {
+        *revision = revision.wrapping_add(1);
+        BINDINGS_REVISION.store(*revision, Ordering::SeqCst);
+    });
 }
 
 /// Clear every cached [`LocalStore`] binding snapshot and advance both the
@@ -154,9 +154,8 @@ impl FileStat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DbStat {
     db: FileStat,
-    /// `-wal` sidecar metadata (`None` only when `-wal` is absent; a 0-byte
-    /// `-wal` is preserved as `Some(...)` so truncation, reuse, and creation
-    /// transitions remain visible).
+    /// Non-empty `-wal` sidecar metadata (`None` when `-wal` is absent or
+    /// 0 bytes, since a 0-byte WAL carries zero committed frames).
     wal: Option<FileStat>,
 }
 
@@ -503,11 +502,17 @@ pub(crate) fn sync_bindings_on_close(
 
     if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
         drop(conn);
-        bindings_cache()
+        let mut cache = bindings_cache()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&key);
-        bump_bindings_revision();
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache
+            .get(&key)
+            .is_some_and(|entry| entry.epoch == owner_epoch)
+        {
+            cache.remove(&key);
+            drop(cache);
+            bump_bindings_revision();
+        }
         return;
     }
 
