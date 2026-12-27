@@ -509,24 +509,26 @@ pub(crate) const OP_KEYS: [&str; 14] = [
     "after_content_id",
 ];
 
-/// Validates common top-level metadata fields of `keeper-files-api::rows::Op`.
+/// Validates required top-level metadata fields of `keeper-files-api::rows::Op`
+/// (`rows.rs:148-164`): closed 14-key set, required non-empty strings for
+/// `id`/`domain`/`event_id`/`page_key`, and required `u32` `ordinal`.
 fn valid_op_envelope(map: &Map<String, Value>) -> bool {
     if !map.keys().all(|k| OP_KEYS.contains(&k.as_str())) {
         return false;
     }
     for key in ["id", "domain", "event_id", "page_key"] {
-        if let Some(val) = map.get(key) {
-            if val.as_str().is_none_or(str::is_empty) {
-                return false;
-            }
-        }
-    }
-    if let Some(ord) = map.get("ordinal") {
-        if ord.as_u64().is_none() {
+        if map
+            .get(key)
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        {
             return false;
         }
     }
-    true
+    map.get("ordinal")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .is_some()
 }
 
 /// Validates field value types inside an entry's `before_value` / `after_value`
@@ -710,7 +712,8 @@ pub(crate) fn validate_history_op<'a>(
                 return None;
             }
             let av = map.get("after_value").and_then(Value::as_object)?;
-            if !keys_within(av, &CREATE_KEYS) {
+            // `create_after_value` (`commit.rs:462-476`) always writes all 11 keys.
+            if av.len() != CREATE_KEYS.len() || !keys_within(av, &CREATE_KEYS) {
                 return None;
             }
             for req in ["drive_key", "parent_id", "name", "name_fold", "mode"] {
@@ -737,6 +740,10 @@ pub(crate) fn validate_history_op<'a>(
                         .filter(|s| !s.is_empty())?;
                     if av.get("content_id").and_then(Value::as_str) != Some(cid)
                         || av.get("size").and_then(Value::as_u64).is_none()
+                        || av
+                            .get("media_type")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
                     {
                         return None;
                     }
@@ -768,6 +775,8 @@ pub(crate) fn validate_history_op<'a>(
                 || av.get("size").and_then(Value::as_u64).is_none()
                 || !bv.contains_key("mtime_ms")
                 || !av.contains_key("mtime_ms")
+                || bv.contains_key("mode") != av.contains_key("mode")
+                || (bv.contains_key("mode") && bv.get("mode") == av.get("mode"))
             {
                 return None;
             }
@@ -809,6 +818,15 @@ pub(crate) fn validate_history_op<'a>(
                 for req in ["parent_id", "name", "name_fold"] {
                     bv.get(req).and_then(Value::as_str)?;
                     av.get(req).and_then(Value::as_str)?;
+                }
+                // `move_values` (`commit.rs:497-514`) emits optional `media_type`
+                // and `drive_key` symmetrically and only when changed.
+                for opt in ["media_type", "drive_key"] {
+                    if bv.contains_key(opt) != av.contains_key(opt)
+                        || (bv.contains_key(opt) && bv.get(opt) == av.get(opt))
+                    {
+                        return None;
+                    }
                 }
                 if map.get("before_content_id").and_then(Value::as_str)
                     != map.get("after_content_id").and_then(Value::as_str)
@@ -1209,7 +1227,13 @@ impl HistoryReplay {
                 self.mark_incomplete();
                 return;
             };
-            if explicit_op_kind != Some("move") && !carried_drive_keys_differ(bv, av) {
+            // A single standalone carried move must change `drive_key`; an explicit
+            // `move` (`carry-back`) or 2+ nested carried moves (`double-carry`) can
+            // legitimately round-trip back to the entry's starting `drive_key`.
+            if explicit_op_kind != Some("move")
+                && carried_ops.len() == 1
+                && !carried_drive_keys_differ(bv, av)
+            {
                 self.mark_incomplete();
                 return;
             }

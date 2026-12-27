@@ -3783,6 +3783,7 @@ mod tests {
             "carry",
             "carry-rename",
             "carry-back",
+            "double-carry",
             "replace",
             "rename",
             "carry-replace",
@@ -3833,7 +3834,8 @@ mod tests {
             let mut first = json!([
                 {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
                 {"op": "create", "kind": "dir", "id": ulid_of("dest"), "name": "dest"},
-                {"op": "create", "kind": "dir", "id": ulid_of("sub"), "parent_id": ulid_of("root"), "name": "sub"}
+                {"op": "create", "kind": "dir", "id": ulid_of("sub"), "parent_id": ulid_of("root"), "name": "sub"},
+                {"op": "create", "kind": "dir", "id": ulid_of("outer"), "parent_id": ulid_of("dest"), "name": "outer"}
             ]);
             if scenario != "create-carry" {
                 first.as_array_mut().expect("arr").push(create.clone());
@@ -3851,6 +3853,12 @@ mod tests {
                     carry,
                     {"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("root"),
                         "name": "new.bin", "expected_revision": "1"}
+                ]),
+                "double-carry" => json!([
+                    {"op": "move", "id": ulid_of("sub"), "parent_id": ulid_of("outer"),
+                        "name": "sub", "expected_revision": "1"},
+                    {"op": "move", "id": ulid_of("outer"), "parent_id": ulid_of("root"),
+                        "name": "outer", "expected_revision": "1"}
                 ]),
                 _ => unreachable!(),
             };
@@ -3882,6 +3890,187 @@ mod tests {
             assert_eq!(
                 shown[0]["events"], page["events"],
                 "valid cross-drive scenario `{scenario}` must remain visible"
+            );
+        }
+
+        // Verify strict Decision 15 fields, known-dir lifecycle replay, and review envelope checks.
+        let filter_page = |page: Value, params: Value, put_root_dir: bool| -> Value {
+            let tables = Arc::new(Tables::new());
+            if put_root_dir {
+                tables.put(
+                    "files_entries",
+                    json!({"id": ulid_of("root"), "parent_id": ulid_of("root"), "name": "notes",
+                        "kind": "dir", "domain": domain, "drive_key": "mine/notes", "lifecycle": "live"}),
+                );
+            }
+            *tables.remote.lock().expect("remote") =
+                vec![page.as_object().expect("page object").clone()];
+            let door = Door::new(None, Arc::new(EmptyTexts));
+            let source = Source {
+                database: domain.to_owned(),
+                replica: tables,
+                actor: "ana".to_owned(),
+                client: "device".to_owned(),
+            };
+            let lesser = door.source("https://hq.example", &source);
+            lesser
+                .replica
+                .remote_query("files.history", params)
+                .expect("filtered")[0]["events"]
+                .clone()
+        };
+
+        // Missing create fields & one-sided optional fields on move/replace must fail validation.
+        for (scenario, idx, key) in [
+            ("rename", 0_usize, "media_type"),
+            ("rename", 0, "mtime_ms"),
+            ("rename", 1, "media_type"),
+            ("rename", 1, "drive_key"),
+            ("replace", 1, "mode"),
+        ] {
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.extend([old.clone(), new.clone()]);
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+            run(
+                &mut m,
+                "1",
+                json!([
+                    {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                    {"op": "create", "kind": "file", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                        "name": "old.bin", "content_id": old, "size": 3}
+                ]),
+            );
+            let op2 = if scenario == "rename" {
+                json!([{"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                    "name": "new.bin", "expected_revision": "1"}])
+            } else {
+                json!([{"op": "replace", "id": ulid_of("child"), "expected_revision": "1",
+                    "content_id": new, "size": 3}])
+            };
+            run(&mut m, "2", op2);
+            let params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("child")}});
+            let mut page =
+                serde_json::to_value(history(&m, &actor, &params).expect("history")).expect("json");
+            let av = &mut page["events"][idx]["ops"][0]["after_value"];
+            if idx == 0 {
+                av.as_object_mut().expect("obj").remove(key);
+            } else {
+                av[key] = json!(match key {
+                    "mode" => "executable",
+                    "drive_key" => "mine/other",
+                    _ => "text/plain",
+                });
+            }
+            assert_eq!(
+                filter_page(page, params, false),
+                json!([]),
+                "malformed decision-15 field `{scenario}[{idx}].{key}` must be rejected"
+            );
+        }
+
+        // Known live directory followed immediately by `restore` must fail lifecycle replay.
+        let dir_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("root")}});
+        let dir_page = json!({
+            "events": [
+                {
+                    "event": {"id": ulid_of("ev1"), "seq": "1", "op_count": 1},
+                    "ops": [{
+                        "id": format!("{}/0", ulid_of("ev1")), "domain": domain,
+                        "event_id": ulid_of("ev1"), "ordinal": 0, "page_key": "mine/2025-11",
+                        "entity_type": "entry", "entity_id": ulid_of("root"), "operation": "create",
+                        "before_revision": null, "after_revision": "1", "before_value": null,
+                        "before_content_id": null, "after_content_id": null,
+                        "after_value": {
+                            "kind": "dir", "drive_key": "mine/notes", "parent_id": ulid_of("root"),
+                            "name": "notes", "name_fold": "notes", "content_id": null,
+                            "size": null, "media_type": null, "mtime_ms": null,
+                            "mode": "normal", "lifecycle": "live"
+                        }
+                    }]
+                },
+                {
+                    "event": {"id": ulid_of("ev2"), "seq": "2", "op_count": 1},
+                    "ops": [{
+                        "id": format!("{}/0", ulid_of("ev2")), "domain": domain,
+                        "event_id": ulid_of("ev2"), "ordinal": 0, "page_key": "mine/2025-11",
+                        "entity_type": "entry", "entity_id": ulid_of("root"), "operation": "restore",
+                        "before_revision": "1", "after_revision": "2",
+                        "before_value": {"lifecycle": "deleted"}, "after_value": {"lifecycle": "live"},
+                        "before_content_id": null, "after_content_id": null
+                    }]
+                }
+            ],
+            "scanned_through": "2"
+        });
+        assert_eq!(
+            filter_page(dir_page, dir_params, true),
+            json!([]),
+            "restore of live known directory must fail lifecycle replay"
+        );
+
+        // Missing envelope fields or u32-overflow ordinal on review ops must be dropped.
+        let base_review = json!({
+            "events": [{
+                "event": {"id": ulid_of("ev8"), "seq": "8", "op_count": 1},
+                "ops": [{
+                    "id": format!("{}/0", ulid_of("ev8")), "domain": domain,
+                    "event_id": ulid_of("ev8"), "ordinal": 0, "page_key": "mine/2025-11",
+                    "entity_type": "review", "entity_id": ulid_of("rev1"), "operation": "create",
+                    "before_revision": null, "after_revision": "1", "before_value": null,
+                    "before_content_id": null, "after_content_id": null,
+                    "after_value": {
+                        "target_event_id": ulid_of("ev1"),
+                        "kind": "acknowledgement",
+                        "reviewer_actor": "person:reviewer"
+                    }
+                }]
+            }],
+            "scanned_through": "8"
+        });
+        let rev_params = json!({"version": 1, "after": "0", "limit": 50});
+        assert_eq!(
+            filter_page(base_review.clone(), rev_params.clone(), false)
+                .as_array()
+                .expect("events")
+                .len(),
+            1
+        );
+        for key in [
+            "id", "domain", "event_id", "page_key", "ordinal", "overflow",
+        ] {
+            let mut mutated = base_review.clone();
+            let op = mutated["events"][0]["ops"][0].as_object_mut().expect("op");
+            if key == "overflow" {
+                op.insert("ordinal".to_owned(), json!(4_294_967_296_u64));
+            } else {
+                op.remove(key);
+            }
+            assert_eq!(
+                filter_page(mutated, rev_params.clone(), false),
+                json!([]),
+                "review missing/overflowing `{key}` must be dropped"
             );
         }
     }

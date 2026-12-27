@@ -1386,6 +1386,11 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
 /// Decision-15 contract-faithful file `create` op helper for history tests.
 fn op_create_file(eid: &str, parent: &str, name: &str, cid: &str, size: usize) -> Value {
     json!({
+        "id": "01OP0000000000000000000000/0",
+        "domain": DOMAIN,
+        "event_id": "01OP0000000000000000000000",
+        "ordinal": 0,
+        "page_key": "mine/2025-11",
         "entity_type": "entry",
         "entity_id": eid,
         "operation": "create",
@@ -1421,6 +1426,11 @@ fn op_move_file(
     cid: &str,
 ) -> Value {
     json!({
+        "id": "01OP0000000000000000000000/0",
+        "domain": DOMAIN,
+        "event_id": "01OP0000000000000000000000",
+        "ordinal": 0,
+        "page_key": "mine/2025-11",
         "entity_type": "entry",
         "entity_id": eid,
         "operation": "move",
@@ -1453,6 +1463,11 @@ fn op_replace_file(
     after_size: usize,
 ) -> Value {
     json!({
+        "id": "01OP0000000000000000000000/0",
+        "domain": DOMAIN,
+        "event_id": "01OP0000000000000000000000",
+        "ordinal": 0,
+        "page_key": "mine/2025-11",
         "entity_type": "entry",
         "entity_id": eid,
         "operation": "replace",
@@ -2811,6 +2826,8 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let mut obj_media_op = op_move_file(&eid_bad, &root, 1, 2, "o.bin", "n.bin", &open_cid);
     obj_media_op["after_value"]["media_type"] = json!({"content_id": priv_rep_cid});
     let restore_live_op = json!({
+        "id": "01BM0000000000000000000101/0", "domain": DOMAIN,
+        "event_id": "01BM0000000000000000000101", "ordinal": 0, "page_key": "mine/2025-11",
         "entity_type": "entry", "entity_id": eid_bad, "operation": "restore",
         "before_revision": "1", "after_revision": "2",
         "before_value": {"lifecycle": "deleted"}, "after_value": {"lifecycle": "live"},

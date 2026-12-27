@@ -1321,9 +1321,6 @@ impl Lesser {
                     {
                         continue;
                     }
-                    if hidden.entry_meta.get(eid).is_some_and(|meta| !meta.file) {
-                        continue;
-                    }
                     observed.insert(eid.to_owned());
                 }
             }
