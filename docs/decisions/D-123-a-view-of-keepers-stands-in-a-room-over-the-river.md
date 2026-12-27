@@ -53,7 +53,14 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   positions alone (map focus id, stand ids, open file `{ domain, node }`, list scroll tops, `bankOffset`, active room view id and sanitized
   id-only `room.place(ids)`), kept strictly in memory (`windowPlaceStore`, never `localStorage`/`sessionStorage`, never logged), cleared on
   lock (`clearWindowPlace`), and checked on unlock (`planWindowPlaceRestore`, falling back to the map's start when a room or node is gone).
-- **Without a River** (hidden, failed, a phone) a view is drawn as it always was. One that fails under a view takes only itself down.
+- **Without a River** (`river-state.ts`, E01-REQ-11, E01-REQ-12): the shell derives three explicit River states — `"there"` (present and
+  healthy), `"not-yet"` (shell registry not yet answered), and `"not-here"` (absent, hidden by the home, capability-gated, or failed). In
+  `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>` and the side menu stays visible (the override hook Epic 4
+  reads). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
+  & about › Debug mode), **Update** (Settings › Updates & about), and — on desktop only — **Quit** (through `@tauri-apps/plugin-process`
+  `exit(0)` and Rust's save checks) beside **Retry**; `FeedsBoundary` isolates failing feature feeds so neither the map nor a standing room
+  goes down; and a scanned pairing QR (`keeper://agents/pair`) opens a standalone lazy modal (`HqPairOfferDialog`) at the app root over
+  whatever screen is up, without switching `primaryView` to Settings.
 - **Against the design's text:** below 780 px of height the design had the ordinary writing face, else full screen. The enlarged rock is as
   high there and wider, and one column needs no more, so there is one stone and not two. And as a map that has not come yet could not say
   where its stone is, the view waits 0.7 s for it and then has full screen until it does.

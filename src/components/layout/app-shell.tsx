@@ -37,6 +37,7 @@ import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { LazyCompanionView } from "@/lib/contributions/companion-view";
 import { Ground } from "@/lib/contributions/ground";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
+import { riverFailureStore, useRiverState } from "@/lib/room/river-state";
 import { isRoomView } from "@/lib/room/rooms";
 import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
@@ -276,8 +277,11 @@ export function AppShell() {
   const activeView = present.find((entry) => entry.id === primaryView);
   const view = activeView?.component !== null ? activeView : undefined;
   // The River is the ground of the views in `ROOMS` where this device has it (D-123): they stand over it, in the same place of the
-  // page, so that it is one mount through all of them.
-  const riverHere = present.some((entry) => entry.id === RIVER_VIEW);
+  // page, so that it is one mount through all of them. When the River is not ready yet or not here (absent, hidden by home, or failed),
+  // views open directly without `<Ground>` and the side menu stays visible (E01-REQ-11).
+  const riverState = useRiverState();
+  useEffect(() => () => riverFailureStore.getState().setFailed(false), []);
+  const riverHere = riverState === "there";
   const inGround =
     activeView !== undefined &&
     (activeView.id === RIVER_VIEW || (riverHere && isRoomView(activeView.id)));
@@ -394,7 +398,10 @@ export function AppShell() {
           `focus()` all walk up and scroll it — and it is the whole app. The owner
           saw exactly that on 2026-09-30: every pane shifted ~200px up with an
           empty band below it. A `clip` box has no scroll position at all. */}
-      <div className="flex h-dvh flex-col overflow-clip bg-background text-foreground">
+      <div
+        data-river-state={riverState}
+        className="flex h-dvh flex-col overflow-clip bg-background text-foreground"
+      >
         {/* One drag band, painted per column (AD-34-2, AD-34-3). It is the single
             element that both makes the window movable and clears the floating
             window controls, which is why no pane reserves an inset of its own. The

@@ -20,10 +20,23 @@ import {
   lazy,
   type ReactNode,
   Suspense,
+  useEffect,
+  useRef,
   useState,
 } from "react";
 import type { RiverViewProps } from "@/components/graph-journey/river-view";
 import { logFailure } from "@/lib/failure";
+
+export interface JourneyRecovery {
+  /** Open Settings. */
+  onSettings(): void;
+  /** Open Settings › Updates & about › Debug mode (device logs). */
+  onLogs(): void;
+  /** Open Settings › Updates & about. */
+  onUpdate(): void;
+  /** Quit keeper through the shell's save checks (desktop only; omitted on mobile). */
+  onQuit?: () => void;
+}
 
 export interface JourneyViewProps extends RiverViewProps {
   /**
@@ -33,6 +46,11 @@ export interface JourneyViewProps extends RiverViewProps {
   crumb?: ReactNode;
   /** The map could not load or threw, and says so in its own place; `false` once it is tried again. */
   onFailed?(failed: boolean): void;
+  /**
+   * Recovery controls beside Retry when the map fails in the main desktop window (E01-REQ-11).
+   * Left unset by detached windows and the web build so this wrapper stays decoupled from shell stores.
+   */
+  recovery?: JourneyRecovery;
 }
 
 /**
@@ -67,9 +85,13 @@ interface BoundaryProps {
   view: LazyExoticComponent<ComponentType<RiverViewProps>>;
   onRetry(): void;
   onFailed?(failed: boolean): void;
+  recovery?: JourneyRecovery;
   crumb?: ReactNode;
   children: ReactNode;
 }
+
+const FAILURE_BUTTON_CLASS =
+  "rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring";
 
 class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }> {
   override state = { failed: false };
@@ -86,6 +108,7 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
 
   override render(): ReactNode {
     if (!this.state.failed) return this.props.children;
+    const { recovery } = this.props;
     return (
       <>
         {this.props.crumb}
@@ -94,21 +117,53 @@ class JourneyErrorBoundary extends Component<BoundaryProps, { failed: boolean }>
           className="flex min-w-0 flex-1 flex-col items-center justify-center gap-2 p-4 text-sm"
         >
           <p role="alert">{JOURNEY_FAILED_SENTENCE}</p>
-          <button
-            type="button"
-            className="rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring"
-            onClick={this.props.onRetry}
-          >
-            Retry
-          </button>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button type="button" className={FAILURE_BUTTON_CLASS} onClick={this.props.onRetry}>
+              Retry
+            </button>
+            {recovery !== undefined && (
+              <>
+                <button
+                  type="button"
+                  className={FAILURE_BUTTON_CLASS}
+                  onClick={recovery.onSettings}
+                >
+                  Settings
+                </button>
+                <button type="button" className={FAILURE_BUTTON_CLASS} onClick={recovery.onLogs}>
+                  Logs
+                </button>
+                <button type="button" className={FAILURE_BUTTON_CLASS} onClick={recovery.onUpdate}>
+                  Update
+                </button>
+                {recovery.onQuit !== undefined && (
+                  <button type="button" className={FAILURE_BUTTON_CLASS} onClick={recovery.onQuit}>
+                    Quit
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </section>
       </>
     );
   }
 }
 
-export function JourneyView({ crumb, onFailed, ...props }: JourneyViewProps) {
+/** Reports once the lazy River map has resolved and committed without throwing. */
+function RiverReady({ onReady }: { onReady?: () => void }) {
+  const latest = useRef(onReady);
+  latest.current = onReady;
+  useEffect(() => {
+    latest.current?.();
+  }, []);
+  return null;
+}
+
+export function JourneyView({ crumb, onFailed, recovery, ...props }: JourneyViewProps) {
   // Retry remounts the boundary, whose render then reads the generation a failure started.
+  // Failure clears only once `<View />` actually resolves and commits (`RiverReady`), so an async
+  // retry never flickers back to `"there"` before the chunk succeeds.
   const [attempt, setAttempt] = useState(0);
   const View = riverView;
   return (
@@ -117,8 +172,8 @@ export function JourneyView({ crumb, onFailed, ...props }: JourneyViewProps) {
       view={View}
       crumb={crumb}
       onFailed={onFailed}
+      recovery={recovery}
       onRetry={() => {
-        onFailed?.(false);
         setAttempt((n) => n + 1);
       }}
     >
@@ -137,6 +192,7 @@ export function JourneyView({ crumb, onFailed, ...props }: JourneyViewProps) {
         }
       >
         <View {...props} />
+        <RiverReady onReady={onFailed ? () => onFailed(false) : undefined} />
       </Suspense>
     </JourneyErrorBoundary>
   );
