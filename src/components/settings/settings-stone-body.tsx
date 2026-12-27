@@ -3,7 +3,8 @@
  *
  * Renders a category's `"stone"` sections through the exact same `SETTINGS_SECTIONS` bindings as
  * `SettingsBody` (same live controls, IPC, file-controlled badges, confirmations, and this-device
- * notes), plus a read-only version and update status summary for `Updates & about`. Hydrates and
+ * notes), plus a read-only version and update status summary for `Updates & about`, and Home's own
+ * choices (`HomeChoices`, all-in-river E02-REQ-08) as a category of their own. Hydrates and
  * subscribes `configLayersStore` on mount so `<FileControlled>` badges and `useSettingLocked` are
  * live even before the Settings room has ever opened.
  *
@@ -14,6 +15,7 @@ import "./settings-stone-body.css";
 import { getVersion } from "@tauri-apps/api/app";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PlaceBodyProps } from "@/components/graph-journey/places/contract";
+import { HomeChoices } from "@/components/home/home-choices";
 import { selfRestartNote, updateStatusSentence } from "@/components/settings/about-section";
 import { type SettingsScope, settingsSectionSlot } from "@/lib/contributions/settings";
 import { logFailure } from "@/lib/failure";
@@ -26,9 +28,10 @@ import {
   type DeviceNoteKind,
   kindOf,
 } from "@/lib/settings-device-notes";
-import { categoryHasStoneSummary, stoneSectionsOf } from "@/lib/settings-surface";
+import { categoryHasStoneSummary, HOME_CHOICES, stoneSectionsOf } from "@/lib/settings-surface";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { refreshConfigLayers } from "@/lib/stores/config-layers";
+import { useHomeStore } from "@/lib/stores/home";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-stone";
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -133,7 +136,26 @@ function UpdateStatusSummary() {
   );
 }
 
-export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
+/** What a category's body stands in: keeper's dark tokens, whatever the theme (D-123). */
+const BODY_CLASS =
+  "dark room-river settings-stone-body flex min-w-0 flex-col gap-4 text-foreground text-sm";
+
+/** Home's choices as Home draws them; nothing on a device in no organisation (INV-3). */
+function HomeChoicesBody() {
+  const home = useHomeStore((s) => s.home);
+  if (home === null || home.organisation === null) return null;
+  return (
+    <div data-settings-stone-category={HOME_CHOICES} className={BODY_CLASS}>
+      <HomeChoices home={home} level={4} />
+    </div>
+  );
+}
+
+export function SettingsStoneBody(props: PlaceBodyProps) {
+  return props.bodyKey === HOME_CHOICES ? <HomeChoicesBody /> : <CategoryBody {...props} />;
+}
+
+function CategoryBody({ bodyKey }: PlaceBodyProps) {
   const capabilityState = useCapabilitiesStore((s) => s);
   const registry = useShellRegistry((s) => s.registry);
   const [deviceRevision, setDeviceRevision] = useState(0);
@@ -367,10 +389,7 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
       ref={containerRef}
       hidden={empty}
       data-settings-stone-category={bodyKey}
-      className={cn(
-        "dark room-river settings-stone-body flex min-w-0 flex-col gap-4 text-foreground text-sm",
-        empty && "hidden",
-      )}
+      className={cn(BODY_CLASS, empty && "hidden")}
     >
       {showAboutSummary && <UpdateStatusSummary />}
       {slots.length > 0 && (

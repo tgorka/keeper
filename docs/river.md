@@ -78,7 +78,10 @@ on the ordinary Settings stone (same width, `Pin`, `Ask` beside and visit histor
 device notes inline and listing `"Open …"` rows for that category's wider or sensitive sections; `Sync & drives` lists
 `"Open Drives"`, `"Open Connections"` and `"Open Jobs"` on the stone, while single-section room-only categories
 (`Shortcuts`, `Advanced`) open the Settings room directly on that section and return focus to the category row on
-close. **All settings** (or **Escape** outside a text field — inside a text field, the first **Escape** leaves the
+close. On a device in an organisation a last category, `Channel & features`, holds what Home lets you choose: the
+channel, which features are shown on all your devices or on this one, and the settings that could not be used. Home has
+the same choices, and a change in either shows in both; an unapplied-setting warning whose folder is not on the map
+leads there. **All settings** (or **Escape** outside a text field — inside a text field, the first **Escape** leaves the
 field first) returns to the category list at the exact scroll position and category button. Wide or sensitive sections
 open in the Settings room over the River (`drill` on narrow stones under 768 px, `rail` when wide or full screen,
 keeping one mounted form across resizes), and when the River is absent or failed Settings still opens directly.
@@ -107,7 +110,7 @@ together on the right bank.
 | Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar, with its saved file, changed files, pull requests, named notes, people and sessions beside it ([companion.md](companion.md)) |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
-| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
+| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections, Home's channel and features, and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |

@@ -7,17 +7,21 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { HOME_FAULTS_HEADING } from "@/components/home/home-choices";
 import { selfRestartNote } from "@/components/settings/about-section";
 import { DEVICE_NAME_SAVE, DEVICE_NAME_TITLE } from "@/components/settings/device-name-section";
 import { SettingsStoneBody } from "@/components/settings/settings-stone-body";
+import type { HomeVm } from "@/lib/ipc/client";
 import { DEVICE_ONLY_TITLE } from "@/lib/settings-device-notes";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { configLayersStore } from "@/lib/stores/config-layers";
 import { defaultAgentStore } from "@/lib/stores/default-agent";
+import { hiddenViews, homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
 import { settingsStoneStore } from "@/lib/stores/settings-stone";
 import { updateStore } from "@/lib/stores/update";
 import { voiceStore } from "@/lib/stores/voice";
+import { homeChoices, homeVm, noOrganisation } from "@/test/home-vm";
 
 const ipc = vi.hoisted(() => ({
   agentsDefaultGet: vi.fn(),
@@ -50,6 +54,7 @@ const ipc = vi.hoisted(() => ({
   undoSendWindow: vi.fn(),
   undoSendAgentWindow: vi.fn(),
   buildCommit: vi.fn(),
+  homeChoose: vi.fn(),
 }));
 
 const configLayerEvents = vi.hoisted(() => ({
@@ -169,6 +174,100 @@ afterEach(() => {
   platformStore.setState({ desktop: null, disclosure: null, tablet: false });
   updateStore.getState().reset();
   voiceStore.setState({ state: null, unavailable: undefined, wake: null });
+});
+
+describe("the choices of Home on the Settings stone (all-in-river E02-REQ-08)", () => {
+  const NOTES: HomeVm["features"][number] = {
+    id: "notes",
+    title: "Notes",
+    stage: "latest",
+    shown: true,
+    locked: false,
+    from: { kind: "organisation", domain: "makidrive" },
+  };
+  const allowed = { allowed: true, reason: null, status: null };
+  const organised = (parts: Partial<HomeVm> = {}) =>
+    homeVm({
+      features: [NOTES],
+      choices: homeChoices({ channels: allowed, features: allowed }),
+      ...parts,
+    });
+
+  beforeEach(() =>
+    ipc.homeChoose.mockResolvedValue({ accepted: true, sentence: null, file: null }),
+  );
+  afterEach(() => homeStore.getState().reset());
+
+  it("shows and changes them as Home does, for all devices and for this one", async () => {
+    homeStore.getState().applyHome(
+      organised({
+        faults: [{ domain: "makidrive", key: "k", sentence: "The list could not be read." }],
+      }),
+    );
+    const { container } = render(<SettingsStoneBody bodyKey="home" />);
+    expect(container.querySelector('[data-settings-stone-category="home"]')).toHaveClass(
+      "dark",
+      "room-river",
+    );
+    expect(screen.getByRole("region", { name: HOME_FAULTS_HEADING })).toHaveTextContent(
+      "The list could not be read.",
+    );
+    // Under the stone's own name, which is a heading of level 3.
+    expect(screen.getAllByRole("heading").map(({ tagName }) => tagName)).toEqual([
+      "H4",
+      "H4",
+      "H5",
+    ]);
+
+    fireEvent.change(screen.getByRole("combobox", { name: "Channel" }), {
+      target: { value: "nightly" },
+    });
+    expect(ipc.homeChoose).toHaveBeenLastCalledWith({
+      kind: "channel",
+      scope: "all",
+      channel: "nightly",
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "This device" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Notes" }), { target: { value: "off" } });
+    expect(ipc.homeChoose).toHaveBeenLastCalledWith({
+      kind: "feature",
+      feature: "notes",
+      scope: "device",
+      stage: "off",
+    });
+
+    // What Rust answers is drawn at once: the feature is hidden here, and says where that was set.
+    act(() =>
+      homeStore.getState().applyHome(
+        organised({
+          hiddenViews: ["notes"],
+          features: [
+            { ...NOTES, stage: "off", shown: false, from: { kind: "device", domain: null } },
+          ],
+        }),
+      ),
+    );
+    expect(hiddenViews()).toContain("notes");
+    expect(screen.getByRole("combobox", { name: "Notes" })).toHaveValue("off");
+    expect(screen.getByText("Set for this device")).toBeInTheDocument();
+  });
+
+  it("says why a choice was refused", async () => {
+    ipc.homeChoose.mockResolvedValue({
+      accepted: false,
+      sentence: "Not while offline.",
+      file: null,
+    });
+    homeStore.getState().applyHome(organised());
+    render(<SettingsStoneBody bodyKey="home" />);
+    fireEvent.change(screen.getByRole("combobox", { name: "Notes" }), { target: { value: "off" } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Not while offline.");
+  });
+
+  it("draws nothing for a device in no organisation (INV-3)", () => {
+    homeStore.getState().applyHome(noOrganisation());
+    expect(render(<SettingsStoneBody bodyKey="home" />).container).toBeEmptyDOMElement();
+  });
 });
 
 describe("SettingsStoneBody (all-in-river E02-REQ-02)", () => {

@@ -125,9 +125,15 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
     coexist cleanly with `PlaceStrip`, close on **Back to folder**, **Escape**, or navigating off the folder, and immediately trigger
     `refreshTexts()` and a folder frame refresh on Approve, Refuse, or Undo. When the River is unavailable or no folder link/domain is
     known, `openProposedTexts` falls back to Settings › Local socket (`askForTexts`) inside `goToView`'s `onCommit`.
+- **The choices of Home stand on the Settings stone too (all-in-river Epic 2, Story 2.4: E02-REQ-08).** The channel, the features shown and
+  the settings that could not be used are one component, `HomeChoices` (`src/components/home/home-choices.tsx`), drawn by `HomePane` and by
+  the stone's body for the category `home` (`HOME_CHOICES` in `src/lib/settings-surface.ts`). That category is the stone's own and not the
+  registry's: only a device in an organisation has it, so on any other the stone is as it was, and the Settings room keeps leaving these
+  choices to Home. A setting that could not be used leads to its folder, or, where the map has none, to this category instead of the Home
+  view. The component comes with the stone's lazy body, never with the map's first load.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
   rooms in Back/Forward, Settings categories and short sections on the ordinary stone, unified `openSetting` and inline folder proposed-texts
-  routing, and the pure `WindowPlace` contract ready for D-118. Open: D-118 device encryption stone component (Story 2.3), Home controls
-  migration (Story 2.4), Keeperbook/Companion migrations, the room's bar with a view's own search.
+  routing, and the pure `WindowPlace` contract ready for D-118. Open: D-118 device encryption stone component (Story 2.3),
+  Keeperbook/Companion migrations, the room's bar with a view's own search.

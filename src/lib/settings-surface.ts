@@ -9,6 +9,16 @@
 import type { RegistryCategoryVm } from "@/lib/ipc/gen/RegistryCategoryVm";
 import type { SettingsCategoryId, SettingsSectionId } from "@/lib/settings-categories";
 
+/**
+ * Home's own choices on the Settings stone: the channel, the features and what could not be used
+ * (all-in-river E02-REQ-08). No category of the registry has them, as only a device in an
+ * organisation does, and Settings itself leaves them to Home.
+ */
+export const HOME_CHOICES = "home";
+
+/** What the Settings stone may be drilled into. */
+export type SettingsStoneCategory = SettingsCategoryId | typeof HOME_CHOICES;
+
 /** Where a Settings section renders on the River: inline on the stone, or in the Settings room. */
 export type SettingsSurface = "stone" | "room";
 

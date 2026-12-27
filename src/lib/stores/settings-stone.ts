@@ -7,10 +7,11 @@
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type { SettingsCategoryId, SettingsSectionId } from "@/lib/settings-categories";
+import type { SettingsStoneCategory } from "@/lib/settings-surface";
 
 export interface SettingsStoneState {
   /** Currently drilled-in category on the Settings stone, or `null` for the top-level list. */
-  category: SettingsCategoryId | null;
+  category: SettingsStoneCategory | null;
   /** Row id (`category:<id>`) to focus when returning to the category list. */
   returnRow: string | null;
   /** Row list (`.journey-face-scroller`) scroll offset to restore when returning from a category. */
@@ -27,7 +28,7 @@ export interface SettingsStoneState {
   focusSeq: number;
   /** Drill into `category`, saving the row id and scroll offsets to restore on return. */
   openCategory: (
-    category: SettingsCategoryId,
+    category: SettingsStoneCategory,
     returnRow: string,
     returnTop: number,
     returnBodyTop?: number,
@@ -47,7 +48,7 @@ export interface SettingsStoneState {
 }
 
 const INITIAL = {
-  category: null as SettingsCategoryId | null,
+  category: null as SettingsStoneCategory | null,
   returnRow: null as string | null,
   returnTop: 0,
   returnBodyTop: 0,
