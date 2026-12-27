@@ -1445,6 +1445,12 @@ impl Files {
                 if !fresh.belongs_to(current) {
                     continue;
                 }
+                if !words_match_draft(&path, &fresh) {
+                    // Legacy source has mismatched or unreadable companion `.words`: preserve both
+                    // files untouched and skip normalization & publication so reopen orphan
+                    // cleanup cannot delete unrecovered `.words` bytes.
+                    continue;
+                }
                 let dest = drafts.copy_path_for(&fresh);
                 if collided.contains(&dest) || !LiveDrafts::rename_no_replace(&path, &dest)? {
                     // Destination already exists (possibly quarantined, identical, or differing):
@@ -4140,17 +4146,86 @@ mod tests {
         replica.pull();
 
         let attempts = (0..3)
-            .map(|_| files.settle_live_drafts())
+            .map(|_| files.settle_live_drafts().expect("settle succeeds"))
             .collect::<Vec<_>>();
-        assert!(
-            attempts.iter().all(Result::is_ok),
-            "settle_live_drafts must handle duplicate destination collisions cleanly: {attempts:?}"
+        assert_eq!(
+            attempts,
+            vec![1, 1, 1],
+            "each sweep must deduplicate entry_ids and count the single occupied draft once"
         );
         assert!(copy_path.is_file(), "first draft set aside cleanly");
         let queued = files.pending().expect("pending");
         assert!(
             queued.iter().any(|item| item.entry_id() == other_id),
             "unrelated conflict copy must still be queued despite duplicate drafts on deleted page"
+        );
+    }
+
+    /// Blocker 1 (re-check #11): A legacy non-ULID `.copy` whose companion `.words` file holds
+    /// different unrecovered bytes MUST NOT be normalized or published, so reopening `Files`
+    /// (orphan `.words` cleanup) preserves both the legacy `.copy` and its `.words` bytes intact.
+    #[test]
+    fn legacy_copy_with_mismatched_words_survives_settle_and_reopen() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("temp");
+        let layout = Layout::under(dir.path());
+        let at = "https://hq.example/";
+        let server = FilesServer::new("alpha");
+        let root = server.create_drive("owner", "notes");
+        let orig = server.create_file(
+            "owner",
+            &root,
+            "page.md",
+            &format!("sha256:{}", "2".repeat(64)),
+            4,
+        );
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units("alpha", "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let open = || {
+            Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_receipt_wait(Duration::from_millis(500))
+        };
+        let files = open();
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+
+        let folder = layout.live_drafts_dir();
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        let legacy = folder.join("legacy.0.copy");
+        let words = legacy.with_extension(WORDS);
+        let copy_draft = draft(&orig);
+        std::fs::write(&legacy, serde_json::to_vec(&copy_draft).expect("serialize")).expect("copy");
+        std::fs::write(&words, b"other unrecovered bytes").expect("words");
+
+        files.settle_live_drafts().expect("settle");
+        let pending_before = files.pending().expect("pending").len();
+        assert!(legacy.is_file(), "legacy .copy must stay in place");
+        assert_eq!(pending_before, 0, "mismatched legacy .copy must not queue");
+        assert_eq!(
+            std::fs::read_to_string(&words).ok().as_deref(),
+            Some("other unrecovered bytes")
+        );
+
+        drop(files);
+        let reopened = open();
+        assert_eq!(reopened.pending().expect("pending after reopen").len(), 0);
+        assert!(
+            legacy.is_file(),
+            "legacy .copy must survive reopen without being orphaned"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&words).ok().as_deref(),
+            Some("other unrecovered bytes"),
+            "mismatched legacy .words must survive reopen orphan cleanup"
         );
     }
 }

@@ -240,8 +240,9 @@ impl Files {
         let mut waiting = 0;
         let actor = &self.source.actor;
         let owed = |entry_id: &str| usize::from(drafts.has_actor_draft(entry_id, actor));
+        let mut seen_entries = std::collections::HashSet::new();
         for found in drafts.all() {
-            if found.actor != *actor {
+            if found.actor != *actor || !seen_entries.insert(found.entry_id.clone()) {
                 continue;
             }
             // Held until this has left: a page that opens meanwhile waits for it, and finds the
