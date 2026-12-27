@@ -14,7 +14,7 @@ import {
 import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
 import { leaveKeepingDrafts, useKeptDraft } from "@/lib/kept-drafts";
 import { PaneWidthContext } from "@/lib/room/pane-width";
-import { type Room, RoomContext } from "@/lib/room/room";
+import { type Rect, type Room, RoomContext } from "@/lib/room/room";
 import {
   COLUMN_FOLD_COOKIE,
   columnFoldStore,
@@ -197,12 +197,16 @@ describe("in the window, as it always was", () => {
 });
 
 describe("in a room over the river", () => {
-  function roomWith(width: number, need: (px: number) => void): Room {
+  function roomWith(
+    width: number,
+    need: (px: number) => void,
+    options: { size?: "stone" | "full"; faces?: Readonly<Record<string, Rect>> | null } = {},
+  ): Room {
     return {
       width,
       height: 500,
-      size: "stone",
-      faces: null,
+      size: options.size ?? "stone",
+      faces: options.faces ?? null,
       within: () => () => {},
       beforeLeave: () => () => {},
       need,
@@ -304,5 +308,71 @@ describe("in a room over the river", () => {
     fireEvent.keyDown(heading, { key: "Escape" });
     expect(screen.queryByRole("region", { name: "Notes" })).toBeNull();
     expect(kept).toEqual(["note-draft"]);
+  });
+
+  it("folds notes-rail temporarily on 2 stones without touching the cookie, keeps rail open when expanded, and never oscillates across 3 <-> 2 <-> 1 <-> full", () => {
+    const threeFaces: Record<string, Rect> = {
+      rail: { left: 0, top: 0, width: 197, height: 543 },
+      list: { left: 249, top: 0, width: 257, height: 543 },
+      editor: { left: 558, top: 0, width: 518, height: 543 },
+    };
+    const twoFaces: Record<string, Rect> = {
+      list: { left: 0, top: 0, width: 307, height: 470 },
+      editor: { left: 365, top: 0, width: 523, height: 470 },
+    };
+    const need = vi.fn<(px: number) => void>();
+    const draw = (width: number, size: "stone" | "full", faces: Record<string, Rect> | null) => (
+      <PaneWidthContext value={width}>
+        <RoomContext value={roomWith(width, need, { size, faces })}>
+          <NotesRoom />
+        </RoomContext>
+      </PaneWidthContext>
+    );
+
+    // 3 stones: rail and list both unfolded, need stays 0.
+    const { rerender } = render(draw(1076, "stone", threeFaces));
+    expect(folded()).toEqual(["notes-agent"]);
+    expect(need).toHaveBeenLastCalledWith(0);
+
+    // 3 stones -> 2 stones: notes-rail folds away temporarily; cookie is NEVER mutated.
+    rerender(draw(888, "stone", twoFaces));
+    expect(folded()).toEqual(["notes-rail", "notes-agent"]);
+    expect(columnFoldStore.getState().away).toEqual(["notes-rail"]);
+    expect(document.cookie).not.toContain(COLUMN_FOLD_COOKIE);
+    expect(readColumnFold(document.cookie)["notes-rail"]).toBe(false);
+    expect(need).toHaveBeenLastCalledWith(0);
+
+    // User clicks "Expand notes rail" on 2 stones: notes-rail opens, notes-list gives way cleanly
+    // on the list rock without oscillating and without writing notes-list:1 to the cookie.
+    toggle("notes-rail");
+    expect(folded()).toEqual(["notes-list", "notes-agent"]);
+    expect(columnFoldStore.getState().away).toEqual(["notes-list"]);
+    expect(readColumnFold(document.cookie)).toMatchObject({
+      "notes-rail": false,
+      "notes-list": false,
+    });
+    expect(need).toHaveBeenLastCalledWith(0);
+
+    // Expanding notes-list swaps back to notes-rail away without oscillation.
+    toggle("notes-list");
+    expect(folded()).toEqual(["notes-rail", "notes-agent"]);
+    expect(columnFoldStore.getState().away).toEqual(["notes-rail"]);
+
+    // 2 stones -> 1 stone (648 px) -> full screen (1440 px) -> back to 3 stones: zero oscillation.
+    rerender(draw(648, "stone", null));
+    expect(folded()).toEqual(["notes-rail", "notes-agent"]);
+    rerender(draw(1440, "full", null));
+    expect(folded()).toEqual(["notes-agent"]);
+    rerender(draw(1076, "stone", threeFaces));
+    expect(folded()).toEqual(["notes-agent"]);
+
+    // Opening a 2nd panel or unfolding the agent dock from multi-stone still asks 840 / 1136 cleanly.
+    act(() => {
+      panelsStore.getState().setActiveTarget({ kind: "note", vaultId: "v1", noteId: "n1" });
+      panelsStore.getState().openPanel({ kind: "note", vaultId: "v1", noteId: "n2" });
+    });
+    expect(need).toHaveBeenLastCalledWith(NOTES_SPLIT_NEED_PX);
+    toggle("notes-agent");
+    expect(need).toHaveBeenLastCalledWith(DOCK_FOLDS_RAIL_BELOW_PX);
   });
 });
