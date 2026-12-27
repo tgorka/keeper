@@ -618,5 +618,131 @@ describe("the node panel", () => {
       render(<NodePanel load={reloadAfter} loadKey="N1" />);
       expect(await screen.findByRole("textbox", { name: label })).toHaveValue(initialA);
     });
+
+    it.each(
+      FIELD_CASES,
+    )("(d) does not promote an ordinary kept draft's old base when returning to a newer server prop B ($field)", async ({
+      field,
+      label,
+      openButton,
+      initialA,
+      editedB,
+      withValue,
+    }) => {
+      const loadA = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(initialA)));
+      const panel = render(<NodePanel load={loadA} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+
+      // Ordinary unsaved edit X on server prop A (no save succeeded!), then leave via link.
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: "Ordinary draft X" },
+      });
+      leaveKeepingDrafts(panel.unmount);
+
+      // Return to the same node when the server now holds B; typing A is a real change vs B.
+      const loadB = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(editedB)));
+      render(<NodePanel load={loadB} loadKey="N1" />);
+      expect(await screen.findByRole("textbox", { name: label })).toHaveValue("Ordinary draft X");
+
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: initialA },
+      });
+
+      // A MUST stay dirty and be rescued on lock (never settled against stale pre-leave A).
+      rescueAllKeptDrafts();
+      expect(rescuedTextsFor(field)).toContain(initialA);
+    });
+
+    it.each(
+      FIELD_CASES,
+    )("(e) settles B(v1) -> C(v2) -> B(v3) on save so unmount leaves no stale recovery offer while C != B still offers ($field)", async ({
+      field,
+      label,
+      openButton,
+      initialA,
+      editedB,
+      withValue,
+    }) => {
+      // Part 1: B(v1) in flight -> C(v2) -> B(v3) -> rescueAllKeptDrafts -> B resolves -> unmount:
+      // already-saved B must NOT remain as a stale loosened recovery offer.
+      let resolveEditB = (_result: GraphEditResultVm) => {};
+      const load1 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValueOnce(answer(withValue(initialA)))
+        .mockImplementationOnce(() => new Promise<GraphNodeAnswerVm>(() => {}));
+      graphEdit.mockImplementationOnce(
+        () =>
+          new Promise<GraphEditResultVm>((done) => {
+            resolveEditB = done;
+          }),
+      );
+
+      const panel1 = render(<NodePanel load={load1} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: "Mid-flight C" },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      rescueAllKeptDrafts();
+      expect(rescuedTextsFor(field)).toContain(editedB);
+
+      await act(async () => {
+        resolveEditB(kept());
+      });
+      expect(screen.queryByRole("textbox", { name: label })).toBeNull();
+      panel1.unmount();
+
+      expect(rescuedTextsFor(field)).toEqual([]);
+      expect(untold().flatMap((turn) => turn.loose)).toEqual([]);
+
+      // Part 2: B(v1) in flight -> C(v2) (!= B) -> rescueAllKeptDrafts -> B resolves -> unmount:
+      // genuinely different C MUST still be preserved as a loosened recovery offer.
+      purgeDrafts();
+      resetKeptTextsForTest();
+      let resolveEditB2 = (_result: GraphEditResultVm) => {};
+      const load2 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValueOnce(answer(withValue(initialA)))
+        .mockImplementationOnce(() => new Promise<GraphNodeAnswerVm>(() => {}));
+      graphEdit.mockImplementationOnce(
+        () =>
+          new Promise<GraphEditResultVm>((done) => {
+            resolveEditB2 = done;
+          }),
+      );
+
+      const panel2 = render(<NodePanel load={load2} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: "Still unsaved C" },
+      });
+      rescueAllKeptDrafts();
+
+      await act(async () => {
+        resolveEditB2(kept());
+      });
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue("Still unsaved C");
+      panel2.unmount();
+
+      expect(rescuedTextsFor(field)).toContain("Still unsaved C");
+      expect(untold().flatMap((turn) => turn.loose).length).toBeGreaterThan(0);
+    });
   });
 });

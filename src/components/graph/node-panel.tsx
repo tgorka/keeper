@@ -36,7 +36,7 @@ import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphPropertyVm } from "@/lib/ipc/gen/GraphPropertyVm";
 import type { GraphValueInput } from "@/lib/ipc/gen/GraphValueInput";
 import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
-import { HeldWords } from "@/lib/kept-texts";
+import { HeldWords, keptTextsStore, type Turn, turnNow, UNKNOWN } from "@/lib/kept-texts";
 import { showEntryInFiles } from "@/lib/stores/files-target";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -249,6 +249,31 @@ function PendingMark({ what }: { what: string | null }) {
   );
 }
 
+type NodeField = "title" | "description";
+
+/**
+ * Server-accepted field value remembered across unmount/remount ONLY after a real `edit()`
+ * succeeded while `reload()` has not yet delivered the updated prop. Cleared on any turn switch,
+ * logout/reset, or prop movement past `priorProp`; never populated from ordinary kept drafts.
+ */
+type AcceptedNodeBaseline = { value: string; priorProp: string; turn: Turn; editors: number };
+const acceptedNodeBaselines = new Map<string, AcceptedNodeBaseline>();
+let lastAcceptedBaselineEpoch = {
+  turn: turnNow(),
+  editors: keptTextsStore.getState().editors,
+};
+keptTextsStore.subscribe((state) => {
+  const turn = state.turn ?? UNKNOWN;
+  if (
+    turn !== lastAcceptedBaselineEpoch.turn ||
+    state.editors !== lastAcceptedBaselineEpoch.editors ||
+    (state.turn === null && state.editors === 0)
+  ) {
+    acceptedNodeBaselines.clear();
+    lastAcceptedBaselineEpoch = { turn, editors: state.editors };
+  }
+});
+
 function NodeHeader({
   node,
   domain,
@@ -260,7 +285,6 @@ function NodeHeader({
   busy: boolean;
   edit: Edit;
 }) {
-  type NodeField = "title" | "description";
   const [editing, setEditing] = useState<NodeField | null>(null);
   const [title, setTitle] = useState(node.title);
   const [description, setDescription] = useState(node.description ?? "");
@@ -279,30 +303,41 @@ function NodeHeader({
     title: null,
     description: null,
   });
-  /**
-   * Server-accepted value per field whose `edit()` already succeeded while `reload()` has not
-   * yet delivered the updated prop. Stays active even after closing the field until props move
-   * past `priorProp`, so re-opening before delayed reload and reverting `B -> A` still compares
-   * against `B` instead of stale prop `A`.
-   */
-  const acceptedBaseline = useRef<Record<NodeField, { value: string; priorProp: string } | null>>({
-    title: null,
-    description: null,
-  });
   const latestPropsRef = useRef({ title: node.title, description: node.description ?? "" });
   latestPropsRef.current = { title: node.title, description: node.description ?? "" };
+  const latestTextRef = useRef({ title, description });
+  latestTextRef.current = { title, description };
   const propBaseline = (field: NodeField) => latestPropsRef.current[field];
-  const baselineFor = (field: NodeField) => {
-    const accepted = acceptedBaseline.current[field];
-    if (accepted !== null) {
-      if (propBaseline(field) !== accepted.priorProp) {
-        acceptedBaseline.current[field] = null;
-      } else {
-        return accepted.value;
-      }
+  const acceptedBaselineFor = (field: NodeField): AcceptedNodeBaseline | null => {
+    const key = draftKey(field);
+    const stored = acceptedNodeBaselines.get(key);
+    if (stored === undefined) return null;
+    if (
+      stored.turn !== turnNow() ||
+      stored.editors !== keptTextsStore.getState().editors ||
+      propBaseline(field) !== stored.priorProp
+    ) {
+      acceptedNodeBaselines.delete(key);
+      return null;
     }
-    return propBaseline(field);
+    return stored;
   };
+  const setAcceptedBaseline = (field: NodeField, acceptedValue: string) => {
+    const key = draftKey(field);
+    const curProp = propBaseline(field);
+    if (curProp === acceptedValue) {
+      acceptedNodeBaselines.delete(key);
+    } else {
+      acceptedNodeBaselines.set(key, {
+        value: acceptedValue,
+        priorProp: curProp,
+        turn: turnNow(),
+        editors: keptTextsStore.getState().editors,
+      });
+    }
+  };
+  const baselineFor = (field: NodeField) =>
+    acceptedBaselineFor(field)?.value ?? propBaseline(field);
   const ensureNodeDraft = (field: NodeField) => {
     const existing = draftWords.current[field];
     if (existing !== null) {
@@ -317,19 +352,38 @@ function NodeHeader({
   };
   /**
    * Settle either the exact `(expectedWords, version)` saved by a completed request (never touching
-   * a newer edit `v2` — including an `A -> B -> A` revert — or a fresh holder opened after Cancel),
-   * or the active holder for `field` on explicit cancel/revert. Returns `true` only when no newer
-   * unsettled edit remains open for `field`.
+   * a newer differing edit `v2` — including an `A -> B -> A` revert — or a fresh holder opened
+   * after Cancel; when the same holder's live text equals `acceptedValue`, e.g. `B(v1) -> C(v2) ->
+   * B(v3)`, settles its current version so no stale recovery offer survives), or the active holder
+   * for `field` on explicit cancel/revert. Returns `true` only when no newer unsettled edit remains
+   * open for `field`.
    */
   const settleNodeDraft = (
     field: NodeField,
     expectedWords?: HeldWords | null,
     version?: number,
+    acceptedValue?: string,
   ): boolean => {
     if (expectedWords !== undefined) {
       const ver = version ?? 0;
-      if (expectedWords !== null && ver > 0) settleDraft(expectedWords, ver);
       const current = draftWords.current[field];
+      const normalizedLive =
+        field === "description"
+          ? latestTextRef.current.description.trim() === ""
+            ? ""
+            : latestTextRef.current.description
+          : latestTextRef.current.title;
+      if (
+        acceptedValue !== undefined &&
+        current !== null &&
+        current.words === expectedWords &&
+        normalizedLive === acceptedValue
+      ) {
+        if (current.version > 0) settleDraft(current.words, current.version);
+        draftWords.current[field] = null;
+        return true;
+      }
+      if (expectedWords !== null && ver > 0) settleDraft(expectedWords, ver);
       if (current === null) return true;
       if (current.words !== expectedWords) return false;
       if (current.version > ver) return false;
@@ -397,12 +451,8 @@ function NodeHeader({
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: another node is another header (its key)
   useEffect(() => {
-    for (const field of ["title", "description"] as const) {
-      const accepted = acceptedBaseline.current[field];
-      if (accepted !== null && propBaseline(field) !== accepted.priorProp) {
-        acceptedBaseline.current[field] = null;
-      }
-    }
+    const titleAccepted = acceptedBaselineFor("title");
+    const descAccepted = acceptedBaselineFor("description");
     const aTitle = takeDraft(draftKey("title"), openingToken.current);
     const aDescription = takeDraft(draftKey("description"), openingToken.current);
     const titleHasLocalDraft =
@@ -412,12 +462,12 @@ function NodeHeader({
 
     if (aTitle) {
       draftWords.current.title = { words: aTitle.words, version: aTitle.version };
-      if (aTitle.base !== undefined && aTitle.base !== node.title) {
-        acceptedBaseline.current.title = { value: aTitle.base, priorProp: node.title };
-      }
+      latestTextRef.current.title = aTitle.text;
       setTitle(aTitle.text);
-    } else if (!titleHasLocalDraft && acceptedBaseline.current.title === null) {
-      setTitle(node.title);
+    } else if (!titleHasLocalDraft) {
+      const nextTitle = titleAccepted?.value ?? node.title;
+      latestTextRef.current.title = nextTitle;
+      setTitle(nextTitle);
     }
 
     if (aDescription) {
@@ -425,13 +475,12 @@ function NodeHeader({
         words: aDescription.words,
         version: aDescription.version,
       };
-      const propDesc = node.description ?? "";
-      if (aDescription.base !== undefined && aDescription.base !== propDesc) {
-        acceptedBaseline.current.description = { value: aDescription.base, priorProp: propDesc };
-      }
+      latestTextRef.current.description = aDescription.text;
       setDescription(aDescription.text);
-    } else if (!descHasLocalDraft && acceptedBaseline.current.description === null) {
-      setDescription(node.description ?? "");
+    } else if (!descHasLocalDraft) {
+      const nextDesc = descAccepted?.value ?? node.description ?? "";
+      latestTextRef.current.description = nextDesc;
+      setDescription(nextDesc);
     }
 
     if (aTitle) {
@@ -474,12 +523,9 @@ function NodeHeader({
                 if (kept) {
                   // Keep `B` as the accepted baseline until props catch up — even when the field
                   // closes — so re-opening before delayed reload and reverting to `A` stays dirty.
-                  const curProp = propBaseline("title");
-                  acceptedBaseline.current.title =
-                    curProp === submittedValue
-                      ? null
-                      : { value: submittedValue, priorProp: curProp };
-                  if (settleNodeDraft("title", savingWords, savingVersion)) {
+                  setAcceptedBaseline("title", submittedValue);
+                  if (settleNodeDraft("title", savingWords, savingVersion, submittedValue)) {
+                    latestTextRef.current.title = submittedValue;
                     setTitle(submittedValue);
                     setEditing((prev) => (prev === "title" ? null : prev));
                   }
@@ -493,6 +539,7 @@ function NodeHeader({
             value={title}
             onChange={(e) => {
               const next = e.target.value;
+              latestTextRef.current.title = next;
               setTitle(next);
               const saving = inFlightSave.current.title;
               if (saving !== null || next !== baselineFor("title")) {
@@ -517,7 +564,9 @@ function NodeHeader({
             onClick={() => {
               inFlightSave.current.title = null;
               settleNodeDraft("title");
-              setTitle(baselineFor("title"));
+              const nextTitle = baselineFor("title");
+              latestTextRef.current.title = nextTitle;
+              setTitle(nextTitle);
               setEditing(null);
             }}
           >
@@ -562,10 +611,9 @@ function NodeHeader({
               if (kept) {
                 // Keep accepted `B` as the baseline until props catch up — even after closing —
                 // so re-opening before delayed reload and reverting to `A` stays dirty and rescued.
-                const curProp = propBaseline("description");
-                acceptedBaseline.current.description =
-                  curProp === acceptedValue ? null : { value: acceptedValue, priorProp: curProp };
-                if (settleNodeDraft("description", savingWords, savingVersion)) {
+                setAcceptedBaseline("description", acceptedValue);
+                if (settleNodeDraft("description", savingWords, savingVersion, acceptedValue)) {
+                  latestTextRef.current.description = acceptedValue;
                   setDescription(acceptedValue);
                   setEditing((prev) => (prev === "description" ? null : prev));
                 }
@@ -578,6 +626,7 @@ function NodeHeader({
             value={description}
             onChange={(e) => {
               const next = e.target.value;
+              latestTextRef.current.description = next;
               setDescription(next);
               const saving = inFlightSave.current.description;
               if (saving !== null || next !== baselineFor("description")) {
@@ -602,7 +651,9 @@ function NodeHeader({
               onClick={() => {
                 inFlightSave.current.description = null;
                 settleNodeDraft("description");
-                setDescription(baselineFor("description"));
+                const nextDesc = baselineFor("description");
+                latestTextRef.current.description = nextDesc;
+                setDescription(nextDesc);
                 setEditing(null);
               }}
             >
