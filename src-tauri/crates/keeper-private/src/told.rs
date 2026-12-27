@@ -441,13 +441,107 @@ pub(crate) fn ops_digest(ops: &[&Map<String, Value>]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Parses a canonical decimal sequence/revision number (`"0"` or `[1-9][0-9]*`).
+pub(crate) fn canonical_seq(raw: &str) -> Option<u128> {
+    if raw == "0" {
+        return Some(0);
+    }
+    if raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u128>().ok()
+}
+
+/// Whether `map` is a carried cross-drive descendant `move` value pair:
+/// `before_value = {"drive_key": d1}`, `after_value = {"drive_key": d2}`
+/// with distinct non-empty `drive_key` strings (decision 15).
+pub(crate) fn is_carried_move_values(bv: &Map<String, Value>, av: &Map<String, Value>) -> bool {
+    bv.len() == 1
+        && av.len() == 1
+        && bv
+            .get("drive_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .zip(
+                av.get("drive_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+            )
+            .is_some_and(|(before_dk, after_dk)| before_dk != after_dk)
+}
+
+/// Closed top-level key set of `keeper-files-api::rows::Op`.
+pub(crate) const OP_KEYS: [&str; 14] = [
+    "id",
+    "domain",
+    "event_id",
+    "ordinal",
+    "page_key",
+    "entity_type",
+    "entity_id",
+    "operation",
+    "before_revision",
+    "after_revision",
+    "before_value",
+    "after_value",
+    "before_content_id",
+    "after_content_id",
+];
+
+/// Whether `map` matches the closed `review` operation schema produced by
+/// `keeper-files-api::rules::review_common::review_op_and_row`.
+pub(crate) fn is_valid_review_op(map: &Map<String, Value>) -> bool {
+    if !map.keys().all(|k| OP_KEYS.contains(&k.as_str()))
+        || map.get("entity_type").and_then(Value::as_str) != Some("review")
+        || map.get("operation").and_then(Value::as_str) != Some("create")
+        || map.get("after_revision").and_then(Value::as_str) != Some("1")
+        || map.get("before_revision").is_some_and(|v| !v.is_null())
+        || map.get("before_value").is_some_and(|v| !v.is_null())
+        || map.get("before_content_id").is_some_and(|v| !v.is_null())
+        || map.get("after_content_id").is_some_and(|v| !v.is_null())
+    {
+        return false;
+    }
+    let Some(entity_id) = map
+        .get("entity_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(av) = map.get("after_value").and_then(Value::as_object) else {
+        return false;
+    };
+    av.len() == 6
+        && av.get("id").and_then(Value::as_str) == Some(entity_id)
+        && av
+            .get("target_event_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        && av
+            .get("target_delta_digest")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        && matches!(
+            av.get("kind").and_then(Value::as_str),
+            Some("acknowledgement" | "reversal")
+        )
+        && av
+            .get("reviewer_actor")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        && av.get("revision").and_then(Value::as_str) == Some("1")
+}
+
 /// Chronological replayer that builds an [`EntryHistory`] from `files.history`
-/// ops without tainting unrelated revisions of the same entry, and records the
-/// exact `(seq, event_id) -> ops_digest` map so caller responses from a
-/// pre-restore or divergent timeline cannot be filtered against a rebuilt
-/// replay that omits them.
+/// ops without tainting unrelated revisions of the same entry, enforces
+/// continuous revision/name/content transitions, and records the exact
+/// `(seq, event_id) -> ops_digest` map so caller responses from a pre-restore
+/// or divergent timeline cannot be filtered against a rebuilt replay that omits
+/// them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryReplay {
+    current_revision: Option<u128>,
     current_name: Option<String>,
     current_content: Option<String>,
     event_digests: HashMap<(u128, String), [u8; 32]>,
@@ -470,89 +564,284 @@ impl HistoryReplay {
         }
     }
 
-    pub(crate) fn add_op(&mut self, op: &Map<String, Value>) {
+    fn apply_op(&mut self, op: &Map<String, Value>, event_start_rev: Option<u128>) -> Option<u128> {
+        if self.history.incomplete {
+            return None;
+        }
         let of = |key: &str| op.get(key).and_then(Value::as_str);
-        let val_str = |key: &str, field: &str| {
-            op.get(key)
-                .and_then(|v| v.get(field))
-                .and_then(Value::as_str)
-        };
+        let rev_of = |key: &str| of(key).and_then(canonical_seq).filter(|n| *n >= 1);
         let val_u64 = |key: &str, field: &str| {
             op.get(key)
                 .and_then(|v| v.get(field))
                 .and_then(Value::as_u64)
         };
-        let before_name = val_str("before_value", "name");
-        let after_name = val_str("after_value", "name");
-        let before_size = val_u64("before_value", "size");
-        let after_size = val_u64("after_value", "size");
-
-        let before_cid = of("before_content_id").or_else(|| val_str("before_value", "content_id"));
-        let after_cid = of("after_content_id").or_else(|| val_str("after_value", "content_id"));
-
-        if let Some(before_cid) = before_cid {
-            let roles = before_name
-                .or(self.current_name.as_deref())
-                .map_or(Roles::NONE, Roles::of_name);
-            Self::record_content(
-                &mut self.history.content_roles,
-                before_cid,
-                roles,
-                before_size,
-            );
-            if let Some(brev) = of("before_revision") {
-                self.history
-                    .rev_content
-                    .entry(brev.to_owned())
-                    .or_insert_with(|| before_cid.to_owned());
-            }
-        }
-
-        if let Some(name) = after_name {
-            self.current_name = Some(name.to_owned());
-        } else if self.current_name.is_none() {
-            if let Some(name) = before_name {
-                self.current_name = Some(name.to_owned());
-            }
-        }
-
-        let had_after_cid = if let Some(after_cid) = after_cid {
-            self.current_content = Some(after_cid.to_owned());
-            true
-        } else {
-            false
+        let Some(operation) = of("operation") else {
+            self.mark_incomplete();
+            return None;
         };
 
-        if let Some(cid) = self.current_content.clone() {
-            let mut roles = self
-                .current_name
-                .as_deref()
-                .map_or(Roles::NONE, Roles::of_name);
-            if !had_after_cid {
-                if let Some(bname) = before_name {
-                    roles.union(Roles::of_name(bname));
+        let expected_after = match event_start_rev {
+            None => 1_u128,
+            Some(prev) => prev.saturating_add(1),
+        };
+
+        match operation {
+            "create" => {
+                if event_start_rev.is_some()
+                    || self.current_revision.is_some()
+                    || self.current_name.is_some()
+                    || op.get("before_revision").is_some_and(|v| !v.is_null())
+                    || rev_of("after_revision") != Some(1)
+                {
+                    self.mark_incomplete();
+                    return None;
                 }
-            }
-            Self::record_content(&mut self.history.content_roles, &cid, roles, after_size);
-            if let Some(arev) = of("after_revision") {
-                self.history
-                    .rev_content
-                    .insert(arev.to_owned(), cid.clone());
-            }
-            if !had_after_cid {
-                if let Some(brev) = of("before_revision") {
+                let Some(av) = op.get("after_value").and_then(Value::as_object) else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                let Some(name) = av
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                let is_dir = av.get("kind").and_then(Value::as_str) == Some("dir");
+                let after_cid = of("after_content_id").filter(|s| !s.is_empty());
+                if is_dir {
+                    if after_cid.is_some() || av.get("content_id").is_some_and(|v| !v.is_null()) {
+                        self.mark_incomplete();
+                        return None;
+                    }
+                } else {
+                    let Some(cid) = after_cid else {
+                        self.mark_incomplete();
+                        return None;
+                    };
+                    if av
+                        .get("content_id")
+                        .is_some_and(|val_cid| val_cid.as_str() != Some(cid))
+                    {
+                        self.mark_incomplete();
+                        return None;
+                    }
+                    Self::record_content(
+                        &mut self.history.content_roles,
+                        cid,
+                        Roles::of_name(name),
+                        val_u64("after_value", "size"),
+                    );
                     self.history
                         .rev_content
-                        .entry(brev.to_owned())
-                        .or_insert(cid);
+                        .insert("1".to_owned(), cid.to_owned());
+                    self.current_content = Some(cid.to_owned());
                 }
+                self.current_name = Some(name.to_owned());
+                Some(1)
+            }
+            "replace" => {
+                let (Some(prev_rev), Some(active_name), Some(active_cid)) = (
+                    event_start_rev,
+                    self.current_name.as_deref(),
+                    self.current_content.as_deref(),
+                ) else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                let (Some(brev), Some(arev)) =
+                    (rev_of("before_revision"), rev_of("after_revision"))
+                else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                if brev != prev_rev || arev != expected_after {
+                    self.mark_incomplete();
+                    return None;
+                }
+                let (Some(before_cid), Some(after_cid)) = (
+                    of("before_content_id").filter(|s| !s.is_empty()),
+                    of("after_content_id").filter(|s| !s.is_empty()),
+                ) else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                if before_cid != active_cid {
+                    self.mark_incomplete();
+                    return None;
+                }
+                if op
+                    .get("before_value")
+                    .and_then(|v| v.get("content_id"))
+                    .is_some_and(|val_cid| val_cid.as_str() != Some(before_cid))
+                    || op
+                        .get("after_value")
+                        .and_then(|v| v.get("content_id"))
+                        .is_some_and(|val_cid| val_cid.as_str() != Some(after_cid))
+                {
+                    self.mark_incomplete();
+                    return None;
+                }
+                let roles = Roles::of_name(active_name);
+                Self::record_content(
+                    &mut self.history.content_roles,
+                    before_cid,
+                    roles,
+                    val_u64("before_value", "size"),
+                );
+                Self::record_content(
+                    &mut self.history.content_roles,
+                    after_cid,
+                    roles,
+                    val_u64("after_value", "size"),
+                );
+                self.history
+                    .rev_content
+                    .entry(brev.to_string())
+                    .or_insert_with(|| before_cid.to_owned());
+                self.history
+                    .rev_content
+                    .insert(arev.to_string(), after_cid.to_owned());
+                self.current_content = Some(after_cid.to_owned());
+                Some(arev)
+            }
+            "move" => {
+                let (Some(bv), Some(av)) = (
+                    op.get("before_value").and_then(Value::as_object),
+                    op.get("after_value").and_then(Value::as_object),
+                ) else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                let carried = is_carried_move_values(bv, av);
+                let arev = match (event_start_rev, carried) {
+                    (None, true) if self.current_name.is_some() => {
+                        if op.get("before_revision").is_some_and(|v| !v.is_null())
+                            || rev_of("after_revision") != Some(1)
+                        {
+                            self.mark_incomplete();
+                            return None;
+                        }
+                        1_u128
+                    }
+                    (Some(prev_rev), _) => {
+                        let (Some(brev), Some(arev)) =
+                            (rev_of("before_revision"), rev_of("after_revision"))
+                        else {
+                            self.mark_incomplete();
+                            return None;
+                        };
+                        if brev != prev_rev || arev != expected_after {
+                            self.mark_incomplete();
+                            return None;
+                        }
+                        arev
+                    }
+                    _ => {
+                        self.mark_incomplete();
+                        return None;
+                    }
+                };
+                let before_cid = of("before_content_id");
+                let after_cid = of("after_content_id");
+                if before_cid != after_cid {
+                    self.mark_incomplete();
+                    return None;
+                }
+                if let Some(cid) = before_cid {
+                    if self.current_content.as_deref() != Some(cid) {
+                        self.mark_incomplete();
+                        return None;
+                    }
+                }
+                if !carried {
+                    let (Some(bname), Some(aname)) = (
+                        bv.get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                        av.get("name")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                    ) else {
+                        self.mark_incomplete();
+                        return None;
+                    };
+                    if self.current_name.as_deref() != Some(bname) {
+                        self.mark_incomplete();
+                        return None;
+                    }
+                    self.current_name = Some(aname.to_owned());
+                }
+                if let (Some(cid), Some(active_name)) = (
+                    self.current_content.as_deref(),
+                    self.current_name.as_deref(),
+                ) {
+                    Self::record_content(
+                        &mut self.history.content_roles,
+                        cid,
+                        Roles::of_name(active_name),
+                        None,
+                    );
+                    self.history
+                        .rev_content
+                        .insert(arev.to_string(), cid.to_owned());
+                }
+                Some(arev)
+            }
+            "delete" | "restore" => {
+                let Some(prev_rev) = event_start_rev else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                let (Some(brev), Some(arev)) =
+                    (rev_of("before_revision"), rev_of("after_revision"))
+                else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                if brev != prev_rev || arev != expected_after {
+                    self.mark_incomplete();
+                    return None;
+                }
+                let before_cid = of("before_content_id");
+                let after_cid = of("after_content_id");
+                if before_cid != after_cid {
+                    self.mark_incomplete();
+                    return None;
+                }
+                if let Some(cid) = before_cid {
+                    if self.current_content.as_deref() != Some(cid) {
+                        self.mark_incomplete();
+                        return None;
+                    }
+                }
+                if let Some(cid) = self.current_content.as_deref() {
+                    self.history
+                        .rev_content
+                        .insert(arev.to_string(), cid.to_owned());
+                }
+                Some(arev)
+            }
+            _ => {
+                self.mark_incomplete();
+                None
             }
         }
     }
 
     pub(crate) fn record_event(&mut self, anchor: (u128, String), ops: &[&Map<String, Value>]) {
+        let event_start_rev = self.current_revision;
+        let mut next_rev = None;
         for op in ops {
-            self.add_op(op);
+            if let Some(arev) = self.apply_op(op, event_start_rev) {
+                next_rev = Some(arev);
+            }
+        }
+        if !self.history.incomplete {
+            if let Some(arev) = next_rev {
+                self.current_revision = Some(arev);
+            }
         }
         self.event_digests.insert(anchor, ops_digest(ops));
     }
@@ -672,9 +961,12 @@ pub(crate) fn filter_files_history(
                 continue;
             };
             if op.get("entity_type").and_then(Value::as_str) == Some("review") {
-                if !local_sight.tells(&Value::Object(op.clone())) {
+                if is_valid_review_op(&op) && !local_sight.tells(&Value::Object(op.clone())) {
                     kept_ops.push(Value::Object(op));
                 }
+                continue;
+            }
+            if op.get("entity_type").and_then(Value::as_str) != Some("entry") {
                 continue;
             }
             let Some(entity_id) = op

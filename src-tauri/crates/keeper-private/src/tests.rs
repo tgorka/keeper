@@ -2345,4 +2345,210 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         res7[0]["events"].as_array().expect("events").is_empty(),
         "events with missing or null ops must be dropped: {res7:?}"
     );
+
+    // Case 8 (P1): unexpected `after_value.content_id` on a `move` must be rejected and
+    // must never displace the active content in HistoryReplay.
+    let eid_movecid = id("movecid");
+    let priv_mc_bytes = b"Secret move embedded cid #private\n";
+    let priv_mc_cid = content_id(priv_mc_bytes);
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(priv_mc_cid.clone(), priv_mc_bytes.to_vec());
+    tables.put(
+        "files_entries",
+        json!({"id": eid_movecid, "parent_id": root, "name": "x.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": open_cid, "size": open_bin.len()}),
+    );
+    let mc_create = ev(
+        50,
+        "01MC0000000000000000000050",
+        json!([{"entity_type": "entry", "entity_id": eid_movecid, "operation": "create",
+            "after_revision": "1", "after_content_id": priv_mc_cid,
+            "after_value": {"name": "x.bin", "size": priv_mc_bytes.len()}}]),
+    );
+    let mc_bad_move = ev(
+        51,
+        "01MC0000000000000000000051",
+        json!([{"entity_type": "entry", "entity_id": eid_movecid, "operation": "move",
+            "before_revision": "1", "after_revision": "2",
+            "before_value": {"name": "x.bin"},
+            "after_value": {"name": "x.md", "content_id": open_cid}}]),
+    );
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(vec![mc_create.clone(), mc_bad_move.clone()], "51"));
+        q.push_back(page_of(vec![mc_create.clone(), mc_bad_move.clone()], "51"));
+    }
+    let res8 = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid_movecid}}),
+        )
+        .expect("res8");
+    assert!(
+        res8[0]["events"].as_array().expect("events").is_empty(),
+        "move with embedded content_id must be rejected and fail closed: {res8:?}"
+    );
+
+    // Case 9 (P1): discontinuous revision chain (rev 1 -> rev 3..4, skipping rev 2) AND a move
+    // whose equal top-level content_ids disagree with the active content must both fail closed
+    // and never populate the cache.
+    let eid_gap = id("revgap");
+    let priv_gap_bytes = b"Secret across skipped revision #private\n";
+    let priv_gap_cid = content_id(priv_gap_bytes);
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(priv_gap_cid.clone(), priv_gap_bytes.to_vec());
+    tables.put(
+        "files_entries",
+        json!({"id": eid_gap, "parent_id": root, "name": "g.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": open_cid, "size": open_bin.len()}),
+    );
+    let gap_create = ev(
+        60,
+        "01GP0000000000000000000060",
+        json!([{"entity_type": "entry", "entity_id": eid_gap, "operation": "create",
+            "after_revision": "1", "after_content_id": priv_gap_cid,
+            "after_value": {"name": "g.bin", "size": priv_gap_bytes.len()}}]),
+    );
+    let gap_replace = ev(
+        63,
+        "01GP0000000000000000000063",
+        json!([{"entity_type": "entry", "entity_id": eid_gap, "operation": "replace",
+            "before_revision": "3", "after_revision": "4",
+            "before_content_id": priv_gap_cid, "after_content_id": open_cid,
+            "before_value": {"size": priv_gap_bytes.len()},
+            "after_value": {"size": open_bin.len()}}]),
+    );
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(vec![gap_create.clone(), gap_replace.clone()], "63"));
+    }
+    let res9a = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid_gap}}),
+        )
+        .expect("res9a");
+    assert!(
+        res9a[0]["events"].as_array().expect("events").is_empty(),
+        "discontinuous rev 1 -> 3..4 must mark replay incomplete and fail closed: {res9a:?}"
+    );
+    let bad_cid_move = ev(
+        61,
+        "01GP0000000000000000000061",
+        json!([{"entity_type": "entry", "entity_id": eid_gap, "operation": "move",
+            "before_revision": "1", "after_revision": "2",
+            "before_content_id": open_cid, "after_content_id": open_cid,
+            "before_value": {"name": "g.bin"}, "after_value": {"name": "g.md"}}]),
+    );
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(
+            vec![gap_create.clone(), bad_cid_move.clone()],
+            "61",
+        ));
+    }
+    let res9b = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid_gap}}),
+        )
+        .expect("res9b");
+    assert!(
+        res9b[0]["events"].as_array().expect("events").is_empty(),
+        "move whose equal content_ids disagree with active content must fail closed: {res9b:?}"
+    );
+
+    // Case 10 (P1): `replace` with an unexpected `after_value.name` must be rejected so it
+    // cannot downgrade a Markdown entry to binary and expose private replacement bytes.
+    let eid_repname = id("repname");
+    let open_md_bytes = b"Open initial note.\n";
+    let open_md_cid = content_id(open_md_bytes);
+    let priv_rep_bytes = b"Private replacement #private\n";
+    let priv_rep_cid = content_id(priv_rep_bytes);
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(open_md_cid.clone(), open_md_bytes.to_vec());
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(priv_rep_cid.clone(), priv_rep_bytes.to_vec());
+    let rn_create = ev(
+        70,
+        "01RN0000000000000000000070",
+        json!([{"entity_type": "entry", "entity_id": eid_repname, "operation": "create",
+            "after_revision": "1", "after_content_id": open_md_cid,
+            "after_value": {"name": "note.md", "size": open_md_bytes.len()}}]),
+    );
+    let rn_bad_replace = ev(
+        71,
+        "01RN0000000000000000000071",
+        json!([{"entity_type": "entry", "entity_id": eid_repname, "operation": "replace",
+            "before_revision": "1", "after_revision": "2",
+            "before_content_id": open_md_cid, "after_content_id": priv_rep_cid,
+            "before_value": {"size": open_md_bytes.len()},
+            "after_value": {"name": "note.bin", "size": priv_rep_bytes.len()}}]),
+    );
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(
+            vec![rn_create.clone(), rn_bad_replace.clone()],
+            "71",
+        ));
+        q.push_back(page_of(
+            vec![rn_create.clone(), rn_bad_replace.clone()],
+            "71",
+        ));
+    }
+    let res10 = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid_repname}}),
+        )
+        .expect("res10");
+    assert!(
+        !Value::Array(res10.into_iter().map(Value::Object).collect())
+            .to_string()
+            .contains(&priv_rep_cid),
+        "replace carrying unexpected after_value.name must not downgrade role or expose private content"
+    );
+
+    // Case 11 (P1): a file-shaped creation disguised as `entity_type: "review"` must be
+    // dropped by both validation and `filter_files_history`.
+    let fake_review = ev(
+        80,
+        "01RV0000000000000000000080",
+        json!([{"entity_type": "review", "entity_id": id("fakerev"), "operation": "create",
+            "after_revision": "1", "after_content_id": priv_rep_cid,
+            "after_value": {"kind": "file", "name": "secret.md", "content_id": priv_rep_cid}}]),
+    );
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(vec![fake_review], "80"));
+    }
+    let res11 = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50}),
+        )
+        .expect("res11");
+    assert!(
+        res11[0]["events"].as_array().expect("events").is_empty(),
+        "file-shaped creation labelled review must be dropped: {res11:?}"
+    );
 }

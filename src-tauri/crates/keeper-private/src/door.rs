@@ -17,7 +17,8 @@ use crate::judged::{Judgements, MOST};
 use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
 use crate::told::{
-    all_ids, filter_evidence_snapshot, filter_files_history, EntryHistory, HistoryReplay, Sight,
+    all_ids, canonical_seq, filter_evidence_snapshot, filter_files_history, is_carried_move_values,
+    is_valid_review_op, EntryHistory, HistoryReplay, Sight, OP_KEYS,
 };
 use crate::{let_in, Agreement};
 
@@ -99,17 +100,6 @@ struct CachedHistory {
     last_event: (u128, String),
 }
 
-/// Parses a canonical decimal sequence number (`"0"` or `[1-9][0-9]*`).
-fn canonical_seq(raw: &str) -> Option<u128> {
-    if raw == "0" {
-        return Some(0);
-    }
-    if raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse::<u128>().ok()
-}
-
 /// Extracts `(seq, event_id)` from one `files.history` event item when valid
 /// (canonical `seq >= 1` and non-empty `id`), used to prove continuity across
 /// page boundaries and incremental cache refreshes.
@@ -126,17 +116,35 @@ fn event_anchor(item: &Value) -> Option<(u128, String)> {
     Some((seq, id.to_owned()))
 }
 
-/// Validates one `files.history` operation payload against the contract so
-/// malformed or stripped operations never enter or poison a cached replay.
+/// Validates one `files.history` operation payload against the closed contract
+/// schemas (decision 15 & `review_common`) so malformed, unexpected, or
+/// stripped fields never enter or poison a cached replay.
 fn validate_history_op<'a>(
     op: &'a Value,
     expected_entity: Option<&str>,
 ) -> Option<&'a Map<String, Value>> {
+    const CREATE_KEYS: [&str; 11] = [
+        "kind",
+        "drive_key",
+        "parent_id",
+        "name",
+        "name_fold",
+        "content_id",
+        "size",
+        "media_type",
+        "mtime_ms",
+        "mode",
+        "lifecycle",
+    ];
+    const REPLACE_KEYS: [&str; 4] = ["content_id", "size", "mtime_ms", "mode"];
+    const MOVE_KEYS: [&str; 5] = ["parent_id", "name", "name_fold", "media_type", "drive_key"];
+    const LIFECYCLE_KEYS: [&str; 1] = ["lifecycle"];
+
     let map = op.as_object()?;
-    let entity_type = map.get("entity_type")?.as_str()?;
-    if !matches!(entity_type, "entry" | "review") {
+    if !map.keys().all(|k| OP_KEYS.contains(&k.as_str())) {
         return None;
     }
+    let entity_type = map.get("entity_type")?.as_str()?;
     let entity_id = map.get("entity_id")?.as_str()?;
     if entity_id.is_empty() {
         return None;
@@ -145,6 +153,12 @@ fn validate_history_op<'a>(
         if entity_id != expected {
             return None;
         }
+    }
+    if entity_type == "review" {
+        return is_valid_review_op(map).then_some(map);
+    }
+    if entity_type != "entry" {
+        return None;
     }
     let operation = map.get("operation")?.as_str()?;
     if !matches!(
@@ -192,116 +206,155 @@ fn validate_history_op<'a>(
             }
         }
     }
-    if entity_type == "entry" {
-        match operation {
-            "create" => {
-                if map.get("before_revision").is_some_and(|v| !v.is_null())
-                    || map.get("before_content_id").is_some_and(|v| !v.is_null())
-                    || map.get("before_value").is_some_and(|v| !v.is_null())
-                {
-                    return None;
-                }
-                let av = map.get("after_value").and_then(Value::as_object)?;
-                av.get("name")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())?;
-                if av.get("kind").and_then(Value::as_str) == Some("dir") {
-                    if map.get("after_content_id").is_some_and(|v| !v.is_null())
-                        || av.get("content_id").is_some_and(|v| !v.is_null())
-                    {
-                        return None;
-                    }
-                } else if av.get("kind").is_none()
-                    || av.get("kind").and_then(Value::as_str) == Some("file")
-                {
-                    let cid = map
-                        .get("after_content_id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())?;
-                    if av
-                        .get("content_id")
-                        .is_some_and(|val_cid| val_cid.as_str() != Some(cid))
-                    {
-                        return None;
-                    }
-                } else {
-                    return None;
-                }
+
+    let rev_num = |key: &str| {
+        map.get(key)
+            .and_then(Value::as_str)
+            .and_then(canonical_seq)
+            .filter(|n| *n >= 1)
+    };
+    let keys_within = |obj: &Map<String, Value>, allowed: &[&str]| {
+        obj.keys().all(|k| allowed.contains(&k.as_str()))
+    };
+
+    match operation {
+        "create" => {
+            if map.get("before_revision").is_some_and(|v| !v.is_null())
+                || map.get("before_content_id").is_some_and(|v| !v.is_null())
+                || map.get("before_value").is_some_and(|v| !v.is_null())
+                || rev_num("after_revision") != Some(1)
+            {
+                return None;
             }
-            "replace" => {
-                let before_cid = map
-                    .get("before_content_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())?;
-                let after_cid = map
+            let av = map.get("after_value").and_then(Value::as_object)?;
+            if !keys_within(av, &CREATE_KEYS) {
+                return None;
+            }
+            av.get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            if av.get("kind").and_then(Value::as_str) == Some("dir") {
+                if map.get("after_content_id").is_some_and(|v| !v.is_null())
+                    || av.get("content_id").is_some_and(|v| !v.is_null())
+                {
+                    return None;
+                }
+            } else if av.get("kind").is_none()
+                || av.get("kind").and_then(Value::as_str) == Some("file")
+            {
+                let cid = map
                     .get("after_content_id")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())?;
-                let bv = map.get("before_value").and_then(Value::as_object)?;
-                let av = map.get("after_value").and_then(Value::as_object)?;
-                if bv
+                if av
                     .get("content_id")
-                    .is_some_and(|val_cid| val_cid.as_str() != Some(before_cid))
-                    || av
-                        .get("content_id")
-                        .is_some_and(|val_cid| val_cid.as_str() != Some(after_cid))
+                    .is_some_and(|val_cid| val_cid.as_str() != Some(cid))
                 {
                     return None;
                 }
+            } else {
+                return None;
             }
-            "move" => {
-                let bv = map.get("before_value").and_then(Value::as_object)?;
-                let av = map.get("after_value").and_then(Value::as_object)?;
-                let is_carried = bv.len() == 1
-                    && av.len() == 1
-                    && bv
-                        .get("drive_key")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .zip(
-                            av.get("drive_key")
-                                .and_then(Value::as_str)
-                                .filter(|s| !s.is_empty()),
-                        )
-                        .is_some_and(|(before_dk, after_dk)| before_dk != after_dk);
-                if !is_carried {
-                    bv.get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())?;
-                    av.get("name")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())?;
-                }
-                if map.get("before_content_id").and_then(Value::as_str)
-                    != map.get("after_content_id").and_then(Value::as_str)
-                {
-                    return None;
-                }
-            }
-            "delete" | "restore" => {
-                let (want_before, want_after) = if operation == "delete" {
-                    ("live", "deleted")
-                } else {
-                    ("deleted", "live")
-                };
-                if map
-                    .get("before_value")
-                    .and_then(Value::as_object)
-                    .and_then(|bv| bv.get("lifecycle"))
-                    .is_some_and(|lc| lc.as_str() != Some(want_before))
-                    || map
-                        .get("after_value")
-                        .and_then(Value::as_object)
-                        .and_then(|av| av.get("lifecycle"))
-                        .is_some_and(|lc| lc.as_str() != Some(want_after))
-                    || map.get("before_content_id").and_then(Value::as_str)
-                        != map.get("after_content_id").and_then(Value::as_str)
-                {
-                    return None;
-                }
-            }
-            _ => {}
         }
+        "replace" => {
+            let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
+            if arev != brev.saturating_add(1) {
+                return None;
+            }
+            let before_cid = map
+                .get("before_content_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let after_cid = map
+                .get("after_content_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let bv = map.get("before_value").and_then(Value::as_object)?;
+            let av = map.get("after_value").and_then(Value::as_object)?;
+            if !keys_within(bv, &REPLACE_KEYS) || !keys_within(av, &REPLACE_KEYS) {
+                return None;
+            }
+            if bv
+                .get("content_id")
+                .is_some_and(|val_cid| val_cid.as_str() != Some(before_cid))
+                || av
+                    .get("content_id")
+                    .is_some_and(|val_cid| val_cid.as_str() != Some(after_cid))
+            {
+                return None;
+            }
+        }
+        "move" => {
+            let bv = map.get("before_value").and_then(Value::as_object)?;
+            let av = map.get("after_value").and_then(Value::as_object)?;
+            if !keys_within(bv, &MOVE_KEYS) || !keys_within(av, &MOVE_KEYS) {
+                return None;
+            }
+            let carried = is_carried_move_values(bv, av);
+            if carried {
+                if map.get("before_revision").is_none_or(Value::is_null) {
+                    if rev_num("after_revision") != Some(1) {
+                        return None;
+                    }
+                } else {
+                    let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
+                    if arev != brev.saturating_add(1) {
+                        return None;
+                    }
+                }
+            } else {
+                let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
+                if arev != brev.saturating_add(1) {
+                    return None;
+                }
+                bv.get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                av.get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+            }
+            if map.get("before_content_id").and_then(Value::as_str)
+                != map.get("after_content_id").and_then(Value::as_str)
+            {
+                return None;
+            }
+        }
+        "delete" | "restore" => {
+            let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
+            if arev != brev.saturating_add(1) {
+                return None;
+            }
+            let (want_before, want_after) = if operation == "delete" {
+                ("live", "deleted")
+            } else {
+                ("deleted", "live")
+            };
+            if let Some(bv) = map.get("before_value").and_then(Value::as_object) {
+                if !keys_within(bv, &LIFECYCLE_KEYS)
+                    || bv
+                        .get("lifecycle")
+                        .is_some_and(|lc| lc.as_str() != Some(want_before))
+                {
+                    return None;
+                }
+            }
+            if let Some(av) = map.get("after_value").and_then(Value::as_object) {
+                if !keys_within(av, &LIFECYCLE_KEYS)
+                    || av
+                        .get("lifecycle")
+                        .is_some_and(|lc| lc.as_str() != Some(want_after))
+                {
+                    return None;
+                }
+            }
+            if map.get("before_content_id").and_then(Value::as_str)
+                != map.get("after_content_id").and_then(Value::as_str)
+            {
+                return None;
+            }
+        }
+        _ => return None,
     }
     Some(map)
 }
@@ -1436,6 +1489,9 @@ impl Lesser {
                         .collect();
                     if !entity_ops.is_empty() {
                         replay.record_event(anchor.clone(), &entity_ops);
+                        if replay.is_incomplete() {
+                            return (replay, None);
+                        }
                         last_event = Some(anchor);
                     }
                 }
@@ -1581,8 +1637,10 @@ impl Lesser {
             }
             for (eid, replay) in replays {
                 let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(&eid)));
-                if let Some(last_event) = anchors.remove(&eid) {
+                if let (Some(last_event), false) = (anchors.remove(&eid), replay.is_incomplete()) {
                     self.cache_history(&eid, CachedHistory { replay, last_event });
+                } else {
+                    self.evict_history(&eid);
                 }
                 histories.insert(eid, snap);
             }
@@ -1616,8 +1674,10 @@ impl Lesser {
                         }
                     }
                     let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(eid)));
-                    if let Some(last_event) = last_event {
+                    if let (Some(last_event), false) = (last_event, replay.is_incomplete()) {
                         self.cache_history(eid, CachedHistory { replay, last_event });
+                    } else {
+                        self.evict_history(eid);
                     }
                     histories.insert(eid.clone(), snap);
                     continue;
