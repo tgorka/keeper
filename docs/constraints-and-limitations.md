@@ -180,6 +180,7 @@ the dependency that owns it, rather than substituting an incompatible transitive
 | RUSTSEC-2026-0371 | `zbus_names` | `zbus` / `zbus_macros`, through `notify-rust` and `tauri-plugin-opener` | Upgrade those parents to their zbus 6 integration (names moved into zbus). |
 | RUSTSEC-2026-0370 | `zvariant` | `zbus` / `zbus_macros` / `zbus_names`, through `notify-rust` and `tauri-plugin-opener` | Upgrade those parents to their zbus 6 integration (wire format moved into zbus). |
 | RUSTSEC-2026-0372 | `zvariant_derive` | `zvariant`, through the same zbus 5 parents | Upgrade those parents to their zbus 6 integration (derives moved into zbus). |
+| RUSTSEC-2026-0724 | `zbus` | Linux only: keeper's own crates, `tauri-plugin-opener`, `tauri-plugin-single-instance`, `notify-rust` | Move all of them to zbus 6.9 once both Tauri plugins are on zbus 6. |
 
 ## Linux desktop (verified 2026-08-02 on Ubuntu 26.04 + XFCE/ayatana; Lane L, 2026-12-14)
 
