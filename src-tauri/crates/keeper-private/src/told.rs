@@ -511,24 +511,45 @@ pub(crate) const OP_KEYS: [&str; 14] = [
 
 /// Validates required top-level metadata fields of `keeper-files-api::rows::Op`
 /// (`rows.rs:148-164`): closed 14-key set, required non-empty strings for
-/// `id`/`domain`/`event_id`/`page_key`, and required `u32` `ordinal`.
+/// `id`/`domain`/`event_id`/`page_key`, required `u32` `ordinal`, and
+/// `id == "<event_id>/<ordinal>"`.
 fn valid_op_envelope(map: &Map<String, Value>) -> bool {
     if !map.keys().all(|k| OP_KEYS.contains(&k.as_str())) {
         return false;
     }
-    for key in ["id", "domain", "event_id", "page_key"] {
-        if map
-            .get(key)
+    let Some(id) = map
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Some(event_id) = map
+        .get("event_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if map
+        .get("domain")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+        || map
+            .get("page_key")
             .and_then(Value::as_str)
             .is_none_or(str::is_empty)
-        {
-            return false;
-        }
+    {
+        return false;
     }
-    map.get("ordinal")
+    let Some(ordinal) = map
+        .get("ordinal")
         .and_then(Value::as_u64)
         .and_then(|n| u32::try_from(n).ok())
-        .is_some()
+    else {
+        return false;
+    };
+    id == format!("{event_id}/{ordinal}")
 }
 
 /// Validates field value types inside an entry's `before_value` / `after_value`
@@ -724,7 +745,10 @@ pub(crate) fn validate_history_op<'a>(
             }
             match av.get("kind").and_then(Value::as_str)? {
                 "dir" => {
-                    if map.get("after_content_id").is_some_and(|v| !v.is_null())
+                    // Decisions 9–10 & 16: a directory always has mode `normal`
+                    // and null `content_id`, `size`, `media_type`, `mtime_ms`.
+                    if av.get("mode").and_then(Value::as_str) != Some("normal")
+                        || map.get("after_content_id").is_some_and(|v| !v.is_null())
                         || av.get("content_id").is_some_and(|v| !v.is_null())
                         || av.get("size").is_some_and(|v| !v.is_null())
                         || av.get("media_type").is_some_and(|v| !v.is_null())
@@ -821,12 +845,35 @@ pub(crate) fn validate_history_op<'a>(
                 }
                 // `move_values` (`commit.rs:497-514`) emits optional `media_type`
                 // and `drive_key` symmetrically and only when changed.
-                for opt in ["media_type", "drive_key"] {
-                    if bv.contains_key(opt) != av.contains_key(opt)
-                        || (bv.contains_key(opt) && bv.get(opt) == av.get(opt))
-                    {
+                // Decision 16 & `stage.rs:288-290`: dirs never hold or change
+                // `media_type`; files always hold a non-empty string `media_type`.
+                let is_file_move = map
+                    .get("before_content_id")
+                    .and_then(Value::as_str)
+                    .is_some();
+                if bv.contains_key("media_type") != av.contains_key("media_type") {
+                    return None;
+                }
+                if bv.contains_key("media_type") {
+                    if !is_file_move {
                         return None;
                     }
+                    let bmt = bv
+                        .get("media_type")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    let amt = av
+                        .get("media_type")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    if bmt == amt {
+                        return None;
+                    }
+                }
+                if bv.contains_key("drive_key") != av.contains_key("drive_key")
+                    || (bv.contains_key("drive_key") && bv.get("drive_key") == av.get("drive_key"))
+                {
+                    return None;
                 }
                 if map.get("before_content_id").and_then(Value::as_str)
                     != map.get("after_content_id").and_then(Value::as_str)
@@ -874,6 +921,7 @@ pub(crate) struct HistoryReplay {
     current_revision: Option<u128>,
     current_name: Option<String>,
     current_content: Option<String>,
+    current_drive_key: Option<String>,
     current_deleted: bool,
     event_digests: HashMap<(u128, String), [u8; 32]>,
     history: EntryHistory,
@@ -973,7 +1021,16 @@ impl HistoryReplay {
                         .insert("1".to_owned(), cid.to_owned());
                     self.current_content = Some(cid.to_owned());
                 }
+                let Some(drive_key) = av
+                    .get("drive_key")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
+                    self.mark_incomplete();
+                    return None;
+                };
                 self.current_name = Some(name.to_owned());
+                self.current_drive_key = Some(drive_key.to_owned());
                 self.current_deleted = false;
                 Some(1)
             }
@@ -1153,9 +1210,27 @@ impl HistoryReplay {
             self.mark_incomplete();
             return;
         }
+        let mut prev_ordinal: Option<u32> = None;
         let mut explicit_ops: Vec<&Map<String, Value>> = Vec::new();
         let mut carried_ops: Vec<&Map<String, Value>> = Vec::new();
         for &op in ops {
+            if op.get("event_id").and_then(Value::as_str) != Some(anchor.1.as_str()) {
+                self.mark_incomplete();
+                return;
+            }
+            let Some(ord) = op
+                .get("ordinal")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+            else {
+                self.mark_incomplete();
+                return;
+            };
+            if prev_ordinal.is_some_and(|prev| ord <= prev) {
+                self.mark_incomplete();
+                return;
+            }
+            prev_ordinal = Some(ord);
             if is_carried_move_op(op) {
                 carried_ops.push(op);
             } else {
@@ -1170,6 +1245,7 @@ impl HistoryReplay {
 
         let event_start_rev = self.current_revision;
         let event_before_content = self.current_content.clone();
+        let event_before_drive_key = self.current_drive_key.clone();
         let explicit_op_kind = explicit_ops
             .first()
             .and_then(|op| op.get("operation"))
@@ -1189,6 +1265,14 @@ impl HistoryReplay {
             prev_rev.saturating_add(1)
         };
 
+        let explicit_after_drive_key = explicit_ops.first().and_then(|exp| {
+            exp.get("after_value")
+                .and_then(Value::as_object)
+                .and_then(|av| av.get("drive_key"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+
         // Validate every carried cross-drive descendant op against the event's
         // complete `(before -> after)` transition (`commit.rs:423-460`).
         let rev_of = |op: &Map<String, Value>, key: &str| {
@@ -1203,6 +1287,7 @@ impl HistoryReplay {
             event_before_content.as_deref()
         };
         let want_carried_after_cid = self.current_content.as_deref();
+        let mut carried_final_drive_key: Option<String> = None;
 
         for carried in &carried_ops {
             let rev_ok = match event_start_rev {
@@ -1227,6 +1312,34 @@ impl HistoryReplay {
                 self.mark_incomplete();
                 return;
             };
+            let (Some(before_dk), Some(after_dk)) = (
+                bv.get("drive_key").and_then(Value::as_str),
+                av.get("drive_key").and_then(Value::as_str),
+            ) else {
+                self.mark_incomplete();
+                return;
+            };
+            // For pre-existing entries, every carried op reads `m.entries[id].drive_key`
+            // as `before_drive_key`, and every carried op reads the same final
+            // `staged.rows[id].drive_key` as `after_drive_key` (`commit.rs:432-456`).
+            if event_start_rev.is_some() && event_before_drive_key.as_deref() != Some(before_dk) {
+                self.mark_incomplete();
+                return;
+            }
+            if let Some(expected_final) = &carried_final_drive_key {
+                if expected_final != after_dk {
+                    self.mark_incomplete();
+                    return;
+                }
+            } else {
+                carried_final_drive_key = Some(after_dk.to_owned());
+            }
+            if let Some(exp_dk) = &explicit_after_drive_key {
+                if exp_dk != after_dk {
+                    self.mark_incomplete();
+                    return;
+                }
+            }
             // A single standalone carried move must change `drive_key`; an explicit
             // `move` (`carry-back`) or 2+ nested carried moves (`double-carry`) can
             // legitimately round-trip back to the entry's starting `drive_key`.
@@ -1243,6 +1356,10 @@ impl HistoryReplay {
                 self.mark_incomplete();
                 return;
             }
+        }
+
+        if let Some(dk) = explicit_after_drive_key.or(carried_final_drive_key) {
+            self.current_drive_key = Some(dk);
         }
 
         if explicit_ops.is_empty() {

@@ -1383,6 +1383,28 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
     }
 }
 
+/// Wraps ops into a `files.history` event item and stamps matching `event_id`,
+/// sequential `ordinal`, and `id = "<event_id>/<ordinal>"` onto ops that still
+/// carry the placeholder template event id.
+fn history_ev(seq: u128, event_id: &str, mut ops: Value) -> Value {
+    if let Some(arr) = ops.as_array_mut() {
+        for (idx, op) in arr.iter_mut().enumerate() {
+            if let Some(map) = op.as_object_mut() {
+                if map.get("event_id").and_then(Value::as_str) == Some("01OP0000000000000000000000")
+                {
+                    map.insert("event_id".to_owned(), json!(event_id));
+                    map.insert("ordinal".to_owned(), json!(idx));
+                    map.insert("id".to_owned(), json!(format!("{event_id}/{idx}")));
+                }
+            }
+        }
+    }
+    json!({
+        "event": {"id": event_id, "seq": seq.to_string()},
+        "ops": ops
+    })
+}
+
 /// Decision-15 contract-faithful file `create` op helper for history tests.
 fn op_create_file(eid: &str, parent: &str, name: &str, cid: &str, size: usize) -> Value {
     json!({
@@ -1523,12 +1545,7 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
             "content_id": open_cid, "size": open_bin.len()}),
     );
 
-    let ev = |seq: u128, event_id: &str, ops: Value| {
-        json!({
-            "event": {"id": event_id, "seq": seq.to_string()},
-            "ops": ops
-        })
-    };
+    let ev = history_ev;
 
     // Phase 1: server is at seq 99 where `eid` only ever had binary name `a.bin`.
     let replica = Arc::new(ScriptedHistoryReplica {
@@ -1831,12 +1848,7 @@ fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_page
                 "content_id": open_cid, "size": open_bin.len()}),
         );
 
-        let ev = |seq: u128, event_id: &str, ops: Value| {
-            json!({
-                "event": {"id": event_id, "seq": seq.to_string()},
-                "ops": ops
-            })
-        };
+        let ev = history_ev;
         let initial_ev = ev(
             10,
             "01MP0000000000000000000010",
@@ -1994,12 +2006,7 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
             "content_id": open_cid, "size": open_bin.len()}),
     );
 
-    let ev = |seq: u128, event_id: &str, ops: Value| {
-        json!({
-            "event": {"id": event_id, "seq": seq.to_string()},
-            "ops": ops
-        })
-    };
+    let ev = history_ev;
 
     /// Replica wrapper returning a scripted sequence of `files.history` pages in call order.
     struct QueueReplica {

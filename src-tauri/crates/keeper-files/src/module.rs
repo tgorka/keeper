@@ -4073,5 +4073,161 @@ mod tests {
                 "review missing/overflowing `{key}` must be dropped"
             );
         }
+
+        // Duplicate ordinal/id or conflicting final drive keys on nested carries must fail closed.
+        {
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.insert(old.clone());
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+            run(
+                &mut m,
+                "1",
+                json!([
+                    {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("dest"), "name": "dest"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("sub"), "parent_id": ulid_of("root"), "name": "sub"},
+                    {"op": "create", "kind": "dir", "id": ulid_of("outer"), "parent_id": ulid_of("dest"), "name": "outer"},
+                    {"op": "create", "kind": "file", "id": ulid_of("child"), "parent_id": ulid_of("sub"), "name": "old.bin", "content_id": old, "size": 3}
+                ]),
+            );
+            run(
+                &mut m,
+                "2",
+                json!([
+                    {"op": "move", "id": ulid_of("sub"), "parent_id": ulid_of("outer"), "name": "sub", "expected_revision": "1"},
+                    {"op": "move", "id": ulid_of("outer"), "parent_id": ulid_of("root"), "name": "outer", "expected_revision": "1"}
+                ]),
+            );
+            let params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("child")}});
+            let page =
+                serde_json::to_value(history(&m, &actor, &params).expect("history")).expect("json");
+            let mut dupe = page.clone();
+            dupe["events"][1]["ops"][1] = dupe["events"][1]["ops"][0].clone();
+            let mut divergent = page;
+            divergent["events"][1]["ops"][1]["after_value"]["drive_key"] = json!("mine/dest");
+            assert_eq!(filter_page(dupe, params.clone(), false), json!([]));
+            assert_eq!(filter_page(divergent, params, false), json!([]));
+        }
+
+        // Entry-kind invariants: file move to null media_type, dir move changing media_type,
+        // and executable dir create must all be rejected.
+        {
+            let file_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("child")}});
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.insert(old.clone());
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+            run(
+                &mut m,
+                "1",
+                json!([
+                    {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                    {"op": "create", "kind": "file", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                        "name": "old.bin", "content_id": old, "size": 3}
+                ]),
+            );
+            run(
+                &mut m,
+                "2",
+                json!([{"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                    "name": "new.bin", "expected_revision": "1"}]),
+            );
+            let mut null_mt =
+                serde_json::to_value(history(&m, &actor, &file_params).expect("history"))
+                    .expect("json");
+            null_mt["events"][1]["ops"][0]["before_value"]["media_type"] =
+                json!("application/octet-stream");
+            null_mt["events"][1]["ops"][0]["after_value"]["media_type"] = Value::Null;
+            assert_eq!(filter_page(null_mt, file_params, false), json!([]));
+
+            let sub_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("sub")}});
+            let dir_base = json!({
+                "events": [
+                    {
+                        "event": {"id": ulid_of("ev1"), "seq": "1", "op_count": 1},
+                        "ops": [{
+                            "id": format!("{}/0", ulid_of("ev1")), "domain": domain,
+                            "event_id": ulid_of("ev1"), "ordinal": 0, "page_key": "mine/2025-11",
+                            "entity_type": "entry", "entity_id": ulid_of("sub"), "operation": "create",
+                            "before_revision": null, "after_revision": "1", "before_value": null,
+                            "before_content_id": null, "after_content_id": null,
+                            "after_value": {
+                                "kind": "dir", "drive_key": "mine/notes", "parent_id": ulid_of("root"),
+                                "name": "sub", "name_fold": "sub", "content_id": null,
+                                "size": null, "media_type": null, "mtime_ms": null,
+                                "mode": "normal", "lifecycle": "live"
+                            }
+                        }]
+                    },
+                    {
+                        "event": {"id": ulid_of("ev2"), "seq": "2", "op_count": 1},
+                        "ops": [{
+                            "id": format!("{}/0", ulid_of("ev2")), "domain": domain,
+                            "event_id": ulid_of("ev2"), "ordinal": 0, "page_key": "mine/2025-11",
+                            "entity_type": "entry", "entity_id": ulid_of("sub"), "operation": "move",
+                            "before_revision": "1", "after_revision": "2",
+                            "before_content_id": null, "after_content_id": null,
+                            "before_value": {"parent_id": ulid_of("root"), "name": "sub", "name_fold": "sub"},
+                            "after_value": {"parent_id": ulid_of("root"), "name": "sub2", "name_fold": "sub2"}
+                        }]
+                    }
+                ],
+                "scanned_through": "2"
+            });
+            assert_eq!(
+                filter_page(dir_base.clone(), sub_params.clone(), false),
+                dir_base["events"]
+            );
+            let mut exec_dir = dir_base.clone();
+            exec_dir["events"][0]["ops"][0]["after_value"]["mode"] = json!("executable");
+            assert_eq!(filter_page(exec_dir, sub_params.clone(), false), json!([]));
+            let mut mt_dir = dir_base;
+            mt_dir["events"][1]["ops"][0]["before_value"]["media_type"] = json!("text/plain");
+            mt_dir["events"][1]["ops"][0]["after_value"]["media_type"] = json!("image/png");
+            assert_eq!(filter_page(mt_dir, sub_params, false), json!([]));
+        }
     }
 }

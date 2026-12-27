@@ -138,7 +138,7 @@ fn validate_history_page<'a>(
     }
     let mut prev_seq = after_seq;
     for item in events {
-        let (seq, _) = event_anchor(item)?;
+        let (seq, ev_id) = event_anchor(item)?;
         if seq <= prev_seq {
             return None;
         }
@@ -163,9 +163,21 @@ fn validate_history_page<'a>(
                 }
             }
         }
+        let mut prev_ordinal: Option<u32> = None;
         let mut saw_entry = false;
         for op in ops {
             let map = validate_history_op(op, expected_entity)?;
+            if map.get("event_id").and_then(Value::as_str) != Some(ev_id.as_str()) {
+                return None;
+            }
+            let ord = map
+                .get("ordinal")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())?;
+            if prev_ordinal.is_some_and(|prev| ord <= prev) {
+                return None;
+            }
+            prev_ordinal = Some(ord);
             if map.get("entity_type").and_then(Value::as_str) == Some("entry") {
                 saw_entry = true;
             }
