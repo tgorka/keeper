@@ -1,26 +1,25 @@
 import { type RefObject, useEffect, useRef } from "react";
 import { logFailure } from "@/lib/failure";
 import { hqStatusSubscribe, hqStatusUnsubscribe, listenHqPairOffer } from "@/lib/ipc/client";
-import { primaryViewStore } from "@/lib/stores/primary-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { wizardStore } from "@/lib/stores/wizard";
 
-/** Whether a link waits already: one that started keeper came before anything listened. */
-async function offerWaits(): Promise<boolean> {
-  let answer: (waits: boolean) => void = () => {};
-  const first = new Promise<boolean>((resolve) => {
+/** The waiting pairing offer's server address, if one arrived before anything listened. */
+async function waitingOffer(): Promise<string | null> {
+  let answer: (offer: string | null) => void = () => {};
+  const first = new Promise<string | null>((resolve) => {
     answer = resolve;
   });
-  const id = await hqStatusSubscribe((status) => answer(status.offer !== null));
-  const waits = await first;
+  const id = await hqStatusSubscribe((status) => answer(status.offer));
+  const offer = await first;
   await hqStatusUnsubscribe(id);
-  return waits;
+  return offer;
 }
 
 /**
- * A scanned pairing QR opened keeper (`keeper://agents/pair`): Rust checked and kept the
- * link, and Settings › Agents server asks the person to confirm it. This only opens that
- * section; the offer itself arrives in the section's status stream.
+ * A scanned pairing QR opened keeper (`keeper://agents/pair`, E01-REQ-12): Rust checked and kept
+ * the link, and the root `HqPairOfferDialog` asks the person to confirm it over whatever screen is
+ * open, without switching `primaryView` to Settings.
  *
  * The first-run setup would lie in front of it, so it steps aside for this session and is
  * back at the next start if nothing was paired. Not while bridges are being connected.
@@ -32,21 +31,21 @@ export function useHqPairOffer(): RefObject<boolean> {
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
-    const ask = () => {
+    const ask = (offer?: string | null) => {
       asked.current = true;
-      settingsUiStore.getState().revealSection("agents-server");
-      primaryViewStore.getState().setView("settings");
+      hqPairOfferStore.getState().openOffer(offer);
       const { active, step, finish } = wizardStore.getState();
       if (active && step !== "discovery") finish();
     };
-    void listenHqPairOffer(ask)
+    void listenHqPairOffer(() => ask())
       .then(async (fn) => {
         if (cancelled) {
           fn();
           return;
         }
         unlisten = fn;
-        if ((await offerWaits()) && !cancelled) ask();
+        const offer = await waitingOffer();
+        if (offer !== null && !cancelled) ask(offer);
       })
       .catch(logFailure("hq.listenPairOffer"));
     return () => {

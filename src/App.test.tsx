@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AccountVm, HomeVm, HqStatusVm } from "@/lib/ipc/client";
 
@@ -61,6 +61,8 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     listenHqPairOffer: vi.fn(async () => () => {}),
     hqStatusSubscribe: mockHqStatusSubscribe,
     hqStatusUnsubscribe: vi.fn(async () => {}),
+    hqPairOfferAccept: vi.fn(async () => ({ ...NO_SERVER, phase: "paired" })),
+    hqPairOfferDismiss: vi.fn(async () => {}),
     coreWatch: mockCoreWatch,
     homeSubscribe: mockHomeSubscribe,
     uiStartViewGet: mockStartViewGet,
@@ -78,6 +80,7 @@ import { accountsStore } from "@/lib/stores/accounts";
 import { addAccountStore } from "@/lib/stores/add-account";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
+import { hqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { leadingDrawerStore } from "@/lib/stores/leading-drawer";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -120,6 +123,7 @@ describe("App", () => {
   beforeEach(() => {
     accountsStore.getState().clear();
     accountsStore.setState({ hydrated: false });
+    hqPairOfferStore.getState().close();
     wizardStore.setState({ active: false, dismissed: false, step: "welcome", accountId: null });
     // Default: posture chosen (off) so the login screen shows past the gate.
     mockEncryptionPosture.mockReset();
@@ -131,6 +135,7 @@ describe("App", () => {
     // Default: nobody has silenced setup, so first run still opens the wizard.
     mockFirstRunSetupDone.mockResolvedValue(false);
     hqOffers(null);
+    hqPairOfferStore.getState().close();
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
     primaryViewStore.getState().setView("inbox");
     leadingDrawerStore.getState().close();
@@ -139,6 +144,7 @@ describe("App", () => {
   afterEach(() => {
     accountsStore.getState().clear();
     accountsStore.setState({ hydrated: false });
+    hqPairOfferStore.getState().close();
     wizardStore.setState({ active: false, dismissed: false, step: "welcome", accountId: null });
     window.matchMedia = originalMatchMedia;
     capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
@@ -335,10 +341,9 @@ describe("App", () => {
   });
 
   describe("a pairing link that started keeper", () => {
-    // The whole of Settings is drawn behind the question.
-    const SLOW = { timeout: 4_000 };
     const setup = () => screen.queryByRole("region", { name: "First-run setup" });
     beforeEach(() => {
+      hqPairOfferStore.getState().close();
       settingsUiStore.getState().clearReveal();
       mockEncryptionPosture.mockResolvedValue(false);
       hqOffers("https://hq.example.org");
@@ -350,10 +355,13 @@ describe("App", () => {
     }
 
     async function expectTheQuestion() {
-      const button = { selector: "button" };
-      expect(await screen.findByText("Pair this device", button, SLOW)).toBeInTheDocument();
-      expect(primaryViewStore.getState().view).toBe("settings");
+      const dialog = await screen.findByRole("dialog", { name: "Pair this device" });
+      expect(dialog).toHaveTextContent("https://hq.example.org");
+      expect(within(dialog).getByRole("button", { name: "Pair this device" })).toBeInTheDocument();
+      // E01-REQ-12: pairing opens as a dialog over whatever is on screen without switching to Settings.
+      expect(primaryViewStore.getState().view).toBe("inbox");
       expect(setup()).toBeNull();
+      return dialog;
     }
 
     it("ends at its question once this device is set up", async () => {
@@ -368,19 +376,24 @@ describe("App", () => {
       expect(firstRunSetupSkippedSet).not.toHaveBeenCalled();
     });
 
-    it("waits behind the encryption choice, and the setup does not cover it after", async () => {
+    it("opens over the encryption choice, and the setup does not cover the shell after", async () => {
       mockEncryptionPosture.mockResolvedValue(null);
       accountsStore.getState().markHydrated();
       render(<App />);
       expect(await screen.findByText(CHOICE_TITLE)).toBeInTheDocument();
-      await waitFor(() => expect(primaryViewStore.getState().view).toBe("settings"));
+      const dialog = await expectTheQuestion();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Not now" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       fireEvent.click(screen.getByRole("button", { name: "Continue" }));
-      await expectTheQuestion();
+      expect(await screen.findByRole("main")).toBeInTheDocument();
+      expect(setup()).toBeNull();
     });
 
     it("is not asked about again after a no and a restart: the setup is back", async () => {
       const close = start();
-      await expectTheQuestion();
+      const dialog = await expectTheQuestion();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Not now" }));
+      await waitFor(() => expect(hqPairOfferStore.getState().open).toBe(false));
       close();
       // Rust forgot the link with the "Not now", and holds it in memory alone.
       hqOffers(null);
@@ -640,6 +653,15 @@ describe("App", () => {
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
     act(() => {
       readersStore.setState({ question: null });
+    });
+
+    hqOffers("https://hq.example.org");
+    act(() => {
+      hqPairOfferStore.getState().openOffer("https://hq.example.org");
+    });
+    expect(await screen.findByRole("dialog", { name: "Pair this device" })).toBeInTheDocument();
+    act(() => {
+      hqPairOfferStore.getState().close();
     });
   });
 });
