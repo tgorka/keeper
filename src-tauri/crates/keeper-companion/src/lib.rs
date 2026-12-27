@@ -141,6 +141,64 @@ impl Fault {
     }
 }
 
+type SwitchGen = (u64, u64);
+type SwitchProbeOutcome = Option<Result<(bool, SwitchGen), ()>>;
+
+struct SwitchProbeFlight {
+    gen_before: SwitchGen,
+    done: tokio::sync::watch::Sender<SwitchProbeOutcome>,
+    #[cfg(test)]
+    waiters: tokio::sync::watch::Sender<usize>,
+}
+
+/// Bounded, single-flight coalesced authoritative `Switch::on()` reader.
+///
+/// Holds a single semaphore permit inside `spawn_blocking` until `Switch::on()`
+/// actually returns (or unwinds), so concurrent and repeated calls coalesce
+/// without spawning unbounded blocking work even when the settings reader
+/// stalls past caller deadlines.
+///
+/// Lock order: `state` is a strict leaf lock — never acquires any other lock
+/// and never performs blocking I/O.
+struct SwitchProbeSlot {
+    state: Mutex<Option<Arc<SwitchProbeFlight>>>,
+    permit: Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for SwitchProbeSlot {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(None),
+            permit: Arc::new(tokio::sync::Semaphore::new(1)),
+        }
+    }
+}
+
+impl SwitchProbeSlot {
+    fn clear_flight(&self, flight: &Arc<SwitchProbeFlight>) {
+        let mut state = lock(&self.state);
+        if state.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, flight)) {
+            *state = None;
+        }
+    }
+}
+
+struct SwitchProbeWorkerGuard {
+    slot: Arc<SwitchProbeSlot>,
+    flight: Arc<SwitchProbeFlight>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    published: bool,
+}
+
+impl Drop for SwitchProbeWorkerGuard {
+    fn drop(&mut self) {
+        if !self.published {
+            self.slot.clear_flight(&self.flight);
+            let _ = self.flight.done.send_replace(Some(Err(())));
+        }
+    }
+}
+
 /// The module's state, one per data directory.
 pub struct Companion {
     lent: Lent,
@@ -161,8 +219,10 @@ pub struct Companion {
     about_node: Arc<about_node::Slot>,
     connection_gen: Arc<AtomicU64>,
     /// Monotonic local switch/off fence bumped synchronously on stop/off and
-    /// when an authoritative switch read observes off (Story 3.4, S2).
+    /// when an authoritative switch read observes off (Story 3.4).
     switch_gen: Arc<AtomicU64>,
+    /// Single-flight coalesced, single-permit bounded authoritative switch probe.
+    switch_probe: Arc<SwitchProbeSlot>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -187,6 +247,7 @@ impl Companion {
             about_node: Arc::new(about_node::Slot::default()),
             connection_gen: Arc::new(AtomicU64::new(0)),
             switch_gen: Arc::new(AtomicU64::new(0)),
+            switch_probe: Arc::new(SwitchProbeSlot::default()),
         })
     }
 
@@ -205,7 +266,7 @@ impl Companion {
     /// Cheap, non-blocking monotonic switch generation combining this
     /// companion's local off-fence counter with the lent [`Switch`]'s own
     /// synchronized generation. Never locks a database or performs blocking
-    /// I/O (Story 3.4, S2).
+    /// I/O (Story 3.4).
     #[must_use]
     pub(crate) fn switch_generation(&self) -> (u64, u64) {
         (
@@ -215,15 +276,163 @@ impl Companion {
     }
 
     /// Bump the local synchronized switch fence counter without touching any
-    /// settings database (Story 3.4, S2).
+    /// settings database (Story 3.4).
     pub(crate) fn bump_switch_generation(&self) {
         self.switch_gen.fetch_add(1, Ordering::SeqCst);
     }
 
+    fn spawn_switch_probe_worker(
+        &self,
+        flight: Arc<SwitchProbeFlight>,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let slot = Arc::clone(&self.switch_probe);
+        let switch = Arc::clone(&self.lent.switch);
+        let switch_gen = Arc::clone(&self.switch_gen);
+        let _handle = tokio::task::spawn_blocking(move || {
+            let mut guard = SwitchProbeWorkerGuard {
+                slot,
+                flight,
+                _permit: permit,
+                published: false,
+            };
+            let on = switch.on();
+            if !on {
+                switch_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            let gen_after = (switch_gen.load(Ordering::SeqCst), switch.generation());
+            guard.slot.clear_flight(&guard.flight);
+            let _ = guard.flight.done.send_replace(Some(Ok((on, gen_after))));
+            guard.published = true;
+            drop(guard);
+        });
+    }
+
+    /// Execute or coalesce onto the single bounded `spawn_blocking`
+    /// authoritative `Switch::on()` probe within an optional `deadline`.
+    /// Never holds any companion mutex across the settings read.
+    pub(crate) async fn probe_switch_once(
+        &self,
+        deadline: Option<tokio::time::Instant>,
+        timeout_fault: Fault,
+    ) -> Result<(bool, (u64, u64), (u64, u64)), Fault> {
+        enum Plan {
+            Wait {
+                rx: tokio::sync::watch::Receiver<SwitchProbeOutcome>,
+                gen_before: SwitchGen,
+            },
+            Spawn {
+                flight: Arc<SwitchProbeFlight>,
+                rx: tokio::sync::watch::Receiver<SwitchProbeOutcome>,
+                permit: tokio::sync::OwnedSemaphorePermit,
+            },
+            AwaitPermit,
+        }
+
+        loop {
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                return Err(timeout_fault);
+            }
+            let caller_gen = self.switch_generation();
+            let plan = {
+                let mut state = lock(&self.switch_probe.state);
+                if let Some(active) = state.as_ref() {
+                    #[cfg(test)]
+                    active.waiters.send_modify(|n| *n = n.saturating_add(1));
+                    Plan::Wait {
+                        rx: active.done.subscribe(),
+                        gen_before: active.gen_before,
+                    }
+                } else if let Ok(permit) = Arc::clone(&self.switch_probe.permit).try_acquire_owned()
+                {
+                    let flight = Arc::new(SwitchProbeFlight {
+                        gen_before: caller_gen,
+                        done: tokio::sync::watch::Sender::new(None),
+                        #[cfg(test)]
+                        waiters: tokio::sync::watch::Sender::new(0),
+                    });
+                    let rx = flight.done.subscribe();
+                    *state = Some(Arc::clone(&flight));
+                    Plan::Spawn { flight, rx, permit }
+                } else {
+                    Plan::AwaitPermit
+                }
+            };
+
+            let (mut rx, gen_at_start, flight_gen_before) = match plan {
+                Plan::Wait { rx, gen_before } => (rx, caller_gen, gen_before),
+                Plan::Spawn { flight, rx, permit } => {
+                    self.spawn_switch_probe_worker(flight, permit);
+                    (rx, caller_gen, caller_gen)
+                }
+                Plan::AwaitPermit => {
+                    let acquire = Arc::clone(&self.switch_probe.permit).acquire_owned();
+                    let permit = match deadline {
+                        Some(d) => match tokio::time::timeout_at(d, acquire).await {
+                            Err(_) => return Err(timeout_fault),
+                            Ok(Ok(permit)) => permit,
+                            Ok(Err(_)) => return Err(Fault::Unavailable(CompanionReason::Off)),
+                        },
+                        None => match acquire.await {
+                            Ok(permit) => permit,
+                            Err(_) => return Err(Fault::Unavailable(CompanionReason::Off)),
+                        },
+                    };
+                    if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                        drop(permit);
+                        return Err(timeout_fault);
+                    }
+                    let gen_now = self.switch_generation();
+                    let (flight, rx) = {
+                        let mut state = lock(&self.switch_probe.state);
+                        let flight = Arc::new(SwitchProbeFlight {
+                            gen_before: gen_now,
+                            done: tokio::sync::watch::Sender::new(None),
+                            #[cfg(test)]
+                            waiters: tokio::sync::watch::Sender::new(0),
+                        });
+                        let rx = flight.done.subscribe();
+                        *state = Some(Arc::clone(&flight));
+                        (flight, rx)
+                    };
+                    self.spawn_switch_probe_worker(flight, permit);
+                    (rx, gen_now, gen_now)
+                }
+            };
+
+            let wait = async {
+                rx.wait_for(Option::is_some)
+                    .await
+                    .ok()
+                    .and_then(|guard| *guard)
+            };
+            let settled = match deadline {
+                Some(d) => match tokio::time::timeout_at(d, wait).await {
+                    Err(_) => return Err(timeout_fault),
+                    Ok(val) => val,
+                },
+                None => wait.await,
+            };
+            match settled {
+                Some(Ok((on, gen_after))) => {
+                    if flight_gen_before != gen_at_start {
+                        // Coalesced onto an earlier flight started before our
+                        // observed switch generation; re-read within deadline.
+                        continue;
+                    }
+                    return Ok((on, flight_gen_before, gen_after));
+                }
+                Some(Err(())) | None => {
+                    return Err(Fault::Unavailable(CompanionReason::Off));
+                }
+            }
+        }
+    }
+
     /// Read the authoritative device switch OUTSIDE flight/evidence/listing
-    /// locks using deadline-aware `spawn_blocking`, returning the synchronized
-    /// switch generation observed when the switch was confirmed ON (Story 3.4,
-    /// S2). Never holds any companion mutex across the settings read.
+    /// locks using the bounded coalesced `spawn_blocking` probe, returning the
+    /// synchronized switch generation observed when the switch was confirmed
+    /// ON (Story 3.4). Never holds any companion mutex across the settings read.
     pub(crate) async fn check_switched_on_before_deadline(
         &self,
         deadline: tokio::time::Instant,
@@ -235,41 +444,39 @@ impl Companion {
         if tokio::time::Instant::now() >= deadline {
             return Err(timeout_fault);
         }
-        let gen_before = self.switch_generation();
-        let switch = Arc::clone(&self.lent.switch);
-        let handle = tokio::task::spawn_blocking(move || switch.on());
-        let on = match tokio::time::timeout_at(deadline, handle).await {
-            Err(_) => return Err(timeout_fault),
-            Ok(Err(_)) => return Err(Fault::Unavailable(CompanionReason::Off)),
-            Ok(Ok(on)) => on,
-        };
+        let (on, gen_before, gen_after) = self
+            .probe_switch_once(Some(deadline), timeout_fault.clone())
+            .await?;
         if !on {
-            self.bump_switch_generation();
             return Err(Fault::Unavailable(CompanionReason::Off));
         }
-        let gen_after = self.switch_generation();
-        if gen_after != gen_before {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(timeout_fault);
-            }
-            let switch2 = Arc::clone(&self.lent.switch);
-            let handle2 = tokio::task::spawn_blocking(move || switch2.on());
-            let on2 = match tokio::time::timeout_at(deadline, handle2).await {
-                Err(_) => return Err(timeout_fault),
-                Ok(Err(_)) => return Err(Fault::Unavailable(CompanionReason::Off)),
-                Ok(Ok(on)) => on,
-            };
+        if gen_after != gen_before || self.switch_generation() != gen_after {
+            let (on2, gen_before2, gen_after2) = self
+                .probe_switch_once(Some(deadline), timeout_fault)
+                .await?;
             if !on2 {
-                self.bump_switch_generation();
                 return Err(Fault::Unavailable(CompanionReason::Off));
             }
-            let gen_final = self.switch_generation();
-            if gen_final != gen_after {
+            if gen_after2 != gen_before2 || self.switch_generation() != gen_after2 {
                 return Err(Fault::Busy);
             }
-            return Ok(gen_final);
+            return Ok(gen_after2);
         }
         Ok(gen_after)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn switch_probe_waiters_rx(&self) -> Option<tokio::sync::watch::Receiver<usize>> {
+        lock(&self.switch_probe.state)
+            .as_ref()
+            .map(|flight| flight.waiters.subscribe())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_switch_probe_idle(&self) {
+        if let Ok(permit) = Arc::clone(&self.switch_probe.permit).acquire_owned().await {
+            drop(permit);
+        }
     }
 
     /// Resolves the next time this device's companion switch changes.
@@ -341,7 +548,7 @@ impl Companion {
     }
 
     /// Invalidate cached and in-flight neighbour lookups when this device's
-    /// drive bindings or shell change (Story 3.3, B2; Story 3.4).
+    /// drive bindings or shell change (Story 3.3; Story 3.4).
     pub fn neighbours_rebound(&self) {
         self.neighbours.rebound();
         self.about_node.cancel_busy();

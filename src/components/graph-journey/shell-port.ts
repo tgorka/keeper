@@ -122,12 +122,25 @@ export interface AboutNodeTarget {
   nodeId: string;
 }
 
+/** Opaque press-time River/Inspector snapshot captured at row activation (story 3.4). */
+export interface AboutActivationToken {
+  readonly actionId: number;
+  readonly visitTicket: number;
+  readonly authorityGen: number;
+}
+
 /** Action context carried across async handoff, revalidation and leave checks (story 3.4). */
 export interface AboutOpenContext {
+  /** Monotonic action id scoped to this single row activation. */
+  actionId?: number;
+  /** Press-time River visit/authority snapshot captured before cooldown and revalidation. */
+  activation?: AboutActivationToken;
   /** Whether the activation came from keyboard (tracks blur/release from the original press). */
   keyboard?: boolean;
   /** Returns `false` once the originating section, visit, press or authority is no longer current. */
   isCurrent(): boolean;
+  /** Called with `true` only when a real leave confirmation modal opens (and `false` when it closes). */
+  onModalFocus?: (open: boolean) => void;
 }
 
 /**
@@ -142,7 +155,9 @@ export interface AboutSectionProps {
   graphTick?: number;
   /** Drives revision observed by the River view, if tracked. */
   drivesRevision?: number;
-  /** Open a verified saved Chat Log node inside River (uses River's leave guard and originating visit). */
+  /** Synchronously capture River's current visit ticket, authority generation and action id at press time. */
+  onBeginActivation?: () => AboutActivationToken | null;
+  /** Open a verified saved Chat Log node inside River (resolves `true` only after transition commits). */
   onOpenSavedNode: (
     target: AboutNodeTarget,
     context?: AboutOpenContext,
@@ -155,7 +170,10 @@ export interface AboutSectionProps {
    */
   onBeforeOpen?: (context?: AboutOpenContext) => Promise<boolean>;
   /** Open a verified live conversation row without moving keyboard focus into T3. */
-  openAboutRow?: (target: { environmentId: string; threadId: string }) => Promise<boolean>;
+  openAboutRow?: (
+    target: { environmentId: string; threadId: string },
+    options?: AskAttemptOptions,
+  ) => Promise<boolean>;
   /** Queue a callback until held keys release via `keyup` (window blur cancels). */
   afterKeysReleased?: (run: () => void) => () => void;
   /** Increments when the collapsed Inspector facts bar directly activates this section. */
@@ -195,7 +213,10 @@ export interface JourneyConversationShell {
   /** Open a local or linked conversation in T3's window (`companion_open`). */
   openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
   /** Open a verified "Conversations about this" live row without moving keyboard focus into T3. */
-  openAboutRow?(target: { environmentId: string; threadId: string }): Promise<boolean>;
+  openAboutRow?(
+    target: { environmentId: string; threadId: string },
+    options?: AskAttemptOptions,
+  ): Promise<boolean>;
   /** Lazily load the desktop "Conversations about this" Inspector section (A3-REQ-06). */
   aboutSection?(): Promise<ComponentType<AboutSectionProps>>;
   elsewhere?: typeof import("@/lib/places/companion-elsewhere").companionElsewhere;

@@ -453,7 +453,7 @@ describe("nodeCompanionEntries (story 2.6) & askAbout (story 3.4)", () => {
       expect(refuse).not.toHaveBeenCalled();
 
       // Watchdog expiry followed by a second Ask releasing old work last: old work stays invalid
-      // and never discards or refuses the second Ask (B1).
+      // and never discards or refuses the second Ask.
       refuse.mockClear();
       discardPendingDraft.mockClear();
       const resolvers: Array<(ok: boolean) => void> = [];

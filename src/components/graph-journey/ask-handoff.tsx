@@ -18,6 +18,7 @@ import type {
 } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
+import { currentPlaceViewActionId } from "@/lib/places/requested-place";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { askAbout } from "./ask-about";
 import {
@@ -61,6 +62,9 @@ export const ASK_ICON: ReactNode = <MessageCirclePlus className="size-4" aria-hi
 
 const SYNTH = new Set(["", SEARCH_STONE, "journey-place", "journey-came-from"]);
 
+const isSamePlace = (a: Place, b: Place): boolean =>
+  a.drive.server === b.drive.server && a.drive.domain === b.drive.domain && a.id === b.id;
+
 export const leafKeyOf = (leaf: OpenLeaf): string =>
   `${leaf.place.drive.server}\0${leaf.place.drive.domain}\0${leaf.place.id}`;
 
@@ -79,6 +83,8 @@ export interface OpenViewerOptions {
   place?: Place;
   /** Re-checked right before committing `file.open(next)` (including inside deferred `file.leave`). */
   guard?: () => boolean;
+  /** Stay-open leave approval already completed for this transition: verify `guard()` then commit directly without closing source on refusal. */
+  preApproved?: boolean;
 }
 
 export interface ApprovedFileLeave {
@@ -133,25 +139,32 @@ export interface ColdAskPress {
 
 /** Immutable press-time snapshot captured BEFORE cold imports, key release, or leave approval. */
 export interface CapturedAskPress {
-  actionId: number;
-  source: AskSource;
-  keyboard: boolean;
-  fromInspector: boolean;
-  fromMenu: boolean;
-  fromAltA: boolean;
-  fileOwnsEvent: boolean;
-  startTicket: number;
-  startAuthorityGen: number;
-  startFocus: string | null;
-  startPlace: string | null;
-  startStanding: boolean;
-  startFiled: boolean;
-  startLeafKey: string | null;
-  startLeafEditVersion: number | null;
-  startActive: Element | null;
-  startFocusSelector: string | null;
+  readonly actionId: number;
+  readonly source: AskSource;
+  readonly keyboard: boolean;
+  readonly fromInspector: boolean;
+  readonly fromMenu: boolean;
+  readonly fromAltA: boolean;
+  readonly fileOwnsEvent: boolean;
+  readonly startTicket: number;
+  readonly startAuthorityGen: number;
+  readonly startFocus: string | null;
+  readonly startPlace: string | null;
+  readonly startStanding: boolean;
+  readonly startFiled: boolean;
+  readonly startLeafKey: string | null;
+  readonly startLeafEditVersion: number | null;
+  readonly startActive: Element | null;
+  readonly startFocusSelector: string | null;
+}
+
+/** Shared mutable cancellation record passed by reference across key release, leave check, formatter import, and dispatch. */
+export interface AskCancellationState {
   blurred: boolean;
   focusMoved: boolean;
+  awaitingLeave: boolean;
+  modalOpen: boolean;
+  modalEverOpened: boolean;
 }
 
 export interface AskLiveContext {
@@ -187,7 +200,7 @@ export interface AskLiveContext {
     mode?: FileOpenMode,
     through?: string | null,
     options?: OpenViewerOptions,
-  ): void;
+  ): boolean | undefined;
   shell: JourneyShell | undefined;
   detached: boolean;
   linuxAskShortcuts: boolean;
@@ -215,8 +228,10 @@ export interface AskRestoreHost {
   inspectorFoldSelector: string;
 }
 
-export interface AskDispatchSnapshot extends CapturedAskPress {
-  token: symbol;
+export interface AskDispatchSnapshot {
+  readonly press: CapturedAskPress;
+  readonly token: symbol;
+  readonly state: AskCancellationState;
 }
 
 export interface AskDispatchHost {
@@ -226,23 +241,31 @@ export interface AskDispatchHost {
 }
 
 export interface OpenSavedAboutOptions {
+  actionId?: number;
   originTicket: number;
   originAuthorityGen: number;
   isCurrent(): boolean;
+  onModalFocus?: (open: boolean) => void;
 }
 
 export interface PrepareAboutLiveOptions {
+  actionId?: number;
   keyboard?: boolean;
   originTicket: number;
   originAuthorityGen: number;
   isCurrent(): boolean;
+  onModalFocus?: (open: boolean) => void;
 }
 
 let returnToken: InspectorReturnToken | null = null;
 let fileApproval: ApprovedFileLeave | null = null;
-let lastAboutActionId: number | null = null;
 let askTaken = false;
 let releaseInstalled = false;
+
+const isModalElement = (target: EventTarget | null): boolean =>
+  target instanceof Element &&
+  target.closest('[role="alertdialog"], [role="dialog"], [aria-modal="true"], dialog[open]') !==
+    null;
 
 function logCodeOnly(source: string, code: string): void {
   const err = new Error(code);
@@ -299,8 +322,6 @@ export function captureAskPress(
           ? '[data-testid="inspector-ask-about"]'
           : ".journey-water-inspector [data-fold]"
         : null,
-    blurred: false,
-    focusMoved: false,
   };
 }
 
@@ -373,26 +394,35 @@ export function pruneFileApproval(
   }
 }
 
-export function peekFileApproval(walkTicket: number): ApprovedFileLeave | null {
-  return fileApproval !== null &&
+export function peekFileApproval(walkTicket: number, actionId?: number): ApprovedFileLeave | null {
+  return actionId !== undefined &&
+    fileApproval !== null &&
+    fileApproval.actionId === actionId &&
     fileApproval.claimedTicket === null &&
     fileApproval.originTicket === walkTicket
     ? fileApproval
     : null;
 }
 
-export function claimFileApproval(walkTicket: number): ApprovedFileLeave | null {
-  return peekFileApproval(walkTicket);
+export function claimFileApproval(walkTicket: number, actionId?: number): ApprovedFileLeave | null {
+  return peekFileApproval(walkTicket, actionId);
 }
 
 export function bindClaimedTransition(
   approval: ApprovedFileLeave | null,
   claimedTicket: number,
+  actionId?: number,
 ): void {
-  if (approval !== null && fileApproval === approval) {
+  if (approval !== null && fileApproval === approval && approval.actionId === actionId) {
     approval.claimedTicket = claimedTicket;
   }
-  if (returnToken !== null && !returnToken.departed && returnToken.claimedTicket === null) {
+  if (
+    actionId !== undefined &&
+    returnToken !== null &&
+    returnToken.actionId === actionId &&
+    !returnToken.departed &&
+    returnToken.claimedTicket === null
+  ) {
     returnToken.claimedTicket = claimedTicket;
   }
 }
@@ -400,12 +430,15 @@ export function bindClaimedTransition(
 export function releaseFailedTransition(
   approval: ApprovedFileLeave | null,
   claimedTicket: number,
+  actionId?: number,
 ): void {
   if (approval !== null && fileApproval === approval) {
     fileApproval = null;
   }
   if (
+    actionId !== undefined &&
     returnToken !== null &&
+    returnToken.actionId === actionId &&
     !returnToken.departed &&
     returnToken.claimedTicket === claimedTicket
   ) {
@@ -420,10 +453,13 @@ export function consumeOrClearApproval(
   leaf: OpenLeaf | null,
   door: FileDoor | null,
   go: () => void,
+  actionId?: number,
 ): boolean {
   const ok =
+    actionId !== undefined &&
     expected !== null &&
     fileApproval === expected &&
+    expected.actionId === actionId &&
     expected.claimedTicket === claimedTicket &&
     currentTicket === claimedTicket &&
     leaf !== null &&
@@ -452,28 +488,32 @@ export interface PlaceTransition {
   ): boolean;
 }
 
-export function beginPlaceTransition(id: string, walkTicket: number): PlaceTransition {
+export function beginPlaceTransition(
+  id: string,
+  walkTicket: number,
+  actionId?: number,
+): PlaceTransition {
   if (id !== "conversation") clearFileApproval();
-  const approval = id === "conversation" ? claimFileApproval(walkTicket) : null;
+  const approval = id === "conversation" ? claimFileApproval(walkTicket, actionId) : null;
   let asked: number | undefined;
   return {
     bind(ticket) {
       asked = ticket;
-      if (id === "conversation") bindClaimedTransition(approval, ticket);
+      if (id === "conversation") bindClaimedTransition(approval, ticket, actionId);
     },
     abort() {
       if (id === "conversation" && asked !== undefined) {
-        releaseFailedTransition(approval, asked);
+        releaseFailedTransition(approval, asked, actionId);
       }
     },
     enter() {
-      onGoPlace(id, asked);
+      onGoPlace(id, asked, actionId);
     },
     consume(currentTicket, leaf, door, go) {
       return (
         id === "conversation" &&
         asked !== undefined &&
-        consumeOrClearApproval(approval, asked, currentTicket, leaf, door, go)
+        consumeOrClearApproval(approval, asked, currentTicket, leaf, door, go, actionId)
       );
     },
   };
@@ -500,10 +540,12 @@ function settleActionState(actionId: number, opened: boolean): void {
   }
 }
 
-export function onGoPlace(id: string, claimedTicket?: number): void {
+export function onGoPlace(id: string, claimedTicket?: number, actionId?: number): void {
   if (
     id === "conversation" &&
+    actionId !== undefined &&
     returnToken !== null &&
+    returnToken.actionId === actionId &&
     (returnToken.claimedTicket === null ||
       claimedTicket === undefined ||
       returnToken.claimedTicket === claimedTicket)
@@ -533,9 +575,19 @@ export function watchReturn(
   restore: AskRestoreHost,
 ): () => void {
   return primaryViewStore.subscribe(({ view }, before) => {
-    if (view === COMPANION_VIEW && before.view === RIVER_VIEW && returnToken !== null) {
-      returnToken.departed = true;
-      returnToken.claimedTicket = null;
+    if (view === COMPANION_VIEW && before.view === RIVER_VIEW) {
+      const actionId = currentPlaceViewActionId();
+      if (
+        returnToken !== null &&
+        actionId !== undefined &&
+        returnToken.actionId === actionId &&
+        !returnToken.departed
+      ) {
+        returnToken.departed = true;
+        returnToken.claimedTicket = null;
+      } else if (returnToken !== null && !returnToken.departed) {
+        returnToken = null;
+      }
     } else if (view === RIVER_VIEW && before.view === COMPANION_VIEW) {
       restoreInspector(liveRef.current, restore);
     } else if (view !== RIVER_VIEW && view !== COMPANION_VIEW) {
@@ -568,7 +620,6 @@ export function restoreInspector(live: AskLiveContext, restore: AskRestoreHost):
 export function resetAskHandoffForTest(): void {
   returnToken = null;
   fileApproval = null;
-  lastAboutActionId = null;
   askTaken = false;
 }
 
@@ -629,74 +680,115 @@ export function launchCapturedAsk(
     host.refuse(press.source.sentence);
     return;
   }
-  if (press.blurred || press.focusMoved || !host.mounted.current) return;
+  if (!host.mounted.current) return;
   const cur = host.live.current;
   cancelRef.current?.();
   cancelRef.current = null;
 
-  let blurOff = () => {};
-  let focusOff = () => {};
-  const installLifecycle = () => {
-    const onBlur = () => {
-      press.blurred = true;
-    };
-    const onVis = () => {
-      if (document.visibilityState !== "visible") press.blurred = true;
-    };
-    window.addEventListener("blur", onBlur);
-    document.addEventListener("visibilitychange", onVis);
-    blurOff = () => {
-      window.removeEventListener("blur", onBlur);
-      document.removeEventListener("visibilitychange", onVis);
-      blurOff = () => {};
-    };
+  const state: AskCancellationState = {
+    blurred: false,
+    focusMoved: false,
+    awaitingLeave: false,
+    modalOpen: false,
+    modalEverOpened: false,
   };
-  installLifecycle();
 
+  let cancelKeys: (() => void) | null = null;
+  const dropPendingKeys = () => {
+    const cancel = cancelKeys;
+    cancelKeys = null;
+    cancel?.();
+  };
+
+  const onBlur = () => {
+    state.blurred = true;
+    dropPendingKeys();
+  };
+  const onVis = () => {
+    if (document.visibilityState !== "visible") {
+      state.blurred = true;
+      dropPendingKeys();
+    }
+  };
+  const onFocusIn = (event: FocusEvent) => {
+    if ((state.modalOpen || state.awaitingLeave) && isModalElement(event.target)) {
+      state.modalOpen = true;
+      state.modalEverOpened = true;
+      return;
+    }
+    if (event.target !== press.startActive) {
+      state.focusMoved = true;
+      dropPendingKeys();
+    }
+  };
+  const onFocusOut = (event: FocusEvent) => {
+    if (state.modalOpen) return;
+    const next = event.relatedTarget;
+    if (next !== null) {
+      if (state.awaitingLeave && isModalElement(next)) {
+        state.modalOpen = true;
+        state.modalEverOpened = true;
+        return;
+      }
+      if (next !== press.startActive) {
+        state.focusMoved = true;
+        dropPendingKeys();
+      }
+      return;
+    }
+    if (
+      !press.fromMenu &&
+      press.startActive !== null &&
+      press.startActive.isConnected &&
+      event.target === press.startActive
+    ) {
+      state.focusMoved = true;
+      dropPendingKeys();
+    }
+  };
+
+  window.addEventListener("blur", onBlur);
+  document.addEventListener("visibilitychange", onVis);
+  document.addEventListener("focusin", onFocusIn, true);
+  document.addEventListener("focusout", onFocusOut, true);
+  let cleaned = false;
   const cleanupAll = () => {
-    focusOff();
-    blurOff();
+    if (cleaned) return;
+    cleaned = true;
+    dropPendingKeys();
+    window.removeEventListener("blur", onBlur);
+    document.removeEventListener("visibilitychange", onVis);
+    document.removeEventListener("focusin", onFocusIn, true);
+    document.removeEventListener("focusout", onFocusOut, true);
   };
 
   const start = () => {
+    cancelKeys = null;
     cancelRef.current = null;
-    focusOff();
-    if (press.blurred || press.focusMoved || !host.mounted.current) {
-      blurOff();
+    if (state.blurred || state.focusMoved || !host.mounted.current) {
+      cleanupAll();
       return;
     }
     const token = claimAskToken();
     if (token === null) {
-      blurOff();
+      cleanupAll();
       return;
     }
-    runAskDispatch({ ...press, token }, host, blurOff);
+    runAskDispatch({ press, token, state }, host, cleanupAll);
   };
 
   const waitKeys = cur.shell?.conversation?.afterKeysReleased;
   if (waitKeys !== undefined) {
     let waited = false;
-    const cancelKeys = waitKeys(() => {
+    const stopKeys = waitKeys(() => {
       waited = true;
-      focusOff();
       start();
     });
-    if (!waited && press.keyboard) {
-      const drop = () => {
-        press.focusMoved = true;
-        cancelRef.current?.();
-        cancelRef.current = null;
-      };
-      document.addEventListener("focusin", drop, true);
-      focusOff = () => {
-        document.removeEventListener("focusin", drop, true);
-        focusOff = () => {};
-      };
-    }
     if (!waited) {
+      cancelKeys = stopKeys;
       cancelRef.current = () => {
+        state.blurred = true;
         cleanupAll();
-        cancelKeys();
       };
     }
   } else {
@@ -736,8 +828,6 @@ export function launchColdAsk(
       startLeafEditVersion: cold.startLeafEditVersion,
       startActive: cold.startActive,
       startFocusSelector,
-      blurred: false,
-      focusMoved: false,
     },
     host,
     cancelRef,
@@ -826,18 +916,18 @@ export function handleRiverAltA(
   return true;
 }
 
-function focusStillOwned(snap: CapturedAskPress): boolean {
-  if (!snap.keyboard) return true;
-  if (snap.focusMoved) return false;
+function focusStillOwned(press: CapturedAskPress, state: AskCancellationState): boolean {
+  if (state.focusMoved) return false;
+  if (!press.keyboard) return true;
   if (
-    snap.startActive === null ||
-    snap.startActive === document.body ||
-    snap.startActive === document.documentElement
+    press.startActive === null ||
+    press.startActive === document.body ||
+    press.startActive === document.documentElement
   ) {
     return true;
   }
-  if (snap.startActive.isConnected) {
-    return document.activeElement === snap.startActive;
+  if (press.startActive.isConnected) {
+    return document.activeElement === press.startActive;
   }
   // A closed menu item unmounts and resets activeElement to body; reject if focus moved elsewhere.
   return document.activeElement === null || document.activeElement === document.body;
@@ -848,9 +938,10 @@ export function runAskDispatch(
   host: AskDispatchHost,
   cleanup: () => void = () => {},
 ): void {
+  const { press, token, state } = snap;
   const abort = () => {
     cleanup();
-    releaseAskToken(snap.token);
+    releaseAskToken(token);
   };
 
   const checkEnvironment = (
@@ -858,10 +949,15 @@ export function runAskDispatch(
     expectedEditVersion: number | null,
     requireStartFocus: boolean,
   ): boolean => {
-    if (!host.mounted.current || snap.blurred || document.visibilityState !== "visible") {
+    if (
+      !host.mounted.current ||
+      state.blurred ||
+      state.focusMoved ||
+      document.visibilityState !== "visible" ||
+      !document.hasFocus()
+    ) {
       return false;
     }
-    if (snap.keyboard && !document.hasFocus()) return false;
     if (
       cur.covered ||
       cur.mapModal ||
@@ -876,31 +972,31 @@ export function runAskDispatch(
       return false;
     }
     if (
-      cur.ticket() !== snap.startTicket ||
-      cur.authorityGen() !== snap.startAuthorityGen ||
-      (cur.frame?.focus ?? null) !== snap.startFocus ||
-      cur.onPlace !== snap.startPlace ||
-      cur.standing !== snap.startStanding ||
-      cur.filed !== snap.startFiled ||
-      (cur.openLeaf === null ? null : leafKeyOf(cur.openLeaf)) !== snap.startLeafKey
+      cur.ticket() !== press.startTicket ||
+      cur.authorityGen() !== press.startAuthorityGen ||
+      (cur.frame?.focus ?? null) !== press.startFocus ||
+      cur.onPlace !== press.startPlace ||
+      cur.standing !== press.startStanding ||
+      cur.filed !== press.startFiled ||
+      (cur.openLeaf === null ? null : leafKeyOf(cur.openLeaf)) !== press.startLeafKey
     ) {
       return false;
     }
-    if (snap.startLeafKey !== null && expectedEditVersion !== null) {
+    if (press.startLeafKey !== null && expectedEditVersion !== null) {
       const doorNow = cur.rawFile.door.current;
       if (doorNow === null || doorNow.editVersion() !== expectedEditVersion) return false;
     }
-    if (requireStartFocus && !focusStillOwned(snap)) return false;
+    if (requireStartFocus && !focusStillOwned(press, state)) return false;
     return canAskAbout(cur.shell?.conversation);
   };
 
   const cur = host.live.current;
-  if (!checkEnvironment(cur, snap.startLeafEditVersion, true)) {
+  if (!checkEnvironment(cur, press.startLeafEditVersion, true)) {
     abort();
     return;
   }
   const conv = cur.shell?.conversation;
-  const resolved = resolveSource(snap, cur);
+  const resolved = resolveSource(press, cur);
   if (resolved.kind === "refuse") {
     abort();
     host.refuse(resolved.sentence);
@@ -925,7 +1021,7 @@ export function runAskDispatch(
   const checkTarget = (liveNow: AskLiveContext, checkAltAFocus: boolean): boolean => {
     const rechecked = validateAskTarget(target, liveNow.atlas?.drives);
     if (rechecked.kind !== "target" || !sameAskTarget(rechecked.target, target)) return false;
-    if (snap.fromInspector) {
+    if (press.fromInspector) {
       if (!liveNow.inspectorOpen) return false;
       const freshInspector = resolveInspectorTarget(
         liveNow.inspector.current,
@@ -936,11 +1032,11 @@ export function runAskDispatch(
         return false;
       }
     }
-    if (snap.fromAltA && checkAltAFocus) {
-      const reFocused = resolveFocus(liveNow, document.activeElement, snap.fileOwnsEvent);
+    if (press.fromAltA && checkAltAFocus) {
+      const reFocused = resolveFocus(liveNow, document.activeElement, press.fileOwnsEvent);
       if (reFocused.kind !== "target" || !sameAskTarget(reFocused.target, target)) return false;
     }
-    if (snap.source.kind === "leaf") {
+    if (press.source.kind === "leaf") {
       if (!liveNow.filed || liveNow.openLeaf === null) return false;
       const reLeaf = resolveOpenFileTarget(liveNow.openLeaf, liveNow.atlas?.drives);
       if (reLeaf.kind !== "target" || !sameAskTarget(reLeaf.target, target)) return false;
@@ -953,13 +1049,12 @@ export function runAskDispatch(
     return;
   }
 
-  let expectedEditVersion = snap.startLeafEditVersion;
-  let leavePromptOpened = false;
+  let expectedEditVersion = press.startLeafEditVersion;
   const isCurrent = (): boolean => {
     const liveNow = host.live.current;
     return (
-      checkEnvironment(liveNow, expectedEditVersion, !leavePromptOpened) &&
-      checkTarget(liveNow, !leavePromptOpened)
+      checkEnvironment(liveNow, expectedEditVersion, !state.modalEverOpened) &&
+      checkTarget(liveNow, !state.modalEverOpened)
     );
   };
 
@@ -968,13 +1063,26 @@ export function runAskDispatch(
     fileDoor === null
       ? undefined
       : async (): Promise<boolean> => {
-          leavePromptOpened = true;
-          const may = await new Promise<boolean>((resolve) =>
-            fileDoor.ask(
-              () => resolve(true),
-              () => resolve(false),
-            ),
-          );
+          state.awaitingLeave = true;
+          let may: boolean;
+          try {
+            may = await new Promise<boolean>((resolve) =>
+              fileDoor.ask(
+                () => resolve(true),
+                () => resolve(false),
+                {
+                  codeOnlyLog: true,
+                  onModalFocus: (open) => {
+                    state.modalOpen = open;
+                    if (open) state.modalEverOpened = true;
+                  },
+                },
+              ),
+            );
+          } finally {
+            state.awaitingLeave = false;
+            state.modalOpen = false;
+          }
           if (!may || !host.mounted.current) return false;
           const after = host.live.current;
           const afterLeaf = after.openLeaf;
@@ -982,31 +1090,31 @@ export function runAskDispatch(
           if (
             afterLeaf === null ||
             afterDoor === null ||
-            snap.startLeafKey === null ||
-            leafKeyOf(afterLeaf) !== snap.startLeafKey
+            press.startLeafKey === null ||
+            leafKeyOf(afterLeaf) !== press.startLeafKey
           ) {
             return false;
           }
           expectedEditVersion = afterDoor.editVersion();
           if (!isCurrent()) return false;
           fileApproval = {
-            actionId: snap.actionId,
-            leafKey: snap.startLeafKey,
+            actionId: press.actionId,
+            leafKey: press.startLeafKey,
             editVersion: expectedEditVersion,
-            originTicket: snap.startTicket,
+            originTicket: press.startTicket,
             claimedTicket: null,
           };
           return true;
         };
 
-  if (snap.fromInspector && cur.inspectedAt !== null) {
+  if (press.fromInspector && cur.inspectedAt !== null) {
     returnToken = {
-      actionId: snap.actionId,
+      actionId: press.actionId,
       target: checked.target,
       inspectedId: cur.inspected,
       driveKey: driveKey(cur.inspectedAt.drive),
       expanded: cur.inspectorFull,
-      focusSelector: snap.startFocusSelector,
+      focusSelector: press.startFocusSelector,
       departed: false,
       claimedTicket: null,
     };
@@ -1021,19 +1129,19 @@ export function runAskDispatch(
       host.refuse(sentence);
     },
     {
-      token: snap.token,
-      actionId: snap.actionId,
+      token,
+      actionId: press.actionId,
       isCurrent,
       ...(beforeAsk === undefined ? {} : { beforeAsk }),
       onSettled: (outcome) => {
         cleanup();
-        settleActionState(snap.actionId, outcome === "opened");
+        settleActionState(press.actionId, outcome === "opened");
       },
     },
   );
   if (!started) {
     cleanup();
-    settleActionState(snap.actionId, false);
+    settleActionState(press.actionId, false);
   }
 }
 
@@ -1044,31 +1152,24 @@ const SAVED_OPEN_REFUSAL: Record<"gone" | "away" | "failed", string> = {
 };
 const SAVED_VERIFY_REFUSAL = "This saved conversation could not be verified.";
 
-/** Clear staged open guards when an Inspector live-row open fails or returns `false`. */
-export function clearAboutOpenFailure(): void {
-  if (lastAboutActionId !== null) {
-    settleActionState(lastAboutActionId, false);
-    lastAboutActionId = null;
-    return;
+/** Clear staged open guards when an Inspector live-row open fails or is refused before opening. */
+export function clearAboutOpenFailure(actionId?: number): void {
+  if (actionId !== undefined) {
+    settleActionState(actionId, false);
   }
-  fileApproval = null;
-  if (returnToken?.departed === false) returnToken = null;
 }
 
-/** Settle staged return/leave guards once `openAboutRow` resolves (expires on separate-window open). */
-export function settleAboutOpen(opened: boolean): void {
-  if (lastAboutActionId === null) return;
-  const actionId = lastAboutActionId;
-  lastAboutActionId = null;
+/** Settle staged return/leave guards once `openAboutRow` resolves for `actionId`. */
+export function settleAboutOpen(actionId: number, opened: boolean): void {
   settleActionState(actionId, opened);
 }
 
 /**
  * Resolve and open a verified saved Chat Log node from `NodeConversations` inside River (story 3.4,
- * A3-REQ-06, B2). Requires a fresh link resolution (never cached positive hits), an active live
- * file binding (`graph.view_node` internal locator + non-empty `entry_id`), the exact `(server,
- * domain, local nodeId)` place passed to `openViewer`, and rechecks `isCurrent()` and originating
- * visit/authority across every async step including inside the deferred file-leave callback.
+ * A3-REQ-06). Requires a fresh link resolution (never cached positive hits), an active live file
+ * binding (`graph.view_node` internal locator + non-empty `entry_id`), the exact `(server, domain,
+ * local nodeId)` place, and stay-open leave approval followed by a final synchronous authorization
+ * check BEFORE closing or replacing any open file. Resolves `true` only once the transition commits.
  */
 export async function openSavedAboutNode(
   target: AboutNodeTarget,
@@ -1078,6 +1179,7 @@ export async function openSavedAboutNode(
 ): Promise<boolean> {
   const stillAlive = (): boolean => {
     if (!host.mounted.current) return false;
+    if (document.visibilityState !== "visible" || !document.hasFocus()) return false;
     if (options === undefined) return true;
     if (!options.isCurrent()) return false;
     const now = host.live.current;
@@ -1088,6 +1190,19 @@ export async function openSavedAboutNode(
   if (!stillAlive()) return false;
 
   const cur = host.live.current;
+  if (
+    cur.covered ||
+    cur.mapModal ||
+    cur.room !== null ||
+    (cur.hasRooms && primaryViewStore.getState().view !== RIVER_VIEW) ||
+    cur.rawFile.modal ||
+    cur.rawFile.door.current?.penDown() ||
+    cur.rawFile.door.current?.asking() ||
+    underDialog() ||
+    document.querySelector("dialog[open]") !== null
+  ) {
+    return false;
+  }
   if (cur.atlas === null || cur.frame === null) {
     onRefuse(SAVED_VERIFY_REFUSAL);
     return false;
@@ -1187,15 +1302,70 @@ export async function openSavedAboutNode(
     return false;
   }
 
+  // Stay-open approval BEFORE closing or replacing any open file: if the action is invalidated
+  // while the leave modal is open, the source file remains open and no target opens.
+  const beforeLeave = host.live.current;
+  const currentLeaf = beforeLeave.openLeaf;
+  const needsLeaveApproval = currentLeaf !== null && !isSamePlace(currentLeaf.place, exactPlace);
+  let approvedLeafKey: string | null = null;
+  let approvedEditVersion: number | null = null;
+  if (needsLeaveApproval) {
+    const door = beforeLeave.rawFile.door.current;
+    if (door !== null) {
+      if (door.penDown() || door.asking()) return false;
+      const leafKeyBefore = leafKeyOf(currentLeaf);
+      const may = await new Promise<boolean>((resolve) =>
+        door.ask(
+          () => resolve(true),
+          () => resolve(false),
+          {
+            codeOnlyLog: true,
+            onModalFocus: options?.onModalFocus,
+          },
+        ),
+      );
+      if (!may || !stillAlive()) return false;
+      const afterLeave = host.live.current;
+      const afterLeaf = afterLeave.openLeaf;
+      const afterDoor = afterLeave.rawFile.door.current;
+      if (afterLeaf === null || afterDoor === null || leafKeyOf(afterLeaf) !== leafKeyBefore) {
+        return false;
+      }
+      approvedLeafKey = leafKeyBefore;
+      approvedEditVersion = afterDoor.editVersion();
+    }
+  }
+
   const finalGuard = (): boolean => {
     if (!stillAlive()) return false;
     const now = host.live.current;
     if (
       now.atlas === null ||
       now.ticket() !== originTicket ||
-      now.authorityGen() !== originAuthorityGen
+      now.authorityGen() !== originAuthorityGen ||
+      now.covered ||
+      now.mapModal ||
+      now.room !== null ||
+      (now.hasRooms && primaryViewStore.getState().view !== RIVER_VIEW) ||
+      now.rawFile.modal ||
+      now.rawFile.door.current?.penDown() ||
+      now.rawFile.door.current?.asking() ||
+      underDialog() ||
+      document.querySelector("dialog[open]") !== null
     ) {
       return false;
+    }
+    if (approvedLeafKey !== null) {
+      const nowLeaf = now.openLeaf;
+      const nowDoor = now.rawFile.door.current;
+      if (
+        nowLeaf === null ||
+        nowDoor === null ||
+        leafKeyOf(nowLeaf) !== approvedLeafKey ||
+        nowDoor.editVersion() !== approvedEditVersion
+      ) {
+        return false;
+      }
     }
     if (!now.atlas.drives.some((d) => d.server === target.server && d.domain === target.domain)) {
       return false;
@@ -1210,17 +1380,18 @@ export async function openSavedAboutNode(
       );
   };
   if (!finalGuard()) return false;
-  host.live.current.openViewer(state.hit.node, state.hit.path, "inside", null, {
+  const committed = host.live.current.openViewer(state.hit.node, state.hit.path, "inside", null, {
     place: exactPlace,
     guard: finalGuard,
+    ...(approvedLeafKey !== null ? { preApproved: true } : {}),
   });
-  return true;
+  return committed !== false;
 }
 
 /**
  * Pre-open guard for activating a verified live row in `NodeConversations` (story 3.4, A3-REQ-06):
- * shares held-key release (cancelled on blur), open-file leave approval, and the Inspector return
- * token with Ask while respecting `options.isCurrent()` across every async boundary.
+ * shares held-key release (cancelled on blur), stay-open file leave approval, and the action-scoped
+ * Inspector return token with Ask while respecting `options.isCurrent()` across every async boundary.
  */
 export async function prepareAboutLiveOpen(
   target: AboutNodeTarget,
@@ -1238,8 +1409,15 @@ export async function prepareAboutLiveOpen(
       : start.authorityGen();
   const callerCurrent =
     options !== undefined && "isCurrent" in options ? options.isCurrent : undefined;
+  const onModalFocus =
+    options !== undefined && "onModalFocus" in options ? options.onModalFocus : undefined;
+  const actionId =
+    (options !== undefined && "actionId" in options ? options.actionId : undefined) ??
+    nextAskActionId();
   const stillCurrent = (): boolean =>
     host.mounted.current &&
+    document.visibilityState === "visible" &&
+    document.hasFocus() &&
     (callerCurrent === undefined || callerCurrent()) &&
     host.live.current.ticket() === originTicket &&
     host.live.current.authorityGen() === originAuthorityGen;
@@ -1267,12 +1445,7 @@ export async function prepareAboutLiveOpen(
       window.addEventListener("blur", onBlur);
       cancel = waitKeys(() => done(true));
     });
-    if (
-      !released ||
-      !stillCurrent() ||
-      document.visibilityState !== "visible" ||
-      !document.hasFocus()
-    ) {
+    if (!released || !stillCurrent()) {
       return false;
     }
   }
@@ -1311,13 +1484,13 @@ export async function prepareAboutLiveOpen(
     return false;
   }
 
-  const actionId = nextAskActionId();
   const fileDoor = cur.filed && cur.openLeaf !== null ? cur.rawFile.door.current : null;
   if (fileDoor !== null) {
     const may = await new Promise<boolean>((resolve) =>
       fileDoor.ask(
         () => resolve(true),
         () => resolve(false),
+        { codeOnlyLog: true, onModalFocus },
       ),
     );
     if (!may || !stillCurrent()) return false;
@@ -1348,7 +1521,6 @@ export async function prepareAboutLiveOpen(
   }
 
   const latest = host.live.current;
-  lastAboutActionId = actionId;
   if (latest.inspectedAt !== null) {
     returnToken = {
       actionId,

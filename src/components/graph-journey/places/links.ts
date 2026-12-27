@@ -20,6 +20,8 @@ export interface Located {
   hit: FinderHit;
   /** What the node's own stone counts; `null` for a file, which has none. */
   stone: GraphRiverStoneVm | null;
+  /** True when a subsequent refresh failed and this entry is retained from an earlier round. */
+  readonly stale?: boolean;
 }
 
 /** Where a link leads: `gone` its node is not there any more, `away` its drive is not here. */
@@ -157,9 +159,15 @@ export function useLinks(
       if (current.current !== asked) return;
       setKnown((held) => {
         const next = new Map(held);
-        // What could not be read now keeps what it said before.
+        // What could not be read now keeps what it said before, marked stale until a fresh read succeeds.
         for (const [link, state] of read) {
-          if (state !== "failed" || !next.has(link)) next.set(link, state);
+          if (state !== "failed") {
+            next.set(link, state);
+          } else {
+            const prev = next.get(link);
+            if (prev === undefined) next.set(link, state);
+            else if (typeof prev !== "string") next.set(link, { ...prev, stale: true });
+          }
         }
         return next;
       });
@@ -172,7 +180,7 @@ export function useLinks(
       read: async (link, options) => {
         if (options?.fresh !== true && options?.server === undefined) {
           const held = latest.current.get(link);
-          if (held !== undefined && typeof held !== "string") return held;
+          if (held !== undefined && typeof held !== "string" && held.stale !== true) return held;
         }
         return atlas === null ? "away" : locateLink(client, atlas, link, options);
       },

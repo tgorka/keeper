@@ -1,5 +1,5 @@
 /**
- * Mobile build-time exclusion for desktop-only Story 3.4 companion / Ask modules (S12).
+ * Mobile build-time exclusion for desktop-only Story 3.4 companion / Ask modules.
  *
  * Lives outside `src/` so `src/test/no-user-agent-gating.test.ts` stays untouched (no build flags
  * or platform sniffing inside `src/`). Completely inactive on desktop / default builds, so desktop
@@ -7,7 +7,8 @@
  *
  * Active only during `vite build` when `TAURI_ENV_PLATFORM` is `"android"` or `"ios"` (or when
  * passed an explicit mobile `platform` option in tests): replaces the desktop-only Story 3.4
- * modules with minimal no-op stubs carrying zero Ask / "Conversations about this" UI copy and zero
+ * composition and handoff modules with minimal no-op stubs carrying zero Ask /
+ * "Conversations about this" UI copy, zero listeners/subscriptions, and zero
  * `companion.about_node` / `companion_inside_open` references.
  */
 import type { Plugin } from "vite";
@@ -29,8 +30,19 @@ export interface MobileTrimStub {
 
 export const MOBILE_COMPANION_STUBS: readonly MobileTrimStub[] = [
   {
-    file: "src/components/agents-inside/node-conversations.tsx",
+    file: "src/lib/contributions/journey-companion-desktop.ts",
     required: true,
+    code: [
+      "export const companionShell = { open: async () => false };",
+      "export const desktopConversation = undefined;",
+      "export const detachedConversation = undefined;",
+      "export const setSubjectLoaderForTest = () => {};",
+      "",
+    ].join("\n"),
+  },
+  {
+    file: "src/components/agents-inside/node-conversations.tsx",
+    required: false,
     code: [
       "export const ABOUT_COOLDOWN_MS = 0;",
       "export const ABOUT_BUSY_RETRY_MS = 0;",

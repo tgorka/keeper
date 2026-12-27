@@ -35,6 +35,7 @@ import {
   CONVERSATION_PLACE_ID,
   openOnRiver,
   requestedPlaceStore,
+  withPlaceViewAction,
 } from "@/lib/places/requested-place";
 import { stoneRoom } from "@/lib/places/stone-room";
 import { capabilitiesStore, useCapabilitiesStore } from "@/lib/stores/capabilities";
@@ -271,9 +272,11 @@ export const PLACE_WORDS: Record<CompanionWhere, string> = {
 const names = ({ threadId, prompt, workflowRunId }: CompanionTarget) =>
   threadId !== undefined || prompt !== undefined || workflowRunId !== undefined;
 
-function show(): void {
+function show(actionId?: number): void {
   if (primaryViewStore.getState().view === COMPANION_VIEW) return;
-  leaveKeepingDrafts(() => primaryViewStore.getState().setView(COMPANION_VIEW));
+  withPlaceViewAction(actionId, () =>
+    leaveKeepingDrafts(() => primaryViewStore.getState().setView(COMPANION_VIEW)),
+  );
 }
 
 /**
@@ -289,16 +292,17 @@ export function stoneAnew(): boolean {
   return now;
 }
 
-function toStone(): void {
+function toStone(actionId?: number): void {
   // Under a view of keeper's it stands there still, and nothing comes to stand.
   const opens = primaryViewStore.getState().view !== RIVER_VIEW && !getState().onStone;
   anew = opens ? requestedPlaceStore.getState().seq + 1 : null;
-  if (openOnRiver(CONVERSATION_PLACE_ID)) return;
+  if (openOnRiver(CONVERSATION_PLACE_ID, actionId)) return;
   anew = null;
-  show();
+  show(actionId);
 }
 
-const goTo = (where: "stone" | "here"): void => (where === "stone" ? toStone() : show());
+const goTo = (where: "stone" | "here", actionId?: number): void =>
+  where === "stone" ? toStone(actionId) : show(actionId);
 
 type SayPlace = (place: CompanionInsideRect) => Promise<void>;
 
@@ -508,7 +512,7 @@ async function goInside(
   // The list that covered the last one does not cover this.
   donePicking();
   // Only now: a view that comes up with nothing on its way asks for the companion as it was.
-  if (where !== null) goTo(where);
+  if (where !== null) goTo(where, actionId);
   try {
     const opened = await companionInsideOpen(target);
     if (mine === turn) {
@@ -624,7 +628,7 @@ export async function openCompanion(
   // Shown again as it was: the view stands there still, and nothing is loaded.
   const { state, place } = getState().vm;
   if (!names(target) && place === "inside" && (state === "starting" || state === "ready")) {
-    goTo(at);
+    goTo(at, actionId);
     return true;
   }
   return await goInside(target, enters, at, { oneShotDraft, aboutRow, actionId, isCurrent });

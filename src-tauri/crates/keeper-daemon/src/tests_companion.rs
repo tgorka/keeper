@@ -9749,7 +9749,7 @@ async fn about_node_authority_servers_left_unmounted_incomplete_wal_and_edge_del
         );
     }
 
-    // 8. Duplicate-domain servers (M1): FIRST hold BOTH servers simultaneously
+    // 8. Duplicate-domain servers: FIRST hold BOTH servers simultaneously
     //    (each holding domain `"work"` and the same `node_id`) and prove BOTH
     //    `about_node` and `resolve_neighbours` refuse the ambiguous duplicate
     //    domain; THEN switch cleanly to server B and verify strict isolation
@@ -10778,7 +10778,7 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     assert_eq!(rebind_err.reason, "neighbours_busy");
     drives.set_about_after_scan_hook(None);
 
-    // 2f. Stale coalesced leader + waiter (M1): pause leader inside blocking
+    // 2f. Stale coalesced leader + waiter: pause leader inside blocking
     //     scan, deterministically wait for the identical waiter to join the
     //     active flight (zero sleeps!), trigger `neighbours_rebound`, and
     //     synchronize on actual worker exit before checking permit release!
@@ -10875,7 +10875,7 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     // 2g. Deadline timeout -> `UNAVAILABLE/about_timeout`, single blocking
     //     permit stays held while stalled worker runs (rejecting concurrent
     //     retries without spawning a second worker), and releases cleanly once
-    //     the worker actually exits (M1)!
+    //     the worker actually exits!
     clock.advance(500);
     let timeout_entered_tx = Arc::new(std::sync::Mutex::new(
         None::<tokio::sync::oneshot::Sender<()>>,
@@ -10978,13 +10978,13 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     assert_eq!(recovered["rows"].as_array().unwrap().len(), 1);
 }
 
-/// Story 3.4 (B5): Damaged file metadata (`$locator` missing `kind`, `kind: null`,
+/// Story 3.4: Damaged file metadata (`$locator` missing `kind`, `kind: null`,
 /// wrong `kind` with `files:` value/uri/locator, bare string `"files:..."`,
 /// wrong `management`, wrong node kind, or missing/broken `kg_file_refs`) MUST
 /// return `Unavailable` and NEVER widen scope to graph-only across physical
 /// drives; clean graph-only and valid directory controls stay intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn story_3_4_b5_damaged_file_metadata_never_widens_to_graph_only() {
+async fn story_3_4_damaged_file_metadata_never_widens_to_graph_only() {
     let server = crate::test_support::TEST_SERVER;
     let not_cancelled = AtomicBool::new(false);
 
@@ -11236,7 +11236,7 @@ async fn story_3_4_b5_damaged_file_metadata_never_widens_to_graph_only() {
             seed_kg_edge(
                 &conn,
                 "work",
-                &format!("edge-b5-{idx}"),
+                &format!("edge-damaged-{idx}"),
                 &n_saved_d2,
                 nid,
                 "okf:links_to",
@@ -11307,14 +11307,14 @@ async fn story_3_4_b5_damaged_file_metadata_never_widens_to_graph_only() {
     let _ = all_uris;
 }
 
-/// Story 3.4 (S1): `HqDrives::resolve_neighbours` verifies explicit subjects
+/// Story 3.4: `HqDrives::resolve_neighbours` verifies explicit subjects
 /// against the exact uniquely held server for each domain using the shared
 /// active-target verifier (supporting files, directories, and graph-only
 /// concepts), refuses duplicate domains as `Ambiguous`, returns `Absent` for
 /// missing targets without borrowing another domain's server, and keeps
 /// nonexistent nodes from consuming the 8-subject cap or materializing later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_servers() {
+async fn story_3_4_resolve_neighbours_verifies_explicit_subjects_across_servers() {
     use keeper_ports::companion::{
         AboutSubjectLink, NeighbourFacts, NeighbourNoteRequest, NeighbourNoteTarget,
         ResolvedNeighbourSubject,
@@ -11559,9 +11559,9 @@ async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_serve
         archived: false,
     }];
     script.threads = vec![ThreadRecord {
-        id: "t-s1".to_owned(),
+        id: "t-verified-subjects".to_owned(),
         project_id: "p1".to_owned(),
-        title: "S1 Thread".to_owned(),
+        title: "Verified Subjects Thread".to_owned(),
         updated_at_ms: 500,
         ..ThreadRecord::default()
     }];
@@ -11573,7 +11573,7 @@ async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_serve
         nine_plus_missing.push(link("harbor", nid));
     }
     script.neighbour_facts.insert(
-        "t-s1".to_owned(),
+        "t-verified-subjects".to_owned(),
         NeighbourFacts {
             explicit_subjects: nine_plus_missing,
             ..NeighbourFacts::default()
@@ -11602,9 +11602,9 @@ async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_serve
                     archived: false,
                 }],
                 threads: vec![ThreadRecord {
-                    id: "t-s1".to_owned(),
+                    id: "t-verified-subjects".to_owned(),
                     project_id: "p1".to_owned(),
-                    title: "S1 Thread".to_owned(),
+                    title: "Verified Subjects Thread".to_owned(),
                     updated_at_ms: 500,
                     ..ThreadRecord::default()
                 }],
@@ -11619,7 +11619,7 @@ async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_serve
         &companion,
         keeper_companion_api::NeighboursInput {
             environment_id: FAKE_ENV.to_owned(),
-            thread_id: "t-s1".to_owned(),
+            thread_id: "t-verified-subjects".to_owned(),
         },
     )
     .await
@@ -11637,7 +11637,7 @@ async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_serve
     .await
     .expect("first verified subject ok");
     assert_eq!(first_vm.rows.len(), 1);
-    assert_eq!(first_vm.rows[0].thread_id, "t-s1");
+    assert_eq!(first_vm.rows[0].thread_id, "t-verified-subjects");
     assert!(first_vm.partial);
 
     clock.advance(500);
@@ -11671,7 +11671,7 @@ async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_serve
     assert_eq!(wrong_srv_err, keeper_companion::Fault::AboutNodeUnavailable);
 
     // Now create `n_missing_later` in `harbor` SQLite replica -> MUST NOT
-    // surface `t-s1` without another `neighbours` observation!
+    // surface `t-verified-subjects` without another `neighbours` observation!
     let harbor_source = hq_b
         .sources()
         .into_iter()
@@ -11722,11 +11722,11 @@ async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_serve
     );
 }
 
-/// Story 3.4 (S2): `StateStore::switch_generation()` and `StateSwitch::generation()`
+/// Story 3.4: `StateStore::switch_generation()` and `StateSwitch::generation()`
 /// track companion toggle changes synchronously without requiring SQLite reads
 /// under leaf locks.
 #[test]
-fn story_3_4_s2_state_switch_generation_tracks_toggles_without_sqlite_under_locks() {
+fn story_3_4_state_switch_generation_tracks_toggles_without_sqlite_under_locks() {
     let dir = tempfile::tempdir().unwrap();
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
@@ -11749,13 +11749,15 @@ fn story_3_4_s2_state_switch_generation_tracks_toggles_without_sqlite_under_lock
     assert!(!switch.on());
 }
 
-/// Story 3.4 (S3): Actual port bytes stay strictly <= 4 MiB even on near-limit
+/// Story 3.4: Actual port bytes stay strictly <= 4 MiB even on near-limit
 /// pages (including the final batch) and on candidates with oversized
 /// `properties` blobs; independently calculated retained allocations of the
 /// lazy `t3_about` map stay strictly <= 256 KiB even with maximal URIs and
-/// many 1-element URI buckets.
+/// many 1-element URI buckets; BOTH keyset queries traverse the `kg_nodes`
+/// primary-key index directly with ZERO `USE TEMP B-TREE`, constant O(LIMIT)
+/// work across a large tail, and safe partial-cut handling of oversized IDs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn story_3_4_s3_port_byte_ceiling_and_retained_ram_ceilings() {
+async fn story_3_4_port_byte_ceiling_keyset_index_plan_and_retained_ram_ceilings() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct CountingReplica {
@@ -12118,13 +12120,198 @@ async fn story_3_4_s3_port_byte_ceiling_and_retained_ram_ceilings() {
         "independent retained RAM ({independent_retained}) exceeded 256 KiB ({ABOUT_MAP_MAX_RAM_BYTES})"
     );
     assert!(map3.len() < 900);
+
+    // Case 4: `EXPLAIN QUERY PLAN` + SQLite work measurement on BOTH production
+    // keyset queries (`ABOUT_MAP_FIRST_SQL` and `ABOUT_MAP_NEXT_SQL`) against
+    // the real migrated `kg_nodes` schema, plus a large tail & oversized IDs!
+    let dir4 = tempfile::tempdir().unwrap();
+    let db_path_4 = Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+    let db_path_capture = Arc::clone(&db_path_4);
+    let _hq4 = holding_quiet_linked(dir4.path(), "work", move |path| {
+        *db_path_capture.lock().unwrap() = Some(path.to_path_buf());
+        let conn = rusqlite::Connection::open(path).expect("replica 4");
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 1..=300_u64 {
+            seed_kg_node(
+                &conn,
+                "work",
+                &about_ulid(i),
+                "Resource",
+                "Prefix Node",
+                "{}",
+                "active",
+                None,
+            );
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    })
+    .await;
+    let replica4_path = db_path_4.lock().unwrap().clone().expect("replica 4 path");
+    let conn4 = rusqlite::Connection::open(&replica4_path).expect("open replica 4");
+
+    let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+        let explain_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn4.prepare(&explain_sql).expect("prepare explain");
+        stmt.query_map(params, |row| row.get::<_, String>(3))
+            .expect("query explain")
+            .map(|r| r.expect("detail"))
+            .collect()
+    };
+
+    let cursor_after_first = about_ulid(128);
+    let first_plan = explain(ABOUT_MAP_FIRST_SQL, &[&"work", &256_i64]);
+    let next_plan = explain(
+        ABOUT_MAP_NEXT_SQL,
+        &[&"work", &cursor_after_first, &256_i64],
+    );
+    let first_plan_joined = first_plan.join(" | ").to_uppercase();
+    let next_plan_joined = next_plan.join(" | ").to_uppercase();
+
+    assert!(
+        !first_plan_joined.contains("TEMP B-TREE"),
+        "FIRST_SQL must NOT use TEMP B-TREE: {first_plan:?}"
+    );
+    assert!(
+        first_plan_joined.contains("INDEX"),
+        "FIRST_SQL must traverse kg_nodes index in id order: {first_plan:?}"
+    );
+    assert!(
+        !next_plan_joined.contains("TEMP B-TREE"),
+        "NEXT_SQL must NOT use TEMP B-TREE: {next_plan:?}"
+    );
+    assert!(
+        next_plan_joined.contains("SEARCH") && next_plan_joined.contains("INDEX"),
+        "NEXT_SQL must use indexed range SEARCH without temp sort: {next_plan:?}"
+    );
+
+    // Measure actual SQLite VM steps & sort count BEFORE and AFTER adding a
+    // 5,000-row tail (including oversized >128-byte IDs in the tail!):
+    // indexed keyset traversal MUST keep Sort == 0 and identical O(LIMIT) VM
+    // steps independent of the 5,000-row tail!
+    let measure_query = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> (usize, i32, i32) {
+        let mut stmt = conn4.prepare(sql).expect("prepare measure");
+        let count = stmt
+            .query_map(params, |row| row.get::<_, String>(0))
+            .expect("exec measure")
+            .count();
+        let sorts = stmt.get_status(rusqlite::StatementStatus::Sort);
+        let vm_steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        (count, sorts, vm_steps)
+    };
+    let (n1_small, sort1_small, vm1_small) =
+        measure_query(ABOUT_MAP_FIRST_SQL, &[&"work", &64_i64]);
+    let (n2_small, sort2_small, vm2_small) =
+        measure_query(ABOUT_MAP_NEXT_SQL, &[&"work", &cursor_after_first, &64_i64]);
+    assert_eq!(n1_small, 64);
+    assert_eq!(n2_small, 64);
+    assert_eq!(sort1_small, 0, "FIRST_SQL must perform 0 sorts");
+    assert_eq!(sort2_small, 0, "NEXT_SQL must perform 0 sorts");
+
+    conn4.execute_batch("BEGIN").unwrap();
+    for i in 1_000..6_000_u64 {
+        let id = if i % 500 == 0 {
+            format!("z-oversized-{i:06}-{}", "x".repeat(512))
+        } else {
+            about_ulid(i)
+        };
+        seed_kg_node(
+            &conn4,
+            "work",
+            &id,
+            "Resource",
+            "Tail Node",
+            "{}",
+            "active",
+            None,
+        );
+    }
+    conn4.execute_batch("COMMIT").unwrap();
+
+    let (n1_tail, sort1_tail, vm1_tail) = measure_query(ABOUT_MAP_FIRST_SQL, &[&"work", &64_i64]);
+    let (n2_tail, sort2_tail, vm2_tail) =
+        measure_query(ABOUT_MAP_NEXT_SQL, &[&"work", &cursor_after_first, &64_i64]);
+    assert_eq!(n1_tail, 64);
+    assert_eq!(n2_tail, 64);
+    assert_eq!(
+        sort1_tail, 0,
+        "FIRST_SQL with 5,000-row tail must do 0 sorts"
+    );
+    assert_eq!(
+        sort2_tail, 0,
+        "NEXT_SQL with 5,000-row tail must do 0 sorts"
+    );
+    assert_eq!(
+        vm1_tail, vm1_small,
+        "FIRST_SQL VM steps must stay O(LIMIT) independent of 5,000-row tail ({vm1_small} vs {vm1_tail})"
+    );
+    assert_eq!(
+        vm2_tail, vm2_small,
+        "NEXT_SQL VM steps must stay O(LIMIT) independent of 5,000-row tail ({vm2_small} vs {vm2_tail})"
+    );
+
+    // Case 5: Oversized `id` (>128 bytes) encountered during `build_about_metadata_map`
+    // -> projected as `'__cut__'`, marks `partial = true`, stops cleanly with
+    // zero infinite loop and strictly bounded port bytes and retained heap!
+    let dir5 = tempfile::tempdir().unwrap();
+    let valid_uri_5 = keeper_link_api::node_link("work", &about_ulid(77_777));
+    let props_valid_5 = json!({"okf:extra": {"t3_about": [&valid_uri_5]}}).to_string();
+    let oversized_id = format!("00-oversized-{}", "Q".repeat(2048));
+    let hq5 = holding_quiet_linked(dir5.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("replica 5");
+        conn.execute_batch("BEGIN").unwrap();
+        // Normal ULIDs start with "01...", so "00-oversized-..." sorts FIRST in
+        // physical `n.id ASC` order, while "zz-oversized-..." sorts AFTER them.
+        seed_kg_node(
+            &conn,
+            "work",
+            &about_ulid(1),
+            "Resource",
+            "Valid Before Cut",
+            &props_valid_5,
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &format!("zz-{oversized_id}"),
+            "Resource",
+            "Oversized After",
+            &props_valid_5,
+            "active",
+            None,
+        );
+        conn.execute_batch("COMMIT").unwrap();
+    })
+    .await;
+    let src5 = hq5.sources().into_iter().next().expect("work source 5");
+    let counted_bytes_5 = Arc::new(AtomicUsize::new(0));
+    let wrapped5: Arc<dyn keeper_ports::Replica> = Arc::new(CountingReplica {
+        inner: src5.replica,
+        bytes: Arc::clone(&counted_bytes_5),
+    });
+    let (map5, partial5, retained5) = drives
+        .test_build_about_metadata_map(wrapped5, "work", &not_cancelled)
+        .expect("oversized id scan terminates cleanly");
+    let actual_port_bytes_5 = counted_bytes_5.load(Ordering::SeqCst);
+    assert!(partial5, "oversized id cut must set partial = true");
+    assert_eq!(
+        map5.get(&valid_uri_5),
+        Some(&vec![about_ulid(1)]),
+        "valid row before oversized id is preserved in physical index order"
+    );
+    assert!(
+        actual_port_bytes_5 < 4096,
+        "oversized 2 KiB id must never cross the replica port: {actual_port_bytes_5} bytes"
+    );
+    assert!(retained5 <= ABOUT_MAP_MAX_RAM_BYTES);
 }
 
-/// Story 3.4 (S4): `verify_about_candidates` never trusts the earlier candidate
+/// Story 3.4: `verify_about_candidates` never trusts the earlier candidate
 /// relation: stale candidate IDs with intact files and triples MUST independently
 /// re-prove `t3_about` membership and active incoming `okf:links_to` edges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn story_3_4_s4_candidate_verification_reproves_t3_about_and_incoming_edge() {
+async fn story_3_4_candidate_verification_reproves_t3_about_and_incoming_edge() {
     let server = crate::test_support::TEST_SERVER;
     let not_cancelled = AtomicBool::new(false);
 
@@ -12327,12 +12514,12 @@ async fn story_3_4_s4_candidate_verification_reproves_t3_about_and_incoming_edge
     );
 }
 
-/// Story 3.4 (S9): Through the real runtime dispatcher, malformed graph node IDs
+/// Story 3.4: Through the real runtime dispatcher, malformed graph node IDs
 /// (`"abc"`, non-Crockford ULID `"01JNODE0000000000000000001"`) return
 /// `INVALID_ARGUMENT / nodeId`, valid-ULID-but-absent returns
 /// `NOT_FOUND / about_node_unavailable`, and a valid present node succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn story_3_4_s9_dispatcher_distinguishes_malformed_absent_and_valid_node_ids() {
+async fn story_3_4_dispatcher_distinguishes_malformed_absent_and_valid_node_ids() {
     use keeper_runtime::Runtime;
     use keeper_runtime_api::ErrorCode;
     use keeper_testkit::companion::FakeClock;

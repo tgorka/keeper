@@ -119,7 +119,7 @@ pub struct StateStore {
     changes: tokio::sync::watch::Sender<u64>,
     /// Lock-free monotonic switch generation (starts at 1 so `StateSlot`
     /// transitioning from `None` -> `Some` always advances from 0) bumped
-    /// synchronously on every settings write (Story 3.4, S2).
+    /// synchronously on every settings write (Story 3.4).
     switch_gen: AtomicU64,
 }
 
@@ -509,7 +509,7 @@ impl StateStore {
     }
 
     /// Lock-free monotonic generation bumped synchronously after every
-    /// settings write (Story 3.4, S2). Never touches SQLite or acquires `conn`.
+    /// settings write (Story 3.4). Never touches SQLite or acquires `conn`.
     #[must_use]
     pub fn switch_generation(&self) -> u64 {
         self.switch_gen.load(Ordering::SeqCst)

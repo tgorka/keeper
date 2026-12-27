@@ -25,14 +25,21 @@ export interface PressedPart<T> {
   load(): Promise<void>;
   /** What it is called in the sentence that says it did not come. */
   name: string;
+  /** When true, failures log only a fixed allowlisted error code (never raw import errors or paths). */
+  readonly codeOnly?: boolean;
 }
 
-export function pressedPart<T>(name: string, ask: () => Promise<T>): PressedPart<T> {
+export function pressedPart<T>(
+  name: string,
+  ask: () => Promise<T>,
+  options?: { codeOnly?: boolean },
+): PressedPart<T> {
   let part: T | null = null;
   let coming: Promise<void> | null = null;
   const heard = new Set<() => void>();
   return {
     name,
+    ...(options?.codeOnly ? { codeOnly: true } : {}),
     get: () => part,
     subscribe(changed) {
       heard.add(changed);
@@ -85,7 +92,9 @@ export const CONVERSATION_CHAT_DIALOG = pressedPart("the conversation", () =>
 export const NODE_COMPANION_ENTRIES = pressedPart("conversation actions", () =>
   import("./node-companion-entries").then((module) => module.nodeCompanionEntries),
 );
-export const ASK_HANDOFF = pressedPart(ASK_HANDOFF_NAME, () => import("./ask-handoff"));
+export const ASK_HANDOFF = pressedPart(ASK_HANDOFF_NAME, () => import("./ask-handoff"), {
+  codeOnly: true,
+});
 /** The frame of an open file, in either of its rooms (D-115). */
 export const OPEN_FILE = pressedPart("this file", () =>
   import("./open-file/open-file").then((module) => module.OpenFile),
@@ -166,7 +175,9 @@ async function ask(part: PressedPart<unknown>, refuse: Refuse, awaited = () => t
     await part.load();
     return true;
   } catch (raw) {
-    logPart(raw);
+    logPart(
+      part.codeOnly ? Object.assign(new Error("part_load_failed"), { stack: undefined }) : raw,
+    );
     if (awaited()) {
       told.add(part);
       refuse(`keeper could not open ${part.name}. Try again.`);

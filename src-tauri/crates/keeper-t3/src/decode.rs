@@ -399,7 +399,7 @@ pub(crate) fn transcript(value: &Value) -> Result<Transcript, CompanionError> {
 
 /// Decode a transcript response and enforce that its enclosing envelope
 /// `threadId` matches `expected_thread_id` (non-empty) before checking each
-/// message wrapper's direct-user provenance (Story 3.4, S5).
+/// message wrapper's direct-user provenance (Story 3.4).
 pub(crate) fn transcript_for(
     expected_thread_id: &str,
     value: &Value,

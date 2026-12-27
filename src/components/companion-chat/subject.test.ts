@@ -170,10 +170,53 @@ describe("what a message is about", () => {
       'About "Harbor\ufff9walk" (keeper://d/tgdrive/node/f-1):\n\nHello',
     ],
     ["standalone ZWJ in title", 'About "Harbor\u200dwalk" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    ["accented latin + ZWJ in title", 'About "é\u200d" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    ["ascii + ZWJ in title", 'About "a\u200d" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    ["ascii + VS16 in title", 'About "a\ufe0f" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    ["ascii + VS15 in title", 'About "a\ufe0e" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    ["ascii + VS1 in title", 'About "a\ufe00" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    ["leading ZWJ in title", 'About "\u200dHarbor" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    [
+      "Arabic letter mark + ZWNJ in title",
+      'About "\u061c\u200c\u0647" (keeper://d/tgdrive/node/f-1):\n\nHello',
+    ],
     ["bidi override in title", 'About "Harbor\u202ewalk" (keeper://d/tgdrive/node/f-1):\n\nHello'],
     ["BOM in title", 'About "\uFEFFHarbor" (keeper://d/tgdrive/node/f-1):\n\nHello'],
   ])("readSubject rejects %s", (_label, text) => {
     expect(readSubject(text)).toEqual({ subject: null, text });
+  });
+
+  it("matches the shared Unicode joiner and variation-selector corpus across reader and formatter", () => {
+    // Disallowed predecessors for U+200C / U+200D / U+FE0E / U+FE0F and U+FE00..U+FE0D.
+    for (const bad of ["é\u200D", "a\u200D", "a\uFE0F", "a\uFE0E", "a\uFE00"]) {
+      const raw = `About "${bad}" (${WALK.link}):\n\nBody`;
+      expect(readSubject(raw), `readSubject(${JSON.stringify(bad)})`).toEqual({
+        subject: null,
+        text: raw,
+      });
+      const formatted = aboutSubject({ ...WALK, title: bad });
+      expect(formatted).not.toContain("\u200D");
+      expect(formatted).not.toContain("\uFE0F");
+      expect(formatted).not.toContain("\uFE0E");
+      expect(formatted).not.toContain("\uFE00");
+      expect(readSubject(formatted).subject).not.toBeNull();
+    }
+
+    // Allowed predecessors: Arabic script, Extended Pictographic, Emoji Modifier, and U+FE0F.
+    for (const good of [
+      "\u0628\u200C\u0647",
+      "👩\u200D🔬",
+      "☀\uFE0F",
+      "👋\u{1F3FD}\u200D🔬",
+      "☀\uFE0F\u200D🌈",
+    ]) {
+      const formatted = aboutSubject({ ...WALK, title: good });
+      expect(formatted).toBe(`About "${good}" (${WALK.link}):\n\n`);
+      expect(readSubject(formatted)).toEqual({
+        subject: { title: good, link: WALK.link },
+        text: "",
+      });
+    }
   });
 
   it("accepts boundary-valid titles (120 scalars / 480 UTF-8 bytes) and round-trips every formatted subject", () => {

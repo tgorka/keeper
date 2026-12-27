@@ -39,13 +39,29 @@ impl Companion {
             .map_err(|error| self.fault(error))
     }
 
-    /// Read the device switch off the async worker thread so a slow settings
-    /// reader can never stall an async deadline or other tasks (Story 3.4, S2).
+    /// Read the device switch off the async worker thread through the bounded
+    /// coalesced switch probe so a slow settings reader can never stall an
+    /// async deadline or pile up unbounded blocking tasks (Story 3.4).
     pub(crate) async fn switched_on_async(&self) -> bool {
-        let switch = Arc::clone(&self.lent.switch);
-        tokio::task::spawn_blocking(move || switch.on())
+        let Ok((on, gen_before, gen_after)) = self
+            .probe_switch_once(None, Fault::Unavailable(CompanionReason::Off))
             .await
-            .unwrap_or(false)
+        else {
+            return false;
+        };
+        if !on {
+            return false;
+        }
+        if gen_after != gen_before || self.switch_generation() != gen_after {
+            let Ok((on2, _, _)) = self
+                .probe_switch_once(None, Fault::Unavailable(CompanionReason::Off))
+                .await
+            else {
+                return false;
+            };
+            return on2;
+        }
+        true
     }
 
     /// `work`, dropped unfinished the moment the switch goes off.

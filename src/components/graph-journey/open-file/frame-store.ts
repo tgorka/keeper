@@ -22,6 +22,8 @@ export interface HostSaid extends FileSaid {
   readonly fileName?: string;
   /** A dialog of the host's is open: nothing else is to be reached. */
   readonly modal?: boolean;
+  /** An interactive unsaved-changes leave confirmation dialog is currently open. */
+  readonly leavePrompt?: boolean;
   /** This file has only the full room, as a page of Keeperbook until its tools stand on the rock. */
   readonly onlyFull?: boolean;
 }

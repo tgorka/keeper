@@ -15,16 +15,17 @@ import {
   useEffect,
 } from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
-import type {
-  JourneyConversationShell,
-  JourneyShell,
-  WindowFileDropEvent,
-} from "@/components/graph-journey/shell-port";
+import type { JourneyShell, WindowFileDropEvent } from "@/components/graph-journey/shell-port";
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
-import { linuxChords } from "@/lib/chord";
 import { closeThisWindow } from "@/lib/close-report";
+import {
+  companionShell,
+  desktopConversation,
+  detachedConversation,
+  setSubjectLoaderForTest,
+} from "@/lib/contributions/journey-companion-desktop";
 import {
   type JourneyRecovery,
   JourneyView,
@@ -54,24 +55,11 @@ import {
   sourceOpen,
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
-import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
 import { openKeeperLink } from "@/lib/links/open-link";
-import { companionElsewhere } from "@/lib/places/companion-elsewhere";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
-import { accountStore } from "@/lib/stores/account";
-import { accountsStore } from "@/lib/stores/accounts";
-import {
-  type CompanionState,
-  companionLocalEnvironment,
-  companionStore,
-} from "@/lib/stores/companion";
-import {
-  afterKeysReleased,
-  discardPendingCompanionDraft,
-  openCompanion,
-} from "@/lib/stores/companion-inside";
+import { openCompanion } from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
@@ -79,7 +67,8 @@ import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
-import { shellRegistryStore } from "@/lib/stores/shell-registry";
+
+export { companionShell, setSubjectLoaderForTest };
 
 const LeafViewer = lazy(() =>
   import("@/components/graph-journey/leaf-viewer").then((module) => ({
@@ -234,127 +223,6 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
   });
 }
 
-/**
- * What a row and the main act of the Conversations place do (CO/AD-10, D-120): the companion here, in
- * keeper's own window, or in its separate one, as the person chose last. A detached window has only the
- * separate one (`window_gate.rs`). The place's feed takes it from here, so no feed holds a shell command
- * of its own.
- */
-export const companionShell = { open: openCompanion };
-
-/** Companion status reasons that make starting or talking to T3 unavailable (history issues do not). */
-const UNUSABLE_COMPANION_REASONS = new Set<CompanionReason>([
-  "unavailable",
-  "off",
-  "no_cli",
-  "not_running",
-  "not_yours",
-  "wrong_version",
-  "not_connected",
-  "revoked",
-]);
-
-function isCompanionUsable({ on, status }: Pick<CompanionState, "on" | "status">): boolean {
-  if (on === false || status === null) return false;
-  if (!status.enabled || !status.connected || !status.available) return false;
-  return status.reason === null || !UNUSABLE_COMPANION_REASONS.has(status.reason);
-}
-
-type SubjectModuleLoader = () => Promise<typeof import("@/components/companion-chat/subject")>;
-const defaultSubjectLoader: SubjectModuleLoader = () =>
-  import("@/components/companion-chat/subject");
-let loadSubjectModule: SubjectModuleLoader = defaultSubjectLoader;
-
-/** Test-only hook to delay or intercept the lazy subject formatter import (story 3.4 B1). */
-export function setSubjectLoaderForTest(loader: SubjectModuleLoader | null): void {
-  loadSubjectModule = loader ?? defaultSubjectLoader;
-}
-
-let desktopAuthorityGen = 0;
-let lastCompanionAuthoritySig = "";
-const desktopAuthorityListeners = new Set<() => void>();
-
-function companionAuthoritySig(state: CompanionState): string {
-  return JSON.stringify([
-    state.on,
-    state.status?.enabled ?? null,
-    state.status?.connected ?? null,
-    state.status?.available ?? null,
-    state.status?.reason ?? null,
-    state.told,
-    companionLocalEnvironment() ?? "",
-  ]);
-}
-
-function bumpDesktopAuthority(): void {
-  desktopAuthorityGen += 1;
-  for (const listener of desktopAuthorityListeners) listener();
-}
-
-lastCompanionAuthoritySig = companionAuthoritySig(companionStore.getState());
-companionStore.subscribe((state) => {
-  const sig = companionAuthoritySig(state);
-  if (sig !== lastCompanionAuthoritySig) {
-    lastCompanionAuthoritySig = sig;
-    bumpDesktopAuthority();
-  }
-});
-accountsStore.subscribe((now, before) => {
-  if (now.accounts !== before.accounts) bumpDesktopAuthority();
-});
-accountStore.subscribe((now, before) => {
-  if (now.vm !== before.vm) bumpDesktopAuthority();
-});
-shellRegistryStore.subscribe((now, before) => {
-  if (now.registry !== before.registry) bumpDesktopAuthority();
-});
-if (typeof window !== "undefined") {
-  window.addEventListener("keeper:drives-changed", bumpDesktopAuthority);
-}
-
-/** A node and the conversations: those saved in it, and a new one about it. */
-const desktopConversation: JourneyConversationShell = {
-  localEnvironment: companionLocalEnvironment,
-  canChat: () => isCompanionUsable(companionStore.getState()),
-  subscribeAvailability: (listener) => {
-    desktopAuthorityListeners.add(listener);
-    return () => {
-      desktopAuthorityListeners.delete(listener);
-    };
-  },
-  linuxShortcuts: () => linuxChords(),
-  afterKeysReleased,
-  discardPendingDraft: discardPendingCompanionDraft,
-  ask: async (subject, options) => {
-    const startGen = desktopAuthorityGen;
-    const stillCurrent = () =>
-      options?.isCurrent?.() !== false &&
-      desktopAuthorityGen === startGen &&
-      isCompanionUsable(companionStore.getState());
-    if (!stillCurrent()) return false;
-    const { formatAboutSubject } = await loadSubjectModule();
-    if (!stillCurrent()) return false;
-    const prompt = formatAboutSubject(subject);
-    if (prompt === null) return false;
-    return await openCompanion(
-      { prompt },
-      {
-        enters: false,
-        oneShotDraft: true,
-        actionId: options?.actionId,
-        isCurrent: stillCurrent,
-      },
-    );
-  },
-  openInT3: ({ threadId, environmentId }) => openCompanion({ threadId, environmentId }),
-  openAboutRow: ({ environmentId, threadId }) =>
-    openCompanion({ threadId, environmentId }, { enters: false, aboutRow: true }),
-  aboutSection: async () =>
-    (await import("@/components/agents-inside/node-conversations")).NodeConversations,
-  elsewhere: companionElsewhere,
-  chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
-};
-
 /** keeper's shell, as the River view asks for it. */
 export const desktopJourneyShell: JourneyShell = {
   openWindow: journeyOpenWindow,
@@ -482,16 +350,7 @@ export const detachedJourneyShell: JourneyShell = {
   promote: undefined,
   talk: undefined,
   // A conversation is begun beside the map it is about: in the app window.
-  conversation: {
-    ...desktopConversation,
-    ask: undefined,
-    subscribeAvailability: undefined,
-    linuxShortcuts: undefined,
-    afterKeysReleased: undefined,
-    discardPendingDraft: undefined,
-    aboutSection: undefined,
-    openAboutRow: undefined,
-  },
+  conversation: detachedConversation,
   commands: {
     openCompanion: (target) => openCompanion(target),
     pinnedCompanion: ensurePinnedCompanion,

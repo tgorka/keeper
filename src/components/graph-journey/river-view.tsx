@@ -1290,7 +1290,11 @@ function JourneyMap(
             : found === null
               ? {}
               : {
-                  note: foundNote(holding, stone.node.id, found.rest || found.cut !== null),
+                  note: answerStone?.foundNote(
+                    holding,
+                    stone.node.id,
+                    found.rest || found.cut !== null,
+                  ),
                 })}
         onActivate={(s, p) => {
           if (s.node.id === CAME_FROM) props.onCameFrom();
@@ -1611,25 +1615,6 @@ function JourneyMap(
   );
 }
 
-/** A flag that is up in keeper's own window and not in this one: it can give its place all the same. */
-const standInFor = (pin: Pin | null | undefined, slot: number): Flag | null =>
-  pin == null || pin.kind === "node"
-    ? null
-    : {
-        slot,
-        key: `${pin.kind}:${pin.id}`,
-        title:
-          pin.kind === "search"
-            ? "A kept search"
-            : // A feature's id is its name, in small letters.
-              `${pin.id.charAt(0).toUpperCase()}${pin.id.slice(1)}`,
-        icon: pin.kind === "search" ? "bookmark" : "pin",
-        cloth: "plum",
-        reading: { tone: "quiet", text: "Not in this window" },
-        here: false,
-        away: null,
-      };
-
 /** The listed drive a feature names. */
 const driveNamed = (
   atlas: Atlas | null,
@@ -1638,16 +1623,6 @@ const driveNamed = (
   atlas?.drives.find(
     (drive) => drive.domain === domain && (server == null || drive.server === server),
   );
-
-/** "9 found here"; "9+" while not all of the answer is read. */
-function foundNote(
-  holding: readonly { node: GraphRiverNodeVm; count: number }[],
-  id: string,
-  rest: boolean,
-): string {
-  const count = holding.find(({ node }) => node.id === id)?.count ?? 0;
-  return `${count}${rest ? "+" : ""} found here`;
-}
 
 /** The stones of one bank or one stone's rows a key moves within, in order. */
 function siblings(map: HTMLElement, target: HTMLElement, frame: GraphRiverOutput): HTMLElement[] {
@@ -2733,11 +2708,16 @@ export default function RiverView({
   /** To a feature: the folder it lives in when that is one stone here, else its own stone. Whether it went. */
   const goPlace = async (
     id: string,
-    { onlyFresh = false, own = false, through = null as string | null } = {},
+    {
+      onlyFresh = false,
+      own = false,
+      through = null as string | null,
+      actionId = undefined as number | undefined,
+    } = {},
   ): Promise<boolean> => {
     const place = places.byId.get(id);
     if (place === undefined) return false;
-    const transition = ASK_HANDOFF.get()?.beginPlaceTransition(id, walk.ticket());
+    const transition = ASK_HANDOFF.get()?.beginPlaceTransition(id, walk.ticket(), actionId);
     const asked = walk.press();
     transition?.bind(asked);
     const folder = own || onlyFresh ? null : await places.folderOf(place);
@@ -2925,7 +2905,8 @@ export default function RiverView({
   const replaceFlag = ReplaceFlag !== null && pinning.replacing !== null && (
     <ReplaceFlag
       title={pinning.replacing.title}
-      flags={places.flags.map((flag, slot) => flag ?? standInFor(places.doc?.pins[slot], slot))}
+      flags={places.flags}
+      pins={places.doc?.pins}
       onReplace={pinning.replace}
       onCancel={pinning.cancel}
     />
@@ -3011,11 +2992,6 @@ export default function RiverView({
   // ── A relationship, asked about at its name (JP/AD-11) ──
 
   const [related, setRelated] = useState<{ edge: DrawnEdge; anchor: HTMLElement } | null>(null);
-  const RelationNote = usePressed(RELATION_NOTE, related !== null, {
-    close: () => setRelated(null),
-    refuse: setRefusal,
-    until: related?.anchor,
-  });
 
   // The conversation beside the stone: only where the person's companion is on and answers. It is
   // about the selected row, else the folder they are in; a drive's top is about nothing. What it is
@@ -3053,16 +3029,33 @@ export default function RiverView({
     if (found !== null) named(SEARCH_STONE, answerTitle(found));
     return nodes;
   }, [frame, river.bankCache, selection?.node, rowsHere, places.flags, placeHere, found]);
+  const hasEdgeEnds = (edge: DrawnEdge): boolean =>
+    atlas !== null &&
+    edge.from !== undefined &&
+    edge.to !== undefined &&
+    ends.has(edge.from) &&
+    ends.has(edge.to);
+  const relatedValid = related !== null && hasEdgeEnds(related.edge);
+  const RelationNote = usePressed(RELATION_NOTE, relatedValid, {
+    close: () => setRelated(null),
+    refuse: setRefusal,
+    until: related?.anchor,
+  });
+  useEffect(() => {
+    if (related === null || relatedValid) return;
+    const anchor = related.anchor;
+    setRelated(null);
+    const active = document.activeElement;
+    if (active === null || active === document.body || !active.isConnected) {
+      (anchor.isConnected ? anchor : mapRef.current?.querySelector<HTMLElement>(RIVER_HOME))?.focus(
+        { preventScroll: true },
+      );
+    }
+  }, [related, relatedValid]);
   const edgeTitle = useCallback((id: string) => ends.get(id)?.title, [ends]);
   const onEdgeName = (edge: DrawnEdge, anchor: HTMLElement) => {
-    const valid =
-      atlas !== null &&
-      edge.from !== undefined &&
-      edge.to !== undefined &&
-      ends.has(edge.from) &&
-      ends.has(edge.to);
     // The same name pressed again closes what it said.
-    setRelated((open) => (!valid || open?.anchor === anchor ? null : { edge, anchor }));
+    setRelated((open) => (!hasEdgeEnds(edge) || open?.anchor === anchor ? null : { edge, anchor }));
   };
   const goEnd = ({ id, kind, link }: RelationEnd) => {
     if (kind !== PLACE_END) {
@@ -3225,20 +3218,7 @@ export default function RiverView({
     searchQuestion: SearchQuestion | null;
     openLeaf: OpenLeaf | null;
   }
-  const agentShowRef = useRef({
-    shown,
-    bankOffset: river.bankOffset,
-    selection,
-    searching,
-    searchQuestion: search.question,
-    openLeaf,
-    atlas,
-    revisit: river.revisit,
-    ask: search.ask,
-    endSearch: search.end,
-    room,
-  });
-  agentShowRef.current = {
+  const agentShow = {
     shown,
     bankOffset: river.bankOffset,
     selection,
@@ -3251,6 +3231,8 @@ export default function RiverView({
     endSearch: search.end,
     room,
   };
+  const agentShowRef = useRef(agentShow);
+  agentShowRef.current = agentShow;
   useEffect(() => {
     if (detached) return;
     const restore = (raw: unknown) => {
@@ -3439,29 +3421,29 @@ export default function RiverView({
     /** The row of a feature's stone it is opened from. */
     through: string | null = null,
     options?: OpenViewerOptions,
-  ) => {
-    if (frame === null || atlas === null) return;
-    if (options?.guard !== undefined && !options.guard()) return;
+  ): boolean => {
+    if (frame === null || atlas === null) return false;
+    if (options?.guard !== undefined && !options.guard()) return false;
     const node =
       target ??
       (selectedRow === null
         ? undefined
         : (rowOf(frame, selectedRow) ?? selection?.node ?? undefined));
-    if (node === undefined) return;
+    if (node === undefined) return false;
     if (node.source !== undefined) {
       void openSource(node, leafPath);
-      return;
+      return false;
     }
-    if (shell === undefined) return;
+    if (shell === undefined) return false;
     if (resolveFileOpenMode(mode, fileWindowsOpen, openInWindowDefault) === "window") {
       fileOpened.current?.(node);
       void openFileWindow(node, shell.openWindow ?? null);
-      return;
+      return true;
     }
     const placesOfNode = atlas.placesOf(node.id);
     const wanted = options?.place;
     const place = wanted ? placesOfNode.find((one) => samePlace(one, wanted)) : placesOfNode[0];
-    if (place === undefined) return;
+    if (place === undefined) return false;
     const holder =
       stoneOfRow(frame, node.id)?.node.id ?? (selection?.id === node.id ? selection.holder : null);
     const fromHit = leafPath ?? (selection?.id === node.id ? selection.path : undefined);
@@ -3499,17 +3481,28 @@ export default function RiverView({
     // Not over an edit of another one's properties, which stays with its row.
     const picks = !standing && through === null && !files.holds(node.id);
     const its = { id: node.id, holder: holder ?? frame.focus, node, path: fromHit };
-    const put = () => {
-      if (options?.guard !== undefined && !options.guard()) return;
+    let committed = false;
+    const put = (checked = false) => {
+      if (!checked && options?.guard !== undefined && !options.guard()) return;
       if (next.step)
         walk.leave(standing ? next.row : (through ?? node.id), picks && !linked ? its : undefined);
       if (picks && (selectedRow !== node.id || linked)) setSelection(its);
       file.open(next);
       fileOpened.current?.(node);
+      committed = true;
     };
     // The same file, which an answer hid: it is not left, it stands before the answer now.
-    if (openLeaf === null || !samePlace(openLeaf.place, place)) file.leave(put);
-    else if (!filed) put();
+    if (openLeaf === null || !samePlace(openLeaf.place, place)) {
+      if (options?.preApproved) {
+        if (options.guard !== undefined && !options.guard()) return false;
+        rawFile.door.current = null;
+        put(true);
+      } else {
+        file.leave(put);
+      }
+    } else if (!filed) put();
+    else return true;
+    return committed;
   };
 
   /** A press that opens a page by its entry, as one made this moment, once the map has it. */
@@ -4013,8 +4006,14 @@ export default function RiverView({
     }
   };
 
+  const hasDesktopCompanion =
+    shell?.conversation?.ask !== undefined || shell?.conversation?.aboutSection !== undefined;
   const askAvailable = useCanAskAbout(shell?.conversation);
-  const askHandoff = usePressed(ASK_HANDOFF, askAvailable, { refuse: NEVER });
+  const askHandoff = usePressed(
+    ASK_HANDOFF,
+    shell?.conversation?.ask !== undefined && askAvailable,
+    { refuse: NEVER },
+  );
   const linuxAskShortcuts =
     !detached && askAvailable && (shell?.conversation?.linuxShortcuts?.() ?? false);
   const authSig = `${(atlas?.drives ?? []).map((d) => `${d.server}\0${d.domain}`).join("\n")}\x1f${shell?.conversation?.localEnvironment() ?? ""}`;
@@ -4023,6 +4022,7 @@ export default function RiverView({
     authRef.current = { gen: authRef.current.gen + 1, sig: authSig, conv: shell?.conversation };
   }
   useEffect(() => {
+    if (!hasDesktopCompanion) return;
     const bump = () => {
       authRef.current.gen += 1;
     };
@@ -4037,15 +4037,11 @@ export default function RiverView({
       for (const off of offs) off?.();
       removeEventListener("keeper:drives-changed", bump);
     };
-  }, [shell?.conversation]);
+  }, [hasDesktopCompanion, shell?.conversation]);
   const inspectorChoice = useMemo(
     () => ({ nodeId: inspected, at: inspectedAt, open: inspectorOpen }),
     [inspected, inspectedAt, inspectorOpen],
   );
-  const crumbsRef = useRef<{
-    crumbs: readonly GraphRiverNodeVm[];
-    lastCrumb: GraphRiverNodeVm | null;
-  }>({ crumbs: [], lastCrumb: null });
 
   const askLiveRef = useRef<AskLiveContext>(null as unknown as AskLiveContext);
   askLiveRef.current = {
@@ -4058,8 +4054,8 @@ export default function RiverView({
     current,
     finderHits: finder.results.hits,
     selection,
-    crumbs: crumbsRef.current.crumbs,
-    lastCrumb: crumbsRef.current.lastCrumb,
+    crumbs: [],
+    lastCrumb: null,
     onPlace,
     standing,
     found,
@@ -4086,7 +4082,7 @@ export default function RiverView({
     searchUnfolded: search.unfolded,
     contextMenuOpen: contextMenu !== null,
     pinningReplacing: pinning.replacing !== null,
-    relatedOpen: related !== null,
+    relatedOpen: relatedValid,
     inspectorOpen,
     inspected,
     inspectedAt,
@@ -4169,30 +4165,44 @@ export default function RiverView({
       startActive: document.activeElement,
     };
     cancelPendingAskRef.current?.();
+    const ac = new AbortController();
     let gone = false;
-    const off = () => {
-      removeEventListener("blur", cancel);
-      document.removeEventListener("visibilitychange", onVis);
-      document.removeEventListener("focusin", cancel, true);
-    };
     const cancel = () => {
       gone = true;
-      off();
+      ac.abort();
     };
-    const onVis = () => {
-      if (document.visibilityState !== "visible") cancel();
-    };
-    addEventListener("blur", cancel);
-    document.addEventListener("visibilitychange", onVis);
-    if (options?.keyboard) document.addEventListener("focusin", cancel, true);
+    const sig = { signal: ac.signal };
+    const cap = { capture: true, signal: ac.signal };
+    addEventListener("blur", cancel, sig);
+    document.addEventListener(
+      "visibilitychange",
+      () => document.visibilityState !== "visible" && cancel(),
+      sig,
+    );
+    document.addEventListener("focusin", (e) => e.target !== cold.startActive && cancel(), cap);
+    document.addEventListener(
+      "focusout",
+      (e) => {
+        if (
+          e.relatedTarget !== null
+            ? e.relatedTarget !== cold.startActive
+            : !options?.fromMenu && cold.startActive?.isConnected && e.target === cold.startActive
+        ) {
+          cancel();
+        }
+      },
+      cap,
+    );
     cancelPendingAskRef.current = cancel;
     const stillValid = () => {
-      off();
+      ac.abort();
       if (cancelPendingAskRef.current === cancel) cancelPendingAskRef.current = null;
       const now = askLiveRef.current;
       return (
         !gone &&
         mountedRef.current &&
+        document.visibilityState === "visible" &&
+        document.hasFocus() &&
         now.ticket() === cold.startTicket &&
         now.authorityGen() === cold.startAuthorityGen
       );
@@ -4311,34 +4321,21 @@ export default function RiverView({
       ...(address === undefined ? {} : { address }),
     });
   /** An address was added, which one press takes back; or its address stood there, and that node is shown. */
-  const settleAdded = async ({ page, drive, title, parentTitle }: AddedOutcome) => {
-    const { nodeId, stood, program, sentence } = page;
-    if (stood) {
-      const asked = walk.press();
-      const state =
-        nodeId === null ? "gone" : await places.links.read(nodeLink(drive.domain, nodeId));
-      if (asked !== walk.ticket()) return;
-      setTopics(null);
-      if (typeof state !== "string") goNode(state.hit);
-      // One that waits on this device is not drawn yet.
-      setRefusal(state === "gone" ? `${sentence} The map shows it once it was sent.` : sentence);
+  const settleAdded = async ({ page, drive, done, pendingSentence }: AddedOutcome) => {
+    const { nodeId, stood, sentence } = page;
+    if (!stood) {
+      refresh();
+      setRefusal(null);
+      setTopics(done);
       return;
     }
-    refresh();
-    setRefusal(null);
-    setTopics({
-      act: "done",
-      title: `New ${program ? "address" : "page"} “${title}” in ${parentTitle}`,
-      lines: [sentence],
-      undo:
-        nodeId === null
-          ? null
-          : {
-              drive,
-              edit: { kind: "archive_node", node_id: nodeId },
-              title: `“${title}” is taken back`,
-            },
-    });
+    const asked = walk.press();
+    const state =
+      nodeId === null ? "gone" : await places.links.read(nodeLink(drive.domain, nodeId));
+    if (asked !== walk.ticket()) return;
+    setTopics(null);
+    if (typeof state !== "string") goNode(state.hit);
+    setRefusal(state === "gone" ? pendingSentence : sentence);
   };
 
   const change = (
@@ -4558,7 +4555,6 @@ export default function RiverView({
       : named === null
         ? row
         : { ...PLACE_STONE_VM.node, title: named.title };
-  crumbsRef.current = { crumbs, lastCrumb };
   askLiveRef.current.crumbs = crumbs;
   askLiveRef.current.lastCrumb = lastCrumb;
 
@@ -5060,7 +5056,7 @@ export default function RiverView({
                   onAskAbout={(resolution, opts) =>
                     queueAsk(resolution, { ...opts, fromInspector: true })
                   }
-                  askHost={askHost}
+                  askHost={hasDesktopCompanion ? askHost : undefined}
                   expanded={inspectorFull}
                   onSetExpanded={setInspectorFull}
                   onClose={() => setInspector(false)}
@@ -5114,7 +5110,7 @@ export default function RiverView({
           <RiverMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
         )}
         {/* Outside the map: a key or a press on the note is the note's. */}
-        {related !== null && RelationNote !== null && (
+        {relatedValid && related !== null && RelationNote !== null && (
           <RelationNote
             edge={related.edge}
             ends={ends}

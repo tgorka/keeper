@@ -430,18 +430,62 @@ fn is_conditional_joiner_or_vs(c: char) -> bool {
     matches!(c, '\u{200c}'..='\u{200d}' | '\u{fe0e}'..='\u{fe0f}')
 }
 
+/// Exact allowed predecessor set for conditional joiners (`U+200C`, `U+200D`)
+/// and variation selectors (`U+FE0E`, `U+FE0F`), shared with TypeScript
+/// `subject.ts`: `U+FE0F`, Arabic script (excluding `U+061C` and `U+FEFF`),
+/// Emoji Modifier (`U+1F3FB..=U+1F3FF`), and Extended Pictographic ranges.
+fn is_allowed_joiner_or_vs_predecessor(p: char) -> bool {
+    let code = p as u32;
+    if code == 0xfe0f {
+        return true;
+    }
+    let is_arabic = matches!(
+        code,
+        0x0600..=0x06ff
+            | 0x0750..=0x077f
+            | 0x0870..=0x08ff
+            | 0xfb50..=0xfdff
+            | 0xfe70..=0xfeff
+    ) && code != 0x061c
+        && code != 0xfeff;
+    if is_arabic {
+        return true;
+    }
+    if (0x1f3fb..=0x1f3ff).contains(&code) {
+        return true;
+    }
+    matches!(
+        code,
+        0x2600..=0x27bf
+            | 0x1f000..=0x1faff
+            | 0x231a..=0x231b
+            | 0x23e9..=0x23f3
+            | 0x23f8..=0x23fa
+            | 0x25aa..=0x25ab
+            | 0x25b6
+            | 0x25c0
+            | 0x25fb..=0x25fe
+            | 0x2934..=0x2935
+            | 0x2b05..=0x2b07
+            | 0x2b1b..=0x2b1c
+            | 0x2b50
+            | 0x2b55
+            | 0x3030
+            | 0x303d
+            | 0x3297
+            | 0x3299
+    )
+}
+
 fn title_has_forbidden_char(title: &str) -> bool {
     let mut prev: Option<char> = None;
     for c in title.chars() {
         if c.is_control() || forbidden_invisible_always(c) {
             return true;
         }
-        if is_conditional_joiner_or_vs(c) {
-            let allowed_prev =
-                prev.is_some_and(|p| !p.is_ascii() && !p.is_whitespace() && !p.is_control());
-            if !allowed_prev {
-                return true;
-            }
+        if is_conditional_joiner_or_vs(c) && !prev.is_some_and(is_allowed_joiner_or_vs_predecessor)
+        {
+            return true;
         }
         prev = Some(c);
     }
@@ -505,7 +549,9 @@ pub fn parse_about_subject_line(text: &str) -> Option<ParsedSubjectLine<'_>> {
         || raw_uri.contains(|c: char| {
             c.is_whitespace() || c.is_control() || matches!(c, '(' | ')' | '"' | '\\')
         })
-        || raw_uri.chars().any(forbidden_invisible_always)
+        || raw_uri
+            .chars()
+            .any(|c| forbidden_invisible_always(c) || is_conditional_joiner_or_vs(c))
     {
         return None;
     }
@@ -1541,9 +1587,11 @@ mod tests {
         assert_eq!(format!("{:?}", AboutDriveError::Cancelled), "Cancelled");
     }
 
-    /// Story 3.4 (S5): `parse_about_subject_line` enforces byte-0 grammar,
+    /// Story 3.4: `parse_about_subject_line` enforces byte-0 grammar,
     /// non-empty/non-blank title (`1..=120` scalars, `<= 480` UTF-8 bytes),
-    /// and ONLY exact `\n\n`, exact `\r\n\r\n`, or immediate EOF after `:`.
+    /// exact Unicode joiner and variation-selector predecessor rules shared
+    /// with TypeScript `subject.ts`, and ONLY exact `\n\n`, exact `\r\n\r\n`,
+    /// or immediate EOF after `:`.
     #[test]
     fn parse_about_subject_line_enforces_strict_grammar_parity() {
         let max_ascii_title = "a".repeat(ABOUT_SUBJECT_TITLE_MAX_CHARS);
@@ -1551,19 +1599,22 @@ mod tests {
         assert_eq!(max_utf8_title.len(), ABOUT_SUBJECT_TITLE_MAX_BYTES);
         let max_ascii = format!("About \"{max_ascii_title}\" (keeper://d/work/node/n1):\n\nHi");
         let max_utf8 = format!("About \"{max_utf8_title}\" (keeper://d/work/node/n1):\r\n\r\nHi");
-        assert_eq!(
-            parse_about_subject_line(&max_ascii).map(|p| p.raw_uri),
-            Some("keeper://d/work/node/n1")
-        );
-        assert_eq!(
-            parse_about_subject_line(&max_utf8).map(|p| p.raw_uri),
-            Some("keeper://d/work/node/n1")
-        );
-        assert_eq!(
-            parse_about_subject_line("About \"Title\" (keeper://d/work/node/n1):")
-                .map(|p| p.raw_uri),
-            Some("keeper://d/work/node/n1")
-        );
+        for good in [
+            max_ascii.as_str(),
+            max_utf8.as_str(),
+            "About \"Title\" (keeper://d/work/node/n1):",
+            "About \"\u{0628}\u{200c}\u{0647}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"👩\u{200d}🔬\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"☀\u{fe0f}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"👩\u{1f3fd}\u{200d}🔬\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"🏳\u{fe0f}\u{200d}🌈\" (keeper://d/work/node/n1):\n\nHi",
+        ] {
+            assert_eq!(
+                parse_about_subject_line(good).map(|p| p.raw_uri),
+                Some("keeper://d/work/node/n1"),
+                "must accept {good:?}"
+            );
+        }
 
         let over_scalars = format!(
             "About \"{}\" (keeper://d/work/node/n1):\n\nHi",
@@ -1582,12 +1633,37 @@ mod tests {
             "About \"Title\" (keeper://d/work/node/n1):\r\n\nHi",
             "About \"Title\" (keeper://d/work/node/n1):\n\r\nHi",
             "About \"Title\" (keeper://d/work/node/n1):\r\rHi",
+            // Conditional joiners / variation selectors after disallowed predecessors:
+            "About \"é\u{200d}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"é\u{200c}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"é\u{fe0f}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"é\u{fe0e}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"a\u{200d}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"a\u{fe0f}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"a\u{fe0e}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"a\u{fe00}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"a\u{fe0d}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"а\u{200d}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"α\u{200c}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"👩\u{200d}\u{200d}🔬\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"\u{200d}👩\" (keeper://d/work/node/n1):\n\nHi",
+            // Always-forbidden bidi, soft hyphen, and tag characters:
+            "About \"x\u{061c}y\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"x\u{200e}y\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"x\u{200f}y\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"x\u{202a}y\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"x\u{202e}y\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"x\u{2066}y\u{2069}\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"x\u{00ad}y\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"x\u{e0041}y\" (keeper://d/work/node/n1):\n\nHi",
             over_scalars.as_str(),
             over_bytes.as_str(),
         ] {
             assert_eq!(parse_about_subject_line(bad), None, "must reject {bad:?}");
         }
         assert!(!is_valid_subject_node_id("bad\u{fffd}id"));
+        assert!(!is_valid_subject_node_id("bad\u{200d}id"));
+        assert!(!is_valid_subject_node_id("bad\u{fe0f}id"));
     }
 
     /// Default `Drives::about_node` fails closed with `AboutDriveError::Unavailable`.

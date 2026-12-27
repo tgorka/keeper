@@ -40,7 +40,7 @@ import type { RiverFocus } from "../use-river";
 import { FileBar, type FrameFileControl } from "./file-bar";
 import { createFrameStore } from "./frame-store";
 import { openMade } from "./open-made";
-import type { FileDoor, OpenFileState, OpenLeaf } from "./use-open-file";
+import type { FileDoor, FileLeaveOptions, OpenFileState, OpenLeaf } from "./use-open-file";
 
 /** Where a shell brings no workspace of its own, as in a test. */
 const LazyFileWorkspace = lazy(() =>
@@ -60,6 +60,11 @@ const HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data
 const RIVER = "dark journey-file-river";
 
 const logFile = logFailure("journey.openFile");
+
+const isLeaveDialogTarget = (target: EventTarget | null): boolean =>
+  target instanceof Element &&
+  target.closest('[role="alertdialog"], [role="dialog"], [aria-modal="true"], dialog[open]') !==
+    null;
 
 export interface OpenFileProps {
   file: OpenFileState;
@@ -112,7 +117,13 @@ function Frame(props: OpenFileProps) {
    * The way pressed last, while the viewer is asked; `stays`: the file itself stays open. `not`: told when
    * nobody went that way.
    */
-  const way = useRef<{ go: () => void; stays: boolean; not?: () => void } | null>(null);
+  const way = useRef<{
+    go: () => void;
+    stays: boolean;
+    not?: () => void;
+    codeOnly: boolean;
+    onModalFocus?: (open: boolean) => void;
+  } | null>(null);
   const ask = useRef<(go: () => void) => void>((go) => go());
   const [asking, setAsking] = useState(false);
   const askingRef = useRef(false);
@@ -189,26 +200,51 @@ function Frame(props: OpenFileProps) {
     });
   });
   const leave = useCallback(
-    (go: () => void, not?: () => void, stays = false) => {
+    (go: () => void, not?: () => void, stays = false, options?: FileLeaveOptions) => {
+      const codeOnly = options?.codeOnlyLog === true;
+      const onModalFocus = options?.onModalFocus;
       const before = way.current;
-      way.current = { go, stays, not };
+      way.current = { go, stays, not, codeOnly, onModalFocus };
       if (before !== null) {
         before.not?.();
         return;
       }
+      let modalNotified = false;
+      const notifyModalOpen = () => {
+        if (modalNotified) return;
+        modalNotified = true;
+        (way.current?.onModalFocus ?? onModalFocus)?.(true);
+      };
+      if (store.said().leavePrompt === true) notifyModalOpen();
+      const offStore = store.subscribe(() => {
+        if (store.said().leavePrompt === true) notifyModalOpen();
+      });
+      const onFocusIn = (event: FocusEvent) => {
+        if (isLeaveDialogTarget(event.target)) notifyModalOpen();
+      };
+      document.addEventListener("focusin", onFocusIn, true);
       const late = setTimeout(() => setAsking(true), SHOW_ASKING_MS);
       store
         .mayLeave()
         .catch((error: unknown) => {
-          logFile(error);
+          if (codeOnly || way.current?.codeOnly === true) {
+            const err = new Error("file_leave_failed");
+            err.stack = undefined;
+            logFile(err);
+          } else {
+            logFile(error);
+          }
           latest.current.refuse("This file could not be left just now. Try again.");
           return false;
         })
         .then((may) => {
+          offStore();
+          document.removeEventListener("focusin", onFocusIn, true);
           clearTimeout(late);
           const taken = way.current;
           way.current = null;
           askingRef.current = false;
+          if (modalNotified) (taken?.onModalFocus ?? onModalFocus)?.(false);
           if (mounted.current) setAsking(false);
           if (!mounted.current || !may || taken === null) {
             taken?.not?.();
@@ -245,7 +281,7 @@ function Frame(props: OpenFileProps) {
       target instanceof Node && box.current?.contains(target) === true;
     return {
       leave,
-      ask: (go, stays) => leave(go, stays, true),
+      ask: (go, stays, options) => leave(go, stays, true, options),
       closeApproved: pass,
       editVersion: () => editVersionRef.current,
       penDown: () => down.current || store.said().busy === true,
@@ -271,11 +307,17 @@ function Frame(props: OpenFileProps) {
       const nextState = store.said().state?.words;
       if (nextState !== lastState) {
         lastState = nextState;
-        editVersionRef.current += 1;
+        // Only mark dirty transitions as intervening edits; Discard / Save settling to clean
+        // after leave approval must not invalidate the approved transition.
+        if (nextState === "Unsaved" || nextState === "Not saved") {
+          editVersionRef.current += 1;
+        }
       }
     });
   }, [store]);
+  const { onAskAboutFile, askHint, linuxAskShortcuts = false } = props;
   useEffect(() => {
+    if (onAskAboutFile === undefined || !linuxAskShortcuts) return;
     const release = (event: KeyboardEvent) => {
       if (event.code === "KeyA" || event.code === "AltLeft" || event.code === "AltRight") {
         askTakenRef.current = false;
@@ -290,7 +332,7 @@ function Frame(props: OpenFileProps) {
       window.removeEventListener("keyup", release, true);
       window.removeEventListener("blur", clear);
     };
-  }, []);
+  }, [onAskAboutFile, linuxAskShortcuts]);
 
   // ── The box ──
 
@@ -342,7 +384,6 @@ function Frame(props: OpenFileProps) {
     [file.face, onlyFull],
   );
   const bar = onStone || speaks;
-  const { onAskAboutFile, askHint, linuxAskShortcuts = false } = props;
   const frameControls = useMemo<readonly FrameFileControl[]>(() => {
     if (onAskAboutFile === undefined) return [];
     return [

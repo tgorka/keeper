@@ -861,24 +861,60 @@ const ABOUT_MAP_MAX_RAM_BYTES: usize = 256 * 1024;
 /// Maximum total projected bytes read across one cold `t3_about` map pass (4 MiB).
 const ABOUT_MAP_MAX_PROJECTED_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum projected UTF-8 byte length of `id` crossing the replica port in a
-/// `t3_about` scan batch (every valid ULID is 26 bytes; S3).
+/// `t3_about` scan batch (every valid ULID is 26 bytes).
 const ABOUT_MAX_PROJECTED_ID_BYTES: usize = 128;
 /// Maximum projected UTF-8 byte length of a `t3_about` JSON array crossing the
-/// replica port (8 KiB; S3).
+/// replica port (8 KiB).
 const ABOUT_MAX_PROJECTED_ARRAY_BYTES: usize = 8_192;
 /// Conservative per-row port framing overhead charged alongside JSON-encoded
-/// `id` and `t3_about` bytes so batch `LIMIT` never allows a page to overshoot
-/// 4 MiB (S3).
+/// `id_proj` and `t3_about` bytes so batch `LIMIT` never allows a page to
+/// overshoot 4 MiB.
 const ABOUT_ROW_OVERHEAD_BYTES: usize = 64;
 /// Worst-case JSON-encoded port bytes of a single row in `build_about_metadata_map`:
-/// `id` (`<= 128` bytes, worst-case 6x control escaping = 768) + `t3_about`
+/// `id_proj` (`<= 128` bytes, worst-case 6x control escaping = 768) + `t3_about`
 /// (`<= 8,192` bytes of valid SQLite JSON text, worst-case 2x quote/backslash
-/// escaping = 16,384) + framing overhead (`64`) = `17,216` bytes (S3).
+/// escaping = 16,384) + framing overhead (`64`) = `17,216` bytes.
 const ABOUT_MAX_PER_ROW_PROJECTED_BYTES: usize = ABOUT_MAX_PROJECTED_ID_BYTES * 6
     + ABOUT_MAX_PROJECTED_ARRAY_BYTES * 2
     + ABOUT_ROW_OVERHEAD_BYTES;
-/// Conservative per-heap-allocation overhead charged for retained RAM accounting (S3).
+/// Conservative per-heap-allocation overhead charged for retained RAM accounting.
 const ABOUT_ALLOC_OVERHEAD: usize = 16;
+/// Initial keyset page SQL for the lazy `t3_about` metadata scan over `kg_nodes`.
+/// Uses a distinct alias (`id_proj`) for the bounded projection and orders by
+/// physical `n.id ASC` so SQLite traverses the primary-key index directly with
+/// zero temporary B-tree sort.
+pub(crate) const ABOUT_MAP_FIRST_SQL: &str = "SELECT \
+     CASE WHEN length(CAST(n.id AS BLOB)) > 128 THEN '__cut__' ELSE n.id END AS id_proj, \
+     CASE \
+       WHEN n.kind != 'Resource' OR n.lifecycle != 'active' \
+            OR (n.merged_into_id IS NOT NULL AND n.merged_into_id != '') THEN NULL \
+       WHEN NOT json_valid(n.properties) THEN '__malformed__' \
+       WHEN json_type(n.properties, '$.\"okf:extra\".\"t3_about\"') IS NULL THEN NULL \
+       WHEN json_type(n.properties, '$.\"okf:extra\".\"t3_about\"') != 'array' THEN '__malformed__' \
+       WHEN length(CAST(json_extract(n.properties, '$.\"okf:extra\".\"t3_about\"') AS BLOB)) > 8192 THEN '__cut__' \
+       ELSE json_extract(n.properties, '$.\"okf:extra\".\"t3_about\"') \
+     END AS t3_about \
+     FROM kg_nodes AS n \
+     WHERE n.graph = ?1 \
+     ORDER BY n.id ASC \
+     LIMIT ?2";
+/// Cursor keyset page SQL for the lazy `t3_about` metadata scan over `kg_nodes`.
+/// Filters and orders by physical `n.id` while projecting bounded `id_proj`.
+pub(crate) const ABOUT_MAP_NEXT_SQL: &str = "SELECT \
+     CASE WHEN length(CAST(n.id AS BLOB)) > 128 THEN '__cut__' ELSE n.id END AS id_proj, \
+     CASE \
+       WHEN n.kind != 'Resource' OR n.lifecycle != 'active' \
+            OR (n.merged_into_id IS NOT NULL AND n.merged_into_id != '') THEN NULL \
+       WHEN NOT json_valid(n.properties) THEN '__malformed__' \
+       WHEN json_type(n.properties, '$.\"okf:extra\".\"t3_about\"') IS NULL THEN NULL \
+       WHEN json_type(n.properties, '$.\"okf:extra\".\"t3_about\"') != 'array' THEN '__malformed__' \
+       WHEN length(CAST(json_extract(n.properties, '$.\"okf:extra\".\"t3_about\"') AS BLOB)) > 8192 THEN '__cut__' \
+       ELSE json_extract(n.properties, '$.\"okf:extra\".\"t3_about\"') \
+     END AS t3_about \
+     FROM kg_nodes AS n \
+     WHERE n.graph = ?1 AND n.id > ?2 \
+     ORDER BY n.id ASC \
+     LIMIT ?3";
 /// Minimum cooldown between `t3_about` map rebuilds for the same source during
 /// churn (5 seconds): during cooldown return verified edges/live with `partial = true`,
 /// never stale metadata.
@@ -1837,37 +1873,6 @@ impl HqDrives {
         source: &Source,
         cancelled: &AtomicBool,
     ) -> Result<(HashMap<String, Vec<String>>, bool), AboutDriveError> {
-        const FIRST_SQL: &str = "SELECT \
-             CASE WHEN length(CAST(id AS BLOB)) > 128 THEN '__cut__' ELSE id END AS id, \
-             CASE \
-               WHEN kind != 'Resource' OR lifecycle != 'active' \
-                    OR (merged_into_id IS NOT NULL AND merged_into_id != '') THEN NULL \
-               WHEN NOT json_valid(properties) THEN '__malformed__' \
-               WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') IS NULL THEN NULL \
-               WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') != 'array' THEN '__malformed__' \
-               WHEN length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_about\"') AS BLOB)) > 8192 THEN '__cut__' \
-               ELSE json_extract(properties, '$.\"okf:extra\".\"t3_about\"') \
-             END AS t3_about \
-             FROM kg_nodes \
-             WHERE graph = ?1 \
-             ORDER BY id ASC \
-             LIMIT ?2";
-        const NEXT_SQL: &str = "SELECT \
-             CASE WHEN length(CAST(id AS BLOB)) > 128 THEN '__cut__' ELSE id END AS id, \
-             CASE \
-               WHEN kind != 'Resource' OR lifecycle != 'active' \
-                    OR (merged_into_id IS NOT NULL AND merged_into_id != '') THEN NULL \
-               WHEN NOT json_valid(properties) THEN '__malformed__' \
-               WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') IS NULL THEN NULL \
-               WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') != 'array' THEN '__malformed__' \
-               WHEN length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_about\"') AS BLOB)) > 8192 THEN '__cut__' \
-               ELSE json_extract(properties, '$.\"okf:extra\".\"t3_about\"') \
-             END AS t3_about \
-             FROM kg_nodes \
-             WHERE graph = ?1 AND id > ?2 \
-             ORDER BY id ASC \
-             LIMIT ?3";
-
         let mut by_uri: HashMap<String, Vec<String>> = HashMap::new();
         let mut cursor: Option<String> = None;
         let mut visited_rows: usize = 0;
@@ -1883,7 +1888,7 @@ impl HqDrives {
             }
             // Dynamically cap each SQL batch LIMIT BEFORE crossing the replica
             // port so even a full worst-case page cannot push total projected
-            // port bytes past `ABOUT_MAP_MAX_PROJECTED_BYTES` (4 MiB; S3).
+            // port bytes past `ABOUT_MAP_MAX_PROJECTED_BYTES` (4 MiB).
             let remaining_bytes = ABOUT_MAP_MAX_PROJECTED_BYTES
                 .saturating_sub(projected_bytes)
                 .saturating_sub(2);
@@ -1900,11 +1905,12 @@ impl HqDrives {
                 .min(max_rows_by_bytes);
             projected_bytes = projected_bytes.saturating_add(2);
             let rows = match &cursor {
-                None => source
-                    .replica
-                    .query(FIRST_SQL, &[json!(&source.database), json!(limit)]),
+                None => source.replica.query(
+                    ABOUT_MAP_FIRST_SQL,
+                    &[json!(&source.database), json!(limit)],
+                ),
                 Some(last_id) => source.replica.query(
-                    NEXT_SQL,
+                    ABOUT_MAP_NEXT_SQL,
                     &[json!(&source.database), json!(last_id), json!(limit)],
                 ),
             };
@@ -1942,7 +1948,7 @@ impl HqDrives {
                 }
                 visited_rows += 1;
 
-                let row_id = row_text(&row, "id");
+                let row_id = row_text(&row, "id_proj");
                 if row_id.is_empty() || row_id == ABOUT_SENTINEL_CUT {
                     map_partial = true;
                     break 'scan;
@@ -2034,7 +2040,7 @@ impl HqDrives {
                         uri_owned.shrink_to_fit();
                         let uri_heap = about_string_heap_bytes(&uri_owned);
                         // Exact capacity 1 avoids 4x Vec over-allocation on
-                        // 1-element URI buckets (S3).
+                        // 1-element URI buckets.
                         let mut bucket = Vec::with_capacity(1);
                         let bucket_heap = about_vec_heap_bytes(bucket.capacity());
                         let next_table = about_predicted_hashmap_table_bytes::<String, Vec<String>>(
@@ -2421,8 +2427,8 @@ impl Drives for HqDrives {
         let mut partial = edges_partial || about_partial;
 
         // 4. Batched re-verification & merge: independently verifies current
-        //    `t3_about` membership AND active incoming `okf:links_to` edge (S4)
-        //    using strictly bounded SQL field projections (S3).
+        //    `t3_about` membership AND active incoming `okf:links_to` edge
+        //    using strictly bounded SQL field projections.
         let candidates = verify_about_candidates(
             &open_domain,
             &target.node_id,
@@ -3281,7 +3287,7 @@ fn about_vec_heap_bytes(cap: usize) -> usize {
 
 /// Conservative retained byte cost of a `HashMap<K, V>` table for `cap` entries
 /// (hashbrown SwissTable: power-of-two bucket count at 7/8 load factor, entry
-/// slots, control bytes, alignment padding, and allocator header; S3).
+/// slots, control bytes, alignment padding, and allocator header).
 fn about_hashmap_table_bytes<K, V>(cap: usize) -> usize {
     if cap == 0 {
         return 0;
@@ -3314,7 +3320,7 @@ fn about_predicted_hashmap_table_bytes<K, V>(next_len: usize, cur_cap: usize) ->
 
 /// Conservative retained allocation footprint of the lazy `t3_about` map
 /// (`HashMap<String, Vec<String>>`), accounting for table buckets, key/value
-/// `String` capacities, `Vec` spare capacities, and per-allocation overhead (S3).
+/// `String` capacities, `Vec` spare capacities, and per-allocation overhead.
 #[cfg(test)]
 fn about_map_retained_bytes(by_uri: &HashMap<String, Vec<String>>) -> usize {
     let mut total = std::mem::size_of::<HashMap<String, Vec<String>>>().saturating_add(
@@ -3389,7 +3395,7 @@ struct OpenDomain {
     held_mounts: Vec<(String, PathBuf)>,
 }
 
-/// Per-domain eligibility status for explicit subject resolution (S1).
+/// Per-domain eligibility status for explicit subject resolution.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SubjectDomainStatus {
     /// Uniquely held, non-incomplete, manifest opened; index into `domains`.
@@ -3949,7 +3955,7 @@ fn collect_uri_candidates(
 }
 
 /// Whether `s` begins with `files:` (trimmed, ASCII case-insensitive),
-/// detecting evidence of a file locator independently of `$locator.kind` (B5).
+/// detecting evidence of a file locator independently of `$locator.kind`.
 fn starts_with_file_prefix(s: &str) -> bool {
     let trimmed = s.trim();
     trimmed.len() >= file_ref::PREFIX.len()
@@ -3959,7 +3965,7 @@ fn starts_with_file_prefix(s: &str) -> bool {
 
 /// Detect ANY evidence of a `files:` locator anywhere inside `$locator`
 /// (whether in `locator`, `value`, `uri`, nested arrays/objects, or a bare
-/// string), independently of `"kind"` (Story 3.4, B5).
+/// string), independently of `"kind"` (Story 3.4).
 fn value_has_file_locator_evidence(v: &Value) -> bool {
     match v {
         Value::String(s) => starts_with_file_prefix(s),
@@ -4008,7 +4014,7 @@ fn classify_entry_locator(
         let has_file_evidence = value_has_file_locator_evidence(loc_val);
         // Require non-empty string `kind` and non-empty string `locator` on
         // EVERY `$locator` envelope so missing, null, or malformed metadata
-        // can NEVER widen scope to graph-only (B5).
+        // can NEVER widen scope to graph-only.
         let Some(loc_kind) = loc_obj
             .get("kind")
             .and_then(Value::as_str)
@@ -4060,7 +4066,7 @@ fn classify_entry_locator(
 }
 
 /// Strictly bounded SQL projection of `kg_nodes` verification fields (NEVER
-/// selects raw `properties` across the replica port; Story 3.4, S3).
+/// selects raw `properties` across the replica port; Story 3.4).
 const BOUNDED_NODE_VERIFY_COLS: &str = "\
     id, \
     CASE WHEN length(CAST(kind AS BLOB)) > 64 THEN '__cut__' ELSE kind END AS kind, \
@@ -4118,7 +4124,7 @@ fn row_flag(row: &Map<String, Value>, key: &str) -> bool {
 /// Reconstruct the minimal bounded properties map (`okf:directory`,
 /// `okf:profile_version`, `$locator`) from a bounded SQL projection row so
 /// [`classify_entry_locator`] runs identically without pulling unbounded
-/// `properties` blobs across the replica port (B5 + S3).
+/// `properties` blobs across the replica port.
 fn reconstruct_bounded_locator_props(row: &Map<String, Value>) -> Option<Map<String, Value>> {
     if !row_flag(row, "props_valid") {
         return None;
@@ -4321,7 +4327,7 @@ fn verify_about_target_inner(
                 target_saved,
             })
         }
-        // Broken file/folder binding: NEVER downgrade to graph-only (B5).
+        // Broken file/folder binding: NEVER downgrade to graph-only.
         (EntryLocatorBinding::Valid { .. }, None)
         | (EntryLocatorBinding::None, Some(_))
         | (EntryLocatorBinding::Broken, _) => Err(TargetVerifyError::AbsentOrInvalid),
@@ -4397,7 +4403,7 @@ fn verify_about_candidates(
 ) -> Result<Vec<AboutDriveCandidate>, AboutDriveError> {
     // Collect unique candidate IDs from both sources without trusting the
     // earlier relation enum; each candidate's current `t3_about` membership and
-    // active incoming `okf:links_to` edge are verified independently below (S4).
+    // active incoming `okf:links_to` edge are verified independently below.
     let mut candidate_set: BTreeMap<&str, bool> = BTreeMap::new();
     for id in edge_ids {
         if id != target_node_id {
@@ -4416,7 +4422,7 @@ fn verify_about_candidates(
     let ordered_ids: Vec<&str> = candidate_set.keys().copied().collect();
 
     // Batch-fetch ONLY strictly bounded verification fields + exact `t3_about`
-    // membership status (NEVER `SELECT ... properties`; S3 & S4).
+    // membership status (NEVER `SELECT ... properties`).
     let candidate_sql = format!(
         "SELECT {BOUNDED_NODE_VERIFY_COLS}, \
          CASE \
@@ -4468,7 +4474,7 @@ fn verify_about_candidates(
     }
 
     // Batch-verify active same-graph directed incoming `okf:links_to` edges
-    // (`e.from_id = candidate.id AND e.to_id = target_node_id`; S4).
+    // (`e.from_id = candidate.id AND e.to_id = target_node_id`).
     let mut verified_edge_from_ids: HashSet<String> = HashSet::with_capacity(ordered_ids.len());
     for chunk in ordered_ids.chunks(ABOUT_SQL_BATCH_SIZE) {
         if cancelled.load(Ordering::Acquire) {
@@ -4573,7 +4579,7 @@ fn verify_about_candidates(
         }
         let has_edge = verified_edge_from_ids.contains(*id);
         // Derive relation STRICTLY from currently verified facts; discard
-        // unproven/stale candidates (S4).
+        // unproven/stale candidates.
         let relation = match (has_about, has_edge) {
             (true, _) => AboutDriveRelation::About,
             (false, true) => AboutDriveRelation::LinksHere,
@@ -4921,7 +4927,7 @@ fn resolve_note_request(
 /// Resolve one bounded explicit subject operand against EXACTLY ONE held
 /// server/domain using the SAME active-target verifier as `Drives::about_node`
 /// (supporting files, notes, directories/collections, and genuine graph-only
-/// nodes; Story 3.4, S1).
+/// nodes; Story 3.4).
 fn resolve_subject_request(
     domains: &[OpenDomain],
     subject_states: &HashMap<String, SubjectDomainStatus>,

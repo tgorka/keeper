@@ -3096,6 +3096,26 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
             expected("work", "p-9", "keeper://d/work/node/p-9"),
         ),
         (
+            "About \"\u{0628}\u{200c}\u{0647}\" (keeper://d/work/node/ar-1):\n\nHi",
+            expected("work", "ar-1", "keeper://d/work/node/ar-1"),
+        ),
+        (
+            "About \"👩\u{200d}🔬\" (keeper://d/work/node/em-1):\n\nHi",
+            expected("work", "em-1", "keeper://d/work/node/em-1"),
+        ),
+        (
+            "About \"☀\u{fe0f}\" (keeper://d/work/node/em-2):\n\nHi",
+            expected("work", "em-2", "keeper://d/work/node/em-2"),
+        ),
+        (
+            "About \"👩\u{1f3fd}\u{200d}🔬\" (keeper://d/work/node/em-3):\n\nHi",
+            expected("work", "em-3", "keeper://d/work/node/em-3"),
+        ),
+        (
+            "About \"🏳\u{fe0f}\u{200d}🌈\" (keeper://d/work/node/em-4):\n\nHi",
+            expected("work", "em-4", "keeper://d/work/node/em-4"),
+        ),
+        (
             "About \"Completely different spoofed title\" (keeper://d/work/node/01JSPOOF):\n\nHi",
             expected("work", "01JSPOOF", "keeper://d/work/node/01JSPOOF"),
         ),
@@ -3118,9 +3138,37 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
             Some(want.clone()),
             "positive vector failed: {input:?}"
         );
+        let snap_facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [synthetic_user_item(0, THREAD_ID, "web", input, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("positive snapshot decode");
+        assert_eq!(
+            snap_facts.explicit_subjects,
+            vec![want.clone()],
+            "snapshot must accept positive vector: {input:?}"
+        );
+        let http_tx = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({
+                "threadId": THREAD_ID,
+                "title": "Pos corpus",
+                "items": [synthetic_user_item(0, THREAD_ID, "web", input, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("positive http decode");
+        assert_eq!(
+            http_tx.messages[0].about_subject,
+            Some(want.clone()),
+            "HTTP decoder must accept positive vector: {input:?}"
+        );
     }
 
-    // Negative vectors (shared corpus with TypeScript `subject.ts`, S5).
+    // Negative vectors (shared corpus with TypeScript `subject.ts`).
     let over_uri = format!(
         "About \"Over URI\" (keeper://d/work/node/{}):\n\nHi",
         "a".repeat(1024)
@@ -3134,11 +3182,11 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
         "🌊".repeat(121)
     );
     let negatives = [
-        // Empty or whitespace-only titles (S5 parity with TS `subject.ts`).
+        // Empty or whitespace-only titles (parity with TS `subject.ts`).
         "About \"\" (keeper://d/work/node/empty-title):\n\nHi",
         "About \"   \" (keeper://d/work/node/blank-title):\n\nHi",
         "About \"\t\" (keeper://d/work/node/tab-title):\n\nHi",
-        // Single trailing line endings / lone CR / mixed line endings (S5).
+        // Single trailing line endings / lone CR / mixed line endings.
         "About \"Single trailing LF\" (keeper://d/harbor/node/n1):\n",
         "About \"Single trailing CRLF\" (keeper://d/harbor/node/n2):\r\n",
         "About \"Single trailing CR\" (keeper://d/harbor/node/n3):\r",
@@ -3178,7 +3226,23 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
         "About \"a\u{0085}b\" (keeper://d/work/node/n1):\n\nHi",
         "About \"a\u{2800}b\" (keeper://d/work/node/n1):\n\nHi",
         "About \"a\u{e0041}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"é\u{200d}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"é\u{200c}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"é\u{fe0f}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"é\u{fe0e}\" (keeper://d/work/node/n1):\n\nHi",
         "About \"a\u{200d}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{fe0f}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{fe0e}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{fe00}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{fe0d}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"а\u{200d}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"α\u{200c}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"👩\u{200d}\u{200d}🔬\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{061c}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{200e}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{200f}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{202a}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{00ad}y\" (keeper://d/work/node/n1):\n\nHi",
         "About \"\u{200d}b\" (keeper://d/work/node/n1):\n\nHi",
         // Wrong link kind or scheme.
         "About \"Path\" (keeper://d/work/path/docs/a.md):\n\nHi",
@@ -3680,7 +3744,7 @@ fn story_3_4_http_transcript_decoder_subject_and_provenance() {
         );
     }
 
-    // `Message` Debug redacts text, attachments, id, title, and URI canaries (S7).
+    // `Message` Debug redacts text, attachments, id, title, and URI canaries.
     let mut canary_entry = user_entry(
         0,
         "web",
@@ -3713,7 +3777,7 @@ fn story_3_4_http_transcript_decoder_subject_and_provenance() {
     }
     assert!(printed.contains("has_about_subject: true"), "{printed}");
 
-    // Story 3.4 (S5): Wrapper identity & provenance matrix across BOTH snapshot
+    // Story 3.4: Wrapper identity & provenance matrix across BOTH snapshot
     // and HTTP transcript decoders:
     // - Envelope threadId absent/null/empty/malformed/mismatched -> Protocol error
     // - Entry-level `threadId` absent (T3 0.1.17) or matching -> accepted;

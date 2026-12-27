@@ -682,6 +682,7 @@ interface CoordinatorRunner {
   dirty: boolean;
   fetchRev: number;
   satisfiedRev: number;
+  enrichedRev: number;
   partialNow: boolean;
   lastFetchAtMs: number;
   enriched: CompanionNeighboursVm | null;
@@ -786,15 +787,22 @@ function activeStoneOwnerFor(runner: CoordinatorRunner): OwnerRecord | null {
 function deliverToStone(runner: CoordinatorRunner, state: StoneStateSnapshot | null): void {
   const stone = activeStoneOwnerFor(runner);
   if (stone === null) return;
-  if (state === null || state.enriched === null) {
+  const verifiedEnriched =
+    state !== null &&
+    state.enriched !== null &&
+    runner.enriched === state.enriched &&
+    runner.enrichedRev === runner.fetchRev
+      ? state.enriched
+      : null;
+  if (verifiedEnriched === null) {
     clearPendingPulls();
   } else {
     setPendingPulls(
       { environmentId: runner.environmentId, threadId: runner.threadId },
-      state.enriched.pulls,
+      verifiedEnriched.pulls,
     );
   }
-  stone.setStoneState?.(state);
+  stone.setStoneState?.(state === null ? null : { ...state, enriched: verifiedEnriched });
 }
 
 function ensureStoneSideEffects(runner: CoordinatorRunner): void {
@@ -848,6 +856,7 @@ function createManagedRunner(owner: OwnerRecord): {
     dirty: false,
     fetchRev: 1,
     satisfiedRev: 0,
+    enrichedRev: 0,
     partialNow: false,
     lastFetchAtMs: 0,
     enriched: null,
@@ -902,6 +911,7 @@ function createManagedRunner(owner: OwnerRecord): {
     if (invalidateDisplayed) {
       runner.partialNow = false;
       runner.enriched = null;
+      runner.enrichedRev = 0;
       deliverToStone(runner, null);
     }
     if (runner.inFlight || runner.busyTimer !== null) {
@@ -982,6 +992,7 @@ function createManagedRunner(owner: OwnerRecord): {
         runner.satisfiedRev = capturedRev;
         runner.partialNow = answer.partial;
         runner.enriched = answer;
+        runner.enrichedRev = capturedRev;
         clearRunnerDeadlines(runner);
 
         if (isCurrent) {
@@ -1007,6 +1018,7 @@ function createManagedRunner(owner: OwnerRecord): {
           runner.dirty = false;
           runner.partialNow = false;
           runner.enriched = null;
+          runner.enrichedRev = 0;
           runner.satisfiedRev = runner.fetchRev;
           if (isHandoff) {
             clearHandoff();
@@ -1051,23 +1063,30 @@ function createManagedRunner(owner: OwnerRecord): {
           return;
         }
         logCodeOnly("places.conversation.neighbours", raw);
+        // Never retain older enrichment or pull requests after a refresh failure.
+        runner.enriched = null;
+        runner.enrichedRev = 0;
+        runner.partialNow = true;
         if (capturedRev !== runner.fetchRev || runner.dirty) {
           runner.dirty = true;
           if (isCurrent) {
+            deliverToStone(runner, {
+              of: runner.identity,
+              env: runner.env,
+              enriched: null,
+              partial: true,
+            });
             armCoalesce();
           } else if (runner.coalesceDeadlineMs === null && runner.busyDeadlineMs === null) {
             runner.coalesceDeadlineMs = Date.now() + NEIGHBOURS_COALESCE_MS;
           }
           return;
         }
-        runner.satisfiedRev = capturedRev;
-        runner.partialNow = true;
         if (isCurrent) {
-          const stone = activeStoneOwnerFor(runner);
-          stone?.setStoneState?.({
+          deliverToStone(runner, {
             of: runner.identity,
             env: runner.env,
-            enriched: runner.enriched,
+            enriched: null,
             partial: true,
           });
         }
@@ -1181,16 +1200,14 @@ function reconcileCoordinator(departingSurface?: ObserverSurface): void {
     ensureStoneSideEffects(currentRunner);
     const changed = freshnessMoved(currentRunner.lastFreshness, owner.freshness);
     currentRunner.lastFreshness = owner.freshness;
+    const hasCurrentEnriched =
+      currentRunner.enriched !== null && currentRunner.enrichedRev === currentRunner.fetchRev;
     const upToDate = !changed && !hasOutstandingRefresh(currentRunner);
-    if (
-      owner.surface === "stone" &&
-      upToDate &&
-      (currentRunner.enriched !== null || currentRunner.partialNow)
-    ) {
+    if (owner.surface === "stone" && upToDate && (hasCurrentEnriched || currentRunner.partialNow)) {
       deliverToStone(currentRunner, {
         of: currentRunner.identity,
         env: currentRunner.env,
-        enriched: currentRunner.enriched,
+        enriched: hasCurrentEnriched ? currentRunner.enriched : null,
         partial: currentRunner.partialNow,
       });
     }
@@ -1223,18 +1240,28 @@ function reconcileCoordinator(departingSurface?: ObserverSurface): void {
     ensureStoneSideEffects(adopted);
     const changed = freshnessMoved(adopted.lastFreshness, owner.freshness);
     adopted.lastFreshness = owner.freshness;
+    const hasCurrentEnriched =
+      adopted.enriched !== null && adopted.enrichedRev === adopted.fetchRev;
     const upToDate = !changed && !hasOutstandingRefresh(adopted);
     if (owner.surface === "stone") {
-      if (upToDate && (adopted.enriched !== null || adopted.partialNow)) {
+      if (upToDate && (hasCurrentEnriched || adopted.partialNow)) {
         deliverToStone(adopted, {
           of: adopted.identity,
           env: adopted.env,
-          enriched: adopted.enriched,
+          enriched: hasCurrentEnriched ? adopted.enriched : null,
           partial: adopted.partialNow,
         });
       } else {
-        // Pending refresh debt or superseded state: never reinstall obsolete PRs before fresh read lands.
+        // Pending refresh debt or failed/superseded state: never reinstall obsolete PRs before fresh read lands.
         clearPendingPulls();
+        if (adopted.partialNow) {
+          owner.setStoneState?.({
+            of: adopted.identity,
+            env: adopted.env,
+            enriched: null,
+            partial: true,
+          });
+        }
       }
     }
     adopted.resumePending(changed);

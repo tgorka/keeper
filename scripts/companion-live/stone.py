@@ -11,6 +11,7 @@ import re
 import select
 import signal
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -388,14 +389,18 @@ TIDE_ENTRY = node_id(5004)
 ALT_TIDE_ENTRY = node_id(5005)
 ALT_TIDE_NODE = node_id(22)
 ALT_TIDE_TITLE = "Alt harbor tide notes"
-SAVED_CHAT_ENTRY = node_id(5006)
-SAVED_CHAT_NODE = node_id(5007)
+ALT_ROOT_NODE = node_id(23)
 LINKED_OTHERS_SWITCH = "Show conversations of my other machines"
+ABOUT_POLL_INTERVAL_S = 0.30
 
 
 class _LoopbackSpy:
-    """Loopback TCP forwarder in front of a linked synthetic T3 server that counts
-    any remote `/transcript` HTTP requests while passing HTTP and WebSocket frames."""
+    """Loopback TCP forwarder in front of a linked synthetic T3 server that buffers
+    HTTP/1.x request headers across TCP chunk boundaries until `\\r\\n\\r\\n` before
+    matching request lines, counting any remote `/transcript` HTTP requests while
+    forwarding HTTP and WebSocket frames."""
+
+    _REQ_LINE = re.compile(rb"^(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(\S+)\s+HTTP/1\.[01]$")
 
     def __init__(self, target_port):
         self.target_port = target_port
@@ -413,6 +418,48 @@ class _LoopbackSpy:
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
 
+    def reset(self):
+        with self._lock:
+            self.transcript_calls = 0
+            self.requests.clear()
+
+    def self_check(self):
+        """Synthetic split-request control: prove a `/transcript` request line split
+        across multiple TCP chunks is deterministically detected, then reset baseline."""
+        with self._lock:
+            before = self.transcript_calls
+        probe = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            parts = [
+                b"GET /api/orchestration/",
+                b"threads/synthetic-split-probe/",
+                b"transcript",
+                b" HTTP/1.1\r\n",
+                b"Host: 127.0.0.1\r\n",
+                b"Connection: close\r\n",
+                b"\r\n",
+            ]
+            for part in parts:
+                probe.sendall(part)
+                time.sleep(0.01)
+            probe.settimeout(2)
+            try:
+                probe.recv(4096)
+            except OSError:
+                pass
+        finally:
+            probe.close()
+
+        def observed():
+            with self._lock:
+                return self.transcript_calls == before + 1 and any(
+                    "/threads/synthetic-split-probe/transcript" in path for path in self.requests
+                )
+
+        wait("loopback spy detects split /transcript HTTP control request", observed, 5, 0.05)
+        self.reset()
+        same(self.transcript_calls, 0, "loopback spy baseline reset after self-check")
+
     def _accept_loop(self):
         while not self._stop.is_set():
             try:
@@ -423,16 +470,11 @@ class _LoopbackSpy:
                 break
             threading.Thread(target=self._bridge, args=(client,), daemon=True).start()
 
-    def _inspect_client_bytes(self, data):
-        for match in re.finditer(rb"(?:GET|POST|PUT|DELETE|PATCH|HEAD)\s+(\S+)\s+HTTP/1\.", data):
-            path = match.group(1).decode("latin1", errors="replace")
-            with self._lock:
-                self.requests.append(path)
-                if "/transcript" in path:
-                    self.transcript_calls += 1
-
     def _bridge(self, client):
         upstream = None
+        buf = bytearray()
+        upgraded = False
+        skip_body = 0
         try:
             upstream = socket.create_connection(("127.0.0.1", self.target_port), timeout=5)
             sockets = [client, upstream]
@@ -445,7 +487,45 @@ class _LoopbackSpy:
                     if not chunk:
                         return
                     if sock is client:
-                        self._inspect_client_bytes(chunk)
+                        if not upgraded:
+                            buf.extend(chunk)
+                            while True:
+                                if skip_body > 0:
+                                    if len(buf) < skip_body:
+                                        skip_body -= len(buf)
+                                        buf.clear()
+                                        break
+                                    del buf[:skip_body]
+                                    skip_body = 0
+                                end = buf.find(b"\r\n\r\n")
+                                if end < 0:
+                                    break
+                                head = bytes(buf[:end])
+                                del buf[: end + 4]
+                                lines = head.split(b"\r\n")
+                                if not lines:
+                                    continue
+                                match = self._REQ_LINE.match(lines[0])
+                                if match is not None:
+                                    path = match.group(1).decode("latin1", errors="replace")
+                                    with self._lock:
+                                        self.requests.append(path)
+                                        if "/transcript" in path:
+                                            self.transcript_calls += 1
+                                content_len = 0
+                                for hdr in lines[1:]:
+                                    low = hdr.lower()
+                                    if low.startswith(b"upgrade:") and b"websocket" in low:
+                                        upgraded = True
+                                    elif low.startswith(b"content-length:"):
+                                        try:
+                                            content_len = max(0, int(hdr.split(b":", 1)[1].strip()))
+                                        except ValueError:
+                                            content_len = 0
+                                if upgraded:
+                                    buf.clear()
+                                    break
+                                skip_body = content_len
                         upstream.sendall(chunk)
                     else:
                         client.sendall(chunk)
@@ -465,32 +545,6 @@ class _LoopbackSpy:
             self._server.close()
         except OSError:
             pass
-
-
-def _parse_frontmatter(markdown_text):
-    """Minimal stdlib YAML frontmatter parser for consented keeper Chat Logs."""
-    lines = markdown_text.replace("\r\n", "\n").splitlines()
-    if not lines or lines[0].strip() != "---":
-        return {}
-    meta = {}
-    for line in lines[1:]:
-        if line.strip() == "---":
-            break
-        if ":" not in line or line.startswith(" "):
-            continue
-        key, raw_val = line.split(":", 1)
-        key = key.strip()
-        val = raw_val.strip()
-        if not val:
-            continue
-        if val[0] in ('"', "[", "{") or val in ("true", "false", "null") or val.lstrip("-").isdigit():
-            try:
-                meta[key] = json.loads(val)
-                continue
-            except ValueError:
-                pass
-        meta[key] = val.strip("'\"")
-    return meta
 
 
 def _file_entry_row(entry_id, drive_name, parent_id, name, kind, content_bytes=None, media_type=None):
@@ -536,6 +590,9 @@ class AboutStone(Stone):
         self._http = build_opener(ProxyHandler({}))
         self.spy = None
         self.far = None
+        self._last_about_at = 0.0
+        self._next_entry_num = 6000
+        self._manifest_entries = {}
 
     def end(self):
         if self.spy is not None:
@@ -547,6 +604,9 @@ class AboutStone(Stone):
         data = self.home / "data/dev.tgorka.keeper"
         name = f"127.0.0.1_9-{hashlib.sha256(HARBOR_SERVER.encode()).hexdigest()[:32]}"
         return data / "hq/servers" / name / DRIVE / f"{ACTOR}.sqlite"
+
+    def _queue_path(self):
+        return self._replica_path().with_name(f"{ACTOR}.graph-queue")
 
     def _seed_rows(self, rows):
         assert self.seed, "the whole keeper's scenarios need --seed"
@@ -574,6 +634,10 @@ class AboutStone(Stone):
         at = {"created_event_id": "e", "updated_event_id": "e", "lifecycle": "active", "revision": "1"}
         rows = []
         for table, values in drive_rows():
+            if table == "kg_nodes" and values["id"] == node_id(1):
+                props = json.loads(values["properties"])
+                props["okf:directory"] = f"files:{DRIVE}/{FILES_ROOT}"
+                values = values | {"properties": json.dumps(props)}
             if table == "kg_nodes" and values["id"] == TIDE_NODE:
                 values = values | {
                     "description": TIDE_CANARY,
@@ -582,6 +646,12 @@ class AboutStone(Stone):
                     ),
                 }
             rows.append([table, values])
+
+        self._manifest_entries = {
+            ("files", ""): FILES_ROOT,
+            ("files", "60-sessions"): SESSIONS_DIR,
+            ("alt", ""): ALT_ROOT,
+        }
 
         rows.extend(
             [
@@ -621,7 +691,31 @@ class AboutStone(Stone):
                 _file_entry_row(ALT_TIDE_ENTRY, "alt", ALT_ROOT, "alt-tide.md", "file", alt_bytes, "text/markdown"),
                 [
                     "kg_file_refs",
+                    {"entry_id": FILES_ROOT, "graph": DRIVE, "node_id": node_id(1), "node_kind": "Collection"},
+                ],
+                [
+                    "kg_file_refs",
                     {"entry_id": TIDE_ENTRY, "graph": DRIVE, "node_id": TIDE_NODE, "node_kind": "Resource"},
+                ],
+                [
+                    "kg_nodes",
+                    {
+                        "graph": DRIVE,
+                        "id": ALT_ROOT_NODE,
+                        "kind": "Collection",
+                        "title": "Alt Harbor",
+                        "description": None,
+                        "description_source_id": None,
+                        "properties": json.dumps({"okf:directory": f"files:{DRIVE}/{ALT_ROOT}"}),
+                        "merged_into_id": None,
+                        "lifecycle_revision": "1",
+                    }
+                    | who
+                    | at,
+                ],
+                [
+                    "kg_file_refs",
+                    {"entry_id": ALT_ROOT, "graph": DRIVE, "node_id": ALT_ROOT_NODE, "node_kind": "Collection"},
                 ],
                 [
                     "kg_nodes",
@@ -646,7 +740,7 @@ class AboutStone(Stone):
                     {
                         "graph": DRIVE,
                         "id": node_id(9901),
-                        "from_id": node_id(20),
+                        "from_id": ALT_ROOT_NODE,
                         "to_id": ALT_TIDE_NODE,
                         "type": "contains",
                         "properties": "{}",
@@ -664,18 +758,62 @@ class AboutStone(Stone):
 
     def bind_drives(self):
         self.call("files_set_folder", domain=DRIVE, drive="files", folder=str(self.drive_folder))
+        self.call("files_set_roles", domain=DRIVE, drive="files", roles={"sessions": "60-sessions"})
         self.call("files_pin", domain=DRIVE, drive="files", path="60-sessions")
         self.call("files_set_folder", domain=DRIVE, drive="alt", folder=str(self.alt_folder))
+
+    def call_raw(self, command, **arguments):
+        said = self.own(
+            f"window.__TAURI_INTERNALS__.invoke({json.dumps(command)}, {json.dumps(arguments)})"
+            ".then((value) => ({ value: value ?? null }), (error) => ({ error }))"
+        )
+        assert said is not None, f"{command}: keeper's page did not answer"
+        return said
+
+    @staticmethod
+    def _is_busy_error(error):
+        if isinstance(error, dict):
+            return error.get("code") == "REFUSED" and error.get("reason") == "neighbours_busy"
+        return False
 
     def active_threads(self):
         return self.call("core_call", operation="companion.threads", input={"shelf": "active"}) or {}
 
-    def about_node_query(self, target_id=TIDE_NODE, domain=DRIVE, server=HARBOR_SERVER):
-        return self.call(
+    def about_node_raw(self, target_id=TIDE_NODE, domain=DRIVE, server=HARBOR_SERVER):
+        return self.call_raw(
             "core_call",
             operation="companion.about_node",
             input={"server": server, "domain": domain, "nodeId": target_id},
         )
+
+    def about_node_query(self, target_id=TIDE_NODE, domain=DRIVE, server=HARBOR_SERVER):
+        elapsed = time.monotonic() - self._last_about_at
+        if elapsed < ABOUT_POLL_INTERVAL_S:
+            time.sleep(ABOUT_POLL_INTERVAL_S - elapsed)
+        self._last_about_at = time.monotonic()
+        said = self.about_node_raw(target_id=target_id, domain=domain, server=server)
+        assert "error" not in said, f"companion.about_node: {said['error']!r}"
+        return said["value"]
+
+    def wait_about_node(self, what, predicate, target_id=TIDE_NODE, within=30):
+        """Poll `companion.about_node` spaced past the 250 ms cooldown, tolerating ONLY
+        the documented `REFUSED / neighbours_busy` refusal while propagating all others."""
+        def step():
+            elapsed = time.monotonic() - self._last_about_at
+            if elapsed < ABOUT_POLL_INTERVAL_S:
+                time.sleep(ABOUT_POLL_INTERVAL_S - elapsed)
+            self._last_about_at = time.monotonic()
+            said = self.about_node_raw(target_id=target_id)
+            if "error" in said:
+                if self._is_busy_error(said["error"]):
+                    return None
+                raise AssertionError(
+                    f"{what}: unexpected companion.about_node error: {said['error']!r}"
+                )
+            ans = said["value"]
+            return ans if predicate(ans) else None
+
+        return wait(what, step, within, ABOUT_POLL_INTERVAL_S)
 
     def _t3_get_json(self, machine, path):
         token = self._read_tokens.get(machine.origin)
@@ -728,30 +866,53 @@ class AboutStone(Stone):
 
     def check_exact_draft(self, how, title=TIDE_TITLE, target_id=TIDE_NODE, canary=TIDE_CANARY):
         self.state("ready", within=40)
+        wait(f"T3 is visible for draft ({how})", self.on_screen, 15)
         expected_line = f'About "{title}" (keeper://d/{DRIVE}/node/{target_id}):'
-        expected_draft = f"{expected_line}\n\n"
         wait(
             f"the exact editable draft is in the composer ({how})",
             lambda: (self.raw_draft() or "").rstrip("\n") == expected_line,
             25,
         )
+        editable = self.view(
+            f"Boolean({self.COMPOSER} && ({self.COMPOSER}.isContentEditable || {self.COMPOSER}.tagName === 'TEXTAREA'))"
+        )
+        same(editable, True, f"composer is editable ({how})")
         draft = self.raw_draft() or ""
         assert canary not in draft, f"content canary leaked into draft ({how}): {draft!r}"
         non_empty_lines = [part for part in draft.splitlines() if part.strip()]
         same(non_empty_lines, [expected_line], f"entire expected subject line ({how}): {draft!r}")
-        assert draft in (expected_draft, f"{expected_line}\n", f"{expected_draft}\n"), (
-            f"unexpected trailing draft layout ({how}): {draft!r}"
+        trailing = draft[len(expected_line) :]
+        assert draft.startswith(expected_line) and trailing in ("\n", "\n\n"), (
+            f"unexpected draft layout after subject line ({how}): {draft!r}"
         )
         same(self.state()["threadId"], None, f"no conversation was made of it ({how})")
         return draft
 
-    def discard_draft(self):
+    def clear_composer(self, how="discard"):
+        """Actually empty T3's composer with Ctrl+A + BackSpace and prove it is blank
+        so an earlier draft can never satisfy a subsequent source check."""
+        self.press_in(self.COMPOSER)
+        wait(f"composer focused for clear ({how})", self.in_view, 10)
+        self.key("ctrl+a", "BackSpace")
+        wait(
+            f"composer genuinely empty ({how})",
+            lambda: (self.raw_draft() or "").strip() == "",
+            10,
+        )
+        same((self.raw_draft() or "").strip(), "", f"composer cleared ({how})")
+
+    def discard_draft(self, how="discard"):
+        if self.on_screen():
+            self.clear_composer(how)
         if self.views() == "Companion":
             self.key("shift+F11")
             wait("returned to River from full-screen draft", lambda: self.views() in ("River", "Atlas"), 15)
         if self.own(STANDS):
+            if self.on_screen() and (self.raw_draft() or "").strip() != "":
+                self.clear_composer(how)
             self.tap(self.one(AWAY))
-            self.hidden_now("put away discarded draft")
+            self.hidden_now(f"put away discarded draft ({how})")
+            wait(f"stone closed ({how})", lambda: not self.own(STANDS), 10)
 
     def open_file_ask_button(self):
         """Press `Ask about this file` in the open file bar (or its More overflow menu)."""
@@ -764,69 +925,186 @@ class AboutStone(Stone):
         self.tap(more, within=15)
         self.tap(self.named("Ask about this file", "[role=menuitem]"), within=15)
 
-    def ingest_saved_chat_file(self, saved_path, saved_node=SAVED_CHAT_NODE, saved_entry=SAVED_CHAT_ENTRY):
-        """Ingest a consented Chat Log markdown file written by `companion.save` into the
-        isolated replica while keeper is stopped, verifying its real `t3_about` frontmatter."""
-        file_path = pathlib.Path(saved_path)
-        content_bytes = file_path.read_bytes()
-        meta = _parse_frontmatter(content_bytes.decode("utf-8"))
-        about_uris = meta.get("t3_about")
-        assert isinstance(about_uris, list) and TIDE_LINK in about_uris, (
-            f"consented Chat Log missing t3_about link {TIDE_LINK!r}: {meta!r}"
+    def _mint_entry_id(self):
+        self._next_entry_num += 1
+        return node_id(self._next_entry_num)
+
+    def _manifest_rows_for_file(self, drive_name, rel_path, content_bytes):
+        """Build ONLY `files_entries` manifest rows for `drive_name/rel_path` (zero frontmatter
+        parsing and zero graph rows) so production `graph.edit` can ingest the file."""
+        parts = pathlib.PurePosixPath(rel_path).parts
+        assert len(parts) >= 1, f"invalid relative path: {rel_path!r}"
+        rows = []
+        prefix = ""
+        parent_id = self._manifest_entries[(drive_name, "")]
+        for folder in parts[:-1]:
+            prefix = f"{prefix}/{folder}" if prefix else folder
+            existing = self._manifest_entries.get((drive_name, prefix))
+            if existing is None:
+                existing = self._mint_entry_id()
+                self._manifest_entries[(drive_name, prefix)] = existing
+                rows.append(_file_entry_row(existing, drive_name, parent_id, folder, "dir"))
+            parent_id = existing
+        file_entry_id = self._mint_entry_id()
+        self._manifest_entries[(drive_name, rel_path)] = file_entry_id
+        rows.append(
+            _file_entry_row(
+                file_entry_id,
+                drive_name,
+                parent_id,
+                parts[-1],
+                "file",
+                content_bytes,
+                "text/markdown",
+            )
         )
+        return file_entry_id, rows
+
+    def _replica_rows_from_queued_edit(self, request_id):
+        """Read the exact `create_node`/`create_edge` ops emitted by keeper's production
+        `graph.edit` (`document_facts::read`) from `<actor>.graph-queue`, commit them as
+        replica rows, and clear that queued intent."""
+        queue_path = self._queue_path()
+        assert queue_path.is_file(), f"graph queue file missing at {queue_path}"
+        with sqlite3.connect(queue_path) as conn:
+            found = conn.execute(
+                "SELECT request_jcs FROM graph_intents WHERE request_id = ?",
+                (request_id,),
+            ).fetchone()
+            assert found is not None and found[0], f"queued graph intent {request_id!r} not found"
+            envelope = json.loads(found[0])
+            conn.execute("DELETE FROM graph_intents WHERE request_id = ?", (request_id,))
+            conn.commit()
+        ops = (envelope.get("payload") or {}).get("ops") or []
+        assert ops, f"production graph.edit emitted empty ops for {request_id!r}"
+
         who = {"author_actor": "server", "author_client": "server"}
         at = {"created_event_id": "e", "updated_event_id": "e", "lifecycle": "active", "revision": "1"}
-        title = str(meta.get("title") or file_path.stem)
-        props = {
-            "$locator": {"kind": "internal", "locator": f"files:{DRIVE}/{saved_entry}"},
-            "okf:extra": meta,
-        }
-        self._seed_rows(
-            [
-                _file_entry_row(
-                    saved_entry,
-                    "files",
-                    SESSIONS_DIR,
-                    file_path.name,
-                    "file",
-                    content_bytes,
-                    "text/markdown",
-                ),
-                [
-                    "kg_nodes",
-                    {
-                        "graph": DRIVE,
-                        "id": saved_node,
-                        "kind": "Resource",
-                        "title": title,
-                        "description": None,
-                        "description_source_id": None,
-                        "properties": json.dumps(props),
-                        "merged_into_id": None,
-                        "lifecycle_revision": "1",
-                    }
-                    | who
-                    | at,
-                ],
-                [
-                    "kg_edges",
-                    {
-                        "graph": DRIVE,
-                        "id": node_id(9902),
-                        "from_id": node_id(20),
-                        "to_id": saved_node,
-                        "type": "contains",
-                        "properties": "{}",
-                    }
-                    | who
-                    | at,
-                ],
-                [
-                    "kg_file_refs",
-                    {"entry_id": saved_entry, "graph": DRIVE, "node_id": saved_node, "node_kind": "Resource"},
-                ],
-            ]
-        )
+        rows = []
+        prefix = f"files:{DRIVE}/"
+        for op in ops:
+            kind = op.get("op")
+            if kind == "create_node":
+                props = op.get("properties") or {}
+                node_kind = op["kind"]
+                rows.append(
+                    [
+                        "kg_nodes",
+                        {
+                            "graph": DRIVE,
+                            "id": op["id"],
+                            "kind": node_kind,
+                            "title": op["title"],
+                            "description": op.get("description"),
+                            "description_source_id": None,
+                            "properties": json.dumps(props),
+                            "merged_into_id": None,
+                            "lifecycle_revision": "1",
+                        }
+                        | who
+                        | at,
+                    ]
+                )
+                locator_text = None
+                if node_kind == "Resource":
+                    loc = props.get("$locator")
+                    if isinstance(loc, dict) and loc.get("kind") == "internal":
+                        locator_text = loc.get("locator")
+                elif node_kind == "Collection":
+                    locator_text = props.get("okf:directory")
+                if isinstance(locator_text, str) and locator_text.startswith(prefix):
+                    entry_id = locator_text[len(prefix) :]
+                    rows.append(
+                        [
+                            "kg_file_refs",
+                            {
+                                "entry_id": entry_id,
+                                "graph": DRIVE,
+                                "node_id": op["id"],
+                                "node_kind": node_kind,
+                            },
+                        ]
+                    )
+            elif kind == "create_edge":
+                rows.append(
+                    [
+                        "kg_edges",
+                        {
+                            "graph": DRIVE,
+                            "id": op["id"],
+                            "from_id": op["from_id"],
+                            "to_id": op["to_id"],
+                            "type": op["type"],
+                            "properties": json.dumps(op.get("properties") or {}),
+                        }
+                        | who
+                        | at,
+                    ]
+                )
+        return rows
+
+    def ingest_saved_files_via_production(self, items):
+        """Drive keeper's real production `graph.edit` (`add_entry` -> `document_facts::read`)
+        for each `(drive_name, rel_path)` file on disk, then apply the exact Rust-emitted graph
+        operations to the offline replica and restart keeper cold."""
+        manifest_rows = []
+        prepared = []
+        for drive_name, rel_path in items:
+            base = self.drive_folder if drive_name == "files" else self.alt_folder
+            disk_path = (base / rel_path).resolve()
+            assert disk_path.is_relative_to(base.resolve()) and disk_path.is_file(), (
+                f"expected saved file on disk: {disk_path}"
+            )
+            content_bytes = disk_path.read_bytes()
+            entry_id, entry_rows = self._manifest_rows_for_file(drive_name, rel_path, content_bytes)
+            manifest_rows.extend(entry_rows)
+            prepared.append((drive_name, rel_path, entry_id, content_bytes.decode("utf-8")))
+
+        # Register ONLY the drive manifest file entries so production `graph.edit` can read them.
+        self.close("keeper")
+        self.app.wait(20)
+        self.pages.clear()
+        self._seed_rows(manifest_rows)
+        self.keeper()
+        self.bind_drives()
+
+        created_nodes = []
+        request_ids = []
+        for drive_name, rel_path, entry_id, raw_text in prepared:
+            edit_res = self.call(
+                "core_call",
+                operation="graph.edit",
+                input={
+                    "target": {"server": HARBOR_SERVER, "domain": DRIVE},
+                    "edit": {
+                        "kind": "add_entry",
+                        "entry_id": entry_id,
+                        "text": raw_text,
+                    },
+                },
+            )
+            assert edit_res.get("ok") is True and edit_res.get("kept") is True, (
+                f"production graph.edit add_entry failed for {drive_name}/{rel_path}: {edit_res!r}"
+            )
+            created_node = edit_res.get("created_node")
+            request_id = edit_res.get("request_id")
+            assert created_node and request_id, (
+                f"production graph.edit missing created_node/request_id for {drive_name}/{rel_path}: {edit_res!r}"
+            )
+            created_nodes.append(created_node)
+            request_ids.append(request_id)
+
+        # Commit the exact Rust-produced graph operations to the offline replica and restart cold.
+        self.close("keeper")
+        self.app.wait(20)
+        self.pages.clear()
+        graph_rows = []
+        for request_id in request_ids:
+            graph_rows.extend(self._replica_rows_from_queued_edit(request_id))
+        self._seed_rows(graph_rows)
+        self.keeper()
+        self.bind_drives()
+        return created_nodes
 
 
 def asked_about(world):
@@ -869,7 +1147,7 @@ def asked_about(world):
     wait("returned from full screen", lambda: world.views() in ("River", "Atlas"), 15)
     if world.own(STANDS):
         world.check_exact_draft("returned to stone")
-    world.discard_draft()
+    world.discard_draft("menu")
     assert_unchanged("after menu discard")
 
     # 2. Inspector path with held Enter: waits for keyup and never sends or repeats into T3.
@@ -881,14 +1159,16 @@ def asked_about(world):
     time.sleep(0.5)
     world.run("xdotool", "keyup", "Return")
     world.check_exact_draft("inspector held Enter")
-    world.discard_draft()
+    assert_unchanged("after inspector held Enter")
+    world.discard_draft("inspector held Enter")
     assert_unchanged("after inspector held Enter discard")
 
     # 3. Linux Alt+A on the selected row.
     world.tap(row)
     world.key("alt+a")
     world.check_exact_draft("Alt+A")
-    world.discard_draft()
+    assert_unchanged("after Alt+A")
+    world.discard_draft("Alt+A")
     assert_unchanged("after Alt+A discard")
 
     # 4. File path: open the file-backed node and activate `Ask about this file`.
@@ -900,7 +1180,8 @@ def asked_about(world):
     )
     world.open_file_ask_button()
     world.check_exact_draft("Ask about this file")
-    world.discard_draft()
+    assert_unchanged("after Ask about this file")
+    world.discard_draft("Ask about this file")
     assert_unchanged("after file discard")
 
     # Discarded drafts must create zero `about_node` rows and leave the previous conversation untouched.
@@ -927,10 +1208,11 @@ def about_node(world):
     world.bind_drives()
 
     # Link a second isolated synthetic server (`birch`) behind `_LoopbackSpy` so any
-    # remote `/transcript` call is deterministically detected.
+    # remote `/transcript` call is deterministically detected across split TCP chunks.
     world.far = Far(world)
     world.far.server()
     world.spy = _LoopbackSpy(world.far.port)
+    world.spy.self_check()
     code_far = world.far.cli("auth", "pairing", "create", "--json")["credential"]
     world.cli("environment", "link", world.spy.origin, "--pairing-code", code_far, "--access", "read-only")
     world.call("core_call", operation="companion.other_machines", input={"on": True})
@@ -950,10 +1232,27 @@ def about_node(world):
     )
     world.still("about-node-empty")
 
-    # Exercise menu, Alt+A, open file, and held Enter briefly to confirm none creates evidence before Send.
+    # Initial empty control + documented `neighbours_busy` cooldown check before Send.
+    initial_about = world.about_node_query(TIDE_NODE)
+    same(initial_about["rows"], [], "initial empty about_node before Send")
+    immediate_followup = world.about_node_raw(TIDE_NODE)
+    if "error" in immediate_followup:
+        same(
+            world._is_busy_error(immediate_followup["error"]),
+            True,
+            f"immediate follow-up within cooldown returns only documented neighbours_busy: {immediate_followup['error']!r}",
+        )
+    recovered_empty = world.wait_about_node(
+        "about_node recovers cleanly after cooldown",
+        lambda ans: isinstance(ans, dict) and ans.get("rows") == [],
+        within=10,
+    )
+    same(recovered_empty["rows"], [], "empty about_node after cooldown recovery")
+
+    # Exercise Alt+A, open file, and held Enter with real composer clears before Send.
     world.key("alt+a")
     world.check_exact_draft("about_node Alt+A before Send")
-    world.discard_draft()
+    world.discard_draft("about_node Alt+A")
 
     world.twice(row)
     wait(
@@ -963,7 +1262,7 @@ def about_node(world):
     )
     world.open_file_ask_button()
     world.check_exact_draft("about_node file before Send")
-    world.discard_draft()
+    world.discard_draft("about_node file")
     back_btn = world.one(".journey-file-back")
     if world.own(f"Boolean({back_btn})"):
         world.tap(back_btn, within=15)
@@ -987,32 +1286,40 @@ def about_node(world):
     )
     world.shows("Checked winter tides.", 40)
 
-    # Deterministic wait for the local observation (`companion.about_node`) instead of a blind sleep.
-    observed = wait(
+    # Deterministic wait for the local observation spaced past the 250 ms cooldown.
+    observed = world.wait_about_node(
         "local observation records sent_thread in companion.about_node",
-        lambda: (
-            ans
-            if (ans := world.about_node_query(TIDE_NODE))
-            and len(ans.get("rows") or []) == 1
-            and ans["rows"][0].get("threadId") == sent_thread
-            else None
-        ),
-        30,
-        0.2,
+        lambda ans: isinstance(ans, dict)
+        and len(ans.get("rows") or []) == 1
+        and ans["rows"][0].get("threadId") == sent_thread,
+        within=30,
     )
     same(len(observed["rows"]), 1, "exactly one observed result")
     same(observed["rows"][0]["relation"], "about", "exact about relation")
 
-    # Seed a same-ID linked decoy on `birch` (referencing the same link) while linked machines are enabled.
+    # Seed a same-ID linked decoy on `birch` (referencing the same link) while linked machines are enabled,
+    # and wait until it is actually observed on the active linked shelf before checking about_node.
     world.far.conversation_of(
         sent_thread,
         "Linked decoy same ID",
         f'About "{TIDE_TITLE}" ({TIDE_LINK}):\n\nSAY: Remote decoy should never be fetched.',
     )
+    far_env = world.far.environment()
+    wait(
+        "linked decoy thread observed on active shelf before about_node check",
+        lambda: any(
+            one.get("id") == sent_thread
+            and (one.get("machine") or {}).get("environmentId") == far_env
+            and (one.get("machine") or {}).get("here") is False
+            for one in (world.active_threads().get("rows") or [])
+        ),
+        30,
+        0.3,
+    )
     after_decoy = world.about_node_query(TIDE_NODE)
     same(len(after_decoy["rows"]), 1, "same-ID linked decoy never adds a duplicate row")
     same(after_decoy["rows"][0]["environmentId"], world.environment(), "row belongs strictly to local environment")
-    same(world.spy.transcript_calls, 0, "zero remote transcript calls after decoy")
+    same(world.spy.transcript_calls, 0, "zero remote transcript calls after observed decoy")
 
     if world.own(STANDS):
         world.tap(world.one(AWAY))
@@ -1057,10 +1364,19 @@ def about_node(world):
         15,
     )
 
-    # Consented save + real frontmatter verification + graph ingestion + cold restart.
-    settings = world.call("core_call", operation="companion.settings", input={})
-    harbor_drive = next(d for d in settings["drives"] if d["domain"] == DRIVE and d["name"] == "files")
-    readers_seen = [r["id"] for r in (harbor_drive.get("readers") or [])]
+    # Verify sessions role (`sessionsKept`) and known readers before explicit consent and save.
+    def ready_harbor_drive():
+        settings = world.call("core_call", operation="companion.settings", input={}) or {}
+        for one in settings.get("drives") or []:
+            if one.get("domain") == DRIVE and one.get("name") == "files":
+                if one.get("sessionsKept") is True and isinstance(one.get("readers"), list):
+                    return one
+        return None
+
+    harbor_drive = wait("harbor/files reports sessionsKept and known readers", ready_harbor_drive, 20, 0.25)
+    same(harbor_drive.get("sessionsKept"), True, "sessionsKept true before consent")
+    assert isinstance(harbor_drive.get("readers"), list), f"known readers list required: {harbor_drive!r}"
+    readers_seen = [r["id"] for r in harbor_drive["readers"]]
     world.call(
         "core_call",
         operation="companion.keep",
@@ -1072,35 +1388,57 @@ def about_node(world):
         input={"threadId": sent_thread, "environmentId": world.environment()},
     )
     saved_link = saved_res["saved"]
-    assert saved_link and saved_link.startswith(f"keeper://d/{DRIVE}/path/"), f"unexpected saved link: {saved_link!r}"
+    assert saved_link and saved_link.startswith(f"keeper://d/{DRIVE}/path/60-sessions/"), (
+        f"unexpected saved link outside sessions role: {saved_link!r}"
+    )
     saved_rel = saved_link.split(f"keeper://d/{DRIVE}/path/", 1)[1]
-    saved_disk_path = world.drive_folder / saved_rel
-    wait("consented Chat Log written to disk", saved_disk_path.exists, 20)
+    saved_disk_path = (world.drive_folder / saved_rel).resolve()
+    assert saved_disk_path.is_relative_to(world.drive_folder.resolve()), (
+        f"saved path escaped drive folder: {saved_disk_path}"
+    )
+    wait("consented Chat Log written to disk", saved_disk_path.is_file, 20)
 
-    # Stop keeper, ingest the saved Chat Log into the replica, and restart cold.
-    world.close("keeper")
-    world.app.wait(20)
-    world.pages.clear()
-    world.ingest_saved_chat_file(saved_disk_path)
-    world.keeper()
-    world.bind_drives()
+    # Place a matching saved Chat Log carrying the EXACT SAME canonical target URI (`TIDE_LINK`)
+    # onto the wrong physical drive (`alt`) to prove physical-drive isolation alongside the
+    # same-drive positive control on `files`.
+    saved_text = saved_disk_path.read_text("utf-8")
+    assert sent_thread in saved_text, "consented Chat Log must carry sent_thread"
+    wrong_drive_rel = "60-sessions/active/wrong-drive/conversations/wrong-drive-chat.md"
+    wrong_drive_disk = world.alt_folder / wrong_drive_rel
+    wrong_drive_disk.parent.mkdir(parents=True, exist_ok=True)
+    wrong_drive_disk.write_text(saved_text.replace(sent_thread, f"{sent_thread}-wrong-drive"), "utf-8")
 
-    # After cold restart (unsaved in-memory index forgotten), saved link still resolves!
-    after_restart = wait(
-        "about_node resolves saved Chat Log after cold restart",
-        lambda: (
-            ans
-            if (ans := world.about_node_query(TIDE_NODE))
-            and len(ans.get("rows") or []) == 1
-            and ans["rows"][0].get("savedNodeId") == SAVED_CHAT_NODE
-            else None
-        ),
-        30,
-        0.2,
+    # Drive keeper's real production `graph.edit` (`add_entry` -> `document_facts::read`) for both
+    # the same-drive saved Chat Log (`files`) and the wrong-drive copy (`alt`), then cold-restart.
+    same_drive_saved_node, wrong_drive_saved_node = world.ingest_saved_files_via_production(
+        [("files", saved_rel), ("alt", wrong_drive_rel)]
+    )
+
+    # Confirm the wrong-drive node actually exists in the domain graph before checking isolation.
+    wrong_view = world.call(
+        "core_call",
+        operation="graph.view_node",
+        input={"target": {"server": HARBOR_SERVER, "domain": DRIVE}, "node": wrong_drive_saved_node},
+    )
+    same(wrong_view.get("ok"), True, "wrong-drive saved Chat Log ingested into domain graph")
+
+    # After cold restart (unsaved in-memory index forgotten):
+    # - same-drive positive control on `files` matches `TIDE_NODE`,
+    # - wrong-drive copy on `alt` carrying the identical canonical URI (`TIDE_LINK`) is excluded.
+    after_restart = world.wait_about_node(
+        "about_node resolves same-drive saved Chat Log and excludes wrong-drive copy after cold restart",
+        lambda ans: isinstance(ans, dict)
+        and len(ans.get("rows") or []) == 1
+        and ans["rows"][0].get("savedNodeId") == same_drive_saved_node,
+        within=30,
     )
     same(after_restart["rows"][0]["relation"], "about", "saved row preserves About this relation")
+    assert all(
+        one.get("savedNodeId") != wrong_drive_saved_node for one in after_restart["rows"]
+    ), f"wrong-drive saved Chat Log leaked into same-URI about_node: {after_restart!r}"
 
-    # Disconnect Companion (and stop local T3) to verify offline/disconnected saved-only state.
+    # Disconnect Companion (and stop local T3) to verify offline/disconnected saved-only state
+    # while still keeping same-drive positive matching and wrong-drive exclusion intact.
     world.call("core_call", operation="companion.disconnect", input={})
     os.killpg(world.t3_process.pid, signal.SIGKILL)
     world.t3_process.wait(10)
@@ -1110,7 +1448,7 @@ def about_node(world):
     if world.own(f"Boolean({fact})"):
         world.tap(fact)
     wait(
-        "offline disconnected saved-only notice and row",
+        "offline disconnected saved-only notice and single same-drive row",
         lambda: "Showing saved links only." in (world.text('[data-testid="node-conversations"]') or "")
         and world.own("document.querySelectorAll('[data-testid=\"node-conversations\"] [data-about-row]').length") == 1,
         25,
@@ -1122,9 +1460,12 @@ def about_node(world):
     )
     world.still("about-node-offline-saved-only")
 
-    # Changed drive: a node on the separate `alt` drive has zero cross-drive bleed from `files`.
-    alt_about = world.about_node_query(ALT_TIDE_NODE)
-    same(alt_about["rows"], [], "separate drive node has zero cross-drive saved rows")
+    offline_about = world.about_node_query(TIDE_NODE)
+    same(len(offline_about["rows"]), 1, "offline same-URI query returns only same-drive saved row")
+    same(offline_about["rows"][0]["savedNodeId"], same_drive_saved_node, "offline positive control matches")
+    assert all(
+        one.get("savedNodeId") != wrong_drive_saved_node for one in offline_about["rows"]
+    ), f"wrong-drive copy leaked offline: {offline_about!r}"
     same(world.spy.transcript_calls, 0, "zero remote transcript calls across full about_node flow")
 
 

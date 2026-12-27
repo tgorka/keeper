@@ -1,7 +1,8 @@
 /**
  * Shared synchronous graph-node target resolver tests (story 3.4, A3-REQ-05).
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { act, renderHook } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import {
   DUPLICATE_DOMAIN_REFUSAL,
@@ -19,6 +20,7 @@ import {
 import { ALL_DRIVES, type Atlas, driveKey, type Place, type SearchHit } from "./atlas";
 import type { OpenLeaf } from "./open-file/use-open-file";
 import type { PlaceVm } from "./places/contract";
+import { useLinks } from "./places/links";
 import { SEARCH_STONE } from "./search-found";
 import type { Inspector } from "./use-inspector";
 
@@ -328,13 +330,26 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
     ).toEqual({ kind: "none" });
   });
 
-  it("rejects unresolved or gone feature/bank links and requires typed nodeRef or live resolution (S11)", () => {
+  it("rejects unresolved, gone, stale, or forgotten-history links and requires typed nodeRef or fresh live proof", async () => {
     const atlas = fakeAtlas({
       places: {
         "n-live": [{ drive: D_ALPHA, id: "n-live" }],
+        "n-forgotten": [{ drive: D_ALPHA, id: "n-forgotten" }],
       },
     });
+    const liveFrame = {
+      focus: "col",
+      stones: [
+        {
+          node: nodeVm({ id: "col", title: "Journal", kind: "Collection" }),
+          rows: [{ node: nodeVm({ id: "n-live", title: "Live frame note" }) }],
+        } as unknown as GraphRiverStoneVm,
+      ],
+      path: [],
+      revision: "1",
+    } as unknown as RiverFocusContext["frame"];
     const linkLive = "keeper://d/alpha/node/n-live";
+    const linkForgotten = "keeper://d/alpha/node/n-forgotten";
     const linkGone = "keeper://d/alpha/node/n-gone";
     const linkUnresolved = "keeper://d/alpha/node/n-missing";
 
@@ -342,6 +357,30 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
     expect(
       resolvePlaceNode(
         { title: "Missing", target: { to: "node", link: linkUnresolved } },
+        [D_ALPHA],
+        { atlas, frame: liveFrame, getLink: () => undefined },
+      ),
+    ).toEqual({ kind: "none" });
+
+    // Node retained ONLY in historical atlas.placesOf (e.g. after atlas.forget()) and NOT in frame or fresh getLink is rejected!
+    expect(
+      resolvePlaceNode(
+        {
+          title: "Forgotten note",
+          drive: { domain: "alpha", server: D_ALPHA.server },
+          target: { to: "node", link: linkForgotten },
+        },
+        [D_ALPHA],
+        { atlas, frame: liveFrame, getLink: () => undefined },
+      ),
+    ).toEqual({ kind: "none" });
+    expect(
+      resolvePlaceNode(
+        {
+          title: "No frame",
+          drive: { domain: "alpha", server: D_ALPHA.server },
+          target: { to: "node", link: linkLive },
+        },
         [D_ALPHA],
         { atlas, getLink: () => undefined },
       ),
@@ -352,6 +391,7 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
       expect(
         resolvePlaceNode({ title: "Gone", target: { to: "node", link: linkGone } }, [D_ALPHA], {
           atlas,
+          frame: liveFrame,
           getLink: () => badState,
         }),
       ).toEqual({ kind: "none" });
@@ -363,12 +403,42 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
             target: { to: "node", link: linkGone },
           },
           [D_ALPHA],
-          { atlas, getLink: () => badState },
+          { atlas, frame: liveFrame, getLink: () => badState },
         ),
       ).toEqual({ kind: "none" });
     }
 
-    // Live link resolved via places.links.get with exact drive + node succeeds.
+    // Stale entry retained by places.links after a failed refresh MUST be rejected!
+    expect(
+      resolvePlaceNode(
+        {
+          title: "Stale refreshed note",
+          drive: { domain: "alpha", server: D_ALPHA.server },
+          target: { to: "node", link: linkLive },
+        },
+        [D_ALPHA],
+        {
+          atlas,
+          frame: liveFrame,
+          getLink: (link) =>
+            link === linkLive
+              ? {
+                  drive: D_ALPHA,
+                  hit: {
+                    node: nodeVm({ id: "n-live", title: "Stale note" }),
+                    incoming: 0,
+                    collection: null,
+                    path: [],
+                  },
+                  stone: null,
+                  stale: true,
+                }
+              : undefined,
+        },
+      ),
+    ).toEqual({ kind: "none" });
+
+    // Fresh non-stale live link resolved via places.links.get with exact drive + node succeeds.
     expect(
       resolvePlaceNode(
         {
@@ -379,6 +449,7 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
         [D_ALPHA],
         {
           atlas,
+          frame: liveFrame,
           getLink: (link) =>
             link === linkLive
               ? {
@@ -399,7 +470,7 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
       target: { server: D_ALPHA.server, domain: "alpha", nodeId: "n-live", title: "Live note" },
     });
 
-    // Live link whose node is held in Atlas (without places.links cache) succeeds for exact drive+node.
+    // Active live link currently rendered in frame succeeds for exact drive+node.
     expect(
       resolvePlaceNode(
         {
@@ -408,11 +479,38 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
           target: { to: "node", link: linkLive },
         },
         [D_ALPHA],
-        { atlas, getLink: () => undefined },
+        { atlas, frame: liveFrame, getLink: () => undefined },
       ),
     ).toMatchObject({
       kind: "target",
       target: { server: D_ALPHA.server, domain: "alpha", nodeId: "n-live", title: "Atlas note" },
+    });
+
+    // Cold unpinned verified neighbour carrying typed nodeRef resolves even when absent from frame & places.links!
+    expect(
+      resolvePlaceNode(
+        {
+          title: "Cold note",
+          drive: { domain: "alpha", server: D_ALPHA.server },
+          nodeRef: {
+            server: D_ALPHA.server,
+            domain: "alpha",
+            nodeId: "n-cold-unpinned",
+            title: "Cold note",
+          },
+          target: { to: "node", link: "keeper://d/alpha/node/n-cold-unpinned" },
+        },
+        [D_ALPHA],
+        { atlas, frame: liveFrame, getLink: () => undefined },
+      ),
+    ).toMatchObject({
+      kind: "target",
+      target: {
+        server: D_ALPHA.server,
+        domain: "alpha",
+        nodeId: "n-cold-unpinned",
+        title: "Cold note",
+      },
     });
 
     // Server mismatch on link is rejected.
@@ -424,12 +522,78 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
           target: { to: "node", link: linkLive },
         },
         [D_ALPHA],
-        { atlas, getLink: () => undefined },
+        { atlas, frame: liveFrame, getLink: () => undefined },
       ),
     ).toEqual({ kind: "none" });
+
+    // Real useLinks marks a previously positive entry stale when a subsequent background refresh fails.
+    vi.useFakeTimers();
+    try {
+      let attempt = 0;
+      const client = {
+        call: vi.fn(async (op: string) => {
+          if (op === "link.resolve") {
+            attempt += 1;
+            if (attempt === 1) {
+              return { kind: "node", server: D_ALPHA.server, domain: "alpha", node: "n-live" };
+            }
+            throw { code: "INTERNAL", reason: "disk", message: "transient", retryable: true };
+          }
+          if (op === "graph.river") {
+            return {
+              selected: nodeVm({ id: "n-live", title: "Live note" }),
+              path: [nodeVm({ id: "n-live", title: "Live note" })],
+              stones: [],
+            };
+          }
+          throw new Error(`unexpected ${op}`);
+        }),
+      };
+      const linksAtlas = {
+        drives: [D_ALPHA],
+        missing: [],
+        pathOf: () => [],
+        idOf: (_drive: DomainVm, id: string) => id,
+      } as unknown as Atlas;
+      const { result, rerender, unmount } = renderHook(
+        ({ seq }: { seq: number }) =>
+          useLinks(client as never, linksAtlas, [linkLive], { seq, event: null, recent: [] }),
+        { initialProps: { seq: 0 } },
+      );
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const initial = result.current.get(linkLive);
+      expect(typeof initial === "object" && initial.stale).toBeFalsy();
+
+      // Advance river tick so background refresh fires and fails -> retained entry is marked stale!
+      rerender({ seq: 1 });
+      await act(async () => {
+        vi.advanceTimersByTime(1_600);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      const afterFail = result.current.get(linkLive);
+      expect(typeof afterFail === "object" && afterFail.stale).toBe(true);
+      expect(
+        resolvePlaceNode(
+          {
+            title: "Live note",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            target: { to: "node", link: linkLive },
+          },
+          [D_ALPHA],
+          { atlas, frame: liveFrame, getLink: result.current.get },
+        ),
+      ).toEqual({ kind: "none" });
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("resolves verified bank neighbour beside drawn conversation face while ignoring native/PR/gone links (S11)", () => {
+  it("resolves verified bank neighbour beside drawn conversation face while ignoring native/PR/gone links", () => {
     document.body.innerHTML = `
       <div class="drawn-face" tabindex="0">Native view host</div>
       <button data-place-link="bank-verified">Verified note</button>

@@ -1851,7 +1851,7 @@ impl FixedDrives {
     }
 
     /// Script the explicit subject verification outcome for `(domain, node_id)`
-    /// in `resolve_neighbours` (Story 3.4, S1).
+    /// in `resolve_neighbours` (Story 3.4).
     pub fn resolve_subject(
         &self,
         domain: impl Into<String>,
@@ -1862,7 +1862,7 @@ impl FixedDrives {
     }
 
     /// Script `(domain, node_id)` as a verified active subject on `server`
-    /// for `resolve_neighbours` (Story 3.4, S1).
+    /// for `resolve_neighbours` (Story 3.4).
     pub fn verify_subject(
         &self,
         server: impl Into<String>,
@@ -1883,7 +1883,7 @@ impl FixedDrives {
     }
 
     /// Script `(domain, node_id)` as ambiguous (e.g. duplicate domain) for
-    /// `resolve_neighbours` (Story 3.4, S1).
+    /// `resolve_neighbours` (Story 3.4).
     pub fn ambiguous_subject(&self, domain: impl Into<String>, node_id: impl Into<String>) {
         self.resolve_subject(domain, node_id, ResolvedNeighbourSubject::Ambiguous);
     }

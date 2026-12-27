@@ -6,19 +6,23 @@
  * after it closes, a detached window's start focus, and a journey link opened in keeper's window —
  * the shell's commands stubbed at the IPC client.
  */
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import * as subjectModule from "@/components/companion-chat/subject";
 import {
   desktopJourneyShell,
   detachedJourneyShell,
   phoneJourneyShell,
+  setSubjectLoaderForTest,
   tabletJourneyShell,
 } from "@/lib/contributions/journey-shell";
 import {
   type CoreClient,
   type CoreError,
   type CoreWatchHandlers,
+  coreClient,
   resetCoreClientForTest,
 } from "@/lib/core";
 import type {
@@ -31,9 +35,13 @@ import type {
 } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { conversationVm, neighboursOf } from "@/lib/places/conversation";
 import { keepQuiet } from "@/lib/quiet";
+import { accountStore } from "@/lib/stores/account";
 import { accountsStore } from "@/lib/stores/accounts";
+import { companionStore } from "@/lib/stores/companion";
 import { platformStore } from "@/lib/stores/platform";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
   findNodes,
   RIVER_DOMAIN,
@@ -46,7 +54,7 @@ import { docFixture, placesFixture, placesPort } from "../../../dev/river-places
 import { resetAskAboutForTest } from "./ask-gate";
 import { resetAskHandoffForTest } from "./ask-handoff";
 import type { PlaceVm } from "./places/contract";
-import { ASK_HANDOFF, FACE_FILTER, FEATURE_STONE } from "./pressed";
+import { ASK_HANDOFF, FACE_FILTER, FEATURE_STONE, RELATION_NOTE } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
 
@@ -1652,7 +1660,7 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     expect(ask).not.toHaveBeenCalled();
   });
 
-  it("cancels cold ASK_HANDOFF loads on blur or account change and rejects rebound Alt+A focused elements (B1)", async () => {
+  it("cancels cold ASK_HANDOFF and delayed subject imports on blur-and-refocus, pointer focus loss, or account change, rejects rebound Alt+A elements, and lets a fresh Ask succeed", async () => {
     let releaseQueued: (() => void) | null = null;
     const afterKeysReleased = vi.fn((run: () => void) => {
       releaseQueued = run;
@@ -1660,7 +1668,15 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
         if (releaseQueued === run) releaseQueued = null;
       };
     });
-    const { ask, shell } = makeShell({ afterKeysReleased });
+    const ipcAsk = vi.fn(async (_subject?: unknown, _options?: unknown) => true);
+    const ask = vi.fn(
+      async (subject, options?: { actionId?: number; isCurrent?: () => boolean }) => {
+        if (options?.isCurrent?.() === false) return false;
+        if (subjectModule.formatAboutSubject(subject) === null) return false;
+        return await ipcAsk(subject, options);
+      },
+    );
+    const { shell } = makeShell({ afterKeysReleased, ask });
     await opened(fakeClient(), shell);
     await travel(RIVER_IDS.notes);
     await travel(RIVER_IDS.journal);
@@ -1685,10 +1701,76 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     lightRow.dataset.row = RIVER_IDS.harborWalk;
     act(() => releaseQueued?.());
     await Promise.resolve();
-    expect(ask).not.toHaveBeenCalled();
+    expect(ipcAsk).not.toHaveBeenCalled();
     lightRow.dataset.row = RIVER_IDS.winterLight;
 
-    // 2. Delay cold ASK_HANDOFF.load() and change account (still usable!) before resolving -> ZERO IPC!
+    // 2. Delay subject.ts formatter AFTER key release, blur window AND refocus the SAME element
+    // before formatter resolves -> shared cancellation record blocks old IPC, then a fresh Ask succeeds!
+    let finishDelayedSubject!: (mod: typeof subjectModule) => void;
+    ask.mockImplementationOnce(async (subject, options) => {
+      if (options?.isCurrent?.() === false) return false;
+      const mod = await new Promise<typeof subjectModule>((resolve) => {
+        finishDelayedSubject = resolve;
+      });
+      if (options?.isCurrent?.() === false) return false;
+      if (mod.formatAboutSubject(subject) === null) return false;
+      return await ipcAsk(subject, options);
+    });
+    act(() => lightRow.focus());
+    lightRow.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "a",
+        code: "KeyA",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    act(() => releaseQueued?.());
+    await waitFor(() => expect(finishDelayedSubject).toBeDefined());
+    // Blur window AND refocus the exact same row before formatter resolves!
+    window.dispatchEvent(new Event("blur"));
+    act(() => lightRow.focus());
+    await act(async () => {
+      finishDelayedSubject(subjectModule);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ipcAsk).not.toHaveBeenCalled();
+
+    // Pointer Ask also checks document focus & blur right up to dispatch.
+    let finishPointerSubject!: (mod: typeof subjectModule) => void;
+    ask.mockImplementationOnce(async (subject, options) => {
+      if (options?.isCurrent?.() === false) return false;
+      const mod = await new Promise<typeof subjectModule>((resolve) => {
+        finishPointerSubject = resolve;
+      });
+      if (options?.isCurrent?.() === false) return false;
+      if (mod.formatAboutSubject(subject) === null) return false;
+      return await ipcAsk(subject, options);
+    });
+    const stoneAskBtn = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getByRole("button", {
+      name: "Ask about this…",
+    });
+    fireEvent.click(stoneAskBtn, { detail: 1 });
+    act(() => releaseQueued?.());
+    await waitFor(() => expect(finishPointerSubject).toBeDefined());
+    const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    await act(async () => {
+      finishPointerSubject(subjectModule);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ipcAsk).not.toHaveBeenCalled();
+    focusSpy.mockReturnValue(true);
+
+    // Fresh subsequent Ask succeeds cleanly!
+    fireEvent.click(stoneAskBtn, { detail: 1 });
+    act(() => releaseQueued?.());
+    await waitFor(() => expect(ipcAsk).toHaveBeenCalledTimes(1));
+    ipcAsk.mockClear();
+
+    // 3. Delay cold ASK_HANDOFF.load() and change account (still usable!) before resolving -> ZERO IPC!
     const realHandoff = ASK_HANDOFF.get();
     let resolveCold!: () => void;
     const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
@@ -1712,10 +1794,10 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
       act(() =>
         accountsStore.getState().hydrateAll([
           {
-            accountId: "acct-b1",
-            userId: "@b1:example.org",
+            accountId: "acct-alt",
+            userId: "@alt:example.org",
             homeserverUrl: "https://matrix.example.org",
-            displayName: "B1",
+            displayName: "Account 2",
             hueIndex: 0,
             provider: "matrix",
           } as unknown as Parameters<ReturnType<typeof accountsStore.getState>["addAccount"]>[0],
@@ -1725,9 +1807,9 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
         resolveCold();
         await Promise.resolve();
       });
-      expect(ask).not.toHaveBeenCalled();
+      expect(ipcAsk).not.toHaveBeenCalled();
 
-      // 3. Delay cold ASK_HANDOFF.load() and blur window before resolving -> ZERO IPC!
+      // 4. Delay cold ASK_HANDOFF.load() and blur window before resolving -> ZERO IPC!
       getSpy.mockReturnValue(null);
       fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
       fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
@@ -1736,25 +1818,125 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
         resolveCold();
         await Promise.resolve();
       });
-      expect(ask).not.toHaveBeenCalled();
+      expect(ipcAsk).not.toHaveBeenCalled();
     } finally {
+      setSubjectLoaderForTest(null);
       getSpy.mockRestore();
       loadSpy.mockRestore();
       accountsStore.getState().clear();
     }
   });
 
-  it("dispatches Alt+A for a verified bank neighbour beside a drawn conversation face while ignoring native focus, PR buttons, and gone links (S11)", async () => {
+  it("logs code-only errors with zero path/URI/stack canaries when real ASK_HANDOFF loader rejects via usePressed", async () => {
+    const reported: unknown[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockIPC((command, payload) => {
+      if (command === "frontend_error_report") {
+        reported.push(payload);
+        return Promise.resolve(null);
+      }
+      return Promise.resolve(null);
+    });
+    const loadErr = new Error(
+      "Failed to fetch dynamically imported module: https://localhost/CANARY_PRESSED_PATH/ask-handoff.tsx",
+    );
+    loadErr.stack = "Error: CANARY_PRESSED_STACK at /Users/private/ask-handoff.tsx:5";
+    const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    const loadSpy = vi.spyOn(ASK_HANDOFF, "load").mockRejectedValue(loadErr);
+    try {
+      const { shell } = makeShell();
+      await opened(fakeClient(), shell);
+      await waitFor(() => expect(loadSpy).toHaveBeenCalled());
+      await waitFor(() => expect(reported.length).toBeGreaterThan(0));
+      const serialized = JSON.stringify({
+        ui: document.body.textContent,
+        reported,
+        consoleErr: errorSpy.mock.calls,
+        consoleWarn: warnSpy.mock.calls,
+      });
+      expect(serialized).toContain("part_load_failed");
+      expect(serialized).not.toContain("CANARY_PRESSED_");
+      expect(serialized).not.toContain("/Users/private");
+      expect(serialized).not.toContain("ask-handoff.tsx");
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      clearMocks();
+    }
+  });
+
+  it("dispatches Alt+A for cold unpinned conversation bank neighbours beside a drawn face while ignoring native focus, PR buttons, deleted, and failed-refresh links", async () => {
     await FEATURE_STONE.load();
     const { ask, shell } = makeShell();
+    const coldNodeId = "n-cold-unpinned-never-visited";
+    const coldLink = `keeper://d/${RIVER_DOMAIN.domain}/node/${coldNodeId}`;
+    const staleLink = `keeper://d/${RIVER_DOMAIN.domain}/node/n-stale-failed-refresh`;
+    // Build the conversation PlaceVm & bank links through the real `neighboursOf` + `conversationVm` producers!
+    const realLinks = neighboursOf(
+      {
+        id: "t-1",
+        title: "Cold thread",
+        projectTitle: "Proj",
+        machine: { here: true, environmentId: "env-local", label: "Local", oldMs: null },
+        updatedAt: "2026-12-27T00:00:00Z",
+        state: "idle",
+      } as never,
+      {
+        kind: "node",
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        nodeId: coldNodeId,
+        title: "Cold unpinned note",
+        link: coldLink,
+      },
+      undefined,
+      {
+        nodes: [],
+        pulls: [{ repository: "org/repo", number: 99, url: "https://github.com/org/repo/pull/99" }],
+        partial: false,
+      } as never,
+      () => {},
+    );
+    const realConversation = conversationVm(
+      {
+        access: true,
+        vm: {
+          state: "ready",
+          place: "inside",
+          threadId: "t-1",
+          environmentId: "env-local",
+        } as never,
+        opening: null,
+        refusal: null,
+      },
+      null,
+      [
+        ...realLinks,
+        {
+          id: "bank-gone",
+          verb: "Mentions",
+          title: "Deleted note",
+          icon: "file",
+          drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+          target: { to: "node", link: `keeper://d/${RIVER_DOMAIN.domain}/node/n-does-not-exist` },
+        },
+        {
+          id: "bank-failed-refresh",
+          verb: "Mentions",
+          title: "Failed refresh note",
+          icon: "file",
+          drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+          target: { to: "node", link: staleLink },
+        },
+      ],
+    ) as PlaceVm;
     const conversationPlace: PlaceVm = {
-      id: "conversation",
-      title: "Conversation",
-      icon: "agent",
-      cloth: "jade",
-      folders: [],
-      reading: { tone: "quiet", text: "Ready" },
+      ...realConversation,
       face: {
+        ...realConversation.face,
         draw: async () =>
           function MockDrawnFace() {
             return (
@@ -1763,48 +1945,21 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
               </button>
             );
           },
-        acts: [],
-        rows: [],
-        empty: "",
-        links: [
-          {
-            id: "bank-node",
-            verb: "Saved in",
-            title: "Harbor walk",
-            icon: "file",
-            drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
-            nodeRef: {
-              server: RIVER_DOMAIN.server,
-              domain: RIVER_DOMAIN.domain,
-              nodeId: RIVER_IDS.harborWalk,
-              title: "Harbor walk",
-            },
-            target: {
-              to: "node",
-              link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
-            },
-          },
-          {
-            id: "bank-pr",
-            verb: "Pull request",
-            title: "org/repo #99",
-            icon: "arrow",
-            target: { to: "elsewhere", run: () => {} },
-          },
-          {
-            id: "bank-gone",
-            verb: "Mentions",
-            title: "Deleted note",
-            icon: "file",
-            drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
-            target: { to: "node", link: `keeper://d/${RIVER_DOMAIN.domain}/node/n-does-not-exist` },
-          },
-        ],
       },
-      ties: [],
     };
     const port = placesPort([...placesFixture(0), conversationPlace], docFixture(0));
-    await opened(fakeClient(), { ...shell, places: port });
+    const fake = fakeClient();
+    const baseClient = coreClient();
+    resetCoreClientForTest({
+      ...baseClient,
+      call: (async (operation: string, input: unknown) => {
+        if (operation === "link.resolve" && (input as { link?: string })?.link === staleLink) {
+          throw { code: "INTERNAL", message: "transient refresh error", retryable: true };
+        }
+        return baseClient.call(operation as never, input as never);
+      }) as CoreClient["call"],
+    });
+    await opened(fake, { ...shell, places: port });
 
     // Open the drawn conversation stone via Options -> Conversation.
     fireEvent.click(screen.getByRole("button", { name: "Options" }));
@@ -1828,23 +1983,167 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     expect(pressAltA(drawnFace).defaultPrevented).toBe(false);
     expect(ask).not.toHaveBeenCalled();
 
-    // 2. Focus on PR bank button -> ignored.
-    const prBtn = document.querySelector<HTMLElement>('[data-place-link="bank-pr"]') as HTMLElement;
+    // 2. Focus on real PR bank button emitted by neighboursOf -> ignored.
+    const prBtn = document.querySelector<HTMLElement>('[data-place-link^="pr:"]') as HTMLElement;
+    expect(prBtn).not.toBeNull();
     expect(pressAltA(prBtn).defaultPrevented).toBe(false);
     expect(ask).not.toHaveBeenCalled();
 
-    // 3. Focus on unresolved/gone bank link -> ignored.
+    // 3. Focus on unresolved/deleted bank link -> ignored.
     const goneBtn = document.querySelector<HTMLElement>(
       '[data-place-link="bank-gone"]',
     ) as HTMLElement;
     expect(pressAltA(goneBtn).defaultPrevented).toBe(false);
     expect(ask).not.toHaveBeenCalled();
 
-    // 4. Focus on verified node bank neighbour beside drawn face -> dispatches Ask!
-    const nodeBtn = document.querySelector<HTMLElement>(
-      '[data-place-link="bank-node"]',
+    // 4. Focus on bank link whose refresh failed without typed nodeRef -> ignored.
+    const staleBtn = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-failed-refresh"]',
     ) as HTMLElement;
+    expect(pressAltA(staleBtn).defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // 5. Focus on cold unpinned verified node bank neighbour emitted by real neighboursOf (never visited in Atlas!) -> dispatches Ask!
+    const nodeBtn = document.querySelector<HTMLElement>('[data-place-link="saved"]') as HTMLElement;
+    expect(nodeBtn).not.toBeNull();
     expect(pressAltA(nodeBtn).defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Cold unpinned note",
+          link: coldLink,
+        },
+        expect.objectContaining({
+          actionId: expect.any(Number),
+          isCurrent: expect.any(Function),
+        }),
+      ),
+    );
+  });
+
+  it("closes a vanished bank-link relation note on same-stone refresh, prevents spontaneous reappearance, restores focus, and unblocks Alt+A immediately", async () => {
+    await Promise.all([FEATURE_STONE.load(), RELATION_NOTE.load()]);
+    const { ask, shell } = makeShell();
+    const listeners = new Set<() => void>();
+    const makeConvPlace = (links: PlaceVm["face"]["links"]): PlaceVm => ({
+      id: "conversation",
+      title: "Conversation",
+      icon: "agent",
+      cloth: "jade",
+      folders: [],
+      reading: { tone: "quiet", text: "Ready" },
+      face: {
+        draw: async () =>
+          function MockDrawnFace() {
+            return <div data-testid="vanish-drawn-face">Native T3</div>;
+          },
+        acts: [],
+        rows: [],
+        empty: "",
+        links,
+      },
+      ties: [],
+    });
+    const linkA = {
+      id: "bank-stay",
+      verb: "Saved in",
+      title: "Harbor walk",
+      icon: "file" as const,
+      drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+      nodeRef: {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        nodeId: RIVER_IDS.harborWalk,
+        title: "Harbor walk",
+      },
+      target: {
+        to: "node" as const,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
+      },
+    };
+    const linkB = {
+      id: "bank-vanish",
+      verb: "Mentions",
+      title: "Winter light",
+      icon: "file" as const,
+      drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+      nodeRef: {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        nodeId: RIVER_IDS.winterLight,
+        title: "Winter light",
+      },
+      target: {
+        to: "node" as const,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.winterLight}`,
+      },
+    };
+    let currentPlaces: PlaceVm[] = [...placesFixture(0), makeConvPlace([linkA, linkB])];
+    const basePort = placesPort(currentPlaces, docFixture(0));
+    const livePort = {
+      ...basePort,
+      feeds: {
+        get: () => currentPlaces,
+        subscribe: (fn: () => void) => {
+          listeners.add(fn);
+          return () => {
+            listeners.delete(fn);
+          };
+        },
+      },
+    };
+    const updateLinks = (links: PlaceVm["face"]["links"]) => {
+      currentPlaces = [...placesFixture(0), makeConvPlace(links)];
+      act(() => {
+        for (const fn of listeners) fn();
+      });
+    };
+
+    await opened(fakeClient(), { ...shell, places: livePort });
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    await screen.findByTestId("vanish-drawn-face");
+
+    // Open the relation note on the second bank link ("Mentions").
+    const edgeButton = await screen.findByRole("button", {
+      name: /Conversation mentions Winter light/i,
+    });
+    fireEvent.click(edgeButton);
+    expect(
+      await screen.findByRole("dialog", { name: /Conversation mentions Winter light/i }),
+    ).toBeInTheDocument();
+
+    // Remove the second bank link on a same-stone refresh WITHOUT changing stones!
+    updateLinks([linkA]);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: /Conversation mentions Winter light/i }),
+      ).toBeNull(),
+    );
+    // Focus is not stranded on a disconnected node.
+    expect(document.activeElement?.isConnected ?? true).toBe(true);
+
+    // Re-adding a second bank link on a subsequent same-stone refresh MUST NOT make the closed note reappear!
+    updateLinks([linkA, linkB]);
+    await Promise.resolve();
+    expect(
+      screen.queryByRole("dialog", { name: /Conversation mentions Winter light/i }),
+    ).toBeNull();
+
+    // Alt+A IMMEDIATELY works on the remaining eligible bank neighbour!
+    const stayBtn = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-stay"]',
+    ) as HTMLElement;
+    act(() => stayBtn.focus());
+    const altA = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    stayBtn.dispatchEvent(altA);
+    expect(altA.defaultPrevented).toBe(true);
     await waitFor(() =>
       expect(ask).toHaveBeenCalledWith(
         {
@@ -1856,28 +2155,101 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     );
   });
 
-  it("never invokes ASK_HANDOFF, aboutSection, openAboutRow, or ask under phone, tablet, or detached shells (S12)", async () => {
+  it("installs zero companion listeners, subscriptions, loaders, or queries under phone, tablet, or detached shells while retaining detached saved-file actions", async () => {
     const loadSpy = vi.spyOn(ASK_HANDOFF, "load");
     const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    const addListenerSpy = vi.spyOn(window, "addEventListener");
+    const accountsSubSpy = vi.spyOn(accountsStore, "subscribe");
+    const accountSubSpy = vi.spyOn(accountStore, "subscribe");
+    const registrySubSpy = vi.spyOn(shellRegistryStore, "subscribe");
+    const companionSubSpy = vi.spyOn(companionStore, "subscribe");
+    const ipcCommands: string[] = [];
+    mockIPC((command) => {
+      ipcCommands.push(command);
+      return Promise.resolve(null);
+    });
     try {
+      // Measure baseline shellRegistryStore subscriptions of a bare River view (e.g. SearchBar commands).
+      registrySubSpy.mockClear();
+      const bareClient = fakeClient();
+      const bareView = render(<RiverView shell={{ LeafViewer: () => null, places: undefined }} />);
+      await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+      const bareRegistrySubs = registrySubSpy.mock.calls.length;
+      bareView.unmount();
+      void bareClient;
+
       for (const [label, shell, detached] of [
         ["phone", phoneJourneyShell, false],
         ["tablet", tabletJourneyShell, false],
         ["detached", detachedJourneyShell, true],
       ] as const) {
-        await opened(fakeClient(), { ...shell, places: undefined });
+        addListenerSpy.mockClear();
+        accountsSubSpy.mockClear();
+        accountSubSpy.mockClear();
+        registrySubSpy.mockClear();
+        companionSubSpy.mockClear();
+        ipcCommands.length = 0;
+
+        const fake = fakeClient();
+        const calledOps: string[] = [];
+        const wrappedClient = {
+          call: async (op: string, input: unknown) => {
+            calledOps.push(op);
+            if (op === "app.domains") return { domains: [RIVER_DOMAIN] };
+            if (op === "graph.find") return findNodes(input as GraphFindInput);
+            if (op === "graph.river") return fake.frame(input as GraphRiverInput);
+            if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+            throw {
+              code: "NOT_FOUND",
+              reason: "unknown_operation",
+              message: "no",
+              retryable: false,
+            };
+          },
+          watch: () => ({ started: Promise.resolve(), stop() {} }),
+          describe: () => Promise.reject(new Error("unused")),
+        };
+        resetCoreClientForTest(wrappedClient as unknown as CoreClient);
+        const view = render(
+          <RiverView shell={{ ...shell, places: undefined }} detached={detached} />,
+        );
+        await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+
         expect(shell.conversation?.ask, `${label} ask`).toBeUndefined();
         expect(shell.conversation?.aboutSection, `${label} aboutSection`).toBeUndefined();
         expect(shell.conversation?.openAboutRow, `${label} openAboutRow`).toBeUndefined();
         expect(loadSpy, `${label} must never load ASK_HANDOFF`).not.toHaveBeenCalled();
+        expect(
+          addListenerSpy.mock.calls.filter(([type]) => type === "keeper:drives-changed"),
+          `${label} must not attach keeper:drives-changed`,
+        ).toEqual([]);
+        expect(accountsSubSpy, `${label} accountsStore`).not.toHaveBeenCalled();
+        expect(accountSubSpy, `${label} accountStore`).not.toHaveBeenCalled();
+        expect(
+          registrySubSpy.mock.calls.length,
+          `${label} adds zero companion shellRegistryStore subscriptions`,
+        ).toBeLessThanOrEqual(bareRegistrySubs);
+        expect(companionSubSpy, `${label} companionStore`).not.toHaveBeenCalled();
+        expect(calledOps).not.toContain("companion.about_node");
+        expect(ipcCommands.filter((c) => c.startsWith("companion"))).toEqual([]);
+
         if (detached) {
           expect(typeof shell.conversation?.openInT3).toBe("function");
+          expect(typeof shell.conversation?.localEnvironment).toBe("function");
+          expect(typeof shell.conversation?.canChat).toBe("function");
+          expect(typeof shell.conversation?.chat).toBe("function");
         }
-        document.body.innerHTML = "";
+        view.unmount();
       }
     } finally {
       getSpy.mockRestore();
       loadSpy.mockRestore();
+      addListenerSpy.mockRestore();
+      accountsSubSpy.mockRestore();
+      accountSubSpy.mockRestore();
+      registrySubSpy.mockRestore();
+      companionSubSpy.mockRestore();
+      clearMocks();
     }
   });
 });

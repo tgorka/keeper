@@ -156,6 +156,7 @@ export function NodeConversations({
   target,
   graphTick,
   drivesRevision,
+  onBeginActivation,
   onOpenSavedNode,
   onRefuse,
   onBeforeOpen,
@@ -265,12 +266,12 @@ export function NodeConversations({
   }
   const currentGen = renderGenRef.current;
 
-  // Track mount lifetime.
+  // Track mount lifetime without advancing renderGenRef so React StrictMode effect replay keeps
+  // the render's generation intact while per-effect cancellation drops the replayed first query.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      renderGenRef.current += 1;
       activationSeqRef.current += 1;
       cancelPendingReadRef.current?.();
       cancelPendingReadRef.current = null;
@@ -362,7 +363,7 @@ export function NodeConversations({
     let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
     let busyTimer: ReturnType<typeof setTimeout> | null = null;
     let reauthTimer: ReturnType<typeof setTimeout> | null = null;
-    let cancelled = false;
+    let effectCancelled = false;
 
     const clearTimers = () => {
       if (coalesceTimer !== null) {
@@ -380,13 +381,13 @@ export function NodeConversations({
     };
 
     const cancelThisEffect = () => {
-      cancelled = true;
+      effectCancelled = true;
       clearTimers();
     };
     cancelPendingReadRef.current = cancelThisEffect;
 
     const runQuery = (retriedBusy: boolean, retriedReauth: boolean) => {
-      if (cancelled || !mountedRef.current || gen !== renderGenRef.current) return;
+      if (effectCancelled || !mountedRef.current || gen !== renderGenRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
       const capturedAuthoritySig = authoritySig;
       lastQueryStartedAtMsRef.current = Date.now();
@@ -396,7 +397,7 @@ export function NodeConversations({
         nodeId: target.nodeId,
       }).then(
         (vm) => {
-          if (cancelled || !mountedRef.current || gen !== renderGenRef.current) return;
+          if (effectCancelled || !mountedRef.current || gen !== renderGenRef.current) return;
           if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
           const storeNow = companionStore.getState();
           const localNow = companionLocalEnvironment();
@@ -451,7 +452,7 @@ export function NodeConversations({
           });
         },
         (raw: unknown) => {
-          if (cancelled || !mountedRef.current || gen !== renderGenRef.current) return;
+          if (effectCancelled || !mountedRef.current || gen !== renderGenRef.current) return;
           if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
           if (isOffError(raw)) {
             setLoaded({
@@ -601,6 +602,10 @@ export function NodeConversations({
       pressedElement: HTMLElement | null,
     ) => {
       if (activatingRef.current !== null) return;
+      // Synchronously capture River's press-time visit, authority generation, and action id
+      // before cooldown and reverse revalidation begin.
+      const activation = onBeginActivation?.() ?? null;
+      const actionId = activation?.actionId;
       const gen = renderGenRef.current;
       const actSeq = ++activationSeqRef.current;
       const capturedKey = requestKey;
@@ -612,7 +617,7 @@ export function NodeConversations({
       setInlineRefusal(null);
 
       let invalidated = false;
-      let phase: "pre_handoff" | "handoff" | "opening_live" | "done" = "pre_handoff";
+      let modalFocusOpen = false;
       let activeWaitCancel: (() => void) | null = null;
 
       const invalidate = () => {
@@ -624,21 +629,15 @@ export function NodeConversations({
       };
 
       const onWindowBlur = () => {
-        if (keyboard && (phase === "pre_handoff" || phase === "handoff")) {
-          invalidate();
-        }
+        invalidate();
       };
       const onVisibilityChange = () => {
-        if (
-          typeof document !== "undefined" &&
-          document.visibilityState === "hidden" &&
-          (phase === "pre_handoff" || phase === "handoff")
-        ) {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") {
           invalidate();
         }
       };
       const onFocusIn = (event: FocusEvent) => {
-        if (!keyboard || phase !== "pre_handoff") return;
+        if (modalFocusOpen) return;
         const nextTarget = event.target as Node | null;
         if (nextTarget === null) {
           invalidate();
@@ -657,10 +656,33 @@ export function NodeConversations({
         }
       };
       const onSectionFocusOut = (event: FocusEvent) => {
-        if (!keyboard || phase !== "pre_handoff") return;
+        if (modalFocusOpen) return;
         const nextTarget = event.relatedTarget as Node | null;
         if (nextTarget === null || !sectionRef.current?.contains(nextTarget)) {
           invalidate();
+          return;
+        }
+        if (
+          pressedElement !== null &&
+          sectionRef.current.contains(pressedElement) &&
+          nextTarget !== pressedElement
+        ) {
+          invalidate();
+        }
+      };
+      const onModalFocus = (open: boolean) => {
+        modalFocusOpen = open;
+        if (!open && typeof document !== "undefined") {
+          const activeEl = document.activeElement;
+          if (
+            activeEl !== null &&
+            activeEl !== document.body &&
+            activeEl !== document.documentElement &&
+            sectionRef.current?.contains(activeEl) !== true &&
+            activeEl.closest('[role="dialog"], [role="alertdialog"]') === null
+          ) {
+            invalidate();
+          }
         }
       };
 
@@ -675,23 +697,20 @@ export function NodeConversations({
       sectionNode?.addEventListener("focusout", onSectionFocusOut);
       activationCancelRef.current = invalidate;
 
-      const detachPreHandoffFocus = () => {
+      const detachAllListeners = () => {
         if (typeof document !== "undefined") {
           document.removeEventListener("focusin", onFocusIn, true);
+          document.removeEventListener("visibilitychange", onVisibilityChange);
         }
         sectionNode?.removeEventListener("focusout", onSectionFocusOut);
-      };
-      const detachAllListeners = () => {
-        detachPreHandoffFocus();
         if (typeof window !== "undefined") {
           window.removeEventListener("blur", onWindowBlur);
-        }
-        if (typeof document !== "undefined") {
-          document.removeEventListener("visibilitychange", onVisibilityChange);
         }
       };
 
       const context: AboutOpenContext = {
+        actionId,
+        activation: activation ?? undefined,
         keyboard,
         isCurrent: () => {
           if (invalidated) return false;
@@ -713,6 +732,7 @@ export function NodeConversations({
           }
           return true;
         },
+        onModalFocus,
       };
 
       const waitCooldown = (): Promise<boolean> => {
@@ -855,8 +875,6 @@ export function NodeConversations({
           }
 
           if (onBeforeOpen !== undefined) {
-            phase = "handoff";
-            detachPreHandoffFocus();
             try {
               const allowed = await onBeforeOpen(context);
               if (!allowed || !context.isCurrent()) return;
@@ -881,18 +899,32 @@ export function NodeConversations({
             return;
           }
 
-          phase = "opening_live";
-          detachAllListeners();
-
           const opener =
             openAboutRow ??
-            (({ environmentId, threadId }: { environmentId: string; threadId: string }) =>
-              openCompanion({ threadId, environmentId }, { enters: false }));
+            ((
+              { environmentId, threadId }: { environmentId: string; threadId: string },
+              options?: { actionId?: number; isCurrent?: () => boolean },
+            ) =>
+              openCompanion(
+                { threadId, environmentId },
+                {
+                  enters: false,
+                  aboutRow: true,
+                  actionId: options?.actionId,
+                  isCurrent: options?.isCurrent,
+                },
+              ));
           try {
-            const opened = await opener({
-              environmentId: matched.environmentId,
-              threadId: matched.threadId,
-            });
+            const opened = await opener(
+              {
+                environmentId: matched.environmentId,
+                threadId: matched.threadId,
+              },
+              {
+                actionId,
+                isCurrent: context.isCurrent,
+              },
+            );
             if (!context.isCurrent()) return;
             if (!opened) reportRefusal(ABOUT_OPEN_REFUSAL, gen);
           } catch (raw: unknown) {
@@ -912,8 +944,6 @@ export function NodeConversations({
           reportRefusal(ABOUT_STALE_REFUSAL, gen);
           return;
         }
-        phase = "handoff";
-        detachPreHandoffFocus();
         try {
           const opened = await onOpenSavedNode(
             {
@@ -935,7 +965,6 @@ export function NodeConversations({
           keepFocusSafely();
         }
       } finally {
-        phase = "done";
         detachAllListeners();
         if (activationCancelRef.current === invalidate) {
           activationCancelRef.current = null;
@@ -951,6 +980,7 @@ export function NodeConversations({
       target,
       authoritySig,
       drivesRevision,
+      onBeginActivation,
       afterKeysReleased,
       onBeforeOpen,
       openAboutRow,

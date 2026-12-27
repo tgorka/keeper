@@ -94,7 +94,7 @@ type Outcome = Result<CompanionNeighboursVm, Fault>;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SubjectNodeKey {
     /// Mandatory bound server origin confirmed by `Drives::resolve_neighbours`
-    /// using the same active-target verifier as `Drives::about_node` (S1).
+    /// using the same active-target verifier as `Drives::about_node`.
     pub(crate) server: String,
     pub(crate) domain: String,
     pub(crate) node_id: String,
@@ -109,7 +109,7 @@ impl std::fmt::Debug for SubjectNodeKey {
 /// Row freshness fields stored for one local thread in the subject evidence
 /// index (Story 3.4): never stores titles, messages, paths, PRs, or URLs.
 /// Redacted in [`std::fmt::Debug`] so `project_id` and `finished_run_id` never
-/// enter debug logs (S7).
+/// enter debug logs.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct SubjectThreadFreshness {
     pub(crate) project_id: String,
@@ -161,7 +161,7 @@ pub(crate) struct LocalSubjectMatch {
 }
 
 /// Snapshot of matching local subject evidence copied under the leaf lock,
-/// paired with the index's monotonic mutation generation (Story 3.4, B3).
+/// paired with the index's monotonic mutation generation (Story 3.4).
 #[derive(Clone, Default)]
 pub(crate) struct SubjectSnapshot {
     pub(crate) matches: Vec<LocalSubjectMatch>,
@@ -170,7 +170,7 @@ pub(crate) struct SubjectSnapshot {
 }
 
 /// Connected-mode leaf-lock checks performed by [`Slot::verify_about_leaf`]
-/// without ever acquiring `listing` or `index` locks (Story 3.4, B3).
+/// without ever acquiring `listing` or `index` locks (Story 3.4).
 pub(crate) struct AboutLeafConnectedCheck<'a> {
     pub(crate) target: &'a AboutDriveTarget,
     pub(crate) env: &'a str,
@@ -179,7 +179,7 @@ pub(crate) struct AboutLeafConnectedCheck<'a> {
     pub(crate) live_subject_checks: &'a [(String, SubjectThreadFreshness, bool)],
 }
 
-/// Conservative per-heap-allocation allocator metadata/alignment overhead (S3).
+/// Conservative per-heap-allocation allocator metadata/alignment overhead.
 const ALLOC_OVERHEAD: usize = 16;
 
 fn string_heap_bytes(s: &String) -> usize {
@@ -277,7 +277,7 @@ struct SubjectIndex {
     next_seq: u64,
     /// Monotonic counter incremented on EVERY mutation, clear, replacement, or
     /// eviction of `entries` so in-flight `about_node` reads reject evicted
-    /// evidence (B3).
+    /// evidence.
     mutation_gen: u64,
     partial: bool,
     domain_coverage_partial: bool,
@@ -345,7 +345,7 @@ impl SubjectIndex {
         let map_key = (environment_id, thread_id);
         let _ = self.remove_key(&map_key);
         // Always advance mutation_gen on a replacement (including replacing with
-        // empty) so any concurrent `about_node` read re-verifies (B3).
+        // empty) so any concurrent `about_node` read re-verifies.
         self.bump_mutation();
         if subjects_partial {
             self.partial = true;
@@ -821,20 +821,25 @@ struct State {
     subjects: SubjectIndex,
 }
 
+#[cfg(test)]
+type FinishSwitchHook = Arc<dyn Fn() + Send + Sync>;
+
 /// Cached neighbour state, coalescing slot and cooldown timestamps owned by [`Companion`].
 pub struct Slot {
     state: Mutex<State>,
-    /// Monotonic generation incremented on every drive/shell rebind (B2).
+    /// Monotonic generation incremented on every drive/shell rebind.
     drives_gen: AtomicU64,
     /// Monotonic counter advanced on every fence/refusal so an earlier
-    /// in-flight positive grant check cannot clear a later refusal (B3).
+    /// in-flight positive grant check cannot clear a later refusal.
     refusal_seq: AtomicU64,
     /// Single blocking permit held inside the `spawn_blocking` closure running
-    /// `neighbours_stamp` until that closure actually exits (S2).
+    /// `neighbours_stamp` until that closure actually exits.
     blocking_stamp_permit: Arc<Semaphore>,
     /// Bumped on stop, connect, disconnect, stream loss, row/project change,
     /// drive rebind, or server environment switch to wake and cancel in-flight work.
     invalidated: watch::Sender<u64>,
+    #[cfg(test)]
+    before_finish_switch_hook: Mutex<Option<FinishSwitchHook>>,
 }
 
 impl Default for Slot {
@@ -845,6 +850,8 @@ impl Default for Slot {
             refusal_seq: AtomicU64::new(0),
             blocking_stamp_permit: Arc::new(Semaphore::new(1)),
             invalidated: watch::Sender::new(0),
+            #[cfg(test)]
+            before_finish_switch_hook: Mutex::new(None),
         }
     }
 }
@@ -964,7 +971,7 @@ impl Slot {
 
     /// Record a drive binding change: advance `drives_gen`, clear cached
     /// results and local subject evidence, cancel any in-flight lookup, and
-    /// wake waiters (B2; Story 3.4).
+    /// wake waiters (Story 3.4).
     pub(crate) fn rebound(&self) {
         self.drives_gen.fetch_add(1, Ordering::SeqCst);
         let (active, stamp) = {
@@ -1480,7 +1487,7 @@ impl Slot {
     /// Evict subject entries discovered to be stale/missing during listing
     /// revalidation (called strictly AFTER releasing `listing`), confirming
     /// that `SubjectIndex::mutation_gen` has not advanced concurrently and
-    /// returning the updated `mutation_gen` (Story 3.4, B3).
+    /// returning the updated `mutation_gen` (Story 3.4).
     pub(crate) fn evict_stale_subjects_checked(
         &self,
         env: &str,
@@ -1511,9 +1518,8 @@ impl Slot {
     }
 
     /// Leaf-lock final verification before `companion.about_node` publishes a
-    /// result (Story 3.4, B3 & S2). NEVER acquires `listing` or `index` locks
-    /// and NEVER calls `companion.switched_on()` (SQLite) while holding
-    /// `self.state`.
+    /// result (Story 3.4). NEVER acquires `listing` or `index` locks and NEVER
+    /// calls `companion.switched_on()` (SQLite) while holding `self.state`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify_about_leaf(
         &self,
@@ -1584,6 +1590,67 @@ impl Slot {
         )
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replace_thread_subjects_for_test(
+        &self,
+        connection_gen: u64,
+        drives_gen: u64,
+        binding_rev: u64,
+        drives_revision: u64,
+        environment_id: &str,
+        thread_id: &str,
+        freshness: SubjectThreadFreshness,
+        from_archive: bool,
+        subjects: Vec<SubjectNodeKey>,
+    ) {
+        let mut state = lock(&self.state);
+        state.subjects.replace_thread(
+            connection_gen,
+            drives_gen,
+            binding_rev,
+            drives_revision,
+            environment_id.to_owned(),
+            thread_id.to_owned(),
+            freshness,
+            from_archive,
+            subjects,
+            false,
+            false,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_finish_switch_hook(&self, hook: Option<FinishSwitchHook>) {
+        *lock(&self.before_finish_switch_hook) = hook;
+    }
+
+    #[cfg(test)]
+    fn invoke_before_finish_switch_hook(&self) {
+        let hook = lock(&self.before_finish_switch_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_waiters_count(&self) -> Option<usize> {
+        lock(&self.state)
+            .in_flight
+            .as_ref()
+            .map(|f| f.waiters.load(Ordering::SeqCst))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_in_flight(&self) -> bool {
+        lock(&self.state).in_flight.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached(&self) -> bool {
+        lock(&self.state).cached.is_some()
+    }
+
     /// Drop recent-start records older than the 30 s cooldown window.
     pub(crate) fn prune_starts(&self, now_ms: u64) {
         let mut state = lock(&self.state);
@@ -1594,7 +1661,7 @@ impl Slot {
         self.invalidated.subscribe()
     }
 
-    /// Single-flight stamp admission (S2): reserve the one blocking
+    /// Single-flight stamp admission: reserve the one blocking
     /// `neighbours_stamp` slot before spawning, coalesce identical callers and
     /// same-generation verifiers onto it, and refuse conflicting cold callers
     /// with `Fault::Busy` before any blocking walk starts.
@@ -1883,9 +1950,15 @@ impl InFlightGuard<'_> {
         started_at_ms: u64,
         outcome: Result<ResolvedNeighbours, Fault>,
     ) -> Outcome {
-        self.finished = true;
-        // Read authoritative switch OUTSIDE all locks via deadline-aware
-        // `spawn_blocking` (Story 3.4, S2).
+        // Keep `self.finished = false` (guard armed) across EVERY `.await` so
+        // cancellation/drop during any awaited switch check always runs `Drop`
+        // to clear `state.in_flight` and wake joined waiters.
+        #[cfg(test)]
+        if outcome.is_ok() {
+            self.slot.invoke_before_finish_switch_hook();
+        }
+        // Read authoritative switch OUTSIDE all locks via bounded coalesced
+        // `spawn_blocking` (Story 3.4).
         let switch_check = if outcome.is_ok() {
             match companion
                 .check_switched_on_before_deadline(
@@ -2005,6 +2078,8 @@ impl InFlightGuard<'_> {
                 false
             }
         });
+        // Disarm ONLY synchronously after slot cleanup and terminal notification.
+        self.finished = true;
         final_outcome
     }
 }
@@ -2200,35 +2275,61 @@ async fn neighbours_inner(
         Plan::Wait(mut rx) => {
             let waited: Outcome = {
                 let rx_peek = rx.clone();
-                let wait_fut = tokio::time::timeout_at(
-                    deadline,
-                    companion.until_off(async {
-                        rx.wait_for(Option::is_some)
-                            .await
-                            .map(|guard| guard.as_ref().cloned())
-                    }),
-                );
-                tokio::pin!(wait_fut);
+                let sleep_deadline = tokio::time::sleep_until(deadline);
+                tokio::pin!(sleep_deadline);
                 loop {
+                    let switch_changed = companion.switch_changed();
+                    if companion.neighbours().fenced_reason() == Some(CompanionReason::Off) {
+                        break Err(Fault::Unavailable(CompanionReason::Off));
+                    }
+                    if companion.switch_generation() != ctx.switch_gen {
+                        let _ = companion
+                            .check_switched_on_before_deadline(
+                                deadline,
+                                Fault::Unavailable(CompanionReason::NotRunning),
+                            )
+                            .await?;
+                        break Err(Fault::Busy);
+                    }
                     tokio::select! {
                         biased;
                         changed = invalidated.changed() => {
                             let done = rx_peek.borrow().clone();
                             if let Some(Err(fault)) = done {
-                                return Err(fault);
+                                break Err(fault);
                             }
                             if changed.is_err() {
-                                return Err(invalidated_fault(companion, ctx.switch_gen, gen_before, env));
+                                break Err(invalidated_fault(companion, ctx.switch_gen, gen_before, env));
                             }
-                            recheck_all_valid(companion, &ctx)?;
+                            if let Err(fault) = recheck_all_valid(companion, &ctx) {
+                                break Err(fault);
+                            }
                         }
-                        res = &mut wait_fut => {
+                        () = switch_changed => {
+                            match companion
+                                .check_switched_on_before_deadline(
+                                    deadline,
+                                    Fault::Unavailable(CompanionReason::NotRunning),
+                                )
+                                .await
+                            {
+                                Ok(gen_now) if gen_now == ctx.switch_gen => {}
+                                Ok(_) => break Err(Fault::Busy),
+                                Err(fault) => break Err(fault),
+                            }
+                        }
+                        () = &mut sleep_deadline => {
+                            break Err(Fault::Unavailable(CompanionReason::NotRunning));
+                        }
+                        res = async {
+                            rx.wait_for(Option::is_some)
+                                .await
+                                .map(|guard| guard.as_ref().cloned())
+                        } => {
                             break match res {
-                                Err(_) => Err(Fault::Unavailable(CompanionReason::NotRunning)),
-                                Ok(Err(reason)) => Err(Fault::Unavailable(reason)),
-                                Ok(Ok(Ok(value))) => value
+                                Ok(value) => value
                                     .unwrap_or(Err(Fault::Unavailable(CompanionReason::NotConnected))),
-                                Ok(Ok(Err(_))) => Err(invalidated_fault(companion, ctx.switch_gen, gen_before, env)),
+                                Err(_) => Err(invalidated_fault(companion, ctx.switch_gen, gen_before, env)),
                             };
                         }
                     }
@@ -2858,7 +2959,7 @@ fn ensure_local_row_unchanged(
 
 /// Validate bounded canonical explicit node subjects from
 /// `facts.explicit_subjects` BEFORE drive verification and BEFORE applying the
-/// 8-valid-subject cap (Story 3.4, S1): deduplicates newest-first up to
+/// 8-valid-subject cap (Story 3.4): deduplicates newest-first up to
 /// [`MAX_NOTE_CANDIDATES`] (32) so nonexistent references never displace valid
 /// older matches from the 8 stored slots.
 fn validate_explicit_subjects(
@@ -2909,7 +3010,7 @@ fn validate_explicit_subjects(
 /// Bind each verified explicit subject from `reply.subjects` to its EXACT
 /// uniquely held server (never borrowing another domain's server, never storing
 /// a wildcard, and never retaining absent/unverified targets), applying the
-/// [`MAX_SUBJECTS_PER_THREAD`] (8) cap ONLY after verification (Story 3.4, S1).
+/// [`MAX_SUBJECTS_PER_THREAD`] (8) cap ONLY after verification (Story 3.4).
 fn bind_explicit_subjects(
     companion: &Companion,
     validated: &[AboutSubjectLink],
@@ -8388,7 +8489,7 @@ mod tests {
             .expect("t2 empty");
         assert_eq!(bench.companion.neighbours().subject_index_stats().0, 0);
 
-        // 7. Redacted subject and freshness Debug never leak sensitive canaries (S7).
+        // 7. Redacted subject and freshness Debug never leak sensitive canaries.
         let key = SubjectNodeKey {
             server: "https://SENTINEL-SRV.example".to_owned(),
             domain: "SENTINEL-DOM".to_owned(),
@@ -8414,13 +8515,13 @@ mod tests {
         );
     }
 
-    /// Story 3.4 (S1): Explicit subjects are resolved against held servers BEFORE
+    /// Story 3.4: Explicit subjects are resolved against held servers BEFORE
     /// the 8-valid-subject cap; never borrow an unrelated server or store a
     /// wildcard; nonexistent targets never displace valid older matches and
     /// creating a previously missing node later creates zero evidence without
     /// another observation.
     #[tokio::test]
-    async fn story_3_4_s1_explicit_subjects_verify_server_and_ignore_missing_before_cap() {
+    async fn story_3_4_explicit_subjects_verify_server_and_ignore_missing_before_cap() {
         use keeper_ports::companion::{
             AboutDriveTarget, AboutSubjectLink, NeighbourNoteRequest, NeighbourNoteTarget,
             ResolvedNeighbourKind, ResolvedNeighbourNode,
@@ -8486,7 +8587,7 @@ mod tests {
         );
 
         let bench = ready_bench(script, Vec::new()).await;
-        bench.drives.set_neighbours_stamp("stamp-s1");
+        bench.drives.set_neighbours_stamp("stamp-verified-subjects");
         // Unrelated note lives on srv-a / doma.
         bench.drives.resolve_note(
             NeighbourNoteRequest {
@@ -8627,12 +8728,12 @@ mod tests {
             .is_empty());
     }
 
-    /// Story 3.4 (S2): A stalled settings database reader (`Switch::on`) never
+    /// Story 3.4: A stalled settings database reader (`Switch::on`) never
     /// holds `neighbours.state`; concurrent `rebound()` / invalidation acquires
     /// the leaf lock immediately, and releasing after deadline produces zero
     /// late success or index publication.
     #[tokio::test(start_paused = true)]
-    async fn story_3_4_s2_stalled_settings_reader_never_blocks_leaf_lock_or_publishes_late() {
+    async fn story_3_4_stalled_settings_reader_never_blocks_leaf_lock_or_publishes_late() {
         use std::sync::atomic::AtomicUsize;
 
         struct BarrierSwitch {
@@ -8702,7 +8803,7 @@ mod tests {
         let fake = FakeCompanionServer::new(script);
         let clock = FakeClock::at(100_000);
         let drives = Arc::new(keeper_testkit::companion::FixedDrives::default());
-        drives.set_neighbours_stamp("stamp-s2");
+        drives.set_neighbours_stamp("stamp-stalled-switch");
         drives.verify_subject("https://hq.example", "work", "n1");
         let companion = Companion::new(Lent {
             server: Some(Arc::new(fake)),
@@ -8758,11 +8859,227 @@ mod tests {
             *lock(m) = true;
             cv.notify_all();
         }
+        companion.wait_switch_probe_idle().await;
         assert_eq!(companion.neighbours().subject_index_stats().0, 0);
     }
 
+    /// Story 3.4: Cancelling/aborting a forward lookup leader while suspended
+    /// inside `InFlightGuard::finish`'s final `Switch::on()` read MUST clear
+    /// the forward flight slot via `Drop`, wake any joined waiter promptly,
+    /// publish zero stale cache/subject entries, and allow a subsequent lookup
+    /// for a different key after cooldown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn story_3_4_cancel_during_finish_settings_read_releases_slot_and_wakes_waiter() {
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                *lock(m) = true;
+                cv.notify_all();
+            }
+        }
+
+        struct ArmableBarrierSwitch {
+            on: AtomicBool,
+            gen: AtomicU64,
+            armed: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            changed: watch::Sender<u64>,
+        }
+
+        impl keeper_ports::companion::Switch for ArmableBarrierSwitch {
+            fn on(&self) -> bool {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    let (m, cv) = &*self.gate;
+                    let mut released = lock(m);
+                    while !*released {
+                        released = cv
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                self.on.load(Ordering::SeqCst)
+            }
+            fn changed(&self) -> keeper_ports::companion::BoxFuture<'static, ()> {
+                let mut rx = self.changed.subscribe();
+                Box::pin(async move {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                })
+            }
+            fn generation(&self) -> u64 {
+                self.gen.load(Ordering::SeqCst)
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let _release_guard = ReleaseOnDrop(Arc::clone(&gate));
+        let switch = Arc::new(ArmableBarrierSwitch {
+            on: AtomicBool::new(true),
+            gen: AtomicU64::new(1),
+            armed: AtomicBool::new(false),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+            changed: watch::Sender::new(0),
+        });
+
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t1", "p1", 100), thread("t2", "p1", 200)];
+        script.neighbour_facts.insert(
+            "t1".to_owned(),
+            NeighbourFacts {
+                explicit_subjects: vec![AboutSubjectLink {
+                    domain: "work".to_owned(),
+                    node_id: "n1".to_owned(),
+                    uri: keeper_link_api::node_link("work", "n1"),
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+        script.neighbour_facts.insert(
+            "t2".to_owned(),
+            NeighbourFacts {
+                explicit_subjects: vec![AboutSubjectLink {
+                    domain: "work".to_owned(),
+                    node_id: "n2".to_owned(),
+                    uri: keeper_link_api::node_link("work", "n2"),
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+
+        let fake = FakeCompanionServer::new(script);
+        let clock = Arc::new(FakeClock::at(100_000));
+        let drives = Arc::new(keeper_testkit::companion::FixedDrives::default());
+        drives.set_neighbours_stamp("stamp-cancel-finish");
+        drives.verify_subject("https://hq.example", "work", "n1");
+        drives.verify_subject("https://hq.example", "work", "n2");
+
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(fake)),
+            switch: Arc::clone(&switch) as Arc<dyn keeper_ports::companion::Switch>,
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&drives) as Arc<dyn keeper_ports::companion::Drives>,
+        });
+
+        companion.probe().await.expect("probe");
+        companion.listing(|listing| {
+            listing.replace(
+                Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1", Some("/drives/work/repo"))],
+                    threads: vec![thread("t1", "p1", 100), thread("t2", "p1", 200)],
+                    older_settled: 0,
+                },
+                100_000,
+            );
+            listing.set_live(true, 100_000);
+        });
+
+        // Arm the switch barrier specifically when `InFlightGuard::finish` enters
+        // its final `check_switched_on_before_deadline`!
+        let sw_arm = Arc::clone(&switch);
+        companion
+            .neighbours()
+            .set_before_finish_switch_hook(Some(Arc::new(move || {
+                sw_arm.armed.store(true, Ordering::SeqCst);
+            })));
+
+        // Hold `resolve_neighbours` so a waiter can deterministically join `t1`'s
+        // forward flight before the leader enters `InFlightGuard::finish`.
+        let (resolve_entered, release_resolve) = drives.hold_resolve_neighbours();
+        let mut resolve_wait = Box::pin(resolve_entered.notified());
+        resolve_wait.as_mut().enable();
+
+        let mut finish_switch_wait = Box::pin(entered.notified());
+        finish_switch_wait.as_mut().enable();
+
+        let c1 = Arc::clone(&companion);
+        let c2 = Arc::clone(&companion);
+        let leader = tokio::spawn(async move { neighbours(&c1, input(ENVIRONMENT, "t1")).await });
+        tokio::time::timeout(Duration::from_secs(2), resolve_wait)
+            .await
+            .expect("leader entered resolve_neighbours");
+
+        let waiter = tokio::spawn(async move { neighbours(&c2, input(ENVIRONMENT, "t1")).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if companion.neighbours().in_flight_waiters_count() == Some(1) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter joined t1 in-flight slot");
+
+        // Release resolve_neighbours -> leader enters `InFlightGuard::finish` and
+        // suspends in the final `Switch::on()` read!
+        release_resolve();
+        tokio::time::timeout(Duration::from_secs(2), finish_switch_wait)
+            .await
+            .expect("leader paused in InFlightGuard::finish Switch::on()");
+        assert!(
+            companion.neighbours().has_in_flight(),
+            "in-flight slot is held while leader awaits finish switch check"
+        );
+
+        // Abort/drop the leader future while suspended in `InFlightGuard::finish`!
+        leader.abort();
+        let _ = leader.await;
+
+        // 1. Waiter MUST complete promptly (even while Switch::on() barrier is still held!).
+        let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must not hang after leader abort")
+            .expect("waiter join");
+        assert!(
+            waiter_res.is_err(),
+            "aborted leader must never publish stale VM to waiter: {waiter_res:?}"
+        );
+
+        // 2. Slot MUST be cleared and ZERO stale cache/subject entries published!
+        assert!(
+            !companion.neighbours().has_in_flight(),
+            "forward lookup slot must NOT be stranded after leader abort"
+        );
+        assert!(
+            !companion.neighbours().has_cached(),
+            "aborted leader must not populate neighbour cache"
+        );
+        assert_eq!(
+            companion.neighbours().subject_index_stats().0,
+            0,
+            "aborted leader must not publish stale subject index entries"
+        );
+
+        // 3. Release barrier, clear test hook, advance past cooldown -> lookup for
+        //    a DIFFERENT key (`t2`) succeeds cleanly!
+        companion.neighbours().set_before_finish_switch_hook(None);
+        {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        companion.wait_switch_probe_idle().await;
+        clock.advance(GLOBAL_COOLDOWN_MS + 1);
+        let t2_res = neighbours(&companion, input(ENVIRONMENT, "t2"))
+            .await
+            .expect("subsequent lookup for different key must succeed after cooldown");
+        assert!(!t2_res.partial);
+        assert_eq!(companion.neighbours().subject_index_stats().0, 1);
+    }
+
     /// Story 3.4: subject index enforces 64-thread LRU cap, 8-subject-per-thread
-    /// cap, conservative 256 KiB retained RAM cap (S3), and marks `partial = true`
+    /// cap, conservative 256 KiB retained RAM cap, and marks `partial = true`
     /// on truncation/eviction; `rebound()`, `fence_and_clear()`,
     /// `invalidate_archived()`, and `reconcile_listing()` evict synchronously.
     #[test]
@@ -8781,7 +9098,7 @@ mod tests {
             node_id: id.to_owned(),
         };
 
-        // Independent conservative retained allocation calculator (S3) verifying
+        // Independent conservative retained allocation calculator verifying
         // `SubjectIndex` never undercounts map table, cloned keys, or Vec/String capacity.
         let independent_retained_bytes = |idx: &SubjectIndex| -> usize {
             let table =
@@ -8885,7 +9202,7 @@ mod tests {
         );
 
         // 3. 256 KiB total retained allocation cap with maximal keys & 1-element
-        //    buckets AND 8-element maximal buckets (S3).
+        //    buckets AND 8-element maximal buckets.
         idx.clear_all();
         let max_env = "e".repeat(128);
         let max_proj = "p".repeat(512);

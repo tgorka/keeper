@@ -2748,12 +2748,14 @@ async fn legacy_file_without_t3_about_is_not_rewritten_until_genuine_change() {
     );
 }
 
-/// Story 3.4 (S5): Shaped-save path (`verified_entry_subject`) enforces exact
+/// Story 3.4: Shaped-save path (`verified_entry_subject`) enforces exact
 /// parity with the shared TS/Rust subject grammar: rejected lines (empty or
-/// whitespace-only title, >120 scalars, single trailing LF/CR/CRLF, mixed
-/// separators) NEVER emit `t3_about`, even if `Message::about_subject` was set!
+/// whitespace-only title, >120 scalars, disallowed joiners/variation selectors
+/// such as `é\u{200D}` or `a\u{FE0F}`, bidi/soft-hyphen/tag chars, single
+/// trailing LF/CR/CRLF, mixed separators) NEVER emit `t3_about`, even if
+/// `Message::about_subject` was set!
 #[tokio::test(start_paused = true)]
-async fn story_3_4_s5_shaped_save_rejects_nonconforming_subject_vectors() {
+async fn story_3_4_shaped_save_rejects_nonconforming_subject_vectors() {
     use keeper_ports::companion::AboutSubjectLink;
 
     let drive = Drive::new();
@@ -2761,14 +2763,24 @@ async fn story_3_4_s5_shaped_save_rejects_nonconforming_subject_vectors() {
 
     let subj = AboutSubjectLink {
         domain: "work".to_owned(),
-        node_id: "node-s5".to_owned(),
-        uri: "keeper://d/work/node/node-s5".to_owned(),
+        node_id: "node-grammar".to_owned(),
+        uri: "keeper://d/work/node/node-grammar".to_owned(),
     };
     let over_title = format!("About \"{}\" ({}):\n\nBody", "a".repeat(121), subj.uri);
     let over_bytes = format!("About \"{}\" ({}):\n\nBody", "🌊".repeat(121), subj.uri);
     let negatives = [
         format!("About \"\" ({}):\n\nBody", subj.uri),
         format!("About \"   \" ({}):\n\nBody", subj.uri),
+        format!("About \"é\u{200d}\" ({}):\n\nBody", subj.uri),
+        format!("About \"a\u{200d}\" ({}):\n\nBody", subj.uri),
+        format!("About \"a\u{fe0f}\" ({}):\n\nBody", subj.uri),
+        format!("About \"a\u{fe0e}\" ({}):\n\nBody", subj.uri),
+        format!("About \"a\u{fe00}\" ({}):\n\nBody", subj.uri),
+        format!("About \"а\u{200d}\" ({}):\n\nBody", subj.uri),
+        format!("About \"α\u{200c}\" ({}):\n\nBody", subj.uri),
+        format!("About \"x\u{061c}y\" ({}):\n\nBody", subj.uri),
+        format!("About \"x\u{00ad}y\" ({}):\n\nBody", subj.uri),
+        format!("About \"x\u{e0041}y\" ({}):\n\nBody", subj.uri),
         format!("About \"Single LF\" ({}):\n", subj.uri),
         format!("About \"Single CR\" ({}):\r", subj.uri),
         format!("About \"Single CRLF\" ({}):\r\n", subj.uri),
@@ -2779,7 +2791,7 @@ async fn story_3_4_s5_shaped_save_rejects_nonconforming_subject_vectors() {
         over_bytes,
     ];
 
-    let mut t1 = thread("t-s5-neg");
+    let mut t1 = thread("t-grammar-neg");
     drive.list(drive.companion(), std::slice::from_ref(&t1));
     let neg_msgs: Vec<Message> = negatives
         .iter()
@@ -2802,8 +2814,9 @@ async fn story_3_4_s5_shaped_save_rejects_nonconforming_subject_vectors() {
         "rejected subject vectors must NEVER produce t3_about:\n{saved_neg}"
     );
 
-    // Positive vector (exact EOF, exact LF blank, exact CRLF blank) DOES emit `t3_about`.
-    let mut t2 = thread("t-s5-pos");
+    // Positive vectors (exact EOF, exact CRLF blank, Arabic ZWNJ, emoji ZWJ,
+    // and extended-pictographic VS16) DO emit `t3_about`.
+    let mut t2 = thread("t-grammar-pos");
     t1.updated_at_ms += 1;
     drive.list(drive.companion(), &[t1, t2.clone()]);
     let subj_eof = AboutSubjectLink {
@@ -2815,6 +2828,21 @@ async fn story_3_4_s5_shaped_save_rejects_nonconforming_subject_vectors() {
         domain: "work".to_owned(),
         node_id: "node-crlf".to_owned(),
         uri: "keeper://d/work/node/node-crlf".to_owned(),
+    };
+    let subj_ar = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-arabic".to_owned(),
+        uri: "keeper://d/work/node/node-arabic".to_owned(),
+    };
+    let subj_zwj = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-emoji-zwj".to_owned(),
+        uri: "keeper://d/work/node/node-emoji-zwj".to_owned(),
+    };
+    let subj_vs16 = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-emoji-vs16".to_owned(),
+        uri: "keeper://d/work/node/node-emoji-vs16".to_owned(),
     };
     let pos_msgs = vec![
         Message {
@@ -2833,6 +2861,33 @@ async fn story_3_4_s5_shaped_save_rejects_nonconforming_subject_vectors() {
                 &format!("About \"CRLF\" ({}):\r\n\r\nQuestion", subj_crlf.uri),
             )
         },
+        Message {
+            about_subject: Some(subj_ar.clone()),
+            ..message(
+                "m-pos-3",
+                Role::Person,
+                &format!(
+                    "About \"\u{0628}\u{200c}\u{0647}\" ({}):\n\nQuestion",
+                    subj_ar.uri
+                ),
+            )
+        },
+        Message {
+            about_subject: Some(subj_zwj.clone()),
+            ..message(
+                "m-pos-4",
+                Role::Person,
+                &format!("About \"👩\u{200d}🔬\" ({}):\n\nQuestion", subj_zwj.uri),
+            )
+        },
+        Message {
+            about_subject: Some(subj_vs16.clone()),
+            ..message(
+                "m-pos-5",
+                Role::Person,
+                &format!("About \"☀\u{fe0f}\" ({}):\n\nQuestion", subj_vs16.uri),
+            )
+        },
     ];
     t2.updated_at_ms += 1;
     drive.say(&t2.id, &pos_msgs);
@@ -2848,6 +2903,6 @@ async fn story_3_4_s5_shaped_save_rejects_nonconforming_subject_vectors() {
     let saved_pos = drive.read(&pos_file);
     assert_eq!(
         field(&saved_pos, "t3_about"),
-        r#"["keeper://d/work/node/node-eof", "keeper://d/work/node/node-crlf"]"#
+        r#"["keeper://d/work/node/node-eof", "keeper://d/work/node/node-crlf", "keeper://d/work/node/node-arabic", "keeper://d/work/node/node-emoji-zwj", "keeper://d/work/node/node-emoji-vs16"]"#
     );
 }

@@ -8,7 +8,7 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
   DomainVm,
@@ -18,6 +18,7 @@ import type {
   GraphViewNodeOutput,
   ViewNode,
 } from "@/lib/core/gen/operations";
+import { withPlaceViewAction } from "@/lib/places/requested-place";
 import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { editNode, growRiver, RIVER_DOMAIN, RIVER_IDS, viewNode } from "../../../dev/river-fixture";
 import {
@@ -30,8 +31,10 @@ import {
   type AskDispatchHost,
   type AskLiveContext,
   openSavedAboutNode,
+  peekFileApproval,
   prepareAboutLiveOpen,
   resetAskHandoffForTest,
+  settleAboutOpen,
 } from "./ask-handoff";
 import type { Atlas, Place } from "./atlas";
 import { ASK_HANDOFF, FACE_FILTER } from "./pressed";
@@ -855,6 +858,10 @@ describe("axe (E02-REQ-44)", () => {
 });
 
 describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () => {
+  beforeEach(() => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  });
+
   it("reacts to subscribeAvailability, hides while editing, and restores expansion on return from conversation", async () => {
     rig();
     let available = false;
@@ -863,8 +870,10 @@ describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () =>
       available = next;
       for (const listener of listeners) listener();
     };
-    const ask = vi.fn(async () => {
-      primaryViewStore.setState({ view: COMPANION_VIEW });
+    const ask = vi.fn(async (_subject, opts?: { actionId?: number }) => {
+      withPlaceViewAction(opts?.actionId, () =>
+        primaryViewStore.setState({ view: COMPANION_VIEW }),
+      );
       return true;
     });
     const shell: JourneyShell = {
@@ -926,10 +935,11 @@ describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () =>
     await waitFor(() => expect(panel()).toHaveAttribute("data-expanded", "true"));
   });
 
-  it("expires Inspector return token immediately on separate-window Ask or refusal so a later ordinary Companion visit never restores a closed Inspector (S6)", async () => {
+  it("expires Inspector return token on separate-window Ask, refusal, or interleaved ordinary full-screen visit", async () => {
     rig();
-    // Separate-window Ask resolves true WITHOUT changing primaryViewStore or departing River!
-    const ask = vi.fn(async () => true);
+    let resolvePendingAsk!: (ok: boolean) => void;
+    let askImpl: () => Promise<boolean> = async () => true;
+    const ask = vi.fn(() => askImpl());
     const shell: JourneyShell = {
       LeafViewer: () => null,
       conversation: {
@@ -962,12 +972,31 @@ describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () =>
     await Promise.resolve();
     expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
 
-    // 2. Refused Ask from Inspector also expires return token before a later ordinary visit.
-    ask.mockResolvedValueOnce(false);
+    // 2. While a separate-window Ask is STILL PENDING (before settlement), an ordinary full-screen
+    // Companion visit (no actionId) MUST NOT claim the return token or restore Inspector on return!
+    askImpl = () =>
+      new Promise<boolean>((resolve) => {
+        resolvePendingAsk = resolve;
+      });
     fireEvent.click(rowOf(RIVER_IDS.harborWalk));
     await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
     fireEvent.click(await screen.findByTestId("inspector-ask-about"));
     await waitFor(() => expect(ask).toHaveBeenCalledTimes(2));
+    fireEvent.click(within(panel()).getByRole("button", { name: "Close inspector" }));
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    act(() => primaryViewStore.setState({ view: COMPANION_VIEW }));
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await Promise.resolve();
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    resolvePendingAsk(true);
+    await Promise.resolve();
+
+    // 3. Refused Ask from Inspector also expires return token before a later ordinary visit.
+    askImpl = async () => false;
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    fireEvent.click(await screen.findByTestId("inspector-ask-about"));
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(3));
     fireEvent.click(within(panel()).getByRole("button", { name: "Close inspector" }));
     act(() => primaryViewStore.setState({ view: COMPANION_VIEW }));
     act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
@@ -977,6 +1006,9 @@ describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () =>
 });
 
 describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", () => {
+  beforeEach(() => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  });
   it("loads lazily only on expansion, focuses heading from collapsed fact, hides in edit mode, and wires graphTick including watch loss", async () => {
     const t = rig({
       answer: (operation, input) => {
@@ -1098,7 +1130,7 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
     expect(openWindow).not.toHaveBeenCalled();
   });
 
-  it("enforces fresh resolution, exact matching second place, live file binding, and cancellation across ASK_HANDOFF load, link read, and dirty-file approval (B2)", async () => {
+  it("enforces press-time activation capture, fresh resolution, exact matching second place, live file binding, overlapping action settlement, and cancellation across async boundaries", async () => {
     const DRIVE_A: DomainVm = { server: "https://hq-a.example", domain: "alpha" };
     const DRIVE_B: DomainVm = { server: "https://hq-b.example", domain: "beta" };
     const savedNode: GraphRiverNodeVm = {
@@ -1323,7 +1355,7 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
     expect(openViewer).not.toHaveBeenCalled();
     expect(refuse).not.toHaveBeenCalled();
 
-    // 4. Blur during keyboard live-open key-release wait cancels prepareAboutLiveOpen (B2).
+    // 4. Blur during keyboard live-open key-release wait cancels prepareAboutLiveOpen.
     const releaseKeysRef: { current: (() => void) | null } = { current: null };
     const hostLive = makeHost();
     hostLive.live.current.shell = {
@@ -1354,15 +1386,76 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
     releaseKeysRef.current?.();
     expect(await livePending).toBe(false);
 
-    // 5. Pause ASK_HANDOFF.load() inside WaterInspector and close Inspector before it resolves -> ZERO navigation!
+    // 4b. Overlapping live-row settlement: an older actionId failing NEVER clears a newer actionId's approval!
+    const doorMock = {
+      ask: (go: () => void) => go(),
+      leave: () => {},
+      closeApproved: () => {},
+      editVersion: () => 5,
+      penDown: () => false,
+      asking: () => false,
+      back: () => {},
+      owns: () => false,
+      holds: () => false,
+    };
+    const hostOverlap = makeHost();
+    hostOverlap.live.current.filed = true;
+    hostOverlap.live.current.openLeaf = {
+      node: savedNode,
+      place: rightPlace,
+      path: [],
+      row: null,
+      returnTo: null,
+      over: null,
+      step: false,
+    };
+    hostOverlap.live.current.rawFile = {
+      modal: false,
+      door: { current: doorMock },
+    } as unknown as AskLiveContext["rawFile"];
+    expect(
+      await prepareAboutLiveOpen(
+        { server: DRIVE_B.server, domain: DRIVE_B.domain, nodeId: "n-parent" },
+        hostOverlap,
+        {
+          actionId: 101,
+          originTicket: ticket,
+          originAuthorityGen: authority,
+          isCurrent: () => true,
+        },
+      ),
+    ).toBe(true);
+    expect(
+      await prepareAboutLiveOpen(
+        { server: DRIVE_B.server, domain: DRIVE_B.domain, nodeId: "n-parent" },
+        hostOverlap,
+        {
+          actionId: 102,
+          originTicket: ticket,
+          originAuthorityGen: authority,
+          isCurrent: () => true,
+        },
+      ),
+    ).toBe(true);
+    // Settling older actionId 101 as failed MUST NOT clear newer actionId 102's staged approval!
+    settleAboutOpen(101, false);
+    expect(peekFileApproval(ticket, 102)).not.toBeNull();
+    expect(peekFileApproval(ticket, undefined)).toBeNull();
+    settleAboutOpen(102, false);
+    expect(peekFileApproval(ticket, 102)).toBeNull();
+
+    // 5. Capture visit/authority AT ACTIVATION via onBeginActivation and reject if visit shifts before handoff,
+    // AND pause ASK_HANDOFF.load() inside WaterInspector and close Inspector before it resolves -> ZERO navigation!
     rig();
+    const beginRef: { current: AboutSectionProps["onBeginActivation"] } = { current: undefined };
     const triggerSavedRef: {
       current:
         | ((t: { server: string; domain: string; nodeId: string }, c?: AboutOpenContext) => unknown)
         | null;
     } = { current: null };
     const aboutSection = vi.fn(async () => {
-      return function PauseTestSection({ onOpenSavedNode }: AboutSectionProps) {
+      return function PauseTestSection({ onBeginActivation, onOpenSavedNode }: AboutSectionProps) {
+        beginRef.current = onBeginActivation;
         triggerSavedRef.current = onOpenSavedNode;
         return <section data-testid="pause-about-section" />;
       };
@@ -1391,6 +1484,28 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
     fireEvent.click(screen.getByTestId("inspector-conversations-fact"));
     await screen.findByTestId("pause-about-section");
 
+    // Capture activation snapshot BEFORE a visit shift; passing stale activation token rejects immediately!
+    const capturedActivation = beginRef.current?.();
+    expect(capturedActivation).not.toBeNull();
+    expect(capturedActivation?.actionId).toBeGreaterThan(0);
+    // Simulate a visit shift (click another row, then back to Harbor walk so Inspector target matches again
+    // while visitTicket has advanced!).
+    fireEvent.click(rowOf(RIVER_IDS.winterLight));
+    await waitFor(() => expect(within(panel()).getByText("Winter light")).toBeInTheDocument());
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    const staleByActivation = await triggerSavedRef.current?.(
+      { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain, nodeId: RIVER_IDS.winterLight },
+      {
+        actionId: capturedActivation?.actionId,
+        activation: capturedActivation ?? undefined,
+        keyboard: false,
+        isCurrent: () => true,
+      },
+    );
+    expect(staleByActivation).toBe(false);
+    expect(openedLeaves2).toEqual([]);
+
     const realHandoff = ASK_HANDOFF.get();
     let resolveHandoff!: () => void;
     const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
@@ -1404,9 +1519,15 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
         }),
     );
     try {
+      const freshActivation = beginRef.current?.();
       const pendingSaved = triggerSavedRef.current?.(
         { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain, nodeId: RIVER_IDS.winterLight },
-        { keyboard: false, isCurrent: () => true },
+        {
+          actionId: freshActivation?.actionId,
+          activation: freshActivation ?? undefined,
+          keyboard: false,
+          isCurrent: () => true,
+        },
       );
       expect(loadSpy).toHaveBeenCalledTimes(1);
       // Close Inspector while ASK_HANDOFF is still loading!
@@ -1421,7 +1542,7 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
     }
   });
 
-  it("logs fixed allowlisted codes only when aboutSection or ASK_HANDOFF dynamic imports fail with path canaries (S7)", async () => {
+  it("logs fixed allowlisted codes only when aboutSection or ASK_HANDOFF dynamic imports fail with path canaries", async () => {
     rig();
     const reported: unknown[] = [];
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});

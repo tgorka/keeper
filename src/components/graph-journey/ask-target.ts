@@ -170,14 +170,43 @@ export const resolveSearchHit = (
 
 export interface PlaceNodeResolverContext {
   atlas?: Atlas | null;
-  /** Currently resolved live link state (e.g. `places.links.get`); never accepts gone/unresolved links. */
+  /** Currently rendered River frame: provides fresh live place proof without relying on forgotten Atlas history. */
+  frame?: AtlasFrame | null;
+  /** Currently resolved live link state (e.g. `places.links.get`); never accepts gone, failed, or stale links. */
   getLink?: (link: string) => LinkState | undefined;
 }
 
+function frameHasLivePlace(
+  frame: AtlasFrame,
+  atlas: Atlas,
+  server: string,
+  domain: string,
+  nodeId: string,
+): boolean {
+  const matches = (id: string) =>
+    atlas
+      .placesOf(id)
+      .some(
+        (place) =>
+          place.drive.server === server && place.drive.domain === domain && place.id === nodeId,
+      );
+  for (const step of frame.path) {
+    if (matches(step.id)) return true;
+  }
+  for (const stone of frame.stones) {
+    if (matches(stone.node.id)) return true;
+    for (const row of stone.rows) {
+      const rowNode = "node" in row ? row.node : (row as unknown as GraphRiverNodeVm);
+      if (rowNode !== undefined && matches(rowNode.id)) return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Resolve a typed `PlaceNodeRef` or a currently resolved live node-link target on a feature row
- * or bank neighbour. Never accepts an arbitrary parsable `keeper://` string whose node is gone or
- * unresolved in the Atlas/place model (story 3.4 S11).
+ * Resolve a typed `PlaceNodeRef` or a freshly proved live node-link target on a feature row
+ * or bank neighbour. Never accepts an arbitrary parsable `keeper://` string whose node is gone,
+ * stale after refresh failure, or only present in forgotten Atlas history (story 3.4).
  */
 export function resolvePlaceNode(
   source:
@@ -189,7 +218,7 @@ export function resolvePlaceNode(
   const t = source.target;
   const targetLink = t !== undefined && (t.to === "node" || t.to === "file") ? t.link : null;
   const linkState = targetLink === null ? undefined : context?.getLink?.(targetLink);
-  if (typeof linkState === "string") return NONE;
+  if (typeof linkState === "string" || linkState?.stale === true) return NONE;
 
   if (source.nodeRef !== undefined) return validateAskTarget(source.nodeRef, drives);
 
@@ -211,7 +240,7 @@ export function resolvePlaceNode(
       ? source.drive.server
       : null;
 
-  // 1. Live resolved entry from `places.links.get(link)` with exact verified drive and node.
+  // 1. Fresh non-stale live entry from `places.links.get(link)` with exact verified drive and node.
   if (linkState !== undefined) {
     if (linkState.drive.domain !== parsed.domain) return NONE;
     if (expectedServer !== null && linkState.drive.server !== expectedServer) return NONE;
@@ -237,23 +266,13 @@ export function resolvePlaceNode(
     );
   }
 
-  // 2. Currently resolved live place already held by Atlas for this exact drive and local node ID.
-  if (context?.atlas != null) {
+  // 2. Active live place currently rendered in `frame` (never historical `atlas.placesOf` across `forget()`).
+  if (context?.atlas != null && context.frame != null) {
     const drive = drives.find(
       (d) => d.domain === parsed.domain && (expectedServer === null || d.server === expectedServer),
     );
     if (drive === undefined) return NONE;
-    const candidates = [
-      ...context.atlas.placesOf(parsed.node),
-      ...context.atlas.placesOf(`${parsed.node}@${drive.domain}@${drive.server}`),
-    ];
-    const matched = candidates.find(
-      (place) =>
-        place.drive.server === drive.server &&
-        place.drive.domain === drive.domain &&
-        place.id === parsed.node,
-    );
-    if (matched !== undefined) {
+    if (frameHasLivePlace(context.frame, context.atlas, drive.server, drive.domain, parsed.node)) {
       return validateAskTarget(
         { server: drive.server, domain: drive.domain, nodeId: parsed.node, title: source.title },
         drives,
@@ -398,7 +417,7 @@ export function resolveRiverFocusTarget(ctx: RiverFocusContext): AskNodeResoluti
     const link = ctx.placeHere.face.links.find((l) => l.id === pLink.dataset.placeLink);
     return link === undefined
       ? NONE
-      : resolvePlaceNode(link, drives, { atlas, getLink: ctx.getLink });
+      : resolvePlaceNode(link, drives, { atlas, frame: ctx.frame, getLink: ctx.getLink });
   }
 
   const ground =
@@ -427,7 +446,7 @@ export function resolveRiverFocusTarget(ctx: RiverFocusContext): AskNodeResoluti
       );
       return row === undefined
         ? NONE
-        : resolvePlaceNode(row, drives, { atlas, getLink: ctx.getLink });
+        : resolvePlaceNode(row, drives, { atlas, frame: ctx.frame, getLink: ctx.getLink });
     }
     const pLink = active.closest<HTMLElement>("[data-place-link]");
     if (pLink !== null) {
@@ -436,7 +455,7 @@ export function resolveRiverFocusTarget(ctx: RiverFocusContext): AskNodeResoluti
       );
       return link === undefined
         ? NONE
-        : resolvePlaceNode(link, drives, { atlas, getLink: ctx.getLink });
+        : resolvePlaceNode(link, drives, { atlas, frame: ctx.frame, getLink: ctx.getLink });
     }
     if (active.closest("[data-place-strip]") !== null) return NONE;
     const preview = active.closest<HTMLElement>("[data-preview]");

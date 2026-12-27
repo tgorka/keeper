@@ -6,7 +6,9 @@
  * keyboard navigation & focus preservation, local observation refresh, and allowlisted logging.
  */
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AboutOpenContext } from "@/components/graph-journey/shell-port";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import * as crashReport from "@/lib/crash-report";
 import {
@@ -671,12 +673,22 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     });
     expect(aboutCall).toHaveBeenCalledTimes(4);
     expect(onBeforeOpen).toHaveBeenCalledWith(
-      expect.objectContaining({ keyboard: false, isCurrent: expect.any(Function) }),
+      expect.objectContaining({
+        keyboard: false,
+        isCurrent: expect.any(Function),
+        onModalFocus: expect.any(Function),
+      }),
     );
-    expect(openAboutRow).toHaveBeenCalledWith({
-      environmentId: "env-fixture",
-      threadId: "t-local",
-    });
+    expect(openAboutRow).toHaveBeenCalledWith(
+      {
+        environmentId: "env-fixture",
+        threadId: "t-local",
+      },
+      expect.objectContaining({
+        actionId: undefined,
+        isCurrent: expect.any(Function),
+      }),
+    );
     expect(onOpenSavedNode).not.toHaveBeenCalled();
 
     // Now click the separate "Open saved copy" button after cooldown.
@@ -931,7 +943,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     expect(typeof fetchConversationNeighbours).toBe("function");
   });
 
-  it("B2: cancels both live and saved keyboard activations when blurred and refocused during cooldown or revalidation, or when focus leaves the section", async () => {
+  it("cancels both live and saved keyboard activations when blurred and refocused during cooldown or revalidation, or when focus leaves the section", async () => {
     vi.useFakeTimers();
     const liveAndSaved = aboutRow("t-local", {
       title: "Live tide review",
@@ -1073,7 +1085,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     expect(openAboutRow).not.toHaveBeenCalled();
   });
 
-  it("B2: keeps focus safely, shows local fixed refusal without stale state, and logs allowlisted code when onOpenSavedNode returns false or throws", async () => {
+  it("keeps focus safely, shows local fixed refusal without stale state, and logs allowlisted code when onOpenSavedNode returns false or throws", async () => {
     vi.useFakeTimers();
     const reportSpy = vi.spyOn(crashReport, "reportFrontendError");
     const liveAndSaved = aboutRow("t-local", {
@@ -1136,7 +1148,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     expect(captured.isCurrent?.()).toBe(false);
   });
 
-  it("B4 #1: cancels pending 300 ms busy retry immediately when hidden and revalidates cleanly on visibility return", async () => {
+  it("cancels pending 300 ms busy retry immediately when hidden and revalidates cleanly on visibility return", async () => {
     vi.useFakeTimers();
     let visibility: DocumentVisibilityState = "visible";
     Object.defineProperty(document, "visibilityState", {
@@ -1223,7 +1235,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     });
   });
 
-  it("B4 #2-#5: synchronously masks stale live title canaries on equal-revision active.live=false, linked access off, aged linked row, and cleared local identity, refusing stale opens", async () => {
+  it("synchronously masks stale live title canaries on equal-revision active.live=false, linked access off, aged linked row, and cleared local identity, refusing stale opens", async () => {
     vi.useFakeTimers();
     const birch = companionMachine("env-birch", { label: "Birch" });
     const freshLinked = linkedThread(birch, "t-linked", {
@@ -1280,7 +1292,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     expect(screen.getByText("LINKED_LIVE_CANARY")).toBeInTheDocument();
     expect(screen.getByText("This device")).toBeInTheDocument();
 
-    // #2: active.live flips false WITHOUT a revision bump -> synchronous immediate masking!
+    // active.live flips false WITHOUT a revision bump -> synchronous immediate masking!
     act(() => {
       const prev = companionStore.getState().active;
       if (prev === null) throw new Error("expected active");
@@ -1301,7 +1313,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     });
     expect(screen.getByText("LINKED_LIVE_CANARY")).toBeInTheDocument();
 
-    // #3: Revoke linked access (others.access off) WITHOUT revision bump -> immediate masking!
+    // Revoke linked access (others.access off) WITHOUT revision bump -> immediate masking!
     act(() => {
       const prev = companionStore.getState().active;
       if (prev === null) throw new Error("expected active");
@@ -1329,7 +1341,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     });
     expect(screen.getByText("LINKED_LIVE_CANARY")).toBeInTheDocument();
 
-    // #4: Age linked row (oldMs: 5000) WITHOUT revision bump -> immediate masking & refused open!
+    // Age linked row (oldMs: 5000) WITHOUT revision bump -> immediate masking & refused open!
     const agedLinked = {
       ...freshLinked,
       machine: { ...freshLinked.machine, oldMs: 5_000 },
@@ -1353,7 +1365,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
       ),
     ).toBe(false);
 
-    // #5: Clear local identity (`companionLocalEnvironment() -> null`) without revision bump!
+    // Clear local identity (`companionLocalEnvironment() -> null`) without revision bump!
     // Remove `environmentId` and use a project key with no env prefix so localEnvironment() === null.
     const unenvLocalRow = companionThread("t-local", {
       title: "LOCAL_LIVE_CANARY",
@@ -1384,7 +1396,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     expect(onRefuse).toHaveBeenCalledWith(ABOUT_STALE_REFUSAL);
   });
 
-  it("B4 #6: never renders mixed live title canary while disconnected or unknown status, and triggers independent saved-only read", async () => {
+  it("never renders mixed live title canary while disconnected or unknown status, and triggers independent saved-only read", async () => {
     vi.useFakeTimers();
 
     // Subcase A: Disconnected (`not_running`) receives mixed daemon response first, then saved-only.
@@ -1464,7 +1476,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
     expect(screen.getByText("Saved title after unknown")).toBeInTheDocument();
   });
 
-  it("B4 #7 & M1: completed-A -> B -> pending-A never re-shows stale completed-A, and rejects unreconciled older revisions", async () => {
+  it("completed-A -> B -> pending-A never re-shows stale completed-A, and rejects unreconciled older revisions", async () => {
     vi.useFakeTimers();
     let resolveB!: (vm: AboutNodeVm) => void;
     let resolveSecondA!: (vm: AboutNodeVm) => void;
@@ -1569,5 +1581,252 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
       await Promise.resolve();
     });
     expect(screen.getByText("SECOND_A_FRESH")).toBeInTheDocument();
+  });
+
+  it("renders a current answer cleanly under React StrictMode effect replay with stable stores and props", async () => {
+    vi.useFakeTimers();
+    let resolveFirst!: (vm: AboutNodeVm) => void;
+    let resolveReplay!: (vm: AboutNodeVm) => void;
+    aboutCall
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveFirst = r;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveReplay = r;
+          }),
+      );
+
+    render(
+      <StrictMode>
+        <NodeConversations target={TARGET_A} onOpenSavedNode={vi.fn()} onRefuse={vi.fn()} />
+      </StrictMode>,
+    );
+
+    // Mount #1 fired immediately; StrictMode cleanup cancelled it and replay armed coalescing.
+    expect(aboutCall).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Checking linked conversations…")).toBeInTheDocument();
+
+    // Settle the cancelled first request -> ignored without stranding the replayed read.
+    await act(async () => {
+      resolveFirst(aboutVm([aboutRow("t-cancelled", { title: "CANCELLED_MOUNT_ONE" })]));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("CANCELLED_MOUNT_ONE")).toBeNull();
+
+    // Advance coalescing with completely stable stores and props -> replay read fires and renders!
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(2);
+    await act(async () => {
+      resolveReplay(aboutVm([aboutRow("t-local", { title: "StrictMode settled row" })]));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("Live tide review")).toBeInTheDocument();
+    expect(screen.queryByText("Checking linked conversations…")).toBeNull();
+  });
+
+  it("captures press-time activation token, keeps focus/blur/duplicate guards alive through pending handoffs, and allows only modal focus transfer", async () => {
+    vi.useFakeTimers();
+    const liveAndSaved = aboutRow("t-local", {
+      title: "Live tide review",
+      relation: "about",
+      savedNodeId: "n-saved-chat",
+      live: { state: "working", needs: null, updatedAtMs: 5_000 },
+    });
+    aboutCall.mockResolvedValue(aboutVm([liveAndSaved]));
+
+    let nextActionId = 100;
+    const onBeginActivation = vi.fn(() => ({
+      actionId: ++nextActionId,
+      visitTicket: 7,
+      authorityGen: 3,
+    }));
+    const onRefuse = vi.fn();
+
+    let savedCtx: AboutOpenContext | undefined;
+    let resolveSaved!: (opened: boolean) => void;
+    const onOpenSavedNode = vi.fn(
+      (_target: unknown, ctx?: AboutOpenContext) =>
+        new Promise<boolean>((resolve) => {
+          savedCtx = ctx;
+          resolveSaved = resolve;
+        }),
+    );
+
+    let liveOpenIsCurrent: (() => boolean) | undefined;
+    let resolveLiveOpen!: (opened: boolean) => void;
+    const openAboutRow = vi.fn(
+      (_target: unknown, opts?: { actionId?: number; isCurrent?: () => boolean }) =>
+        new Promise<boolean>((resolve) => {
+          liveOpenIsCurrent = opts?.isCurrent;
+          resolveLiveOpen = resolve;
+        }),
+    );
+    const onBeforeOpen = vi.fn(async () => true);
+
+    render(
+      <div>
+        <button type="button">Outside control</button>
+        <div role="dialog" aria-label="Leave confirmation">
+          <button type="button">Leave file</button>
+        </div>
+        <NodeConversations
+          target={TARGET_A}
+          onBeginActivation={onBeginActivation}
+          onOpenSavedNode={onOpenSavedNode}
+          onRefuse={onRefuse}
+          onBeforeOpen={onBeforeOpen}
+          openAboutRow={openAboutRow}
+        />
+      </div>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+
+    const outsideBtn = screen.getByRole("button", { name: "Outside control" });
+    const modalBtn = screen.getByRole("button", { name: "Leave file" });
+
+    // 1. Tab away during pending `onOpenSavedNode`: isCurrent() flips false while duplicate press is suppressed.
+    const savedBtn = screen.getByRole("button", { name: /Open saved copy/ });
+    savedBtn.focus();
+    fireEvent.click(savedBtn, { detail: 0 });
+    expect(onBeginActivation).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(onOpenSavedNode).toHaveBeenCalledTimes(1);
+    expect(savedCtx?.actionId).toBe(101);
+    expect(savedCtx?.activation).toEqual({ actionId: 101, visitTicket: 7, authorityGen: 3 });
+    expect(savedCtx?.isCurrent()).toBe(true);
+    expect(savedBtn).toHaveAttribute("aria-disabled", "true");
+
+    // Duplicate click while `onOpenSavedNode` is still pending is suppressed (zero extra calls).
+    const callsBeforeDup = aboutCall.mock.calls.length;
+    fireEvent.click(savedBtn, { detail: 0 });
+    expect(aboutCall).toHaveBeenCalledTimes(callsBeforeDup);
+    expect(onOpenSavedNode).toHaveBeenCalledTimes(1);
+
+    // Tab outside section while `onOpenSavedNode` is pending -> cancels immediately!
+    act(() => {
+      outsideBtn.focus();
+    });
+    expect(savedCtx?.isCurrent()).toBe(false);
+    await act(async () => {
+      resolveSaved(false);
+      await Promise.resolve();
+    });
+    expect(savedBtn).not.toHaveAttribute("aria-disabled");
+    expect(outsideBtn).toHaveFocus();
+
+    // 2. Modal focus transfer during pending `onOpenSavedNode`: allowed while `onModalFocus(true)`,
+    //    re-armed after `onModalFocus(false)`, and window blur still cancels cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    savedBtn.focus();
+    fireEvent.click(savedBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(onOpenSavedNode).toHaveBeenCalledTimes(2);
+    expect(savedCtx?.actionId).toBe(102);
+    expect(savedCtx?.isCurrent()).toBe(true);
+
+    act(() => {
+      savedCtx?.onModalFocus?.(true);
+      modalBtn.focus();
+    });
+    expect(savedCtx?.isCurrent()).toBe(true);
+    expect(savedBtn).toHaveAttribute("aria-disabled", "true");
+
+    // Window blur while modal is pending still cancels cleanly!
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(savedCtx?.isCurrent()).toBe(false);
+    await act(async () => {
+      savedCtx?.onModalFocus?.(false);
+      resolveSaved(false);
+      await Promise.resolve();
+    });
+    expect(savedBtn).not.toHaveAttribute("aria-disabled");
+
+    // 3. Re-arming after `onModalFocus(false)` cancels subsequent Tab away before approval settles.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    savedBtn.focus();
+    fireEvent.click(savedBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    act(() => {
+      savedCtx?.onModalFocus?.(true);
+      modalBtn.focus();
+    });
+    expect(savedCtx?.isCurrent()).toBe(true);
+    act(() => {
+      savedBtn.focus();
+      savedCtx?.onModalFocus?.(false);
+    });
+    expect(savedCtx?.isCurrent()).toBe(true);
+    act(() => {
+      outsideBtn.focus();
+    });
+    expect(savedCtx?.isCurrent()).toBe(false);
+    await act(async () => {
+      resolveSaved(false);
+      await Promise.resolve();
+    });
+
+    // 4. Tab away during pending `openAboutRow` flips `options.isCurrent()` false and keeps suppression until settle.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    const rowBtn = screen.getByRole("button", { name: /^Live tide review/ });
+    rowBtn.focus();
+    fireEvent.click(rowBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(openAboutRow).toHaveBeenCalledWith(
+      { environmentId: "env-fixture", threadId: "t-local" },
+      expect.objectContaining({ actionId: 104, isCurrent: expect.any(Function) }),
+    );
+    expect(liveOpenIsCurrent?.()).toBe(true);
+    expect(rowBtn).toHaveAttribute("aria-disabled", "true");
+
+    act(() => {
+      outsideBtn.focus();
+    });
+    expect(liveOpenIsCurrent?.()).toBe(false);
+    await act(async () => {
+      resolveLiveOpen(false);
+      await Promise.resolve();
+    });
+    expect(rowBtn).not.toHaveAttribute("aria-disabled");
+
+    // 5. Focus remains recoverable: a fresh press after previous cancellation settles cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    savedBtn.focus();
+    fireEvent.click(savedBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(savedCtx?.isCurrent()).toBe(true);
+    await act(async () => {
+      resolveSaved(true);
+      await Promise.resolve();
+    });
+    expect(savedBtn).not.toHaveAttribute("aria-disabled");
   });
 });

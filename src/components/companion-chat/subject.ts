@@ -1,5 +1,4 @@
 import { hasRefusedChar, nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
-import { plain } from "@/lib/people/people";
 
 /**
  * What a message is about: the stone or file a person has before them on the map. `companion.send`
@@ -80,13 +79,82 @@ function isConditionalJoinerOrVs(code: number): boolean {
   return code === 0x200c || code === 0x200d || code === 0xfe0e || code === 0xfe0f;
 }
 
+function isArabicScript(code: number): boolean {
+  if (code === 0x061c || code === 0xfeff) return false;
+  return (
+    (code >= 0x0600 && code <= 0x06ff) ||
+    (code >= 0x0750 && code <= 0x077f) ||
+    (code >= 0x0870 && code <= 0x08ff) ||
+    (code >= 0xfb50 && code <= 0xfdff) ||
+    (code >= 0xfe70 && code <= 0xfeff)
+  );
+}
+
+function isEmojiModifier(code: number): boolean {
+  return code >= 0x1f3fb && code <= 0x1f3ff;
+}
+
+function isExtendedPictographic(code: number): boolean {
+  return (
+    (code >= 0x2600 && code <= 0x27bf) ||
+    (code >= 0x1f000 && code <= 0x1faff) ||
+    (code >= 0x231a && code <= 0x231b) ||
+    (code >= 0x23e9 && code <= 0x23f3) ||
+    (code >= 0x23f8 && code <= 0x23fa) ||
+    (code >= 0x25aa && code <= 0x25ab) ||
+    code === 0x25b6 ||
+    code === 0x25c0 ||
+    (code >= 0x25fb && code <= 0x25fe) ||
+    (code >= 0x2934 && code <= 0x2935) ||
+    (code >= 0x2b05 && code <= 0x2b07) ||
+    (code >= 0x2b1b && code <= 0x2b1c) ||
+    code === 0x2b50 ||
+    code === 0x2b55 ||
+    code === 0x3030 ||
+    code === 0x303d ||
+    code === 0x3297 ||
+    code === 0x3299
+  );
+}
+
+function isAllowedJoinerOrVsPredecessor(code: number): boolean {
+  return (
+    code === 0xfe0f || isArabicScript(code) || isEmojiModifier(code) || isExtendedPictographic(code)
+  );
+}
+
 function hasUnsafeControlOrInvisible(text: string, allowConditionalJoiners = true): boolean {
+  let prev: number | null = null;
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
     if (isUnsafeScalar(code)) return true;
-    if (!allowConditionalJoiners && isConditionalJoinerOrVs(code)) return true;
+    if (isConditionalJoinerOrVs(code)) {
+      if (!allowConditionalJoiners || prev === null || !isAllowedJoinerOrVsPredecessor(prev)) {
+        return true;
+      }
+    }
+    prev = code;
   }
-  return plain(text) !== text;
+  return false;
+}
+
+function sanitizeTitleScalars(text: string): string {
+  let out = "";
+  let prev: number | null = null;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    const unsafe =
+      isUnsafeScalar(code) ||
+      (isConditionalJoinerOrVs(code) && (prev === null || !isAllowedJoinerOrVsPredecessor(prev)));
+    if (unsafe) {
+      out += "\uFFFD";
+      prev = 0xfffd;
+    } else {
+      out += ch;
+      prev = code;
+    }
+  }
+  return out;
 }
 
 /**
@@ -144,7 +212,7 @@ function oneLine(title: string): string {
     line += isWhitespaceOrLineControl(at) ? " " : ch === '"' ? "'" : ch;
   }
   // What else is not seen is drawn as a sign: nobody sends a mark they do not know of.
-  const cleaned = plain(line.replace(/\s+/g, " ").trim());
+  const cleaned = sanitizeTitleScalars(line.replace(/\s+/g, " ").trim());
   if (cleaned === "" || NESTED_KEEPER_URI.test(cleaned)) {
     return NEUTRAL_NODE_LABEL;
   }

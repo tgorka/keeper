@@ -27,12 +27,19 @@ export interface FileFace {
   rock: Rect;
 }
 
+export interface FileLeaveOptions {
+  /** Log only a fixed allowlisted error code if the leave check fails (never raw paths or stacks). */
+  codeOnlyLog?: boolean;
+  /** Called with `true` ONLY when an actual leave confirmation dialog opens, and `false` when it closes. */
+  onModalFocus?: (open: boolean) => void;
+}
+
 /** The way out of the open file, held by what draws it. */
 export interface FileDoor {
   /** Goes once the viewer said that the file may be left; `stays` when it did not go. */
   leave(go: () => void, stays?: () => void): void;
   /** Checks whether the file may be left while keeping it open; `stays` when refused or superseded. */
-  ask(go: () => void, stays?: () => void): void;
+  ask(go: () => void, stays?: () => void, options?: FileLeaveOptions): void;
   /** Closes the file without asking again after an already-approved leave check. */
   closeApproved(go: () => void): void;
   /** Monotonic edit/state version; increments on intervening edits to invalidate prior leave approvals. */

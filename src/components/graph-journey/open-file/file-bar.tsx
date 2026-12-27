@@ -22,7 +22,7 @@ import { fitControls, isPress, shownPress, TITLE_ROOM } from "./fit-controls";
 import type { FrameStore } from "./frame-store";
 
 export interface FrameFileControl extends FileControl {
-  /** Optional activation handler preserving keyboard vs pointer origin (story 3.4 S11). */
+  /** Optional activation handler preserving keyboard vs pointer origin (story 3.4). */
   runWithMeta?(button: HTMLElement, meta: { keyboard: boolean }): void;
 }
 

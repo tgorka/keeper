@@ -1,18 +1,39 @@
 /** Every flag slot is taken: which flag gives its place (epic-journey-places, E06-REQ-11). */
 import { type KeyboardEvent, useCallback, useEffect, useId, useRef } from "react";
 import { PlaceClothArt } from "./cloth";
+import type { Pin } from "./contract";
 import type { Flag } from "./flags";
+
+const standInFor = (pin: Pin | null | undefined, slot: number): Flag | null =>
+  pin == null || pin.kind === "node"
+    ? null
+    : {
+        slot,
+        key: `${pin.kind}:${pin.id}`,
+        title:
+          pin.kind === "search"
+            ? "A kept search"
+            : // A feature's id is its name, in small letters.
+              `${pin.id.charAt(0).toUpperCase()}${pin.id.slice(1)}`,
+        icon: pin.kind === "search" ? "bookmark" : "pin",
+        cloth: "plum",
+        reading: { tone: "quiet", text: "Not in this window" },
+        here: false,
+        away: null,
+      };
 
 export interface ReplaceFlagProps {
   /** What is to have a flag. */
   title: string;
   flags: readonly (Flag | null)[];
+  /** Optional pin slots used as stand-ins for flags not shown in this window. */
+  pins?: readonly (Pin | null)[];
   onReplace(slot: number): void;
   onCancel(): void;
 }
 
 /** Every slot is taken: which flag gives its place. Stands on the current stone. */
-export function ReplaceFlag({ title, flags, onReplace, onCancel }: ReplaceFlagProps) {
+export function ReplaceFlag({ title, flags, pins, onReplace, onCancel }: ReplaceFlagProps) {
   const heading = useId();
   const first = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -33,7 +54,10 @@ export function ReplaceFlag({ title, flags, onReplace, onCancel }: ReplaceFlagPr
     },
     [onCancel],
   );
-  const up = flags.flatMap((flag, slot) => (flag === null ? [] : [{ flag, slot }]));
+  const up = flags.flatMap((one, slot) => {
+    const flag = one ?? standInFor(pins?.[slot], slot);
+    return flag === null ? [] : [{ flag, slot }];
+  });
   return (
     // biome-ignore lint/a11y/useSemanticElements: a question's answers, not a form's fieldset.
     <div role="group" aria-labelledby={heading} className="place-replace" onKeyDown={onKeyDown}>

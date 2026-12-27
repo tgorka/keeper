@@ -74,6 +74,7 @@ import {
   askAboutHint,
   useCanAskAbout,
 } from "./ask-about";
+import { nextAskActionId } from "./ask-gate";
 import type { AskDispatchHost } from "./ask-handoff";
 import { type AskNodeResolution, resolveInspectorTarget } from "./ask-target";
 import { driveKey, type FinderHit } from "./atlas";
@@ -89,9 +90,11 @@ import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type {
+  AboutActivationToken,
   AboutNodeTarget,
   AboutOpenContext,
   AboutSectionProps,
+  AskAttemptOptions,
   JourneyConversationShell,
   JourneyPromoteShell,
   PromoteTarget,
@@ -129,6 +132,56 @@ const INTEGRITY_KEY = "okf:integrity";
 
 /** Why a row the server sets carries a lock. */
 const SERVER_LOCK = "Set by the server.";
+
+function attachAboutFocusGuard(context?: AboutOpenContext) {
+  const startActive = document.activeElement;
+  const state = { blurred: false, focusMoved: false, modalOpen: false };
+  const isModal = (node: EventTarget | null) =>
+    node instanceof Element &&
+    node.closest('[role="alertdialog"], [role="dialog"], [aria-modal="true"], dialog[open]') !==
+      null;
+  const onBlur = () => {
+    state.blurred = true;
+  };
+  const onVis = () => {
+    if (document.visibilityState !== "visible") state.blurred = true;
+  };
+  const onFocusIn = (event: FocusEvent) => {
+    if (isModal(event.target)) {
+      state.modalOpen = true;
+      return;
+    }
+    if (!state.modalOpen && event.target !== startActive) state.focusMoved = true;
+  };
+  const onFocusOut = (event: FocusEvent) => {
+    if (state.modalOpen) return;
+    const next = event.relatedTarget;
+    if (next !== null) {
+      if (!isModal(next) && next !== startActive) state.focusMoved = true;
+      return;
+    }
+    if (startActive?.isConnected && event.target === startActive) {
+      state.focusMoved = true;
+    }
+  };
+  window.addEventListener("blur", onBlur);
+  document.addEventListener("visibilitychange", onVis);
+  document.addEventListener("focusin", onFocusIn, true);
+  document.addEventListener("focusout", onFocusOut, true);
+  return {
+    state,
+    onModalFocus: (open: boolean) => {
+      state.modalOpen = open;
+      context?.onModalFocus?.(open);
+    },
+    detach: () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+    },
+  };
+}
 
 function capital(text: string): string {
   return text.length === 0 ? text : `${text[0].toUpperCase()}${text.slice(1)}`;
@@ -703,6 +756,28 @@ export function WaterInspector(props: WaterInspectorProps) {
   }, []);
 
   const { askHost, onOpenSavedNode: directOpenSaved, onRefuse } = props;
+  const activeAboutActionRef = useRef<number | null>(null);
+
+  const beginAboutActivation = useCallback((): AboutActivationToken | null => {
+    if (askHost === undefined) return null;
+    const insp = inspectorLiveRef.current;
+    if (!insp.mounted || insp.editing || insp.target === null) return null;
+    const live = askHost.live.current;
+    if (!askHost.mounted.current || !live.inspectorOpen || live.inspectedAt === null) return null;
+    if (
+      live.inspectedAt.drive.server !== insp.target.server ||
+      live.inspectedAt.drive.domain !== insp.target.domain ||
+      live.inspectedAt.id !== insp.target.nodeId
+    ) {
+      return null;
+    }
+    return {
+      actionId: nextAskActionId(),
+      visitTicket: live.ticket(),
+      authorityGen: live.authorityGen(),
+    };
+  }, [askHost]);
+
   const openSavedAbout = useCallback(
     async (savedTarget: AboutNodeTarget, context?: AboutOpenContext): Promise<boolean> => {
       if (askHost === undefined) {
@@ -710,17 +785,20 @@ export function WaterInspector(props: WaterInspectorProps) {
         return result !== false;
       }
       const originTarget = inspectorLiveRef.current.target;
-      const originTicket = askHost.live.current.ticket();
-      const originAuthorityGen = askHost.live.current.authorityGen();
-      let blurred = false;
-      const onBlur = () => {
-        blurred = true;
-      };
-      if (context?.keyboard === true) {
-        window.addEventListener("blur", onBlur);
-      }
+      const actionId = context?.activation?.actionId ?? context?.actionId ?? nextAskActionId();
+      const originTicket = context?.activation?.visitTicket ?? askHost.live.current.ticket();
+      const originAuthorityGen =
+        context?.activation?.authorityGen ?? askHost.live.current.authorityGen();
+      const guard = attachAboutFocusGuard(context);
       const isCurrent = (): boolean => {
-        if (blurred) return false;
+        if (
+          guard.state.blurred ||
+          guard.state.focusMoved ||
+          document.visibilityState !== "visible" ||
+          !document.hasFocus()
+        ) {
+          return false;
+        }
         if (context !== undefined && !context.isCurrent()) return false;
         const insp = inspectorLiveRef.current;
         if (!insp.mounted || insp.editing) return false;
@@ -768,13 +846,17 @@ export function WaterInspector(props: WaterInspectorProps) {
             savedTarget,
             askHost,
             (sentence) => onRefuse?.(sentence),
-            { originTicket, originAuthorityGen, isCurrent },
+            {
+              actionId,
+              originTicket,
+              originAuthorityGen,
+              isCurrent,
+              onModalFocus: guard.onModalFocus,
+            },
           )) ?? false
         );
       } finally {
-        if (context?.keyboard === true) {
-          window.removeEventListener("blur", onBlur);
-        }
+        guard.detach();
       }
     },
     [askHost, directOpenSaved, onRefuse],
@@ -783,17 +865,20 @@ export function WaterInspector(props: WaterInspectorProps) {
     async (context?: AboutOpenContext): Promise<boolean> => {
       if (askHost === undefined || aboutTarget === null) return true;
       const originTarget = aboutTarget;
-      const originTicket = askHost.live.current.ticket();
-      const originAuthorityGen = askHost.live.current.authorityGen();
-      let blurred = false;
-      const onBlur = () => {
-        blurred = true;
-      };
-      if (context?.keyboard === true) {
-        window.addEventListener("blur", onBlur);
-      }
+      const actionId = context?.activation?.actionId ?? context?.actionId ?? nextAskActionId();
+      const originTicket = context?.activation?.visitTicket ?? askHost.live.current.ticket();
+      const originAuthorityGen =
+        context?.activation?.authorityGen ?? askHost.live.current.authorityGen();
+      const guard = attachAboutFocusGuard(context);
       const isCurrent = (): boolean => {
-        if (blurred) return false;
+        if (
+          guard.state.blurred ||
+          guard.state.focusMoved ||
+          document.visibilityState !== "visible" ||
+          !document.hasFocus()
+        ) {
+          return false;
+        }
         if (context !== undefined && !context.isCurrent()) return false;
         const insp = inspectorLiveRef.current;
         if (!insp.mounted || insp.editing) return false;
@@ -834,18 +919,19 @@ export function WaterInspector(props: WaterInspectorProps) {
           }
         }
         if (!isCurrent()) return false;
-        return (
+        const allowed =
           (await ASK_HANDOFF.get()?.prepareAboutLiveOpen(originTarget, askHost, {
+            actionId,
             keyboard: context?.keyboard,
             originTicket,
             originAuthorityGen,
             isCurrent,
-          })) ?? false
-        );
+            onModalFocus: guard.onModalFocus,
+          })) ?? false;
+        if (allowed) activeAboutActionRef.current = actionId;
+        return allowed;
       } finally {
-        if (context?.keyboard === true) {
-          window.removeEventListener("blur", onBlur);
-        }
+        guard.detach();
       }
     },
     [askHost, aboutTarget],
@@ -854,20 +940,33 @@ export function WaterInspector(props: WaterInspectorProps) {
     const base = props.conversation?.openAboutRow;
     if (base === undefined) return undefined;
     if (askHost === undefined) return base;
-    return async (rowTarget: { environmentId: string; threadId: string }): Promise<boolean> => {
+    return async (
+      rowTarget: { environmentId: string; threadId: string },
+      options?: AskAttemptOptions,
+    ): Promise<boolean> => {
+      const actionId = options?.actionId ?? activeAboutActionRef.current ?? undefined;
+      if (actionId !== undefined && activeAboutActionRef.current === actionId) {
+        activeAboutActionRef.current = null;
+      }
       try {
-        const opened = await base(rowTarget);
-        ASK_HANDOFF.get()?.settleAboutOpen(opened);
+        const opened = await base(
+          rowTarget,
+          actionId === undefined ? options : { ...options, actionId },
+        );
+        if (actionId !== undefined) ASK_HANDOFF.get()?.settleAboutOpen(actionId, opened);
         return opened;
       } catch (err) {
-        ASK_HANDOFF.get()?.settleAboutOpen(false);
+        if (actionId !== undefined) ASK_HANDOFF.get()?.settleAboutOpen(actionId, false);
         throw err;
       }
     };
   }, [props.conversation?.openAboutRow, askHost]);
   const handleAboutRefuse = useCallback(
     (sentence: string) => {
-      ASK_HANDOFF.get()?.clearAboutOpenFailure();
+      if (activeAboutActionRef.current !== null) {
+        ASK_HANDOFF.get()?.clearAboutOpenFailure(activeAboutActionRef.current);
+        activeAboutActionRef.current = null;
+      }
       onRefuse?.(sentence);
     },
     [onRefuse],
@@ -1685,6 +1784,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                   <AboutSection
                     target={aboutTarget}
                     graphTick={props.tick.seq}
+                    onBeginActivation={askHost !== undefined ? beginAboutActivation : undefined}
                     onOpenSavedNode={openSavedAbout}
                     onRefuse={handleAboutRefuse}
                     onBeforeOpen={askHost !== undefined ? beforeAboutLiveOpen : undefined}

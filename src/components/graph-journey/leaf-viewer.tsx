@@ -2018,7 +2018,10 @@ export function LeafViewer({
     modalLocked,
     mayChange,
   ]);
-  useEffect(() => frame?.say({ ...said, canLeave }), [frame, said, canLeave]);
+  useEffect(
+    () => frame?.say({ ...said, canLeave, ...(pendingNav !== null ? { leavePrompt: true } : {}) }),
+    [frame, said, canLeave, pendingNav],
+  );
   // Gone before it answered: whoever waits is not kept waiting.
   const waiting = useRef(leaving);
   waiting.current = leaving;

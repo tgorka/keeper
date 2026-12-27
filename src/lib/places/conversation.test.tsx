@@ -383,20 +383,20 @@ describe("its neighbours", () => {
     );
 
     expect(links.map(({ verb, title, icon }) => `${verb} (${icon}): ${title}`)).toEqual([
-      // Round 0: one of each nonempty kind in exact table order
+      // Pass 0: one of each nonempty kind in exact table order
       "Saved in (file): Restore map position",
       "Changed (file): first.ts",
       "Pull request (arrow): tgorka/keeper #42",
       "Names (file): Release notes",
       "Person (person): Cora",
       "Works in (folder): Field guide",
-      // Round 1
+      // Pass 1
       "Changed (file): second.ts",
       "Pull request (arrow): tgorka/keeper #41",
       "Names (file): Pier\uFFFDbrief",
       "Person (person): Ana",
       "Works in (folder): Winter dock",
-      // Round 2
+      // Pass 2
       "Changed (file): third.ts",
     ]);
 
@@ -450,6 +450,12 @@ describe("its neighbours", () => {
         icon: "person",
         drive: { domain: "harbor", server: "https://hq.example" },
         target: { to: "node", link: "keeper://d/harbor/node/n-cora" },
+        nodeRef: {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-cora",
+          title: "Cora",
+        },
       },
     ]);
   });
@@ -2156,7 +2162,7 @@ describe("the feed", () => {
     primaryViewStore.setState({ view: RIVER_VIEW });
   });
 
-  it("S8: preserves pending refresh debt and cooldown across stone <-> full-screen switches in both directions without stale PRs or shelf bumps", async () => {
+  it("preserves pending refresh debt and cooldown across stone <-> full-screen switches in both directions without stale PRs or shelf bumps", async () => {
     vi.useFakeTimers();
 
     function FullScreenHost() {
@@ -2304,7 +2310,7 @@ describe("the feed", () => {
     primaryViewStore.setState({ view: RIVER_VIEW });
   });
 
-  it("S8: rejects older in-flight completions during handoff before caching or registering PRs, and bounds ownerless handoff TTL", async () => {
+  it("rejects older in-flight completions during handoff before caching or registering PRs, and bounds ownerless handoff TTL", async () => {
     vi.useFakeTimers();
 
     function FullScreenHost() {
@@ -2485,5 +2491,277 @@ describe("the feed", () => {
     freshFullScreen.unmount();
     stone.unmount();
     primaryViewStore.setState({ view: RIVER_VIEW });
+  });
+
+  it("never re-registers an obsolete pull request on stone adoption after a non-busy refresh failure on full screen or during ownerless handoff", async () => {
+    vi.useFakeTimers();
+
+    function FullScreenHost() {
+      useFullScreenConversationObserver();
+      return null;
+    }
+
+    const transportError = {
+      code: "UNAVAILABLE",
+      reason: "disk",
+      message: "Transport failure",
+      retryable: true,
+    };
+
+    let rejectInHandoff!: (err: unknown) => void;
+    neighboursCall
+      // 1. Initial load on stone registers PR A (#101).
+      .mockResolvedValueOnce({
+        nodes: [],
+        pulls: [{ repository: "tgorka/keeper", number: 101 }],
+        partial: false,
+      })
+      // 2. Refresh on full screen rejects with a non-busy transport error.
+      .mockRejectedValueOnce(transportError)
+      // 3. Trailing retry after stone adoption succeeds with PR B (#102).
+      .mockResolvedValueOnce({
+        nodes: [],
+        pulls: [{ repository: "tgorka/keeper", number: 102 }],
+        partial: false,
+      })
+      // 4. Refresh started on full screen, rejected DURING ownerless handoff interval.
+      .mockImplementationOnce(
+        () =>
+          new Promise<CompanionNeighboursVm>((_resolve, reject) => {
+            rejectInHandoff = reject;
+          }),
+      )
+      // 5. Trailing retry after stone adoption succeeds with PR C (#103).
+      .mockResolvedValueOnce({
+        nodes: [],
+        pulls: [{ repository: "tgorka/keeper", number: 103 }],
+        partial: false,
+      });
+
+    companionStore.setState({
+      active: companionPage([row("t-a", { updatedAtMs: 100 })], { revision: 1 }),
+    });
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const stone = render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lookupPendingPull("pr:tgorka/keeper#101")?.url).toBe(
+      "https://github.com/tgorka/keeper/pull/101",
+    );
+
+    // Case 1: Move to full screen, bump freshness, reject refresh with non-busy transport error.
+    act(() => {
+      showPlaces([]);
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+    });
+    const fullScreen1 = render(<FullScreenHost />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lookupPendingPull("pr:tgorka/keeper#101")).toBeNull();
+
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { updatedAtMs: 200 })], { revision: 1 }),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+    expect(lookupPendingPull("pr:tgorka/keeper#101")).toBeNull();
+
+    // Return to stone: obsolete PR A MUST NEVER reappear before a current answer succeeds!
+    fullScreen1.unmount();
+    act(() => {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      showPlaces(["conversation"]);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lookupPendingPull("pr:tgorka/keeper#101")).toBeNull();
+    expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#101")).toBe(false);
+
+    // Trailing retry succeeds with PR B (#102).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(3);
+    expect(lookupPendingPull("pr:tgorka/keeper#101")).toBeNull();
+    expect(lookupPendingPull("pr:tgorka/keeper#102")?.url).toBe(
+      "https://github.com/tgorka/keeper/pull/102",
+    );
+
+    // Case 2: Move to full screen, bump freshness so fetch #4 is in flight, enter ownerless handoff,
+    // and reject fetch #4 DURING the ownerless handoff interval!
+    act(() => {
+      showPlaces([]);
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+    });
+    const fullScreen2 = render(<FullScreenHost />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { updatedAtMs: 300 })], { revision: 1 }),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(4);
+
+    // Unmount full screen -> ownerless handoff interval; reject in-flight refresh now.
+    fullScreen2.unmount();
+    await act(async () => {
+      rejectInHandoff(transportError);
+      await Promise.resolve();
+    });
+    expect(lookupPendingPull("pr:tgorka/keeper#102")).toBeNull();
+
+    // Adopt stone: obsolete PR B MUST NEVER reappear before a current answer succeeds!
+    act(() => {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      showPlaces(["conversation"]);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lookupPendingPull("pr:tgorka/keeper#102")).toBeNull();
+    expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#102")).toBe(false);
+
+    // Subsequent successful current answer installs PR C (#103) cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(5);
+    expect(lookupPendingPull("pr:tgorka/keeper#102")).toBeNull();
+    expect(lookupPendingPull("pr:tgorka/keeper#103")?.url).toBe(
+      "https://github.com/tgorka/keeper/pull/103",
+    );
+
+    stone.unmount();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+  });
+
+  it("emits typed nodeRef on verified Saved, Changed, Names, Person, and Session bank links from ConversationPlace and omits nodeRef on Pull Request links", async () => {
+    neighboursCall.mockResolvedValueOnce({
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-changed",
+          title: "harbor.ts",
+          kind: "changed",
+        },
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-named",
+          title: "Winter plan",
+          kind: "note",
+        },
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-cora",
+          title: "Cora",
+          kind: "person",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 42 }],
+      partial: false,
+    });
+
+    const view = render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+
+    await waitFor(() =>
+      expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#42")).toBe(true),
+    );
+    const links = place()?.face.links ?? [];
+    const byId = new Map(links.map((one) => [one.id, one]));
+
+    expect(byId.get("saved")?.nodeRef).toEqual({
+      server: "https://hq.example",
+      domain: "harbor",
+      nodeId: "n-saved",
+      title: "Restore map position",
+    });
+    expect(byId.get("changed:harbor:n-changed")?.nodeRef).toEqual({
+      server: "https://hq.example",
+      domain: "harbor",
+      nodeId: "n-changed",
+      title: "harbor.ts",
+    });
+    expect(byId.get("note:harbor:n-named")?.nodeRef).toEqual({
+      server: "https://hq.example",
+      domain: "harbor",
+      nodeId: "n-named",
+      title: "Winter plan",
+    });
+    expect(byId.get("person:keeper://d/harbor/node/n-cora")?.nodeRef).toEqual({
+      server: "https://hq.example",
+      domain: "harbor",
+      nodeId: "n-cora",
+      title: "Cora",
+    });
+    expect(byId.get("person:keeper://d/harbor/node/n-ana")?.nodeRef).toEqual({
+      server: "https://hq.example",
+      domain: "harbor",
+      nodeId: "n-ana",
+      title: "Ana",
+    });
+    expect(byId.get("session:harbor:n-session")?.nodeRef).toEqual({
+      server: "https://hq.example",
+      domain: "harbor",
+      nodeId: "n-session",
+      title: "Field guide",
+    });
+    expect(byId.get("pr:tgorka/keeper#42")?.nodeRef).toBeUndefined();
+
+    // Also verify pre-enrichment fallback emits typed nodeRef on Saved, Person, and Session links.
+    const unenriched = neighboursOf(row("t-a"), SAVED, LINKS);
+    expect(unenriched.map((one) => [one.id, one.nodeRef])).toEqual([
+      [
+        "saved",
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-saved",
+          title: "Restore map position",
+        },
+      ],
+      [
+        "session:harbor:n-session",
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-session",
+          title: "Field guide",
+        },
+      ],
+      [
+        "person:keeper://d/harbor/node/n-ana",
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-ana",
+          title: "Ana",
+        },
+      ],
+    ]);
+
+    view.unmount();
   });
 });

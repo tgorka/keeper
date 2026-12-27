@@ -778,7 +778,7 @@ describe("pull request confirmation", () => {
     expect(openUrl).not.toHaveBeenCalled();
   });
 
-  it("M1: clears pending pulls on authority loss and re-registers through the real coordinator on recovery without manual seeding", async () => {
+  it("clears pending pulls on authority loss and re-registers through the real coordinator on recovery without manual seeding", async () => {
     const neighboursCall = vi.fn(async () => ({
       nodes: [],
       pulls: [{ repository: "tgorka/keeper", number: 42 }],

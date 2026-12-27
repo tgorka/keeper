@@ -823,7 +823,7 @@ describe("one-shot Ask draft fencing (story 3.4, A3-REQ-05)", () => {
     expect(state().refusal).toBeNull();
   });
 
-  it("scopes discardPendingCompanionDraft & isCurrent strictly by actionId and blocks stale IPC in inside & separate-window modes (B1)", async () => {
+  it("scopes discardPendingCompanionDraft & isCurrent strictly by actionId and blocks stale IPC in inside & separate-window modes", async () => {
     await follow();
     const p1 = 'About "Old note" (keeper://d/tgdrive/node/n-old):\n\n';
     const p2 = 'About "New note" (keeper://d/tgdrive/node/n-new):\n\n';
@@ -865,7 +865,8 @@ describe("one-shot Ask draft fencing (story 3.4, A3-REQ-05)", () => {
     expect(state().opening).toBeNull();
   });
 
-  it("blocks desktopConversation.ask after delayed subject import on expiry, account change, or separate-window supersession (B1)", async () => {
+  it("blocks desktopConversation.ask after delayed subject import on expiry, blur-and-refocus, account change, or separate-window supersession", async () => {
+    const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
     await follow();
     const usableStatus = {
       enabled: true,
@@ -903,7 +904,48 @@ describe("one-shot Ask draft fencing (story 3.4, A3-REQ-05)", () => {
         expect(windows).toHaveLength(windowCallsBefore);
       }
 
-      // 2. Delay subject.ts import; change account (and flip companion off -> back on) -> ZERO IPC!
+      // 2. Delay subject.ts import; blur window AND refocus BEFORE resolving -> ZERO IPC, fresh Ask succeeds!
+      has(true);
+      const callsBeforeBlur = fake.calls.length;
+      let resolveImportBlur!: (mod: typeof subjectModule) => void;
+      setSubjectLoaderForTest(
+        () =>
+          new Promise((resolve) => {
+            resolveImportBlur = resolve;
+          }),
+      );
+      const pendingBlur = desktopJourneyShell.conversation?.ask?.(
+        { title: "Harbor walk", link: "keeper://d/tgdrive/node/n-1" },
+        { actionId: 42, isCurrent: () => true },
+      );
+      focusSpy.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+      focusSpy.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+      resolveImportBlur(subjectModule);
+      expect(await pendingBlur).toBe(false);
+      expect(fake.calls).toHaveLength(callsBeforeBlur);
+
+      // Fresh subsequent Ask succeeds cleanly and forwards actionId into requestedPlaceStore!
+      setSubjectLoaderForTest(null);
+      companionInsideStore.setState({
+        window: false,
+        full: false,
+        river: { width: 1400, height: 900, inWidth: innerWidth, inHeight: innerHeight },
+      });
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      const freshOk = await desktopJourneyShell.conversation?.ask?.(
+        { title: "Harbor walk", link: "keeper://d/tgdrive/node/n-1" },
+        { actionId: 43, isCurrent: () => true },
+      );
+      expect(freshOk).toBe(true);
+      expect(requestedPlaceStore.getState().actionId).toBe(43);
+
+      // Ordinary Companion open omits actionId from requestedPlaceStore.
+      await openCompanion({ threadId: "t-ordinary" }, { where: "stone" });
+      expect(requestedPlaceStore.getState().actionId).toBeUndefined();
+
+      // 3. Delay subject.ts import; change account (and flip companion off -> back on) -> ZERO IPC!
       has(true);
       const callsBefore = fake.calls.length;
       let resolveImport2!: (mod: typeof subjectModule) => void;
@@ -932,12 +974,13 @@ describe("one-shot Ask draft fencing (story 3.4, A3-REQ-05)", () => {
       expect(await pending2).toBe(false);
       expect(fake.calls).toHaveLength(callsBefore);
     } finally {
+      focusSpy.mockRestore();
       setSubjectLoaderForTest(null);
       accountsStore.getState().clear();
     }
   });
 
-  it("preserves an unrelated failed ordinary prompt in last when a subsequent one-shot Ask fails or times out (S6)", async () => {
+  it("preserves an unrelated failed ordinary prompt in last when a subsequent one-shot Ask fails or times out", async () => {
     shell({ scene: "refused" });
     await follow();
     const ordinary = { threadId: "t-ordinary", prompt: "Keep my ordinary draft" };
@@ -975,7 +1018,7 @@ describe("one-shot Ask draft fencing (story 3.4, A3-REQ-05)", () => {
     expect(last(fake.calls)?.input).toEqual(ordinary);
   });
 
-  it("logs code-only errors and writes fixed refusal sentences at first catch for oneShotDraft and aboutRow, including stale and separate-window failures (S7)", async () => {
+  it("logs code-only errors and writes fixed refusal sentences at first catch for oneShotDraft and aboutRow, including stale and separate-window failures", async () => {
     await follow();
     const reported: unknown[] = [];
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});

@@ -23,8 +23,8 @@ use keeper_companion_api::{
 use keeper_link_api::{Link, Resource};
 use keeper_ports::companion::{
     is_forbidden_subject_escape, is_valid_subject_node_id, AboutDriveCandidate, AboutDriveError,
-    AboutDriveRelation, AboutDriveReply, AboutDriveTarget, ThreadRecord, ABOUT_SUBJECT_MAX_BYTES,
-    THREAD_ID_MAX,
+    AboutDriveRelation, AboutDriveReply, AboutDriveTarget, ProjectRecord, ThreadRecord,
+    ABOUT_SUBJECT_MAX_BYTES, THREAD_ID_MAX,
 };
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
@@ -135,6 +135,8 @@ pub struct Slot {
     blocking_permit: Arc<Semaphore>,
     #[cfg(test)]
     after_capture_hook: Mutex<Option<AfterCaptureHook>>,
+    #[cfg(test)]
+    before_final_switch_hook: Mutex<Option<AfterCaptureHook>>,
 }
 
 impl Default for Slot {
@@ -144,6 +146,8 @@ impl Default for Slot {
             blocking_permit: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             after_capture_hook: Mutex::new(None),
+            #[cfg(test)]
+            before_final_switch_hook: Mutex::new(None),
         }
     }
 }
@@ -202,7 +206,7 @@ impl Slot {
 
     /// Acquire the single-flight slot WITHOUT calling `companion.switched_on()`
     /// (SQLite) or acquiring any other lock while holding `self.state`
-    /// (Story 3.4, S2).
+    /// (Story 3.4).
     fn acquire(
         &self,
         companion: &Companion,
@@ -292,6 +296,19 @@ impl Slot {
             hook();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_before_final_switch_hook(&self, hook: Option<AfterCaptureHook>) {
+        *lock(&self.before_final_switch_hook) = hook;
+    }
+
+    #[cfg(test)]
+    fn invoke_before_final_switch_hook(&self) {
+        let hook = lock(&self.before_final_switch_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 struct AboutFlightGuard<'a> {
@@ -375,7 +392,7 @@ async fn about_node_inner(
 ) -> Result<AboutNodeVm, Fault> {
     let deadline = tokio::time::Instant::now() + DEADLINE;
     // Read authoritative switch OUTSIDE all flight/evidence/listing locks via
-    // deadline-aware `spawn_blocking` (Story 3.4, S2).
+    // bounded coalesced `spawn_blocking` (Story 3.4).
     let switch_gen = companion
         .check_switched_on_before_deadline(deadline, Fault::AboutTimeout)
         .await?;
@@ -738,17 +755,20 @@ async fn run_wait(
     drives_rev_rx: &mut watch::Receiver<u64>,
 ) -> SharedReply {
     let rx_peek = rx.clone();
-    let wait_fut = tokio::time::timeout_at(
-        ctx.deadline,
-        companion.until_off(async {
-            rx.wait_for(Option::is_some)
-                .await
-                .map(|guard| guard.as_ref().cloned())
-        }),
-    );
-    tokio::pin!(wait_fut);
+    let sleep_deadline = tokio::time::sleep_until(ctx.deadline);
+    tokio::pin!(sleep_deadline);
 
     loop {
+        let switch_changed = companion.switch_changed();
+        if companion.neighbours().fenced_reason() == Some(CompanionReason::Off) {
+            return Err(Fault::Unavailable(CompanionReason::Off));
+        }
+        if companion.switch_generation() != ctx.switch_gen {
+            let _ = companion
+                .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+                .await?;
+            return Err(Fault::Busy);
+        }
         tokio::select! {
             biased;
             changed = invalidated.changed() => {
@@ -781,12 +801,27 @@ async fn run_wait(
                 }
                 recheck_call_valid(companion, ctx)?;
             }
-            res = &mut wait_fut => {
+            () = switch_changed => {
+                match companion
+                    .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+                    .await
+                {
+                    Ok(gen_now) if gen_now == ctx.switch_gen => {}
+                    Ok(_) => return Err(Fault::Busy),
+                    Err(fault) => return Err(fault),
+                }
+            }
+            () = &mut sleep_deadline => {
+                return Err(Fault::AboutTimeout);
+            }
+            res = async {
+                rx.wait_for(Option::is_some)
+                    .await
+                    .map(|guard| guard.as_ref().cloned())
+            } => {
                 return match res {
-                    Err(_) => Err(Fault::AboutTimeout),
-                    Ok(Err(reason)) => Err(Fault::Unavailable(reason)),
-                    Ok(Ok(Ok(value))) => value.unwrap_or(Err(Fault::Busy)),
-                    Ok(Ok(Err(_))) => {
+                    Ok(value) => value.unwrap_or(Err(Fault::Busy)),
+                    Err(_) => {
                         recheck_call_valid(companion, ctx)?;
                         Err(Fault::Busy)
                     }
@@ -799,6 +834,7 @@ async fn run_wait(
 #[derive(Clone)]
 struct LiveRowInfo {
     project_id: String,
+    project: Option<ProjectRecord>,
     title: String,
     state: ThreadState,
     needs: Option<ThreadNeeds>,
@@ -808,7 +844,12 @@ struct LiveRowInfo {
 }
 
 impl LiveRowInfo {
-    fn from_record(row: &ThreadRecord, from_archive: bool, now_ms: u64) -> Self {
+    fn from_record(
+        row: &ThreadRecord,
+        project: Option<ProjectRecord>,
+        from_archive: bool,
+        now_ms: u64,
+    ) -> Self {
         let st = thread_state(row, now_ms, from_archive);
         let needs = (st == ThreadState::NeedsYou)
             .then_some(row.pending)
@@ -816,6 +857,7 @@ impl LiveRowInfo {
             .and_then(needs_of);
         Self {
             project_id: row.project_id.clone(),
+            project,
             title: row.title.clone(),
             state: st,
             needs,
@@ -840,7 +882,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Recipient-side drive source freshness check (Story 3.4, B3): acquires the
+/// Recipient-side drive source freshness check (Story 3.4): acquires the
 /// single owned blocking permit cooperatively within `ctx.deadline`, reads
 /// `Drives::neighbours_stamp`, and requires it to still match `expected_stamp`
 /// so an incoming-edge or replica mutation after the scan (even without a
@@ -987,18 +1029,20 @@ async fn finalize_about_node(
     let mut live_subjects: HashMap<String, LiveRowInfo> = HashMap::new();
     let mut live_by_thread: HashMap<String, LiveRowInfo> = HashMap::new();
     // Tracks EVERY local-env saved candidate's observed listing state
-    // (`Some((freshness, from_archive))` or `None` if absent) so a newly listed
-    // conflicting (or matching) local row for a previously saved-only row is
-    // rejected after work (B3).
-    let mut local_saved_checked: HashMap<String, Option<(SubjectThreadFreshness, bool)>> =
-        HashMap::new();
+    // (`Some((freshness, project, from_archive))` or `None` if absent) so a
+    // newly listed conflicting (or matching) local row or evicted project is
+    // rejected before publication.
+    let mut local_saved_checked: HashMap<
+        String,
+        Option<(SubjectThreadFreshness, Option<ProjectRecord>, bool)>,
+    > = HashMap::new();
     let shelf_rev: u64;
     let mut subject_mutation_gen: Option<u64> = None;
 
     match &ctx.mode {
         ReadMode::Connected { env, conn_gen, .. } => {
             // 1. Capture shelf revision BEFORE evidence capture so the listing
-            //    snapshot is strictly bracketed by `shelf_rev` (B3).
+            //    snapshot is strictly bracketed by `shelf_rev`.
             let shelf_rev_before = companion.notices().revision();
 
             // 2. Copy local subject evidence and `subject_mutation_gen` under
@@ -1030,12 +1074,13 @@ async fn finalize_about_node(
                         continue;
                     }
                     match companion.index().lookup_local_state(listing, &m.thread_id) {
-                        Some((row, _, from_archive))
+                        Some((row, project, from_archive))
                             if from_archive == m.from_archive
                                 && SubjectThreadFreshness::from_record(&row, from_archive)
                                     == m.freshness =>
                         {
-                            let info = LiveRowInfo::from_record(&row, from_archive, now_ms);
+                            let info =
+                                LiveRowInfo::from_record(&row, project, from_archive, now_ms);
                             live_by_thread.insert(m.thread_id.clone(), info.clone());
                             live_subjects.insert(m.thread_id.clone(), info);
                         }
@@ -1051,16 +1096,21 @@ async fn finalize_about_node(
                         if let Some(existing) = live_by_thread.get(&cand.thread_id) {
                             local_saved_checked.insert(
                                 cand.thread_id.clone(),
-                                Some((existing.freshness.clone(), existing.from_archive)),
+                                Some((
+                                    existing.freshness.clone(),
+                                    existing.project.clone(),
+                                    existing.from_archive,
+                                )),
                             );
-                        } else if let Some((row, _, from_archive)) = companion
+                        } else if let Some((row, project, from_archive)) = companion
                             .index()
                             .lookup_local_state(listing, &cand.thread_id)
                         {
-                            let info = LiveRowInfo::from_record(&row, from_archive, now_ms);
+                            let info =
+                                LiveRowInfo::from_record(&row, project, from_archive, now_ms);
                             local_saved_checked.insert(
                                 cand.thread_id.clone(),
-                                Some((info.freshness.clone(), from_archive)),
+                                Some((info.freshness.clone(), info.project.clone(), from_archive)),
                             );
                             live_by_thread.insert(cand.thread_id.clone(), info);
                         } else {
@@ -1086,7 +1136,7 @@ async fn finalize_about_node(
 
             // 4. Evict any stale subjects discovered above AFTER releasing
             //    `listing`, confirming `subject_mutation_gen` has not moved
-            //    concurrently (B3).
+            //    concurrently.
             let gen_after_evict = companion.neighbours().evict_stale_subjects_checked(
                 env,
                 &stale_threads,
@@ -1168,7 +1218,8 @@ async fn finalize_about_node(
     };
 
     let mut rows: Vec<AboutRowVm> = Vec::with_capacity(groups.len());
-    let mut live_checked: HashMap<String, (SubjectThreadFreshness, bool)> = HashMap::new();
+    let mut live_checked: HashMap<String, (SubjectThreadFreshness, Option<ProjectRecord>, bool)> =
+        HashMap::new();
     let mut live_subject_checked: HashMap<String, (SubjectThreadFreshness, bool)> = HashMap::new();
 
     for ((env_id, thread_id), group) in groups {
@@ -1200,7 +1251,11 @@ async fn finalize_about_node(
                 let title = clean_title(companion, &live_info.title);
                 live_checked.insert(
                     thread_id.clone(),
-                    (live_info.freshness.clone(), live_info.from_archive),
+                    (
+                        live_info.freshness.clone(),
+                        live_info.project.clone(),
+                        live_info.from_archive,
+                    ),
                 );
                 live_subject_checked.insert(
                     thread_id.clone(),
@@ -1272,7 +1327,11 @@ async fn finalize_about_node(
         let live = live_info.map(|info| {
             live_checked.insert(
                 thread_id.clone(),
-                (info.freshness.clone(), info.from_archive),
+                (
+                    info.freshness.clone(),
+                    info.project.clone(),
+                    info.from_archive,
+                ),
             );
             AboutLiveVm {
                 state: info.state,
@@ -1307,22 +1366,40 @@ async fn finalize_about_node(
     };
     enforce_encoded_ceiling(&mut vm);
 
-    // Final recheck BEFORE publishing for EVERY recipient (both leader and
-    // coalesced waiters) AFTER redaction and drive work (Story 3.4, B3 & S2):
-    // 1. Authoritative switch check OUTSIDE all locks.
-    let post_switch_gen = companion
-        .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
-        .await?;
-    if post_switch_gen != ctx.switch_gen {
-        return Err(Fault::Busy);
-    }
-
-    // 2. Recipient-side drive source freshness check (`reply.stamp` vs fresh
+    // Complete ALL awaited work BEFORE the final synchronous validation so
+    // ZERO `.await` points stand between the final evidence/authority checks
+    // and returning `Ok(vm)` for EVERY recipient (both leader and coalesced
+    // waiters, Story 3.4):
+    // 1. Recipient-side drive source freshness check (`reply.stamp` vs fresh
     //    `neighbours_stamp`), catching edge-only or replica changes after scan.
     verify_recipient_drive_stamp(companion, ctx, &reply.stamp, invalidated, drives_rev_rx).await?;
 
-    // 3. Authority, revisions, binding, listing rows, and saved-pair conflict
-    //    recheck under `listing` -> `index.cached`, bracketed by `shelf_rev`.
+    // 2. Final authoritative switch check OUTSIDE all locks, verifying
+    //    `switch_generation()` both BEFORE and AFTER the awaited settings read.
+    #[cfg(test)]
+    companion.about_node().invoke_before_final_switch_hook();
+
+    if companion.switch_generation() != ctx.switch_gen {
+        let _ = companion
+            .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+            .await?;
+        return Err(Fault::Busy);
+    }
+    let final_switch_gen = companion
+        .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+        .await?;
+    if final_switch_gen != ctx.switch_gen || companion.switch_generation() != ctx.switch_gen {
+        return Err(Fault::Busy);
+    }
+
+    // --- ZERO `.await` points on the `Ok(vm)` publication path below ---
+
+    // 3. Synchronous deadline, authority, shelf revision, listing rows,
+    //    projects, and saved-pair conflict validation under `listing` ->
+    //    `index.cached`, bracketed by `shelf_rev` and released BEFORE leaf lock.
+    if tokio::time::Instant::now() >= ctx.deadline {
+        return Err(Fault::AboutTimeout);
+    }
     recheck_call_valid(companion, ctx)?;
     if companion.notices().revision() != shelf_rev {
         return Err(Fault::Busy);
@@ -1341,7 +1418,7 @@ async fn finalize_about_node(
             }
             for row in &vm.rows {
                 if row.live.is_some() {
-                    let Some((expected_freshness, expected_from_archive)) =
+                    let Some((expected_freshness, expected_project, expected_from_archive)) =
                         live_checked.get(&row.thread_id)
                     else {
                         return Ok(false);
@@ -1349,8 +1426,9 @@ async fn finalize_about_node(
                     let still_same = companion
                         .index()
                         .lookup_local_state(listing, &row.thread_id)
-                        .is_some_and(|(rec, _, from_archive)| {
+                        .is_some_and(|(rec, project, from_archive)| {
                             from_archive == *expected_from_archive
+                                && project == *expected_project
                                 && SubjectThreadFreshness::from_record(&rec, from_archive)
                                     == *expected_freshness
                         });
@@ -1359,14 +1437,15 @@ async fn finalize_about_node(
                     }
                 }
             }
-            // Recheck saved-pair conflict decisions for EVERY local-env saved
+            // Validate saved-pair conflict decisions for EVERY local-env saved
             // candidate (including previously saved-only rows with no local
-            // listing row at capture time!).
+            // listing row at capture time).
             for (tid, expected_local) in &local_saved_checked {
                 let current = companion.index().lookup_local_state(listing, tid).map(
-                    |(rec, _, from_archive)| {
+                    |(rec, project, from_archive)| {
                         (
                             SubjectThreadFreshness::from_record(&rec, from_archive),
+                            project,
                             from_archive,
                         )
                     },
@@ -1395,8 +1474,10 @@ async fn finalize_about_node(
     }
 
     // 4. Strict leaf-lock check LAST (never acquires `listing` or `index`,
-    //    never calls SQLite `switched_on()`): verifies `switch_gen`, authority,
-    //    `subject_mutation_gen`, and live subject presence.
+    //    never awaits, never calls SQLite `switched_on()`): verifies
+    //    `conn_gen`, `refusal_seq`, `drives_gen`, `binding_rev`,
+    //    `drives_revision`, `switch_gen`, `subject_mutation_gen`, and live
+    //    subject membership.
     let connected_check = match (&ctx.mode, subject_mutation_gen) {
         (
             ReadMode::Connected {
@@ -1430,14 +1511,20 @@ async fn finalize_about_node(
         return Err(fault);
     }
 
-    // 5. Final post-leaf shelf revision, authoritative switch, and deadline checks.
+    // 5. Final synchronous post-leaf shelf revision, connection, switch
+    //    generation, and deadline guards immediately before returning `Ok(vm)`.
     if companion.notices().revision() != shelf_rev {
         return Err(Fault::Busy);
     }
-    let final_switch_gen = companion
-        .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
-        .await?;
-    if final_switch_gen != ctx.switch_gen {
+    if matches!(ctx.mode, ReadMode::Connected { .. })
+        && *companion.notices().connection().borrow() == Connection::Disconnected
+    {
+        return Err(Fault::Unavailable(CompanionReason::NotConnected));
+    }
+    if companion.switch_generation() != ctx.switch_gen {
+        let _ = companion
+            .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+            .await?;
         return Err(Fault::Busy);
     }
     if tokio::time::Instant::now() >= ctx.deadline {
@@ -1525,7 +1612,7 @@ fn coalesce_saved_candidates(
     // Multiple distinct saved files: must all live on ONE drive, each carrying
     // a distinct valid part >= 1 forming a CONTIGUOUS sequential series
     // `1..=files.len()` (e.g. `[1, 2]` -> pick part 1; gapped `[1, 3]` is
-    // ambiguous because part 2 is unverified, S9).
+    // ambiguous because part 2 is unverified).
     let first_drive = files[0].drive_id;
     let same_drive = files.iter().all(|f| f.drive_id == first_drive);
     if !same_drive {
@@ -3020,14 +3107,14 @@ mod tests {
         );
     }
 
-    /// Story 3.4 (S9): Multipart saved-file coalescing matrix:
+    /// Story 3.4: Multipart saved-file coalescing matrix:
     /// - `[1, 2]` on one drive -> picks part 1, `partial = false`
     /// - `[1, 3]` on one drive (gapped, missing part 2!) -> ambiguous (`saved_node_id = None`, `partial = true`)
     /// - `[3]` sole referencing part -> picks part 3, `partial = false`
     /// - duplicates (`[1, 1]`) and mixed drives (`[1]` on d1, `[2]` on d2) -> ambiguous
     /// Covers both saved-only (omitted when ambiguous) and verified live destination (kept with `saved_node_id = None`).
     #[tokio::test]
-    async fn story_3_4_s9_gapped_multipart_coalescing_matrix() {
+    async fn story_3_4_gapped_multipart_coalescing_matrix() {
         let mut script = Script::connected();
         script.projects = vec![project("p1")];
         script.threads = vec![
@@ -3080,7 +3167,7 @@ mod tests {
                         "env-other",
                         "p1",
                         "t-saved-12",
-                        "S12",
+                        "Saved 1-2",
                         Some(2),
                         AboutDriveRelation::About,
                     ),
@@ -3090,7 +3177,7 @@ mod tests {
                         "env-other",
                         "p1",
                         "t-saved-12",
-                        "S12",
+                        "Saved 1-2",
                         Some(1),
                         AboutDriveRelation::About,
                     ),
@@ -3100,7 +3187,7 @@ mod tests {
                         "env-other",
                         "p1",
                         "t-saved-3",
-                        "S3",
+                        "Saved 3",
                         Some(3),
                         AboutDriveRelation::About,
                     ),
@@ -3172,7 +3259,7 @@ mod tests {
                         "env-other",
                         "p1",
                         "t-saved-13",
-                        "S13",
+                        "Saved 1-3",
                         Some(1),
                         AboutDriveRelation::About,
                     ),
@@ -3182,7 +3269,7 @@ mod tests {
                         "env-other",
                         "p1",
                         "t-saved-13",
-                        "S13",
+                        "Saved 1-3",
                         Some(3),
                         AboutDriveRelation::About,
                     ),
@@ -3297,7 +3384,7 @@ mod tests {
         }
     }
 
-    /// Story 3.4 (B3): Barriers AFTER evidence capture AND DURING redaction for
+    /// Story 3.4: Barriers AFTER evidence capture AND DURING redaction for
     /// BOTH leader AND joined waiter independently:
     /// 1. Clear index (`invalidate_and_clear` + `notices().moved()`, like `Change::Project`)
     /// 2. Replace with empty subjects keeping the EXACT SAME thread freshness
@@ -3305,8 +3392,8 @@ mod tests {
     /// 4. Change ONLY an incoming edge / drive stamp after scan (without bumping `drives_revision`)
     /// Neither leader nor joined waiter may publish the old row!
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn story_3_4_b3_barriers_after_capture_and_during_redaction_reject_stale_leader_and_waiter(
-    ) {
+    async fn story_3_4_barriers_after_capture_and_during_redaction_reject_stale_leader_and_waiter()
+    {
         use keeper_ports::companion::{Redacted, Redactor};
 
         #[derive(Clone, Copy, Debug)]
@@ -3603,12 +3690,12 @@ mod tests {
         }
     }
 
-    /// Story 3.4 (S2): A stalled settings database reader (`Switch::on`) never
+    /// Story 3.4: A stalled settings database reader (`Switch::on`) never
     /// blocks `about_node.state` or `neighbours.state`; concurrent `rebound()`
     /// obtains both leaf locks immediately, and releasing after deadline
     /// produces zero late success.
     #[tokio::test(start_paused = true)]
-    async fn story_3_4_s2_stalled_settings_reader_never_blocks_leaf_lock_or_returns_late() {
+    async fn story_3_4_stalled_settings_reader_never_blocks_leaf_lock_or_returns_late() {
         struct BarrierSwitch {
             on: AtomicBool,
             gen: std::sync::atomic::AtomicU64,
@@ -3655,7 +3742,7 @@ mod tests {
             changed: watch::Sender::new(0),
         });
         let drives = Arc::new(keeper_testkit::companion::FixedDrives::default());
-        drives.set_neighbours_stamp("stamp-s2");
+        drives.set_neighbours_stamp("stamp-stalled-switch");
         drives.set_about_node(
             target(),
             Ok(AboutDriveReply {
@@ -3670,7 +3757,7 @@ mod tests {
                     AboutDriveRelation::About,
                 )],
                 target_saved: None,
-                stamp: "stamp-s2".to_owned(),
+                stamp: "stamp-stalled-switch".to_owned(),
                 partial: false,
             }),
         );
@@ -3704,6 +3791,690 @@ mod tests {
             *lock(m) = true;
             cv.notify_all();
         }
+        companion.wait_switch_probe_idle().await;
         assert!(drives.about_calls().is_empty());
+    }
+
+    /// Story 3.4: Place a barrier specifically in the FINAL `Switch::on()` read
+    /// of `finalize_about_node` for BOTH leader AND joined waiter (simultaneously
+    /// coalesced AND with the joined waiter paused independently after the leader
+    /// completed). Mutate while paused in that final settings read:
+    /// (a) replace same-freshness subject set with empty,
+    /// (b) evict a project (both full watch-style eviction and raw listing eviction),
+    /// (c) add a conflicting local listing row,
+    /// (d) disconnect while the device switch stays on.
+    /// Release the settings reader and assert neither leader nor joined waiter
+    /// publishes a stale VM.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn story_3_4_final_settings_read_barrier_rejects_stale_leader_and_waiter() {
+        #[derive(Clone, Copy, Debug)]
+        enum FinalMutation {
+            ReplaceSameFreshnessEmpty,
+            EvictProjectWithShelfBump,
+            EvictProjectRawListing,
+            AddConflictingLocalRow,
+            DisconnectSwitchStaysOn,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum RecipientMode {
+            BothPausedTogether,
+            WaiterPausedIndependently,
+        }
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                *lock(m) = true;
+                cv.notify_all();
+            }
+        }
+
+        struct ArmableBarrierSwitch {
+            on: AtomicBool,
+            gen: std::sync::atomic::AtomicU64,
+            armed: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            changed: watch::Sender<u64>,
+        }
+
+        impl keeper_ports::companion::Switch for ArmableBarrierSwitch {
+            fn on(&self) -> bool {
+                if self.armed.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    let (m, cv) = &*self.gate;
+                    let mut released = lock(m);
+                    while !*released {
+                        released = cv
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                self.on.load(Ordering::SeqCst)
+            }
+            fn changed(&self) -> keeper_ports::companion::BoxFuture<'static, ()> {
+                let mut rx = self.changed.subscribe();
+                Box::pin(async move {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                })
+            }
+            fn generation(&self) -> u64 {
+                self.gen.load(Ordering::SeqCst)
+            }
+        }
+
+        for mode in [
+            RecipientMode::BothPausedTogether,
+            RecipientMode::WaiterPausedIndependently,
+        ] {
+            for mutation in [
+                FinalMutation::ReplaceSameFreshnessEmpty,
+                FinalMutation::EvictProjectWithShelfBump,
+                FinalMutation::EvictProjectRawListing,
+                FinalMutation::AddConflictingLocalRow,
+                FinalMutation::DisconnectSwitchStaysOn,
+            ] {
+                let mut script = Script::connected();
+                script.projects = vec![project("p1"), project("p-conflict")];
+                script.threads = vec![thread("t-live", "p1", 500)];
+                let subj = AboutSubjectLink {
+                    domain: DOMAIN.to_owned(),
+                    node_id: NODE_ID.to_owned(),
+                    uri: keeper_link_api::node_link(DOMAIN, NODE_ID),
+                };
+                script.neighbour_facts.insert(
+                    "t-live".to_owned(),
+                    NeighbourFacts {
+                        explicit_subjects: vec![subj],
+                        ..NeighbourFacts::default()
+                    },
+                );
+
+                let switch_entered = Arc::new(tokio::sync::Notify::new());
+                let switch_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let _release_switch = ReleaseOnDrop(Arc::clone(&switch_gate));
+                let switch = Arc::new(ArmableBarrierSwitch {
+                    on: AtomicBool::new(true),
+                    gen: std::sync::atomic::AtomicU64::new(1),
+                    armed: AtomicBool::new(false),
+                    entered: Arc::clone(&switch_entered),
+                    gate: Arc::clone(&switch_gate),
+                    changed: watch::Sender::new(0),
+                });
+                let fake = Arc::new(FakeCompanionServer::new(script));
+                let clock = Arc::new(FakeClock::at(100_000));
+                let drives = Arc::new(keeper_testkit::companion::FixedDrives::default());
+                let companion = Companion::new(Lent {
+                    server: Some(
+                        Arc::clone(&fake) as Arc<dyn keeper_ports::companion::CompanionServer>
+                    ),
+                    switch: Arc::clone(&switch) as Arc<dyn keeper_ports::companion::Switch>,
+                    redactor: Arc::new(Planted(Vec::new())),
+                    clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+                    history: Arc::new(MemoryHistory::default()),
+                    drives: Arc::clone(&drives) as Arc<dyn Drives>,
+                });
+
+                companion.probe().await.expect("probe");
+                let snap = Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1"), project("p-conflict")],
+                    threads: vec![thread("t-live", "p1", 500)],
+                    older_settled: 0,
+                };
+                companion.listing(|listing| {
+                    listing.replace(snap, 100_000);
+                    listing.set_live(true, 100_000);
+                });
+                drives.set_neighbours_stamp("stamp-final-barrier");
+                drives.verify_subject(SERVER, DOMAIN, NODE_ID);
+
+                // Seed live subject evidence for `t-live`.
+                let _ = neighbours::neighbours(
+                    &companion,
+                    NeighboursInput {
+                        environment_id: ENVIRONMENT.to_owned(),
+                        thread_id: "t-live".to_owned(),
+                    },
+                )
+                .await
+                .expect("seed live subject");
+
+                // Also seed a local-env saved-only candidate (`t-saved-only`) absent from listing.
+                drives.set_about_node(
+                    target(),
+                    Ok(AboutDriveReply {
+                        candidates: vec![saved_cand(
+                            "saved-local-cand",
+                            "d1",
+                            ENVIRONMENT,
+                            "p1",
+                            "t-saved-only",
+                            "Saved local row",
+                            Some(1),
+                            AboutDriveRelation::About,
+                        )],
+                        target_saved: None,
+                        stamp: "stamp-final-barrier".to_owned(),
+                        partial: false,
+                    }),
+                );
+
+                // Synchronize recipients right before the FINAL `Switch::on()` read.
+                let hook_gate = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+                let hook_gate_release = Arc::clone(&hook_gate);
+                struct ReleaseHookGate(Arc<(Mutex<usize>, std::sync::Condvar)>);
+                impl Drop for ReleaseHookGate {
+                    fn drop(&mut self) {
+                        let (m, cv) = &*self.0;
+                        *lock(m) = usize::MAX;
+                        cv.notify_all();
+                    }
+                }
+                let _release_hook = ReleaseHookGate(hook_gate_release);
+                let second_recipient_arrived = Arc::new(tokio::sync::Notify::new());
+
+                match mode {
+                    RecipientMode::BothPausedTogether => {
+                        let sw = Arc::clone(&switch);
+                        let gate = Arc::clone(&hook_gate);
+                        companion
+                            .about_node()
+                            .set_before_final_switch_hook(Some(Arc::new(move || {
+                                tokio::task::block_in_place(|| {
+                                    let (m, cv) = &*gate;
+                                    let mut count = lock(m);
+                                    *count = count.saturating_add(1);
+                                    if *count >= 2 {
+                                        // Both leader and waiter finished drive stamp check!
+                                        // Arm barrier right before BOTH enter final Switch::on().
+                                        sw.armed.store(true, Ordering::SeqCst);
+                                        cv.notify_all();
+                                    } else {
+                                        while *count < 2 {
+                                            count = cv
+                                                .wait(count)
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        }
+                                    }
+                                });
+                            })));
+                    }
+                    RecipientMode::WaiterPausedIndependently => {
+                        let sw = Arc::clone(&switch);
+                        let gate = Arc::clone(&hook_gate);
+                        let arrived_notify = Arc::clone(&second_recipient_arrived);
+                        companion
+                            .about_node()
+                            .set_before_final_switch_hook(Some(Arc::new(move || {
+                                tokio::task::block_in_place(|| {
+                                    let (m, cv) = &*gate;
+                                    let mut count = lock(m);
+                                    *count = count.saturating_add(1);
+                                    if *count == 1 {
+                                        // First recipient completes cleanly before mutation.
+                                    } else {
+                                        // Second recipient waits until test says leader is done,
+                                        // then arms barrier for its own independent final read.
+                                        arrived_notify.notify_waiters();
+                                        while *count < 100 {
+                                            count = cv
+                                                .wait(count)
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        }
+                                        sw.armed.store(true, Ordering::SeqCst);
+                                    }
+                                });
+                            })));
+                    }
+                }
+
+                let (scan_entered, release_scan) = drives.hold_about_node();
+                let mut scan_wait = Box::pin(scan_entered.notified());
+                scan_wait.as_mut().enable();
+
+                let mut switch_entered_wait = Box::pin(switch_entered.notified());
+                switch_entered_wait.as_mut().enable();
+                let mut second_wait = Box::pin(second_recipient_arrived.notified());
+                second_wait.as_mut().enable();
+
+                let c1 = Arc::clone(&companion);
+                let c2 = Arc::clone(&companion);
+                let mut leader = tokio::spawn(async move { about_node(&c1, valid_input()).await });
+                tokio::time::timeout(Duration::from_secs(2), scan_wait)
+                    .await
+                    .unwrap_or_else(|_| panic!("scan entered ({mode:?}, {mutation:?})"));
+
+                let mut waiters_rx = companion
+                    .about_node()
+                    .in_flight_waiters_rx()
+                    .expect("in-flight active");
+                let mut waiter = tokio::spawn(async move { about_node(&c2, valid_input()).await });
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    waiters_rx
+                        .wait_for(|&n| n >= 1)
+                        .await
+                        .expect("waiter joined");
+                })
+                .await
+                .unwrap_or_else(|_| panic!("waiter joined ({mode:?}, {mutation:?})"));
+
+                release_scan();
+
+                enum PendingRecipients {
+                    Both(
+                        tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
+                        tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
+                    ),
+                    One(tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>),
+                }
+
+                let pending = match mode {
+                    RecipientMode::BothPausedTogether => {
+                        tokio::time::timeout(Duration::from_secs(2), switch_entered_wait)
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!("final switch entered ({mode:?}, {mutation:?})")
+                            });
+                        // Confirm the second recipient ALSO coalesced into the final settings read!
+                        let mut probe_waiters_rx = companion
+                            .switch_probe_waiters_rx()
+                            .expect("final switch probe active");
+                        tokio::time::timeout(Duration::from_secs(2), async {
+                            probe_waiters_rx
+                                .wait_for(|&n| n >= 1)
+                                .await
+                                .expect("second recipient joined final switch probe");
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "both recipients paused in final switch ({mode:?}, {mutation:?})"
+                            )
+                        });
+                        PendingRecipients::Both(leader, waiter)
+                    }
+                    RecipientMode::WaiterPausedIndependently => {
+                        // Wait for the second recipient to park at `before_final_switch_hook`
+                        // AND wait for the first recipient to complete `Ok` cleanly before
+                        // releasing the second recipient into its own final `Switch::on()` read.
+                        tokio::time::timeout(Duration::from_secs(2), second_wait)
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!("second recipient reached hook ({mode:?}, {mutation:?})")
+                            });
+                        let (first_res, second_handle) =
+                            tokio::time::timeout(Duration::from_secs(2), async {
+                                tokio::select! {
+                                    res = &mut leader => (res.expect("leader join"), waiter),
+                                    res = &mut waiter => (res.expect("waiter join"), leader),
+                                }
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!("first recipient completed ({mode:?}, {mutation:?})")
+                            });
+                        assert!(
+                            first_res.is_ok(),
+                            "first recipient should complete cleanly before mutation ({mutation:?}): {first_res:?}"
+                        );
+
+                        // Release the second recipient to enter its OWN final Switch::on() read.
+                        {
+                            let (m, cv) = &*hook_gate;
+                            *lock(m) = 100;
+                            cv.notify_all();
+                        }
+                        tokio::time::timeout(Duration::from_secs(2), switch_entered_wait)
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!("independent final switch entered ({mode:?}, {mutation:?})")
+                            });
+                        PendingRecipients::One(second_handle)
+                    }
+                };
+
+                // Mutate while paused specifically inside the FINAL Switch::on() read!
+                match mutation {
+                    FinalMutation::ReplaceSameFreshnessEmpty => {
+                        companion.neighbours().replace_thread_subjects_for_test(
+                            companion.connection_generation(),
+                            companion.neighbours().drives_gen(),
+                            companion.drives().binding_revision(),
+                            companion.notices().drives_revision(),
+                            ENVIRONMENT,
+                            "t-live",
+                            SubjectThreadFreshness {
+                                project_id: "p1".to_owned(),
+                                updated_at_ms: 500,
+                                active: false,
+                                finished_run_id: None,
+                                archived: false,
+                            },
+                            false,
+                            Vec::new(),
+                        );
+                    }
+                    FinalMutation::EvictProjectWithShelfBump => {
+                        let now_ms = companion.now_ms();
+                        companion.listing(|listing| {
+                            let _ = listing.apply(
+                                2,
+                                keeper_ports::companion::Change::ProjectGone("p1".to_owned()),
+                                now_ms,
+                            );
+                        });
+                        companion.neighbours().invalidate_and_clear();
+                        companion.notices().moved();
+                    }
+                    FinalMutation::EvictProjectRawListing => {
+                        let now_ms = companion.now_ms();
+                        companion.listing(|listing| {
+                            let _ = listing.apply(
+                                2,
+                                keeper_ports::companion::Change::ProjectGone("p1".to_owned()),
+                                now_ms,
+                            );
+                        });
+                    }
+                    FinalMutation::AddConflictingLocalRow => {
+                        let now_ms = companion.now_ms();
+                        companion.listing(|listing| {
+                            let _ = listing.apply(
+                                2,
+                                keeper_ports::companion::Change::Row(Box::new(thread(
+                                    "t-saved-only",
+                                    "p-conflict",
+                                    900,
+                                ))),
+                                now_ms,
+                            );
+                        });
+                    }
+                    FinalMutation::DisconnectSwitchStaysOn => {
+                        let now_ms = companion.now_ms();
+                        companion.notices().connection_is(Connection::Disconnected);
+                        companion.listing(|listing| listing.set_live(false, now_ms));
+                        companion
+                            .neighbours()
+                            .fence_and_clear(CompanionReason::NotConnected);
+                        companion.bump_connection_generation();
+                    }
+                }
+
+                // Release the final settings read barrier (device switch stays ON!).
+                {
+                    let (m, cv) = &*switch_gate;
+                    *lock(m) = true;
+                    cv.notify_all();
+                }
+
+                let expected_err = match mutation {
+                    FinalMutation::DisconnectSwitchStaysOn => {
+                        Err(Fault::Unavailable(CompanionReason::NotConnected))
+                    }
+                    _ => Err(Fault::Busy),
+                };
+
+                match pending {
+                    PendingRecipients::Both(leader, waiter) => {
+                        let l_res = soon(leader).await.expect("leader join");
+                        let w_res = soon(waiter).await.expect("waiter join");
+                        assert_eq!(
+                            l_res, expected_err,
+                            "leader must reject stale VM ({mode:?}, {mutation:?})"
+                        );
+                        assert_eq!(
+                            w_res, expected_err,
+                            "waiter must reject stale VM ({mode:?}, {mutation:?})"
+                        );
+                    }
+                    PendingRecipients::One(paused_handle) => {
+                        let paused_res = soon(paused_handle).await.expect("paused recipient join");
+                        assert_eq!(
+                            paused_res, expected_err,
+                            "independently paused recipient must reject stale VM ({mutation:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Story 3.4: Stalling `Switch::on()` at a barrier and flooding identical
+    /// AND competing keys across deadlines keeps active and spawned blocking
+    /// settings jobs strictly bounded (`<= 1`), refuses callers promptly at
+    /// their deadlines, and recovers cleanly once the barrier releases.
+    #[tokio::test(start_paused = true)]
+    async fn story_3_4_stalled_settings_reader_bounds_blocking_jobs_under_flood() {
+        struct CountingBarrierSwitch {
+            on: AtomicBool,
+            gen: std::sync::atomic::AtomicU64,
+            block: AtomicBool,
+            active: Arc<AtomicUsize>,
+            peak_active: Arc<AtomicUsize>,
+            total_spawned: Arc<AtomicUsize>,
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            changed: watch::Sender<u64>,
+        }
+
+        impl keeper_ports::companion::Switch for CountingBarrierSwitch {
+            fn on(&self) -> bool {
+                self.total_spawned.fetch_add(1, Ordering::SeqCst);
+                let now_active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut prev = self.peak_active.load(Ordering::SeqCst);
+                while now_active > prev {
+                    match self.peak_active.compare_exchange_weak(
+                        prev,
+                        now_active,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => prev = actual,
+                    }
+                }
+                if self.block.load(Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    let (m, cv) = &*self.gate;
+                    let mut released = lock(m);
+                    while !*released {
+                        released = cv
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                self.on.load(Ordering::SeqCst)
+            }
+            fn changed(&self) -> keeper_ports::companion::BoxFuture<'static, ()> {
+                let mut rx = self.changed.subscribe();
+                Box::pin(async move {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                })
+            }
+            fn generation(&self) -> u64 {
+                self.gen.load(Ordering::SeqCst)
+            }
+        }
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                *lock(m) = true;
+                cv.notify_all();
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak_active = Arc::new(AtomicUsize::new(0));
+        let total_spawned = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let _release_on_drop = ReleaseOnDrop(Arc::clone(&gate));
+        let switch = Arc::new(CountingBarrierSwitch {
+            on: AtomicBool::new(true),
+            gen: std::sync::atomic::AtomicU64::new(1),
+            block: AtomicBool::new(true),
+            active: Arc::clone(&active),
+            peak_active: Arc::clone(&peak_active),
+            total_spawned: Arc::clone(&total_spawned),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+            changed: watch::Sender::new(0),
+        });
+        let drives = Arc::new(keeper_testkit::companion::FixedDrives::default());
+        drives.set_neighbours_stamp("stamp-flood");
+        drives.set_about_node(
+            target(),
+            Ok(AboutDriveReply {
+                candidates: vec![saved_cand(
+                    "s-ok",
+                    "d1",
+                    "env-other",
+                    "p1",
+                    "t-ok",
+                    "Recovered row",
+                    Some(1),
+                    AboutDriveRelation::About,
+                )],
+                target_saved: None,
+                stamp: "stamp-flood".to_owned(),
+                partial: false,
+            }),
+        );
+        let clock = Arc::new(FakeClock::at(100_000));
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+            switch: Arc::clone(&switch) as Arc<dyn keeper_ports::companion::Switch>,
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&drives) as Arc<dyn Drives>,
+        });
+
+        let competing_node = "01JNODE0000000000000000099";
+        let mut entered_wait = Box::pin(entered.notified());
+        entered_wait.as_mut().enable();
+
+        // Wave 1: 12 concurrent calls across identical AND competing keys plus neighbours.
+        let mut wave1 = Vec::new();
+        for i in 0..10 {
+            let c = Arc::clone(&companion);
+            let node_id = if i % 2 == 0 { NODE_ID } else { competing_node };
+            wave1.push(tokio::spawn(async move {
+                about_node(
+                    &c,
+                    AboutNodeInput {
+                        server: SERVER.to_owned(),
+                        domain: DOMAIN.to_owned(),
+                        node_id: node_id.to_owned(),
+                    },
+                )
+                .await
+            }));
+        }
+        let mut wave1_neighbours = Vec::new();
+        for i in 0..2 {
+            let c = Arc::clone(&companion);
+            wave1_neighbours.push(tokio::spawn(async move {
+                neighbours::neighbours(
+                    &c,
+                    NeighboursInput {
+                        environment_id: ENVIRONMENT.to_owned(),
+                        thread_id: format!("t-flood-{i}"),
+                    },
+                )
+                .await
+            }));
+        }
+
+        entered_wait.await;
+        settle().await;
+        assert_eq!(active.load(Ordering::SeqCst), 1);
+        assert_eq!(peak_active.load(Ordering::SeqCst), 1);
+        assert_eq!(total_spawned.load(Ordering::SeqCst), 1);
+
+        // Expire Wave 1 deadlines while settings reader stays stalled.
+        tokio::time::advance(neighbours::DEADLINE + Duration::from_millis(50)).await;
+        settle().await;
+        for handle in wave1 {
+            assert_eq!(handle.await.expect("join"), Err(Fault::AboutTimeout));
+        }
+        for handle in wave1_neighbours {
+            assert_eq!(
+                handle.await.expect("join"),
+                Err(Fault::Unavailable(CompanionReason::NotRunning))
+            );
+        }
+
+        // Wave 2: 10 MORE sequential/concurrent calls AFTER Wave 1 timed out while still stalled!
+        let mut wave2 = Vec::new();
+        for i in 0..10 {
+            let c = Arc::clone(&companion);
+            let node_id = if i % 2 == 0 { NODE_ID } else { competing_node };
+            wave2.push(tokio::spawn(async move {
+                about_node(
+                    &c,
+                    AboutNodeInput {
+                        server: SERVER.to_owned(),
+                        domain: DOMAIN.to_owned(),
+                        node_id: node_id.to_owned(),
+                    },
+                )
+                .await
+            }));
+        }
+        settle().await;
+        tokio::time::advance(DEADLINE + Duration::from_millis(50)).await;
+        settle().await;
+        for handle in wave2 {
+            assert_eq!(handle.await.expect("join"), Err(Fault::AboutTimeout));
+        }
+
+        // Fixed bound proof: across 22 flooded calls over 2 deadline waves, AT MOST 1 blocking
+        // settings job was ever active or spawned!
+        assert_eq!(
+            peak_active.load(Ordering::SeqCst),
+            1,
+            "active settings jobs must never exceed 1"
+        );
+        assert_eq!(
+            total_spawned.load(Ordering::SeqCst),
+            1,
+            "flooded calls while stalled must coalesce onto the single in-flight probe"
+        );
+        assert!(drives.about_calls().is_empty());
+
+        // Release barrier and confirm clean recovery under real wall-clock time!
+        switch.block.store(false, Ordering::SeqCst);
+        {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        companion.wait_switch_probe_idle().await;
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        tokio::time::resume();
+        clock.advance(COOLDOWN_MS + 1);
+        let recovered = about_node(&companion, valid_input())
+            .await
+            .expect("clean recovery after stalled switch release");
+        assert_eq!(recovered.rows.len(), 1);
+        assert_eq!(recovered.rows[0].thread_id, "t-ok");
+        assert!(
+            peak_active.load(Ordering::SeqCst) <= 1,
+            "peak active settings jobs must remain <= 1 after recovery"
+        );
     }
 }

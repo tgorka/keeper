@@ -785,6 +785,16 @@ export interface FoundKeyHost {
   setInspector(open: boolean): void;
 }
 
+/** "9 found here"; "9+" while not all of the answer is read. */
+export function foundNote(
+  holding: readonly { node: GraphRiverNodeVm; count: number }[],
+  id: string,
+  rest: boolean,
+): string {
+  const count = holding.find(({ node }) => node.id === id)?.count ?? 0;
+  return `${count}${rest ? "+" : ""} found here`;
+}
+
 /** A key on the map while an answer stands; whether it was the search's. */
 export function onFoundKey(
   event: KeyboardEvent<HTMLElement>,
