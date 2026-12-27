@@ -298,7 +298,7 @@ describe("openProposedTexts (E02-REQ-06)", () => {
       }),
     ).toBe(true);
     expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
-    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study", expect.any(Function));
+    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study");
 
     await act(async () => {});
 

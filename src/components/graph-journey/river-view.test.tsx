@@ -29,8 +29,10 @@ import { openedLinkStore } from "@/lib/links/open-link";
 import { openProposedTexts } from "@/lib/open-setting";
 import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { keepQuiet } from "@/lib/quiet";
+import { homeStore } from "@/lib/stores/home";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
+  askedTextsStore,
   proposedTextsStoneStore,
   resetProposedTextsStoneForTest,
 } from "@/lib/stores/proposed-texts";
@@ -575,25 +577,24 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
     }
   });
 
-  it("brings a hidden drive back for a lead to its own folder", async () => {
+  it("has the texts in Settings where the map has not their drive", async () => {
     resetRequestedPlaceForTest();
-    fakeClient([RIVER_DOMAIN, HOME_DOMAIN]);
+    fakeClient();
+    homeStore.setState({ home: null, settled: true });
     primaryViewStore.setState({ view: RIVER_VIEW });
     try {
       render(<RiverView shell={texts} />);
-      await screen.findByRole("list", { name: "All drives entries" });
-      const pill = () =>
-        within(screen.getByRole("group", { name: "Drives" })).getByRole("button", {
-          name: HOME_DOMAIN.domain,
-        });
-      fireEvent.click(pill());
-      await waitFor(() => expect(pill()).toHaveAttribute("aria-pressed", "false"));
+      await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
       act(() => {
-        landOnRiverNodeNow(`keeper://d/${HOME_DOMAIN.domain}/node/${HOME_IDS.folder}`);
+        lead(HOME_DOMAIN, HOME_IDS.folder);
       });
-      await waitFor(() => expect(pill()).toHaveAttribute("aria-pressed", "true"));
+      await waitFor(() => expect(primaryViewStore.getState().view).toBe("settings"));
+      expect(askedTextsStore.getState().folder).toBe(HOME_IDS.folder);
+      expect(screen.queryByRole("alert")).toBeNull();
     } finally {
       resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+      settingsUiStore.getState().clearReveal();
     }
   });
 
@@ -610,7 +611,6 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
       });
       expect(await screen.findByRole("alert")).toBeInTheDocument();
       await waitFor(() => expect(button(RIVER_IDS.root)).toHaveFocus());
-      expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
     } finally {
       resetRequestedPlaceForTest();
       resetProposedTextsStoneForTest();
