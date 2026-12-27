@@ -494,6 +494,13 @@ struct Inner {
     push_told: Option<(String, String, Option<push::PushTarget>)>,
     /// Sign-in enrolment on this configuration ([`signin`]).
     sign_in: signin::SignInMemo,
+    /// Enrollment response that arrived after this device's protected store
+    /// locked; preserved across `SignInMemo` resets until `may_work_now()`
+    /// returns `true` so a rotated server credential is never discarded
+    /// (Round 11, Finding #3).
+    pending_enrolled: Option<signin::PendingEnrolled>,
+    /// True while a background task is reconciling `pending_enrolled`.
+    flushing_pending_enrolled: bool,
     /// This device's name as of the last restart or rename ([`Hq::device_renamed`]):
     /// a credential bound to another host is signed in again under it.
     /// `None` while the name is not known yet (iOS before setup ran).

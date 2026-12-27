@@ -3137,6 +3137,7 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
     let http = http().map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
     let end_session = oidc::sign_out(state.platform.as_ref(), http, &d).await;
     crate::account_move::clear_seeded(&data_dir, &d.id);
+    crate::account_move::clear_bound_id(&data_dir, &d.id);
     layers::install_account_layers(None);
     keeper_hq_client::drive_settings::clear(&data_dir);
     let vm = update(|inner| {
@@ -4698,11 +4699,12 @@ pub async fn account_settings_preview(
                 .as_deref()
                 .and_then(|k| keeper_settings.remove(k))
                 .is_some_and(|v| v.trim() == "1");
-            let bound_device_id = device_id_key
+            // Strip legacy `account.<id>.device_id` from preference rows, and
+            // NEVER forward it as `local.device_id` because it is not bound to
+            // a principal subject (Round 11, Finding #1).
+            let _ = device_id_key
                 .as_deref()
-                .and_then(|k| keeper_settings.remove(k))
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty());
+                .and_then(|k| keeper_settings.remove(k));
             let mut pending_changed = BTreeSet::new();
             if let Some(raw_changed) = changed_key
                 .as_deref()
@@ -4754,7 +4756,7 @@ pub async fn account_settings_preview(
                 catalog_translated: false,
                 untranslated_local_keys: BTreeSet::new(),
                 untranslated_remote_keys: BTreeSet::new(),
-                device_id: bound_device_id,
+                device_id: None,
                 client_id: None,
                 moved,
                 restored,
@@ -4915,11 +4917,12 @@ pub async fn account_settings_preview(
             .as_deref()
             .and_then(|k| keeper_settings.remove(k))
             .is_some_and(|v| v.trim() == "1");
-        let bound_device_id = device_id_key
+        // Strip legacy `account.<id>.device_id` from preference rows, and
+        // NEVER use it as `local.device_id` because it is not bound to a
+        // principal subject (Round 11, Finding #1).
+        let _ = device_id_key
             .as_deref()
-            .and_then(|k| keeper_settings.remove(k))
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
+            .and_then(|k| keeper_settings.remove(k));
         let mut pending_changed = BTreeSet::new();
         if let Some(raw_changed) = changed_key
             .as_deref()
@@ -4980,7 +4983,7 @@ pub async fn account_settings_preview(
             catalog_translated: false,
             untranslated_local_keys: BTreeSet::new(),
             untranslated_remote_keys: BTreeSet::new(),
-            device_id: bound_device_id,
+            device_id: None,
             client_id: None,
             moved,
             restored,
@@ -5039,12 +5042,9 @@ pub async fn account_settings_preview(
                 .iter()
                 .find_map(|(did, row_cid)| (row_cid == cid).then(|| did.clone()))
         });
-        let cached_window_id = if effective_opted_in {
-            local.device_id.take().filter(|id| !id.trim().is_empty())
-        } else {
-            let _ = local.device_id.take();
-            None
-        };
+        // Resolve the preview device ID strictly from the active pairing's
+        // replica binding, subject-verified `embedded_cached_bound_id`, or
+        // this install's neutral `settings-device-id` file (Round 11, #1).
         local.device_id = if !effective_opted_in {
             read_only_file_id
         } else if matches!(
@@ -5053,13 +5053,10 @@ pub async fn account_settings_preview(
         ) {
             bound_for_client
                 .clone()
-                .or(read_only_file_id)
-                .or(cached_window_id)
                 .or_else(|| embedded_cached_bound_id.clone())
+                .or(read_only_file_id)
         } else {
-            cached_window_id
-                .or_else(|| embedded_cached_bound_id.clone())
-                .or(read_only_file_id)
+            embedded_cached_bound_id.clone().or(read_only_file_id)
         };
 
         keeper_settings::live_preview::mark_unresolved_remote_with_catalog(

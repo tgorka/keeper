@@ -242,9 +242,10 @@ fn resolve_embedded_device_for_principal(
             }
         }
     }
-    if let Some(id) = crate::account_move::bound_id(dir, account) {
-        return Some(id);
-    }
+    // Never fall back to unverified legacy `account.<id>.device_id`: use ONLY
+    // the active pairing's replica binding above or the subject-verified
+    // `account.settings_bound_device_id` cache (Round 11, Finding #1).
+    let _ = account;
     crate::account_move::preview_bound_device_decision_for_expected(
         dir,
         expected_subject.as_deref(),
@@ -497,19 +498,18 @@ pub(crate) fn is_authorized_for_job(
     )
 }
 
-fn is_authorized_for_job_at(
+fn is_round_authorized_at(
     platform: &dyn Platform,
     data_dir: &Path,
     account_toml: &Path,
-    of: &Arriving,
+    principal: &crate::account_move::PreviewPrincipal,
+    account_gen: u64,
+    device: &str,
 ) -> bool {
     if !crate::ipc::state::may_work_now(data_dir) {
         return false;
     }
-    // Verify BOTH the original account generation AND the exact verified
-    // principal captured at enqueue time so a different account reusing this
-    // installation's `settings-device-id` cannot pass checkpoints (Round 10, P1 #4).
-    if crate::account_ipc::account_generation() != of.account_gen {
+    if crate::account_ipc::account_generation() != account_gen {
         return false;
     }
     let Ok(current_principal) =
@@ -517,10 +517,26 @@ fn is_authorized_for_job_at(
     else {
         return false;
     };
-    if current_principal != of.principal {
+    if &current_principal != principal {
         return false;
     }
-    this_device_at(platform, data_dir, account_toml).as_deref() == Some(of.device.as_str())
+    this_device_at(platform, data_dir, account_toml).as_deref() == Some(device)
+}
+
+fn is_authorized_for_job_at(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    account_toml: &Path,
+    of: &Arriving,
+) -> bool {
+    is_round_authorized_at(
+        platform,
+        data_dir,
+        account_toml,
+        &of.principal,
+        of.account_gen,
+        &of.device,
+    )
 }
 
 /// Whether the drive is still named for this Mac under the current verified
@@ -576,7 +592,18 @@ fn round(app: &AppHandle) -> Result<(), String> {
     let Some(device) = this_device(state.platform.as_ref(), &dir) else {
         return Ok(());
     };
-    if crate::account_ipc::account_generation() != account_gen {
+    let still_ok = || {
+        let account_toml = crate::account_ipc::descriptor_path(&dir);
+        is_round_authorized_at(
+            state.platform.as_ref(),
+            &dir,
+            &account_toml,
+            &principal,
+            account_gen,
+            &device,
+        )
+    };
+    if !still_ok() {
         return Ok(());
     }
     // Nothing touches a recordings folder while something is written into one.
@@ -590,7 +617,15 @@ fn round(app: &AppHandle) -> Result<(), String> {
             .collect()
     });
     let mut drives = drives::read(state.platform.as_ref(), &dir, &device, true, folders)?;
-    take_away(&dir, &drives);
+    // Revalidate lock, generation, principal, and consent BEFORE any cleanup
+    // (transcript removal or fetch) runs (Round 11, Finding #4).
+    if !still_ok() {
+        return Ok(());
+    }
+    take_away(&dir, &drives, &still_ok);
+    if !still_ok() {
+        return Ok(());
+    }
 
     let free = || {
         Moment {
@@ -621,6 +656,9 @@ fn round(app: &AppHandle) -> Result<(), String> {
             })
         })
         .collect();
+    if !still_ok() {
+        return Ok(());
+    }
     let due = with_ledger(&dir, |ledger| due(&of, ledger, &device, now_ms()));
     for Due {
         drive,
@@ -628,6 +666,9 @@ fn round(app: &AppHandle) -> Result<(), String> {
         step,
     } in due
     {
+        if !still_ok() {
+            return Ok(());
+        }
         let Some(root) = drives.iter().find(|one| one.id == drive) else {
             continue;
         };
@@ -635,12 +676,17 @@ fn round(app: &AppHandle) -> Result<(), String> {
             continue;
         };
         if step == Step::Fetch {
+            // Revalidate lock, generation, principal, and consent BEFORE
+            // downloading remote audio (Round 11, Finding #4).
+            if !still_ok() {
+                return Ok(());
+            }
             // Not on this Mac, and no fault of the recording's: it is due as before.
             if let Err(error) = crate::files_drives::fetch_target(&folder) {
                 tracing::info!(folder = %recording.folder, %error, "transcription: a recording's audio did not come");
                 continue;
             }
-            if !free() {
+            if !free() || !still_ok() {
                 return Ok(());
             }
             // Its rows may have moved on while it came: only what they name is heard.
@@ -714,9 +760,15 @@ pub(crate) fn ended(dir: &Path, of: &Arriving, ended: Ended) {
 /// Removes the transcripts whose recordings their source took back, each by the Mac
 /// that wrote it. Only a folder that holds nothing else goes, in the drive and on this
 /// disk alike.
-fn take_away(dir: &Path, drives: &[Drive]) {
+fn take_away(dir: &Path, drives: &[Drive], still_ok: &dyn Fn() -> bool) {
+    if !still_ok() {
+        return;
+    }
     let written: Vec<Wrote> = with_ledger(dir, |ledger| ledger.written().cloned().collect());
     for wrote in written {
+        if !still_ok() {
+            return;
+        }
         let Some(drive) = drives.iter().find(|drive| drive.id == wrote.drive) else {
             continue;
         };
@@ -729,6 +781,9 @@ fn take_away(dir: &Path, drives: &[Drive]) {
             Some(stands) if stands.folder == wrote.folder => continue,
             // The folder was renamed, and what lay in it went along.
             Some(stands) if stands.transcribed => {
+                if !still_ok() {
+                    return;
+                }
                 with_ledger(dir, |ledger| {
                     ledger.moved(&wrote.drive, &wrote.id, &stands.folder);
                 });
@@ -739,7 +794,7 @@ fn take_away(dir: &Path, drives: &[Drive]) {
         let Some(in_drive) = drive.holdings.get(&wrote.folder) else {
             continue;
         };
-        match clear(&drive.folder, &wrote, in_drive) {
+        match clear_checked(&drive.folder, &wrote, in_drive, still_ok) {
             Ok(true) => {
                 tracing::info!(folder = %wrote.folder, "transcription: a recording was taken back; its transcript went too");
                 with_ledger(dir, |ledger| ledger.forget(&wrote.drive, &wrote.id));
@@ -747,6 +802,9 @@ fn take_away(dir: &Path, drives: &[Drive]) {
             // Its source wrote it anew elsewhere: it is transcribed there, whatever a
             // person made of this text.
             Ok(false) if stands.is_some() => {
+                if !still_ok() {
+                    return;
+                }
                 with_ledger(dir, |ledger| ledger.forget(&wrote.drive, &wrote.id));
             }
             Ok(false) => {}
@@ -759,7 +817,20 @@ fn take_away(dir: &Path, drives: &[Drive]) {
 
 /// Whether nothing of what keeper wrote is left in the folder now. `false`: there is
 /// something else in it, so all of it stays.
+#[cfg(test)]
 fn clear(root: &Path, wrote: &Wrote, in_drive: &[Holding]) -> Result<bool, String> {
+    clear_checked(root, wrote, in_drive, &|| true)
+}
+
+fn clear_checked(
+    root: &Path,
+    wrote: &Wrote,
+    in_drive: &[Holding],
+    still_ok: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    if !still_ok() {
+        return Ok(false);
+    }
     if !only_ours(&wrote.files, in_drive) {
         return Ok(false);
     }
@@ -785,9 +856,15 @@ fn clear(root: &Path, wrote: &Wrote, in_drive: &[Holding]) -> Result<bool, Strin
     let is_here = |name: &str| here.iter().any(|one| one.name == name);
     // Only what is on this disk can be taken from the drive by removing it.
     if let Some(away) = in_drive.iter().find(|one| !is_here(&one.name)) {
+        if !still_ok() {
+            return Ok(false);
+        }
         tracing::info!(folder = %wrote.folder, file = %away.name, "transcription: what was left behind is fetched to be removed");
         drop(writing);
         crate::files_drives::fetch_target(&folder)?;
+        return Ok(false);
+    }
+    if !still_ok() {
         return Ok(false);
     }
     for name in wrote.files.keys().filter(|name| is_here(name)) {
@@ -1127,7 +1204,31 @@ mod tests {
         )
         .expect("opt in Alice");
 
-        // Matching principal (Alice) resolves her bound device ID.
+        // Round 11 (Finding #1): unverified legacy `account.acme.device_id`
+        // alone MUST NOT resolve even for Alice — only a subject-scoped cached
+        // binding (or live granted replica row) is trusted.
+        assert_eq!(
+            resolve_embedded_device_for_principal(
+                dir.path(),
+                "acme",
+                &PreviewPrincipal::SignedIn(subject_a.clone()),
+            ),
+            None,
+            "unverified legacy account.acme.device_id must not be adopted without subject-scoped binding"
+        );
+
+        // Persist Alice's subject-scoped cached binding: now Alice resolves it,
+        // while Bob and SignedOut STILL get None.
+        let alice_device_id = "01JALICESCOPEDDEV000000000";
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::wire::persist_preview_bound_device(dir.path(), alice_device_id)
+            .expect("persist Alice subject-scoped bound device in wire/state.db");
+        keeper_core::registry::set_setting(
+            dir.path(),
+            "account.settings_bound_device_id",
+            alice_device_id,
+        )
+        .expect("mirror Alice subject-scoped bound device in keeper.db");
         assert_eq!(
             resolve_embedded_device_for_principal(
                 dir.path(),
@@ -1135,7 +1236,7 @@ mod tests {
                 &PreviewPrincipal::SignedIn(subject_a),
             )
             .as_deref(),
-            Some("01JLEGACYALICEDEV000000000")
+            Some(alice_device_id)
         );
 
         // Mismatched principal (Bob) or signed-out state MUST return None
@@ -1298,13 +1399,15 @@ mod tests {
                 Ok(())
             }
         }
-        let shared_device_id = "01JSHAREDINSTALLID00000000";
+        // Round 11 (Finding #1): a leftover legacy `account.<id>.device_id`
+        // from Alice MUST NOT be adopted by Bob after Bob independently opts
+        // in before Bob has a subject-scoped binding of his own.
         keeper_core::registry::set_setting(
             dir_p.path(),
             "account.acme.device_id",
-            shared_device_id,
+            "01JLEGACYALICEDEV000000000",
         )
-        .expect("seed shared install device id");
+        .expect("seed legacy Alice device id");
         let subject_b_hash = crate::account_ipc::preview_subject_hash("https://id.example", "bob");
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         crate::account_ipc::persist_embedded_preview_opt_in_for_test(
@@ -1319,6 +1422,25 @@ mod tests {
             key: keeper_core::org_account::session::session_key("acme"),
             val: serde_json::to_string(&session_b).expect("json"),
         };
+        assert_eq!(
+            this_device_at(&plat_b, dir_p.path(), &toml_p),
+            None,
+            "Bob must NEVER inherit Alice's legacy account.acme.device_id"
+        );
+
+        // Now bind Bob's subject-scoped cached device ID and prove that
+        // (a) Bob's own job passes, while (b) Alice's job reusing the same
+        // installation device ID or a stale account_gen both fail.
+        let shared_device_id = "01JSHAREDINSTALLID00000000";
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::wire::persist_preview_bound_device(dir_p.path(), shared_device_id)
+            .expect("persist Bob subject-scoped bound device in wire/state.db");
+        keeper_core::registry::set_setting(
+            dir_p.path(),
+            "account.settings_bound_device_id",
+            shared_device_id,
+        )
+        .expect("mirror Bob subject-scoped bound device in keeper.db");
         let cur_gen = crate::account_ipc::account_generation();
         // Positive control: Bob's own job passes.
         let bob_job = Arriving {
@@ -1370,5 +1492,27 @@ mod tests {
                 "locked arrival cancellation MUST NOT write transcription-arrivals.json to disk"
             );
         }
+
+        // (c) Round 11 (Finding #4): arrival cleanup (`clear_checked`) MUST
+        //     refuse BOTH transcript deletion and away-file fetch once
+        //     authorization/lock turns false.
+        let (clean_root, clean_folder, wrote) = left();
+        let rows = in_drive(&wrote);
+        assert_eq!(
+            clear_checked(clean_root.path(), &wrote, &rows, &|| false),
+            Ok(false),
+            "unauthorized/locked clear_checked must refuse transcript deletion"
+        );
+        assert!(
+            clean_folder.join("transcript.md").exists(),
+            "transcript file MUST remain untouched when authorization turns false"
+        );
+        // Away file not on disk: must return Ok(false) before calling fetch_target.
+        std::fs::remove_file(clean_folder.join("transcript.md")).expect("remove local copy");
+        assert_eq!(
+            clear_checked(clean_root.path(), &wrote, &rows, &|| false),
+            Ok(false),
+            "unauthorized/locked clear_checked must refuse remote fetch_target"
+        );
     }
 }

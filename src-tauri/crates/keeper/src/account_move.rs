@@ -386,6 +386,15 @@ pub(crate) fn bound_id(data_dir: &Path, account_id: &str) -> Option<String> {
         .and_then(|mut rows| rows.remove(&key))
 }
 
+/// Clears the legacy `account.<id>.device_id` row on sign-out so it cannot
+/// linger across account transitions (Round 11, Finding #1).
+pub(crate) fn clear_bound_id(data_dir: &Path, account_id: &str) {
+    let key = bound_key(account_id);
+    if let Err(error) = registry::delete_setting(data_dir, &key) {
+        tracing::warn!(%error, %key, "move: failed to clear legacy account device_id on sign-out");
+    }
+}
+
 /// This install's own device id, from the device-local identity file.
 fn install_id(data_dir: &Path) -> Option<String> {
     identity::device_id(data_dir)
@@ -1062,31 +1071,49 @@ pub(crate) fn offer_records(
     data_dir: &Path,
     account_id: &str,
 ) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
-    if legacy_apply_blocked_in_s2(data_dir) || !crate::ipc::state::may_work_now(data_dir) {
-        return Default::default();
-    }
     let Some(hq) = crate::hq_ipc::service() else {
         return Default::default();
     };
+    offer_records_with(&hq, platform, data_dir, account_id)
+}
+
+pub(crate) fn offer_records_with(
+    hq: &Hq,
+    platform: &dyn Platform,
+    data_dir: &Path,
+    account_id: &str,
+) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
+    let Some((domain, _)) = personal(hq) else {
+        return Default::default();
+    };
+    let Some(link) = hq.domain_link(&domain) else {
+        return Default::default();
+    };
+    offer_records_from_source(Some(hq), platform, data_dir, account_id, link.source)
+}
+
+fn offer_records_from_source(
+    hq: Option<&Hq>,
+    platform: &dyn Platform,
+    data_dir: &Path,
+    account_id: &str,
+    source: keeper_ports::Source,
+) -> (Vec<ProviderRecord>, Vec<MatrixRecord>) {
+    if legacy_apply_blocked_in_s2(data_dir) || !crate::ipc::state::may_work_now(data_dir) {
+        return Default::default();
+    }
     let Ok(principal) = crate::account_ipc::current_preview_principal_readonly(platform, data_dir)
     else {
         return Default::default();
     };
-    if !crate::account_ipc::embedded_effective_opt_in(data_dir, &principal, Some(&hq))
-        .unwrap_or(false)
-    {
+    if !crate::account_ipc::embedded_effective_opt_in(data_dir, &principal, hq).unwrap_or(false) {
         return Default::default();
     }
-    let Some((domain, _)) = personal(&hq) else {
-        return Default::default();
-    };
     // Only person records are read here: the id names no record.
     let Some(device_id) = bound_id(data_dir, account_id) else {
         return Default::default();
     };
-    let Some(settings) = settings(&hq, &domain, &device_id) else {
-        return Default::default();
-    };
+    let settings = Settings::linked(source, device_id);
     let read = |kind: OfferKind| {
         settings
             .offers(kind)
@@ -2102,11 +2129,82 @@ mod tests {
             "principal lookup must succeed via keychain_get_readonly without calling keychain_get"
         );
 
-        // 6. Round 10 (P0 #1): on an already-moved installation where Person A
-        //    signed out (retaining `account.acme.moved = 1` and
-        //    `account.acme.device_id`) and Person B signed into the same
-        //    descriptor, `offer_records` MUST stay disabled in S2 and return
-        //    empty offers without leaking Person A's retained replica rows.
+        // 6. Round 10/11 (P0 #1 + Finding #1): seed a REAL open personal
+        //    replica containing Alice's `offer:provider:*` row, retain
+        //    `account.acme.moved = 1` + `account.acme.device_id`, replace the
+        //    keychain session with Bob under the same `"acme"` descriptor, and
+        //    prove `offer_records_from_source` returns empty offers without
+        //    leaking Alice's replica row. Also verify `clear_bound_id` clears
+        //    the legacy device ID key.
+        let personal_hub = Hub::new();
+        let (personal_src, personal_rep) = personal_hub.owner_source("beta", "alice", "desk.1");
+        let offer_json = serde_json::json!({
+            "kind": "openai",
+            "name": "Alice Provider",
+            "base_url": "https://api.example/v1",
+            "credential": "own",
+            "devices": []
+        })
+        .to_string();
+        let mut offer_row = Map::new();
+        offer_row.insert(
+            "id".to_owned(),
+            Value::String("*/offer:provider:openai:https://api.example/v1".to_owned()),
+        );
+        offer_row.insert("owner_actor".to_owned(), Value::String("alice".to_owned()));
+        offer_row.insert("device".to_owned(), Value::String("*".to_owned()));
+        offer_row.insert(
+            "key".to_owned(),
+            Value::String("offer:provider:openai:https://api.example/v1".to_owned()),
+        );
+        offer_row.insert("value".to_owned(), Value::String(offer_json));
+        offer_row.insert("value_blob".to_owned(), Value::Null);
+        offer_row.insert("revision".to_owned(), Value::Number(1.into()));
+        offer_row.insert(
+            "updated_by_client".to_owned(),
+            Value::String("desk.1".to_owned()),
+        );
+        offer_row.insert("updated_at_ms".to_owned(), Value::Number(100.into()));
+        personal_hub.put(keeper_settings::records::VALUES, offer_row);
+        Replica::sync_now(personal_rep.as_ref());
+        // Positive control: the open replica genuinely holds Alice's provider offer!
+        let raw_offers = Settings::linked(
+            personal_src.clone(),
+            "01JPERSONADEVICE0000000000".to_owned(),
+        )
+        .offers(OfferKind::Provider)
+        .expect("read raw offers");
+        assert_eq!(
+            manifest::from_offer_values::<ProviderRecord>(&raw_offers).len(),
+            1,
+            "positive control: Alice's personal replica must contain 1 provider offer"
+        );
+
+        let bob_session = keeper_core::org_account::session::StoredSession::new(
+            &parsed,
+            keeper_core::org_account::session::SessionDraft {
+                iss: "https://id.example".to_owned(),
+                sub: "bob".to_owned(),
+                login: "bob".to_owned(),
+                display_name: "Bob".to_owned(),
+                email: None,
+                roles: Vec::new(),
+                access_token: "tok-bob".to_owned(),
+                refresh_token: None,
+                access_expires_ms: Some(i64::MAX),
+                id_token: String::new(),
+                sign_in: Some("s2".to_owned()),
+            },
+        );
+        let mut bob_items = std::collections::HashMap::new();
+        bob_items.insert(
+            keeper_core::org_account::session::session_key("acme"),
+            serde_json::to_string(&bob_session).expect("serialize bob session"),
+        );
+        let bob_platform = ReadonlyOnlyPlatform {
+            dir: dir_ro.path().to_path_buf(),
+            items: bob_items,
+        };
         registry::set_setting(dir_ro.path(), "account.acme.moved", "1").expect("moved");
         registry::set_setting(
             dir_ro.path(),
@@ -2114,10 +2212,17 @@ mod tests {
             "01JPERSONADEVICE0000000000",
         )
         .expect("legacy bound id");
-        let (providers, matrix) = offer_records(&ro_platform, dir_ro.path(), "acme");
+        let (providers, matrix) =
+            offer_records_from_source(None, &bob_platform, dir_ro.path(), "acme", personal_src);
         assert!(
             providers.is_empty() && matrix.is_empty(),
-            "legacy offer_records must remain disabled in S2 across sign-out and same-descriptor account switch"
+            "legacy offer_records must remain disabled in S2 across sign-out and same-descriptor account switch even with an open replica holding offers"
+        );
+        clear_bound_id(dir_ro.path(), "acme");
+        assert_eq!(
+            bound_id(dir_ro.path(), "acme"),
+            None,
+            "clear_bound_id must remove legacy account.<id>.device_id"
         );
     }
 }

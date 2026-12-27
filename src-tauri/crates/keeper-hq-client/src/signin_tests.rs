@@ -32,6 +32,7 @@ struct Account {
 /// token is minted only for the account asked for, as `OrgAccount` does.
 struct FakeSignIn {
     now: Mutex<Account>,
+    account_reads: AtomicUsize,
     minted: AtomicUsize,
     /// The next mint answers that the sign-in is no longer good.
     refuse_next: AtomicBool,
@@ -57,6 +58,7 @@ impl FakeSignIn {
                 signed_in,
                 sign_in: 1,
             }),
+            account_reads: AtomicUsize::new(0),
             minted: AtomicUsize::new(0),
             refuse_next: AtomicBool::new(false),
             moves_on_mint: AtomicBool::new(false),
@@ -115,6 +117,7 @@ impl Drop for DropGuard {
 
 impl SignIn for FakeSignIn {
     fn account(&self) -> AccountState {
+        self.account_reads.fetch_add(1, Ordering::SeqCst);
         let now = lock(&self.now).clone();
         if self.gone.load(Ordering::SeqCst) {
             AccountState::NoAccount
@@ -1970,6 +1973,198 @@ async fn locked_protected_store_blocks_scheduled_and_in_flight_attestation() {
         world.kept().and_then(|k| k.bound).map(|b| b.attested_at_ms),
         Some(due.attested_at_ms),
         "mid-flight lock before keep_attested MUST NOT persist updated pairing to keychain"
+    );
+    hq.shutdown().await;
+}
+
+/// Round 11 (Finding #2): locking the protected store while `/auth/config` is
+/// in flight MUST prevent `fresh_token()` in BOTH enrollment and attestation,
+/// and the enrollment completion path MUST NOT call `sign_in.account()` while
+/// locked.
+#[tokio::test]
+async fn locked_mid_auth_config_blocks_fresh_token_and_completion_account_read() {
+    // Part 1: Enrollment locks during `/auth/config`.
+    let world = World::new(true);
+    keeper_core::registry::set_agents_server_url(
+        &world.platform.data_dir().expect("dir"),
+        Some(&world.server()),
+    )
+    .expect("sets server");
+    let release = world.hold("after", "/auth/config");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    world.until_asked("/auth/config", 1).await;
+    unlocked.store(false, Ordering::SeqCst);
+    let reads_at_lock = world.sign_in.account_reads.load(Ordering::SeqCst);
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        world.sign_in.minted.load(Ordering::SeqCst),
+        0,
+        "locking during /auth/config must prevent fresh_token() in enrollment"
+    );
+    assert!(
+        world.asked("/devices/enroll").is_empty(),
+        "locking during /auth/config must not send /devices/enroll"
+    );
+    assert_eq!(
+        world.sign_in.account_reads.load(Ordering::SeqCst),
+        reads_at_lock,
+        "locked enrollment completion must not read sign_in.account()"
+    );
+    hq.shutdown().await;
+
+    // Part 2: Attestation locks during `/auth/config`.
+    let world = World::new(true);
+    world.holds("device-token-authcfg", "ana.1", Some(due()), false);
+    let release = world.hold("after", "/auth/config");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    world.until_asked("/auth/config", 1).await;
+    unlocked.store(false, Ordering::SeqCst);
+    let reads_at_lock = world.sign_in.account_reads.load(Ordering::SeqCst);
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        world.sign_in.minted.load(Ordering::SeqCst),
+        0,
+        "locking during /auth/config must prevent fresh_token() in attestation"
+    );
+    assert!(
+        world.asked("/clients/self/attest").is_empty(),
+        "locking during /auth/config must not send /clients/self/attest"
+    );
+    assert_eq!(
+        world.sign_in.account_reads.load(Ordering::SeqCst),
+        reads_at_lock,
+        "locked attestation abort must not read sign_in.account()"
+    );
+    hq.shutdown().await;
+}
+
+/// Round 11 (Findings #3 & #5):
+/// 1. Enrollment started while locked retries across multiple locked backoff
+///    intervals without stalling permanently, and automatically enrolls once
+///    unlocked without needing an external account event (Finding #5).
+/// 2. Mid-flight lock during adoption (`/devices/enroll` rotates the server
+///    credential) preserves the issued credential in memory without touching
+///    the keychain while locked, survives locked retry ticks, and reconciles
+///    the rotated credential on unlock with ZERO duplicate `/devices/enroll`
+///    calls (Finding #3).
+#[tokio::test]
+async fn locked_enrollment_retries_across_ticks_and_preserves_mid_flight_credential() {
+    // Part 1 (Finding #5): Locked retry survives multiple ticks and enrolls on unlock.
+    let world = World::new(true);
+    keeper_core::registry::set_agents_server_url(
+        &world.platform.data_dir().expect("dir"),
+        Some(&world.server()),
+    )
+    .expect("sets server");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(false));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(world.asked("/auth/config").is_empty());
+    // Advance across TWO locked backoff intervals (30s, then 60s).
+    pass(&hq, Duration::from_secs(31), Duration::from_secs(31)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    pass(&hq, Duration::from_secs(61), Duration::from_secs(61)).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        world.asked("/auth/config").is_empty() && world.asked("/devices/enroll").is_empty(),
+        "locked retry ticks must perform zero network requests"
+    );
+    assert_eq!(world.sign_in.minted.load(Ordering::SeqCst), 0);
+
+    // Unlock without sending any external `account_changed`: the next backoff
+    // tick (120s) MUST wake enrollment automatically.
+    unlocked.store(true, Ordering::SeqCst);
+    pass(&hq, Duration::from_secs(121), Duration::from_secs(121)).await;
+    world.until_asked("/devices/enroll", 1).await;
+    for _ in 0..100 {
+        if world.kept().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        world.kept().is_some(),
+        "enrollment retry must resume automatically after unlock across multiple locked ticks"
+    );
+    hq.shutdown().await;
+
+    // Part 2 (Finding #3): Mid-flight lock during adoption preserves rotated credential.
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    let release = world.hold("after", "/devices/enroll");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    world.until_asked("/devices/enroll", 1).await;
+    // Server already rotated PAIRED_TOKEN -> new token; now lock BEFORE the
+    // response reaches `keep_enrolled`.
+    unlocked.store(false, Ordering::SeqCst);
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        world.kept().map(|k| k.token),
+        Some(PAIRED_TOKEN.to_owned()),
+        "locked keep_enrolled must NOT overwrite keychain while locked"
+    );
+    assert_eq!(world.asked("/devices/enroll").len(), 1);
+    // Survive a locked retry tick without touching keychain or re-enrolling.
+    pass(&hq, Duration::from_secs(31), Duration::from_secs(31)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        world.kept().map(|k| k.token),
+        Some(PAIRED_TOKEN.to_owned()),
+        "keychain must stay untouched across locked retry ticks"
+    );
+    assert_eq!(world.asked("/devices/enroll").len(), 1);
+
+    // Unlock and let the next backoff tick (60s) flush `pending_enrolled`.
+    unlocked.store(true, Ordering::SeqCst);
+    pass(&hq, Duration::from_secs(61), Duration::from_secs(61)).await;
+    for _ in 0..100 {
+        if world
+            .kept()
+            .is_some_and(|k| k.token != PAIRED_TOKEN && k.bound.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let final_kept = world.kept().expect("reconciled credential");
+    assert_ne!(
+        final_kept.token, PAIRED_TOKEN,
+        "deferred rotated adoption credential MUST be reconciled into keychain upon unlock"
+    );
+    assert!(
+        final_kept.bound.is_some(),
+        "reconciled adoption credential must be bound"
+    );
+    assert_eq!(
+        world.asked("/devices/enroll").len(),
+        1,
+        "reconciliation must reuse the preserved credential without re-enrolling"
     );
     hq.shutdown().await;
 }

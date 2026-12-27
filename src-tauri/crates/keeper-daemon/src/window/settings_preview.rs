@@ -670,23 +670,21 @@ pub fn preview_live(
             .iter()
             .find_map(|(did, row_cid)| (row_cid == cid).then(|| did.clone()))
     });
-    let cached_window_id = if opted_in {
-        ask.local.device_id.filter(|id| !id.trim().is_empty())
-    } else {
-        None
-    };
+    // Never trust unverified `ask.local.device_id` (such as a legacy
+    // `account.<id>.device_id` row left across sign-out or crash): resolve the
+    // preview device ID strictly from the active pairing's replica binding,
+    // subject-verified `cached_bound_id`, or this install's neutral
+    // `settings-device-id` file (Round 11, Finding #1).
+    let _ = ask.local.device_id;
     let device_id = if !opted_in {
         read_only_file_id
     } else if matches!(replica_snapshot.account_state, AccountState::Synced) {
         bound_for_client
             .clone()
-            .or(read_only_file_id)
-            .or(cached_window_id)
             .or_else(|| cached_bound_id.clone())
+            .or(read_only_file_id)
     } else {
-        cached_window_id
-            .or_else(|| cached_bound_id.clone())
-            .or(read_only_file_id)
+        cached_bound_id.clone().or(read_only_file_id)
     };
 
     let store_divergences = compute_store_divergences(&ask.local.keeper_settings, &daemon_settings);

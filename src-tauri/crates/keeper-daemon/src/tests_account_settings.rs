@@ -2003,6 +2003,63 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         preview_b_forced.report.entries
     );
 
+    // Round 11 (Finding #1): even when a window passes an unverified legacy
+    // `ask.local.device_id` (e.g. `account.<id>.device_id` left across
+    // sign-out or crash) AND a new principal independently opts in before its
+    // own replica binding arrives, `preview_live` MUST NEVER select that
+    // legacy ID as `report.device_id`.
+    let dir_fresh = private_dir();
+    let lock_fresh = DataLock::acquire(dir_fresh.path(), "charlie fresh").expect("lock");
+    let store_fresh = StateStore::open(&lock_fresh).expect("open fresh store");
+    let subject_c = crate::state::preview_subject_hash("https://id.example", "charlie");
+    let hub_c = Hub::new();
+    let (opener_c, _opened_c) = FaithfulHubOpener::new(hub_c, "devc");
+    let hq_fresh = crate::test_support::holding_opened_with_subject(
+        (TEST_SERVER, "keeper-test"),
+        dir_fresh.path(),
+        DOMAIN,
+        |_| (),
+        Discovers::opening("charlie", "devc", DOMAIN),
+        Arc::new(opener_c),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+        Some(&subject_c),
+    )
+    .await;
+    let reader_c: crate::daemon_hq::SubjectReader = {
+        let s = subject_c.clone();
+        Arc::new(move || Ok(AccountPrincipalState::SignedIn(s.clone())))
+    };
+    crate::window::settings_preview::set_opt_in(
+        &hq_fresh,
+        &store_fresh,
+        dir_fresh.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: Some("c".repeat(64)),
+            subject: Some(subject_c),
+        },
+        200,
+        Some(&reader_c),
+    )
+    .expect("Charlie opts in independently before replica binding exists");
+    let mut ask_c = crate::window::settings_preview::AccountSettingsPreviewAsk::default();
+    ask_c.local.device_id = Some("01JLEGACYALICEDEV000000000".to_owned());
+    let preview_c = crate::window::settings_preview::preview_live(
+        &hq_fresh,
+        &store_fresh,
+        dir_fresh.path(),
+        ask_c,
+        Some(&reader_c),
+    )
+    .expect("preview_live for Charlie");
+    assert!(preview_c.opted_in);
+    assert_ne!(
+        preview_c.report.device_id.as_deref(),
+        Some("01JLEGACYALICEDEV000000000"),
+        "preview_live must NEVER adopt an unverified legacy ask.local.device_id across accounts"
+    );
+    hq_fresh.shutdown().await;
+
     // Round 8 (P0 #2): submitting `enabled: false` under Person B after
     // Person A's binding MUST clear cached binding and return `bound_device_id: None`.
     store
