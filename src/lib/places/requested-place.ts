@@ -31,6 +31,8 @@ export interface RequestRiverPlaceOptions {
   own?: boolean;
   /** Runs once `goPlace` actually commits (`went === true` and matching request `seq`). */
   onArrive?: () => void;
+  /** Whose transition it is, for an Ask or About-node hand-over; absent for ordinary visits. */
+  actionId?: number;
 }
 
 export interface LocatedRiverNode {
@@ -53,6 +55,8 @@ export interface RequestedPlaceState {
   /** `null` once a map answered it, or the person left the river before one could. */
   placeId: string | null;
   seq: number;
+  /** Optional action id carried by an Ask / About-node transition; absent for ordinary visits. */
+  actionId?: number;
 }
 
 export interface RequestedNodeState {
@@ -90,8 +94,9 @@ export function requestRiverPlace(placeId: string, options?: RequestRiverPlaceOp
       options?.own === true || options?.onArrive !== undefined
         ? { seq, own: options.own === true, onArrive: options.onArrive }
         : null;
-    return { placeId, seq };
-  });
+    const actionId = options?.actionId;
+    return { placeId, seq, ...(actionId === undefined ? {} : { actionId }) };
+  }, true);
 }
 
 /** Request that the river map travel to a node link (`keeper://d/<domain>/node/<id>`). */
@@ -110,8 +115,10 @@ function forgetRequest(): void {
   pendingPlaceMeta = null;
   const activeInFlight = inFlightPlaceSeq !== null;
   inFlightPlaceSeq = null;
-  requestedPlaceStore.setState(({ placeId, seq }) =>
-    placeId === null && !activeInFlight ? { placeId, seq } : { placeId: null, seq: seq + 1 },
+  requestedPlaceStore.setState(
+    ({ placeId, seq }) =>
+      placeId === null && !activeInFlight ? { placeId, seq } : { placeId: null, seq: seq + 1 },
+    true,
   );
 }
 
@@ -128,6 +135,24 @@ function forgetNodeRequest(): void {
   requestedNodeStore.setState(({ link, seq }) =>
     link === null && !activeInFlight ? { link, seq } : { link: null, seq: seq + 1 },
   );
+}
+
+let activeViewActionId: number | undefined;
+
+/** Tag a synchronous full-screen Companion view transition with `actionId` so ordinary visits cannot claim it. */
+export function withPlaceViewAction<T>(actionId: number | undefined, run: () => T): T {
+  const prev = activeViewActionId;
+  activeViewActionId = actionId;
+  try {
+    return run();
+  } finally {
+    activeViewActionId = prev;
+  }
+}
+
+/** Action id of the in-progress full-screen Companion view switch, or `undefined` for ordinary visits. */
+export function currentPlaceViewActionId(): number | undefined {
+  return activeViewActionId;
 }
 
 let pendingRiver: (() => void) | null = null;
@@ -278,7 +303,7 @@ const LANDED = { current: null };
  */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
-  goPlace: (id: string, options?: { own?: boolean }) => Promise<boolean>,
+  goPlace: (id: string, options?: { own?: boolean; actionId?: number }) => Promise<boolean>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
 ): void {
@@ -290,15 +315,20 @@ export function useRequestedPlace(
     if (detached || landing === null) return;
     const tryOpen = () => {
       if (landing.current !== null) return;
-      const { placeId, seq } = requestedPlaceStore.getState();
+      const { placeId, seq, actionId } = requestedPlaceStore.getState();
       if (placeId === null || !placesById.has(placeId)) return;
       const meta = pendingPlaceMeta?.seq === seq ? pendingPlaceMeta : null;
       pendingPlaceMeta = null;
       inFlightPlaceSeq = seq;
-      requestedPlaceStore.setState({ placeId: null, seq });
-      const going = meta?.own
-        ? goPlaceRef.current(placeId, { own: true })
-        : goPlaceRef.current(placeId);
+      requestedPlaceStore.setState({ placeId: null, seq }, true);
+      const how = {
+        ...(meta?.own ? { own: true } : {}),
+        ...(actionId === undefined ? {} : { actionId }),
+      };
+      const going =
+        Object.keys(how).length === 0
+          ? goPlaceRef.current(placeId)
+          : goPlaceRef.current(placeId, how);
       void going.then(
         (went) => {
           if (inFlightPlaceSeq === seq) inFlightPlaceSeq = null;
@@ -310,7 +340,7 @@ export function useRequestedPlace(
               meta?.onArrive?.();
             }
           } else if (requestedPlaceStore.getState().seq === seq) {
-            requestedPlaceStore.setState({ placeId: null, seq: seq + 1 });
+            requestedPlaceStore.setState({ placeId: null, seq: seq + 1 }, true);
           }
         },
         (error) => {
@@ -419,11 +449,12 @@ export function useRequestedNode(
 
 export function resetRequestedPlaceForTest(): void {
   clearPendingRiver();
+  activeViewActionId = undefined;
   pendingPlaceMeta = null;
   pendingNodeMeta = null;
   inFlightPlaceSeq = null;
   inFlightNodeSeq = null;
-  requestedPlaceStore.setState({ placeId: null, seq: 0 });
+  requestedPlaceStore.setState({ placeId: null, seq: 0 }, true);
   requestedNodeStore.setState({ link: null, seq: 0 });
   turnOf = null;
 }

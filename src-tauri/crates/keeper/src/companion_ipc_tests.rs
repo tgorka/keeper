@@ -85,6 +85,11 @@ fn input(operation: &str) -> Value {
             json!({"workflow": "triage", "idempotencyKey": "k-1", "inputJson": "{}"})
         }
         "companion.neighbours" => json!({"environmentId": "env-fake", "threadId": "t1"}),
+        "companion.about_node" => json!({
+            "server": "https://hq.example",
+            "domain": "work",
+            "nodeId": "01JF0000000000000000000001",
+        }),
         "companion.window_sign_in" => json!({"confirmed": true}),
         _ => json!({}),
     }
@@ -162,20 +167,23 @@ async fn page(process: &Process, label: &str, operation: &str) -> Result<Value, 
 /// holds the window's code. Only keeper's own window's connect and disconnect
 /// forget the companion window.
 async fn walk(process: &Process, server: &FakeCompanionServer) {
-    assert!(
-        OPERATIONS
-            .iter()
-            .any(|spec| spec.id == keeper_companion_api::NEIGHBOURS),
-        "companion.neighbours is in the catalogue"
-    );
-    assert!(
-        !DETACHED_ATLAS.contains(&keeper_companion_api::NEIGHBOURS),
-        "companion.neighbours is never admitted to detached Atlas"
-    );
-    assert!(
-        !NATIVE_ONLY.contains(&keeper_companion_api::NEIGHBOURS),
-        "companion.neighbours is reachable from keeper's main window"
-    );
+    for id in [
+        keeper_companion_api::NEIGHBOURS,
+        keeper_companion_api::ABOUT_NODE,
+    ] {
+        assert!(
+            OPERATIONS.iter().any(|spec| spec.id == id),
+            "{id} is in the catalogue"
+        );
+        assert!(
+            !DETACHED_ATLAS.contains(&id),
+            "{id} is never admitted to detached Atlas"
+        );
+        assert!(
+            !NATIVE_ONLY.contains(&id),
+            "{id} is reachable from keeper's main window"
+        );
+    }
     for label in LABELS {
         for spec in OPERATIONS {
             let admitted = match label {

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use keeper_ports::companion::{
-    CompanionError, CompanionServer, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken,
-    NeighbourPull, WorktreeBase,
+    AboutSubjectLink, CompanionError, CompanionServer, NeighbourCheckpointFile, NeighbourFacts,
+    NeighbourNoteToken, NeighbourPull, Redacted, Redactor, WorktreeBase,
 };
 use serde_json::{json, Value};
 
@@ -702,6 +702,15 @@ async fn synthetic_positive_snapshot_extracts_all_neighbour_facts_newest_first()
                 at_ms: at("2026-12-22T10:00:30.000Z"),
             },
         ]
+    );
+
+    assert_eq!(
+        facts.explicit_subjects,
+        vec![AboutSubjectLink {
+            domain: "work".to_owned(),
+            node_id: "01JNODE01".to_owned(),
+            uri: "keeper://d/work/node/01JNODE01".to_owned(),
+        }]
     );
 }
 
@@ -1692,6 +1701,9 @@ fn recorded_populated_t3_0_1_17_snapshot_decodes_worktree_checkpoint_note_and_pr
         facts.note_tokens[0].token,
         "keeper://d/work/node/01JNOTE0000000000000000001"
     );
+    // The captured line has a trailing `: EDIT src/app.ts` suffix on line 1, so
+    // Story 3.4's strict subject parser must NOT count it as an explicit subject.
+    assert!(facts.explicit_subjects.is_empty());
 }
 
 // ---- B4: pre-subscribe eligibility revalidation after open_with_env --------
@@ -3008,4 +3020,1039 @@ fn m1_equal_timestamp_pulls_sort_deterministically_regardless_of_arrival_order()
             ("acme/older", 1),
         ]
     );
+}
+
+// ---- Story 3.4: strict first-line subject parser, snapshot & HTTP decode ---
+
+struct SubstringRedactor(&'static str);
+
+impl Redactor for SubstringRedactor {
+    fn redact(&self, text: &str) -> Redacted {
+        if text.contains(self.0) {
+            Redacted {
+                text: text.replace(self.0, "[redacted]"),
+                count: 1,
+            }
+        } else {
+            Redacted {
+                text: text.to_owned(),
+                count: 0,
+            }
+        }
+    }
+}
+
+/// Shared positive and negative vectors for the strict byte-0 `readSubject`
+/// parser (`parse_about_subject` and `parse_about_subject_redacted`, Story 3.4).
+#[test]
+fn story_3_4_subject_parser_positive_and_negative_vectors() {
+    let expected = |domain: &str, node_id: &str, uri: &str| AboutSubjectLink {
+        domain: domain.to_owned(),
+        node_id: node_id.to_owned(),
+        uri: uri.to_owned(),
+    };
+
+    // Positive vectors: LF, CRLF, trimmed EOF, single trailing newline, empty body,
+    // canonical percent-encoded colon, Unicode/emoji/replacement-char titles,
+    // and spoofed/renamed titles (equality is by canonical URI alone).
+    let max_ascii_title = "a".repeat(120);
+    let max_utf8_title = "🌊".repeat(120);
+    let max_ascii_vec =
+        format!("About \"{max_ascii_title}\" (keeper://d/work/node/n-max-a):\n\nHi");
+    let max_utf8_vec =
+        format!("About \"{max_utf8_title}\" (keeper://d/work/node/n-max-u):\r\n\r\nHi");
+
+    let positives: Vec<(&str, AboutSubjectLink)> = vec![
+        (
+            "About \"Harbor walk\" (keeper://d/harbor/node/01JNOTE0000000000000000001):\n\nIs the tide right?",
+            expected(
+                "harbor",
+                "01JNOTE0000000000000000001",
+                "keeper://d/harbor/node/01JNOTE0000000000000000001",
+            ),
+        ),
+        (
+            "About \"Harbor walk\" (keeper://d/harbor/node/f-1):\r\n\r\nCRLF body",
+            expected("harbor", "f-1", "keeper://d/harbor/node/f-1"),
+        ),
+        (
+            "About \"Trimmed by T3\" (keeper://d/harbor/node/col-1):",
+            expected("harbor", "col-1", "keeper://d/harbor/node/col-1"),
+        ),
+        (
+            "About \"Blank line empty body\" (keeper://d/harbor/node/n4):\n\n",
+            expected("harbor", "n4", "keeper://d/harbor/node/n4"),
+        ),
+        (
+            "About \"CRLF empty body\" (keeper://d/harbor/node/n5):\r\n\r\n",
+            expected("harbor", "n5", "keeper://d/harbor/node/n5"),
+        ),
+        (
+            "About \"Canonical encoded colon\" (keeper://d/work/node/node%3A123):\n\nCheck this",
+            expected("work", "node:123", "keeper://d/work/node/node%3A123"),
+        ),
+        (
+            "About \"Team 👨‍👩‍👧 & ⚓️ Tide\u{fffd} 'old' pier\" (keeper://d/work/node/p-9):\n\nHi",
+            expected("work", "p-9", "keeper://d/work/node/p-9"),
+        ),
+        (
+            "About \"\u{0628}\u{200c}\u{0647}\" (keeper://d/work/node/ar-1):\n\nHi",
+            expected("work", "ar-1", "keeper://d/work/node/ar-1"),
+        ),
+        (
+            "About \"👩\u{200d}🔬\" (keeper://d/work/node/em-1):\n\nHi",
+            expected("work", "em-1", "keeper://d/work/node/em-1"),
+        ),
+        (
+            "About \"☀\u{fe0f}\" (keeper://d/work/node/em-2):\n\nHi",
+            expected("work", "em-2", "keeper://d/work/node/em-2"),
+        ),
+        (
+            "About \"👩\u{1f3fd}\u{200d}🔬\" (keeper://d/work/node/em-3):\n\nHi",
+            expected("work", "em-3", "keeper://d/work/node/em-3"),
+        ),
+        (
+            "About \"🏳\u{fe0f}\u{200d}🌈\" (keeper://d/work/node/em-4):\n\nHi",
+            expected("work", "em-4", "keeper://d/work/node/em-4"),
+        ),
+        (
+            "About \"Completely different spoofed title\" (keeper://d/work/node/01JSPOOF):\n\nHi",
+            expected("work", "01JSPOOF", "keeper://d/work/node/01JSPOOF"),
+        ),
+        (
+            max_ascii_vec.as_str(),
+            expected("work", "n-max-a", "keeper://d/work/node/n-max-a"),
+        ),
+        (
+            max_utf8_vec.as_str(),
+            expected("work", "n-max-u", "keeper://d/work/node/n-max-u"),
+        ),
+    ];
+    for (input, want) in &positives {
+        assert!(
+            keeper_ports::companion::parse_about_subject_line(input).is_some(),
+            "positive line vector failed: {input:?}"
+        );
+        assert_eq!(
+            crate::parse_about_subject(input),
+            Some(want.clone()),
+            "positive vector failed: {input:?}"
+        );
+        let snap_facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [synthetic_user_item(0, THREAD_ID, "web", input, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("positive snapshot decode");
+        assert_eq!(
+            snap_facts.explicit_subjects,
+            vec![want.clone()],
+            "snapshot must accept positive vector: {input:?}"
+        );
+        let http_tx = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({
+                "threadId": THREAD_ID,
+                "title": "Pos corpus",
+                "items": [synthetic_user_item(0, THREAD_ID, "web", input, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("positive http decode");
+        assert_eq!(
+            http_tx.messages[0].about_subject,
+            Some(want.clone()),
+            "HTTP decoder must accept positive vector: {input:?}"
+        );
+    }
+
+    // Negative vectors (shared corpus with TypeScript `subject.ts`).
+    let over_uri = format!(
+        "About \"Over URI\" (keeper://d/work/node/{}):\n\nHi",
+        "a".repeat(1024)
+    );
+    let over_title_scalars = format!(
+        "About \"{}\" (keeper://d/work/node/n1):\n\nHi",
+        "t".repeat(121)
+    );
+    let over_title_bytes = format!(
+        "About \"{}\" (keeper://d/work/node/n1):\n\nHi",
+        "🌊".repeat(121)
+    );
+    let negatives = [
+        // Empty or whitespace-only titles (parity with TS `subject.ts`).
+        "About \"\" (keeper://d/work/node/empty-title):\n\nHi",
+        "About \"   \" (keeper://d/work/node/blank-title):\n\nHi",
+        "About \"\t\" (keeper://d/work/node/tab-title):\n\nHi",
+        // Single trailing line endings / lone CR / mixed line endings.
+        "About \"Single trailing LF\" (keeper://d/harbor/node/n1):\n",
+        "About \"Single trailing CRLF\" (keeper://d/harbor/node/n2):\r\n",
+        "About \"Single trailing CR\" (keeper://d/harbor/node/n3):\r",
+        "About \"Double CR\" (keeper://d/work/node/n1):\r\rHi",
+        // Line 1 arbitrary suffix / missing blank line / whitespace separator.
+        "About \"Plan\" (keeper://d/work/node/n1): extra\n\nHi",
+        "About \"Plan\" (keeper://d/work/node/n1):   \n\nHi",
+        "About \"Plan\" (keeper://d/work/node/n1) extra\n\nHi",
+        "About \"Plan\" (keeper://d/work/node/n1):\nNo blank line",
+        "About \"Plan\" (keeper://d/work/node/n1):\r\nNo blank line",
+        "About \"Plan\" (keeper://d/work/node/n1):\rNo blank line",
+        "About \"Plan\" (keeper://d/work/node/n1):\n \nSpaces on blank line",
+        "About \"Plan\" (keeper://d/work/node/n1):\n\r\nMixed line ending",
+        "About \"Plan\" (keeper://d/work/node/n1):\r\n\nMixed line ending",
+        // Not at byte 0 / blockquote / later line / BOM / wrong case.
+        " About \"Plan\" (keeper://d/work/node/n1):\n\nHi",
+        "\u{feff}About \"Plan\" (keeper://d/work/node/n1):\n\nHi",
+        "> About \"Plan\" (keeper://d/work/node/n1):\n\nHi",
+        "Hello\n\nAbout \"Plan\" (keeper://d/work/node/n1):\n\nHi",
+        "about \"Plan\" (keeper://d/work/node/n1):\n\nHi",
+        // Multiline title / embedded quote / nested Keeper URI.
+        "About \"Line 1\nLine 2\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"Line 1\rLine 2\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"Say \"hi\"\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"See keeper://d/work/node/other\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"See KEEPER://d/work/node/other\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"See dev.tgorka.keeper:auth\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"T\" (keeper://d/work/node/n1) (keeper://d/work/node/n2):\n\nHi",
+        // Invisible, bidi, control, line-sep, tag, and unpaired joiner chars in title.
+        "About \"Tide\u{200b} tables\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"\u{202e}spoof\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{2066}b\u{2069}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{2028}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{2029}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{feff}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\x07b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{0085}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{2800}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{e0041}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"é\u{200d}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"é\u{200c}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"é\u{fe0f}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"é\u{fe0e}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{200d}b\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{fe0f}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{fe0e}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{fe00}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"a\u{fe0d}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"а\u{200d}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"α\u{200c}\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"👩\u{200d}\u{200d}🔬\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{061c}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{200e}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{200f}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{202a}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"x\u{00ad}y\" (keeper://d/work/node/n1):\n\nHi",
+        "About \"\u{200d}b\" (keeper://d/work/node/n1):\n\nHi",
+        // Wrong link kind or scheme.
+        "About \"Path\" (keeper://d/work/path/docs/a.md):\n\nHi",
+        "About \"View\" (keeper://view/river):\n\nHi",
+        "About \"App\" (keeper://notes/1):\n\nHi",
+        "About \"Web\" (https://example.org/x):\n\nHi",
+        // Non-canonical URI encodings.
+        "About \"Upper scheme\" (KEEPER://d/work/node/n1):\n\nHi",
+        "About \"Upper d\" (keeper://D/work/node/n1):\n\nHi",
+        "About \"Lower hex\" (keeper://d/work/node/node%3a123):\n\nHi",
+        "About \"Raw colon\" (keeper://d/work/node/node:123):\n\nHi",
+        "About \"Over-encoded unreserved\" (keeper://d/work/node/%61):\n\nHi",
+        // Dot segments, encoded separators, double encoding, controls, invalid UTF-8, U+FFFD.
+        "About \"Dot\" (keeper://d/work/node/.):\n\nHi",
+        "About \"DotDot\" (keeper://d/work/node/..):\n\nHi",
+        "About \"EncDot\" (keeper://d/work/node/%2E%2E):\n\nHi",
+        "About \"EncSlash\" (keeper://d/work/node/a%2Fb):\n\nHi",
+        "About \"EncBackslash\" (keeper://d/work/node/a%5Cb):\n\nHi",
+        "About \"DoubleEnc\" (keeper://d/work/node/a%252Fb):\n\nHi",
+        "About \"Nul\" (keeper://d/work/node/a%00b):\n\nHi",
+        "About \"C1\" (keeper://d/work/node/a%C2%85b):\n\nHi",
+        "About \"BadUtf8\" (keeper://d/work/node/a%FFb):\n\nHi",
+        "About \"Replacement\" (keeper://d/work/node/a%EF%BF%BDb):\n\nHi",
+        // Query, fragment, extra segment, invalid domain, empty id.
+        "About \"Query\" (keeper://d/work/node/n1?x=1):\n\nHi",
+        "About \"Frag\" (keeper://d/work/node/n1#top):\n\nHi",
+        "About \"Extra\" (keeper://d/work/node/n1/extra):\n\nHi",
+        "About \"BadDom\" (keeper://d/BAD_DOM/node/n1):\n\nHi",
+        "About \"EmptyId\" (keeper://d/work/node/):\n\nHi",
+        // Oversized URI or title.
+        over_uri.as_str(),
+        over_title_scalars.as_str(),
+        over_title_bytes.as_str(),
+    ];
+    for input in negatives {
+        assert_eq!(
+            crate::parse_about_subject(input),
+            None,
+            "negative vector must be rejected: {input:?}"
+        );
+        // Also verify rejected vector produces zero subjects through BOTH snapshot AND HTTP decoder!
+        let snap_facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [synthetic_user_item(0, THREAD_ID, "web", input, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("snapshot decode");
+        assert!(
+            snap_facts.explicit_subjects.is_empty(),
+            "snapshot must reject negative vector: {input:?}"
+        );
+        let http_tx = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({
+                "threadId": THREAD_ID,
+                "title": "Neg corpus",
+                "items": [synthetic_user_item(0, THREAD_ID, "web", input, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("http decode");
+        assert_eq!(
+            http_tx.messages[0].about_subject, None,
+            "HTTP decoder must reject negative vector: {input:?}"
+        );
+    }
+
+    // Redaction drops subjects if raw URI, domain, or decoded node id is redacted.
+    let secret_msg = "About \"Plan\" (keeper://d/work/node/tok%3ASECRET):\n\nHi";
+    assert_eq!(
+        crate::parse_about_subject_redacted(secret_msg, &SubstringRedactor("NO_MATCH")),
+        Some(expected(
+            "work",
+            "tok:SECRET",
+            "keeper://d/work/node/tok%3ASECRET"
+        ))
+    );
+    for needle in ["keeper://d/work", "work", "tok:SECRET", "tok%3ASECRET"] {
+        assert_eq!(
+            crate::parse_about_subject_redacted(secret_msg, &SubstringRedactor(needle)),
+            None,
+            "redaction of {needle:?} must drop subject"
+        );
+    }
+
+    // Shared cross-language vector file (`subject_vectors.json`): every valid
+    // vector (including `©\u{FE0F}`, `®\u{FE0F}`, `™\u{FE0E}`, Arabic ZWNJ,
+    // emoji ZWJ/modifiers) must pass `parse_about_subject`, snapshot
+    // `decode_projection`, AND HTTP `decode::transcript_for`, and every invalid
+    // vector (including `x\u{0600}\u{200D}y`, `x\u{06DD}\u{200D}y`, regional
+    // indicator `\u{1F1E6}\u{200D}`, `é\u{200D}`) must produce ZERO evidence.
+    let shared: Value = serde_json::from_str(include_str!(
+        "../../../keeper-ports/tests/subject_vectors.json"
+    ))
+    .expect("parse shared subject_vectors.json");
+    let shared_valid = shared["valid"].as_array().expect("valid array");
+    let shared_invalid = shared["invalid"].as_array().expect("invalid array");
+    assert!(!shared_valid.is_empty());
+    assert!(!shared_invalid.is_empty());
+
+    for entry in shared_valid {
+        let name = entry["name"].as_str().expect("name");
+        let text = entry["text"].as_str().expect("text");
+        let domain = entry["domain"].as_str().expect("domain");
+        let node_id = entry["nodeId"].as_str().expect("nodeId");
+        let want = expected(
+            domain,
+            node_id,
+            &keeper_link_api::node_link(domain, node_id),
+        );
+        assert_eq!(
+            crate::parse_about_subject(text),
+            Some(want.clone()),
+            "shared valid vector {name:?} failed parse_about_subject"
+        );
+        let snap_facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [synthetic_user_item(0, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("shared valid snapshot decode");
+        assert_eq!(
+            snap_facts.explicit_subjects,
+            vec![want.clone()],
+            "shared valid vector {name:?} failed snapshot decode_projection"
+        );
+        let http_tx = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({
+                "threadId": THREAD_ID,
+                "title": "Shared valid",
+                "items": [synthetic_user_item(0, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("shared valid http decode");
+        assert_eq!(
+            http_tx.messages[0].about_subject,
+            Some(want),
+            "shared valid vector {name:?} failed HTTP decode::transcript_for"
+        );
+    }
+
+    for entry in shared_invalid {
+        let name = entry["name"].as_str().expect("name");
+        let text = entry["text"].as_str().expect("text");
+        assert_eq!(
+            crate::parse_about_subject(text),
+            None,
+            "shared invalid vector {name:?} must be rejected by parse_about_subject"
+        );
+        let snap_facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [synthetic_user_item(0, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("shared invalid snapshot decode");
+        assert!(
+            snap_facts.explicit_subjects.is_empty(),
+            "shared invalid vector {name:?} must produce zero snapshot evidence"
+        );
+        let http_tx = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({
+                "threadId": THREAD_ID,
+                "title": "Shared invalid",
+                "items": [synthetic_user_item(0, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("shared invalid http decode");
+        assert_eq!(
+            http_tx.messages[0].about_subject, None,
+            "shared invalid vector {name:?} must produce zero HTTP evidence"
+        );
+    }
+}
+
+/// Snapshot extraction extracts explicit canonical subjects for notes, files,
+/// collections, and people before any Markdown filter, deduplicates newest-first,
+/// enforces strict direct-user provenance on envelope and item, and counts
+/// subjects within the shared 512 items / 16 KiB / 128 KiB / 32 candidate budget.
+#[test]
+fn story_3_4_snapshot_explicit_subjects_kinds_order_budget_and_provenance() {
+    let other_thread = "00000000-0000-4000-8000-000000000099";
+    let subject_msg = |title: &str, domain: &str, id: &str, body: &str| {
+        format!("About \"{title}\" (keeper://d/{domain}/node/{id}):\n\n{body}")
+    };
+    let with_item_field = |pos: u64, key: &str, val: Value, id: &str| {
+        let mut entry = synthetic_user_item(
+            pos,
+            THREAD_ID,
+            "web",
+            &subject_msg("Denied", "work", id, "hi"),
+            "2026-12-22T10:00:00.000Z",
+        );
+        entry["item"][key] = val;
+        entry
+    };
+    let with_env_field = |pos: u64, key: &str, val: Value, id: &str| {
+        let mut entry = synthetic_user_item(
+            pos,
+            THREAD_ID,
+            "web",
+            &subject_msg("Denied", "work", id, "hi"),
+            "2026-12-22T10:00:00.000Z",
+        );
+        entry[key] = val;
+        entry
+    };
+
+    // 1. Positive kinds (note, file, collection, person) + dedup newest-first + spoofed title
+    //    + edited-away link + every disallowed provenance vector on both item & envelope.
+    let mut items = vec![
+        // Older valid note subject (will be re-referenced at pos 24 with spoofed title -> newest wins).
+        synthetic_user_item(
+            0,
+            THREAD_ID,
+            "web",
+            &subject_msg("Note alpha", "work", "note-1", "Discuss note"),
+            "2026-12-22T10:00:00.000Z",
+        ),
+        // Non-Markdown file node subject (binary PDF/image).
+        synthetic_user_item(
+            1,
+            THREAD_ID,
+            "mobile",
+            &subject_msg("invoice.pdf", "work", "file-pdf-2", "Check totals"),
+            "2026-12-22T10:01:00.000Z",
+        ),
+        // Collection node subject (trimmed EOF after colon).
+        synthetic_user_item(
+            2,
+            THREAD_ID,
+            "web",
+            "About \"Harbor collection\" (keeper://d/harbor/node/col-3):",
+            "2026-12-22T10:02:00.000Z",
+        ),
+        // Person node subject with CRLF.
+        synthetic_user_item(
+            3,
+            THREAD_ID,
+            "web",
+            "About \"Ada\" (keeper://d/harbor/node/person-4):\r\n\r\nPrepare notes",
+            "2026-12-22T10:03:00.000Z",
+        ),
+        // Edited-away link (no subject).
+        synthetic_user_item(
+            4,
+            THREAD_ID,
+            "web",
+            "About \"Note alpha\" — removed the link:\n\nHi",
+            "2026-12-22T10:04:00.000Z",
+        ),
+        // Assistant message spoofing About prefix -> rejected.
+        json!({
+            "position": 5,
+            "visibility": "local",
+            "sourceThreadId": THREAD_ID,
+            "item": {
+                "id": "ti-asst",
+                "threadId": THREAD_ID,
+                "type": "assistant_message",
+                "status": "completed",
+                "text": subject_msg("Assistant", "work", "deny-asst", "hi")
+            }
+        }),
+        // Tool item spoofing About prefix -> rejected.
+        json!({
+            "position": 6,
+            "visibility": "local",
+            "sourceThreadId": THREAD_ID,
+            "item": {
+                "id": "ti-tool",
+                "threadId": THREAD_ID,
+                "type": "command_execution",
+                "status": "completed",
+                "output": subject_msg("Tool", "work", "deny-tool", "hi")
+            }
+        }),
+        // Inherited / mismatched thread IDs on envelope & item -> rejected.
+        with_env_field(7, "visibility", json!("inherited"), "deny-vis"),
+        with_env_field(8, "sourceThreadId", json!(other_thread), "deny-src"),
+        with_env_field(9, "threadId", json!(other_thread), "deny-env-tid"),
+        with_item_field(10, "threadId", json!(other_thread), "deny-item-tid"),
+        // Wrong status / createdBy / creationSource -> rejected.
+        with_item_field(11, "status", json!("running"), "deny-running"),
+        with_item_field(12, "createdBy", json!("agent"), "deny-agent"),
+        with_item_field(13, "creationSource", json!("provider"), "deny-provider"),
+        // All 5 disqualifying markers on item -> rejected.
+        with_item_field(14, "senderThreadId", json!("other"), "deny-i-sender"),
+        with_item_field(15, "linkedSender", json!({"env": "e2"}), "deny-i-linked"),
+        with_item_field(16, "scheduledTaskId", json!("sched-1"), "deny-i-sched"),
+        with_item_field(17, "idleCompaction", json!(true), "deny-i-compact"),
+        with_item_field(18, "workflowScript", json!("wf-1"), "deny-i-wf"),
+        // All 5 disqualifying markers on envelope -> rejected.
+        with_env_field(19, "senderThreadId", json!("other"), "deny-e-sender"),
+        with_env_field(20, "linkedSender", json!({"env": "e2"}), "deny-e-linked"),
+        with_env_field(21, "scheduledTaskId", json!("sched-1"), "deny-e-sched"),
+        with_env_field(22, "idleCompaction", json!(true), "deny-e-compact"),
+        with_env_field(23, "workflowScript", json!("wf-1"), "deny-e-wf"),
+        // Re-reference `note-1` with a spoofed title -> moves `note-1` to newest slot!
+        synthetic_user_item(
+            24,
+            THREAD_ID,
+            "web",
+            &subject_msg("Renamed title", "work", "note-1", "Follow-up"),
+            "2026-12-22T10:10:00.000Z",
+        ),
+    ];
+    // Attachment carrying an About line must not produce a subject.
+    items[4]["item"]["attachments"] = json!([{
+        "name": subject_msg("Att", "work", "deny-att", "hi")
+    }]);
+
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": items
+        }),
+    )
+    .expect("snapshot with subjects");
+    assert!(!facts.partial);
+    let uris: Vec<&str> = facts
+        .explicit_subjects
+        .iter()
+        .map(|s| s.uri.as_str())
+        .collect();
+    assert_eq!(
+        uris,
+        vec![
+            "keeper://d/work/node/note-1",
+            "keeper://d/harbor/node/person-4",
+            "keeper://d/harbor/node/col-3",
+            "keeper://d/work/node/file-pdf-2",
+        ]
+    );
+
+    // 2. Omitted / malformed `textOmitted` marks partial and drops subject.
+    for omitted in [json!(true), json!("yes")] {
+        let mut entry = synthetic_user_item(
+            0,
+            THREAD_ID,
+            "web",
+            &subject_msg("Omitted", "work", "omit-1", "hi"),
+            "2026-12-22T10:00:00.000Z",
+        );
+        entry["item"]["textOmitted"] = omitted;
+        let f = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [entry]
+            }),
+        )
+        .expect("omitted");
+        assert!(f.partial);
+        assert!(f.explicit_subjects.is_empty());
+    }
+
+    // 3. Budget: 35 distinct subject messages -> counted once each against the 32-candidate cap,
+    //    keeping the 32 newest and marking partial.
+    let many: Vec<Value> = (0..35u64)
+        .map(|i| {
+            synthetic_user_item(
+                i,
+                THREAD_ID,
+                "web",
+                &subject_msg(&format!("Item {i}"), "work", &format!("n{i}"), "hi"),
+                "2026-12-22T10:00:00.000Z",
+            )
+        })
+        .collect();
+    let capped = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": many
+        }),
+    )
+    .expect("capped subjects");
+    assert!(capped.partial);
+    assert_eq!(capped.note_tokens.len(), 32);
+    assert_eq!(capped.explicit_subjects.len(), 32);
+    assert_eq!(capped.explicit_subjects[0].node_id, "n34");
+    assert_eq!(capped.explicit_subjects[31].node_id, "n3");
+
+    // 4. Single > 16 KiB subject message skipped whole and marks partial.
+    let huge = format!(
+        "About \"Huge\" (keeper://d/work/node/huge-1):\n\n{}",
+        "x".repeat(16 * 1024)
+    );
+    let huge_facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(0, THREAD_ID, "web", &subject_msg("Ok", "work", "ok-1", "hi"), "2026-12-22T10:00:00.000Z"),
+                synthetic_user_item(1, THREAD_ID, "web", &huge, "2026-12-22T10:01:00.000Z"),
+            ]
+        }),
+    )
+    .expect("16k subject skip");
+    assert!(huge_facts.partial);
+    assert_eq!(huge_facts.explicit_subjects.len(), 1);
+    assert_eq!(huge_facts.explicit_subjects[0].node_id, "ok-1");
+}
+
+/// HTTP transcript decoder (`decode::transcript`) replays the recorded 0.1.17
+/// fixture with `about_subject: None`, attaches canonical subjects ONLY to
+/// non-inherited messages passing the shared direct-user provenance predicate,
+/// and never prints subject tokens in `Message`'s `Debug`.
+#[test]
+fn story_3_4_http_transcript_decoder_subject_and_provenance() {
+    // 1. Checked-in 0.1.17 HTTP transcript fixture has two local completed web
+    //    user messages without subject prefixes -> all `about_subject == None`.
+    let recorded = body("http-transcript");
+    let decoded_recorded = crate::decode::transcript(&recorded).expect("recorded transcript");
+    assert_eq!(decoded_recorded.messages.len(), 4);
+    assert!(decoded_recorded
+        .messages
+        .iter()
+        .all(|m| m.about_subject.is_none()));
+
+    // 2. Synthetic transcript testing positive kinds + negative provenance vectors.
+    let other_thread = "00000000-0000-4000-8000-000000000099";
+    let user_entry = |pos: u64, source: &str, text: &str| {
+        synthetic_user_item(pos, THREAD_ID, source, text, "2026-12-22T10:00:00.000Z")
+    };
+    let mut missing_vis = user_entry(
+        4,
+        "web",
+        "About \"No vis\" (keeper://d/work/node/deny-vis):\n\nhi",
+    );
+    missing_vis
+        .as_object_mut()
+        .expect("obj")
+        .remove("visibility");
+
+    let mut missing_source = user_entry(
+        5,
+        "web",
+        "About \"No source\" (keeper://d/work/node/deny-src):\n\nhi",
+    );
+    missing_source
+        .as_object_mut()
+        .expect("obj")
+        .remove("sourceThreadId");
+
+    let mut missing_creation = user_entry(
+        6,
+        "web",
+        "About \"No creation\" (keeper://d/work/node/deny-cs):\n\nhi",
+    );
+    missing_creation["item"]
+        .as_object_mut()
+        .expect("obj")
+        .remove("creationSource");
+
+    let mut inherited_vis = user_entry(
+        7,
+        "web",
+        "About \"Inherited\" (keeper://d/work/node/deny-inh):\n\nhi",
+    );
+    inherited_vis["visibility"] = json!("inherited");
+
+    let mut foreign_src = user_entry(
+        8,
+        "web",
+        "About \"Foreign\" (keeper://d/work/node/deny-for):\n\nhi",
+    );
+    foreign_src["sourceThreadId"] = json!(other_thread);
+
+    let mut wrong_origin = user_entry(
+        9,
+        "provider",
+        "About \"Provider\" (keeper://d/work/node/deny-prov):\n\nhi",
+    );
+    wrong_origin["item"]["createdBy"] = json!("user");
+
+    let mut running = user_entry(
+        10,
+        "web",
+        "About \"Running\" (keeper://d/work/node/deny-run):\n\nhi",
+    );
+    running["item"]["status"] = json!("running");
+
+    let mut omitted = user_entry(
+        11,
+        "web",
+        "About \"Omitted\" (keeper://d/work/node/deny-omit):\n\nhi",
+    );
+    omitted["item"]["textOmitted"] = json!(true);
+
+    let mut env_marker = user_entry(
+        12,
+        "web",
+        "About \"Scheduled\" (keeper://d/work/node/deny-sched):\n\nhi",
+    );
+    env_marker["scheduledTaskId"] = json!("sched-9");
+
+    let mut item_marker = user_entry(
+        13,
+        "web",
+        "About \"Linked\" (keeper://d/work/node/deny-linked):\n\nhi",
+    );
+    item_marker["item"]["linkedSender"] = json!({ "environmentId": "env-2" });
+
+    let mut env_tid_mismatch = user_entry(
+        14,
+        "web",
+        "About \"EnvTid\" (keeper://d/work/node/deny-etid):\n\nhi",
+    );
+    env_tid_mismatch["threadId"] = json!(other_thread);
+
+    let assistant_spoof = json!({
+        "position": 15,
+        "visibility": "local",
+        "sourceThreadId": THREAD_ID,
+        "item": {
+            "id": "ti-asst",
+            "threadId": THREAD_ID,
+            "type": "assistant_message",
+            "status": "completed",
+            "text": "About \"Model\" (keeper://d/work/node/deny-model):\n\nhi",
+            "createdAt": "2026-12-22T10:00:00.000Z"
+        }
+    });
+
+    let payload = json!({
+        "threadId": THREAD_ID,
+        "title": "Transcript subject proof",
+        "items": [
+            user_entry(0, "web", "About \"Tide note\" (keeper://d/harbor/node/note-1):\n\nExplain"),
+            user_entry(1, "mobile", "About \"Deck.pdf\" (keeper://d/harbor/node/file-2):"),
+            user_entry(2, "web", "About \"Spoofed\" (keeper://d/harbor/node/col-3):\r\n\r\nBody"),
+            user_entry(3, "web", "No subject line here, only keeper://d/harbor/node/body-only"),
+            missing_vis,
+            missing_source,
+            missing_creation,
+            inherited_vis,
+            foreign_src,
+            wrong_origin,
+            running,
+            omitted,
+            env_marker,
+            item_marker,
+            env_tid_mismatch,
+            assistant_spoof,
+        ]
+    });
+
+    let transcript = crate::decode::transcript(&payload).expect("synthetic transcript");
+    assert_eq!(transcript.messages.len(), 16);
+
+    assert_eq!(
+        transcript.messages[0].about_subject,
+        Some(AboutSubjectLink {
+            domain: "harbor".to_owned(),
+            node_id: "note-1".to_owned(),
+            uri: "keeper://d/harbor/node/note-1".to_owned(),
+        })
+    );
+    assert_eq!(
+        transcript.messages[1].about_subject,
+        Some(AboutSubjectLink {
+            domain: "harbor".to_owned(),
+            node_id: "file-2".to_owned(),
+            uri: "keeper://d/harbor/node/file-2".to_owned(),
+        })
+    );
+    assert_eq!(
+        transcript.messages[2].about_subject,
+        Some(AboutSubjectLink {
+            domain: "harbor".to_owned(),
+            node_id: "col-3".to_owned(),
+            uri: "keeper://d/harbor/node/col-3".to_owned(),
+        })
+    );
+    for (idx, msg) in transcript.messages.iter().enumerate().skip(3) {
+        assert_eq!(
+            msg.about_subject, None,
+            "message index {idx} must not carry about_subject"
+        );
+    }
+
+    // `Message` Debug redacts text, attachments, id, title, and URI canaries.
+    let mut canary_entry = user_entry(
+        0,
+        "web",
+        "About \"CANARY-TITLE\" (keeper://d/work/node/CANARY-NODE):\n\nCANARY-BODY",
+    );
+    canary_entry["item"]["id"] = json!("CANARY-ITEM-ID");
+    canary_entry["item"]["attachments"] = json!([{ "name": "CANARY-ATTACH.png" }]);
+    let canary_tx = crate::decode::transcript_for(
+        THREAD_ID,
+        &json!({
+            "threadId": THREAD_ID,
+            "title": "Canary",
+            "items": [canary_entry],
+        }),
+    )
+    .expect("canary transcript");
+    assert!(canary_tx.messages[0].about_subject.is_some());
+    let printed = format!("{:?}", canary_tx.messages[0]);
+    for canary in [
+        "CANARY-TITLE",
+        "CANARY-NODE",
+        "CANARY-BODY",
+        "CANARY-ITEM-ID",
+        "CANARY-ATTACH",
+    ] {
+        assert!(
+            !printed.contains(canary),
+            "Debug leaked {canary}: {printed}"
+        );
+    }
+    assert!(printed.contains("has_about_subject: true"), "{printed}");
+
+    // Story 3.4: Wrapper identity & provenance matrix across BOTH snapshot
+    // and HTTP transcript decoders:
+    // - Envelope threadId absent/null/empty/malformed/mismatched -> Protocol error
+    // - Entry-level `threadId` absent (T3 0.1.17) or matching -> accepted;
+    //   `null`, empty, numeric, or mismatched -> rejected!
+    // - `sourceThreadId` and `item.threadId` absent/null/empty/numeric/mismatched -> rejected!
+    // - All 5 provenance markers on BOTH entry and item -> rejected in BOTH decoders!
+    let msg_text = "About \"Matrix\" (keeper://d/work/node/m-1):\n\nhi";
+    let base_entry =
+        || synthetic_user_item(0, THREAD_ID, "web", msg_text, "2026-12-22T10:00:00.000Z");
+
+    // 1. Envelope-level threadId rejections.
+    for bad_env_tid in [
+        None,
+        Some(json!(null)),
+        Some(json!("")),
+        Some(json!(42)),
+        Some(json!(other_thread)),
+    ] {
+        let mut snap_thread = json!({ "projectId": PROJECT_ID });
+        let mut http_body = json!({ "title": "Bad", "items": [base_entry()] });
+        if let Some(val) = bad_env_tid {
+            snap_thread["id"] = val.clone();
+            http_body["threadId"] = val;
+        }
+        assert_eq!(
+            decode_projection(
+                THREAD_ID,
+                PROJECT_ID,
+                &json!({ "thread": snap_thread, "visibleTurnItems": [base_entry()] }),
+            ),
+            Err(CompanionError::Protocol)
+        );
+        assert_eq!(
+            crate::decode::transcript_for(THREAD_ID, &http_body),
+            Err(CompanionError::Protocol)
+        );
+    }
+
+    // 2. Entry-level `threadId`: matching string is accepted; absent (0.1.17) is accepted;
+    //    null / empty / non-string / mismatched MUST be rejected!
+    {
+        let mut explicit_match = base_entry();
+        explicit_match["threadId"] = json!(THREAD_ID);
+        let snap_ok = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [explicit_match.clone()]
+            }),
+        )
+        .expect("explicit matching entry.threadId ok");
+        assert_eq!(snap_ok.explicit_subjects.len(), 1);
+        let http_ok = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({ "threadId": THREAD_ID, "title": "ok", "items": [explicit_match] }),
+        )
+        .expect("http matching entry.threadId ok");
+        assert!(http_ok.messages[0].about_subject.is_some());
+    }
+    for bad_entry_tid in [
+        json!(null),
+        json!(""),
+        json!(123),
+        json!(true),
+        json!(other_thread),
+    ] {
+        let mut bad = base_entry();
+        bad["threadId"] = bad_entry_tid.clone();
+        let snap = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [bad.clone()]
+            }),
+        )
+        .expect("bad entry.threadId");
+        assert!(
+            snap.explicit_subjects.is_empty(),
+            "snapshot must reject entry.threadId={bad_entry_tid:?}"
+        );
+        let http = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({ "threadId": THREAD_ID, "title": "bad", "items": [bad] }),
+        )
+        .expect("http bad entry.threadId");
+        assert_eq!(
+            http.messages[0].about_subject, None,
+            "http must reject entry.threadId={bad_entry_tid:?}"
+        );
+    }
+
+    // 3. `sourceThreadId` and `item.threadId`: absent / null / empty / non-string / mismatched.
+    for (layer, field) in [("entry", "sourceThreadId"), ("item", "threadId")] {
+        for bad_val in [
+            None,
+            Some(json!(null)),
+            Some(json!("")),
+            Some(json!(7)),
+            Some(json!(other_thread)),
+        ] {
+            let mut bad = base_entry();
+            let obj = if layer == "entry" {
+                bad.as_object_mut().expect("entry")
+            } else {
+                bad["item"].as_object_mut().expect("item")
+            };
+            match bad_val.clone() {
+                None => {
+                    obj.remove(field);
+                }
+                Some(v) => {
+                    obj.insert(field.to_owned(), v);
+                }
+            }
+            let snap = decode_projection(
+                THREAD_ID,
+                PROJECT_ID,
+                &json!({
+                    "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                    "visibleTurnItems": [bad.clone()]
+                }),
+            )
+            .expect("bad id");
+            assert!(
+                snap.explicit_subjects.is_empty(),
+                "snapshot must reject {layer}.{field}={bad_val:?}"
+            );
+            let http = crate::decode::transcript_for(
+                THREAD_ID,
+                &json!({ "threadId": THREAD_ID, "title": "bad", "items": [bad] }),
+            )
+            .expect("http bad id");
+            assert_eq!(
+                http.messages[0].about_subject, None,
+                "http must reject {layer}.{field}={bad_val:?}"
+            );
+        }
+    }
+
+    // 4. All 5 provenance markers on BOTH entry and item in BOTH snapshot and HTTP decoder.
+    let markers = [
+        ("senderThreadId", json!("sender-1")),
+        ("linkedSender", json!({"environmentId": "env-2"})),
+        ("scheduledTaskId", json!("sched-1")),
+        ("idleCompaction", json!(true)),
+        ("workflowScript", json!("wf-1")),
+    ];
+    for (marker, value) in markers {
+        for layer in ["entry", "item"] {
+            let mut bad = base_entry();
+            if layer == "entry" {
+                bad[marker] = value.clone();
+            } else {
+                bad["item"][marker] = value.clone();
+            }
+            let snap = decode_projection(
+                THREAD_ID,
+                PROJECT_ID,
+                &json!({
+                    "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                    "visibleTurnItems": [bad.clone()]
+                }),
+            )
+            .expect("marker snap");
+            assert!(
+                snap.explicit_subjects.is_empty(),
+                "snapshot must reject {layer}.{marker}"
+            );
+            let http = crate::decode::transcript_for(
+                THREAD_ID,
+                &json!({ "threadId": THREAD_ID, "title": "m", "items": [bad] }),
+            )
+            .expect("marker http");
+            assert_eq!(
+                http.messages[0].about_subject, None,
+                "http must reject {layer}.{marker}"
+            );
+        }
+    }
 }

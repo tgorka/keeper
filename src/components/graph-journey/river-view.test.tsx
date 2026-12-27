@@ -6,14 +6,24 @@
  * after it closes, a detached window's start focus, and a journey link opened in keeper's window —
  * the shell's commands stubbed at the IPC client.
  */
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
+import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { desktopJourneyShell } from "@/lib/contributions/journey-shell";
+import * as subjectModule from "@/components/companion-chat/subject";
+import {
+  desktopJourneyShell,
+  detachedJourneyShell,
+  phoneJourneyShell,
+  setSubjectLoaderForTest,
+  tabletJourneyShell,
+} from "@/lib/contributions/journey-shell";
 import {
   type CoreClient,
   type CoreError,
   type CoreWatchHandlers,
+  coreClient,
   resetCoreClientForTest,
 } from "@/lib/core";
 import type {
@@ -27,9 +37,15 @@ import type {
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { openProposedTexts } from "@/lib/open-setting";
+import { conversationVm, neighboursOf } from "@/lib/places/conversation";
 import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { keepQuiet } from "@/lib/quiet";
+import { accountStore } from "@/lib/stores/account";
+import { accountsStore } from "@/lib/stores/accounts";
+import { companionStore } from "@/lib/stores/companion";
+import { afterKeysReleased, followKeys } from "@/lib/stores/companion-inside";
 import { homeStore } from "@/lib/stores/home";
+import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
   askedTextsStore,
@@ -37,6 +53,7 @@ import {
   resetProposedTextsStoneForTest,
 } from "@/lib/stores/proposed-texts";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
   findNodes,
   HOME_DOMAIN,
@@ -49,11 +66,27 @@ import {
   riverViewNode,
   TEAM_IDS,
 } from "../../../dev/river-fixture";
-import { FACE_FILTER } from "./pressed";
+import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
+import { ASK_NOT_OPENED, ASK_TIMED_OUT, ASKS_WITHIN_MS, askAbout } from "./ask-about";
+import { resetAskAboutForTest } from "./ask-gate";
+import { resetAskHandoffForTest } from "./ask-handoff";
+import type { LeafViewerProps } from "./leaf-viewer";
+import * as frameStoreMod from "./open-file/frame-store";
+import type { PlaceVm } from "./places/contract";
+import {
+  ASK_HANDOFF,
+  FACE_FILTER,
+  FEATURE_STONE,
+  OPEN_FILE,
+  RELATION_NOTE,
+  RIVER_MENU,
+} from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
 
-beforeAll(() => FACE_FILTER.load());
+beforeAll(async () => {
+  await Promise.all([FACE_FILTER.load(), ASK_HANDOFF.load()]);
+});
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -175,7 +208,7 @@ async function opened(fake: Fake, shell: JourneyShell | null = desktopJourneyShe
 }
 
 async function travel(id: string) {
-  fireEvent.click(button(id));
+  fireEvent.click(await waitFor(() => button(id)));
   await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
   if (id === RIVER_IDS.y2026) await screen.findByRole("list", { name: "2026 entries" });
 }
@@ -196,6 +229,8 @@ beforeEach(() => {
 
 afterEach(() => {
   window.__KEEPER_JOURNEY_MARKS__ = undefined;
+  resetAskAboutForTest();
+  resetAskHandoffForTest();
   resetCoreClientForTest();
   vi.restoreAllMocks();
   openedLinkStore.setState({ latest: null, count: 0, held: null });
@@ -1821,5 +1856,1686 @@ describe("the writing stone", () => {
     const name = light.getAttribute("aria-label");
     fireEvent.click(light);
     expect(light.getAttribute("aria-label")).not.toBe(name);
+  });
+});
+
+describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (story 3.4)", () => {
+  const savedDesktop = platformStore.getState().desktop;
+  beforeEach(() => {
+    platformStore.setState({
+      desktop: { ...savedDesktop, chord: "linux" } as NonNullable<typeof savedDesktop>,
+    });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    for (const [name, size] of [
+      ["clientWidth", 1260],
+      ["clientHeight", 910],
+    ] as const) {
+      vi.spyOn(Element.prototype, name, "get").mockImplementation(function (this: Element) {
+        return this.classList.contains("journey-plane") ? size : 0;
+      });
+    }
+  });
+  afterEach(() => {
+    platformStore.setState({ desktop: savedDesktop });
+  });
+
+  function makeShell(overrides: Partial<NonNullable<JourneyShell["conversation"]>> = {}) {
+    const ask = vi.fn(async () => true);
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        linuxShortcuts: () => true,
+        openInT3: vi.fn(async () => true),
+        ask,
+        ...overrides,
+      },
+    };
+    return { ask, shell };
+  }
+
+  it("places Ask immediately after Open/Inspect in row, stone, and crumb menus without waiting on graph.view_node", async () => {
+    const { ask, shell } = makeShell();
+    const client = fakeClient();
+    const baseClient = {
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.view_node") return new Promise(() => {}); // hangs forever!
+        if (op === "app.domains") return { domains: [RIVER_DOMAIN] };
+        if (op === "graph.find") return findNodes(input as GraphFindInput);
+        if (op === "graph.river") return client.frame(input as GraphRiverInput);
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(baseClient as unknown as CoreClient);
+    await opened(client, shell);
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+
+    // Row context menu has Ask immediately right after Open/Inspect even while graph.view_node hangs.
+    const rowEl = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    fireEvent.contextMenu(rowEl, { clientX: 200, clientY: 200 });
+    const rowItems = (await screen.findAllByRole("menuitem")).map((el) => el.textContent ?? "");
+    const inspectIdx = rowItems.indexOf("Inspect");
+    const askIdx = rowItems.findIndex((text) => text.includes("Ask about this…"));
+    expect(inspectIdx).toBeGreaterThanOrEqual(0);
+    expect(askIdx).toBe(inspectIdx + 1);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Ask about this…/ }));
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Harbor walk",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.harborWalk}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
+    );
+
+    // Stone context menu has immediate Ask right after Inspect.
+    ask.mockClear();
+    fireEvent.contextMenu(stoneOf(RIVER_IDS.y2026) as HTMLElement, { clientX: 200, clientY: 200 });
+    const stoneAsk = await screen.findByRole("menuitem", { name: /Ask about this…/ });
+    expect(stoneAsk).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    fireEvent.click(stoneAsk);
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "2026",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.y2026}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
+    );
+
+    // Crumb context menu has immediate Ask.
+    ask.mockClear();
+    const journalCrumb = within(breadcrumb()).getByRole("button", { name: "Journal" });
+    fireEvent.contextMenu(journalCrumb, { clientX: 120, clientY: 40 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Journal",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.journal}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
+    );
+  });
+
+  it("renders stone and preview Ask icon actions and dispatches Linux Alt+A with focus-over-selection, AltGr pass-through, and held-key queueing", async () => {
+    let releaseQueued: (() => void) | null = null;
+    const afterKeysReleased = vi.fn((run: () => void) => {
+      releaseQueued = run;
+      return () => {
+        if (releaseQueued === run) releaseQueued = null;
+      };
+    });
+    const { ask, shell } = makeShell({ afterKeysReleased });
+    await opened(fakeClient(), { ...shell, places: undefined });
+    await waitFor(() => expect(button(RIVER_IDS.notes)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+
+    // Stone Ask button & Preview Ask button both exist with accessible name and Linux shortcut.
+    const stoneAsk = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getByRole("button", {
+      name: "Ask about this…",
+    });
+    expect(stoneAsk).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    await waitFor(() => expect(places("right")[0]).toHaveTextContent("Fog over the pier"));
+    const previewAsk = within(places("right")[0]).getByRole("button", {
+      name: "Ask about this…",
+    });
+    expect(previewAsk).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+
+    // Select Harbor walk, then focus Winter light row: Alt+A resolves focused Winter light (wins over selection!).
+    const walkRow = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    const lightRow = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.winterLight}"]`,
+    ) as HTMLElement;
+    fireEvent.click(walkRow);
+    act(() => lightRow.focus());
+
+    // Polish AltGr+A (ą) passes through untouched.
+    const altGr = new KeyboardEvent("keydown", {
+      key: "ą",
+      code: "KeyA",
+      altKey: true,
+      modifierAltGraph: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    lightRow.dispatchEvent(altGr);
+    expect(altGr.defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // Plain Alt+A queues via afterKeysReleased and does not call IPC until keys are released.
+    const altA = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    lightRow.dispatchEvent(altA);
+    expect(altA.defaultPrevented).toBe(true);
+    expect(afterKeysReleased).toHaveBeenCalledTimes(1);
+    expect(ask).not.toHaveBeenCalled();
+    act(() => releaseQueued?.());
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Winter light",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.winterLight}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
+    );
+
+    // Open DOM dialog blocks Alt+A.
+    ask.mockClear();
+    const dlg = document.createElement("div");
+    dlg.setAttribute("role", "dialog");
+    document.body.append(dlg);
+    const blocked = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    lightRow.dispatchEvent(blocked);
+    expect(blocked.defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+    dlg.remove();
+  });
+
+  it("refuses Ask when two held servers share a domain", async () => {
+    const { ask, shell } = makeShell();
+    const dup: DomainVm = { server: "https://other.example", domain: RIVER_DOMAIN.domain };
+    fakeClient([RIVER_DOMAIN, dup]);
+    render(<RiverView shell={shell} />);
+    await screen.findByRole("list", { name: "All drives entries" });
+    const notesRow = await screen.findByRole("link", { name: /^Notes/ });
+    fireEvent.contextMenu(notesRow, { clientX: 200, clientY: 200 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
+    expect(
+      await screen.findByText("This link could lead to more than one drive."),
+    ).toBeInTheDocument();
+    expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("cancels cold ASK_HANDOFF and delayed subject imports on blur-and-refocus, pointer focus loss, or account change, rejects rebound Alt+A elements, and lets a fresh Ask succeed", async () => {
+    let releaseQueued: (() => void) | null = null;
+    const afterKeysReleased = vi.fn((run: () => void) => {
+      releaseQueued = run;
+      return () => {
+        if (releaseQueued === run) releaseQueued = null;
+      };
+    });
+    const ipcAsk = vi.fn(async (_subject?: unknown, _options?: unknown) => true);
+    const ask = vi.fn(
+      async (subject, options?: { actionId?: number; isCurrent?: () => boolean }) => {
+        if (options?.isCurrent?.() === false) return false;
+        if (subjectModule.formatAboutSubject(subject) === null) return false;
+        return await ipcAsk(subject, options);
+      },
+    );
+    const { shell } = makeShell({ afterKeysReleased, ask });
+    await opened(fakeClient(), { ...shell, places: undefined });
+    await waitFor(() => expect(button(RIVER_IDS.notes)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+
+    // 1. Alt+A captures immutable target at keydown; rebinding the focused DOM element's data-row
+    // to a different node before key release aborts cleanly with ZERO IPC!
+    const lightRow = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.winterLight}"]`,
+    ) as HTMLElement;
+    act(() => lightRow.focus());
+    const altA = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    lightRow.dispatchEvent(altA);
+    expect(altA.defaultPrevented).toBe(true);
+    // Simulate a reused DOM row element now naming Harbor walk instead of Winter light!
+    lightRow.dataset.row = RIVER_IDS.harborWalk;
+    act(() => releaseQueued?.());
+    await Promise.resolve();
+    expect(ipcAsk).not.toHaveBeenCalled();
+    lightRow.dataset.row = RIVER_IDS.winterLight;
+
+    // 2. Delay subject.ts formatter AFTER key release, blur window AND refocus the SAME element
+    // before formatter resolves -> shared cancellation record blocks old IPC, then a fresh Ask succeeds!
+    let finishDelayedSubject!: (mod: typeof subjectModule) => void;
+    ask.mockImplementationOnce(async (subject, options) => {
+      if (options?.isCurrent?.() === false) return false;
+      const mod = await new Promise<typeof subjectModule>((resolve) => {
+        finishDelayedSubject = resolve;
+      });
+      if (options?.isCurrent?.() === false) return false;
+      if (mod.formatAboutSubject(subject) === null) return false;
+      return await ipcAsk(subject, options);
+    });
+    act(() => lightRow.focus());
+    lightRow.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "a",
+        code: "KeyA",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    act(() => releaseQueued?.());
+    await waitFor(() => expect(finishDelayedSubject).toBeDefined());
+    // Blur window AND refocus the exact same row before formatter resolves!
+    window.dispatchEvent(new Event("blur"));
+    act(() => lightRow.focus());
+    await act(async () => {
+      finishDelayedSubject(subjectModule);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ipcAsk).not.toHaveBeenCalled();
+
+    // Pointer Ask also checks document focus & blur right up to dispatch.
+    let finishPointerSubject!: (mod: typeof subjectModule) => void;
+    ask.mockImplementationOnce(async (subject, options) => {
+      if (options?.isCurrent?.() === false) return false;
+      const mod = await new Promise<typeof subjectModule>((resolve) => {
+        finishPointerSubject = resolve;
+      });
+      if (options?.isCurrent?.() === false) return false;
+      if (mod.formatAboutSubject(subject) === null) return false;
+      return await ipcAsk(subject, options);
+    });
+    const stoneAskBtn = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getByRole("button", {
+      name: "Ask about this…",
+    });
+    fireEvent.click(stoneAskBtn, { detail: 1 });
+    act(() => releaseQueued?.());
+    await waitFor(() => expect(finishPointerSubject).toBeDefined());
+    const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(false);
+    await act(async () => {
+      finishPointerSubject(subjectModule);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(ipcAsk).not.toHaveBeenCalled();
+    focusSpy.mockReturnValue(true);
+
+    // Fresh subsequent Ask succeeds cleanly!
+    fireEvent.click(stoneAskBtn, { detail: 1 });
+    act(() => releaseQueued?.());
+    await waitFor(() => expect(ipcAsk).toHaveBeenCalledTimes(1));
+    ipcAsk.mockClear();
+
+    // 3. Delay cold ASK_HANDOFF.load() and change account (still usable!) before resolving -> ZERO IPC!
+    const realHandoff = ASK_HANDOFF.get();
+    let resolveCold!: () => void;
+    const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    const loadSpy = vi.spyOn(ASK_HANDOFF, "load").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCold = () => {
+            getSpy.mockReturnValue(realHandoff);
+            resolve();
+          };
+        }),
+    );
+    try {
+      const walkRow = document.querySelector<HTMLElement>(
+        `[data-row="${RIVER_IDS.harborWalk}"]`,
+      ) as HTMLElement;
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
+      expect(loadSpy).toHaveBeenCalled();
+      // Account changes while ASK_HANDOFF is still loading!
+      act(() =>
+        accountsStore.getState().hydrateAll([
+          {
+            accountId: "acct-alt",
+            userId: "@alt:example.org",
+            homeserverUrl: "https://matrix.example.org",
+            displayName: "Account 2",
+            hueIndex: 0,
+            provider: "matrix",
+          } as unknown as Parameters<ReturnType<typeof accountsStore.getState>["addAccount"]>[0],
+        ]),
+      );
+      await act(async () => {
+        resolveCold();
+        await Promise.resolve();
+      });
+      expect(ipcAsk).not.toHaveBeenCalled();
+
+      // 4. Delay cold ASK_HANDOFF.load() and blur window before resolving -> ZERO IPC!
+      getSpy.mockReturnValue(null);
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
+      window.dispatchEvent(new Event("blur"));
+      await act(async () => {
+        resolveCold();
+        await Promise.resolve();
+      });
+      expect(ipcAsk).not.toHaveBeenCalled();
+    } finally {
+      setSubjectLoaderForTest(null);
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+      accountsStore.getState().clear();
+    }
+  });
+
+  it("logs code-only errors with zero path/URI/stack canaries when real ASK_HANDOFF loader rejects via usePressed", async () => {
+    const reported: unknown[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockIPC((command, payload) => {
+      if (command === "frontend_error_report") {
+        reported.push(payload);
+        return Promise.resolve(null);
+      }
+      return Promise.resolve(null);
+    });
+    const loadErr = new Error(
+      "Failed to fetch dynamically imported module: https://localhost/CANARY_PRESSED_PATH/ask-handoff.tsx",
+    );
+    loadErr.stack = "Error: CANARY_PRESSED_STACK at /Users/private/ask-handoff.tsx:5";
+    const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    const loadSpy = vi.spyOn(ASK_HANDOFF, "load").mockRejectedValue(loadErr);
+    try {
+      const { shell } = makeShell();
+      await opened(fakeClient(), shell);
+      await waitFor(() => expect(loadSpy).toHaveBeenCalled());
+      await waitFor(() => expect(reported.length).toBeGreaterThan(0));
+      const serialized = JSON.stringify({
+        ui: document.body.textContent,
+        reported,
+        consoleErr: errorSpy.mock.calls,
+        consoleWarn: warnSpy.mock.calls,
+      });
+      expect(serialized).toContain("part_load_failed");
+      expect(serialized).not.toContain("CANARY_PRESSED_");
+      expect(serialized).not.toContain("/Users/private");
+      expect(serialized).not.toContain("ask-handoff.tsx");
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      clearMocks();
+    }
+  });
+
+  it("dispatches Alt+A for cold unpinned conversation bank neighbours beside a drawn face while ignoring native focus, PR buttons, deleted, and failed-refresh links", async () => {
+    await FEATURE_STONE.load();
+    const { ask, shell } = makeShell();
+    const coldNodeId = "n-cold-unpinned-never-visited";
+    const coldLink = `keeper://d/${RIVER_DOMAIN.domain}/node/${coldNodeId}`;
+    const staleLink = `keeper://d/${RIVER_DOMAIN.domain}/node/n-stale-failed-refresh`;
+    // Build the conversation PlaceVm & bank links through the real `neighboursOf` + `conversationVm` producers!
+    const realLinks = neighboursOf(
+      {
+        id: "t-1",
+        title: "Cold thread",
+        projectTitle: "Proj",
+        machine: { here: true, environmentId: "env-local", label: "Local", oldMs: null },
+        updatedAt: "2026-12-27T00:00:00Z",
+        state: "idle",
+      } as never,
+      {
+        kind: "node",
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        nodeId: coldNodeId,
+        title: "Cold unpinned note",
+        link: coldLink,
+      },
+      undefined,
+      {
+        nodes: [],
+        pulls: [{ repository: "org/repo", number: 99, url: "https://github.com/org/repo/pull/99" }],
+        partial: false,
+      } as never,
+      () => {},
+    );
+    const realConversation = conversationVm(
+      {
+        access: true,
+        vm: {
+          state: "ready",
+          place: "inside",
+          threadId: "t-1",
+          environmentId: "env-local",
+        } as never,
+        opening: null,
+        refusal: null,
+      },
+      null,
+      [
+        ...realLinks,
+        {
+          id: "bank-gone",
+          verb: "Mentions",
+          title: "Deleted note",
+          icon: "file",
+          drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+          target: { to: "node", link: `keeper://d/${RIVER_DOMAIN.domain}/node/n-does-not-exist` },
+        },
+        {
+          id: "bank-failed-refresh",
+          verb: "Mentions",
+          title: "Failed refresh note",
+          icon: "file",
+          drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+          target: { to: "node", link: staleLink },
+        },
+      ],
+    ) as PlaceVm;
+    const conversationPlace: PlaceVm = {
+      ...realConversation,
+      face: {
+        ...realConversation.face,
+        draw: async () =>
+          function MockDrawnFace() {
+            return (
+              <button type="button" data-testid="mock-drawn-face">
+                Native T3 host
+              </button>
+            );
+          },
+      },
+    };
+    const port = placesPort([...placesFixture(0), conversationPlace], docFixture(0));
+    const fake = fakeClient();
+    const baseClient = coreClient();
+    resetCoreClientForTest({
+      ...baseClient,
+      call: (async (operation: string, input: unknown) => {
+        if (operation === "link.resolve" && (input as { link?: string })?.link === staleLink) {
+          throw { code: "INTERNAL", message: "transient refresh error", retryable: true };
+        }
+        return baseClient.call(operation as never, input as never);
+      }) as CoreClient["call"],
+    });
+    await opened(fake, { ...shell, places: port });
+
+    // Open the drawn conversation stone via Options -> Conversation.
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    const drawnFace = await screen.findByTestId("mock-drawn-face");
+
+    const pressAltA = (el: HTMLElement) => {
+      act(() => el.focus());
+      const ev = new KeyboardEvent("keydown", {
+        key: "a",
+        code: "KeyA",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      el.dispatchEvent(ev);
+      return ev;
+    };
+
+    // 1. Focus on drawn native face -> ignored.
+    expect(pressAltA(drawnFace).defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // 2. Focus on real PR bank button emitted by neighboursOf -> ignored.
+    const prBtn = document.querySelector<HTMLElement>('[data-place-link^="pr:"]') as HTMLElement;
+    expect(prBtn).not.toBeNull();
+    expect(pressAltA(prBtn).defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // 3. Focus on unresolved/deleted bank link -> ignored.
+    const goneBtn = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-gone"]',
+    ) as HTMLElement;
+    expect(pressAltA(goneBtn).defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // 4. Focus on bank link whose refresh failed without typed nodeRef -> ignored.
+    const staleBtn = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-failed-refresh"]',
+    ) as HTMLElement;
+    expect(pressAltA(staleBtn).defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // 5. Focus on cold unpinned verified node bank neighbour emitted by real neighboursOf (never visited in Atlas!) -> dispatches Ask!
+    const nodeBtn = document.querySelector<HTMLElement>('[data-place-link="saved"]') as HTMLElement;
+    expect(nodeBtn).not.toBeNull();
+    expect(pressAltA(nodeBtn).defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Cold unpinned note",
+          link: coldLink,
+        },
+        expect.objectContaining({
+          actionId: expect.any(Number),
+          isCurrent: expect.any(Function),
+        }),
+      ),
+    );
+  });
+
+  it("preserves menu Ask across River focus restoration with real RiverMenu and followKeys, while cancelling unsolicited movement during handoff or formatter delays with zero retained listeners", async () => {
+    await RIVER_MENU.load();
+    const stopKeys = followKeys();
+    const askCalls: Array<{ title: string; link: string }> = [];
+    let formatterGate: Promise<typeof subjectModule> | null = null;
+    const ask = vi.fn(
+      async (subject: { title: string; link: string }, options?: { isCurrent?: () => boolean }) => {
+        if (options?.isCurrent?.() === false) return false;
+        const mod = formatterGate !== null ? await formatterGate : subjectModule;
+        if (options?.isCurrent?.() === false) return false;
+        if (mod.formatAboutSubject(subject) === null) return false;
+        askCalls.push(subject);
+        return true;
+      },
+    );
+    const { shell } = makeShell({
+      ask,
+      afterKeysReleased,
+    });
+    await opened(fakeClient(), { ...shell, places: undefined });
+    await waitFor(() => expect(button(RIVER_IDS.notes)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+
+    const walkRow = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    const lightRow = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.winterLight}"]`,
+    ) as HTMLElement;
+
+    const trackListeners = () => {
+      let nextId = 0;
+      const live = new Map<number, string>();
+      const byFn = new Map<unknown, Map<string, number[]>>();
+      const origWinAdd = window.addEventListener.bind(window);
+      const origWinRem = window.removeEventListener.bind(window);
+      const origDocAdd = document.addEventListener.bind(document);
+      const origDocRem = document.removeEventListener.bind(document);
+      const isWatched = (target: string, type: string) =>
+        (target === "win" && (type === "blur" || type === "keydown" || type === "keyup")) ||
+        (target === "doc" &&
+          (type === "visibilitychange" || type === "focusin" || type === "focusout"));
+      const record = (
+        target: string,
+        type: string,
+        fn: unknown,
+        opts?: boolean | AddEventListenerOptions,
+      ) => {
+        if (!isWatched(target, type)) return;
+        const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+        const k = `${target}:${type}:${cap ? "c" : "b"}`;
+        const id = ++nextId;
+        live.set(id, k);
+        let map = byFn.get(fn);
+        if (map === undefined) {
+          map = new Map();
+          byFn.set(fn, map);
+        }
+        const ids = map.get(k) ?? [];
+        ids.push(id);
+        map.set(k, ids);
+        const sig = typeof opts === "object" && opts !== null ? opts.signal : undefined;
+        sig?.addEventListener(
+          "abort",
+          () => {
+            live.delete(id);
+            const cur = map?.get(k);
+            if (cur !== undefined) {
+              const idx = cur.indexOf(id);
+              if (idx >= 0) cur.splice(idx, 1);
+            }
+          },
+          { once: true },
+        );
+      };
+      const unrecord = (
+        target: string,
+        type: string,
+        fn: unknown,
+        opts?: boolean | EventListenerOptions,
+      ) => {
+        if (!isWatched(target, type)) return;
+        const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+        const k = `${target}:${type}:${cap ? "c" : "b"}`;
+        const ids = byFn.get(fn)?.get(k);
+        const id = ids?.pop();
+        if (id !== undefined) live.delete(id);
+      };
+      const winAddSpy = vi.spyOn(window, "addEventListener").mockImplementation(((
+        type: string,
+        fn: EventListenerOrEventListenerObject,
+        opts?: boolean | AddEventListenerOptions,
+      ) => {
+        record("win", type, fn, opts);
+        return origWinAdd(type, fn, opts);
+      }) as typeof window.addEventListener);
+      const winRemSpy = vi.spyOn(window, "removeEventListener").mockImplementation(((
+        type: string,
+        fn: EventListenerOrEventListenerObject,
+        opts?: boolean | EventListenerOptions,
+      ) => {
+        unrecord("win", type, fn, opts);
+        return origWinRem(type, fn, opts);
+      }) as typeof window.removeEventListener);
+      const docAddSpy = vi.spyOn(document, "addEventListener").mockImplementation(((
+        type: string,
+        fn: EventListenerOrEventListenerObject,
+        opts?: boolean | AddEventListenerOptions,
+      ) => {
+        record("doc", type, fn, opts);
+        return origDocAdd(type, fn, opts);
+      }) as typeof document.addEventListener);
+      const docRemSpy = vi.spyOn(document, "removeEventListener").mockImplementation(((
+        type: string,
+        fn: EventListenerOrEventListenerObject,
+        opts?: boolean | EventListenerOptions,
+      ) => {
+        unrecord("doc", type, fn, opts);
+        return origDocRem(type, fn, opts);
+      }) as typeof document.removeEventListener);
+      return {
+        liveCount: () => live.size,
+        restore: () => {
+          winAddSpy.mockRestore();
+          winRemSpy.mockRestore();
+          docAddSpy.mockRestore();
+          docRemSpy.mockRestore();
+        },
+      };
+    };
+
+    const listeners = trackListeners();
+    try {
+      // 1. Real RiverMenu + real lost() restoration + real followKeys() held Enter across menu removal,
+      // including Enter auto-repeat events (`repeat: true`) arriving on the restored live row BEFORE keyup
+      // for BOTH unselected AND selected rows, and BOTH warm AND delayed cold ASK_HANDOFF!
+      const verifyHeldEnterWithRepeats = async (
+        selectedBefore: boolean,
+        delayedHandoff: boolean,
+      ) => {
+        askCalls.length = 0;
+        const realHandoff = ASK_HANDOFF.get();
+        let resolveHandoff: (() => void) | null = null;
+        const getSpy = delayedHandoff ? vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null) : null;
+        const loadSpy = delayedHandoff
+          ? vi.spyOn(ASK_HANDOFF, "load").mockImplementation(
+              () =>
+                new Promise<void>((resolve) => {
+                  resolveHandoff = () => {
+                    getSpy?.mockReturnValue(realHandoff);
+                    resolve();
+                  };
+                }),
+            )
+          : null;
+        try {
+          if (selectedBefore) {
+            fireEvent.click(walkRow);
+            await waitFor(() => expect(walkRow).toHaveAttribute("aria-current", "true"));
+          } else {
+            // Ensure walkRow is unselected before starting (first Escape may close Inspector).
+            for (let i = 0; i < 3 && walkRow.getAttribute("aria-current") === "true"; i += 1) {
+              fireEvent.keyDown(walkRow, { key: "Escape", code: "Escape" });
+              fireEvent.keyUp(walkRow, { key: "Escape", code: "Escape" });
+            }
+            await waitFor(() => expect(walkRow).not.toHaveAttribute("aria-current"));
+          }
+          const selBefore = walkRow.getAttribute("aria-current");
+          act(() => walkRow.focus());
+          expect(document.activeElement).toBe(walkRow);
+          fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+          const askItem = await screen.findByRole("menuitem", { name: /Ask about this…/ });
+          // Arrow down from first menuitem to Ask about this… (releasing ArrowDown each step as real followKeys expects).
+          for (let i = 0; i < 6 && document.activeElement !== askItem; i += 1) {
+            fireEvent.keyDown(window, { key: "ArrowDown", code: "ArrowDown" });
+            fireEvent.keyUp(window, { key: "ArrowDown", code: "ArrowDown" });
+          }
+          expect(document.activeElement).toBe(askItem);
+          // Hold Enter down and select Ask via keyboard click (detail === 0).
+          fireEvent.keyDown(askItem, { key: "Enter", code: "Enter" });
+          fireEvent.click(askItem, { detail: 0 });
+          // Menu unmounts and River's real lost() restores focus to walkRow while Enter is STILL held!
+          await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+          await waitFor(() => expect(document.activeElement).toBe(walkRow));
+          // Dispatch repeated Enter keydowns to the restored live row BEFORE keyup!
+          fireEvent.keyDown(walkRow, { key: "Enter", code: "Enter", repeat: true });
+          fireEvent.keyDown(walkRow, { key: "Enter", code: "Enter", repeat: true });
+          // Selection and viewer MUST remain unchanged, and ZERO drafts before release!
+          expect(walkRow.getAttribute("aria-current")).toBe(selBefore);
+          expect(document.querySelector(".journey-file-box")).toBeNull();
+          expect(askCalls).toEqual([]);
+          if (delayedHandoff) {
+            expect(resolveHandoff).not.toBeNull();
+            await act(async () => {
+              resolveHandoff?.();
+              await Promise.resolve();
+              await Promise.resolve();
+            });
+            // More repeated Enter keydowns AFTER cold handoff resolves and STILL BEFORE keyup!
+            fireEvent.keyDown(walkRow, { key: "Enter", code: "Enter", repeat: true });
+            expect(walkRow.getAttribute("aria-current")).toBe(selBefore);
+            expect(document.querySelector(".journey-file-box")).toBeNull();
+            expect(askCalls).toEqual([]);
+          }
+          // Release Enter -> dispatches EXACTLY ONE correct draft and cleans up all listeners!
+          fireEvent.keyUp(walkRow, { key: "Enter", code: "Enter" });
+          await waitFor(() =>
+            expect(askCalls).toEqual([
+              {
+                title: "Harbor walk",
+                link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
+              },
+            ]),
+          );
+          expect(walkRow.getAttribute("aria-current")).toBe(selBefore);
+          expect(document.querySelector(".journey-file-box")).toBeNull();
+          expect(listeners.liveCount()).toBe(0);
+        } finally {
+          getSpy?.mockRestore();
+          loadSpy?.mockRestore();
+        }
+      };
+
+      await verifyHeldEnterWithRepeats(false, false);
+      await verifyHeldEnterWithRepeats(true, false);
+      await verifyHeldEnterWithRepeats(false, true);
+      await verifyHeldEnterWithRepeats(true, true);
+
+      // Clear selection before remaining scenarios (first Escape may close Inspector).
+      for (let i = 0; i < 3 && walkRow.getAttribute("aria-current") === "true"; i += 1) {
+        fireEvent.keyDown(walkRow, { key: "Escape", code: "Escape" });
+        fireEvent.keyUp(walkRow, { key: "Escape", code: "Escape" });
+      }
+      await waitFor(() => expect(walkRow).not.toHaveAttribute("aria-current"));
+
+      // 2. Pointer menu Ask with delayed cold ASK_HANDOFF.load():
+      // (a) undisturbed -> 1 draft, 0 retained listeners;
+      // (b) Tab elsewhere during delay -> 0 drafts, 0 retained listeners immediately;
+      // (c) blur during delay -> 0 drafts, 0 retained listeners immediately.
+      const realHandoff = ASK_HANDOFF.get();
+      let resolveHandoff!: () => void;
+      const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+      const loadSpy = vi.spyOn(ASK_HANDOFF, "load").mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveHandoff = () => {
+              getSpy.mockReturnValue(realHandoff);
+              resolve();
+            };
+          }),
+      );
+      try {
+        askCalls.length = 0;
+        act(() => walkRow.focus());
+        fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }), {
+          detail: 1,
+        });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        await waitFor(() => expect(document.activeElement).toBe(walkRow));
+        await act(async () => {
+          resolveHandoff();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        await waitFor(() => expect(askCalls).toHaveLength(1));
+        expect(listeners.liveCount()).toBe(0);
+
+        // (b) Tab / focus elsewhere during cold ASK_HANDOFF delay!
+        askCalls.length = 0;
+        getSpy.mockReturnValue(null);
+        act(() => walkRow.focus());
+        fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }), {
+          detail: 1,
+        });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        await waitFor(() => expect(document.activeElement).toBe(walkRow));
+        act(() => lightRow.focus());
+        expect(listeners.liveCount()).toBe(0);
+        await act(async () => {
+          resolveHandoff();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(askCalls).toEqual([]);
+        expect(listeners.liveCount()).toBe(0);
+
+        // (c) Window blur during cold ASK_HANDOFF delay!
+        getSpy.mockReturnValue(null);
+        act(() => walkRow.focus());
+        fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }), {
+          detail: 1,
+        });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        await waitFor(() => expect(document.activeElement).toBe(walkRow));
+        window.dispatchEvent(new Event("blur"));
+        expect(listeners.liveCount()).toBe(0);
+        await act(async () => {
+          resolveHandoff();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(askCalls).toEqual([]);
+        expect(listeners.liveCount()).toBe(0);
+      } finally {
+        getSpy.mockRestore();
+        loadSpy.mockRestore();
+      }
+
+      // 3. Pointer menu Ask with delayed subject.ts formatter (warm ASK_HANDOFF):
+      // (a) undisturbed -> 1 draft, 0 retained listeners;
+      // (b) Tab elsewhere during formatter delay -> 0 drafts, 0 retained listeners immediately;
+      // (c) window blur during formatter delay -> 0 drafts, 0 retained listeners immediately.
+      const deferFormatter = () => {
+        let resolve!: (mod: typeof subjectModule) => void;
+        formatterGate = new Promise<typeof subjectModule>((r) => {
+          resolve = r;
+        });
+        return () => resolve(subjectModule);
+      };
+
+      askCalls.length = 0;
+      let finishFmt = deferFormatter();
+      act(() => walkRow.focus());
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }), {
+        detail: 1,
+      });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(walkRow));
+      await act(async () => {
+        finishFmt();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(askCalls).toHaveLength(1));
+      expect(listeners.liveCount()).toBe(0);
+
+      askCalls.length = 0;
+      finishFmt = deferFormatter();
+      act(() => walkRow.focus());
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }), {
+        detail: 1,
+      });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(walkRow));
+      act(() => lightRow.focus());
+      expect(listeners.liveCount()).toBe(0);
+      await act(async () => {
+        finishFmt();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(askCalls).toEqual([]);
+      expect(listeners.liveCount()).toBe(0);
+
+      finishFmt = deferFormatter();
+      act(() => walkRow.focus());
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }), {
+        detail: 1,
+      });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(walkRow));
+      window.dispatchEvent(new Event("blur"));
+      expect(listeners.liveCount()).toBe(0);
+      await act(async () => {
+        finishFmt();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(askCalls).toEqual([]);
+      expect(listeners.liveCount()).toBe(0);
+    } finally {
+      formatterGate = null;
+      listeners.restore();
+      stopKeys();
+    }
+  });
+
+  it("disposes real desktopConversation observers and authority subscriptions immediately on blur, focus movement, and watchdog timeout before delayed subject module resolves", async () => {
+    await RIVER_MENU.load();
+    await ASK_HANDOFF.load();
+    const prevCompanion = companionStore.getState();
+    companionStore.setState({
+      on: true,
+      status: {
+        available: true,
+        enabled: true,
+        found: true,
+        version: "1.0.0",
+        connected: true,
+        history: "keeping",
+        reason: null,
+        sentence: "Connected",
+      },
+    });
+
+    const nativeOpens: Array<{ cmd: string; args: unknown }> = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "companion_inside_open" || cmd === "companion_open") {
+        nativeOpens.push({ cmd, args });
+        return true;
+      }
+      return undefined;
+    });
+
+    let resolveSubject: ((mod: typeof subjectModule) => void) | null = null;
+    const armDelayedSubject = () => {
+      resolveSubject = null;
+      setSubjectLoaderForTest(
+        () =>
+          new Promise<typeof subjectModule>((resolve) => {
+            resolveSubject = resolve;
+          }),
+      );
+    };
+
+    // Track exact live window/document observers and store subscriptions.
+    const trackObservers = () => {
+      let nextId = 0;
+      const liveListeners = new Map<number, string>();
+      const byFn = new Map<unknown, Map<string, number[]>>();
+      const liveSubs = new Set<symbol>();
+      const origWinAdd = window.addEventListener.bind(window);
+      const origWinRem = window.removeEventListener.bind(window);
+      const origDocAdd = document.addEventListener.bind(document);
+      const origDocRem = document.removeEventListener.bind(document);
+      const isWatched = (target: string, type: string) =>
+        (target === "win" && (type === "blur" || type === "keeper:drives-changed")) ||
+        (target === "doc" &&
+          (type === "visibilitychange" || type === "focusin" || type === "focusout"));
+      const rec = (
+        target: string,
+        type: string,
+        fn: unknown,
+        opts?: boolean | AddEventListenerOptions,
+      ) => {
+        if (!isWatched(target, type)) return;
+        const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+        const k = `${target}:${type}:${cap ? "c" : "b"}`;
+        const id = ++nextId;
+        liveListeners.set(id, k);
+        let map = byFn.get(fn);
+        if (map === undefined) {
+          map = new Map();
+          byFn.set(fn, map);
+        }
+        const ids = map.get(k) ?? [];
+        ids.push(id);
+        map.set(k, ids);
+        const sig = typeof opts === "object" && opts !== null ? opts.signal : undefined;
+        sig?.addEventListener(
+          "abort",
+          () => {
+            liveListeners.delete(id);
+            const cur = map?.get(k);
+            if (cur !== undefined) {
+              const idx = cur.indexOf(id);
+              if (idx >= 0) cur.splice(idx, 1);
+            }
+          },
+          { once: true },
+        );
+      };
+      const unrec = (
+        target: string,
+        type: string,
+        fn: unknown,
+        opts?: boolean | EventListenerOptions,
+      ) => {
+        if (!isWatched(target, type)) return;
+        const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+        const k = `${target}:${type}:${cap ? "c" : "b"}`;
+        const ids = byFn.get(fn)?.get(k);
+        const id = ids?.pop();
+        if (id !== undefined) liveListeners.delete(id);
+      };
+      const spies: Array<{ mockRestore(): void }> = [
+        vi.spyOn(window, "addEventListener").mockImplementation(((
+          type: string,
+          fn: EventListenerOrEventListenerObject,
+          opts?: boolean | AddEventListenerOptions,
+        ) => {
+          rec("win", type, fn, opts);
+          return origWinAdd(type, fn, opts);
+        }) as typeof window.addEventListener),
+        vi.spyOn(window, "removeEventListener").mockImplementation(((
+          type: string,
+          fn: EventListenerOrEventListenerObject,
+          opts?: boolean | EventListenerOptions,
+        ) => {
+          unrec("win", type, fn, opts);
+          return origWinRem(type, fn, opts);
+        }) as typeof window.removeEventListener),
+        vi.spyOn(document, "addEventListener").mockImplementation(((
+          type: string,
+          fn: EventListenerOrEventListenerObject,
+          opts?: boolean | AddEventListenerOptions,
+        ) => {
+          rec("doc", type, fn, opts);
+          return origDocAdd(type, fn, opts);
+        }) as typeof document.addEventListener),
+        vi.spyOn(document, "removeEventListener").mockImplementation(((
+          type: string,
+          fn: EventListenerOrEventListenerObject,
+          opts?: boolean | EventListenerOptions,
+        ) => {
+          unrec("doc", type, fn, opts);
+          return origDocRem(type, fn, opts);
+        }) as typeof document.removeEventListener),
+      ];
+      const watchStore = <TState,>(
+        store: { subscribe: (listener: (state: TState, prevState: TState) => void) => () => void },
+        name: string,
+      ) => {
+        const orig = store.subscribe.bind(store);
+        spies.push(
+          vi.spyOn(store, "subscribe").mockImplementation((listener) => {
+            const sym = Symbol(name);
+            liveSubs.add(sym);
+            const off = orig(listener);
+            return () => {
+              liveSubs.delete(sym);
+              off();
+            };
+          }),
+        );
+      };
+      watchStore(companionStore, "companion");
+      watchStore(accountsStore, "accounts");
+      watchStore(accountStore, "account");
+      watchStore(shellRegistryStore, "registry");
+      return {
+        listeners: () => liveListeners.size,
+        subs: () => liveSubs.size,
+        restore: () => {
+          for (const spy of spies) spy.mockRestore();
+        },
+      };
+    };
+
+    const obs = trackObservers();
+    try {
+      // Part A: Full RiverView wired with the REAL desktopJourneyShell.conversation (desktopConversation)!
+      fakeClient();
+      const view = render(<RiverView shell={{ ...desktopJourneyShell, places: undefined }} />);
+      await waitFor(() => expect(button(RIVER_IDS.notes)).toBeInTheDocument());
+      await travel(RIVER_IDS.notes);
+      await travel(RIVER_IDS.journal);
+      await travel(RIVER_IDS.y2026);
+      const walkRow = document.querySelector<HTMLElement>(
+        `[data-row="${RIVER_IDS.harborWalk}"]`,
+      ) as HTMLElement;
+      const lightRow = document.querySelector<HTMLElement>(
+        `[data-row="${RIVER_IDS.winterLight}"]`,
+      ) as HTMLElement;
+      const baseListeners = obs.listeners();
+      const baseSubs = obs.subs();
+
+      const startMenuAsk = async () => {
+        armDelayedSubject();
+        act(() => walkRow.focus());
+        fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }), {
+          detail: 1,
+        });
+        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+        await waitFor(() => expect(resolveSubject).not.toBeNull());
+        expect(obs.listeners()).toBeGreaterThan(baseListeners);
+      };
+
+      // River 1: Window blur while delayed subject module is pending -> ALL Ask listeners drop BEFORE resolve,
+      // and resolving later produces 0 late drafts and 0 refusal banners!
+      await startMenuAsk();
+      window.dispatchEvent(new Event("blur"));
+      expect(obs.listeners()).toBe(baseListeners);
+      expect(obs.subs()).toBe(baseSubs);
+      await act(async () => {
+        resolveSubject?.(subjectModule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeOpens).toEqual([]);
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      // River 2: Focus movement while delayed subject module is pending -> ALL Ask listeners drop BEFORE resolve!
+      await startMenuAsk();
+      act(() => lightRow.focus());
+      expect(obs.listeners()).toBe(baseListeners);
+      expect(obs.subs()).toBe(baseSubs);
+      await act(async () => {
+        resolveSubject?.(subjectModule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeOpens).toEqual([]);
+      expect(screen.queryByRole("alert")).toBeNull();
+
+      // River 3: Watchdog timeout while delayed subject module is pending -> ALL Ask listeners drop BEFORE resolve,
+      // timeout sentence appears once, and resolving later produces 0 late drafts and NO ASK_NOT_OPENED refusal!
+      act(() => walkRow.focus());
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      const timeoutItem = await screen.findByRole("menuitem", { name: /Ask about this…/ });
+      vi.useFakeTimers();
+      try {
+        armDelayedSubject();
+        fireEvent.click(timeoutItem, { detail: 1 });
+        await act(async () => {
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(screen.queryByRole("menu")).toBeNull();
+        expect(resolveSubject).not.toBeNull();
+        expect(obs.listeners()).toBeGreaterThan(baseListeners);
+        await act(async () => {
+          vi.advanceTimersByTime(ASKS_WITHIN_MS);
+          await Promise.resolve();
+        });
+        expect(obs.listeners()).toBe(baseListeners);
+        expect(obs.subs()).toBe(baseSubs);
+        expect(screen.getByRole("alert")).toHaveTextContent(ASK_TIMED_OUT);
+        await act(async () => {
+          resolveSubject?.(subjectModule);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(nativeOpens).toEqual([]);
+        expect(screen.getByRole("alert")).toHaveTextContent(ASK_TIMED_OUT);
+        expect(screen.queryByText(ASK_NOT_OPENED)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+
+      // Unmount RiverView -> ALL desktop authority subscriptions and listeners drop to absolute 0!
+      view.unmount();
+      expect(obs.listeners()).toBe(0);
+      expect(obs.subs()).toBe(0);
+
+      // Part B: Direct real desktopConversation + real askAbout from absolute 0 baseline ->
+      // prove desktopConversation's own blur/visibilitychange/keeper:drives-changed listeners AND
+      // all 4 store authority subscriptions (companion, accounts, account, registry) jump > 0 on ask
+      // and drop to EXACTLY 0 BEFORE the delayed subject module resolves on blur, cancellation, and timeout!
+      const subject = {
+        title: "Harbor walk",
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
+      };
+      const conv = desktopJourneyShell.conversation;
+      expect(conv).toBeDefined();
+
+      // Direct 1: Blur -> exact 0 listeners and exact 0 store subscriptions BEFORE resolve; 0 drafts, 0 refusals!
+      const refuseBlur = vi.fn();
+      armDelayedSubject();
+      expect(askAbout(subject, conv, refuseBlur)).toBe(true);
+      expect(resolveSubject).not.toBeNull();
+      expect(obs.listeners()).toBeGreaterThan(0);
+      expect(obs.subs()).toBe(4);
+      window.dispatchEvent(new Event("blur"));
+      expect(obs.listeners()).toBe(0);
+      expect(obs.subs()).toBe(0);
+      await act(async () => {
+        resolveSubject?.(subjectModule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeOpens).toEqual([]);
+      expect(refuseBlur).not.toHaveBeenCalled();
+
+      // Direct 2: Caller cancellation (signal abort, as on focus move) -> exact 0 listeners & exact 0 store subs BEFORE resolve!
+      const refuseCancel = vi.fn();
+      const cancelAc = new AbortController();
+      armDelayedSubject();
+      expect(askAbout(subject, conv, refuseCancel, { signal: cancelAc.signal })).toBe(true);
+      expect(resolveSubject).not.toBeNull();
+      expect(obs.listeners()).toBeGreaterThan(0);
+      expect(obs.subs()).toBe(4);
+      cancelAc.abort();
+      expect(obs.listeners()).toBe(0);
+      expect(obs.subs()).toBe(0);
+      await act(async () => {
+        resolveSubject?.(subjectModule);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(nativeOpens).toEqual([]);
+      expect(refuseCancel).not.toHaveBeenCalled();
+
+      // Direct 3: Watchdog timeout -> exact 0 listeners & exact 0 store subs BEFORE resolve; 0 late drafts, only timeout banner!
+      vi.useFakeTimers();
+      try {
+        const refuseTimeout = vi.fn();
+        armDelayedSubject();
+        expect(askAbout(subject, conv, refuseTimeout)).toBe(true);
+        expect(resolveSubject).not.toBeNull();
+        expect(obs.listeners()).toBeGreaterThan(0);
+        expect(obs.subs()).toBe(4);
+        await act(async () => {
+          vi.advanceTimersByTime(ASKS_WITHIN_MS);
+          await Promise.resolve();
+        });
+        expect(obs.listeners()).toBe(0);
+        expect(obs.subs()).toBe(0);
+        expect(refuseTimeout).toHaveBeenCalledTimes(1);
+        expect(refuseTimeout).toHaveBeenCalledWith(ASK_TIMED_OUT);
+        await act(async () => {
+          resolveSubject?.(subjectModule);
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(nativeOpens).toEqual([]);
+        expect(refuseTimeout).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      setSubjectLoaderForTest(null);
+      obs.restore();
+      clearMocks();
+      companionStore.setState(prevCompanion);
+    }
+  });
+
+  it("closes a vanished bank-link relation note on same-stone refresh, keeps targeting B across deletion-before-B and reorder, restores focus to a surviving control, and unblocks Alt+A immediately", async () => {
+    await Promise.all([FEATURE_STONE.load(), RELATION_NOTE.load()]);
+    const { ask, shell } = makeShell();
+    const listeners = new Set<() => void>();
+    const makeConvPlace = (links: PlaceVm["face"]["links"]): PlaceVm => ({
+      id: "conversation",
+      title: "Conversation",
+      icon: "agent",
+      cloth: "jade",
+      folders: [],
+      reading: { tone: "quiet", text: "Ready" },
+      face: {
+        draw: async () =>
+          function MockDrawnFace() {
+            return (
+              <div data-testid="vanish-drawn-face" tabIndex={-1} data-focus-home="">
+                Native T3
+              </div>
+            );
+          },
+        acts: [],
+        rows: [],
+        empty: "",
+        links,
+      },
+      ties: [],
+    });
+    const linkA = {
+      id: "bank-a",
+      verb: "Saved in",
+      title: "Harbor walk",
+      icon: "file" as const,
+      drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+      nodeRef: {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        nodeId: RIVER_IDS.harborWalk,
+        title: "Harbor walk",
+      },
+      target: {
+        to: "node" as const,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
+      },
+    };
+    const linkB = {
+      id: "bank-b",
+      verb: "Mentions",
+      title: "Winter light",
+      icon: "file" as const,
+      drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+      nodeRef: {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        nodeId: RIVER_IDS.winterLight,
+        title: "Winter light",
+      },
+      target: {
+        to: "node" as const,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.winterLight}`,
+      },
+    };
+    const linkC = {
+      id: "bank-c",
+      verb: "Changed",
+      title: "Dawn survey",
+      icon: "file" as const,
+      drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+      nodeRef: {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        nodeId: RIVER_IDS.dawnSurvey,
+        title: "Dawn survey",
+      },
+      target: {
+        to: "node" as const,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.dawnSurvey}`,
+      },
+    };
+    let currentPlaces: PlaceVm[] = [...placesFixture(0), makeConvPlace([linkA, linkB, linkC])];
+    const basePort = placesPort(currentPlaces, docFixture(0));
+    const livePort = {
+      ...basePort,
+      feeds: {
+        get: () => currentPlaces,
+        subscribe: (fn: () => void) => {
+          listeners.add(fn);
+          return () => {
+            listeners.delete(fn);
+          };
+        },
+      },
+    };
+    const updateLinks = (links: PlaceVm["face"]["links"]) => {
+      currentPlaces = [...placesFixture(0), makeConvPlace(links)];
+      act(() => {
+        for (const fn of listeners) fn();
+      });
+    };
+
+    await opened(fakeClient(), { ...shell, places: livePort });
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    await screen.findByTestId("vanish-drawn-face");
+
+    // Open B's relation note in [A, B, C] ("Conversation mentions Winter light").
+    const edgeButtonB = await screen.findByRole("button", {
+      name: /Conversation mentions Winter light/i,
+    });
+    fireEvent.click(edgeButtonB);
+    const dialogB = await screen.findByRole("dialog", {
+      name: /Conversation mentions Winter light/i,
+    });
+    expect(dialogB).toBeInTheDocument();
+
+    // (a) Remove A on the same stone -> [B, C]: note MUST still target B (NEVER switch to C!).
+    updateLinks([linkB, linkC]);
+    await waitFor(() => {
+      const dlg = screen.getByRole("dialog", { name: /Conversation mentions Winter light/i });
+      expect(dlg).toHaveTextContent("Winter light");
+      expect(dlg).not.toHaveTextContent("Dawn survey");
+    });
+
+    // (b) Reorder [B, C] -> [C, B]: note MUST still target B (NEVER switch to C!).
+    updateLinks([linkC, linkB]);
+    await waitFor(() => {
+      const dlg = screen.getByRole("dialog", { name: /Conversation mentions Winter light/i });
+      expect(dlg).toHaveTextContent("Winter light");
+      expect(dlg).not.toHaveTextContent("Dawn survey");
+    });
+
+    // (c) Remove B -> [C]: note MUST close cleanly with focus on a surviving control (NOT document.body!).
+    updateLinks([linkC]);
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: /Conversation mentions Winter light/i }),
+      ).toBeNull(),
+    );
+    expect(document.activeElement).not.toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement?.isConnected).toBe(true);
+    expect(document.activeElement?.matches("[data-focus-home]")).toBe(true);
+
+    // Re-adding B on a subsequent same-stone refresh MUST NOT make the closed note reappear!
+    updateLinks([linkC, linkB]);
+    await Promise.resolve();
+    expect(
+      screen.queryByRole("dialog", { name: /Conversation mentions Winter light/i }),
+    ).toBeNull();
+
+    // Alt+A IMMEDIATELY works on the remaining eligible bank neighbour C!
+    const stayBtn = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-c"]',
+    ) as HTMLElement;
+    act(() => stayBtn.focus());
+    const altA = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    stayBtn.dispatchEvent(altA);
+    expect(altA.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Dawn survey",
+          link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.dawnSurvey}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
+    );
+  });
+
+  it("installs zero companion listeners, subscriptions, loaders, or queries under phone, tablet, or detached shells including across ordinary file leaves", async () => {
+    await OPEN_FILE.load();
+    // Keeperbook's door listens to the account from its load on: it is here before anything is
+    // counted. The shell's corner reads the account for itself, whenever it has come: it stays away.
+    await import("@/lib/keeperbook/session/open-page");
+    const loadSpy = vi.spyOn(ASK_HANDOFF, "load");
+    const subHandoffSpy = vi.spyOn(ASK_HANDOFF, "subscribe");
+    const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    const addListenerSpy = vi.spyOn(window, "addEventListener");
+    const docAddListenerSpy = vi.spyOn(document, "addEventListener");
+    const accountsSubSpy = vi.spyOn(accountsStore, "subscribe");
+    const accountSubSpy = vi.spyOn(accountStore, "subscribe");
+    const registrySubSpy = vi.spyOn(shellRegistryStore, "subscribe");
+    const companionSubSpy = vi.spyOn(companionStore, "subscribe");
+    let storeSubCount = 0;
+    const origCreateFrameStore = frameStoreMod.createFrameStore;
+    const createStoreSpy = vi.spyOn(frameStoreMod, "createFrameStore").mockImplementation((on) => {
+      const store = origCreateFrameStore(on);
+      const origSub = store.subscribe;
+      return {
+        ...store,
+        subscribe(changed) {
+          storeSubCount += 1;
+          return origSub(changed);
+        },
+      };
+    });
+    const ipcCommands: string[] = [];
+    mockIPC((command) => {
+      ipcCommands.push(command);
+      return Promise.resolve(null);
+    });
+    try {
+      // Measure baseline shellRegistryStore subscriptions of a bare River view (e.g. SearchBar commands).
+      registrySubSpy.mockClear();
+      const bareClient = fakeClient();
+      const bareView = render(<RiverView shell={{ LeafViewer: () => null, places: undefined }} />);
+      await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+      const bareRegistrySubs = registrySubSpy.mock.calls.length;
+      bareView.unmount();
+      void bareClient;
+
+      for (const [label, shell, detached] of [
+        ["phone", phoneJourneyShell, false],
+        ["tablet", tabletJourneyShell, false],
+        ["detached", detachedJourneyShell, true],
+      ] as const) {
+        addListenerSpy.mockClear();
+        docAddListenerSpy.mockClear();
+        subHandoffSpy.mockClear();
+        accountsSubSpy.mockClear();
+        accountSubSpy.mockClear();
+        registrySubSpy.mockClear();
+        companionSubSpy.mockClear();
+        ipcCommands.length = 0;
+        storeSubCount = 0;
+
+        let resolveLeave: ((may: boolean) => void) | null = null;
+        function OrdinaryLeaveViewer({ frame }: LeafViewerProps) {
+          useEffect(() => {
+            frame?.say({
+              title: { text: "Harbor walk" },
+              canLeave: () =>
+                new Promise<boolean>((resolve) => {
+                  resolveLeave = resolve;
+                }),
+            });
+          }, [frame]);
+          return <div data-testid="ordinary-leave-viewer">Viewer</div>;
+        }
+
+        const fake = fakeClient();
+        const calledOps: string[] = [];
+        const wrappedClient = {
+          call: async (op: string, input: unknown) => {
+            calledOps.push(op);
+            if (op === "app.domains") return { domains: [RIVER_DOMAIN] };
+            if (op === "graph.find") return findNodes(input as GraphFindInput);
+            if (op === "graph.river") return fake.frame(input as GraphRiverInput);
+            if (op === "graph.view_node") return riverViewNode(input as ViewNode);
+            throw {
+              code: "NOT_FOUND",
+              reason: "unknown_operation",
+              message: "no",
+              retryable: false,
+            };
+          },
+          watch: () => ({ started: Promise.resolve(), stop() {} }),
+          describe: () => Promise.reject(new Error("unused")),
+        };
+        resetCoreClientForTest(wrappedClient as unknown as CoreClient);
+        const view = render(
+          <RiverView
+            shell={{
+              ...shell,
+              LeafViewer: OrdinaryLeaveViewer,
+              places: undefined,
+              Corner: undefined,
+            }}
+            detached={detached}
+          />,
+        );
+        await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+
+        expect(shell.conversation?.ask, `${label} ask`).toBeUndefined();
+        expect(shell.conversation?.aboutSection, `${label} aboutSection`).toBeUndefined();
+        expect(shell.conversation?.openAboutRow, `${label} openAboutRow`).toBeUndefined();
+        expect(loadSpy, `${label} must never load ASK_HANDOFF`).not.toHaveBeenCalled();
+        expect(
+          subHandoffSpy,
+          `${label} must never subscribe to ASK_HANDOFF`,
+        ).not.toHaveBeenCalled();
+        expect(
+          addListenerSpy.mock.calls.filter(([type]) => type === "keeper:drives-changed"),
+          `${label} must not attach keeper:drives-changed`,
+        ).toEqual([]);
+        expect(accountsSubSpy, `${label} accountsStore`).not.toHaveBeenCalled();
+        expect(accountSubSpy, `${label} accountStore`).not.toHaveBeenCalled();
+        expect(
+          registrySubSpy.mock.calls.length,
+          `${label} adds zero companion shellRegistryStore subscriptions`,
+        ).toBeLessThanOrEqual(bareRegistrySubs);
+        expect(companionSubSpy, `${label} companionStore`).not.toHaveBeenCalled();
+        expect(calledOps).not.toContain("companion.about_node");
+        expect(ipcCommands.filter((c) => c.startsWith("companion"))).toEqual([]);
+
+        // Exercise an ACTUAL ordinary file leave on detached and phone surfaces!
+        if (label === "detached" || label === "phone") {
+          await travel(RIVER_IDS.notes);
+          await travel(RIVER_IDS.journal);
+          await travel(RIVER_IDS.y2026);
+          const walkRow = await waitFor(() => {
+            const el = document.querySelector<HTMLElement>(`[data-row="${RIVER_IDS.harborWalk}"]`);
+            if (el === null) throw new Error("missing walk row");
+            return el;
+          });
+          fireEvent.doubleClick(walkRow);
+          await screen.findByTestId("ordinary-leave-viewer");
+
+          // Snapshot baseline BEFORE starting the ordinary leave.
+          const subsBeforeLeave = storeSubCount;
+          docAddListenerSpy.mockClear();
+          subHandoffSpy.mockClear();
+
+          // Start ordinary leave via the file bar's Back button (leaves pending while canLeave awaits).
+          const fileBox = document.querySelector<HTMLElement>("[data-file-box]") as HTMLElement;
+          fireEvent.click(within(fileBox).getByRole("button", { name: /Back/i }));
+          await waitFor(() => expect(resolveLeave).not.toBeNull());
+
+          // DURING ordinary leave: ZERO document capture focusin listeners, ZERO ASK_HANDOFF subscribers,
+          // and ZERO extra frame-store subscriptions!
+          const captureFocusAddsDuring = docAddListenerSpy.mock.calls.filter(
+            ([type, , opts]) =>
+              type === "focusin" &&
+              (opts === true ||
+                (typeof opts === "object" && opts !== null && opts.capture === true)),
+          );
+          expect(captureFocusAddsDuring, `${label} capture focusin during leave`).toEqual([]);
+          expect(storeSubCount, `${label} store subs during leave`).toBe(subsBeforeLeave);
+          expect(subHandoffSpy, `${label} ASK_HANDOFF subs during leave`).not.toHaveBeenCalled();
+
+          // Settle the ordinary leave cleanly and re-assert!
+          await act(async () => {
+            resolveLeave?.(true);
+            resolveLeave = null;
+            await Promise.resolve();
+            await Promise.resolve();
+          });
+          await waitFor(() => expect(screen.queryByTestId("ordinary-leave-viewer")).toBeNull());
+          const captureFocusAddsAfter = docAddListenerSpy.mock.calls.filter(
+            ([type, , opts]) =>
+              type === "focusin" &&
+              (opts === true ||
+                (typeof opts === "object" && opts !== null && opts.capture === true)),
+          );
+          expect(captureFocusAddsAfter, `${label} capture focusin after leave`).toEqual([]);
+          expect(storeSubCount, `${label} store subs after leave`).toBe(subsBeforeLeave);
+          expect(subHandoffSpy, `${label} ASK_HANDOFF subs after leave`).not.toHaveBeenCalled();
+        }
+
+        if (detached) {
+          expect(typeof shell.conversation?.openInT3).toBe("function");
+          expect(typeof shell.conversation?.localEnvironment).toBe("function");
+          expect(typeof shell.conversation?.canChat).toBe("function");
+          expect(typeof shell.conversation?.chat).toBe("function");
+        }
+        view.unmount();
+      }
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+      subHandoffSpy.mockRestore();
+      addListenerSpy.mockRestore();
+      docAddListenerSpy.mockRestore();
+      accountsSubSpy.mockRestore();
+      accountSubSpy.mockRestore();
+      registrySubSpy.mockRestore();
+      companionSubSpy.mockRestore();
+      createStoreSpy.mockRestore();
+      clearMocks();
+    }
   });
 });
