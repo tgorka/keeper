@@ -11,6 +11,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::saved::{KeptWhy, SavedPanel};
+
 /// `a2ui.surface_upsert`'s input: create the surface, or replace its
 /// definition.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,4 +232,284 @@ pub struct ActionEmitInput {
 pub struct ActionEmitOutput {
     pub action_id: String,
     pub at_ms: u64,
+}
+
+/// `a2ui.state_export`'s input.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateExportInput {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_token: Option<String>,
+    /// The tags the file gets, the person's alone to say: at most
+    /// `a2uiKeptFileMaxTags`, each a tag as the drives have it. They are written in
+    /// their canonical text, each once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+}
+
+impl From<SurfaceInput> for StateExportInput {
+    fn from(input: SurfaceInput) -> Self {
+        Self {
+            surface_id: input.surface_id,
+            owner_token: input.owner_token,
+            tags: None,
+        }
+    }
+}
+
+/// `a2ui.state_export`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateExportOutput {
+    pub surface_id: String,
+    pub revision: u64,
+    /// The whole text of one `*.panel.json` file.
+    pub text: String,
+}
+
+/// `a2ui.state_check`'s input: one of the two.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateCheckInput {
+    /// The text of a `*.panel.json` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// A state keeper kept by itself, as `a2ui.kept_list` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_id: Option<String>,
+}
+
+/// `a2ui.state_check`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct StateCheckOutput {
+    /// `a2ui.surface_restore` would draw it.
+    pub drawable: bool,
+    /// Why not: the reason it would be refused with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The file is not as keeper wrote it. It may be drawn all the same.
+    pub changed: bool,
+    /// What is in it, wherever that could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedPanel>,
+    /// Of a kept state that was damaged when it was kept: what of it can still
+    /// be read, and what cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<SavedParts>,
+    /// How each panel of its `panel_id` that is shown now differs from it.
+    pub now: Vec<PanelNow>,
+    /// The surfaces of its `panel_id` it can be put in the place of, a dismissed
+    /// one that still has its row among them.
+    pub here: Vec<String>,
+}
+
+/// The parts of a kept state something of is lost.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SavedParts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub components: Option<Vec<Map<String, Value>>>,
+    /// `/state`, as far as it can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Map<String, Value>>,
+    pub lost: Vec<SavedPart>,
+}
+
+/// A part of a kept state that cannot be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SavedPart {
+    Title,
+    /// Its catalog and components.
+    Definition,
+    /// The whole `/state`.
+    State,
+    /// The last changes of `/state`; what was there before them is read.
+    LastChanges,
+}
+
+/// A panel as it is now, beside a saved state of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PanelNow {
+    pub surface_id: String,
+    /// It is a restored copy.
+    pub restored: bool,
+    pub title_differs: bool,
+    /// Its catalog or its components are others.
+    pub drawing_differs: bool,
+    /// How many values under `/state` differ.
+    pub values_differ: u64,
+    /// The first of them, in the order of their paths.
+    pub values: Vec<ValueDifference>,
+}
+
+/// One value that differs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ValueDifference {
+    /// An RFC 6901 pointer under `/state`.
+    pub path: String,
+    pub change: ValueChange,
+}
+
+/// What became of a saved value since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ValueChange {
+    /// It was not there when the state was saved.
+    Added,
+    /// It is there no more.
+    Removed,
+    /// It is another one.
+    Changed,
+}
+
+/// `a2ui.surface_restore`'s input: `text` or `kept_id`, and perhaps `here`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceRestoreInput {
+    /// The text of a `*.panel.json` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// A state keeper kept by itself, as `a2ui.kept_list` names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_id: Option<String>,
+    /// The surface whose place it takes, of the same `panel_id`. Without it a
+    /// new surface is drawn beside the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub here: Option<String>,
+}
+
+/// `a2ui.surface_restore`'s answer. There is no owner token: no agent reaches a
+/// new surface, and one restored `here` keeps the token it had.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SurfaceRestoreOutput {
+    pub surface_id: String,
+    pub revision: u64,
+    /// The file is not as keeper wrote it.
+    pub changed: bool,
+    /// The state that stood `here` before, kept: restoring it `here` undoes this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo: Option<String>,
+}
+
+/// `a2ui.kept_list`'s input.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KeptListInput {
+    /// One panel's alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_id: Option<String>,
+}
+
+/// `a2ui.kept_list`'s answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KeptListOutput {
+    /// Newest first.
+    pub kept: Vec<KeptPanel>,
+    /// Panels of this device that can neither be drawn nor kept, by their ids.
+    /// Each stays where it lies, and its id with it, until it can be kept or the
+    /// person removes it.
+    pub left: Vec<LeftPanel>,
+}
+
+/// A stored panel keeper can neither draw nor keep.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LeftPanel {
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The bytes of its texts and its state.
+    pub bytes: u64,
+    pub why: LeftWhy,
+}
+
+/// Why a panel that cannot be drawn was not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum LeftWhy {
+    /// It is larger than all kept states may be together.
+    TooLarge,
+    /// The store took nothing when keeper started: a full disk, say. The next
+    /// start tries again.
+    NotWritten,
+}
+
+/// A state keeper kept by itself, on this device alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KeptPanel {
+    pub kept_id: String,
+    pub panel_id: String,
+    /// The surface it was.
+    pub surface_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub why: KeptWhy,
+    /// When it was kept, in ms since the epoch.
+    pub kept_at_ms: u64,
+    pub bytes: u64,
+    /// It was kept as it lay in the store, not as JSON. `a2ui.state_check` says
+    /// whether it can be drawn.
+    pub raw: bool,
+    /// The surfaces of its `panel_id` it can be put in the place of, a dismissed
+    /// one that still has its row among them.
+    pub here: Vec<String>,
+}
+
+/// `a2ui.kept_remove`'s input: one of the three.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KeptRemoveInput {
+    /// One kept state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_id: Option<String>,
+    /// Every kept state of one panel, in one act.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_id: Option<String>,
+    /// A panel `a2ui.kept_list` names under `left`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_id: Option<String>,
+}
+
+/// `a2ui.kept_remove`'s answer: what was named is gone, and nothing brings it back.
+/// A panel that is still there may hold the same values in its history.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "catalogue", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct KeptRemoveOutput {
+    /// How many there were.
+    pub removed: u64,
+    /// True when the removed bytes could not be rewritten off the disk yet
+    /// because another reader held the database open; the rewrite stays owed
+    /// and runs once readers release it. Omitted once disk erasure finishes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erasure_pending: bool,
 }

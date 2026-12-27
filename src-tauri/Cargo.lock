@@ -4331,6 +4331,7 @@ dependencies = [
  "hex",
  "jsonschema",
  "keeper-a2ui-api",
+ "keeper-graph-protocol",
  "keeper-ports",
  "keeper-runtime",
  "keeper-runtime-api",
