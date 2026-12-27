@@ -1,0 +1,595 @@
+//! Story S2: opt-in `settings_owner` pull & `settings_devices` binding plus
+//! live in-process account settings preview over already-open `StateStore` and
+//! `Replica` handles (`window.call` only — never exposed on `wire.sock`).
+//!
+//! **Hard invariant:** ZERO `settings_values` rows are applied to `wire/state.db`
+//! or `keeper.db` in S2, `keeperd` NEVER opens `keeper.db`, and
+//! [`preview_live`] NEVER copies files, NEVER calls `preview::inspect_*_readonly`,
+//! NEVER subscribes units, and NEVER creates `settings-device-id`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use keeper_accounts_api::DomainKind;
+use keeper_core::org_account::settings_sync::{self, Catalog, ProviderRef};
+use keeper_daemon_api::DaemonMode;
+use keeper_files_api::roles::FilesRef;
+use keeper_hq_client::default_agent::KEEPER_VERSION;
+use keeper_hq_client::Hq;
+use keeper_settings::device::{self, ThisDevice};
+use keeper_settings::live_preview::{
+    inspect_open_replica, mark_unresolved_remote_with_catalog, translate_local_with_catalog,
+    AccountSettingsPreviewAnswer, OptInAnswer, OptInBindStatus,
+};
+use keeper_settings::policy::{
+    compute_store_divergences, diff_snapshot, AccountState, FirstSyncPolicy, LocalSnapshot,
+    RedactionMode, ReplicaSnapshot,
+};
+use keeper_settings::{identity, moved, Translate};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use crate::state::{locked_sentence, may_work_now, StateStore};
+
+/// Arguments to `window.call("account_settings_preview_opt_in")`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptInAsk {
+    pub enabled: bool,
+    /// Optional 64-hex-character SHA-256 machine fingerprint from the window's
+    /// signed-in account so reinstall adoption matches `settings_devices.machine`.
+    #[serde(default)]
+    pub machine: Option<String>,
+}
+
+/// Non-secret model provider reference sent by the window so `keeperd` can
+/// check remote catalog resolution using `keeper-core`'s exact rules.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveCatalogProvider {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+}
+
+/// Non-secret catalog summary from the window (`keeper.db` providers + held
+/// drive references + account trusted origins; zero secrets).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveCatalogInputs {
+    #[serde(default)]
+    pub providers: Vec<LiveCatalogProvider>,
+    #[serde(default)]
+    pub files_drives: Option<Vec<String>>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub trusted_origins: Vec<String>,
+    #[serde(default)]
+    pub forge_origins: Vec<(String, String)>,
+}
+
+impl LiveCatalogInputs {
+    fn to_catalog(&self) -> Catalog {
+        let providers = self
+            .providers
+            .iter()
+            .map(|p| (p.id.clone(), ProviderRef::new(&p.kind, &p.base_url)))
+            .collect();
+        let files_drives = self.files_drives.as_ref().map(|refs| {
+            refs.iter()
+                .filter_map(|raw| FilesRef::parse(raw))
+                .collect::<Vec<_>>()
+        });
+        Catalog {
+            drives: Vec::new(),
+            drives_known: true,
+            providers,
+            account_id: self.account_id.clone(),
+            trusted_origins: self.trusted_origins.clone(),
+            forge_origins: self.forge_origins.clone(),
+            files_drives,
+        }
+    }
+}
+
+/// Window-collected local inputs from its already-open `keeper.db`, live
+/// `keeper_core::config::overrides()`, and live `RecordCatalog`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveLocalInputs {
+    #[serde(default)]
+    pub keeper_settings: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pending_changed: BTreeSet<String>,
+    #[serde(default)]
+    pub synced_base: BTreeMap<String, String>,
+    #[serde(default)]
+    pub file_layer_pins: BTreeMap<String, String>,
+    #[serde(default)]
+    pub file_layers_inspected: bool,
+    #[serde(default)]
+    pub catalog_translated: bool,
+    #[serde(default)]
+    pub untranslated_local_keys: BTreeSet<String>,
+    #[serde(default)]
+    pub catalog: Option<LiveCatalogInputs>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub moved: bool,
+    #[serde(default)]
+    pub restored: bool,
+}
+
+/// Arguments to `window.call("account_settings_preview")`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountSettingsPreviewAsk {
+    #[serde(default)]
+    pub local: LiveLocalInputs,
+    #[serde(default)]
+    pub policy: FirstSyncPolicy,
+    #[serde(default)]
+    pub redaction: RedactionMode,
+}
+
+/// Validates and normalizes an optional 64-char hex machine fingerprint.
+pub fn validate_machine_fingerprint(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("machine fingerprint must be 64 hexadecimal characters".to_owned());
+    }
+    Ok(Some(trimmed.to_ascii_lowercase()))
+}
+
+/// Reads `settings-device-id` strictly read-only without following symlinks
+/// (never creating `settings-device-id` on disk).
+fn read_device_id_nofollow(data_dir: &Path) -> Result<Option<String>, String> {
+    let path = data_dir.join(identity::IDENTITY_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(format!(
+                "{}: device identity file is a symbolic link or not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    keeper_paths::identity::read_device_id(data_dir).map_err(|error| error.to_string())
+}
+
+/// Collects held `keeper-files` drive references across all open domains on
+/// `hq` strictly read-only, filling `Catalog::files_drives` in daemon mode
+/// where the window has no in-process `Hq`.
+fn held_files_references(hq: &Hq) -> Option<Vec<FilesRef>> {
+    let names: Vec<String> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let mut out = Vec::new();
+    for domain in names {
+        let Ok(files) = crate::ports::open_files_here(hq, &domain) else {
+            return None;
+        };
+        let Ok(held) = files.held_drives() else {
+            return None;
+        };
+        out.extend(held.into_iter().map(|row| row.reference));
+    }
+    Some(out)
+}
+
+/// Finds this account's personal domain name from `hq`'s latest discovery.
+fn personal_domain(hq: &Hq) -> Option<String> {
+    hq.domains()
+        .borrow()
+        .domains
+        .iter()
+        .find(|entry| entry.kind == DomainKind::Personal)
+        .map(|entry| entry.name.clone())
+}
+
+/// Runs one opt-in subscribe + `settings_devices` bind attempt over `hq` and
+/// `store` (writes ZERO `settings_values` rows and NEVER opens `keeper.db`).
+///
+/// Fails closed if [`may_work_now`] is `false`. Does nothing if not opted in.
+pub fn try_opt_in_bind(
+    hq: &Hq,
+    store: &StateStore,
+    data_dir: &Path,
+    now_ms: i64,
+    nudge_sync: bool,
+) -> Result<OptInBindStatus, String> {
+    if !may_work_now(data_dir) {
+        return Err(locked_sentence().to_owned());
+    }
+    if !store.account_settings_preview_opted_in() {
+        return Ok(OptInBindStatus::NotOptedIn);
+    }
+    let Some(domain) = personal_domain(hq) else {
+        return Ok(OptInBindStatus::WaitingForPersonalDomain);
+    };
+    let Some(link) = hq.domain_link(&domain) else {
+        return Ok(OptInBindStatus::WaitingForPersonalDomain);
+    };
+    let source = link.source;
+    let install_id = identity::device_id(data_dir).map_err(|error| error.to_string())?;
+    let existing_machine = device::devices(source.replica.as_ref(), &source.actor)
+        .ok()
+        .and_then(|rows| {
+            rows.into_iter()
+                .find(|row| row.client_id == source.client)
+                .and_then(|row| row.machine)
+        });
+    let machine = store
+        .account_settings_preview_machine()
+        .or(existing_machine);
+    let host_name = crate::daemon_hq::device_hosts(data_dir).name;
+    let name = if host_name.trim().is_empty() {
+        "keeper".to_owned()
+    } else {
+        host_name
+    };
+    let this = ThisDevice {
+        device_id: install_id,
+        name,
+        class: "desktop".to_owned(),
+        platform: std::env::consts::OS.to_owned(),
+        version: KEEPER_VERSION.to_owned(),
+        machine,
+    };
+
+    match moved::link(source.clone(), &this, now_ms).map_err(|error| error.to_string())? {
+        None => {
+            if nudge_sync {
+                source.replica.sync_now();
+            }
+            Ok(OptInBindStatus::WaitingForGrant { domain })
+        }
+        Some((_, bound)) => {
+            if let Err(error) = store.set_account_settings_bound_device_id(&bound.device_id) {
+                tracing::warn!(
+                    target: "keeper::daemon",
+                    %error,
+                    "settings preview: bound device id could not be cached in wire/state.db"
+                );
+            }
+            Ok(OptInBindStatus::Bound {
+                domain,
+                device_id: bound.device_id,
+                client_id: source.client,
+                adopted_from: bound.adopted_from,
+                created: bound.created,
+            })
+        }
+    }
+}
+
+/// Handles `window.call("account_settings_preview_opt_in")`: persists opt-in in
+/// `wire/state.db` and, if enabled, immediately runs one opt-in subscribe/bind
+/// step (never applying `settings_values`).
+pub fn set_opt_in(
+    hq: &Hq,
+    store: &StateStore,
+    data_dir: &Path,
+    ask: OptInAsk,
+    now_ms: i64,
+) -> Result<OptInAnswer, String> {
+    if !may_work_now(data_dir) {
+        return Err(locked_sentence().to_owned());
+    }
+    let machine = validate_machine_fingerprint(ask.machine.as_deref())?;
+    store
+        .set_account_settings_preview_opt_in(ask.enabled, machine.as_deref())
+        .map_err(|error| error.to_string())?;
+    if !ask.enabled {
+        return Ok(OptInAnswer {
+            opted_in: false,
+            bound_device_id: store.account_settings_bound_device_id(),
+            status: OptInBindStatus::NotOptedIn,
+        });
+    }
+    let status = try_opt_in_bind(hq, store, data_dir, now_ms, true)?;
+    let bound_device_id = match &status {
+        OptInBindStatus::Bound { device_id, .. } => Some(device_id.clone()),
+        _ => store.account_settings_bound_device_id(),
+    };
+    Ok(OptInAnswer {
+        opted_in: true,
+        bound_device_id,
+        status,
+    })
+}
+
+/// Handles `window.call("account_settings_preview")`: reads strictly from
+/// already-open `store` (`wire/state.db`) and `hq` (`Replica`) handles with
+/// ZERO file copies, ZERO mutations, ZERO `keeper.db` opens, and ZERO
+/// `settings_values` applications.
+pub fn preview_live(
+    hq: &Hq,
+    store: &StateStore,
+    data_dir: &Path,
+    ask: AccountSettingsPreviewAsk,
+) -> Result<AccountSettingsPreviewAnswer, String> {
+    if !may_work_now(data_dir) {
+        return Err(locked_sentence().to_owned());
+    }
+
+    let opted_in = store.account_settings_preview_opted_in();
+    let cached_bound_id = store.account_settings_bound_device_id();
+
+    let daemon_agents_migrated = store.migrated_agents().map_err(|error| error.to_string())?
+        || store.daemon_mode() == DaemonMode::Daemon;
+    let mut daemon_settings = BTreeMap::new();
+    for (key, value) in store.agent_settings() {
+        if let Some(value) = value {
+            daemon_settings.insert(key.to_owned(), value);
+        }
+    }
+    if let Some(mode) = store
+        .get("daemon.mode")
+        .map_err(|error| error.to_string())?
+    {
+        daemon_settings.insert("daemon.mode".to_owned(), mode);
+    }
+
+    let mut file_layer_pins = ask.local.file_layer_pins;
+    if ask.local.file_layers_inspected {
+        // Fill in any daemon-known file/drive layer overrides not already
+        // shadowed by a higher tier reported by the window.
+        for (key, source) in keeper_core::config::overrides() {
+            file_layer_pins
+                .entry(key)
+                .or_insert_with(|| source.tier.label().to_owned());
+        }
+    }
+
+    let (client_id, replica_snapshot) = match personal_domain(hq).and_then(|d| hq.domain_link(&d)) {
+        Some(link) => {
+            let client_id = Some(link.source.client.clone());
+            let snap = inspect_open_replica(&link.source).map_err(|error| error.to_string())?;
+            (client_id, snap)
+        }
+        None => (
+            None,
+            ReplicaSnapshot {
+                account_state: AccountState::UnknownNotSynced(
+                    "no personal domain is open on this device yet".to_owned(),
+                ),
+                records: Vec::new(),
+                bound_devices: BTreeMap::new(),
+            },
+        ),
+    };
+
+    // Resolve device_id strictly read-only without following symlinks (NEVER
+    // call `identity::device_id`, which creates `settings-device-id` on disk!).
+    // Prefer the live synced replica's binding for this client, then the
+    // read-only identity file, before any cached value so adopted/removed rows
+    // are reported accurately.
+    let read_only_file_id = read_device_id_nofollow(data_dir)?;
+    let bound_for_client = client_id.as_deref().and_then(|cid| {
+        replica_snapshot
+            .bound_devices
+            .iter()
+            .find_map(|(did, row_cid)| (row_cid == cid).then(|| did.clone()))
+    });
+    let device_id = ask
+        .local
+        .device_id
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| bound_for_client.clone())
+        .or(read_only_file_id)
+        .or_else(|| cached_bound_id.clone());
+
+    let store_divergences = compute_store_divergences(&ask.local.keeper_settings, &daemon_settings);
+
+    let mut local = LocalSnapshot {
+        keeper_settings: ask.local.keeper_settings,
+        daemon_settings,
+        daemon_agents_migrated,
+        pending_changed: ask.local.pending_changed,
+        synced_base: ask.local.synced_base,
+        file_layer_pins,
+        file_layers_inspected: ask.local.file_layers_inspected,
+        catalog_translated: ask.local.catalog_translated,
+        untranslated_local_keys: ask.local.untranslated_local_keys,
+        untranslated_remote_keys: BTreeSet::new(),
+        device_id,
+        client_id,
+        moved: ask.local.moved,
+        restored: ask.local.restored,
+        store_divergences,
+    };
+
+    if let Some(catalog_inputs) = ask.local.catalog {
+        let mut catalog = catalog_inputs.to_catalog();
+        if catalog.files_drives.is_none() {
+            catalog.files_drives = held_files_references(hq);
+        }
+        let adapter = CoreCatalogTranslate(&catalog);
+        if !local.catalog_translated {
+            translate_local_with_catalog(&mut local, &adapter);
+        }
+        mark_unresolved_remote_with_catalog(&mut local, &replica_snapshot, &adapter);
+    }
+
+    let report = diff_snapshot(&local, &replica_snapshot, ask.policy, ask.redaction);
+    let table = report.render_table(false);
+    let bound_device_id = if matches!(replica_snapshot.account_state, AccountState::Synced) {
+        bound_for_client
+    } else {
+        cached_bound_id
+    };
+
+    Ok(AccountSettingsPreviewAnswer {
+        opted_in,
+        bound_device_id,
+        report,
+        table,
+    })
+}
+
+/// Background follower spawned by `keeperd` when `Hq` is present: watches
+/// domain changes, replica changes, and `wire/state.db` opt-in flips. Only
+/// subscribes `settings_owner` and binds `settings_devices` while explicitly
+/// opted in AND [`may_work_now`] is `true`. Applies ZERO `settings_values`.
+pub async fn follow_opt_in(
+    hq: Arc<Hq>,
+    store: Arc<StateStore>,
+    data_dir: PathBuf,
+    mut quit: watch::Receiver<bool>,
+) {
+    let mut domains = hq.domains();
+    let mut hq_changes = hq.changes();
+    let mut store_changes = store.changes();
+    let mut nudged: Option<(String, String)> = None;
+    let mut bound_done: Option<(String, String)> = None;
+
+    loop {
+        domains.borrow_and_update();
+        hq_changes.borrow_and_update();
+        store_changes.borrow_and_update();
+        if *quit.borrow() {
+            return;
+        }
+
+        if !may_work_now(&data_dir) || !store.account_settings_preview_opted_in() {
+            nudged = None;
+            bound_done = None;
+        } else if let Some(domain) = personal_domain(&hq) {
+            let actor = hq
+                .domain_link(&domain)
+                .map(|link| link.source.actor.clone());
+            let key = actor.map(|a| (domain.clone(), a));
+            if key.is_some() && bound_done != key {
+                let should_nudge = nudged != key;
+                let hq_step = Arc::clone(&hq);
+                let store_step = Arc::clone(&store);
+                let dir_step = data_dir.clone();
+                let now_ms = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
+                let result = tokio::task::spawn_blocking(move || {
+                    try_opt_in_bind(&hq_step, &store_step, &dir_step, now_ms, should_nudge)
+                })
+                .await;
+                match result {
+                    Ok(Ok(OptInBindStatus::WaitingForGrant { .. })) => {
+                        nudged = key;
+                    }
+                    Ok(Ok(OptInBindStatus::Bound { .. })) => {
+                        nudged = key.clone();
+                        bound_done = key;
+                    }
+                    Ok(Ok(
+                        OptInBindStatus::NotOptedIn | OptInBindStatus::WaitingForPersonalDomain,
+                    )) => {
+                        nudged = None;
+                        bound_done = None;
+                    }
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            target: "keeper::daemon",
+                            %error,
+                            "settings preview: opt-in bind step did not finish"
+                        );
+                    }
+                    Err(join) => {
+                        tracing::warn!(
+                            target: "keeper::daemon",
+                            %join,
+                            "settings preview: opt-in bind task aborted"
+                        );
+                    }
+                }
+            }
+        } else {
+            nudged = None;
+            bound_done = None;
+        }
+
+        tokio::select! {
+            _ = quit.wait_for(|done| *done) => return,
+            changed = domains.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                bound_done = None;
+            }
+            changed = hq_changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            changed = store_changes.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                bound_done = None;
+            }
+        }
+    }
+}
+
+/// Prefix for sync drive credential source keys in the settings table.
+const SYNC_CREDENTIAL: &str = "sync.credential_source.";
+
+/// Prefix for bot provider credential source keys in the settings table.
+const BOTS_CREDENTIAL: &str = "bots.provider_credential_source.";
+
+/// [`Translate`] adapter over `keeper-core`'s [`Catalog`] used inside `keeperd`
+/// for live local/remote catalog translation (identical to the window's
+/// `account_settings::RecordCatalog`).
+struct CoreCatalogTranslate<'a>(&'a Catalog);
+
+impl Translate for CoreCatalogTranslate<'_> {
+    fn record_value(&self, key: &str, stored: &str) -> Option<String> {
+        if key.starts_with(SYNC_CREDENTIAL) || key.starts_with(BOTS_CREDENTIAL) {
+            if stored.starts_with("account") {
+                Some("account".to_owned())
+            } else if matches!(stored, "own" | "none") {
+                Some(stored.to_owned())
+            } else {
+                None
+            }
+        } else {
+            settings_sync::to_portable(key, stored, self.0)
+        }
+    }
+
+    fn stored_value(&self, key: &str, value: &str) -> Option<String> {
+        settings_sync::from_portable(key, value, self.0)
+    }
+
+    fn record_key(&self, stored_key: &str) -> Option<String> {
+        if let Some(profile_id) = stored_key.strip_prefix(SYNC_CREDENTIAL) {
+            let reference = self.0.drive_reference(profile_id)?;
+            Some(format!("{SYNC_CREDENTIAL}{reference}"))
+        } else if let Some(provider_id) = stored_key.strip_prefix(BOTS_CREDENTIAL) {
+            let reference = self
+                .0
+                .providers
+                .iter()
+                .find_map(|(id, provider)| (id == provider_id).then(|| provider.reference()))?;
+            Some(format!("{BOTS_CREDENTIAL}{reference}"))
+        } else {
+            Some(stored_key.to_owned())
+        }
+    }
+
+    fn stored_key(&self, record_key: &str) -> Option<String> {
+        settings_sync::stored_key(record_key, self.0)
+    }
+}

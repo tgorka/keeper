@@ -49,7 +49,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{arrivals, hq_refusal, refusal, DeviceDirectory, WindowHost};
+use super::{arrivals, hq_refusal, refusal, settings_preview, DeviceDirectory, WindowHost};
 use crate::drive_readers::{self, DriveAt};
 use crate::ports;
 
@@ -129,6 +129,8 @@ pub const COMMANDS: &[&str] = &[
     "recordings_in_drives",
     "arrivals_read",
     "arrivals_say",
+    "account_settings_preview",
+    "account_settings_preview_opt_in",
     "files_readonly_get",
     "files_rename",
     "files_delete_plan",
@@ -1255,6 +1257,35 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
                 let open = |domain: &str| read_here(&hq, domain);
                 arrivals::say(&hq, open, &device, &drive, transcribes, now).map_err(retry)
+            })
+            .await
+        }
+        "account_settings_preview" => {
+            let ask: settings_preview::AccountSettingsPreviewAsk = read_args(args)?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
+            blocking_with(host, move |hq| {
+                if !crate::state::may_work_now(&data_dir) {
+                    return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                settings_preview::preview_live(&hq, &store, &data_dir, ask)
+                    .map_err(|detail| refusal("settings_preview", detail, false))
+            })
+            .await
+        }
+        "account_settings_preview_opt_in" => {
+            let ask: settings_preview::OptInAsk = read_args(args)?;
+            settings_preview::validate_machine_fingerprint(ask.machine.as_deref())
+                .map_err(|detail| OpError::invalid_argument("machine", detail))?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
+            blocking_with(host, move |hq| {
+                if !crate::state::may_work_now(&data_dir) {
+                    return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
+                settings_preview::set_opt_in(&hq, &store, &data_dir, ask, now)
+                    .map_err(|detail| refusal("settings_preview_opt_in", detail, false))
             })
             .await
         }

@@ -661,3 +661,557 @@ async fn daemon_mode_does_not_push_device_b_changes_and_preview_catches_first_sy
         "protection.* value must never be echoed verbatim"
     );
 }
+
+/// Story S2 E2E test:
+/// - Default unopted daemon preview returns `UnknownNotSynced`, writes ZERO
+///   `settings_devices` rows, never subscribes `settings_owner`, never creates
+///   `settings-device-id`, and creates ZERO `.settings-preview-staging/` copies.
+/// - Explicit opt-in (`window.call("account_settings_preview_opt_in")`)
+///   subscribes `settings_owner`, binds `settings_devices` (preserving machine
+///   fingerprint), fixes `arrivals_read`, and applies ZERO `settings_values`.
+/// - Live in-process preview reads directly from already-open `StateStore` and
+///   `Replica` handles with live file-layer pins and live catalog translation,
+///   returning `AccountState::Synced` + `DeviceBindingStatus::BoundVerified`
+///   with zero local mutations.
+#[tokio::test]
+async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_values() {
+    use keeper_settings::live_preview::{
+        AccountSettingsPreviewAnswer, OptInAnswer, OptInBindStatus,
+    };
+    use keeper_settings::policy::{AccountState, DeviceBindingStatus, EMBEDDING_APPROVAL_NOTE};
+
+    let hub = Hub::checking_settings();
+    let (settings_a, replica_a) = bind_device_a(&hub);
+    settings_a
+        .write(&Device::Person, "favorites_collapsed", Some("true"), 200)
+        .expect("write favorites_collapsed");
+    settings_a
+        .write(&Device::Person, "sync.list_folded", Some("12"), 201)
+        .expect("write sync.list_folded");
+    settings_a
+        .write(&Device::Person, "agents.view_mode", Some("thinking"), 202)
+        .expect("write agents.view_mode");
+    settings_a
+        .write(&Device::Person, "telemetry.diagnostics", Some("1"), 203)
+        .expect("write telemetry.diagnostics");
+    settings_a
+        .write(
+            &Device::Person,
+            "notes.embedding_model",
+            Some(PORTABLE_EMBEDDING),
+            204,
+        )
+        .expect("write notes.embedding_model");
+    // Seed a hostile `protection.*` row directly on the Hub to prove live
+    // preview refuses it without echoing its value.
+    let mut prot = serde_json::Map::new();
+    prot.insert("id".into(), Value::String("*/protection.idle".into()));
+    prot.insert("owner_actor".into(), Value::String(ACTOR.into()));
+    prot.insert("device".into(), Value::String("*".into()));
+    prot.insert("key".into(), Value::String("protection.idle".into()));
+    prot.insert("value".into(), Value::String("TOP-SECRET-IDLE".into()));
+    prot.insert("value_blob".into(), Value::Null);
+    prot.insert("revision".into(), json!(1));
+    prot.insert("updated_by_client".into(), Value::String("desk-a.1".into()));
+    prot.insert("updated_at_ms".into(), json!(207));
+    hub.put(VALUES, prot);
+    replica_a.sync_now();
+
+    let dir_b = private_dir();
+    keeper_core::registry::set_setting(dir_b.path(), "agents.view_mode", "normal")
+        .expect("seed agents.view_mode");
+    keeper_core::registry::set_setting(dir_b.path(), "favorites_collapsed", "false")
+        .expect("seed favorites_collapsed");
+    keeper_core::registry::set_setting(dir_b.path(), "sync.list_folded", "5")
+        .expect("seed sync.list_folded");
+
+    let (headless_b, _hq_b, opened_b) =
+        start_keeperd_for_alpha(dir_b.path(), hub.clone(), &[]).await;
+    let channel_b = attach(&headless_b, report()).await;
+
+    // 1. Default (unopted) live preview MUST NOT subscribe, bind, copy files,
+    //    or mutate `keeper.db` / `wire/state.db`.
+    let keeper_db_before =
+        std::fs::read(dir_b.path().join("keeper.db")).expect("read keeper.db before");
+    let unopted_val = call(
+        &channel_b,
+        "account_settings_preview",
+        json!({
+            "policy": "account_wins_default",
+            "redaction": "strict"
+        }),
+    )
+    .await
+    .expect("unopted preview succeeds read-only");
+    let unopted: AccountSettingsPreviewAnswer =
+        serde_json::from_value(unopted_val).expect("decode unopted answer");
+    assert!(!unopted.opted_in);
+    assert!(unopted.bound_device_id.is_none());
+    assert!(matches!(
+        unopted.report.account_state,
+        AccountState::UnknownNotSynced(_)
+    ));
+    assert_eq!(unopted.report.device_binding, DeviceBindingStatus::Unknown);
+    assert!(
+        !dir_b.path().join(".settings-preview-staging").exists(),
+        "live preview must NEVER stage SQLite copies"
+    );
+    assert_eq!(
+        std::fs::read(dir_b.path().join("keeper.db")).expect("read keeper.db after"),
+        keeper_db_before,
+        "live preview in keeperd must NEVER touch keeper.db"
+    );
+    assert!(
+        hub.rows("settings_devices")
+            .iter()
+            .all(|row| row.get("client_id").and_then(Value::as_str) != Some("dev1")),
+        "unopted device must NEVER write settings_devices"
+    );
+
+    // 2. Reject invalid machine fingerprint on opt-in.
+    let bad_machine = channel_b
+        .call(
+            "window.call",
+            json!({
+                "command": "account_settings_preview_opt_in",
+                "args": {"enabled": true, "machine": "not-a-valid-hex-fingerprint"}
+            }),
+        )
+        .await
+        .expect_err("invalid machine fingerprint refused");
+    assert_eq!(
+        bad_machine.code,
+        keeper_runtime_api::ErrorCode::InvalidArgument
+    );
+
+    // 3. Explicit opt-in subscribes `settings_owner`, then after pull binds
+    //    `settings_devices` with the provided machine fingerprint while
+    //    applying ZERO `settings_values`.
+    let fp = "a".repeat(64);
+    let opt_in_val = call(
+        &channel_b,
+        "account_settings_preview_opt_in",
+        json!({"enabled": true, "machine": fp}),
+    )
+    .await
+    .expect("opt-in call succeeds");
+    let opt_in: OptInAnswer = serde_json::from_value(opt_in_val).expect("decode opt-in");
+    assert!(opt_in.opted_in);
+    assert!(matches!(
+        opt_in.status,
+        OptInBindStatus::WaitingForGrant { .. } | OptInBindStatus::Bound { .. }
+    ));
+
+    // Sync B's replica so the Hub delivers the `settings_owner` grant + rows.
+    for rep in opened_b
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        rep.sync_now();
+    }
+
+    // Complete binding (either via follower wake or direct idempotent opt-in call).
+    let bound_val = call(
+        &channel_b,
+        "account_settings_preview_opt_in",
+        json!({"enabled": true}),
+    )
+    .await
+    .expect("opt-in bind after grant");
+    let bound: OptInAnswer = serde_json::from_value(bound_val).expect("decode bound");
+    assert!(bound.opted_in);
+    let (bound_device_id, bound_client_id) = match bound.status {
+        OptInBindStatus::Bound {
+            device_id,
+            client_id,
+            ..
+        } => (device_id, client_id),
+        other => panic!("expected Bound after settings_owner pull, got {other:?}"),
+    };
+    assert_eq!(bound_client_id, "dev1");
+    assert_eq!(
+        bound.bound_device_id.as_deref(),
+        Some(bound_device_id.as_str())
+    );
+    for rep in opened_b
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        rep.sync_now();
+    }
+
+    // Verify `settings_devices` row carries `(bound_device_id, dev1, machine == Some(fp))`.
+    let dev_b_row = hub
+        .rows("settings_devices")
+        .into_iter()
+        .find(|row| row.get("device_id").and_then(Value::as_str) == Some(bound_device_id.as_str()))
+        .expect("Device B bound in settings_devices");
+    assert_eq!(
+        dev_b_row.get("client_id").and_then(Value::as_str),
+        Some("dev1")
+    );
+    assert_eq!(
+        dev_b_row.get("machine").and_then(Value::as_str),
+        Some(fp.as_str())
+    );
+
+    // Seed two `ThisDevice` catalog-translated records for Device B on the Hub
+    // (simulating prior records for this device ID) and pull them into B's
+    // replica before running the live preview.
+    for (key, val, ts) in [
+        (
+            "notes.active_vault",
+            "files:https://hq.example/alpha/notes",
+            205,
+        ),
+        (
+            "tasks.ledger_vault",
+            "files:https://hq.example/alpha/missing",
+            206,
+        ),
+    ] {
+        let mut row = serde_json::Map::new();
+        row.insert(
+            "id".into(),
+            Value::String(format!("{bound_device_id}/{key}")),
+        );
+        row.insert("owner_actor".into(), Value::String(ACTOR.into()));
+        row.insert("device".into(), Value::String(bound_device_id.clone()));
+        row.insert("key".into(), Value::String(key.into()));
+        row.insert("value".into(), Value::String(val.into()));
+        row.insert("value_blob".into(), Value::Null);
+        row.insert("revision".into(), json!(1));
+        row.insert("updated_by_client".into(), Value::String("dev1".into()));
+        row.insert("updated_at_ms".into(), json!(ts));
+        hub.put(VALUES, row);
+    }
+    for rep in opened_b
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        rep.sync_now();
+    }
+
+    // `arrivals_read` NOW succeeds because Device B has pulled `settings_owner`
+    // AND is bound in `settings_devices`!
+    let arrivals_res = call(
+        &channel_b,
+        "arrivals_read",
+        json!({
+            "device": bound_device_id,
+            "recordings": false,
+            "folders": []
+        }),
+    )
+    .await
+    .expect("arrivals_read succeeds once opted in and bound");
+    assert!(
+        arrivals_res.is_array(),
+        "arrivals_read returns drives list: {arrivals_res:?}"
+    );
+
+    // ZERO `settings_values` applied to `wire/state.db` or `keeper.db`!
+    assert_eq!(
+        headless_b
+            .store()
+            .get("agents.view_mode")
+            .expect("state.db")
+            .as_deref(),
+        Some("normal"),
+        "S2 MUST apply zero settings_values to wire/state.db"
+    );
+    let keeper_b = keeper_core::registry::stored_settings(
+        dir_b.path(),
+        &[
+            "favorites_collapsed",
+            "sync.list_folded",
+            "notes.embedding_model",
+        ],
+    )
+    .expect("read keeper.db");
+    assert_eq!(
+        keeper_b.get("favorites_collapsed").map(String::as_str),
+        Some("false")
+    );
+    assert_eq!(
+        keeper_b.get("sync.list_folded").map(String::as_str),
+        Some("5")
+    );
+    assert!(!keeper_b.contains_key("notes.embedding_model"));
+
+    // 4. Live in-process preview over open handles with live file-layer pins
+    //    and live catalog translation returns `AccountState::Synced` +
+    //    `BoundVerified`, accurately classifies every key, and mutates nothing.
+    let preview_val = call(
+        &channel_b,
+        "account_settings_preview",
+        json!({
+            "local": {
+                "keeper_settings": {
+                    "agents.view_mode": "normal",
+                    "favorites_collapsed": "false",
+                    "sync.list_folded": "5",
+                    "notes.active_vault": "files:https://hq.example/alpha/notes"
+                },
+                "file_layer_pins": {
+                    "favorites_collapsed": "user, this machine"
+                },
+                "file_layers_inspected": true,
+                "catalog_translated": true,
+                "catalog": {
+                    "providers": [],
+                    "files_drives": ["files:https://hq.example/alpha/notes"],
+                    "account_id": ACCOUNT,
+                    "trusted_origins": [],
+                    "forge_origins": []
+                },
+                "moved": false,
+                "restored": false
+            },
+            "policy": "account_wins_default",
+            "redaction": "strict"
+        }),
+    )
+    .await
+    .expect("live synced preview succeeds");
+    let preview: AccountSettingsPreviewAnswer =
+        serde_json::from_value(preview_val).expect("decode live preview");
+    assert!(preview.opted_in);
+    assert_eq!(
+        preview.bound_device_id.as_deref(),
+        Some(bound_device_id.as_str())
+    );
+    assert_eq!(preview.report.account_state, AccountState::Synced);
+    assert_eq!(
+        preview.report.device_binding,
+        DeviceBindingStatus::BoundVerified
+    );
+    assert!(preview.report.file_layers_inspected);
+    assert!(
+        !dir_b.path().join(".settings-preview-staging").exists(),
+        "live preview must NEVER copy SQLite files to staging"
+    );
+
+    let by_key: BTreeMap<_, _> = preview
+        .report
+        .entries
+        .iter()
+        .map(|e| (e.key.as_str(), e))
+        .collect();
+    assert_eq!(
+        by_key["favorites_collapsed"].shadowed_by.as_deref(),
+        Some("local file layer (user, this machine)")
+    );
+    assert_eq!(
+        by_key["notes.active_vault"].outcome,
+        DiffOutcome::Unchanged,
+        "live catalog translation matches portable active vault"
+    );
+    assert_eq!(
+        by_key["tasks.ledger_vault"].outcome,
+        DiffOutcome::RequiresApproval,
+        "live catalog detects remote drive missing on this device"
+    );
+    assert_eq!(
+        by_key["notes.embedding_model"].outcome,
+        DiffOutcome::RequiresApproval
+    );
+    assert_eq!(
+        by_key["notes.embedding_model"].reason,
+        EMBEDDING_APPROVAL_NOTE
+    );
+    assert_eq!(
+        by_key["telemetry.diagnostics"].outcome,
+        DiffOutcome::BlockedConsent
+    );
+    assert_eq!(
+        by_key["agents.view_mode"].outcome,
+        DiffOutcome::ConflictNeedsChoice
+    );
+    assert_eq!(by_key["protection.idle"].outcome, DiffOutcome::Refused);
+    assert_eq!(by_key["protection.idle"].reason, PROTECTION_REFUSAL);
+    assert!(
+        !preview.table.contains("TOP-SECRET-IDLE"),
+        "protection.* value must NEVER appear in rendered live preview"
+    );
+
+    // 5. Opt-out clears `account.settings_preview_opt_in` & machine fingerprint.
+    let off_val = call(
+        &channel_b,
+        "account_settings_preview_opt_in",
+        json!({"enabled": false}),
+    )
+    .await
+    .expect("opt-out succeeds");
+    let off: OptInAnswer = serde_json::from_value(off_val).expect("decode opt-out");
+    assert!(!off.opted_in);
+    assert_eq!(off.status, OptInBindStatus::NotOptedIn);
+    assert!(!headless_b.store().account_settings_preview_opted_in());
+    assert!(headless_b
+        .store()
+        .account_settings_preview_machine()
+        .is_none());
+
+    drop(channel_b);
+    drop(headless_b.stop().await);
+}
+
+/// Story S2 lock seam test: plain unprotected dirs always return `true`, and
+/// when `may_work_now(data_dir)` is `false` (shut/locked), BOTH
+/// `account_settings_preview` and `account_settings_preview_opt_in` fail closed
+/// with `locked_sentence()`, mutating nothing.
+#[tokio::test]
+async fn s2_lock_gate_refuses_preview_and_opt_in_fail_closed() {
+    let hub = Hub::checking_settings();
+    let dir_b = private_dir();
+    assert!(
+        crate::state::may_work_now(dir_b.path()),
+        "plain unprotected data directory must always return may_work_now == true"
+    );
+
+    let (headless_b, _hq_b, _opened_b) =
+        start_keeperd_for_alpha(dir_b.path(), hub.clone(), &[]).await;
+    let channel_b = attach(&headless_b, report()).await;
+
+    {
+        let _shut = crate::state::test_shut::shut(dir_b.path());
+        assert!(!crate::state::may_work_now(dir_b.path()));
+
+        let preview_err = call(&channel_b, "account_settings_preview", json!({}))
+            .await
+            .expect_err("locked preview must fail closed");
+        assert_eq!(preview_err["reason"], "locked");
+        assert_eq!(preview_err["detail"], crate::state::locked_sentence());
+
+        let opt_in_err = call(
+            &channel_b,
+            "account_settings_preview_opt_in",
+            json!({"enabled": true}),
+        )
+        .await
+        .expect_err("locked opt-in must fail closed");
+        assert_eq!(opt_in_err["reason"], "locked");
+        assert_eq!(opt_in_err["detail"], crate::state::locked_sentence());
+        assert!(
+            !headless_b.store().account_settings_preview_opted_in(),
+            "locked opt-in must not mutate wire/state.db"
+        );
+    }
+
+    assert!(crate::state::may_work_now(dir_b.path()));
+    call(&channel_b, "account_settings_preview", json!({}))
+        .await
+        .expect("unlocked preview succeeds again");
+
+    drop(channel_b);
+    drop(headless_b.stop().await);
+}
+
+/// Story S2 security boundary test: `wire.sock` (CLI/MCP doors) MUST NEVER
+/// expose `account_settings_preview` or `account_settings_preview_opt_in` —
+/// every attempt answers `NOT_FOUND` (`unknown_operation`), byte-identical to
+/// an unknown id.
+#[tokio::test]
+async fn s2_wire_socket_refuses_preview_and_opt_in_with_not_found() {
+    use keeper_runtime_api::{Door, ErrorCode};
+
+    let hub = Hub::checking_settings();
+    let dir_b = private_dir();
+    let (headless_b, _hq_b, _opened_b) = start_keeperd_for_alpha(dir_b.path(), hub, &[]).await;
+    let wire = headless_b.wire();
+
+    for door in [Door::Cli, Door::Mcp] {
+        for (op, input) in [
+            (
+                "window.call",
+                json!({"command": "account_settings_preview", "args": {}}),
+            ),
+            (
+                "window.call",
+                json!({"command": "account_settings_preview_opt_in", "args": {"enabled": true}}),
+            ),
+            ("account_settings_preview", json!({})),
+            ("account_settings_preview_opt_in", json!({"enabled": true})),
+        ] {
+            let err = wire
+                .call(door, "call-s2-wire-check", op, input)
+                .await
+                .expect_err("wire.sock must refuse preview and opt-in");
+            assert_eq!(
+                err.code,
+                ErrorCode::NotFound,
+                "{op} over {door:?} must return NOT_FOUND"
+            );
+            assert_eq!(err.reason, "unknown_operation");
+        }
+    }
+
+    drop(headless_b.stop().await);
+}
+
+/// Direct read-only proof for `settings_preview::preview_live` (without
+/// spawning `drive_settings::follow`): never creates `settings-device-id`,
+/// never stages SQLite copies, and refuses a symlinked `settings-device-id`
+/// fail-closed.
+#[tokio::test]
+async fn s2_preview_live_never_creates_device_id_and_refuses_symlinked_identity() {
+    let hub = Hub::checking_settings();
+    let dir = private_dir();
+    let (opener, _opened) = FaithfulHubOpener::new(hub, "dev1");
+    let hq = holding_opened(
+        (TEST_SERVER, "keeper-test"),
+        dir.path(),
+        DOMAIN,
+        |_| (),
+        Discovers::opening(ACTOR, "dev1", DOMAIN),
+        Arc::new(opener),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+    let lock = DataLock::acquire(dir.path(), "preview_live unit test").expect("lock");
+    let store = StateStore::open(&lock).expect("state store");
+
+    let id_path = dir.path().join(keeper_settings::identity::IDENTITY_FILE);
+    assert!(!id_path.exists());
+    let ans = crate::window::settings_preview::preview_live(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+    )
+    .expect("read-only preview succeeds without identity file");
+    assert!(!ans.opted_in);
+    assert!(
+        !id_path.exists(),
+        "preview_live must NEVER create settings-device-id on disk"
+    );
+    assert!(
+        !dir.path().join(".settings-preview-staging").exists(),
+        "preview_live must NEVER create a staging directory"
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = private_dir();
+        let decoy = outside.path().join("decoy-id");
+        std::fs::write(&decoy, "01DECOY0000000000000000000").expect("seed decoy");
+        std::os::unix::fs::symlink(&decoy, &id_path).expect("symlink settings-device-id");
+        let err = crate::window::settings_preview::preview_live(
+            &hq,
+            &store,
+            dir.path(),
+            crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        )
+        .expect_err("symlinked settings-device-id must be refused fail-closed");
+        assert!(
+            err.contains("symbolic link"),
+            "expected symlink refusal, got: {err}"
+        );
+        std::fs::remove_file(&id_path).expect("cleanup symlink");
+    }
+
+    hq.shutdown().await;
+}

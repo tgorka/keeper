@@ -73,6 +73,17 @@ pub const COMPANION_ENABLED: &str = keeper_companion_api::ENABLED_KEY;
 /// Whether this device shares what it uses with the person's others (D-91): kept
 /// here as `companion.enabled` is, set by the same `wire.settings_set`.
 pub const SHARE_FIGURES: &str = "device.share_figures";
+/// Explicit per-device opt-in for Story S2 (`settings_owner` pull and
+/// `settings_devices` binding without applying `settings_values`). Stored in
+/// `wire/state.db` and toggled only via window-only `window.call` (never on
+/// `wire.sock`).
+pub const ACCOUNT_SETTINGS_PREVIEW_OPT_IN: &str = "account.settings_preview_opt_in";
+/// Non-secret SHA-256 machine fingerprint handed in by the window when opting
+/// in to Story S2 binding so reinstall adoption matches `settings_devices.machine`.
+pub const ACCOUNT_SETTINGS_PREVIEW_MACHINE: &str = "account.settings_preview_machine";
+/// The bound `settings_devices.device_id` recorded by Story S2's opt-in bind
+/// (never mutated by read-only previews).
+pub const ACCOUNT_SETTINGS_BOUND_DEVICE_ID: &str = "account.settings_bound_device_id";
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// `meta`'s key that says [`AGENT_KEYS`] were copied (story E05 S2).
@@ -751,6 +762,142 @@ impl StateStore {
     #[must_use]
     pub fn web(&self) -> bool {
         self.read("wire.web").as_deref() == Some("on")
+    }
+
+    /// Whether this device explicitly opted in to Story S2 `settings_owner`
+    /// pull and `settings_devices` binding (default `false`: unopted devices
+    /// never subscribe `settings_owner` or write `settings_devices`).
+    #[must_use]
+    pub fn account_settings_preview_opted_in(&self) -> bool {
+        self.read(ACCOUNT_SETTINGS_PREVIEW_OPT_IN)
+            .is_some_and(|value| value.trim() == "1")
+    }
+
+    /// Non-secret machine fingerprint saved alongside Story S2 opt-in, if any.
+    #[must_use]
+    pub fn account_settings_preview_machine(&self) -> Option<String> {
+        self.read(ACCOUNT_SETTINGS_PREVIEW_MACHINE)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// The `settings_devices.device_id` bound under Story S2 opt-in, if any.
+    #[must_use]
+    pub fn account_settings_bound_device_id(&self) -> Option<String> {
+        self.read(ACCOUNT_SETTINGS_BOUND_DEVICE_ID)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Enable or disable Story S2 opt-in (`settings_owner` pull +
+    /// `settings_devices` binding; never applies `settings_values`).
+    pub fn set_account_settings_preview_opt_in(
+        &self,
+        enabled: bool,
+        machine: Option<&str>,
+    ) -> Result<(), StateError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
+        if enabled {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, '1') \
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [ACCOUNT_SETTINGS_PREVIEW_OPT_IN],
+            )
+            .map_err(|error| self.sqlite(error))?;
+            if let Some(fp) = machine.map(str::trim).filter(|fp| !fp.is_empty()) {
+                tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [ACCOUNT_SETTINGS_PREVIEW_MACHINE, fp],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
+        } else {
+            tx.execute(
+                "DELETE FROM settings WHERE key IN (?1, ?2)",
+                [
+                    ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
+                    ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+                ],
+            )
+            .map_err(|error| self.sqlite(error))?;
+        }
+        tx.commit().map_err(|error| self.sqlite(error))?;
+        drop(conn);
+        self.changed();
+        Ok(())
+    }
+
+    /// Record the `settings_devices.device_id` bound under Story S2 opt-in;
+    /// no-op when already stored identically so idle wakes do not loop.
+    pub fn set_account_settings_bound_device_id(&self, device_id: &str) -> Result<(), StateError> {
+        if self.account_settings_bound_device_id().as_deref() == Some(device_id) {
+            return Ok(());
+        }
+        self.set(ACCOUNT_SETTINGS_BOUND_DEVICE_ID, device_id)
+    }
+}
+
+/// Whether `data_dir` is currently open for account settings preview and sync
+/// work (Story S2 single lock seam). Delegates directly to the startup
+/// encryption state ([`keeper_keyed::is_dir_shut`]): plain unprotected devices
+/// always return `true`, and locked protected devices fail closed (`false`).
+#[must_use]
+pub fn may_work_now(data_dir: &Path) -> bool {
+    #[cfg(test)]
+    if test_shut::is_shut(data_dir) {
+        return false;
+    }
+    !keeper_keyed::is_dir_shut(data_dir)
+}
+
+/// Plain refusal sentence returned when [`may_work_now`] is `false`.
+#[must_use]
+pub fn locked_sentence() -> &'static str {
+    keeper_keyed::Why::Locked.sentence()
+}
+
+#[cfg(test)]
+pub(crate) mod test_shut {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, PoisonError};
+
+    static SHUT_DIRS: LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    fn key(dir: &Path) -> PathBuf {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(crate) struct Guard(PathBuf);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let mut map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(count) = map.get_mut(&self.0) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.0);
+                }
+            }
+        }
+    }
+
+    /// Mark `dir` shut for [`super::may_work_now`] for the lifetime of the
+    /// returned guard without mutating global `keeper_keyed` state.
+    pub(crate) fn shut(dir: &Path) -> Guard {
+        let k = key(dir);
+        let mut map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        *map.entry(k.clone()).or_insert(0) += 1;
+        Guard(k)
+    }
+
+    pub(crate) fn is_shut(dir: &Path) -> bool {
+        let k = key(dir);
+        let map = SHUT_DIRS.lock().unwrap_or_else(PoisonError::into_inner);
+        map.keys().any(|root| k.starts_with(root))
     }
 }
 

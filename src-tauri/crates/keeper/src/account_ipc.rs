@@ -3107,6 +3107,404 @@ pub fn account_offer_add_provider(state: State<'_, AppState>, key: String) -> Re
     Ok(())
 }
 
+/// Explicit per-device opt-in for Story S2 (`settings_owner` pull and
+/// `settings_devices` binding without applying `settings_values`).
+///
+/// In daemon mode this calls `keeperd`'s window-only
+/// `window.call("account_settings_preview_opt_in")` (never exposed on
+/// `wire.sock`). In embedded/mobile mode it binds `settings_devices` on the
+/// shell's own already-open personal domain replica when `enabled` is `true`,
+/// writing zero `settings_values`.
+#[tauri::command]
+pub async fn account_settings_preview_opt_in(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<keeper_settings::live_preview::OptInAnswer, IpcError> {
+    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+    if !crate::ipc::state::may_work_now(&data_dir) {
+        return Err(refusal(crate::ipc::state::locked_sentence()));
+    }
+    let machine = lock(&RUNTIME.inner)
+        .identity
+        .as_ref()
+        .and_then(|id| machine_fingerprint(&id.sub));
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return crate::relay::call_as(
+            "account_settings_preview_opt_in",
+            serde_json::json!({
+                "enabled": enabled,
+                "machine": machine,
+            }),
+        )
+        .await;
+    }
+
+    if !enabled {
+        return Ok(keeper_settings::live_preview::OptInAnswer {
+            opted_in: false,
+            bound_device_id: None,
+            status: keeper_settings::live_preview::OptInBindStatus::NotOptedIn,
+        });
+    }
+
+    let sub = lock(&RUNTIME.inner)
+        .identity
+        .as_ref()
+        .map(|id| id.sub.clone());
+    let res = tokio::task::spawn_blocking(move || {
+        if !crate::ipc::state::may_work_now(&data_dir) {
+            return Err(refusal(crate::ipc::state::locked_sentence()));
+        }
+        let Some(hq) = crate::hq_ipc::service() else {
+            return Ok(keeper_settings::live_preview::OptInAnswer {
+                opted_in: true,
+                bound_device_id: None,
+                status: keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain,
+            });
+        };
+        let domain = hq
+            .domains()
+            .borrow()
+            .domains
+            .iter()
+            .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+            .map(|entry| entry.name.clone());
+        let Some(domain) = domain else {
+            return Ok(keeper_settings::live_preview::OptInAnswer {
+                opted_in: true,
+                bound_device_id: None,
+                status: keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain,
+            });
+        };
+        let Some(link) = hq.domain_link(&domain) else {
+            return Ok(keeper_settings::live_preview::OptInAnswer {
+                opted_in: true,
+                bound_device_id: None,
+                status: keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain,
+            });
+        };
+        let install_id = keeper_settings::identity::device_id(&data_dir)
+            .map_err(|error| refusal(error.to_string()))?;
+        let label = keeper_core::config::read_host_label();
+        let system = if label == "unknown-host" {
+            String::new()
+        } else {
+            label
+        };
+        let name = device_name::read(&data_dir, &system)
+            .map(|vm| vm.name)
+            .unwrap_or_else(|_| system.clone());
+        let name = if name.trim().is_empty() {
+            "keeper".to_owned()
+        } else {
+            name
+        };
+        let existing_machine =
+            keeper_settings::device::devices(link.source.replica.as_ref(), &link.source.actor)
+                .ok()
+                .and_then(|rows| {
+                    rows.into_iter()
+                        .find(|row| row.client_id == link.source.client)
+                        .and_then(|row| row.machine)
+                });
+        let this = keeper_settings::device::ThisDevice {
+            device_id: install_id,
+            name,
+            class: device_class().as_str().to_owned(),
+            platform: std::env::consts::OS.to_owned(),
+            version: KEEPER_VERSION.to_owned(),
+            machine: machine
+                .or_else(|| sub.as_deref().and_then(machine_fingerprint))
+                .or(existing_machine),
+        };
+        match keeper_settings::moved::link(link.source.clone(), &this, now_ms())
+            .map_err(|error| refusal(error.to_string()))?
+        {
+            None => {
+                link.source.replica.sync_now();
+                Ok(keeper_settings::live_preview::OptInAnswer {
+                    opted_in: true,
+                    bound_device_id: None,
+                    status: keeper_settings::live_preview::OptInBindStatus::WaitingForGrant {
+                        domain,
+                    },
+                })
+            }
+            Some((_, bound)) => Ok(keeper_settings::live_preview::OptInAnswer {
+                opted_in: true,
+                bound_device_id: Some(bound.device_id.clone()),
+                status: keeper_settings::live_preview::OptInBindStatus::Bound {
+                    domain,
+                    device_id: bound.device_id,
+                    client_id: link.source.client,
+                    adopted_from: bound.adopted_from,
+                    created: bound.created,
+                },
+            }),
+        }
+    })
+    .await
+    .map_err(|error| refusal(format!("account settings preview opt-in failed: {error}")))?;
+    res
+}
+
+/// Live in-process account settings preview (Story S2).
+///
+/// Reads directly from already-open `keeper.db`, live
+/// `keeper_core::config::overrides()`, live `RecordCatalog`, and (in daemon
+/// mode) `keeperd`'s already-open `StateStore` and personal domain `Replica`
+/// over window-only `window.call("account_settings_preview")`, or (in
+/// embedded/mobile mode) the shell's own already-open `Replica`. Performs
+/// **zero** file copies, **zero** local mutations, and applies **zero**
+/// `settings_values`.
+#[tauri::command]
+pub async fn account_settings_preview(
+    state: State<'_, AppState>,
+    policy: Option<keeper_settings::policy::FirstSyncPolicy>,
+    redaction: Option<keeper_settings::policy::RedactionMode>,
+) -> Result<keeper_settings::live_preview::AccountSettingsPreviewAnswer, IpcError> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+    if !crate::ipc::state::may_work_now(&data_dir) {
+        return Err(refusal(crate::ipc::state::locked_sentence()));
+    }
+    let platform = Arc::clone(&state.platform);
+    let policy = policy.unwrap_or_default();
+    let redaction = redaction.unwrap_or_default();
+    let account_id = descriptor().map(|d| d.id);
+
+    // Collect window-owned local state strictly read-only on a blocking thread.
+    let (local_snapshot, catalog) = tokio::task::spawn_blocking(move || {
+        if !crate::ipc::state::may_work_now(&data_dir) {
+            return Err(refusal(crate::ipc::state::locked_sentence()));
+        }
+        let mut keeper_settings = settings_sync::stored_rows(&data_dir).map_err(to_ipc_error)?;
+        // Also capture any raw `DAEMON_AGENT_KEYS` rows held in `keeper.db`
+        // (including non-travelling `device.name` / chooser flag) without
+        // consulting layer overrides.
+        let agent_rows =
+            registry::stored_settings(&data_dir, keeper_settings::policy::DAEMON_AGENT_KEYS)
+                .map_err(to_ipc_error)?;
+        for (k, v) in agent_rows {
+            keeper_settings.entry(k).or_insert(v);
+        }
+
+        let mut moved = false;
+        let mut restored = false;
+        let mut pending_changed = BTreeSet::new();
+        let mut bound_device_id = None;
+        if let Some(id) = account_id.as_deref() {
+            let moved_key = format!("account.{id}.moved");
+            let restored_key = format!("account.{id}.restored");
+            let changed_key = keeper_settings::moved::changed_key(id);
+            let device_id_key = format!("account.{id}.device_id");
+            let markers = registry::stored_settings(
+                &data_dir,
+                &[
+                    moved_key.as_str(),
+                    restored_key.as_str(),
+                    changed_key.as_str(),
+                    device_id_key.as_str(),
+                ],
+            )
+            .map_err(to_ipc_error)?;
+            moved = markers.get(&moved_key).is_some_and(|v| v.trim() == "1");
+            restored = markers.get(&restored_key).is_some_and(|v| v.trim() == "1");
+            bound_device_id = markers
+                .get(&device_id_key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            if let Some(raw_changed) = markers.get(&changed_key) {
+                if !raw_changed.trim().is_empty() {
+                    pending_changed =
+                        serde_json::from_str::<BTreeSet<String>>(raw_changed).map_err(|error| {
+                            refusal(format!(
+                                "Local pending-changes list `{changed_key}` is malformed JSON: {error}"
+                            ))
+                        })?;
+                }
+            }
+        }
+
+        let file_layer_pins: BTreeMap<String, String> = layers::overrides()
+            .into_iter()
+            .map(|(k, source)| (k, source.tier.label().to_owned()))
+            .collect();
+
+        let catalog = match account_id.as_deref() {
+            Some(id) => account_settings::catalog(platform.as_ref(), &data_dir, id)
+                .map_err(to_ipc_error)?,
+            None => {
+                let mut c = settings_sync::Catalog::with_providers(&data_dir, Some(Vec::new()))
+                    .map_err(to_ipc_error)?;
+                c.files_drives = crate::files_drives::held_references();
+                c
+            }
+        };
+
+        let mut local = keeper_settings::policy::LocalSnapshot {
+            keeper_settings,
+            daemon_settings: BTreeMap::new(),
+            daemon_agents_migrated: false,
+            pending_changed,
+            synced_base: BTreeMap::new(),
+            file_layer_pins,
+            file_layers_inspected: true,
+            catalog_translated: false,
+            untranslated_local_keys: BTreeSet::new(),
+            untranslated_remote_keys: BTreeSet::new(),
+            device_id: bound_device_id,
+            client_id: None,
+            moved,
+            restored,
+            store_divergences: BTreeMap::new(),
+        };
+        // In daemon mode the window does not hold `Hq`, so `catalog.files_drives`
+        // is `None`; leave `catalog_translated = false` so `keeperd` fills
+        // `files_drives` from its own `Hq` and runs full local + remote catalog
+        // translation over the complete catalog. In embedded/mobile mode the
+        // window owns `Hq` directly and translates locally right here.
+        if !crate::hq_ipc::in_daemon_mode() {
+            let tr = account_settings::RecordCatalog(&catalog);
+            keeper_settings::live_preview::translate_local_with_catalog(&mut local, &tr);
+        }
+
+        Ok((local, catalog))
+    })
+    .await
+    .map_err(|error| refusal(format!("account settings preview task failed: {error}")))??;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        let catalog_inputs = keeper_daemon::window::settings_preview::LiveCatalogInputs {
+            providers: catalog
+                .providers
+                .iter()
+                .filter_map(|(id, pref)| {
+                    let raw = pref.reference();
+                    let (kind, base_url) = raw.strip_prefix("provider:")?.split_once(':')?;
+                    Some(
+                        keeper_daemon::window::settings_preview::LiveCatalogProvider {
+                            id: id.clone(),
+                            kind: kind.to_owned(),
+                            base_url: base_url.to_owned(),
+                        },
+                    )
+                })
+                .collect(),
+            files_drives: catalog
+                .files_drives
+                .as_ref()
+                .map(|drives| drives.iter().map(ToString::to_string).collect()),
+            account_id: catalog.account_id.clone(),
+            trusted_origins: catalog.trusted_origins.clone(),
+            forge_origins: catalog.forge_origins.clone(),
+        };
+        let ask = keeper_daemon::window::settings_preview::AccountSettingsPreviewAsk {
+            local: keeper_daemon::window::settings_preview::LiveLocalInputs {
+                keeper_settings: local_snapshot.keeper_settings,
+                pending_changed: local_snapshot.pending_changed,
+                synced_base: local_snapshot.synced_base,
+                file_layer_pins: local_snapshot.file_layer_pins,
+                file_layers_inspected: local_snapshot.file_layers_inspected,
+                catalog_translated: local_snapshot.catalog_translated,
+                untranslated_local_keys: local_snapshot.untranslated_local_keys,
+                catalog: Some(catalog_inputs),
+                device_id: local_snapshot.device_id,
+                moved: local_snapshot.moved,
+                restored: local_snapshot.restored,
+            },
+            policy,
+            redaction,
+        };
+        let args = serde_json::to_value(ask).map_err(|error| refusal(error.to_string()))?;
+        return crate::relay::call_as("account_settings_preview", args).await;
+    }
+
+    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
+    tokio::task::spawn_blocking(move || {
+        if !crate::ipc::state::may_work_now(&data_dir) {
+            return Err(refusal(crate::ipc::state::locked_sentence()));
+        }
+        let mut local = local_snapshot;
+        let replica_snapshot = match crate::hq_ipc::service().and_then(|hq| {
+            let domain = hq
+                .domains()
+                .borrow()
+                .domains
+                .iter()
+                .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+                .map(|entry| entry.name.clone())?;
+            hq.domain_link(&domain)
+        }) {
+            Some(link) => {
+                local.client_id = Some(link.source.client.clone());
+                keeper_settings::live_preview::inspect_open_replica(&link.source)
+                    .map_err(|error| refusal(error.to_string()))?
+            }
+            None => keeper_settings::policy::ReplicaSnapshot {
+                account_state: keeper_settings::policy::AccountState::UnknownNotSynced(
+                    "no personal domain is open on this device yet".to_owned(),
+                ),
+                records: Vec::new(),
+                bound_devices: BTreeMap::new(),
+            },
+        };
+
+        let bound_for_client = local.client_id.as_deref().and_then(|cid| {
+            replica_snapshot
+                .bound_devices
+                .iter()
+                .find_map(|(did, row_cid)| (row_cid == cid).then(|| did.clone()))
+        });
+        if local.device_id.is_none() {
+            let id_path = data_dir.join(keeper_settings::identity::IDENTITY_FILE);
+            let read_only_file_id = match std::fs::symlink_metadata(&id_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(refusal(format!("{}: {error}", id_path.display()))),
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    return Err(refusal(format!(
+                        "{}: device identity file is a symbolic link or not a regular file",
+                        id_path.display()
+                    )));
+                }
+                Ok(_) => keeper_paths::identity::read_device_id(&data_dir)
+                    .map_err(|error| refusal(error.to_string()))?,
+            };
+            local.device_id = bound_for_client.clone().or(read_only_file_id);
+        }
+
+        let tr = account_settings::RecordCatalog(&catalog);
+        keeper_settings::live_preview::mark_unresolved_remote_with_catalog(
+            &mut local,
+            &replica_snapshot,
+            &tr,
+        );
+
+        let report =
+            keeper_settings::policy::diff_snapshot(&local, &replica_snapshot, policy, redaction);
+        let table = report.render_table(false);
+        let opted_in = matches!(
+            replica_snapshot.account_state,
+            keeper_settings::policy::AccountState::Synced
+        );
+        let bound_device_id = if opted_in { bound_for_client } else { None };
+        Ok(
+            keeper_settings::live_preview::AccountSettingsPreviewAnswer {
+                opted_in,
+                bound_device_id,
+                report,
+                table,
+            },
+        )
+    })
+    .await
+    .map_err(|error| refusal(format!("account settings preview failed: {error}")))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

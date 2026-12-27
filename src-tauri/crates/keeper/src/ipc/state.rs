@@ -1750,6 +1750,20 @@ pub(crate) fn decode_header(headers: &tauri::http::HeaderMap, name: &str) -> Opt
         .filter(|s| !s.is_empty())
 }
 
+/// Whether `data_dir` is currently open for account settings preview and sync
+/// work (Story S2 single lock seam). Plain unprotected devices always return
+/// `true`; locked protected devices fail closed (`false`).
+#[must_use]
+pub(crate) fn may_work_now(data_dir: &Path) -> bool {
+    !keeper_keyed::is_dir_shut(data_dir)
+}
+
+/// Plain refusal sentence when [`may_work_now`] is `false`.
+#[must_use]
+pub(crate) fn locked_sentence() -> &'static str {
+    keeper_keyed::Why::Locked.sentence()
+}
+
 /// Current wall-clock time in milliseconds since the Unix epoch (UTC).
 ///
 /// A skewed clock is clamped (never panics), but the anomaly is surfaced via

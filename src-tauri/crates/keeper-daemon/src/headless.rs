@@ -1381,6 +1381,17 @@ impl Headless {
                     let _ = quit.wait_for(|quit| *quit).await;
                 },
             )));
+            // Story S2: opt-in `settings_owner` pull & `settings_devices` bind
+            // (zero `settings_values` application; inactive unless opted in and
+            // `state::may_work_now` is true).
+            inner_tasks.push(tokio::spawn(
+                crate::window::settings_preview::follow_opt_in(
+                    hq.hq(),
+                    Arc::clone(&store),
+                    data_dir.clone(),
+                    inner_quit.subscribe(),
+                ),
+            ));
         }
         Ok(Self {
             server,

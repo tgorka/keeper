@@ -23,6 +23,7 @@
 pub mod arrivals;
 pub mod calls;
 pub mod drives;
+pub mod settings_preview;
 pub mod show;
 pub mod streams;
 
