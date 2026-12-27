@@ -71,7 +71,7 @@ describe("useRequestedPlace", () => {
   const companion = { id: COMPANION_PLACE_ID, title: "Companion" } as PlaceVm;
 
   it("opens the requested place once it is published on the map, once per request", () => {
-    const goPlace = vi.fn();
+    const goPlace = vi.fn(async () => true);
     requestRiverPlace(COMPANION_PLACE_ID);
     const { rerender } = renderHook(
       ({ places }: { places: ReadonlyMap<string, PlaceVm> }) =>
@@ -95,7 +95,7 @@ describe("useRequestedPlace", () => {
 
   it("is answered by one map alone, and by none that comes later", () => {
     const places = new Map([[COMPANION_PLACE_ID, { id: COMPANION_PLACE_ID } as PlaceVm]]);
-    const [first, second] = [vi.fn(), vi.fn()];
+    const [first, second] = [vi.fn(async () => true), vi.fn(async () => true)];
     requestRiverPlace(COMPANION_PLACE_ID);
     const map = renderHook(() => useRequestedPlace(places, first, false));
     expect(first).toHaveBeenCalledOnce();
@@ -106,7 +106,7 @@ describe("useRequestedPlace", () => {
 
   it("waits for a map that has no frame, or is on its way back to where it was", () => {
     const places = new Map([[COMPANION_PLACE_ID, { id: COMPANION_PLACE_ID } as PlaceVm]]);
-    const go = vi.fn();
+    const go = vi.fn(async () => true);
     const landing = { current: "a visit" as string | null };
     requestRiverPlace(COMPANION_PLACE_ID);
     const { rerender } = renderHook(
@@ -121,7 +121,7 @@ describe("useRequestedPlace", () => {
   });
 
   it("is forgotten when the person leaves the river before its place came", () => {
-    const go = vi.fn();
+    const go = vi.fn(async () => true);
     primaryViewStore.setState({ view: RIVER_VIEW });
     requestRiverPlace("conversation");
     const { seq } = requestedPlaceStore.getState();
@@ -131,8 +131,32 @@ describe("useRequestedPlace", () => {
     expect(requestedPlaceStore.getState()).toEqual({ placeId: null, seq: seq + 1 });
   });
 
+  it.each([
+    [true, 0],
+    [false, 1],
+  ])("is nobody's any more when the person stayed where they were (went: %s)", async (went, more) => {
+    requestRiverPlace(COMPANION_PLACE_ID);
+    const { seq } = requestedPlaceStore.getState();
+    const places = new Map([[COMPANION_PLACE_ID, companion]]);
+    renderHook(() => useRequestedPlace(places, async () => went, false));
+    await act(async () => {});
+    expect(requestedPlaceStore.getState()).toEqual({ placeId: null, seq: seq + more });
+  });
+
+  it("leaves a request that came after the refused one", async () => {
+    let answer = (_: boolean) => {};
+    const go = vi.fn(async () => await new Promise<boolean>((done) => (answer = done)));
+    requestRiverPlace(COMPANION_PLACE_ID);
+    const places = new Map([[COMPANION_PLACE_ID, companion]]);
+    renderHook(() => useRequestedPlace(places, go, false));
+    act(() => requestRiverPlace("conversation"));
+    const asked = requestedPlaceStore.getState();
+    await act(async () => answer(false));
+    expect(requestedPlaceStore.getState()).toEqual(asked);
+  });
+
   it("is forgotten when a view of keeper's comes over the map, which stays under it", () => {
-    const go = vi.fn();
+    const go = vi.fn(async () => true);
     primaryViewStore.setState({ view: RIVER_VIEW });
     const { rerender } = renderHook(
       ({ places }: { places: ReadonlyMap<string, PlaceVm> }) =>
@@ -147,9 +171,8 @@ describe("useRequestedPlace", () => {
     rerender({ places: new Map([["conversation", here]]) });
     expect(go).not.toHaveBeenCalled();
   });
-
   it("does nothing in a detached river window", () => {
-    const goPlace = vi.fn();
+    const goPlace = vi.fn(async () => true);
     requestRiverPlace(COMPANION_PLACE_ID);
     renderHook(() => useRequestedPlace(new Map([[COMPANION_PLACE_ID, companion]]), goPlace, true));
     expect(goPlace).not.toHaveBeenCalled();

@@ -173,12 +173,12 @@ describe("App", () => {
     expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
   });
 
-  it("renders the app shell landmarks once hydrated with an account set", () => {
+  it("renders the app shell landmarks once hydrated with an account set", async () => {
     accountsStore.getState().addAccount(account);
     accountsStore.getState().markHydrated();
     render(<App />);
     expect(screen.getByRole("navigation", { name: "Views" })).toBeInTheDocument();
-    expect(screen.getByRole("main")).toBeInTheDocument();
+    expect(await screen.findByRole("main", {}, { timeout: 3_000 })).toBeInTheDocument();
     // The room-list subscribe has not delivered a batch yet, so the chat list
     // sits in its loading state.
     expect(screen.getByLabelText("Loading conversations")).toBeInTheDocument();

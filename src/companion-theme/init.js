@@ -5,12 +5,14 @@
 //
 // On that origin alone it stores keeper's theme among the person's own themes
 // in T3 Code's client storage and picks it with the appearance following the
-// system. What it wrote is kept beside it, so that a theme with keeper's id
-// that is not what keeper wrote (the person edited it, or made it) is left as
-// it is, and so is a list it cannot read. T3 Code adopts the server's default
-// theme once per change and records that under `t3code:default-theme-applied…`;
-// right after such a record keeper's theme is picked again and the client is
-// told through a `storage` event, which it reloads its theme on.
+// system: once, and once more when keeper's theme is another one than it was
+// then. In between the choice is the person's, in T3 Code's Settings. What it
+// wrote is kept beside it, so that a theme with keeper's id that is not what
+// keeper wrote (the person edited it, or made it) is left as it is, and so is
+// a list it cannot read. T3 Code adopts the server's default theme once per
+// change and records that under `t3code:default-theme-applied…`; where that took
+// the place of keeper's, keeper's is picked again right after the record and the
+// client is told through a `storage` event, which it reloads its theme on.
 //
 // It also folds T3 Code's thread list, once: the window stands beside keeper,
 // whose map has the conversations, and folded it leaves the room in which T3
@@ -27,6 +29,7 @@
   const THEMES = "t3code:themes:v1";
   const PICKED = "t3code:theme";
   const WRITTEN = "keeper:companion-theme:v1";
+  const CHOSEN = "keeper:companion-theme-chosen:v1";
   let store;
   try {
     store = window.localStorage;
@@ -81,16 +84,36 @@
       write(PICKED, theme.id);
       write("t3code:theme-appearance-mode", "system");
       removeItem.call(store, "t3code:theme-halves:v1");
+      write(CHOSEN, text(theme));
     } catch {
       // The page keeps its own theme.
     }
   };
-  pick();
+  // Whether keeper's theme is the one in use, as of the last thing the client did.
+  let keepers = false;
+  const look = () => {
+    try {
+      keepers = read(PICKED) === theme.id;
+    } catch {
+      keepers = false;
+    }
+  };
+  try {
+    if (read(CHOSEN) !== text(theme)) pick();
+  } catch {
+    // Nor can it be picked.
+  }
+  look();
   Storage.prototype.setItem = function (...args) {
     setItem.apply(this, args);
-    if (this !== store || !String(args[0]).startsWith("t3code:default-theme-applied")) return;
+    if (this !== store) return;
+    // The client writes the theme and its record in one go: what stood before both counts.
+    const adopted = keepers && String(args[0]).startsWith("t3code:default-theme-applied");
+    queueMicrotask(look);
+    if (!adopted) return;
     queueMicrotask(() => {
       pick();
+      look();
       window.dispatchEvent(new StorageEvent("storage", { key: PICKED }));
     });
   };

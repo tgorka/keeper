@@ -27,7 +27,7 @@ const WAIT_SERVING_TIMEOUT: Duration = Duration::from_secs(10);
 const WAIT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn serve_cmd(state: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+    let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
     cmd.args(["--json", "serve", "--state"])
         .arg(state)
         .args([
@@ -906,7 +906,7 @@ mod fresh_state_standin {
     }
 
     fn serve_against(state: &Path, url: &str, databases: &[&str], domains: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+        let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
         cmd.args(["--json", "serve", "--state"])
             .arg(state)
             .args(["--url", url, "--actor", "a1", "--client", "c1"])
@@ -984,17 +984,19 @@ mod fresh_state_standin {
             .to_string(),
         )
         .unwrap();
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
-            .args(["mcp", "--state"])
-            .arg(state)
-            .arg("--context-binding")
-            .arg(binding)
-            .env_remove("KEEPER_GRAPH_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let mut child = crate::own_home::alone(tokio::process::Command::new(env!(
+            "CARGO_BIN_EXE_keeper-cli"
+        )))
+        .args(["mcp", "--state"])
+        .arg(state)
+        .arg("--context-binding")
+        .arg(binding)
+        .env_remove("KEEPER_GRAPH_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
         let transport = (child.stdout.take().unwrap(), child.stdin.take().unwrap());
         let service = ClientConfig::new(
             ClientCapabilities::default(),
@@ -1780,7 +1782,7 @@ mod fresh_state_standin {
         answers_as_an_unknown_one(&client, &url, ORG).await;
 
         // The command line's verb over the same socket.
-        let shown = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+        let shown = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
             .args(["--json", "app", "home", "--state"])
             .arg(dir.path())
             .output()
@@ -1965,7 +1967,7 @@ mod fresh_state_standin {
 
     /// `keeper-cli --json graph <verb>` run in-process on `state`.
     fn graph_once(state: &Path, url: &str, verb: &[&str]) -> Value {
-        let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+        let out = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
             .args(["--json", "graph", "--state"])
             .arg(state)
             .args(["--url", url, "--database", "mine", "--actor", "a1"])
@@ -2131,7 +2133,7 @@ mod fresh_state_standin {
 
         // Its bytes are gone again: a verb run once does not bring them back.
         std::fs::remove_file(&cached).expect("removed");
-        let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+        let out = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
             .args(["--json", "graph", "--state"])
             .arg(dir.path())
             .args(["--url", &url, "--database", "team", "--actor", "a1"])
@@ -2248,7 +2250,7 @@ mod fresh_state_standin {
 
         // Its verb, as this node's client and, with no listener, in its own process.
         let verb = |domain: &str, more: &[&str]| {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+            let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
             cmd.args(["files", "--state"]).arg(dir.path());
             cmd.args(["--database", domain]).args(more);
             cmd.args(["text", "--entry", "file1"]);
@@ -2773,5 +2775,53 @@ mod fresh_state_standin {
         door.close().await;
         drop(client);
         assert_eq!(stop(&mut node).code(), Some(0));
+    }
+}
+
+/// D-118: an absent `--state DIR` whose sibling `DIR.latch` still stands must
+/// be detected by `places()` and refused before `state::claim` recreates `DIR`.
+#[test]
+fn missing_state_with_surviving_latch_is_refused_and_not_recreated() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let state = root.path().join("gone");
+    let latch = root.path().join("gone.latch");
+    fs::create_dir(&latch).expect("create latch folder");
+    fs::write(latch.join("latch"), b"").expect("write latch");
+
+    for use_eq in [false, true] {
+        let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
+        cmd.args(["--json", "serve"]);
+        if use_eq {
+            cmd.arg(format!("--state={}", state.display()));
+        } else {
+            cmd.arg("--state").arg(&state);
+        }
+        cmd.args([
+            "--url",
+            URL,
+            "--database",
+            "d1",
+            "--actor",
+            "a1",
+            "--client",
+            "c1",
+        ])
+        .env("KEEPER_GRAPH_TOKEN", "t");
+
+        let mut child = Reaped(
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn keeper-cli serve"),
+        );
+        let status = wait_exit(&mut child, WAIT_EXIT_TIMEOUT);
+        assert!(
+            !status.success(),
+            "expected refusal for missing state with latch (use_eq={use_eq}); status={status}"
+        );
+        assert!(
+            !state.exists(),
+            "missing state dir must not be recreated when sibling latch exists (use_eq={use_eq})"
+        );
     }
 }

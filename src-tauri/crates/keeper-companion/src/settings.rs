@@ -6,13 +6,13 @@
 
 use keeper_companion_api::{
     CompanionChoiceVm, CompanionDriveVm, CompanionReaderVm, CompanionServerVm, CompanionSettingsVm,
-    KeepScope, ThreadProjectVm,
+    KeepScope, OtherMachinesVm, ThreadProjectVm,
 };
 use keeper_ports::companion::{Consent, ConsentScope, DriveFacts, Drives, ProjectRecord, Reader};
 
 use crate::history::consent;
 use crate::status::{seen, Seen};
-use crate::{Companion, Fault};
+use crate::{machines, Companion, Fault};
 
 /// `companion.settings`.
 pub async fn settings(companion: &Companion) -> Result<CompanionSettingsVm, Fault> {
@@ -43,9 +43,15 @@ pub async fn settings(companion: &Companion) -> Result<CompanionSettingsVm, Faul
     if !asked && server.take().is_some() {
         status = crate::status::status(companion).await;
     }
+    let other_machines = if asked && status.connected {
+        machines::access(companion).await
+    } else {
+        OtherMachinesVm::default()
+    };
     Ok(CompanionSettingsVm {
         status,
         server,
+        other_machines,
         projects: if asked {
             projects(companion)
         } else {

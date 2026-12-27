@@ -34,6 +34,7 @@
       "!bun.lock",
       "!src/index.css",
       "!src-tauri/crates/keeper-agents/tests/fixtures/agents/sessions/**/log/blobs",
+      "!tools/libsqlite3-sys",
       "!tools/matrix-sdk-ui",
       "!tools/syncular-client",
       "!tools/wry",

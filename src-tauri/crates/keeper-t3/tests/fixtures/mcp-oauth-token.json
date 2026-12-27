@@ -1,0 +1,29 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/oauth/mcp/token",
+    "headers": {
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    "body": {
+      "grant_type": "authorization_code",
+      "code": "<redacted>",
+      "redirect_uri": "http://127.0.0.1/cb",
+      "client_id": "fake-client-one",
+      "code_verifier": "fake-verifier-one",
+      "resource": "http://127.0.0.1:3841/mcp"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "access_token": "fake-list-token-one",
+      "token_type": "Bearer",
+      "expires_in": 2592000,
+      "scope": "orchestration:read"
+    }
+  }
+}

@@ -89,6 +89,7 @@ import {
   unsubscribeTyping,
 } from "@/lib/ipc/client";
 import { subscribeThread } from "@/lib/ipc/messenger/threads";
+import { useRoom } from "@/lib/room/room";
 import { useAccountStatus } from "@/lib/stores/account-status";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
@@ -181,6 +182,27 @@ function classifyBatch(batch: TimelineBatch): "reset" | "prepend" | "other" {
 function droppedOnThread(at: { x: number; y: number } | undefined): boolean {
   const under = at && document.elementFromPoint?.(at.x, at.y);
   return under?.closest("[data-thread]") != null;
+}
+
+/**
+ * Whether a native file drop at `at` (the page's own points, as wry hands over on macOS and Linux)
+ * landed inside `box`. A drop without coordinates is kept; a drop outside `box`'s rectangle or over
+ * an unrelated element (such as the River beside a stone) is ignored so it never attaches twice
+ * (census [12]).
+ */
+function droppedInside(box: HTMLElement | null, at: { x: number; y: number } | undefined): boolean {
+  if (box === null || box.closest("[inert], [data-hidden]") !== null) return false;
+  if (at === undefined) return true;
+  const rect = box.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) return false;
+  if (at.x < rect.left || at.x > rect.right || at.y < rect.top || at.y > rect.bottom) {
+    return false;
+  }
+  const under = document.elementFromPoint?.(at.x, at.y);
+  if (under == null || under === document.body || under === document.documentElement) {
+    return true;
+  }
+  return box.contains(under);
 }
 
 interface ConversationBodyProps {
@@ -360,16 +382,19 @@ export function ConversationBody({
   const rootRef = useRef<HTMLDivElement>(null);
   const wholeRef = useRef<HTMLDivElement>(null);
   const covered = useTooNarrow(wholeRef, beside !== null && !phone);
+  const hostRoom = useRoom();
+  const roomHidden = hostRoom.hidden === true;
   // Whether the person reads what arrives in this conversation (D-53), the one answer both
   // receipts below go by: it is a room and not a thread, whose messages are in its room too;
-  // no thread lies over it; and its window is in front.
-  const inSight = !inThread && !covered && !(phone && beside !== null);
+  // no thread lies over it; the room is not hidden (`makesWay`) on the stone; and its window is in front.
+  const inSight = !inThread && !covered && !roomHidden && !(phone && beside !== null);
   const inFront = useInFront();
   const read = inSight && inFront;
   // For a timer, which asks again as the receipt goes out: the window may have gone since, and
-  // no event of it come yet.
+  // no event of it come yet (or the room may have made way for River search on the stone).
   const readNow = useRef<() => boolean>(() => false);
-  readNow.current = () => inSight && isInFront();
+  readNow.current = () =>
+    inSight && isInFront() && rootRef.current?.closest("[inert], [data-hidden]") == null;
   // The search deep-link focus target already handled (its `account|room|event`
   // key), so a re-render never spawns a second concurrent landing attempt (Story 5.4).
   const handledFocusRef = useRef<string | null>(null);
@@ -705,8 +730,16 @@ export function ConversationBody({
   // cross IPC), which are pushed into the composer's pending-attachment tray.
   const takeDrop = useCallback(
     (paths: string[], position: { x: number; y: number } | undefined) => {
-      // The room and its open thread both hear every drop; one of them takes it.
-      if (paths.length === 0 || droppedOnThread(position) !== inThread) {
+      // The room and its open thread both hear every drop; one of them takes it,
+      // and a drop outside this conversation's box (e.g. on the River beside a stone) is ignored.
+      const dropBox = inThread
+        ? (rootRef.current?.closest<HTMLElement>("[data-thread]") ?? rootRef.current)
+        : rootRef.current;
+      if (
+        paths.length === 0 ||
+        droppedOnThread(position) !== inThread ||
+        !droppedInside(dropBox, position)
+      ) {
         return;
       }
       // A directory drop can't be read as a single attachment; the Rust file

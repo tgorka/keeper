@@ -36,6 +36,7 @@ On the machine that builds:
 - The Android SDK (`ANDROID_HOME`) with `platforms;android-36`, a recent
   `build-tools` (for `zipalign` and `apksigner`) and `platform-tools` (`adb`).
 - The Android NDK (`NDK_HOME`), r27 or newer.
+- `make` and `perl`: SQLCipher's OpenSSL is compiled from source for each ABI (D-118).
 - The Rust targets `aarch64-linux-android` and, for an emulator, `x86_64-linux-android`: rustup installs
   them on first use in-tree (`rust-toolchain.toml`). For an older device, in the checkout:
   `rustup target add armv7-linux-androideabi`.

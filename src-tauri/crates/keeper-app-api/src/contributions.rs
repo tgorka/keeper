@@ -586,7 +586,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             icon: "waypoints",
             component: Some(PrimaryView::Graph.id()),
             document_area: DocumentArea::None,
-            condition: Condition::ALWAYS,
+            condition: Condition::on(CapabilityFlag::GraphView),
             web: false,
         },
         ViewContribution {

@@ -31,7 +31,7 @@ fn parse_json(output: &Output) -> Value {
 }
 
 fn put_cmd(server_url: &str, token: &str, plan_dir: &Path, file: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args([
         "debug",
         "transfer",
@@ -56,7 +56,7 @@ fn put_cmd(server_url: &str, token: &str, plan_dir: &Path, file: &Path) -> Comma
 }
 
 fn get_cmd(server_url: &str, token: &str, content_id: &str, size: u64, out: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args([
         "debug",
         "transfer",

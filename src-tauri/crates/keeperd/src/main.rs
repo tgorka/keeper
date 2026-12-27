@@ -25,6 +25,9 @@
 //! once the lock is held and `wire.sock` is bound, and `STOPPING=1` when a
 //! signal stops it; a held lock exits `3` before any `READY=1`.
 //!
+//! `--keep-key` as the first argument makes it another program altogether, the
+//! keeper of the key on Linux ([`key_keeper`]).
+//!
 //! Exit codes: `0` stopped by a signal; `2` a usage error; `3` the data
 //! directory's lock is held elsewhere, the directory is unsafe or cannot be
 //! locked, or daemon mode is off for it (never with `--service`); `1` any
@@ -35,6 +38,8 @@
 
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
+mod key_keeper;
 mod notify;
 
 /// Stopped by a signal.
@@ -72,6 +77,12 @@ fn run() -> u8 {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run() -> u8 {
+    // Before anything of keeperd's: the keeper of the key is this program and
+    // not this service. It opens no store and takes no `keeper.lock`.
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(key_keeper::MODE)) {
+        return key_keeper::run();
+    }
     #[cfg(feature = "native-kce")]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--check-context-pairing"))
@@ -107,7 +118,7 @@ mod desktop {
 
     /// The app's data directory's name under the platform's data directory
     /// (keeper-core's `container::DATA_DIR_NAME`, as keeper-cli names it).
-    const APP_DATA_DIR: &str = "dev.tgorka.keeper";
+    pub(super) const APP_DATA_DIR: &str = "dev.tgorka.keeper";
 
     const USAGE: &str = "usage: keeperd [--data-dir <dir>] [--service]";
 
@@ -151,7 +162,7 @@ mod desktop {
 
     /// A data directory that does not exist yet is made private (0700), as
     /// the app makes it; one that exists is left to the lock's check.
-    fn ensure(dir: &std::path::Path) -> Result<(), u8> {
+    pub(super) fn ensure(dir: &std::path::Path) -> Result<(), u8> {
         use std::os::unix::fs::DirBuilderExt as _;
         if dir.exists() {
             return Ok(());
@@ -180,7 +191,30 @@ mod desktop {
         })
     }
 
+    /// Whether anything of protection stands in `dir` (D-118), asked before a
+    /// database opens. keeperd has no key yet: what is closed stays closed.
+    fn tell(untold: keeper_keyed::Untold, dir: &std::path::Path) -> Result<(), u8> {
+        let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE);
+        match untold.without_a_key(&[device]) {
+            Ok(keeper_keyed::Standing::Nothing) => {}
+            Ok(standing) => tracing::warn!(?standing, "keeper's data on this device is locked"),
+            Err(error) => {
+                tracing::error!("{error}");
+                return Err(EXIT_FAILURE);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn run() -> u8 {
+        // No database file opens until `tell`.
+        let untold = match keeper_keyed::begin() {
+            Ok(untold) => untold,
+            Err(error) => {
+                tracing::error!("{error}");
+                return EXIT_FAILURE;
+            }
+        };
         // Before any thread exists: `$NOTIFY_SOCKET` is taken out of the
         // environment, so nothing keeperd starts inherits it.
         let notifier = crate::notify::take();
@@ -195,6 +229,9 @@ mod desktop {
             Ok(lock) => Arc::new(lock),
             Err(code) => return code,
         };
+        if let Err(code) = tell(untold, &dir) {
+            return code;
+        }
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()

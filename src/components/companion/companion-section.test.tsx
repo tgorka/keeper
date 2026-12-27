@@ -28,7 +28,12 @@ import {
   companionStatus,
 } from "../../../dev/companion-fixture";
 import { CompanionSection } from "./companion-section";
-import { COMPANION_NOTE, KEEP_IS_A_FILE } from "./companion-words";
+import {
+  COMPANION_MACHINES,
+  COMPANION_NOTE,
+  COMPANION_SWITCH,
+  KEEP_IS_A_FILE,
+} from "./companion-words";
 
 let calls: [string, unknown][] = [];
 const named = (operation: string) => calls.filter(([one]) => one === operation).map(([, i]) => i);
@@ -173,12 +178,67 @@ describe("the switch and the connection", () => {
       message: "keeper is still starting.",
       retryable: true,
     };
-    const toggle = screen.getByRole("switch");
+    const toggle = screen.getByRole("switch", { name: COMPANION_SWITCH });
     fireEvent.click(toggle);
     await act(async () => {});
     expect(toggle).not.toBeChecked();
     expect(buttons()).toEqual([]);
     expect(screen.getByRole("alert")).toHaveTextContent("keeper is still starting.");
+  });
+
+  it("shows the other machines only once the person says so, and gives that back again", async () => {
+    await section("on");
+    const others = () => screen.getByRole("switch", { name: COMPANION_MACHINES });
+    expect(others()).not.toBeChecked();
+    // What it reads, that it changes nothing, and how it is taken back, before the yes.
+    expect(others()).toHaveAccessibleDescription(/titles, projects and what they wait for, never/);
+    expect(others()).toHaveAccessibleDescription(/changes nothing there/);
+    expect(others()).toHaveAccessibleDescription(/“keeper list”; switching this off gives it back/);
+    expect(named("companion.other_machines")).toEqual([]);
+
+    fireEvent.click(others());
+    await act(async () => {});
+    expect(named("companion.other_machines")).toEqual([{ on: true }]);
+    expect(others()).toBeChecked();
+    fireEvent.click(others());
+    await act(async () => {});
+    expect(named("companion.other_machines")).toEqual([{ on: true }, { on: false }]);
+    expect(others()).not.toBeChecked();
+
+    // Refused, it says why and stands as it is.
+    refuse["companion.other_machines"] = {
+      code: "REFUSED",
+      reason: "companion_refused",
+      message: "T3's command line did not answer in time.",
+      retryable: false,
+    };
+    fireEvent.click(others());
+    await act(async () => {});
+    expect(screen.getByRole("alert")).toHaveTextContent("did not answer in time");
+    expect(others()).not.toBeChecked();
+  });
+
+  it("offers no other machines while keeper is not connected, and says when they were taken back", async () => {
+    await section("revoked");
+    expect(screen.queryByRole("switch", { name: COMPANION_MACHINES })).toBeNull();
+    cleanup();
+    const sentence = "You took keeper's access to your other machines back in T3 Code.";
+    changed = { otherMachines: { access: "taken_back", sentence } };
+    await section("on");
+    expect(screen.getByRole("switch", { name: COMPANION_MACHINES })).not.toBeChecked();
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+  });
+
+  it("lets the access to the other machines be given back where it could not be checked", async () => {
+    const sentence = "keeper could not check its access to your other machines now.";
+    changed = { otherMachines: { access: "unknown", sentence } };
+    await section("on");
+    expect(screen.getByText(sentence)).toBeInTheDocument();
+    const others = screen.getByRole("switch", { name: COMPANION_MACHINES });
+    expect(others).toBeChecked();
+    fireEvent.click(others);
+    await act(async () => {});
+    expect(named("companion.other_machines")).toEqual([{ on: false }]);
   });
 
   it("says the companion's own sentence where connecting is refused", async () => {
@@ -410,9 +470,9 @@ describe("what is saved where", () => {
     expect(said()).toContain(COMPANION_SENTENCE.not_running);
     expect(buttons()).toEqual(["Check again", "Stop saving All projects"]);
 
-    fireEvent.click(screen.getByRole("switch"));
+    fireEvent.click(screen.getByRole("switch", { name: COMPANION_SWITCH }));
     await act(async () => {});
-    expect(screen.getByRole("switch")).not.toBeChecked();
+    expect(screen.getByRole("switch", { name: COMPANION_SWITCH })).not.toBeChecked();
     const list = screen.getByRole("list", { name: "Saved conversations" });
     expect(list).toHaveTextContent("All projects: chosen for harbor.");
     expect(buttons()).toEqual(["Stop saving All projects"]);
@@ -449,7 +509,7 @@ describe("what is saved where", () => {
       "Ferry: chosen for harbor.Stop saving",
       "One project: chosen for harbor.Stop saving",
     ]);
-    fireEvent.click(screen.getByRole("switch"));
+    fireEvent.click(screen.getByRole("switch", { name: COMPANION_SWITCH }));
     await act(async () => {});
     expect(buttons()).toEqual([
       "Stop saving Harbor plan",

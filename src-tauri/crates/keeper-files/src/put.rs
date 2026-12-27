@@ -594,7 +594,39 @@ impl Files {
         self.flush_locked()
     }
 
+    /// Flush used by folder sync (`write_back`, `on_round`, `sync_now`):
+    /// reconciles mark-cleanup obligations without letting a persistent
+    /// cleanup error suppress walking folders, following moves, syncing pins,
+    /// releasing files, or reporting uploaded puts. Runs queued byte uploads
+    /// when `run_uploads` is true.
+    pub(crate) fn flush_for_sync(&self, run_uploads: bool) -> Result<Vec<PutReport>, FilesError> {
+        self.guard_left()?;
+        let _queue_guard = self.lock_queue();
+        if let Err(error) = self.reconcile_mark_cleanups() {
+            tracing::warn!(%error, "files: mark cleanup reconciliation error; continuing folder sync");
+        }
+        if run_uploads {
+            self.flush_uploads_locked()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     fn flush_locked(&self) -> Result<Vec<PutReport>, FilesError> {
+        // Reconcile mark-cleanup obligations in their own pass independent of
+        // FIFO byte uploads so a blocked upload never starves mark cleanup, and
+        // a single cleanup error never blocks unrelated uploads.
+        let cleanup_err = self.reconcile_mark_cleanups().err();
+        match self.flush_uploads_locked() {
+            Ok(reports) => match cleanup_err {
+                Some(err) => Err(err),
+                None => Ok(reports),
+            },
+            Err(upload_err) => Err(cleanup_err.unwrap_or(upload_err)),
+        }
+    }
+
+    fn flush_uploads_locked(&self) -> Result<Vec<PutReport>, FilesError> {
         let mut reports = Vec::new();
         for pending in self.queue.load()? {
             let report = self.commit(pending, false, Relies::Nothing)?;
@@ -609,17 +641,16 @@ impl Files {
     }
 
     /// Claim the single background flush slot for this domain without blocking.
-    /// Returns `None` when no transfer is attached, the replica is not
-    /// connected, another background flush is already scheduled, an upload or
-    /// flush already holds the queue lock, or no non-refused put waits.
+    /// Returns `None` when the replica is not connected, another background
+    /// flush is already scheduled, an upload or flush already holds the queue
+    /// lock, or neither a non-refused put (with a transfer attached) nor a
+    /// mark-cleanup obligation waits.
     #[cfg(feature = "module")]
     pub(crate) fn claim_background_flush(&self) -> Option<BackgroundFlushGuard> {
         use std::sync::atomic::Ordering;
         use std::sync::{Arc, PoisonError, TryLockError};
 
-        if self.transfer.is_none()
-            || self.source.replica.state().link != keeper_ports::LinkState::Connected
-        {
+        if self.source.replica.state().link != keeper_ports::LinkState::Connected {
             return None;
         }
         // Claim `bg_flush` before probing `locks.queue` so concurrent reads
@@ -637,11 +668,13 @@ impl Files {
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
-        let has_pending = self
-            .pending()
-            .ok()
-            .is_some_and(|pending| pending.iter().any(|put| put.refused.is_none()));
-        if !has_pending {
+        let has_puts = self.transfer.is_some()
+            && self
+                .pending()
+                .ok()
+                .is_some_and(|pending| pending.iter().any(|put| put.refused.is_none()));
+        let has_cleanups = self.local.has_mark_cleanups().unwrap_or(false);
+        if !has_puts && !has_cleanups {
             // Reset `bg_flush` before releasing `queue_guard` so any put queued
             // right after sees `bg_flush == false` on the next read.
             drop(bg_guard);
@@ -1517,7 +1550,7 @@ impl Files {
             &pending.request_id,
             json!({"operation": operation}),
         )? {
-            Delivered::Unreached => Ok(Sent::Unreached),
+            Delivered::NotSent | Delivered::Unreached => Ok(Sent::Unreached),
             Delivered::Unseen => Ok(Sent::Unseen),
             Delivered::Receipt(row) => Ok(Sent::Answer(row)),
         }

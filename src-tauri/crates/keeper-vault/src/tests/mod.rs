@@ -6,6 +6,7 @@ mod bytes_turned;
 mod disk;
 mod envelope_rules;
 mod grants;
+mod hands;
 mod kills;
 mod on_disk;
 mod pairs;

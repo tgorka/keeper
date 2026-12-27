@@ -3,18 +3,20 @@
  */
 
 import { RefreshCw } from "lucide-react";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { ReadOnlyRootsSection, useReadOnlyRoots } from "@/components/files/read-only-root";
 import { useSurfaceColumn } from "@/components/layout/surface-column";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
+import { useRoom } from "@/lib/room/room";
+import { usePanelsStore } from "@/lib/stores/panels";
 
 export const FILES_PANE_TITLE = "Files";
 export const FILES_PANE_SUBTITLE = "Everything in your drives.";
 
 const FILES_COLUMN_CLASS =
-  "flex min-w-0 shrink-0 flex-col border-border border-r bg-background last:border-r-0";
+  "flex min-w-0 shrink-0 in-data-[pane-box]:shrink flex-col border-border border-r bg-background last:border-r-0";
 
 export const FILES_REFRESH_LABEL = "Refresh";
 export const FILES_READING_SENTENCE = "Reading…";
@@ -26,6 +28,14 @@ export { VIEWER_ICON } from "@/lib/viewers";
 export function FilesPane() {
   const [rootsReload, setRootsReload] = useState(0);
   const readOnlyRoots = useReadOnlyRoots(rootsReload);
+  const { need } = useRoom();
+  const openPanels = usePanelsStore((s) => s.panels.filter((panel) => !panel.folded).length);
+
+  // Two or more open panels beside the tree ask the room for 220 + 280 * count px, widening the
+  // stone first and opening full screen only when needed; 0–1 panels drop back to the base width.
+  useEffect(() => {
+    need(openPanels >= 2 ? 220 + 280 * openPanels : 0);
+  }, [need, openPanels]);
 
   const refresh = useCallback(() => {
     setRootsReload((n) => n + 1);
