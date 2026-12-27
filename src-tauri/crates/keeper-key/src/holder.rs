@@ -39,6 +39,8 @@ pub enum Reason {
     CutOff,
     /// The login session ended.
     Logout,
+    /// The closed folder died unexpectedly while open (AD-5).
+    FolderLost,
     /// The holder itself was told to end.
     Stopped,
 }
@@ -51,7 +53,8 @@ impl Reason {
             Self::ByHand => 1,
             Self::Logout => 2,
             Self::CutOff => 3,
-            Self::Stopped => 4,
+            Self::FolderLost => 4,
+            Self::Stopped => 5,
         }
     }
 }
@@ -87,6 +90,22 @@ pub enum Refusal {
     NoSession,
     #[error("this was not understood, or is not for who asked")]
     NotUnderstood,
+    #[error("the bare closed folder holds unexpected files; refusing to mount over it")]
+    BareFolderNotEmpty,
+    #[error("the bare closed folder is missing its sentinel or is damaged")]
+    BareFolderDamaged,
+    #[error("the closed folder is older than the data directory")]
+    FolderOlder,
+    #[error("the data directory is older than the closed folder")]
+    DirectoryOlder,
+    #[error("the data directory and closed folder do not belong to the same pair")]
+    OtherPair,
+    #[error("a half of the pair is missing, unreadable, or damaged")]
+    PairDamaged,
+    #[error("gocryptfs 2.7.0 or newer is required")]
+    GocryptfsTooOld,
+    #[error("the closed folder could not be opened or flushed")]
+    FolderMount,
 }
 
 /// The holder of the key.
@@ -101,6 +120,10 @@ struct Held {
     vault: Vault,
     last_unlock: BootNs,
     stage: Stage,
+    /// Whether any `keeperd` line attached during this unlock session.
+    keeperd_attached: bool,
+    /// Whether `keeperd` confirmed `Ask::Closed` during `Shutting`.
+    keeperd_closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +250,18 @@ impl Holder {
         self.held.is_some()
     }
 
+    pub(crate) fn vault(&self) -> Option<&Vault> {
+        self.held.as_ref().map(|held| &held.vault)
+    }
+
+    /// Whether stores closed cleanly during this unlock session (either no
+    /// `keeperd` attached or `keeperd` confirmed `Ask::Closed` during shutting).
+    pub(crate) fn closed_cleanly(&self) -> bool {
+        self.held
+            .as_ref()
+            .is_some_and(|held| !held.keeperd_attached || held.keeperd_closed)
+    }
+
     /// Takes every step whose moment has come. It comes before each of the
     /// others: after a sleep the timer may be the last to be heard.
     pub fn look(&mut self, now: BootNs) {
@@ -253,6 +288,11 @@ impl Holder {
     /// keeperd is on the line, or is not. Its coming and going moves no moment.
     pub fn hears(&mut self, heard: bool, now: BootNs) {
         self.heard = heard;
+        if heard {
+            if let Some(held) = &mut self.held {
+                held.keeperd_attached = true;
+            }
+        }
         self.look(now);
     }
 
@@ -262,6 +302,8 @@ impl Holder {
             vault,
             last_unlock: now,
             stage: Stage::Open,
+            keeperd_attached: self.heard,
+            keeperd_closed: false,
         });
         self.look(now);
     }
@@ -271,7 +313,14 @@ impl Holder {
     pub fn given_again(&mut self, root: &RootInHand, now: BootNs) -> Result<(), Refusal> {
         self.look(now);
         let held = self.held.as_mut().ok_or(Refusal::Locked)?;
-        if matches!(held.stage, Stage::Shutting { .. }) {
+        if matches!(
+            held.stage,
+            Stage::Shutting { .. }
+                | Stage::Closing {
+                    reason: Reason::FolderLost,
+                    ..
+                }
+        ) {
             return Err(Refusal::Shutting);
         }
         if !held.vault.holds(root) {
@@ -375,6 +424,7 @@ impl Holder {
         if let Some(held) = &mut self.held {
             if let Stage::Shutting { closed, .. } = &mut held.stage {
                 *closed = true;
+                held.keeperd_closed = true;
             }
         }
     }

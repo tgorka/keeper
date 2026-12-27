@@ -10,10 +10,40 @@ use std::path::{Path, PathBuf};
 pub const PROTECTION: &str = "protection";
 /// What the latch's folder adds to the data directory's name.
 pub const LATCH: &str = ".latch";
+/// Plain non-secret folder layout descriptor inside `protection/` (AD-5).
+/// Absent when no closed folder is configured.
+pub const FOLDER_CONFIG: &str = "folder.json";
+/// Single sentinel file inside the bare mount point (`~/keeper`) when closed
+/// (AD-5): prevents deleting an empty directory and proves the bare folder has
+/// not been replaced or written to while closed.
+pub const BARE_SENTINEL: &str = ".keeper-closed";
+/// Hidden subfolder inside the mounted closed folder (AD-5) holding keeper's
+/// own closed-folder state (excluded from every drive).
+pub const HIDDEN_DIR: &str = ".keeper-internal";
+/// File name of the closed folder's pair marker inside [`HIDDEN_DIR`] (AD-24).
+pub const PAIR_MARKER: &str = "pair";
+/// Logical file stem of the directory's pair half inside `protection/`
+/// (`pair.kseal`, purpose `pair`, AD-24).
+pub const PAIR_SEALED: &str = "pair";
 
 /// `<data directory>/protection`.
 pub fn envelope_folder(data_dir: &Path) -> PathBuf {
     data_dir.join(PROTECTION)
+}
+
+/// `<data directory>/protection/folder.json`.
+pub fn folder_config(data_dir: &Path) -> PathBuf {
+    envelope_folder(data_dir).join(FOLDER_CONFIG)
+}
+
+/// `<mount point>/.keeper-closed`.
+pub fn bare_sentinel(mount_point: &Path) -> PathBuf {
+    mount_point.join(BARE_SENTINEL)
+}
+
+/// `<mount point>/.keeper-internal`.
+pub fn hidden_dir(mount_point: &Path) -> PathBuf {
+    mount_point.join(HIDDEN_DIR)
 }
 
 /// `<data directory>.latch`, beside the real data directory and never beside a
