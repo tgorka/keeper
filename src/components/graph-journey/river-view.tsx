@@ -568,7 +568,9 @@ function JourneyMap(
   const own = place && feature ? feature.wide(layout, size, place) : layout;
   const { room: over, onAskBeside } = props;
   const writing =
-    over && feature ? feature.forRoom(own, size, over.width, over.height, over.prefer) : own;
+    over && feature
+      ? feature.forRoom(own, size, over.width, over.height, over.prefer, over.stones)
+      : own;
   const roomOnStone = over !== null && writing !== null && writing !== own;
   const askBeside =
     roomOnStone && !over.covered && props.talk !== null && writing.askBeside === true;
@@ -581,7 +583,13 @@ function JourneyMap(
     document.activeElement?.closest(".journey-ask, .journey-talk") != null;
   useLayoutEffect(() => {
     if (measured)
-      feature?.standRoom(stage.current, over, roomOnStone ? writing.river : null, askBeside);
+      feature?.standRoom(
+        stage.current,
+        over,
+        roomOnStone ? writing.river : null,
+        askBeside,
+        roomOnStone ? writing.stones : null,
+      );
   });
   useLayoutEffect(() => {
     onAskBeside(askBeside);
@@ -1323,6 +1331,9 @@ function JourneyMap(
         onTransitionEnd={measure}
       >
         {ambience.motion && riverBounds && <LaterRiverRipples bounds={riverBounds} />}
+        {roomOnStone && writing.stones && feature && (
+          <feature.RoomStones stones={writing.stones} cutout={landscape.recordsCutout} />
+        )}
         <WritingStone
           replace={
             connected && writing && atlas && subjectNode && Connections

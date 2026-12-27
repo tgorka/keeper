@@ -172,6 +172,18 @@ const same = (a: Rect | null | undefined, b: Rect | null): boolean =>
     a.width === b.width &&
     a.height === b.height);
 
+const sameFaces = (
+  a: Readonly<Record<string, Rect>> | null,
+  b: Readonly<Record<string, Rect>> | null,
+): boolean => {
+  if (a === b) return true;
+  if (a === null || b === null) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  return aKeys.every((key) => bKeys.includes(key) && same(a[key], b[key]));
+};
+
 function isRoomHere(view: string): boolean {
   if (!isRoomView(view)) return false;
   return presentViews(
@@ -203,6 +215,7 @@ function Standing({
   const walkHandlers = useRef<RoomWalkHandlers | null>(null);
   const roomPlaces = useRef(new Map<string, RoomPlaceIds>());
   const [face, setFace] = useState<Rect | null | undefined>(undefined);
+  const [faces, setFaces] = useState<Readonly<Record<string, Rect>> | null>(null);
   const [makeWayCount, setMakeWayCount] = useState(0);
   const makesWay = makeWayCount > 0;
   const makeWay = useCallback(
@@ -388,7 +401,10 @@ function Standing({
       },
       focus: () => room.current?.focus(),
       owns: (event) => room.current?.owns(event) ?? false,
-      place: (next) => setFace((was) => (same(was, next) ? was : next)),
+      place: (next, nextFaces = null) => {
+        setFace((was) => (same(was, next) ? was : next));
+        setFaces((was) => (sameFaces(was, nextFaces) ? was : nextFaces));
+      },
       makeWay,
     }),
     [leave, open, makeWay],
@@ -447,9 +463,11 @@ function Standing({
   // ── The map under it ──
 
   const asked: RoomAsked | null = view === null ? null : ROOMS[view.id];
-  const width = asked === null ? 0 : Math.max(asked.width, need?.of === id ? need.px : 0);
+  const needPx = need?.of === id ? need.px : 0;
+  const width = asked === null ? 0 : Math.max(asked.width, needPx);
   const prefer = asked?.prefer;
   const height = asked?.height;
+  const stones = needPx > 0 ? undefined : asked?.stones;
   const covered = id !== null && size === "full";
   const title = view?.title ?? "";
   const onRiver = useMemo<RoomOnRiver | null>(
@@ -462,10 +480,11 @@ function Standing({
             width,
             ...(prefer === undefined ? {} : { prefer }),
             ...(height === undefined ? {} : { height }),
+            ...(stones === undefined ? {} : { stones }),
             covered,
             door,
           },
-    [id, title, width, prefer, height, covered, door],
+    [id, title, width, prefer, height, stones, covered, door],
   );
   useEffect(() => (covered ? keepQuiet() : undefined), [covered]);
   const onStone = id !== null && size === "stone";
@@ -500,6 +519,7 @@ function Standing({
               view={view.id}
               title={view.title}
               face={face}
+              faces={asked?.stones !== undefined ? faces : null}
               makesWay={makesWay}
               handle={room as RefObject<RoomHandle | null>}
               onLeave={onLeave}

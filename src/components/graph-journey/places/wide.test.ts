@@ -6,10 +6,13 @@ import { describe, expect, it } from "vitest";
 import {
   DRAWN_FACE,
   LEAST_VIEW,
+  MULTI_STONE_FACE,
+  multiStoneRoom,
   OF_A_CONVERSATION,
   roomAskWater,
   STONE_BAR_PX,
 } from "@/lib/places/stone-room";
+import { NOTES_STONES } from "@/lib/room/rooms";
 import type { Rect } from "../layout";
 import { talkBounds } from "../talk/talk-bounds";
 import { type WritingLayout, writingLayout } from "../writing-layout";
@@ -367,6 +370,188 @@ describe("the rock of a view of keeper's own", () => {
               expect(apart(made.pins, made.ask)).toBe(true);
               expect(apart(made.pins, talk)).toBe(true);
             }
+          }
+        }
+      }
+    }
+  });
+});
+
+describe("several stones in one room", () => {
+  const stoneFace = (rock: Rect): Rect => ({
+    left: rock.left + rock.width * MULTI_STONE_FACE.left,
+    top: rock.top + rock.height * MULTI_STONE_FACE.top,
+    width: rock.width * MULTI_STONE_FACE.width,
+    height: rock.height * MULTI_STONE_FACE.height,
+  });
+
+  it.each([
+    { width: 1368, height: 910, ids: ["rail", "list", "editor"], askBeside: false },
+    { width: 1416, height: 910, ids: ["rail", "list", "editor"], askBeside: false },
+    { width: 1440, height: 900, ids: ["rail", "list", "editor"], askBeside: false },
+    { width: 1920, height: 1080, ids: ["rail", "list", "editor"], askBeside: true },
+    { width: 2560, height: 1300, ids: ["rail", "list", "editor"], askBeside: true },
+    { width: 1200, height: 780, ids: ["list", "editor"], askBeside: false },
+    { width: 1260, height: 910, ids: ["list", "editor"], askBeside: false },
+  ])("places $ids across all three scenes on $width x $height (askBeside=$askBeside)", ({
+    width,
+    height,
+    ids,
+    askBeside,
+  }) => {
+    const size = { width, height };
+    for (const scene of SCENES) {
+      const before = layout(size, scene);
+      const made = forRoom(before, size, 648, 320, undefined, NOTES_STONES) as WritingLayout;
+      expect(made).not.toBe(before);
+      expect([scene, made.stones?.map((s) => s.id), made.askBeside]).toEqual([
+        scene,
+        ids,
+        askBeside,
+      ]);
+      // Stable cached reference and distinct from single-stone forRoom on the same layout.
+      expect(forRoom(before, size, 648, 320, undefined, NOTES_STONES)).toBe(made);
+      const single = forRoom(before, size, 648, 320) as WritingLayout;
+      expect(single.stones).toBeUndefined();
+      expect(single).not.toBe(made);
+    }
+  });
+
+  it("falls back to a single stone when narrower, under 420 px height, or under Inspector", () => {
+    // Narrower than 2-stone minimum -> single stone across all 3 scenes.
+    for (const scene of SCENES) {
+      const narrow = { width: 1000, height: 780 };
+      const before = layout(narrow, scene);
+      const made = forRoom(before, narrow, 648, 320, undefined, NOTES_STONES) as WritingLayout;
+      expect(made).not.toBe(before);
+      expect(made.stones).toBeUndefined();
+    }
+
+    // Map too short for 420 px multi-stone floor but tall enough for 320 px single-stone floor.
+    const low = { width: 1440, height: 740 };
+    const lowBefore = layout(low);
+    const lowMade = forRoom(lowBefore, low, 648, 320, undefined, NOTES_STONES) as WritingLayout;
+    expect(lowMade).not.toBe(lowBefore);
+    expect(lowMade.stones).toBeUndefined();
+
+    // Inspector (196 px) shrinks 1440x900 under 420 px -> single stone; 1200x780 under 320 px -> full screen.
+    for (const scene of SCENES) {
+      const mid = { width: 1440, height: 900 };
+      const midBefore = layout(mid, scene, 196);
+      const midMade = forRoom(midBefore, mid, 648, 320, undefined, NOTES_STONES) as WritingLayout;
+      expect(midMade).not.toBe(midBefore);
+      expect(midMade.stones).toBeUndefined();
+
+      const tight = { width: 1200, height: 780 };
+      const tightBefore = layout(tight, scene, 196);
+      expect(forRoom(tightBefore, tight, 648, 320, undefined, NOTES_STONES)).toBe(tightBefore);
+
+      // 1920x1080 with Inspector (196 px) still has >= 420 px under the bar -> keeps 3 stones + Ask!
+      const tall = { width: 1920, height: 1080 };
+      const tallBefore = layout(tall, scene, 196);
+      const tallMade = forRoom(
+        tallBefore,
+        tall,
+        648,
+        320,
+        undefined,
+        NOTES_STONES,
+      ) as WritingLayout;
+      expect(tallMade.stones?.map((s) => s.id)).toEqual(["rail", "list", "editor"]);
+      expect(tallMade.askBeside).toBe(true);
+    }
+
+    // Below spec.map height -> multiStoneRoom returns null directly.
+    expect(multiStoneRoom({ width: 1440, height: 699 }, 250, NOTES_STONES)).toBeNull();
+  });
+
+  it("keeps every face clear of the house light, flags, Pins, neighbours, edges and Ask across all scenes and Inspector states", () => {
+    const sizes: readonly Size[] = [
+      { width: 1200, height: 780 },
+      { width: 1368, height: 910 },
+      { width: 1416, height: 910 },
+      { width: 1440, height: 900 },
+      { width: 1920, height: 1080 },
+      { width: 2560, height: 1300 },
+    ];
+    for (const inspector of [0, 196]) {
+      for (const scene of SCENES) {
+        for (const size of sizes) {
+          const before = layout(size, scene, inspector);
+          const made = forRoom(before, size, 648, 320, undefined, NOTES_STONES);
+          if (made === null || made === before || made.stones === undefined) continue;
+          const stones = made.stones;
+          const light: Rect = {
+            left: made.house.left - 53,
+            top: made.house.top,
+            width: 106,
+            height: 32,
+          };
+          const tier = stones.length === 3 ? NOTES_STONES.tiers[0] : NOTES_STONES.tiers[1];
+
+          stones.forEach((stone, index) => {
+            const { rect } = stone;
+            const faceRect = stoneFace(rect);
+            // Every rock stays in [0, width] and [river.top, river.top + river.height].
+            expect(rect.left).toBeGreaterThanOrEqual(0);
+            expect(rect.left + rect.width).toBeLessThan(size.width);
+            expect(rect.top).toBe(before.river.top);
+            expect(rect.height).toBe(before.river.height);
+            // Every face meets its tier width minimum and the 420 px editor floor under STONE_BAR_PX.
+            expect(faceRect.width).toBeGreaterThanOrEqual(tier[index].min - 0.01);
+            expect(faceRect.height - STONE_BAR_PX).toBeGreaterThanOrEqual(NOTES_STONES.height);
+            // Every face clears the house light switch.
+            expect([scene, size.width, inspector, stone.id, apart(light, faceRect)]).toEqual([
+              scene,
+              size.width,
+              inspector,
+              stone.id,
+              true,
+            ]);
+            // Every rock clears all 5 flags and Pins.
+            for (const flag of made.flags) {
+              if (flag !== null) expect(apart(flag, rect)).toBe(true);
+            }
+            if (made.pins !== null) expect(apart(made.pins, rect)).toBe(true);
+            // Neighbouring rocks never overlap and leave a positive living-water channel (>= 10 px).
+            if (index > 0) {
+              const prev = stones[index - 1].rect;
+              expect(rect.left - (prev.left + prev.width)).toBeGreaterThanOrEqual(10);
+              expect(apart(prev, rect)).toBe(true);
+            }
+          });
+
+          // roomAskWater measures from rightmost rock right edge; Ask and talkBounds clear every stone face.
+          const maxRight = Math.max(...stones.map((s) => s.rect.left + s.rect.width));
+          expect(made.river.left + made.river.width).toBeCloseTo(maxRight, 6);
+          if (made.askBeside) {
+            const talk = talkBounds(made, size, inspector);
+            const rightmostFace = stoneFace(stones[stones.length - 1].rect);
+            expect(talk.left - (rightmostFace.left + rightmostFace.width)).toBeGreaterThanOrEqual(
+              6,
+            );
+            for (const stone of stones) {
+              const faceRect = stoneFace(stone.rect);
+              expect(apart(faceRect, made.ask)).toBe(true);
+              expect(apart(faceRect, talk)).toBe(true);
+            }
+            expect(made.ask.left + made.ask.width).toBeLessThanOrEqual(size.width);
+            expect(talk.left + talk.width).toBeLessThanOrEqual(size.width);
+            expect(made.ask.top + made.ask.height).toBeLessThanOrEqual(size.height - inspector);
+            expect(talk.top + talk.height).toBeLessThanOrEqual(size.height - inspector);
+            for (const flag of made.flags) {
+              if (flag !== null) {
+                expect(apart(flag, made.ask)).toBe(true);
+                expect(apart(flag, talk)).toBe(true);
+              }
+            }
+            if (made.pins !== null) {
+              expect(apart(made.pins, made.ask)).toBe(true);
+              expect(apart(made.pins, talk)).toBe(true);
+            }
+          } else {
+            expect(made.side).toEqual(before.side);
+            expect(made.ask).toEqual(before.ask);
           }
         }
       }

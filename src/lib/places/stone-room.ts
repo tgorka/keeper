@@ -10,6 +10,45 @@ export const LEAST_VIEW = { width: 640, height: 420 } as const;
 export const STONE_BAR_PX = 46;
 /** What a drawn face takes of the rock, 13 % and 10 % at its sides, 12 % and 10 % over and under it (`places.css`). */
 export const DRAWN_FACE = { left: 0.13, top: 0.12, width: 0.77, height: 0.78 } as const;
+/** What each face takes of its rock in a multi-stone room: 8 % at each side, 12 % over and 10 % under it (`room-stone.css`). */
+export const MULTI_STONE_FACE = { left: 0.08, top: 0.12, width: 0.84, height: 0.78 } as const;
+/** Right rim of a multi-stone rock outside its face. */
+const MULTI_STONE_RIGHT = 1 - MULTI_STONE_FACE.left - MULTI_STONE_FACE.width;
+/** Minimum width of the unfolded Ask conversation (`talk-bounds.ts`), plus clearance from the rightmost face. */
+const TALK_MIN_WIDTH = 300;
+const TALK_CLEAR_RESERVE = 7;
+
+/** One named stone face in a multi-stone tier, in CSS px of usable face width. */
+export interface StoneFaceSpec {
+  readonly id: string;
+  readonly min: number;
+  readonly prefer: number;
+}
+
+/** Ordered tiers (widest first) for a view that can stand on several rocks inside one room. */
+export interface MultiStoneSpec {
+  readonly tiers: readonly (readonly StoneFaceSpec[])[];
+  /** Minimum usable pane height under the room bar, in CSS px. */
+  readonly height: number;
+  /** Minimum map height for any multi-stone arrangement, in CSS px. */
+  readonly map: number;
+}
+
+/** One positioned rock in a multi-stone arrangement, horizontally in map CSS px. */
+export interface MultiStoneSlot {
+  readonly id: string;
+  readonly left: number;
+  readonly width: number;
+}
+
+/** Horizontal placement of a multi-stone room on the map. */
+export interface MultiStoneRoom {
+  readonly rocks: readonly MultiStoneSlot[];
+  /** Outer water channel on the right edge (and beside Ask). */
+  readonly channel: number;
+  /** Water channel between neighbouring rocks. */
+  readonly gap: number;
+}
 
 /** What has to have room, or there is no such stone. */
 export interface StoneNeeds {
@@ -75,15 +114,91 @@ export function stoneRoom(
 }
 
 /**
- * The free water right of a room's rock where the folded Ask bar and unfolded conversation stand
- * beside the room (capped at 418 px), or `null` when less than `OF_A_CONVERSATION.bank` (210 px)
- * remains between channels.
+ * The free water right of a room's rock (or rightmost rock of a multi-stone room) where the folded
+ * Ask bar and unfolded conversation stand beside the room (capped at 418 px), or `null` when less
+ * than `OF_A_CONVERSATION.bank` (210 px) remains between channels.
  */
 export function roomAskWater(
   width: number,
-  room: StoneRoom,
+  room: Pick<StoneRoom, "left" | "width" | "channel"> & { bank?: number },
 ): { left: number; width: number } | null {
   const left = room.left + room.width + room.channel;
   const available = Math.min(418, width - left - room.channel);
   return available < OF_A_CONVERSATION.bank ? null : { left, width: available };
+}
+
+/**
+ * Horizontal placement of a multi-stone room: tries each tier widest first, scaling faces smoothly
+ * from `min` toward `prefer` while keeping the leftmost face at or right of `clear`, all rocks
+ * separated by a living-water channel, and Ask water right of the rightmost rock whenever the tier
+ * fits with Ask beside. Returns `null` when no tier fits (caller falls back to a single stone).
+ */
+export function multiStoneRoom(
+  { width, height }: { width: number; height: number },
+  clear: number,
+  spec: MultiStoneSpec,
+): MultiStoneRoom | null {
+  if (height < spec.map) return null;
+  const channel = clamp(width * 0.013, 12, 24);
+  const gap = clamp(width * 0.011, 10, 16);
+  const rightPlain = width - channel;
+  const rightAskWater = width - 2 * channel - OF_A_CONVERSATION.bank;
+
+  for (const tier of spec.tiers) {
+    if (tier.length < 2) continue;
+    const n = tier.length;
+    const minRocks = tier.map((face) => face.min / MULTI_STONE_FACE.width);
+    const deltaRocks = tier.map(
+      (face) => Math.max(0, face.prefer - face.min) / MULTI_STONE_FACE.width,
+    );
+    const sumMin = minRocks.reduce((sum, rock) => sum + rock, 0);
+    const sumDelta = deltaRocks.reduce((sum, delta) => sum + delta, 0);
+    const gaps = (n - 1) * gap;
+
+    const line1 = (t: number) =>
+      clear +
+      (sumMin + t * sumDelta) -
+      (minRocks[0] + t * deltaRocks[0]) * MULTI_STONE_FACE.left +
+      gaps;
+    const line2 = (t: number) => width * 0.125 + (sumMin + t * sumDelta) + gaps;
+    const rightEnd = (t: number) => Math.max(line1(t), line2(t));
+    const talkBase =
+      width - channel - TALK_MIN_WIDTH - TALK_CLEAR_RESERVE + minRocks[n - 1] * MULTI_STONE_RIGHT;
+
+    if (rightEnd(0) > rightPlain) continue;
+
+    // Reserve Ask water whenever the minimum tier leaves both 210 px of free water and clear room
+    // for the unfolded 300 px conversation panel to clear the rightmost stone face.
+    const askFits = rightEnd(0) <= rightAskWater && rightEnd(0) <= talkBase;
+
+    let t = 1;
+    if (sumDelta > 0) {
+      const solve = (base: number, slope: number, limit: number) =>
+        slope <= 0 ? 1 : (limit - base) / slope;
+      const limit = askFits ? rightAskWater : rightPlain;
+      const slope1 = sumDelta - deltaRocks[0] * MULTI_STONE_FACE.left;
+      const slope2 = sumDelta;
+      t = Math.min(t, solve(line1(0), slope1, limit), solve(line2(0), slope2, limit));
+      if (askFits) {
+        const talkSlope = deltaRocks[n - 1] * MULTI_STONE_RIGHT;
+        t = Math.min(
+          t,
+          solve(line1(0) - talkBase, slope1 - talkSlope, 0),
+          solve(line2(0) - talkBase, slope2 - talkSlope, 0),
+        );
+      }
+      t = clamp(t, 0, 1);
+    }
+
+    const r0 = minRocks[0] + t * deltaRocks[0];
+    let left = Math.max(width * 0.125, clear - r0 * MULTI_STONE_FACE.left);
+    const rocks: MultiStoneSlot[] = [];
+    for (let i = 0; i < n; i += 1) {
+      const rockWidth = minRocks[i] + t * deltaRocks[i];
+      rocks.push({ id: tier[i].id, left, width: rockWidth });
+      left += rockWidth + gap;
+    }
+    return { rocks, channel, gap };
+  }
+  return null;
 }

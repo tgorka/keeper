@@ -62,6 +62,8 @@ export interface RoomProps {
   title: string;
   /** Where the stone's face is; `null` where there is none for it, `undefined` while the map has not said. */
   face: Rect | null | undefined;
+  /** Named faces in bounding-box-local coordinates when the room stands on several stones; `null` for one stone. */
+  faces?: Readonly<Record<string, Rect>> | null;
   /** Something of the map's is unfolded over the stones. */
   makesWay: boolean;
   handle: RefObject<RoomHandle | null>;
