@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileControl, FilePerson, FileRoom } from "@/lib/viewers/file-frame";
-import { FileBar } from "./file-bar";
+import { FileBar, type FrameFileControl } from "./file-bar";
 import { createFrameStore } from "./frame-store";
 
 const control = (id: string, more: Partial<FileControl> = {}): FileControl => ({
@@ -191,5 +191,72 @@ describe("the bar under a pen", () => {
     say({ people: [ADA] });
     expect(people()).toHaveTextContent("Ada");
     expect(stands()).toBe(LEAST);
+  });
+});
+
+describe("frame-supplied Ask control (story 3.4)", () => {
+  it("fits Ask about this file through measurement and More overflow, forwarding keyboard origin without wiring FileBar isPress", () => {
+    const onAsk = vi.fn();
+    const store = createFrameStore({ requestRoom: vi.fn(), openFile: vi.fn(), ask: vi.fn() });
+    store.host.say({ badge: "PAGE" });
+    act(() => store.host.viewer.say({ title: { text: "North ridge" }, controls: PAGE }));
+    const frameControls: FrameFileControl[] = [
+      {
+        id: "ask-about-file",
+        label: "Ask about this file",
+        icon: "?",
+        hint: "Begins a new conversation about this. · Alt+A",
+        keys: "Alt+A",
+        spare: true,
+        group: "frame-ask",
+        run: () => onAsk({ keyboard: false }),
+        runWithMeta: (_button, meta) => onAsk(meta),
+      },
+    ];
+    const renderBar = (w: number) => {
+      wide = w;
+      return (
+        <FileBar
+          store={store}
+          room="stone"
+          rooms={["stone", "full"]}
+          width={w}
+          title="North ridge"
+          back="Back to list"
+          isDown={() => false}
+          onBack={() => {}}
+          onRoom={() => {}}
+          onViews={() => {}}
+          frameControls={frameControls}
+        />
+      );
+    };
+
+    const { rerender } = render(renderBar(820));
+    const askBtn = screen.getByRole("button", { name: "Ask about this file" });
+    expect(askBtn).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    expect(askBtn).toHaveAttribute("title", expect.stringContaining("Alt+A"));
+    // FileBar's own isPress handler ignores frameControls so River/OpenFile stays the single Alt+A owner.
+    fireEvent.keyDown(askBtn, { key: "a", altKey: true });
+    expect(onAsk).not.toHaveBeenCalled();
+
+    // Pointer click (detail=1) forwards keyboard: false; keyboard click (detail=0) forwards keyboard: true.
+    fireEvent.click(askBtn, { detail: 1 });
+    expect(onAsk).toHaveBeenLastCalledWith({ keyboard: false });
+    fireEvent.click(askBtn, { detail: 0 });
+    expect(onAsk).toHaveBeenLastCalledWith({ keyboard: true });
+
+    // Narrow bar moves spare Ask control into More overflow cleanly and preserves keyboard origin there too.
+    rerender(renderBar(560));
+    expect(screen.queryByRole("button", { name: "Ask about this file" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    const item = screen.getByRole("menuitem", { name: /Ask about this file/ });
+    expect(item).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    fireEvent.click(item, { detail: 0 });
+    expect(onAsk).toHaveBeenLastCalledWith({ keyboard: true });
+
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /Ask about this file/ }), { detail: 1 });
+    expect(onAsk).toHaveBeenLastCalledWith({ keyboard: false });
   });
 });

@@ -676,6 +676,13 @@ pub trait Replica: Send + Sync {
     ) -> Result<CommandResult, ReplicaError>;
     /// Run a round now rather than at the next heartbeat.
     fn sync_now(&self);
+    /// Lock-free atomic source-change generation (`even` = idle, `odd` = SQLite
+    /// write or apply commit in progress). Advances before and after every
+    /// local, pull, and realtime SQLite commit without touching watch channels
+    /// or taking locks.
+    fn source_write_gen(&self) -> u64 {
+        0
+    }
     /// The state its owner last published.
     fn state(&self) -> ReplicaState;
     /// Every state its owner publishes from now on.

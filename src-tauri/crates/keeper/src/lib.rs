@@ -91,6 +91,8 @@ mod files_drives;
 // keeper-files on iPhone and Android (119.5): app-container folders and
 // asked-for foreground rounds.
 mod files_phone;
+// An iPhone's copies of the files a person picks: taken, and let go once keeper has their bytes.
+mod picked_ipc;
 // What a phone lends keeper's core, which binds the files module to its domains
 // (D-108).
 mod phone_core;
@@ -1561,6 +1563,10 @@ pub fn run_with(mode: Mode) {
             // A phone runs no watcher (Epic 66, AD-198, NFR-57): it refreshes
             // its `keeper-files` drives once here, on open, again on
             // `RunEvent::Resumed` below — a battery is not a wall socket.
+            #[cfg(target_os = "ios")]
+            if let Ok(data_dir) = app.state::<ipc::AppState>().platform.data_dir() {
+                picked_ipc::begin(&data_dir);
+            }
             #[cfg(not(desktop))]
             files_phone::phone_files_all(app.handle(), "launch");
 

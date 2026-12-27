@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use super::file::{temp_name, Hooks};
 use super::render::PART_MAX;
 use super::{local, save, PAUSE};
-use crate::bench::{settle, Bench, Planted};
+use crate::bench::{at_rest, settle, Bench, Planted};
 use crate::{Companion, Fault, Notice, Subscriber};
 
 const DRIVE: &str = "files:https://hq.example/work/files";
@@ -50,6 +50,7 @@ const SECRETS: &[&str] = &[
 struct Drive {
     bench: Bench,
     root: TempDir,
+    drive_id: String,
 }
 
 fn reader(id: &str) -> Reader {
@@ -60,15 +61,19 @@ fn reader(id: &str) -> Reader {
     }
 }
 
-fn facts(root: &Path) -> DriveFacts {
+fn facts_for(root: &Path, domain: &str, drive_id: &str) -> DriveFacts {
     DriveFacts {
-        id: DRIVE.to_owned(),
-        domain: "work".to_owned(),
+        id: drive_id.to_owned(),
+        domain: domain.to_owned(),
         name: "files".to_owned(),
         root: Some(root.to_owned()),
         readers: Some(vec![reader("ana")]),
         sessions: Some(ZONE.to_owned()),
     }
+}
+
+fn facts(root: &Path) -> DriveFacts {
+    facts_for(root, "work", DRIVE)
 }
 
 fn project() -> ProjectRecord {
@@ -83,6 +88,11 @@ fn project() -> ProjectRecord {
 
 impl Drive {
     fn new() -> Self {
+        Self::on_domain("work")
+    }
+
+    fn on_domain(domain: &str) -> Self {
+        let drive_id = format!("files:https://hq.example/{domain}/files");
         let secrets = SECRETS.iter().map(|s| (*s).to_owned()).collect();
         let script = Script {
             projects: vec![project()],
@@ -92,9 +102,15 @@ impl Drive {
         bench.clock.set(BEGUN + 3_600_000);
         let root = tempfile::tempdir().expect("a drive");
         std::fs::create_dir(root.path().join(ZONE)).expect("the zone");
-        bench.drives.set(vec![facts(root.path())]);
-        bench.drives.keep(DRIVE, "60-sessions/active");
-        Self { bench, root }
+        bench
+            .drives
+            .set(vec![facts_for(root.path(), domain, &drive_id)]);
+        bench.drives.keep(&drive_id, "60-sessions/active");
+        Self {
+            bench,
+            root,
+            drive_id,
+        }
     }
 
     fn companion(&self) -> &Arc<Companion> {
@@ -109,7 +125,7 @@ impl Drive {
                 &Consent {
                     scope,
                     project_title: None,
-                    drive: DRIVE.to_owned(),
+                    drive: self.drive_id.clone(),
                     readers: vec!["ana".to_owned()],
                     since_ms,
                 },
@@ -235,6 +251,7 @@ fn message(id: &str, role: Role, text: &str) -> Message {
         inherited: false,
         tool_calls: 0,
         attachments: Vec::new(),
+        about_subject: None,
     }
 }
 
@@ -325,14 +342,14 @@ async fn a_run_that_ends_is_written_five_seconds_later() {
     let mut notices = drive.companion().notices().subscribe();
     let running = drive.companion().start();
     drive.bench.fake.called("archived", 1).await;
-    settle().await;
+    at_rest().await;
     drive.list(drive.companion(), std::slice::from_ref(&t1));
 
     let from = tokio::time::Instant::now();
     drive.companion().notices().say(ended(&t1));
-    settle().await;
+    at_rest().await;
     tokio::time::advance(PAUSE - Duration::from_millis(100)).await;
-    settle().await;
+    at_rest().await;
     assert!(drive.conversations().is_empty(), "not before 5 s");
     heard(&mut notices, saved(&t1.id)).await;
     assert!(from.elapsed() >= PAUSE && from.elapsed() < Duration::from_secs(60));
@@ -377,7 +394,7 @@ async fn one_conversation_stays_one_file() {
     drive.say(&t1.id, &turn(2));
     let mut notices = drive.companion().notices().subscribe();
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
 
     drive.companion().notices().say(ended(&t1));
     heard(&mut notices, saved(&t1.id)).await;
@@ -418,10 +435,10 @@ async fn one_conversation_stays_one_file() {
     let again = drive.bench.restarted();
     let mut notices = again.notices().subscribe();
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     tokio::time::sleep(Duration::from_secs(30)).await;
-    settle().await;
+    at_rest().await;
     again.stop(running).await;
     assert_eq!(drive.read(&first[0]), text);
     assert_eq!(drive.conversations(), first);
@@ -462,7 +479,7 @@ async fn what_ended_while_off_is_written_oldest_first() {
     drive.list(&again, &[a.clone(), b.clone(), c.clone()]);
     let mut notices = again.notices().subscribe();
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     let first = heard(&mut notices, |n| matches!(n, Notice::Saved { .. })).await;
     let second = heard(&mut notices, |n| matches!(n, Notice::Saved { .. })).await;
@@ -478,7 +495,7 @@ async fn what_ended_while_off_is_written_oldest_first() {
         )
     );
     tokio::time::sleep(Duration::from_secs(30)).await;
-    settle().await;
+    at_rest().await;
     again.stop(running).await;
     let files = drive.conversations();
     assert_eq!(files.len(), 3);
@@ -671,7 +688,7 @@ async fn an_earlier_file_name_is_kept_after_a_restart() {
     drive.list(&again, std::slice::from_ref(&t1));
     let mut notices = again.notices().subscribe();
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     heard(&mut notices, saved(&t1.id)).await;
     again.stop(running).await;
@@ -982,7 +999,7 @@ async fn drives_not_open_yet_stop_nothing() {
     let mut notices = drive.companion().notices().subscribe();
     drive.companion().notices().say(ended(&t1));
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     let read = || crate::status::status(drive.companion());
     let status = read().await;
     assert_eq!(
@@ -1028,10 +1045,10 @@ async fn only_what_was_chosen_is_kept() {
     drive.list(drive.companion(), std::slice::from_ref(&t1));
     drive.say(&t1.id, &turn(2));
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     ran(&drive, &t1);
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     assert!(drive.conversations().is_empty());
     assert_eq!(
         drive.save(drive.companion(), &t1.id).await,
@@ -1047,7 +1064,7 @@ async fn only_what_was_chosen_is_kept() {
         drive.say(&t1.id, &turn(2));
         let mut notices = drive.companion().notices().subscribe();
         let running = drive.companion().start();
-        settle().await;
+        at_rest().await;
         ran(&drive, &t1);
         heard(&mut notices, saved(&t1.id)).await;
         assert_eq!(drive.conversations().len(), 1, "{scope:?}");
@@ -1073,10 +1090,10 @@ async fn only_what_was_chosen_is_kept() {
     drive.list(drive.companion(), std::slice::from_ref(&t1));
     drive.say(&t1.id, &turn(2));
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     ran(&drive, &t1);
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     drive.companion().stop(running).await;
     assert!(drive.conversations().is_empty());
     // The run's stop forgot what it read and what stopped it; a save says it
@@ -1095,10 +1112,10 @@ async fn only_what_was_chosen_is_kept() {
     drive.list(drive.companion(), std::slice::from_ref(&t1));
     drive.say(&t1.id, &turn(2));
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     ran(&drive, &t1);
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     assert!(drive.conversations().is_empty());
     drive
         .save(drive.companion(), &t1.id)
@@ -1350,7 +1367,7 @@ async fn what_was_archived_while_off_is_written() {
     let again = drive.bench.restarted();
     let mut notices = again.notices().subscribe();
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     heard(&mut notices, saved(&t1.id)).await;
     again.stop(running).await;
@@ -1381,7 +1398,7 @@ async fn a_catch_up_reads_nothing_it_already_saw() {
     let mut notices = drive.companion().notices().subscribe();
     let before = drive.bench.fake.calls();
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     for _ in 0..3 {
         drive.companion().notices().say(Notice::Listed);
         tokio::time::sleep(PAUSE * 2).await;
@@ -1529,7 +1546,7 @@ async fn a_change_of_drives_writes_what_was_refused() {
     drive.say(&t1.id, &turn(2));
     let mut notices = drive.companion().notices().subscribe();
     let running = drive.companion().start();
-    settle().await;
+    at_rest().await;
     drive.companion().notices().say(ended(&t1));
     heard(&mut notices, |n| *n == Notice::HistoryChanged).await;
     assert!(drive.conversations().is_empty());
@@ -1660,7 +1677,7 @@ fn with_another(drive: &Drive) -> TempDir {
 async fn ran(drive: &Drive, thread: &ThreadRecord) {
     drive.companion().notices().say(ended(thread));
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
 }
 
 /// E01-REQ-23: a yes is for its own drive and readers, from then on: what was
@@ -1706,7 +1723,7 @@ async fn a_new_yes_covers_no_older_conversation() {
             .expect("chosen");
         drive.say(&t1.id, &turn(4));
         let running = drive.companion().start();
-        settle().await;
+        at_rest().await;
         ran(&drive, &t1).await;
         let there = || {
             let mut count = 0;
@@ -1959,7 +1976,7 @@ async fn what_left_the_list_while_off_is_written() {
     });
     let running = drive.companion().start();
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     let files = drive.conversations();
     assert_eq!(files.len(), 2, "{files:?}");
     for (id8, state) in [("arch-aaa", "archived"), (&id[..8], "settled")] {
@@ -2116,12 +2133,12 @@ async fn a_deleted_file_is_written_again_only_when_asked() {
     t1.updated_at_ms += 1;
     drive.list(&again, std::slice::from_ref(&t1));
     let running = again.start();
-    settle().await;
+    at_rest().await;
     again.notices().say(Notice::Listed);
     tokio::time::sleep(PAUSE * 3).await;
     again.notices().say(Notice::Settled(Box::new(t1.clone())));
     tokio::time::sleep(PAUSE * 3).await;
-    settle().await;
+    at_rest().await;
     assert!(
         drive.conversations().is_empty(),
         "{:?}",
@@ -2217,7 +2234,7 @@ async fn what_the_person_calls_things_is_in_no_log() {
     let mut notices = drive.companion().notices().subscribe();
     let running = drive.companion().start();
     drive.bench.fake.called("transcript", 1).await;
-    settle().await;
+    at_rest().await;
     drive.companion().notices().say(ended(&t1));
     heard(&mut notices, saved(&t1.id)).await;
     drive.companion().stop(running).await;
@@ -2343,14 +2360,14 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
 
     let running = drive.companion().start();
     drive.bench.fake.called("snapshot", 1).await;
-    settle().await;
+    at_rest().await;
     drive.companion().notices().say(ended(&unkept));
     drive
         .companion()
         .notices()
         .say(Notice::Settled(Box::new(unkept.clone())));
     tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
-    settle().await;
+    at_rest().await;
 
     // 1. Nothing reached the drive, the history store, or any log.
     assert!(drive.conversations().is_empty(), "no conversation file");
@@ -2415,7 +2432,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
             .await
         })
     };
-    settle().await;
+    at_rest().await;
     crate::history::keep(
         drive.companion(),
         keeper_companion_api::KeepInput {
@@ -2462,7 +2479,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
             .await
         })
     };
-    settle().await;
+    at_rest().await;
     let status = crate::history::keep(
         drive.companion(),
         keeper_companion_api::KeepInput {
@@ -2501,7 +2518,7 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
     drive.say(later_id, &turn(2));
     drive.companion().notices().say(ended(&later));
     tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
-    settle().await;
+    at_rest().await;
     assert_eq!(
         drive.conversations().len(),
         1,
@@ -2518,4 +2535,479 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
     assert!(!logged_after.contains("after-revoke-canary"));
 
     drive.companion().stop(running).await;
+}
+
+/// Story 3.4: `t3_about` is written ONLY on consented saves, strictly filtered
+/// by non-inherited direct-person authorship, saved drive domain, canonical
+/// URI, and surviving shaped/redacted line 1. Cross-domain, model, inherited,
+/// redacted, and unconsented/removed-consent/changed-reader conversations never
+/// emit or write `t3_about`.
+#[tokio::test(start_paused = true)]
+async fn t3_about_honours_consent_domain_authorship_and_redaction() {
+    use keeper_ports::companion::AboutSubjectLink;
+
+    let make_subject = |domain: &str, node_id: &str| AboutSubjectLink {
+        domain: domain.to_owned(),
+        node_id: node_id.to_owned(),
+        uri: keeper_link_api::node_link(domain, node_id),
+    };
+    let subject_msg = |id: &str, role: Role, domain: &str, node_id: &str, inherited: bool| {
+        let subj = make_subject(domain, node_id);
+        let text = format!("About \"Item {node_id}\" ({}):\n\nTell me more.", subj.uri);
+        Message {
+            inherited,
+            about_subject: Some(subj),
+            ..message(id, role, &text)
+        }
+    };
+
+    // 1. Consent absent -> refused, zero files written.
+    let drive = Drive::new();
+    let t1 = thread("t-about-1");
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    drive.say(
+        &t1.id,
+        &[subject_msg("m1", Role::Person, "work", "n1", false)],
+    );
+    assert_eq!(
+        drive.save(drive.companion(), &t1.id).await,
+        Err(Fault::Unavailable(CompanionReason::NoConsent))
+    );
+    assert!(drive.conversations().is_empty());
+
+    // 2. Changed readers -> refused, zero files written.
+    drive.choose(ConsentScope::All, SINCE);
+    let mut changed = facts(drive.root.path());
+    changed.readers = Some(vec![reader("ana"), reader("bob")]);
+    drive.bench.drives.set(vec![changed]);
+    assert_eq!(
+        drive.save(drive.companion(), &t1.id).await,
+        Err(Fault::Unavailable(CompanionReason::ReadersChanged))
+    );
+    assert!(drive.conversations().is_empty());
+
+    // Restore matching readers and test filtering:
+    // - m1: valid same-domain person subject (kept)
+    // - m2: model message carrying about_subject (excluded!)
+    // - m3: inherited person message carrying about_subject (excluded!)
+    // - m4: cross-domain subject ("other" != "work") (excluded!)
+    // - m5: secret inside node id -> redacted (excluded!)
+    // - m6: person message whose text was edited away (text does not match about_subject) (excluded!)
+    // - m7: second valid same-domain person subject (kept, chronological order)
+    // - m8: duplicate of m1 (deduped)
+    drive.bench.drives.set(vec![facts(drive.root.path())]);
+    let secret_node = "AKIAIOSFODNN7EXAMPLE";
+    let mut edited_away = subject_msg("m6", Role::Person, "work", "n-edited", false);
+    edited_away.text = "Actually never mind the link.".to_owned();
+    let msgs = vec![
+        subject_msg("m1", Role::Person, "work", "node-alpha", false),
+        subject_msg("m2", Role::Model, "work", "node-model", false),
+        subject_msg("m3", Role::Person, "work", "node-inherited", true),
+        subject_msg("m4", Role::Person, "other", "node-cross", false),
+        subject_msg("m5", Role::Person, "work", secret_node, false),
+        edited_away,
+        subject_msg("m7", Role::Person, "work", "node-beta", false),
+        subject_msg("m8", Role::Person, "work", "node-alpha", false),
+    ];
+    drive.say(&t1.id, &msgs);
+    drive.save(drive.companion(), &t1.id).await.expect("saved");
+
+    let files = drive.conversations();
+    assert_eq!(files.len(), 1);
+    let text = drive.read(&files[0]);
+    let raw_about = field(&text, "t3_about");
+    let parsed: Vec<String> = serde_json::from_str(raw_about).expect("valid JSON array");
+    assert_eq!(
+        parsed,
+        vec![
+            "keeper://d/work/node/node-alpha",
+            "keeper://d/work/node/node-beta",
+        ]
+    );
+    assert!(!text.contains(secret_node), "secret must never reach disk");
+
+    // 3. Consent removed -> subsequent save is refused and does not modify file.
+    drive
+        .bench
+        .history
+        .remove_consent(ENVIRONMENT, &ConsentScope::All)
+        .expect("removed");
+    let mut more = msgs.clone();
+    more.push(subject_msg("m9", Role::Person, "work", "node-gamma", false));
+    drive.say(&t1.id, &more);
+    assert_eq!(
+        drive.save(drive.companion(), &t1.id).await,
+        Err(Fault::Unavailable(CompanionReason::NoConsent))
+    );
+    assert_eq!(drive.read(&files[0]), text, "file untouched after revoke");
+}
+
+/// Story 3.4: an existing legacy file (written without `t3_about`, matching
+/// `written.sha256`) is compared in its original format in `place::continued`
+/// so a missing `t3_about` alone NEVER triggers a rewrite or creates another
+/// part (zero backfill). Only a genuine change adds `t3_about`, and an edited
+/// file still stands untouched while part 2 gets only part 2's subjects.
+#[tokio::test(start_paused = true)]
+async fn legacy_file_without_t3_about_is_not_rewritten_until_genuine_change() {
+    use keeper_ports::companion::AboutSubjectLink;
+
+    let drive = Drive::new();
+    drive.choose(ConsentScope::All, SINCE);
+    let mut t1 = thread("t-legacy-1");
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+
+    let subj1 = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-legacy".to_owned(),
+        uri: "keeper://d/work/node/node-legacy".to_owned(),
+    };
+    let text1 = format!("About \"Legacy\" ({}):\n\nFirst question.", subj1.uri);
+    // Simulate a legacy save written before Story 3.4 (no `about_subject` -> no `t3_about` in file).
+    let legacy_msgs = vec![
+        message("m1", Role::Person, &text1),
+        message("m2", Role::Model, "First answer."),
+    ];
+    drive.say(&t1.id, &legacy_msgs);
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("legacy save");
+    let files = drive.conversations();
+    assert_eq!(files.len(), 1);
+    let legacy_bytes = drive.read(&files[0]);
+    assert!(
+        !legacy_bytes.contains("t3_about:"),
+        "legacy file has no t3_about"
+    );
+
+    // Advance clock past PAUSE and re-save the exact same transcript, now WITH
+    // `about_subject: Some(subj1)` populated by the Story 3.4 decoder.
+    tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
+    drive.bench.clock.advance(60_000);
+    let upgraded_msgs = vec![
+        Message {
+            about_subject: Some(subj1.clone()),
+            ..message("m1", Role::Person, &text1)
+        },
+        message("m2", Role::Model, "First answer."),
+    ];
+    drive.say(&t1.id, &upgraded_msgs);
+    let mut notices = drive.companion().notices().subscribe();
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("unchanged save");
+    assert_eq!(drive.conversations(), files, "no extra part created");
+    assert_eq!(
+        drive.read(&files[0]),
+        legacy_bytes,
+        "legacy file must NOT be rewritten solely to backfill t3_about"
+    );
+    // Confirm no Notice::Saved fired.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), notices.next())
+            .await
+            .is_err(),
+        "unchanged legacy file must not emit Notice::Saved"
+    );
+
+    // Now a genuine change arrives (m3) -> replacement adds `t3_about` cleanly.
+    tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
+    drive.bench.clock.advance(60_000);
+    t1.updated_at_ms += 60_000;
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    let mut with_m3 = upgraded_msgs.clone();
+    with_m3.push(message("m3", Role::Person, "Follow-up."));
+    drive.say(&t1.id, &with_m3);
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("genuine replacement");
+    assert_eq!(drive.conversations(), files, "replaced in place");
+    let replaced = drive.read(&files[0]);
+    assert_eq!(
+        field(&replaced, "t3_about"),
+        r#"["keeper://d/work/node/node-legacy"]"#
+    );
+
+    // Edit part 1 by hand, add m4 with a new subject -> part 1 stands
+    // untouched, part 2 gets ONLY m4's subject (never m1's).
+    let edited = format!("{replaced}\nHand note.\n");
+    std::fs::write(drive.path(&files[0]), &edited).expect("edit");
+    tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
+    let subj2 = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-part2".to_owned(),
+        uri: "keeper://d/work/node/node-part2".to_owned(),
+    };
+    let mut with_m4 = with_m3;
+    with_m4.push(Message {
+        about_subject: Some(subj2.clone()),
+        ..message(
+            "m4",
+            Role::Person,
+            &format!("About \"Part 2\" ({}):\n\nNext.", subj2.uri),
+        )
+    });
+    drive.say(&t1.id, &with_m4);
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("part 2 saved");
+    assert_eq!(drive.read(&files[0]), edited, "edited copy must stand");
+    let part2 = files[0].replace(".md", "-2.md");
+    assert_eq!(drive.conversations(), [part2.clone(), files[0].clone()]);
+    let p2_text = drive.read(&part2);
+    assert_eq!(
+        field(&p2_text, "t3_about"),
+        r#"["keeper://d/work/node/node-part2"]"#
+    );
+}
+
+/// Story 3.4: Shaped-save path (`verified_entry_subject`) enforces exact
+/// parity with the shared TS/Rust subject grammar: rejected lines (empty or
+/// whitespace-only title, >120 scalars, disallowed joiners/variation selectors
+/// such as `é\u{200D}` or `a\u{FE0F}`, bidi/soft-hyphen/tag chars, single
+/// trailing LF/CR/CRLF, mixed separators) NEVER emit `t3_about`, even if
+/// `Message::about_subject` was set!
+#[tokio::test(start_paused = true)]
+async fn story_3_4_shaped_save_rejects_nonconforming_subject_vectors() {
+    use keeper_ports::companion::AboutSubjectLink;
+
+    let drive = Drive::new();
+    drive.choose(ConsentScope::All, SINCE);
+
+    let subj = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-grammar".to_owned(),
+        uri: "keeper://d/work/node/node-grammar".to_owned(),
+    };
+    let over_title = format!("About \"{}\" ({}):\n\nBody", "a".repeat(121), subj.uri);
+    let over_bytes = format!("About \"{}\" ({}):\n\nBody", "🌊".repeat(121), subj.uri);
+    let negatives = [
+        format!("About \"\" ({}):\n\nBody", subj.uri),
+        format!("About \"   \" ({}):\n\nBody", subj.uri),
+        format!("About \"é\u{200d}\" ({}):\n\nBody", subj.uri),
+        format!("About \"a\u{200d}\" ({}):\n\nBody", subj.uri),
+        format!("About \"a\u{fe0f}\" ({}):\n\nBody", subj.uri),
+        format!("About \"a\u{fe0e}\" ({}):\n\nBody", subj.uri),
+        format!("About \"a\u{fe00}\" ({}):\n\nBody", subj.uri),
+        format!("About \"а\u{200d}\" ({}):\n\nBody", subj.uri),
+        format!("About \"α\u{200c}\" ({}):\n\nBody", subj.uri),
+        format!("About \"x\u{061c}y\" ({}):\n\nBody", subj.uri),
+        format!("About \"x\u{00ad}y\" ({}):\n\nBody", subj.uri),
+        format!("About \"x\u{e0041}y\" ({}):\n\nBody", subj.uri),
+        format!("About \"Single LF\" ({}):\n", subj.uri),
+        format!("About \"Single CR\" ({}):\r", subj.uri),
+        format!("About \"Single CRLF\" ({}):\r\n", subj.uri),
+        format!("About \"Mixed\" ({}):\r\n\nBody", subj.uri),
+        format!("About \"Mixed2\" ({}):\n\r\nBody", subj.uri),
+        format!("About \"Extra\" ({}): extra\n\nBody", subj.uri),
+        over_title,
+        over_bytes,
+    ];
+
+    let mut t1 = thread("t-grammar-neg");
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    let neg_msgs: Vec<Message> = negatives
+        .iter()
+        .enumerate()
+        .map(|(i, text)| Message {
+            about_subject: Some(subj.clone()),
+            ..message(&format!("m-neg-{i}"), Role::Person, text)
+        })
+        .collect();
+    drive.say(&t1.id, &neg_msgs);
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("saved neg");
+    let files = drive.conversations();
+    assert_eq!(files.len(), 1);
+    let saved_neg = drive.read(&files[0]);
+    assert!(
+        !saved_neg.contains("t3_about:"),
+        "rejected subject vectors must NEVER produce t3_about:\n{saved_neg}"
+    );
+
+    // Positive vectors (exact EOF, exact CRLF blank, Arabic ZWNJ, emoji ZWJ,
+    // and extended-pictographic VS16) DO emit `t3_about`.
+    let mut t2 = thread("t-grammar-pos");
+    t1.updated_at_ms += 1;
+    drive.list(drive.companion(), &[t1, t2.clone()]);
+    let subj_eof = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-eof".to_owned(),
+        uri: "keeper://d/work/node/node-eof".to_owned(),
+    };
+    let subj_crlf = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-crlf".to_owned(),
+        uri: "keeper://d/work/node/node-crlf".to_owned(),
+    };
+    let subj_ar = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-arabic".to_owned(),
+        uri: "keeper://d/work/node/node-arabic".to_owned(),
+    };
+    let subj_zwj = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-emoji-zwj".to_owned(),
+        uri: "keeper://d/work/node/node-emoji-zwj".to_owned(),
+    };
+    let subj_vs16 = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-emoji-vs16".to_owned(),
+        uri: "keeper://d/work/node/node-emoji-vs16".to_owned(),
+    };
+    let pos_msgs = vec![
+        Message {
+            about_subject: Some(subj_eof.clone()),
+            ..message(
+                "m-pos-1",
+                Role::Person,
+                &format!("About \"Trimmed\" ({}):", subj_eof.uri),
+            )
+        },
+        Message {
+            about_subject: Some(subj_crlf.clone()),
+            ..message(
+                "m-pos-2",
+                Role::Person,
+                &format!("About \"CRLF\" ({}):\r\n\r\nQuestion", subj_crlf.uri),
+            )
+        },
+        Message {
+            about_subject: Some(subj_ar.clone()),
+            ..message(
+                "m-pos-3",
+                Role::Person,
+                &format!(
+                    "About \"\u{0628}\u{200c}\u{0647}\" ({}):\n\nQuestion",
+                    subj_ar.uri
+                ),
+            )
+        },
+        Message {
+            about_subject: Some(subj_zwj.clone()),
+            ..message(
+                "m-pos-4",
+                Role::Person,
+                &format!("About \"👩\u{200d}🔬\" ({}):\n\nQuestion", subj_zwj.uri),
+            )
+        },
+        Message {
+            about_subject: Some(subj_vs16.clone()),
+            ..message(
+                "m-pos-5",
+                Role::Person,
+                &format!("About \"☀\u{fe0f}\" ({}):\n\nQuestion", subj_vs16.uri),
+            )
+        },
+    ];
+    t2.updated_at_ms += 1;
+    drive.say(&t2.id, &pos_msgs);
+    drive
+        .save(drive.companion(), &t2.id)
+        .await
+        .expect("saved pos");
+    let pos_file = drive
+        .conversations()
+        .into_iter()
+        .find(|f| f != &files[0])
+        .expect("pos file");
+    let saved_pos = drive.read(&pos_file);
+    assert_eq!(
+        field(&saved_pos, "t3_about"),
+        r#"["keeper://d/work/node/node-eof", "keeper://d/work/node/node-crlf", "keeper://d/work/node/node-arabic", "keeper://d/work/node/node-emoji-zwj", "keeper://d/work/node/node-emoji-vs16"]"#
+    );
+
+    // Shared cross-language vector file (`subject_vectors.json`): every invalid
+    // vector (including `x\u{0600}\u{200D}y`, `x\u{06DD}\u{200D}y`, regional
+    // indicator `\u{1F1E6}\u{200D}`, `é\u{200D}`) produces ZERO `t3_about` even
+    // when `Message::about_subject` is pre-populated, and every valid vector
+    // (including `©\u{FE0F}`, `®\u{FE0F}`, `™\u{FE0E}`) emits its canonical URI.
+    let shared: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../keeper-ports/tests/subject_vectors.json"
+    ))
+    .expect("parse shared subject_vectors.json");
+    let shared_valid = shared["valid"].as_array().expect("valid array");
+    let shared_invalid = shared["invalid"].as_array().expect("invalid array");
+    assert!(!shared_valid.is_empty());
+    assert!(!shared_invalid.is_empty());
+
+    let shared_subj = AboutSubjectLink {
+        domain: "harbor".to_owned(),
+        node_id: "01JH0000000000000000000021".to_owned(),
+        uri: "keeper://d/harbor/node/01JH0000000000000000000021".to_owned(),
+    };
+    // Use a drive on domain `"harbor"` matching the vectors so invalid vectors
+    // are proven rejected by the subject/Unicode grammar (not domain filtering)
+    // and valid vectors emit `t3_about` verbatim.
+    let shared_neg_drive = Drive::on_domain("harbor");
+    shared_neg_drive.choose(ConsentScope::All, SINCE);
+    let t_shared_neg = thread("t-shared-neg");
+    shared_neg_drive.list(
+        shared_neg_drive.companion(),
+        std::slice::from_ref(&t_shared_neg),
+    );
+    let shared_neg_msgs: Vec<Message> = shared_invalid
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let text = entry["text"].as_str().expect("invalid text");
+            Message {
+                about_subject: Some(shared_subj.clone()),
+                ..message(&format!("m-sneg-{i}"), Role::Person, text)
+            }
+        })
+        .collect();
+    shared_neg_drive.say(&t_shared_neg.id, &shared_neg_msgs);
+    shared_neg_drive
+        .save(shared_neg_drive.companion(), &t_shared_neg.id)
+        .await
+        .expect("saved shared neg");
+    let shared_neg_files = shared_neg_drive.conversations();
+    assert_eq!(shared_neg_files.len(), 1);
+    let saved_shared_neg = shared_neg_drive.read(&shared_neg_files[0]);
+    assert!(
+        !saved_shared_neg.contains("t3_about:"),
+        "shared invalid subject vectors must NEVER produce t3_about:\n{saved_shared_neg}"
+    );
+
+    for (i, entry) in shared_valid.iter().enumerate() {
+        let name = entry["name"].as_str().expect("valid name");
+        let text = entry["text"].as_str().expect("valid text");
+        let domain = entry["domain"].as_str().expect("valid domain");
+        let node_id = entry["nodeId"].as_str().expect("valid nodeId");
+        let want_uri = keeper_link_api::node_link(domain, node_id);
+        let vec_drive = Drive::on_domain(domain);
+        vec_drive.choose(ConsentScope::All, SINCE);
+        let t_valid = thread(&format!("t-shared-pos-{i}"));
+        vec_drive.list(vec_drive.companion(), std::slice::from_ref(&t_valid));
+        let vec_subj = AboutSubjectLink {
+            domain: domain.to_owned(),
+            node_id: node_id.to_owned(),
+            uri: want_uri.clone(),
+        };
+        vec_drive.say(
+            &t_valid.id,
+            &[Message {
+                about_subject: Some(vec_subj),
+                ..message("m-spos-0", Role::Person, text)
+            }],
+        );
+        vec_drive
+            .save(vec_drive.companion(), &t_valid.id)
+            .await
+            .expect("saved shared pos");
+        let vec_files = vec_drive.conversations();
+        assert_eq!(vec_files.len(), 1, "vector {name:?}");
+        let saved_vec = vec_drive.read(&vec_files[0]);
+        assert_eq!(
+            field(&saved_vec, "t3_about"),
+            format!(r#"["{want_uri}"]"#),
+            "shared valid vector {name:?} must emit t3_about"
+        );
+    }
 }

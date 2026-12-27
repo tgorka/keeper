@@ -512,6 +512,9 @@ mod tests {
         fn sync_now(&self) {
             self.inner.sync_now();
         }
+        fn source_write_gen(&self) -> u64 {
+            self.inner.source_write_gen()
+        }
         fn state(&self) -> ReplicaState {
             self.inner.state()
         }

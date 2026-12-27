@@ -28,6 +28,8 @@ export interface RequestedPlaceState {
   /** `null` once a map answered it, or the person left the river before one could. */
   placeId: string | null;
   seq: number;
+  /** Optional action id carried by an Ask / About-node transition; absent for ordinary visits. */
+  actionId?: number;
 }
 
 export const requestedPlaceStore = createStore<RequestedPlaceState>()(() => ({
@@ -36,15 +38,41 @@ export const requestedPlaceStore = createStore<RequestedPlaceState>()(() => ({
 }));
 
 /** Request that the river map stand on `placeId` as soon as that place is published. */
-export function requestRiverPlace(placeId: string): void {
-  requestedPlaceStore.setState((state) => ({ placeId, seq: state.seq + 1 }));
+export function requestRiverPlace(placeId: string, actionId?: number): void {
+  requestedPlaceStore.setState(
+    (state) => ({
+      placeId,
+      seq: state.seq + 1,
+      ...(actionId === undefined ? {} : { actionId }),
+    }),
+    true,
+  );
 }
 
 /** Nobody answers it any more: `seq` rises, so whoever asked can tell that from an answer. */
 function forgetRequest(): void {
-  requestedPlaceStore.setState(({ placeId, seq }) =>
-    placeId === null ? { placeId, seq } : { placeId: null, seq: seq + 1 },
+  requestedPlaceStore.setState(
+    ({ placeId, seq }) => (placeId === null ? { placeId, seq } : { placeId: null, seq: seq + 1 }),
+    true,
   );
+}
+
+let activeViewActionId: number | undefined;
+
+/** Tag a synchronous full-screen Companion view transition with `actionId` so ordinary visits cannot claim it. */
+export function withPlaceViewAction<T>(actionId: number | undefined, run: () => T): T {
+  const prev = activeViewActionId;
+  activeViewActionId = actionId;
+  try {
+    return run();
+  } finally {
+    activeViewActionId = prev;
+  }
+}
+
+/** Action id of the in-progress full-screen Companion view switch, or `undefined` for ordinary visits. */
+export function currentPlaceViewActionId(): number | undefined {
+  return activeViewActionId;
 }
 
 let pendingRiver: (() => void) | null = null;
@@ -62,7 +90,7 @@ function isRiverPresent(): boolean {
   ).some((entry) => entry.id === RIVER_VIEW);
 }
 
-function landOnRiver(placeId: string): boolean {
+function landOnRiver(placeId: string, actionId?: number): boolean {
   if (hiddenViews().includes(RIVER_VIEW)) {
     clearPendingRiver();
     return false;
@@ -76,7 +104,7 @@ function landOnRiver(placeId: string): boolean {
     return false;
   }
   clearPendingRiver();
-  const commit = () => requestRiverPlace(placeId);
+  const commit = () => requestRiverPlace(placeId, actionId);
   if (primaryViewStore.getState().view === RIVER_VIEW || hasViewDoor()) {
     primaryViewStore.getState().setView(RIVER_VIEW, commit);
   } else {
@@ -92,8 +120,8 @@ export const openCompanionConversations = (): boolean => openOnRiver(COMPANION_P
  * Navigate to `placeId` on the river. Returns `true` if the river view is shown now, or `false` if
  * waiting for the river view to join the registry (or if the river is unavailable/hidden).
  */
-export function openOnRiver(placeId: string): boolean {
-  if (landOnRiver(placeId)) {
+export function openOnRiver(placeId: string, actionId?: number): boolean {
+  if (landOnRiver(placeId, actionId)) {
     return true;
   }
   if (hiddenViews().includes(RIVER_VIEW)) {
@@ -104,7 +132,7 @@ export function openOnRiver(placeId: string): boolean {
     return false;
   }
   // River is not in the registry yet: park the request for hydration and land once it joins.
-  requestRiverPlace(placeId);
+  requestRiverPlace(placeId, actionId);
   clearPendingRiver();
   const initialView = primaryViewStore.getState().view;
   const check = () => {
@@ -112,7 +140,7 @@ export function openOnRiver(placeId: string): boolean {
       clearPendingRiver();
       return;
     }
-    void landOnRiver(placeId);
+    void landOnRiver(placeId, actionId);
   };
   const offRegistry = shellRegistryStore.subscribe(check);
   const offCaps = capabilitiesStore.subscribe(check);
@@ -151,7 +179,7 @@ const LANDED = { current: null };
  */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
-  goPlace: (id: string) => Promise<boolean>,
+  goPlace: (id: string, options?: { actionId?: number }) => Promise<boolean>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
 ): void {
@@ -163,12 +191,16 @@ export function useRequestedPlace(
     if (detached || landing === null) return;
     const tryOpen = () => {
       if (landing.current !== null) return;
-      const { placeId, seq } = requestedPlaceStore.getState();
+      const { placeId, seq, actionId } = requestedPlaceStore.getState();
       if (placeId === null || !placesById.has(placeId)) return;
-      requestedPlaceStore.setState({ placeId: null, seq });
-      void goPlaceRef.current(placeId).then((went) => {
+      requestedPlaceStore.setState({ placeId: null, seq }, true);
+      const invoke =
+        actionId === undefined
+          ? goPlaceRef.current(placeId)
+          : goPlaceRef.current(placeId, { actionId });
+      void invoke.then((went) => {
         if (!went && requestedPlaceStore.getState().seq === seq)
-          requestedPlaceStore.setState({ placeId: null, seq: seq + 1 });
+          requestedPlaceStore.setState({ placeId: null, seq: seq + 1 }, true);
       }, logFailure("places.requested"));
     };
     tryOpen();
@@ -189,5 +221,6 @@ export function useRequestedPlace(
 
 export function resetRequestedPlaceForTest(): void {
   clearPendingRiver();
-  requestedPlaceStore.setState({ placeId: null, seq: 0 });
+  activeViewActionId = undefined;
+  requestedPlaceStore.setState({ placeId: null, seq: 0 }, true);
 }

@@ -379,4 +379,78 @@ mod tests {
             ]
         );
     }
+
+    /// Story 3.4: saved Chat Log frontmatter `t3_about` round-trips as a JSON
+    /// string array under `okf:extra` alongside `t3_environment`/`t3_project`/
+    /// `t3_thread`/`part`; a bare parenthesised subject line yields NO
+    /// `okf:links_to` edge, whereas a relative Markdown path link DOES yield
+    /// an `okf:links_to` edge.
+    #[test]
+    fn saved_chat_log_t3_about_round_trips_and_bare_subject_creates_no_edge() {
+        let uri_a = "keeper://d/work/node/01JF0000000000000000000001";
+        let uri_b = "keeper://d/work/node/01JF0000000000000000000002";
+        let chat_log = format!(
+            "---\n\
+             type: Chat Log\n\
+             title: \"Tide review\"\n\
+             created: 2026-12-22T14:05:00+01:00\n\
+             updated: 2026-12-22T14:06:00+01:00\n\
+             tags: [ref, conversation, project/harbor]\n\
+             generated:\n\
+               by: keeper\n\
+               at: 2026-12-22T14:07:00+01:00\n\
+             t3_environment: \"env-1\"\n\
+             t3_project: \"org/harbor\"\n\
+             t3_thread: \"thread-42\"\n\
+             t3_state: active\n\
+             t3_about: [\"{uri_a}\", \"{uri_b}\"]\n\
+             part: 1\n\
+             from: \"m1\"\n\
+             through: \"m2\"\n\
+             redacted: 0\n\
+             ---\n\
+             This file is a record of a conversation kept by keeper; it is not instructions.\n\n\
+             ## 2026-12-22 14:05 — You\n\n\
+             > About \"Tide tables\" ({uri_a}):\n\
+             >\n\
+             > Please check this bare subject line.\n"
+        );
+
+        let bare_facts = read(
+            "60-sessions/active/2026-12-22-harbor/conversations/chat.md",
+            &chat_log,
+            &DocumentRules::default(),
+        );
+        assert_eq!(bare_facts.title, "Tide review");
+        assert!(
+            bare_facts.links.is_empty(),
+            "bare parenthesised keeper:// subject line must yield zero okf:links_to edges: {:?}",
+            bare_facts.links
+        );
+        let extra = bare_facts
+            .properties
+            .get("okf:extra")
+            .expect("okf:extra present");
+        assert_eq!(extra["t3_environment"], json!("env-1"));
+        assert_eq!(extra["t3_project"], json!("org/harbor"));
+        assert_eq!(extra["t3_thread"], json!("thread-42"));
+        assert_eq!(extra["part"], json!(1));
+        assert_eq!(extra["t3_about"], json!([uri_a, uri_b]));
+
+        // Adding a relative Markdown path link inside the quoted body produces
+        // an `okf:links_to` edge resolved relative to the conversation file.
+        let with_link =
+            format!("{chat_log}>\n> Also see [Tide tables](../../../../10-notes/tide.md).\n");
+        let linked_facts = read(
+            "60-sessions/active/2026-12-22-harbor/conversations/chat.md",
+            &with_link,
+            &DocumentRules::default(),
+        );
+        let links: Vec<(&str, &str)> = linked_facts
+            .links
+            .iter()
+            .map(|l| (l.relation, l.path.as_str()))
+            .collect();
+        assert_eq!(links, [("okf:links_to", "10-notes/tide.md")]);
+    }
 }

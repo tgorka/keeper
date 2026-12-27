@@ -1256,9 +1256,13 @@ pub async fn agent_attach_path(
         serde_json::json!({"database": database, "session_id": session_id, "paths": paths})
     );
     let paths: Vec<std::path::PathBuf> = paths.into_iter().map(Into::into).collect();
-    blocking(move |hq| hq.stage_paths(&session(database, session_id), &paths))
-        .await
-        .map(Relayed::Here)
+    blocking(move |hq| {
+        let handles = hq.stage_paths(&session(database, session_id), &paths)?;
+        crate::picked_ipc::handed(&handles, &paths);
+        Ok(handles)
+    })
+    .await
+    .map(Relayed::Here)
 }
 
 /// A pasted attachment as `agent_attach_bytes` receives it, read and
@@ -1395,13 +1399,15 @@ pub async fn agent_attach_commit(
     );
     blocking(move |hq| {
         let focus = focus_of(focus.as_ref());
-        hq.commit_attachments(
+        let sent = hq.commit_attachments(
             &session(database, session_id),
             &handles,
             caption.as_deref().unwrap_or(""),
             &declines,
             focus.as_ref(),
-        )
+        );
+        crate::picked_ipc::spent(&handles, sent.is_ok());
+        sent
     })
     .await
     .map(Relayed::Here)
@@ -1419,6 +1425,7 @@ pub async fn agent_attach_release(
         serde_json::json!({"database": database, "session_id": session_id, "handles": handles})
     );
     hq()?.release_attachments(&session(database, session_id), &handles);
+    crate::picked_ipc::spent(&handles, false);
     Ok(Relayed::Here(()))
 }
 
