@@ -37,6 +37,7 @@ import {
   A2UI_KNOWN_CATALOG_IDS,
   A2UI_LOCKED_REASON,
   A2UI_TYPED_OWNER_CHANGED_REASON,
+  A2UI_TYPED_OWNER_UNKNOWN_REASON,
   A2UI_UNKNOWN_SURFACE_REASON,
   type A2uiStateGetOutput,
   type A2uiTransport,
@@ -1254,6 +1255,15 @@ export function typedToDraft(
 function isLockedError(error: unknown): boolean {
   return (
     isA2uiCallError(error) && error.code === "UNAVAILABLE" && error.reason === A2UI_LOCKED_REASON
+  );
+}
+
+/** This device does not know yet who is signed in. The text waits here, as under a lock. */
+function isOwnerUnknownError(error: unknown): boolean {
+  return (
+    isA2uiCallError(error) &&
+    error.code === "UNAVAILABLE" &&
+    error.reason === A2UI_TYPED_OWNER_UNKNOWN_REASON
   );
 }
 
@@ -3303,12 +3313,17 @@ export function createA2uiMirror(
             } else {
               revalidateStaleSiblingsOnLock(surfaceId, tracker.sweepId, tracker.fromLockSweep);
             }
-            if (!isLockedError(error)) {
+            if (!isLockedError(error) && !isOwnerUnknownError(error)) {
               report("a2ui.typed_get_failed", new Error("a2ui.typed_get failed"));
             }
             return;
           }
           report("a2ui.typed_get_failed", new Error("a2ui.typed_get failed"));
+          if (tracker.recheckAfterResolve) {
+            // Somebody saw a lock or another person while this read was on its way: that question
+            // is still open, and a read that failed for another reason does not answer it.
+            hydrateTyped(surfaceId, false);
+          }
         },
       )
       .finally(() => {
@@ -4217,7 +4232,7 @@ export function createA2uiMirror(
                 return false;
               }
               state.lastFailedWriteVersion = writeVersion;
-              if (isLockedError(error)) {
+              if (isLockedError(error) || isOwnerUnknownError(error)) {
                 // Preserve in-memory `/draft` text intact while locked; keep dirty and report unconfirmed.
                 return false;
               }
@@ -4686,7 +4701,13 @@ export function createA2uiMirror(
 
   /** Whether an opening's full snapshot is another document than the entry held at its revision. */
   const openingReplaces = (batch: A2uiBatchVm, entry: A2uiSurfaceEntry): boolean => {
-    const next = applyMessages(batch, null, false).entry;
+    let next: A2uiSurfaceEntry | null;
+    try {
+      next = applyMessages(batch, null, false).entry;
+    } catch {
+      // It is refused where it is committed. The former panel's text goes all the same.
+      return true;
+    }
     const same = (a: unknown, b: unknown): boolean => {
       if (Array.isArray(a) || Array.isArray(b)) {
         return (

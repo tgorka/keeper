@@ -8,6 +8,7 @@ import { logFailure } from "@/lib/failure";
 import {
   A2UI_LOCKED_REASON,
   A2UI_TYPED_OWNER_CHANGED_REASON,
+  A2UI_TYPED_OWNER_UNKNOWN_REASON,
   A2UI_UNKNOWN_SURFACE_REASON,
 } from "@/lib/ipc/a2ui-call-error";
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
@@ -89,6 +90,11 @@ export interface MemoryA2uiTransport {
   failNextStart(reason: string): void;
   /** Switch the simulated authoritative account owner, advancing the monotonic turn token. */
   setOwner(ownerKey: string): void;
+  /**
+   * Nobody was known yet (`TypedOwner::unknown`): reads are empty and `typed_keep` is refused, and the
+   * turns given out stay good for the owner {@link setOwner} says first.
+   */
+  setOwnerUnknownYet(): void;
   /** Simulate a locked daemon (`UNAVAILABLE`, reason `"locked"`) for `typed_*` calls. */
   setLocked(locked: boolean): void;
   /** Inspect stored typed text for `surfaceId` under `ownerKey` (defaults to current owner). */
@@ -114,6 +120,14 @@ function lockedError(): Error {
   return Object.assign(new Error("UNAVAILABLE"), {
     code: "UNAVAILABLE",
     reason: A2UI_LOCKED_REASON,
+    retryable: true,
+  });
+}
+
+function ownerUnknownError(): Error {
+  return Object.assign(new Error("UNAVAILABLE"), {
+    code: "UNAVAILABLE",
+    reason: A2UI_TYPED_OWNER_UNKNOWN_REASON,
     retryable: true,
   });
 }
@@ -196,6 +210,7 @@ export function createMemoryA2uiTransport(
   let nextTurn = 1;
   let nextEpoch = 1;
   let locked = false;
+  let ownerUnknown = false;
   const typedByOwner = new Map<string, Map<string, Record<string, unknown>>>();
   const issuedTurns = new Map<string, number>();
 
@@ -419,6 +434,9 @@ export function createMemoryA2uiTransport(
       ) {
         throw ownerChangedError();
       }
+      if (ownerUnknown) {
+        throw ownerUnknownError();
+      }
       const map = ownerTyped(currentOwner);
       if (Object.keys(input.typed).length === 0) {
         map.delete(input.surface_id);
@@ -540,7 +558,17 @@ export function createMemoryA2uiTransport(
     failNextStart(reason) {
       failStart = reason;
     },
+    setOwnerUnknownYet() {
+      ownerUnknown = true;
+      currentOwner = "\u0000unknown";
+      issuedTurns.clear();
+    },
     setOwner(ownerKey) {
+      if (ownerUnknown) {
+        ownerUnknown = false;
+        currentOwner = ownerKey;
+        return;
+      }
       if (ownerKey !== currentOwner) {
         currentOwner = ownerKey;
         issuedTurns.clear();

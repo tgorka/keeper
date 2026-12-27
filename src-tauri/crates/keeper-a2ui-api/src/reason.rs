@@ -113,6 +113,10 @@ pub const RESERVED: &str = "a2ui_reserved";
 /// panel's typed text was last read (or a kept state holds another account's
 /// unsent typed text), so the write or removal is refused and nothing changes.
 pub const TYPED_OWNER_CHANGED: &str = "a2ui_typed_owner_changed";
+/// `UNAVAILABLE`: this device does not know yet who is signed in, or cannot read
+/// it, so typed text is neither kept nor given out. It is asked for again once the
+/// person is known.
+pub const TYPED_OWNER_UNKNOWN: &str = "a2ui_typed_owner_unknown";
 /// `RESOURCE_EXHAUSTED`: the unsent typed text on a panel is over
 /// `a2uiTypedMaxBytes`.
 pub const TYPED_BYTES: &str = "a2ui_typed_bytes";
@@ -128,6 +132,8 @@ pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
 pub const RESOURCE_EXHAUSTED: &str = "RESOURCE_EXHAUSTED";
 /// `CONFLICT`.
 pub const CONFLICT: &str = "CONFLICT";
+/// `UNAVAILABLE`.
+pub const UNAVAILABLE: &str = "UNAVAILABLE";
 
 /// Every reason with the code it is refused with.
 pub const ALL: &[(&str, &str)] = &[
@@ -167,6 +173,7 @@ pub const ALL: &[(&str, &str)] = &[
     (KEPT_BYTES, RESOURCE_EXHAUSTED),
     (RESERVED, CONFLICT),
     (TYPED_OWNER_CHANGED, CONFLICT),
+    (TYPED_OWNER_UNKNOWN, UNAVAILABLE),
     (TYPED_BYTES, RESOURCE_EXHAUSTED),
     (TYPED, INVALID_ARGUMENT),
 ];

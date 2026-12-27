@@ -772,10 +772,14 @@ fn modules(
             })
             .collect()
     });
-    let a2ui_owner = crate::desktop::typed_owner_provider({
-        let hq = hq.clone();
-        move || hq.clone()
-    });
+    let a2ui_owner = crate::desktop::typed_owner_provider(
+        {
+            let hq = hq.clone();
+            move || hq.clone()
+        },
+        // keeperd has its client from the first moment, or none at all.
+        || true,
+    );
     let mut modules: Vec<Arc<dyn Module>> = vec![
         keeper_runtime::app_module_with_domains(domains, crate::desktop::home(hq)),
         Arc::new(
@@ -975,10 +979,14 @@ fn open_a2ui(
 ) -> Result<(), HeadlessError> {
     let settings = keeper_a2ui::SyncSettings::parse(store.a2ui_sync().0.as_deref(), None);
     let hq = hq.map(DaemonHq::hq);
-    let owner = crate::desktop::typed_owner_provider({
-        let hq = hq.clone();
-        move || hq.clone()
-    });
+    let owner = crate::desktop::typed_owner_provider(
+        {
+            let hq = hq.clone();
+            move || hq.clone()
+        },
+        // keeperd has its client from the first moment, or none at all.
+        || true,
+    );
     if settings.target.is_none() {
         store::opened(A2UI_DB);
         let composed = keeper_a2ui::compose_with_owner(

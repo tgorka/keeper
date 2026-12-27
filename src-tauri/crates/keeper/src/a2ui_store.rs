@@ -257,7 +257,7 @@ fn open_in(
         return None;
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let owner = keeper_daemon::typed_owner_provider(crate::hq_ipc::service);
+    let owner = keeper_daemon::typed_owner_provider(crate::hq_ipc::service, crate::hq_ipc::started);
     let linked = link.is_some();
     let composed = match keeper_a2ui::compose_with_owner(
         data_dir,

@@ -801,6 +801,69 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
     expect(a2uiApp().draft("paired_panel")).toBeUndefined();
   });
 
+  it("keeps what is typed before it is known who is signed in, and saves it for them once it is", async () => {
+    vi.useFakeTimers();
+    try {
+      const status: HqStatusVm = {
+        server: "https://hq.example.test",
+        phase: "notPaired",
+        device: null,
+        databases: [],
+        devices: [],
+        waitingHere: 0,
+        sentence: "",
+        offer: null,
+        signIn: { state: "unavailable", namePending: false, sentence: null },
+        holder: { kind: "failed" },
+      };
+      let deliver!: (vm: HqStatusVm) => void;
+      vi.mocked(hqStatusSubscribe).mockImplementation(async (cb) => {
+        deliver = cb;
+        cb(status);
+        return "hq-holder-sub";
+      });
+      const base = createMemoryA2uiTransport();
+      base.seedTyped("early_panel", { "/draft/note": "of nobody" }, "local");
+      base.setOwnerUnknownYet();
+      base.agent.upsert("early_panel", { components: FORM });
+      resetA2uiAppForTest(base.transport);
+      startA2uiSurfaces();
+      const page = await pageThatEnds();
+      a2uiApp().rememberDraft("early_panel", { note: "typed at once" });
+      await vi.advanceTimersByTimeAsync(6_000);
+      // It stays under the person's eyes, is nobody's on the disk, and a quit says so.
+      expect(a2uiApp().draft("early_panel")).toEqual({ note: "typed at once" });
+      for (const owner of ["local", "ana"]) {
+        expect(base.peekTyped("early_panel", owner)?.["/draft/note"]).not.toBe("typed at once");
+      }
+      page.quits(41);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.said(41)).toBe(false);
+
+      // The same phase, server and device: only whose it is was read at last.
+      base.setOwner("ana");
+      deliver({
+        ...status,
+        holder: {
+          kind: "person",
+          server: "https://hq.example.test",
+          actorId: "ana",
+          clientId: "ana.1",
+        },
+      });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(a2uiApp().draft("early_panel")).toEqual({ note: "typed at once" });
+      expect(base.peekTyped("early_panel", "ana")).toEqual({ "/draft/note": "typed at once" });
+      expect(base.peekTyped("early_panel", "local")).toEqual({ "/draft/note": "of nobody" });
+      page.quits(42);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.said(42)).toBe(true);
+      page.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("revalidates hidden scoped intents on unbound dismiss and does not say that all is written when unscoped edits are discarded (R806, R818)", async () => {
     vi.useFakeTimers();
     try {

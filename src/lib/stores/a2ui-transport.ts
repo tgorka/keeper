@@ -37,6 +37,7 @@ export const A2UI_PANEL_KIND: A2uiPanelKind = "a2ui";
 export {
   A2UI_LOCKED_REASON,
   A2UI_TYPED_OWNER_CHANGED_REASON,
+  A2UI_TYPED_OWNER_UNKNOWN_REASON,
   A2UI_UNKNOWN_SURFACE_REASON,
   type A2uiCallError,
   isA2uiCallError,

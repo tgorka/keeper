@@ -454,6 +454,8 @@ struct OwnerTracker {
     last: Option<OwnerSnapshot>,
     last_issued: u64,
     surface_turns: BTreeMap<(String, u64), u64>,
+    /// Whether it was ever said whose this device is, since the store opened.
+    ever_known: bool,
 }
 
 impl OwnerTracker {
@@ -463,6 +465,7 @@ impl OwnerTracker {
             last: None,
             last_issued: 0,
             surface_turns: BTreeMap::new(),
+            ever_known: false,
         }
     }
 
@@ -473,10 +476,28 @@ impl OwnerTracker {
     fn snapshot(&mut self) -> OwnerSnapshot {
         let now = (self.provider)();
         if self.last.as_ref() != Some(&now) {
-            self.surface_turns.clear();
+            // Nothing was given out or kept while nobody had been known yet, and whoever
+            // is known first is who typed meanwhile: those turns stay good.
+            if self.ever_known {
+                self.surface_turns.clear();
+            }
+            self.ever_known |= now.owner.is_known();
             self.last = Some(now.clone());
         }
         now
+    }
+
+    /// Whose a turn is now. Before anybody was known it may be
+    /// [`TypedOwner::unknown`]: panels are read and clicked then, and only what is
+    /// kept needs an owner. Once somebody was known, not knowing any more refuses,
+    /// for it may be another person by now.
+    fn turns_owner(&mut self) -> Result<TypedOwner, A2uiError> {
+        let owner = self.snapshot().owner;
+        if self.ever_known {
+            known(owner)
+        } else {
+            Ok(owner)
+        }
     }
 
     fn mint_turn(&self) -> Result<u64, A2uiError> {
@@ -498,7 +519,7 @@ impl OwnerTracker {
         surface_id: &str,
         surface_epoch: u64,
     ) -> Result<(TypedOwner, u64), A2uiError> {
-        let snap = self.snapshot();
+        let owner = self.turns_owner()?;
         let key = (surface_id.to_owned(), surface_epoch);
         let turn = if let Some(&existing) = self.surface_turns.get(&key) {
             existing
@@ -508,7 +529,7 @@ impl OwnerTracker {
             self.surface_turns.insert(key, fresh);
             fresh
         };
-        Ok((snap.owner, turn))
+        Ok((owner, turn))
     }
 
     fn verify_turn(
@@ -517,10 +538,10 @@ impl OwnerTracker {
         surface_epoch: u64,
         presented: u64,
     ) -> Result<TypedOwner, A2uiError> {
-        let snap = self.snapshot();
+        let owner = self.turns_owner()?;
         let key = (surface_id.to_owned(), surface_epoch);
         if self.surface_turns.get(&key) == Some(&presented) {
-            Ok(snap.owner)
+            Ok(owner)
         } else {
             Err(A2uiError::refuse(
                 reason::TYPED_OWNER_CHANGED,
@@ -532,6 +553,18 @@ impl OwnerTracker {
     fn prune_surface(&mut self, surface_id: &str, keep_epoch: Option<u64>) {
         self.surface_turns
             .retain(|(id, epoch), _| id != surface_id || keep_epoch == Some(*epoch));
+    }
+}
+
+/// `owner`, or a refusal while nobody can say whose this device is.
+pub(crate) fn known(owner: TypedOwner) -> Result<TypedOwner, A2uiError> {
+    if owner.is_known() {
+        Ok(owner)
+    } else {
+        Err(A2uiError::refuse(
+            reason::TYPED_OWNER_UNKNOWN,
+            "keeper does not know yet who is signed in on this device",
+        ))
     }
 }
 
@@ -1071,7 +1104,8 @@ impl Store {
     }
 
     /// Issue (or reuse for the unchanged snapshot and document epoch) the
-    /// active turn token for `(surface_id, surface_epoch)`.
+    /// active turn token for `(surface_id, surface_epoch)`. One issued before
+    /// anybody was known stays good for whoever is known first.
     pub(super) fn issue_typed_turn(
         &self,
         surface_id: &str,

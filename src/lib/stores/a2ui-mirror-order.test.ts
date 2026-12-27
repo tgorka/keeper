@@ -374,3 +374,71 @@ it("a recreated panel that differs in its title alone takes the new title at an 
   await tick();
   expect(m.store.getState().surfaces[id]?.title).toBe("Second");
 });
+
+it("a read that somebody doubted and that fails for another reason asks once more, and hides A under the lock", async () => {
+  const gEmit = gate();
+  const gRead = gate();
+  let failing = false;
+  const { f, m, reads } = await setup({
+    disk: "A-secret",
+    before: (op) => (op === emitOp ? gEmit.wait : undefined),
+    after: async (op, _s, n) => {
+      if (op === read && n === 3) {
+        await gRead.wait;
+        if (failing) throw Object.assign(new Error("INTERNAL"), { code: "INTERNAL", reason: "x" });
+      }
+    },
+  });
+  m.emitAction(id, click("A-secret"));
+  await tick();
+  f.agent.patch(id, [{ path: "/state/x", value: 1 }]);
+  f.agent.upsert(id, { components: form });
+  await tick();
+  f.setOwner("B");
+  f.setLocked(true);
+  gEmit.release();
+  await tick();
+  failing = true;
+  gRead.release();
+  await tick();
+  expect(m.draft(id)).toBeUndefined();
+  expect(reads()).toBe(4);
+});
+
+it("an opening for B that the page refuses leaves nothing of A's text", async () => {
+  const f = createMemoryA2uiTransport();
+  f.setOwner("A");
+  f.agent.upsert(id, { components: form });
+  f.seedTyped(id, { "/draft/a": "A-secret" });
+  let again: (() => void) | null = null;
+  const m = createA2uiMirror(
+    {
+      call: f.transport.call,
+      subscribe(onBatch, onOpened, onFailed, onComplete) {
+        again = () => {
+          f.transport.subscribe((batch) => {
+            // Its components are no list: refused whole.
+            const messages = (batch.messages as unknown[]).map((message) =>
+              typeof message === "object" && message !== null && "updateComponents" in message
+                ? { ...message, updateComponents: { surfaceId: id, components: "not a list" } }
+                : message,
+            ) as typeof batch.messages;
+            onBatch({ ...batch, messages }, { opening: true, openingId: 2 });
+          })();
+          onComplete?.(2);
+        };
+        return f.transport.subscribe(onBatch, onOpened, onFailed, onComplete);
+      },
+    },
+    { report: vi.fn() },
+  );
+  active.push(m);
+  m.start();
+  await tick();
+  expect(m.draft(id)).toEqual({ a: "A-secret" });
+  f.setOwner("B");
+  (again as (() => void) | null)?.();
+  await tick();
+  expect(m.draft(id)).toBeUndefined();
+  expect(m.store.getState().errors.length).toBeGreaterThan(0);
+});

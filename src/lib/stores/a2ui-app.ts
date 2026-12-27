@@ -93,7 +93,9 @@ function hqOwnerKey(vm: HqStatusVm): string {
   const server = vm.server ?? "";
   const clientId = vm.device?.clientId ?? "";
   const signInState = vm.signIn?.state ?? "";
-  return `${phase}\0${server}\0${clientId}\0${signInState}`;
+  // Whose this device is, as its own disk says: absent or failed until that was read.
+  const holder = JSON.stringify(vm.holder ?? null);
+  return `${phase}\0${server}\0${clientId}\0${signInState}\0${holder}`;
 }
 
 /** The document's transport: the Core API's, unless a test installed another. */

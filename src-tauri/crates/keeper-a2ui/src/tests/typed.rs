@@ -5717,3 +5717,93 @@ fn round9_saved_file_physical_typed_span_and_compact_export_fallback() {
         assert_eq!(newer_checked.reason.as_deref(), Some(reason::SAVED_NEWER));
     }
 }
+
+/// Typed before this device knows who is signed in (the secret store does not
+/// answer yet): nothing is kept or given out, a click goes through, and what was
+/// typed is the first known person's under the same turn. Once somebody was
+/// known, not knowing any more refuses, and the next person sees none of it.
+#[test]
+fn typed_text_waits_until_it_is_known_whose_it_is() {
+    const TYPED: &str = "zirkon-unknown-owner";
+    let dir = tempfile::tempdir().expect("dir");
+    let owner = SwitchableOwner::new(TypedOwner::unknown());
+    let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+        .expect("open store");
+    store
+        .surface_upsert(Caller::Agent, form_upsert("booking"))
+        .expect("upsert");
+    let get = || {
+        store.typed_get(TypedGetInput {
+            surface_id: "booking".to_owned(),
+        })
+    };
+    let keep = |turn: u64| {
+        store.typed_keep(TypedKeepInput {
+            surface_id: "booking".to_owned(),
+            typed: object(json!({"/draft/name": TYPED})),
+            turn,
+        })
+    };
+    let export = || {
+        store.state_export(
+            Caller::Person,
+            StateExportInput {
+                surface_id: "booking".to_owned(),
+                owner_token: None,
+                tags: None,
+                include_typed: Some(true),
+            },
+        )
+    };
+    let unknown = |error: crate::A2uiError| {
+        assert_eq!(error.code(), Code::Unavailable, "{error}");
+        assert_eq!(error.reason(), Some(reason::TYPED_OWNER_UNKNOWN));
+    };
+
+    let first = get().expect("an empty form, and a turn");
+    assert!(first.typed.is_empty());
+    unknown(keep(first.turn).expect_err("a row has to be somebody's"));
+    unknown(export().expect_err("nor is it left out of a file without a word"));
+    assert!(!raw_disk_contains(dir.path(), TYPED));
+    store
+        .action_emit(ActionEmitInput {
+            surface_id: "booking".to_owned(),
+            action_id: "01J00000000000000000000001".to_owned(),
+            source_component_id: "send".to_owned(),
+            event: "send".to_owned(),
+            context: object(json!({"name": "Ada"})),
+            turn: Some(first.turn),
+        })
+        .expect("a click needs no owner of what is typed");
+
+    let ana = TypedOwner::paired("https://hq.example", "ana");
+    owner.set(ana.clone());
+    keep(first.turn).expect("the turn stayed good for the first known person");
+    assert_eq!(get().expect("read").turn, first.turn);
+    assert!(raw_disk_contains(dir.path(), TYPED));
+    let with_typed = export().expect("export").text;
+
+    owner.set(TypedOwner::unknown());
+    unknown(get().expect_err("it may be another person by now"));
+    unknown(keep(first.turn).expect_err("nor is anything kept"));
+    let restore = |text: &str| {
+        store.surface_restore(&SurfaceRestoreInput {
+            text: Some(text.to_owned()),
+            kept_id: None,
+            here: None,
+        })
+    };
+    unknown(restore(&with_typed).expect_err("its typed text would be nobody's"));
+
+    owner.set(TypedOwner::paired("https://hq.example", "bo"));
+    let bo = get().expect("read");
+    assert!(bo.typed.is_empty());
+    assert_ne!(bo.turn, first.turn);
+    owner.set(TypedOwner::local_unpaired());
+    assert!(get().expect("read").typed.is_empty(), "nor does nobody");
+    owner.set(ana);
+    assert_eq!(
+        get().expect("read").typed,
+        object(json!({"/draft/name": TYPED}))
+    );
+}

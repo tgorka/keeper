@@ -31,7 +31,7 @@ use std::sync::atomic::AtomicU64;
 
 use super::kept::{last_state, saved_of, whole_of};
 use super::{
-    blob_bytes, canonical_json, check_definition, full_batch, has_epoch_headroom,
+    blob_bytes, canonical_json, check_definition, full_batch, has_epoch_headroom, known,
     next_definition_rev, random, recorded_digest, state_key_pointer, traced, Caller, Definition,
     Inner, Key, Live, Store,
 };
@@ -887,7 +887,7 @@ impl Store {
                 .as_ref()
                 .ok_or_else(A2uiError::unknown_surface)?;
             let typed = if caller == Caller::Person && input.include_typed == Some(true) {
-                let owner = self.owner_snapshot()?.owner;
+                let owner = known(self.owner_snapshot()?.owner)?;
                 let map = self.live_typed_for(&input.surface_id, &owner, &definition.components)?;
                 (!map.is_empty()).then_some(map)
             } else {
@@ -1283,6 +1283,10 @@ impl Store {
                 return Err(refused);
             }
             let panel = reading.panel.ok_or_else(damaged)?;
+            if panel.typed.as_ref().is_some_and(|typed| !typed.is_empty()) {
+                // What was typed is drawn with it and gets a row, which has to be somebody's.
+                known(initial_owner.owner.clone())?;
+            }
             let drawn = self.draw_saved(&panel)?;
             let (revision, undo) = if input.here.is_some() {
                 // A kept state that is drawn in the place of its panel is live again

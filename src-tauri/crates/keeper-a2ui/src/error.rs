@@ -12,6 +12,8 @@ pub enum Code {
     ResourceExhausted,
     /// What the caller knew of the surface is no longer so.
     Conflict,
+    /// Not now: what it takes is not known yet. The same call may succeed later.
+    Unavailable,
     /// The store's storage or codec failed; nothing changed.
     Internal,
 }
@@ -25,6 +27,7 @@ impl Code {
             Self::InvalidArgument => reason::INVALID_ARGUMENT,
             Self::ResourceExhausted => reason::RESOURCE_EXHAUSTED,
             Self::Conflict => reason::CONFLICT,
+            Self::Unavailable => reason::UNAVAILABLE,
             Self::Internal => "INTERNAL",
         }
     }
@@ -35,6 +38,7 @@ impl Code {
             Some(reason::NOT_FOUND) => Self::NotFound,
             Some(reason::RESOURCE_EXHAUSTED) => Self::ResourceExhausted,
             Some(reason::CONFLICT) => Self::Conflict,
+            Some(reason::UNAVAILABLE) => Self::Unavailable,
             _ => Self::InvalidArgument,
         }
     }

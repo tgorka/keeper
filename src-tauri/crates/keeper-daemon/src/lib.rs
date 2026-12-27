@@ -124,8 +124,8 @@ pub mod window;
 pub use daemon_hq::DaemonHq;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use desktop::{
-    domain_kinds, graph_parts, takes_programs, typed_owner_of, typed_owner_provider, A2uiSlot,
-    Composed, LiveDispatch, Shell, StateSlot,
+    domain_kinds, graph_parts, takes_programs, typed_owner_provider, A2uiSlot, Composed,
+    LiveDispatch, Shell, StateSlot,
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use headless::{

@@ -223,6 +223,20 @@ struct Contacts {
     live: Mutex<Vec<(u64, String)>>,
 }
 
+/// Whose this device is: what [`Hq::paired_owner_snapshot`] answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairedOwner {
+    /// Not known: the start has not read it yet, could not (the secret store
+    /// does not answer), or another person is being signed in this moment.
+    Unknown,
+    /// Nobody: not paired, signed out, or removed by the server.
+    Nobody,
+    Person {
+        server: String,
+        actor_id: String,
+    },
+}
+
 /// One holder of a server in [`Contacts`]; released when dropped.
 struct Contact {
     contacts: Arc<Contacts>,
@@ -848,30 +862,31 @@ impl Hq {
         Some((server.as_str().to_owned(), state_dir))
     }
 
-    fn paired_owner_of(inner: &Inner) -> Option<(String, String)> {
-        if inner.authorization.removed {
-            return None;
+    fn paired_owner_of(inner: &Inner) -> PairedOwner {
+        // Not read yet, not readable, or being changed: that is another thing than nobody.
+        if inner.actor_switch_fenced || matches!(inner.holder, None | Some(HqHolderVm::Failed)) {
+            return PairedOwner::Unknown;
         }
-        let server = inner.server.as_ref()?.as_str();
-        let actor_id = inner.pairing.as_ref()?.actor_id.as_str();
-        if server.is_empty() || actor_id.is_empty() {
-            return None;
+        match (&inner.server, &inner.pairing) {
+            (Some(server), Some(pairing))
+                if !inner.authorization.removed
+                    && !server.as_str().is_empty()
+                    && !pairing.actor_id.is_empty() =>
+            {
+                PairedOwner::Person {
+                    server: server.as_str().to_owned(),
+                    actor_id: pairing.actor_id.clone(),
+                }
+            }
+            _ => PairedOwner::Nobody,
         }
-        Some((server.to_owned(), actor_id.to_owned()))
     }
 
-    /// The authoritative signed-in / paired `(server_url, actor_id)` of this
-    /// device, or `None` when unpaired, signed out, or removed by the server.
+    /// Who is signed in or paired on this device, together with its monotonic
+    /// transition epoch. Even an unobserved `A -> B -> A` or unpair -> re-pair
+    /// cycle carries a strictly greater epoch.
     #[must_use]
-    pub fn paired_owner(&self) -> Option<(String, String)> {
-        Self::paired_owner_of(&lock(&self.inner))
-    }
-
-    /// The authoritative signed-in / paired `(server_url, actor_id)` together
-    /// with its monotonic transition epoch. Even an unobserved `A -> B -> A`
-    /// or unpair -> re-pair cycle carries a strictly greater epoch.
-    #[must_use]
-    pub fn paired_owner_snapshot(&self) -> (Option<(String, String)>, u64) {
+    pub fn paired_owner_snapshot(&self) -> (PairedOwner, u64) {
         let inner = lock(&self.inner);
         (Self::paired_owner_of(&inner), inner.owner_epoch)
     }
@@ -1344,6 +1359,10 @@ impl Hq {
                 _ => HqHolderVm::Nobody,
             });
             inner.authorization = authorization.clone();
+            inner.waiting_stale = waiting_stale;
+            inner.domains = domains;
+            inner.private_stale = private_stale;
+            inner.actor_switch_fenced = false;
             let after_owner = Self::paired_owner_of(&inner);
             let after_cred = inner
                 .pairing
@@ -1352,10 +1371,6 @@ impl Hq {
             if before_owner != after_owner || before_cred != after_cred {
                 inner.owner_epoch = inner.owner_epoch.saturating_add(1);
             }
-            inner.waiting_stale = waiting_stale;
-            inner.domains = domains;
-            inner.private_stale = private_stale;
-            inner.actor_switch_fenced = false;
             inner.answered = false;
             inner.offline = false;
             inner.sign_in = signin::SignInMemo::default();

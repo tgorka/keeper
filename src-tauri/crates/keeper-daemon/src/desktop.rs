@@ -112,41 +112,38 @@ impl StateSlot {
     }
 }
 
-/// The authoritative [`keeper_a2ui::TypedOwner`] for `hq`: paired
-/// `(server, actor_id)` when paired and not removed, else the distinct
-/// local-unpaired identity.
+/// The authoritative [`keeper_a2ui::OwnerSnapshot`] for `hq`: who is signed in
+/// plus the monotonic transition epoch of `Hq::paired_owner_snapshot`. With no
+/// `hq` it is nobody once its start is over (`ready`), and not known before.
 #[must_use]
-pub fn typed_owner_of(hq: Option<&Hq>) -> keeper_a2ui::TypedOwner {
-    hq.and_then(Hq::paired_owner).map_or_else(
-        keeper_a2ui::TypedOwner::local_unpaired,
-        |(server, person)| keeper_a2ui::TypedOwner::paired(server, person),
-    )
-}
-
-/// The authoritative [`keeper_a2ui::OwnerSnapshot`] for `hq`: owner identity
-/// plus its monotonic transition epoch from `Hq::paired_owner_snapshot`.
-#[must_use]
-pub fn typed_owner_snapshot_of(hq: Option<&Hq>) -> keeper_a2ui::OwnerSnapshot {
-    match hq {
-        Some(hq) => {
-            let (paired, epoch) = hq.paired_owner_snapshot();
-            let owner = paired.map_or_else(
-                keeper_a2ui::TypedOwner::local_unpaired,
-                |(server, person)| keeper_a2ui::TypedOwner::paired(server, person),
-            );
-            keeper_a2ui::OwnerSnapshot::new(owner, epoch)
-        }
-        None => keeper_a2ui::OwnerSnapshot::local_unpaired(0),
-    }
+pub fn typed_owner_snapshot_of(hq: Option<&Hq>, ready: bool) -> keeper_a2ui::OwnerSnapshot {
+    use keeper_a2ui::{OwnerSnapshot, TypedOwner};
+    use keeper_hq_client::PairedOwner;
+    let Some(hq) = hq else {
+        let owner = if ready {
+            TypedOwner::local_unpaired()
+        } else {
+            TypedOwner::unknown()
+        };
+        return OwnerSnapshot::new(owner, 0);
+    };
+    let (paired, epoch) = hq.paired_owner_snapshot();
+    let owner = match paired {
+        PairedOwner::Unknown => TypedOwner::unknown(),
+        PairedOwner::Nobody => TypedOwner::local_unpaired(),
+        PairedOwner::Person { server, actor_id } => TypedOwner::paired(server, actor_id),
+    };
+    OwnerSnapshot::new(owner, epoch)
 }
 
 /// An authoritative [`keeper_a2ui::OwnerProvider`] reading the live `Hq` from
 /// `read_hq` on every call, advancing its snapshot epoch whenever either
 /// `Hq::paired_owner_snapshot`'s epoch moves or the `Hq` instance itself is
-/// replaced.
+/// replaced. `ready` says whether the start that makes the `Hq` is over.
 #[must_use]
 pub fn typed_owner_provider(
     read_hq: impl Fn() -> Option<Arc<Hq>> + Send + Sync + 'static,
+    ready: impl Fn() -> bool + Send + Sync + 'static,
 ) -> keeper_a2ui::OwnerProvider {
     struct ObservedOwner {
         hq_ptr: Option<usize>,
@@ -156,9 +153,11 @@ pub fn typed_owner_provider(
     }
     let state: Mutex<Option<ObservedOwner>> = Mutex::new(None);
     Arc::new(move || {
+        // Asked in this order, so that an `Hq` that comes between the two is no nobody.
+        let ready = ready();
         let hq = read_hq();
         let ptr = hq.as_ref().map(|arc| Arc::as_ptr(arc) as usize);
-        let snap = typed_owner_snapshot_of(hq.as_deref());
+        let snap = typed_owner_snapshot_of(hq.as_deref(), ready);
         let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
         let effective_epoch = match *guard {
             Some(ref last)
@@ -857,10 +856,16 @@ impl Core {
         info.build.clone_from(&self.build);
         info.reserved_actions.clone_from(&self.reserved_actions);
         let graph_edits = domains.graph.sender();
-        let a2ui_owner = Some(typed_owner_provider({
-            let shell = Arc::clone(shell);
-            move || shell.hq()
-        }));
+        let a2ui_owner = Some(typed_owner_provider(
+            {
+                let shell = Arc::clone(shell);
+                move || shell.hq()
+            },
+            {
+                let shell = Arc::clone(shell);
+                move || shell.hq_ready()
+            },
+        ));
         let (extra, wired) = extra_modules(
             self.a2ui,
             a2ui_owner,
@@ -1112,12 +1117,18 @@ mod typed_owner_tests {
     use super::*;
 
     #[test]
-    fn absent_hq_resolves_to_local_unpaired_owner() {
-        assert_eq!(
-            typed_owner_of(None),
-            keeper_a2ui::TypedOwner::local_unpaired()
-        );
-        let provider = typed_owner_provider(|| None);
-        assert_eq!(provider(), keeper_a2ui::OwnerSnapshot::local_unpaired(0));
+    fn with_no_client_it_is_nobody_once_the_start_is_over_and_unknown_before() {
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let provider = typed_owner_provider(|| None, {
+            let started = Arc::clone(&started);
+            move || started.load(std::sync::atomic::Ordering::Acquire)
+        });
+        let before = provider();
+        assert!(!before.owner.is_known());
+        assert_eq!(provider(), before, "asking again changes nothing");
+        started.store(true, std::sync::atomic::Ordering::Release);
+        let after = provider();
+        assert_eq!(after.owner, keeper_a2ui::TypedOwner::local_unpaired());
+        assert!(after.epoch > before.epoch);
     }
 }

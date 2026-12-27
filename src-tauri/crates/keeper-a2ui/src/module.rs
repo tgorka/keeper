@@ -273,6 +273,7 @@ fn op_error(error: &A2uiError) -> OpError {
         Code::InvalidArgument => ErrorCode::InvalidArgument,
         Code::ResourceExhausted => ErrorCode::ResourceExhausted,
         Code::Conflict => ErrorCode::Conflict,
+        Code::Unavailable => ErrorCode::Unavailable,
         Code::Internal => ErrorCode::Internal,
     };
     OpError::new(

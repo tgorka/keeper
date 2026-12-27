@@ -62,6 +62,24 @@ impl TypedOwner {
         }
     }
 
+    /// Nobody can say yet whose text it is: the device has not read who is
+    /// signed in, or cannot. No row is ever written under it, so nothing is
+    /// read by it either, and it is no paired identity, whose server is never
+    /// empty.
+    #[must_use]
+    pub fn unknown() -> Self {
+        Self {
+            server: String::new(),
+            person: "?".to_owned(),
+        }
+    }
+
+    /// Whether it is somebody, or nobody signed in, and not [`Self::unknown`].
+    #[must_use]
+    pub fn is_known(&self) -> bool {
+        !self.server.is_empty() || self.person.is_empty()
+    }
+
     /// A paired account's owner identity.
     #[must_use]
     pub fn paired(server: impl Into<String>, person: impl Into<String>) -> Self {
@@ -101,7 +119,8 @@ impl OwnerSnapshot {
     }
 }
 
-/// Provides the current authoritative [`OwnerSnapshot`] for the local process.
+/// Provides the current authoritative [`OwnerSnapshot`] for the local process:
+/// [`TypedOwner::unknown`] while it cannot be said.
 pub type OwnerProvider = Arc<dyn Fn() -> OwnerSnapshot + Send + Sync>;
 
 /// What a port could not do.
