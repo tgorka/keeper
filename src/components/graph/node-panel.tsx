@@ -89,15 +89,54 @@ export function NodePanel({
   const [failed, setFailed] = useState<string | null>(null);
   const [said, setSaid] = useState<Said>(null);
   const [busy, setBusy] = useState(false);
+  const panelMountedRef = useRef(true);
+  const editSeqRef = useRef(0);
+  const reloadSeqRef = useRef(0);
+
+  useEffect(() => {
+    panelMountedRef.current = true;
+    let lastEpoch = currentBaselineEpoch();
+    const onEpochChange = () => {
+      const next = currentBaselineEpoch();
+      if (sameBaselineEpoch(next, lastEpoch)) return;
+      lastEpoch = next;
+      reloadSeqRef.current += 1;
+      setBusy(false);
+      setSaid(null);
+    };
+    const unsubStore = keptTextsStore.subscribe(onEpochChange);
+    const unsubPurge = followDraftsPurge(onEpochChange);
+    return () => {
+      panelMountedRef.current = false;
+      unsubStore();
+      unsubPurge();
+    };
+  }, []);
 
   const reload = useCallback(() => {
+    const seq = ++reloadSeqRef.current;
+    const epoch = currentBaselineEpoch();
     load()
       .then((next) => {
+        if (
+          !panelMountedRef.current ||
+          reloadSeqRef.current !== seq ||
+          !sameBaselineEpoch(epoch, currentBaselineEpoch())
+        ) {
+          return;
+        }
         setAnswer(next);
         setFailed(null);
       })
       .catch((raw: unknown) => {
         logFailure("graph.node")(raw);
+        if (
+          !panelMountedRef.current ||
+          reloadSeqRef.current !== seq ||
+          !sameBaselineEpoch(epoch, currentBaselineEpoch())
+        ) {
+          return;
+        }
         setFailed(syncErrorMessage(raw, "This node could not be read here."));
       });
   }, [load]);
@@ -120,31 +159,52 @@ export function NodePanel({
   const domain = answer?.domain ?? "";
   const edit = useCallback(
     async (change: GraphEditVm): Promise<boolean> => {
+      const reqId = ++editSeqRef.current;
+      const submittedEpoch = currentBaselineEpoch();
       setBusy(true);
       try {
         const result = await graphEdit(domain, change);
-        setSaid({ tone: result.kept ? "kept" : "refused", sentence: result.sentence });
-        if (result.kept) {
-          onChanged?.();
-          reload();
+        if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) {
+          return false;
+        }
+        if (panelMountedRef.current) {
+          setSaid({ tone: result.kept ? "kept" : "refused", sentence: result.sentence });
+          if (result.kept) {
+            onChanged?.();
+            reload();
+          }
         }
         return result.kept;
       } catch (raw) {
         logFailure("graph.edit")(raw);
-        setSaid({
-          tone: "refused",
-          sentence: syncErrorMessage(raw, "The edit was not kept."),
-        });
+        if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) {
+          return false;
+        }
+        if (panelMountedRef.current) {
+          setSaid({
+            tone: "refused",
+            sentence: syncErrorMessage(raw, "The edit was not kept."),
+          });
+        }
         return false;
       } finally {
-        setBusy(false);
+        if (panelMountedRef.current && editSeqRef.current === reqId) {
+          setBusy(false);
+        }
       }
     },
     [domain, onChanged, reload],
   );
 
   const dismiss = (intent: GraphIntentVm) => {
-    graphIntentDismiss(domain, intent.requestId).then(reload).catch(logFailure("graph.dismiss"));
+    const submittedEpoch = currentBaselineEpoch();
+    graphIntentDismiss(domain, intent.requestId)
+      .then(() => {
+        if (panelMountedRef.current && sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) {
+          reload();
+        }
+      })
+      .catch(logFailure("graph.dismiss"));
   };
 
   if (failed !== null) {
@@ -355,9 +415,9 @@ function NodeHeader({
     if (!sameBaselineEpoch(submittedEpoch, liveEpoch)) return;
     const key = keysRef.current[field];
     const curProp = propBaseline(field);
-    if (curProp === acceptedValue) {
+    if (curProp === acceptedValue || (!mountedRef.current && !hasKeptDraftForKey(key))) {
       acceptedNodeBaselines.delete(key);
-    } else if (mountedRef.current || hasKeptDraftForKey(key)) {
+    } else {
       acceptedNodeBaselines.set(key, {
         value: acceptedValue,
         priorProp: curProp,
@@ -557,10 +617,17 @@ function NodeHeader({
                 if (inFlightSave.current.title === req) inFlightSave.current.title = null;
                 if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) return;
                 if (kept) {
-                  // Keep `B` as the accepted baseline until props catch up — even when the field
-                  // closes — so re-opening before delayed reload and reverting to `A` stays dirty.
+                  // Settle the draft FIRST so a settled unmounted edit (e.g. `B(v1) -> C(v2) ->
+                  // B(v3)` after `leaveKeepingDrafts`) clears `kept` before checking whether an
+                  // accepted baseline should stay in `acceptedNodeBaselines`.
+                  const settled = settleNodeDraft(
+                    "title",
+                    savingWords,
+                    savingVersion,
+                    submittedValue,
+                  );
                   setAcceptedBaseline("title", submittedValue, submittedEpoch);
-                  if (settleNodeDraft("title", savingWords, savingVersion, submittedValue)) {
+                  if (settled) {
                     latestTextRef.current.title = submittedValue;
                     if (mountedRef.current) {
                       setTitle(submittedValue);
@@ -649,10 +716,16 @@ function NodeHeader({
               if (inFlightSave.current.description === req) inFlightSave.current.description = null;
               if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) return;
               if (kept) {
-                // Keep accepted `B` as the baseline until props catch up — even after closing —
-                // so re-opening before delayed reload and reverting to `A` stays dirty and rescued.
+                // Settle the draft FIRST so a settled unmounted edit clears `kept` before checking
+                // whether `acceptedNodeBaselines` should retain `B`.
+                const settled = settleNodeDraft(
+                  "description",
+                  savingWords,
+                  savingVersion,
+                  acceptedValue,
+                );
                 setAcceptedBaseline("description", acceptedValue, submittedEpoch);
-                if (settleNodeDraft("description", savingWords, savingVersion, acceptedValue)) {
+                if (settled) {
                   latestTextRef.current.description = acceptedValue;
                   if (mountedRef.current) {
                     setDescription(acceptedValue);

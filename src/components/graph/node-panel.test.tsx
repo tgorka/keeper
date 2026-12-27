@@ -860,5 +860,105 @@ describe("the node panel", () => {
       rescueAllKeptDrafts();
       expect(untold().flatMap((turn) => turn.texts)).toEqual([]);
     });
+
+    it("(h) drops stale edit() side effects after purgeDrafts() on a still-mounted panel without sticking busy", async () => {
+      let resolveEdit = (_result: GraphEditResultVm) => {};
+      const load = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(node({ title: "Q4 report.md", description: "Initial notes." })));
+      const onChanged = vi.fn();
+      graphEdit.mockImplementationOnce(
+        () =>
+          new Promise<GraphEditResultVm>((done) => {
+            resolveEdit = done;
+          }),
+      );
+
+      render(<NodePanel load={load} loadKey="N1" onChanged={onChanged} />);
+      await screen.findByRole("region", { name: "Properties" });
+      expect(load).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Rename" })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: "Title" }), {
+        target: { value: "Q4 draft.md" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+
+      // Epoch changes via purgeDrafts() while the panel remains mounted and edit() is in flight.
+      act(() => {
+        purgeDrafts();
+      });
+      expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
+
+      // Late resolution from the old epoch must NOT fire onChanged, reload, or old-epoch status.
+      await act(async () => {
+        resolveEdit(kept("Saved in old epoch."));
+      });
+      expect(onChanged).not.toHaveBeenCalled();
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
+    });
+
+    it.each(
+      FIELD_CASES,
+    )("(i) settles B(v1) -> C(v2) -> B(v3) after leaveKeepingDrafts() without leaving orphaned acceptedBaseline B ($field)", async ({
+      field,
+      label,
+      openButton,
+      initialA,
+      editedB,
+      withValue,
+    }) => {
+      let resolveEdit = (_result: GraphEditResultVm) => {};
+      const load1 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(initialA)));
+      graphEdit.mockImplementationOnce(
+        () =>
+          new Promise<GraphEditResultVm>((done) => {
+            resolveEdit = done;
+          }),
+      );
+
+      const panel1 = render(<NodePanel load={load1} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: "Mid-flight C" },
+      });
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+
+      // Navigate away keeping drafts before B(v1) resolves, then resolve B(v1).
+      leaveKeepingDrafts(panel1.unmount);
+      await act(async () => {
+        resolveEdit(kept());
+      });
+
+      // Remount with prop A: no resurrected acceptedBaseline = B!
+      const load2 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(initialA)));
+      render(<NodePanel load={load2} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue(initialA);
+
+      // Typing A stays clean, while typing B is treated normally as a dirty edit vs prop A.
+      rescueAllKeptDrafts();
+      expect(rescuedTextsFor(field)).toEqual([]);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      rescueAllKeptDrafts();
+      expect(rescuedTextsFor(field)).toContain(editedB);
+    });
   });
 });
