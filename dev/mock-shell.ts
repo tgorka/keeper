@@ -1516,6 +1516,7 @@ const ANSWERS: Record<string, unknown> = {
         notes: true,
         overlayTitleBar: !MOCK_LINUX,
         companionInside: MOCK_LINUX && MOCK_INSIDE !== null,
+        graphView: !MOCK_LINUX,
       } satisfies CapabilitiesVm),
   /**
    * No agent drafts wait for approval. Without it the Approvals view's

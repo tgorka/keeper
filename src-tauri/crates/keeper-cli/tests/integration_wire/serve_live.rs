@@ -81,7 +81,7 @@ fn spawn_serve(
     client: &str,
     domains: &[&str],
 ) -> Reaped {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+    let mut cmd = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
     cmd.args(["--json", "serve", "--state"])
         .arg(state)
         .args(["--url", url, "--actor", actor, "--client", client])

@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppShell } from "@/components/layout/app-shell";
 import { SIDEBAR_WIDTH_CLASS } from "@/components/layout/sidebar-pane";
 import { COLUMN_COLLAPSE_PREFIX, COLUMN_EXPAND_PREFIX } from "@/components/layout/surface-column";
@@ -29,6 +29,7 @@ import {
 } from "@/lib/stores/panels";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
   readSidebarFold,
   resetSidebarFoldForTest,
@@ -79,6 +80,17 @@ function mockViewportWidth(width: number) {
     };
   });
 }
+
+// This suite tests the shell without a River ground (D-123): rooms over the River are
+// exercised by `ground.test.tsx` and the per-view room suites.
+beforeEach(() => {
+  const registry = shellRegistryStore.getState().registry;
+  if (registry !== null) {
+    shellRegistryStore.setState({
+      registry: { ...registry, views: registry.views.filter((view) => view.id !== "journey") },
+    });
+  }
+});
 
 afterEach(() => {
   // Unmount BEFORE the stores are reset. The capabilities reset below flips a

@@ -38,6 +38,7 @@ const DESKTOP_CAPABILITIES = {
   overlayTitleBar: false,
   companionInside: false,
   transcription: false,
+  graphView: false,
 };
 
 const SECTIONS: MenuSectionVm[] = [

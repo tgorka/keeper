@@ -19,7 +19,7 @@ const DEAD_URL: &str = "http://127.0.0.1:9";
 /// `keeper-cli --json jobs --state <state> --url <dead> --actor ana
 /// --client c-ana --wait-ms 10 <verb…>`, its token in `env`.
 fn jobs(state: &Path, env: &[(&str, &str)], verb: &[&str]) -> (u8, Value, String) {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args(["--json", "jobs", "--state"])
         .arg(state)
         .args([
@@ -34,6 +34,7 @@ fn jobs(state: &Path, env: &[(&str, &str)], verb: &[&str]) -> (u8, Value, String
         ])
         .args(verb)
         .env_clear()
+        .envs(crate::own_home::vars())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .stdin(Stdio::null());
     for (key, value) in env {

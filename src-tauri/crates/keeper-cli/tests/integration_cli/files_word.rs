@@ -21,7 +21,7 @@ const DEAD_URL: &str = "http://127.0.0.1:9";
 /// --actor ana --client ana.1 --wait-ms 10 <verb…>`, its token in the
 /// environment.
 fn files(state: &Path, verb: &[&str]) -> (u8, Value) {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args(["--json", "files", "--state"])
         .arg(state)
         .args([
@@ -38,6 +38,7 @@ fn files(state: &Path, verb: &[&str]) -> (u8, Value) {
         ])
         .args(verb)
         .env_clear()
+        .envs(crate::own_home::vars())
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("KEEPER_FILES_TOKEN", "t0ken")
         .stdin(Stdio::null());

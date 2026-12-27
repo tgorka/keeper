@@ -5,14 +5,19 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use keeper_a2ui_api::{
-    ActionRecord, Change, Floor, Floors, PeerId, PortError, RemoteCallback, SnapshotRow,
-    StateBackend, StoredSurface, SurfaceRow,
+    ActionRecord, Change, Floor, Floors, KeptRow, KeptWhole, PeerId, PortError, RemoteCallback,
+    SnapshotRow, StateBackend, StoredSurface, SurfaceRow,
 };
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Map, Value};
+
+mod kept;
 
 /// The directory under the data directory, and the file in it.
 const DIR: &str = "a2ui";
@@ -85,7 +90,56 @@ const MIGRATIONS: &[&str] = &[
     // from a newer catalog, unvalidated) definition as this device's own.
     // A row written before v5 reads as its own, as it always did.
     "ALTER TABLE surface ADD COLUMN definition_arrived INTEGER NOT NULL DEFAULT 0;",
+    // v6 (D-125): a panel's own id, for a surface's id may be used again and
+    // its title is the agent's; every row held gets one here. And whether the
+    // person drew it from a saved state.
+    "ALTER TABLE surface ADD COLUMN panel_id TEXT NOT NULL DEFAULT '';
+    UPDATE surface SET panel_id = lower(hex(randomblob(16)));
+    ALTER TABLE surface ADD COLUMN restored INTEGER NOT NULL DEFAULT 0;",
+    // v7 (D-125): the last states of panels that went, on this device alone.
+    // What is in one stands in tables of its own, so that listing them and
+    // letting go of some walks no page of it. The definition's text names its
+    // catalog, digest and slot, as a surface's does; `state` is JSON, and where
+    // it is not there the blobs are. And which `surface_restored` action a
+    // panel's agent has yet to read. The last line has the file rewritten once,
+    // for the pieces of what older keepers removed from it.
+    "CREATE TABLE kept (
+        seq INTEGER PRIMARY KEY,
+        kept_id TEXT NOT NULL UNIQUE,
+        panel_id TEXT NOT NULL,
+        surface_id TEXT NOT NULL,
+        why TEXT NOT NULL,
+        weight INTEGER NOT NULL,
+        kept_at_ms INTEGER NOT NULL,
+        counted_from_ms INTEGER NOT NULL,
+        wire_authored INTEGER NOT NULL,
+        bytes INTEGER NOT NULL,
+        raw INTEGER NOT NULL,
+        title TEXT
+    ) STRICT;
+    CREATE TABLE kept_content (
+        seq INTEGER PRIMARY KEY REFERENCES kept ON DELETE CASCADE,
+        definition TEXT,
+        state TEXT,
+        raw_has_snapshot INTEGER,
+        raw_delta_count INTEGER,
+        raw_digest BLOB,
+        undo_epoch INTEGER,
+        undo_definition_rev INTEGER,
+        undo_revision INTEGER
+    ) STRICT;
+    CREATE TABLE kept_blob (
+        kept_seq INTEGER NOT NULL REFERENCES kept ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        bytes BLOB NOT NULL,
+        PRIMARY KEY (kept_seq, seq)
+    ) STRICT;
+    INSERT INTO meta (key, value) VALUES ('kept_wipe_owed', 2);
+    ALTER TABLE surface ADD COLUMN unread_restore INTEGER NOT NULL DEFAULT 0;",
 ];
+
+/// How long a statement waits for another connection.
+const BUSY: Duration = Duration::from_secs(5);
 
 /// The prefix of the `meta` keys that record a server refusal already
 /// logged (E03-REQ-11); the rest of the key is the refused commit's id.
@@ -142,6 +196,9 @@ fn random_peer() -> Result<u64, PortError> {
 pub struct LocalSqliteBackend {
     path: PathBuf,
     conn: Mutex<Connection>,
+    /// Something was removed and the log could not be cut then: the next commit
+    /// tries again.
+    log_owed: AtomicBool,
 }
 
 impl std::fmt::Debug for LocalSqliteBackend {
@@ -166,20 +223,28 @@ impl LocalSqliteBackend {
         let mut conn = Connection::open(&path).map_err(storage)?;
         // The timeout first: a concurrent first open's WAL switch waits
         // rather than failing with SQLITE_BUSY.
-        conn.execute_batch("PRAGMA busy_timeout = 5000;")
-            .map_err(storage)?;
+        conn.busy_timeout(BUSY).map_err(storage)?;
         let mode: String = conn
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
             .map_err(storage)?;
         if !mode.eq_ignore_ascii_case("wal") {
             return Err(PortError::Storage(format!("journal mode {mode}, not wal")));
         }
-        conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;")
-            .map_err(storage)?;
+        // What is deleted is overwritten with zeros (D-125): this holds for a
+        // connection, not for the file. A rewrite of the file keeps its copy in
+        // memory and not in a temporary file.
+        conn.execute_batch(
+            "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; \
+             PRAGMA secure_delete = ON; PRAGMA temp_store = MEMORY;",
+        )
+        .map_err(storage)?;
         migrate(&mut conn)?;
+        // A crash may have come between a removal and the cut after it.
+        let log_owed = AtomicBool::new(!cut_the_log(&conn));
         Ok(Self {
             path,
             conn: Mutex::new(conn),
+            log_owed,
         })
     }
 
@@ -211,7 +276,13 @@ impl LocalSqliteBackend {
         for change in changes {
             apply(&tx, change, arrived, created_ms)?;
         }
-        tx.commit().map_err(storage)
+        tx.commit().map_err(storage)?;
+        // The changes are durable: a log that cannot be cut now is no failure of
+        // theirs.
+        if changes.iter().any(removes) || self.log_owed.load(Ordering::SeqCst) {
+            self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     /// [`StateBackend::commit`] at `now_ms`: the deltas it appends record it,
@@ -338,6 +409,84 @@ impl LocalSqliteBackend {
     }
 }
 
+/// Whether `change` takes something away that is to leave the disk.
+fn removes(change: &Change) -> bool {
+    match change {
+        Change::DeleteSurface { .. }
+        | Change::EvictSurface { .. }
+        | Change::ReplaceState { snapshot: None, .. }
+        | Change::KeepState(_)
+        | Change::TakeKept { .. }
+        | Change::RemoveKept { .. }
+        | Change::RemoveKeptOf { .. }
+        | Change::RemoveLeft { .. }
+        | Change::ExpireKept { .. } => true,
+        Change::PutSurface(_)
+        | Change::ReplaceState { .. }
+        | Change::AppendDelta { .. }
+        | Change::AppendAction { .. }
+        | Change::DropActions { .. } => false,
+    }
+}
+
+/// Bring the write-ahead log into the database and cut it to nothing: it holds
+/// the pages of before a removal until then. Whether it was cut: another
+/// connection that reads right now keeps it, and is not waited for.
+fn cut_the_log(conn: &Connection) -> bool {
+    let cut = conn
+        .busy_timeout(Duration::ZERO)
+        .and_then(|()| {
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        })
+        .is_ok_and(|busy| busy == 0);
+    if !cut {
+        tracing::warn!("a2ui: a2ui.db's log was not cut after a removal; the next change tries");
+    }
+    if let Err(error) = conn.busy_timeout(BUSY) {
+        tracing::warn!(%error, "a2ui: a2ui.db's busy timeout was not set again");
+    }
+    cut
+}
+
+/// Ensure a schema-v7 `kept_content` table created by an earlier dev build of
+/// this branch carries all optional metadata columns added before release.
+/// Skipped if `kept_content` itself is absent (damage recovery).
+fn ensure_v7_kept_content_columns(tx: &Transaction<'_>) -> Result<(), PortError> {
+    let existing: BTreeSet<String> = {
+        let mut stmt = tx
+            .prepare("PRAGMA table_info(kept_content)")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(storage)?
+            .collect::<Result<_, _>>()
+            .map_err(storage)?;
+        rows
+    };
+    if existing.is_empty() {
+        return Ok(());
+    }
+    for (column, ddl) in [
+        ("raw_has_snapshot", "INTEGER"),
+        ("raw_delta_count", "INTEGER"),
+        ("raw_digest", "BLOB"),
+        ("undo_epoch", "INTEGER"),
+        ("undo_definition_rev", "INTEGER"),
+        ("undo_revision", "INTEGER"),
+    ] {
+        if !existing.contains(column) {
+            tx.execute(
+                &format!("ALTER TABLE kept_content ADD COLUMN {column} {ddl}"),
+                [],
+            )
+            .map_err(storage)?;
+        }
+    }
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), PortError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -353,6 +502,7 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
         )));
     }
     if applied == MIGRATIONS.len() {
+        ensure_v7_kept_content_columns(&tx)?;
         return tx.commit().map_err(storage);
     }
     for step in &MIGRATIONS[applied..] {
@@ -372,25 +522,69 @@ fn migrate(conn: &mut Connection) -> Result<(), PortError> {
 }
 
 const SURFACE_COLUMNS: &str = "surface_id, title, definition_rev, definition, revision, \
-     owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored";
+     owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored, panel_id, restored, \
+     unread_restore";
 
-fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SurfaceRow> {
-    Ok(SurfaceRow {
-        surface_id: row.get(0)?,
-        title: row.get(1)?,
+/// A text column of a surface; its bytes may be none of UTF-8, and then it reads
+/// with replacement characters and `whole` turns false.
+fn text(
+    row: &rusqlite::Row<'_>,
+    column: usize,
+    whole: &mut bool,
+) -> rusqlite::Result<Option<String>> {
+    match row.get_ref(column)? {
+        ValueRef::Text(bytes) => {
+            let read = String::from_utf8_lossy(bytes);
+            *whole &= matches!(read, std::borrow::Cow::Borrowed(_));
+            Ok(Some(read.into_owned()))
+        }
+        _ => row.get(column),
+    }
+}
+
+/// A surface's row, and whether every text of it could be read.
+fn surface_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(SurfaceRow, bool)> {
+    let mut whole = true;
+    let read = SurfaceRow {
+        surface_id: text(row, 0, &mut whole)?.unwrap_or_default(),
+        title: text(row, 1, &mut whole)?,
         definition_rev: from_sql(row.get(2)?),
-        definition: row.get(3)?,
+        definition: text(row, 3, &mut whole)?,
         revision: from_sql(row.get(4)?),
-        owner_token_sha256: row.get(5)?,
+        owner_token_sha256: text(row, 5, &mut whole)?,
         last_active_ms: from_sql(row.get(6)?),
         action_seq: from_sql(row.get(7)?),
         epoch: from_sql(row.get(8)?),
         wire_authored: row.get::<_, i64>(9)? != 0,
-    })
+        panel_id: text(row, 10, &mut whole)?.unwrap_or_default(),
+        restored: row.get::<_, i64>(11)? != 0,
+        unread_restore: from_sql(row.get(12)?),
+    };
+    Ok((read, whole))
 }
 
-/// Everything held of the surface `row` names.
-fn stored(conn: &Connection, row: SurfaceRow) -> Result<StoredSurface, PortError> {
+/// One entry of an action log; `None` where it cannot be read.
+fn action(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<ActionRecord>> {
+    let mut whole = true;
+    let action_id = text(row, 1, &mut whole)?.unwrap_or_default();
+    let source_component_id = text(row, 2, &mut whole)?.unwrap_or_default();
+    let event = text(row, 3, &mut whole)?.unwrap_or_default();
+    let context = text(row, 4, &mut whole)?.unwrap_or_default();
+    let context: Option<Map<String, Value>> = serde_json::from_str(&context).ok();
+    let (seq, at_ms) = (from_sql(row.get(0)?), from_sql(row.get(5)?));
+    Ok(context.filter(|_| whole).map(|context| ActionRecord {
+        seq,
+        action_id,
+        source_component_id,
+        event,
+        context,
+        at_ms,
+    }))
+}
+
+/// Everything held of the surface `row` names. An action that cannot be read is
+/// passed over and said: it takes nothing of the panel with it.
+fn stored(conn: &Connection, (row, whole): (SurfaceRow, bool)) -> Result<StoredSurface, PortError> {
     let id = row.surface_id.as_str();
     let snapshot = conn
         .query_row(
@@ -419,41 +613,26 @@ fn stored(conn: &Connection, row: SurfaceRow) -> Result<StoredSurface, PortError
              FROM action WHERE surface_id = ?1 ORDER BY seq",
         )
         .map_err(storage)?;
-    let actions = actions
-        .query_map([id], |r| {
-            Ok((
-                from_sql(r.get(0)?),
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                from_sql(r.get(5)?),
-            ))
-        })
+    let log = actions
+        .query_map([id], action)
         .map_err(storage)?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(storage)?
-        .into_iter()
-        .map(
-            |(seq, action_id, source_component_id, event, context, at_ms)| {
-                let context: Map<String, Value> =
-                    serde_json::from_str(&context).map_err(storage)?;
-                Ok(ActionRecord {
-                    seq,
-                    action_id,
-                    source_component_id,
-                    event,
-                    context,
-                    at_ms,
-                })
-            },
-        )
-        .collect::<Result<Vec<_>, PortError>>()?;
+        .map_err(storage)?;
+    let held = log.len();
+    let actions: Vec<ActionRecord> = log.into_iter().flatten().collect();
+    if actions.len() < held {
+        tracing::warn!(
+            surface = %crate::store::shown(id),
+            passed_over = held - actions.len(),
+            "a2ui: stored actions that cannot be read were passed over"
+        );
+    }
     Ok(StoredSurface {
         row,
         snapshot,
         deltas,
         actions,
+        unreadable: !whole,
     })
 }
 
@@ -499,7 +678,7 @@ fn raise_floor(tx: &Transaction<'_>, surface_id: &str, deleted: bool) -> Result<
         )
         .optional()
         .map_err(storage)?;
-    let Some(row) = gone else {
+    let Some((row, _)) = gone else {
         return Ok(());
     };
     let raised = floor(tx, surface_id)?.raised(&row, deleted);
@@ -545,7 +724,7 @@ fn apply(
         Change::PutSurface(row) => {
             tx.prepare_cached(&format!(
                 "INSERT INTO surface ({SURFACE_COLUMNS}, definition_arrived) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
                  ON CONFLICT (surface_id) DO UPDATE SET \
                  definition_arrived = CASE WHEN surface.definition IS excluded.definition \
                  AND surface.title IS excluded.title \
@@ -556,7 +735,9 @@ fn apply(
                  definition_rev = excluded.definition_rev, definition = excluded.definition, \
                  revision = excluded.revision, owner_token_sha256 = excluded.owner_token_sha256, \
                  last_active_ms = excluded.last_active_ms, action_seq = excluded.action_seq, \
-                 epoch = excluded.epoch, wire_authored = excluded.wire_authored"
+                 epoch = excluded.epoch, wire_authored = excluded.wire_authored, \
+                 panel_id = excluded.panel_id, restored = excluded.restored, \
+                 unread_restore = excluded.unread_restore"
             ))
             .and_then(|mut stmt| {
                 stmt.execute(params![
@@ -570,6 +751,9 @@ fn apply(
                     to_sql(row.action_seq),
                     to_sql(row.epoch),
                     i64::from(row.wire_authored),
+                    row.panel_id,
+                    i64::from(row.restored),
+                    to_sql(row.unread_restore),
                     i64::from(arrived),
                 ])
             })
@@ -672,6 +856,21 @@ fn apply(
             )
             .map_err(storage)?;
         }
+        Change::KeepState(state) => kept::keep(tx, state)?,
+        Change::TakeKept { kept_id } => kept::take(tx, kept_id)?,
+        Change::RemoveKept { kept_id } => {
+            let _ = kept::remove(tx, kept_id)?;
+        }
+        Change::RemoveKeptOf { panel_id } => {
+            let _ = kept::remove_of(tx, panel_id)?;
+        }
+        Change::RemoveLeft { surface_id } => {
+            raise_floor(tx, surface_id, false)?;
+            tx.execute("DELETE FROM surface WHERE surface_id = ?1", [surface_id])
+                .map_err(storage)?;
+            kept::left_is_removed(tx)?;
+        }
+        Change::ExpireKept { now_ms } => kept::expire(tx, *now_ms)?,
     }
     Ok(())
 }
@@ -702,7 +901,86 @@ impl StateBackend for LocalSqliteBackend {
                 .map_err(storage)?;
             rows
         };
-        rows.into_iter().map(|row| stored(&conn, row)).collect()
+        rows.into_iter()
+            .filter(|(row, whole)| {
+                // An id that is no UTF-8 names no surface: nothing can reach
+                // the row, and nothing touches it.
+                let named = *whole || !row.surface_id.contains(char::REPLACEMENT_CHARACTER);
+                if !named {
+                    tracing::warn!("a2ui: a stored surface whose id cannot be read was left");
+                }
+                named
+            })
+            .map(|row| stored(&conn, row))
+            .collect()
+    }
+
+    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
+        let conn = self.conn()?;
+        kept::all(&conn, now_ms)
+    }
+
+    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
+        let conn = self.conn()?;
+        kept::whole(&conn, kept_id, now_ms)
+    }
+
+    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let removed = kept::remove(&tx, kept_id)?;
+        tx.commit().map_err(storage)?;
+        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        Ok(removed)
+    }
+
+    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let removed = kept::remove_of(&tx, panel_id)?;
+        tx.commit().map_err(storage)?;
+        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        Ok(removed)
+    }
+
+    /// `secure_delete` overwrites a cell that is deleted, and not what is left of
+    /// one that moved to another page before that. Only a rewrite of the whole
+    /// file followed by a clean WAL truncation has none of it.
+    fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
+        let conn = self.conn()?;
+        let due = kept::wipe_due(&conn, now_ms)?;
+        let log_owed = self.log_owed.load(Ordering::SeqCst);
+        if !due && !log_owed {
+            return Ok(());
+        }
+        if !cut_the_log(&conn) {
+            self.log_owed.store(true, Ordering::SeqCst);
+            return Err(PortError::Storage(
+                "a2ui.db's log is being read and was not cut".to_owned(),
+            ));
+        }
+        if due {
+            if let Err(error) = conn.execute_batch("VACUUM") {
+                self.log_owed.store(true, Ordering::SeqCst);
+                return Err(storage(error));
+            }
+            if !cut_the_log(&conn) {
+                self.log_owed.store(true, Ordering::SeqCst);
+                return Err(PortError::Storage(
+                    "a2ui.db's log is being read and was not cut".to_owned(),
+                ));
+            }
+            self.log_owed.store(false, Ordering::SeqCst);
+            kept::wiped(&conn, now_ms)?;
+            let _ = cut_the_log(&conn);
+        } else {
+            self.log_owed.store(false, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     fn floors(&self) -> Result<Floors, PortError> {
@@ -754,6 +1032,43 @@ impl StateBackend for LocalSqliteBackend {
     fn on_remote(&self, _callback: RemoteCallback) {}
 }
 
+/// Take a store's file back to schema `version` (5 or 6), with everything in it:
+/// what a keeper of before left. Its columns are held against those that
+/// version's own steps make.
+#[cfg(test)]
+pub(crate) fn back_to(version: usize, data_dir: &Path) {
+    let columns = |conn: &Connection| -> Vec<(String, String)> {
+        let sql = "SELECT m.name, c.name FROM sqlite_master m JOIN pragma_table_info(m.name) c \
+                   WHERE m.type = 'table' ORDER BY m.name, c.cid";
+        let mut stmt = conn.prepare(sql).expect("a query");
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+        rows.expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("columns")
+    };
+    let before = Connection::open_in_memory().expect("a database");
+    for step in &MIGRATIONS[..version] {
+        before.execute_batch(step).expect("a step");
+    }
+    let conn = Connection::open(data_dir.join(DIR).join(FILE)).expect("the file");
+    conn.execute_batch(
+        "DROP TABLE kept_blob; DROP TABLE kept_content; DROP TABLE kept; \
+         ALTER TABLE surface DROP COLUMN unread_restore; \
+         DELETE FROM meta WHERE key LIKE 'kept_%';",
+    )
+    .expect("back to v6");
+    if version < 6 {
+        conn.execute_batch(
+            "ALTER TABLE surface DROP COLUMN restored; \
+             ALTER TABLE surface DROP COLUMN panel_id;",
+        )
+        .expect("back to v5");
+    }
+    conn.pragma_update(None, "user_version", i64::try_from(version).expect("n"))
+        .expect("a version");
+    assert_eq!(columns(&conn), columns(&before));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,6 +1086,9 @@ mod tests {
             action_seq: 0,
             epoch: 3,
             wire_authored: true,
+            panel_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            restored: true,
+            unread_restore: 7,
         }
     }
 
@@ -857,7 +1175,11 @@ mod tests {
         let left: i64 = backend
             .conn()
             .expect("conn")
-            .query_row("SELECT COUNT(*) FROM meta", [], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM meta WHERE key NOT LIKE 'kept_%'",
+                [],
+                |r| r.get(0),
+            )
             .expect("meta");
         assert_eq!(left, 1, "only the peer id is left in meta");
 
@@ -955,6 +1277,57 @@ mod tests {
         drop(backend);
         let again = LocalSqliteBackend::open(dir.path()).expect("reopen");
         assert_eq!(again.floors().expect("floors"), floors);
+    }
+
+    /// D-125: a file of schema v5 opens, every panel in it gets an id of its
+    /// own, none of them reads as restored, and the ids stay.
+    #[test]
+    fn a_v5_file_gives_every_old_panel_an_id() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::create_dir_all(dir.path().join(DIR)).expect("dir");
+        let conn = Connection::open(dir.path().join(DIR).join(FILE)).expect("conn");
+        for step in &MIGRATIONS[..5] {
+            conn.execute_batch(step).expect("a step");
+        }
+        conn.execute("INSERT INTO meta (key, value) VALUES ('peer_id', 7)", [])
+            .expect("peer");
+        let ids = ["orders", "ferry", "gone"];
+        for id in ids {
+            conn.execute(
+                "INSERT INTO surface (surface_id, title, definition_rev, definition, revision, \
+                 owner_token_sha256, last_active_ms, action_seq, epoch, wire_authored, \
+                 definition_arrived) VALUES (?1, 'T', 2, ?2, 4, 'ab', 5, 6, 7, 1, 1)",
+                params![id, (id != "gone").then_some("{}")],
+            )
+            .expect("row");
+        }
+        conn.pragma_update(None, "user_version", 5).expect("v5");
+        drop(conn);
+
+        let backend = LocalSqliteBackend::open(dir.path()).expect("a v5 file opens");
+        let rows = |backend: &LocalSqliteBackend| -> Vec<SurfaceRow> {
+            let held = backend.load().expect("load");
+            held.into_iter().map(|stored| stored.row).collect()
+        };
+        let first = rows(&backend);
+        assert_eq!(first.len(), ids.len());
+        let mut seen = BTreeSet::new();
+        for row in &first {
+            assert_eq!(row.panel_id.len(), 32, "{row:?}");
+            let hex = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+            assert!(row.panel_id.bytes().all(hex), "{row:?}");
+            assert!(seen.insert(row.panel_id.clone()), "an id of its own");
+            assert!(!row.restored);
+            assert_eq!(
+                (row.definition_rev, row.revision, row.epoch, row.action_seq),
+                (2, 4, 7, 6),
+                "the rest is as it was"
+            );
+            assert!(row.wire_authored);
+        }
+        drop(backend);
+        let again = LocalSqliteBackend::open(dir.path()).expect("reopen");
+        assert_eq!(rows(&again), first, "given once");
     }
 
     /// Review 2 (Neon), finding 3: an arrival's blobs are marked as a
@@ -1145,5 +1518,125 @@ mod tests {
             )
             .expect("count");
         assert_eq!(left, 0, "the cascade removed state");
+    }
+
+    /// LOW 6: reopening an earlier branch-v7 DB missing `raw_has_snapshot`,
+    /// `raw_delta_count`, `raw_digest`, and `undo_*` adds those columns cleanly,
+    /// keeps pre-existing JSON kept states readable, and marks pre-existing
+    /// integrity-less raw states as `state_lost = true`.
+    #[test]
+    fn older_v7_kept_content_adds_missing_columns_and_guards_raw_rows() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::create_dir_all(dir.path().join(DIR)).expect("dir");
+        let conn = Connection::open(dir.path().join(DIR).join(FILE)).expect("conn");
+        for step in &MIGRATIONS[..6] {
+            conn.execute_batch(step).expect("v1..v6");
+        }
+        conn.execute("INSERT INTO meta (key, value) VALUES ('peer_id', 11)", [])
+            .expect("peer");
+        // Create an earlier dev v7 `kept_content` without `raw_*` or `undo_*`.
+        conn.execute_batch(
+            "CREATE TABLE kept (
+                seq INTEGER PRIMARY KEY,
+                kept_id TEXT NOT NULL UNIQUE,
+                panel_id TEXT NOT NULL,
+                surface_id TEXT NOT NULL,
+                why TEXT NOT NULL,
+                weight INTEGER NOT NULL,
+                kept_at_ms INTEGER NOT NULL,
+                counted_from_ms INTEGER NOT NULL,
+                wire_authored INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                raw INTEGER NOT NULL,
+                title TEXT
+            ) STRICT;
+            CREATE TABLE kept_content (
+                seq INTEGER PRIMARY KEY REFERENCES kept ON DELETE CASCADE,
+                definition TEXT,
+                state TEXT
+            ) STRICT;
+            CREATE TABLE kept_blob (
+                kept_seq INTEGER NOT NULL REFERENCES kept ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                bytes BLOB NOT NULL,
+                PRIMARY KEY (kept_seq, seq)
+            ) STRICT;
+            ALTER TABLE surface ADD COLUMN unread_restore INTEGER NOT NULL DEFAULT 0;",
+        )
+        .expect("old v7 schema");
+        conn.execute(
+            "INSERT INTO kept (seq, kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+             counted_from_ms, wire_authored, bytes, raw, title) \
+             VALUES (1, 'json-1', 'p1', 's1', 'dismissed', 3, 1766016000000, 0, 1, 50, 0, 'J')",
+            [],
+        )
+        .expect("json kept");
+        conn.execute(
+            "INSERT INTO kept_content (seq, definition, state) \
+             VALUES (1, '{\"catalog_id\":\"keeper:a2ui/v1\",\"components\":[]}', '{\"ok\":1}')",
+            [],
+        )
+        .expect("json content");
+        conn.execute(
+            "INSERT INTO kept (seq, kept_id, panel_id, surface_id, why, weight, kept_at_ms, \
+             counted_from_ms, wire_authored, bytes, raw, title) \
+             VALUES (2, 'raw-1', 'p2', 's2', 'restored_over', 3, 1766016000000, 0, 1, 50, 1, 'R')",
+            [],
+        )
+        .expect("raw kept");
+        conn.execute(
+            "INSERT INTO kept_content (seq, definition, state) \
+             VALUES (2, '{\"catalog_id\":\"keeper:a2ui/v1\",\"components\":[]}', NULL)",
+            [],
+        )
+        .expect("raw content");
+        conn.execute(
+            "INSERT INTO kept_blob (kept_seq, seq, bytes) VALUES (2, 0, x'010203')",
+            [],
+        )
+        .expect("raw blob");
+        conn.pragma_update(None, "user_version", 7).expect("v7");
+        drop(conn);
+
+        let backend = LocalSqliteBackend::open(dir.path()).expect("open older v7");
+
+        // Verify all expected columns now exist on `kept_content`.
+        let cols: BTreeSet<String> = backend
+            .conn()
+            .expect("conn")
+            .prepare("PRAGMA table_info(kept_content)")
+            .expect("pragma")
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("cols");
+        for expected in [
+            "raw_has_snapshot",
+            "raw_delta_count",
+            "raw_digest",
+            "undo_epoch",
+            "undo_definition_rev",
+            "undo_revision",
+        ] {
+            assert!(cols.contains(expected), "missing column {expected}");
+        }
+
+        let json_whole = backend
+            .kept_whole("json-1", 1_766_016_000_000)
+            .expect("read json")
+            .expect("present");
+        assert!(!json_whole.state_lost);
+        assert_eq!(json_whole.state.as_deref(), Some("{\"ok\":1}"));
+        assert_eq!(json_whole.undo_target, None);
+
+        let raw_whole = backend
+            .kept_whole("raw-1", 1_766_016_000_000)
+            .expect("read raw")
+            .expect("present");
+        assert!(
+            raw_whole.state_lost,
+            "integrity-less raw row must be marked state_lost"
+        );
+        assert_eq!(raw_whole.undo_target, None);
     }
 }

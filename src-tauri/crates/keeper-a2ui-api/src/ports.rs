@@ -15,6 +15,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::saved::KeptWhy;
+
 /// The codec every stored blob is written by.
 pub const CODEC: &str = "loro";
 /// The version of [`CODEC`]'s stored format.
@@ -46,6 +48,8 @@ pub enum PortError {
     Codec(String),
     /// A blob that does not start with [`CODEC_HEADER`].
     Header,
+    /// A kept state named by a take or removal is no longer there.
+    UnknownKept,
 }
 
 impl fmt::Display for PortError {
@@ -54,6 +58,7 @@ impl fmt::Display for PortError {
             Self::Storage(detail) => write!(f, "a2ui storage failed: {detail}"),
             Self::Codec(detail) => write!(f, "a2ui state codec failed: {detail}"),
             Self::Header => f.write_str("a2ui blob has no known codec header"),
+            Self::UnknownKept => f.write_str("no such kept state"),
         }
     }
 }
@@ -95,6 +100,18 @@ pub struct SurfaceRow {
     /// replicated: a replicating backend sends such a surface only to a
     /// target the wire reaches (A2UI/AD-14).
     pub wire_authored: bool,
+    /// The panel's own id, 32 random lowercase hex characters, given when the
+    /// surface is created and kept by a copy restored from a saved state, so
+    /// it names a panel and not a row: two rows may have one (D-125). Local
+    /// only: another device gives its own to a surface that arrives there.
+    pub panel_id: String,
+    /// The person drew it from a saved state. No agent holds a token of it,
+    /// so it takes no action (D-125). Local only.
+    pub restored: bool,
+    /// The sequence number of the `surface_restored` action its agent has not
+    /// been seen to read; 0, there is none. Until it is read the agent changes
+    /// nothing (D-125). Local only.
+    pub unread_restore: u64,
 }
 
 /// A surface's state snapshot: the codec's bytes and the version they hold.
@@ -131,8 +148,127 @@ pub struct StoredSurface {
     /// The deltas after the snapshot, in arrival order, each headed by
     /// [`CODEC_HEADER`].
     pub deltas: Vec<Vec<u8>>,
-    /// The retained action log, oldest first.
+    /// The retained action log, oldest first. An entry that cannot be read is
+    /// left out, and stays in the backend until the log's bound takes it.
     pub actions: Vec<ActionRecord>,
+    /// A text of `row` is not UTF-8, and stands there with replacement
+    /// characters: nothing of the surface may be drawn or sent.
+    pub unreadable: bool,
+}
+
+/// The exact post-restore surface version a [`KeptWhy::RestoredOver`] backup
+/// was created to undo, binding terminal-slot Undo eligibility (when only one
+/// counter transition remains) to the originating surface without intervening
+/// mutations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UndoTarget {
+    pub epoch: u64,
+    pub definition_rev: u64,
+    pub revision: u64,
+}
+
+/// A panel's last state, to be kept on this device alone (D-125).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptState {
+    /// 32 random lowercase hex characters.
+    pub kept_id: String,
+    pub panel_id: String,
+    /// The surface it was.
+    pub surface_id: String,
+    pub why: KeptWhy,
+    /// The clock when it was kept.
+    pub kept_at_ms: u64,
+    pub wire_authored: bool,
+    pub content: KeptContent,
+    /// Present for a [`KeptWhy::RestoredOver`] backup that returned an `undo`
+    /// id: the originating surface's post-restore `(epoch, definition_rev,
+    /// revision)`.
+    pub undo_target: Option<UndoTarget>,
+}
+
+impl KeptState {
+    /// The bytes of its texts and its blob; 0 for what the backend holds.
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        let (title, rest) = match &self.content {
+            KeptContent::Json {
+                title,
+                definition,
+                state,
+            } => (title, definition.len() + state.len()),
+            KeptContent::Blob {
+                title,
+                definition,
+                snapshot,
+            } => (title, definition.len() + snapshot.len()),
+            KeptContent::Held => return 0,
+        };
+        u64::try_from(rest + title.as_ref().map_or(0, String::len)).unwrap_or(u64::MAX)
+    }
+}
+
+/// What of a panel is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeptContent {
+    /// The definition's text, which names its catalog, digest and slot, and
+    /// `/state` as JSON.
+    Json {
+        title: Option<String>,
+        definition: String,
+        state: String,
+    },
+    /// The same, `/state` as a snapshot of the codec without its history: it
+    /// nests deeper than JSON is read.
+    Blob {
+        title: Option<String>,
+        definition: String,
+        snapshot: Vec<u8>,
+    },
+    /// Whatever the backend holds of the surface, copied byte by byte, for it
+    /// cannot be read.
+    Held,
+}
+
+/// What a backend says of a kept state without its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptRow {
+    pub kept_id: String,
+    pub panel_id: String,
+    pub surface_id: String,
+    pub title: Option<String>,
+    pub why: KeptWhy,
+    /// The clock when it was kept; where that is later than now, as long ago as
+    /// it is old.
+    pub kept_at_ms: u64,
+    /// How long it has been kept, by a clock that is not believed at once when
+    /// it jumps.
+    pub age_ms: u64,
+    pub wire_authored: bool,
+    /// The bytes of its texts and blobs.
+    pub bytes: u64,
+    /// Its `/state` is not JSON.
+    pub raw: bool,
+}
+
+/// A kept state with its content.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeptWhole {
+    pub row: KeptRow,
+    /// It has a title, which is not UTF-8.
+    pub title_lost: bool,
+    /// Its stored `/state` cannot be read (non-UTF-8, wrong type, missing for a
+    /// JSON-kept state, or empty/corrupted/mismatched raw blobs): never read as
+    /// an empty `{}`.
+    pub state_lost: bool,
+    /// `None` where it is not UTF-8.
+    pub definition: Option<String>,
+    /// `/state` as JSON; `None` where it is in `blobs` or lost.
+    pub state: Option<String>,
+    /// A snapshot and the deltas after it, in order.
+    pub blobs: Vec<Vec<u8>>,
+    /// The originating post-restore surface version for a
+    /// [`KeptWhy::RestoredOver`] backup, if recorded.
+    pub undo_target: Option<UndoTarget>,
 }
 
 /// One change a commit applies.
@@ -168,6 +304,28 @@ pub enum Change {
         surface_id: String,
         through_seq: u64,
     },
+    /// Keep a panel's state, before the change of the same commit that removes
+    /// or replaces it. The kept ones past a bound of `limits.json` go in the same
+    /// transaction, those of the lowest [`KeptWhy::weight`] first and of these the
+    /// oldest. One of the highest weight is there once this is committed: a
+    /// backend that cannot keep it fails the commit. What is `a2uiKeptTtlMs` old
+    /// goes as well. This and those below are this device's alone: a replicating
+    /// backend hands nothing of them on.
+    KeepState(KeptState),
+    /// A kept state is drawn in the place of its panel, and kept no more.
+    /// Fails with [`PortError::UnknownKept`] unless it removes exactly one row.
+    TakeKept { kept_id: String },
+    /// The person removes one kept state. Fails with [`PortError::UnknownKept`]
+    /// unless it removes exactly one row.
+    RemoveKept { kept_id: String },
+    /// The person removes every kept state of a panel. Fails with
+    /// [`PortError::UnknownKept`] if none was there.
+    RemoveKeptOf { panel_id: String },
+    /// The person removes a surface the store left where it lies
+    /// ([`StateBackend::set_aside`]), from this device only.
+    RemoveLeft { surface_id: String },
+    /// Remove every kept state that is `a2uiKeptTtlMs` old at `now_ms`.
+    ExpireKept { now_ms: u64 },
 }
 
 /// What one surface id's removed documents leave behind: the highest epoch
@@ -286,6 +444,50 @@ pub trait StateBackend: Send + Sync {
     /// # Errors
     /// [`PortError::Storage`].
     fn floors(&self) -> Result<Floors, PortError>;
+
+    /// Every kept state without its content, oldest first, with its age at
+    /// `now_ms`. One whose row cannot be read is passed over.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`].
+    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError>;
+
+    /// One kept state whole, if it is there and its row can be read.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`].
+    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError>;
+
+    /// Remove one kept state by `kept_id`, regardless of whether its metadata
+    /// columns are readable. Returns the exact number of rows deleted in the
+    /// transaction, or [`PortError::UnknownKept`] if zero rows matched.
+    ///
+    /// # Errors
+    /// [`PortError::UnknownKept`] or [`PortError::Storage`].
+    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError>;
+
+    /// Remove every kept state of `panel_id`, regardless of whether its
+    /// metadata columns are readable. Returns the exact number of rows deleted
+    /// in the transaction, or [`PortError::UnknownKept`] if zero rows matched.
+    ///
+    /// # Errors
+    /// [`PortError::UnknownKept`] or [`PortError::Storage`].
+    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError>;
+
+    /// Rewrite what is on the disk without the pieces of kept states that were
+    /// removed, if any were since it was done last. It takes as long as the whole
+    /// file does, so it is never done for an agent's call, and for what only a
+    /// bound or an age let go at most once a day.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`]: it could not be done now and stays owed.
+    fn wipe(&self, now_ms: u64) -> Result<(), PortError>;
+
+    /// The surfaces the store leaves where they lie: it neither draws them nor
+    /// could it let go of them. Called once, as the store opens. A backend with
+    /// a remote side forgets what [`StateBackend::load`] queued for them and
+    /// touches no row.
+    fn set_aside(&self, _surface_ids: &[String]) {}
 
     /// Apply `changes` all or none, durably, before returning.
     /// [`Change::DeleteSurface`] and [`Change::EvictSurface`] raise the
@@ -414,6 +616,27 @@ mod tests {
             }
             fn floors(&self) -> Result<Floors, PortError> {
                 Ok(Floors::default())
+            }
+            fn kept(&self, _: u64) -> Result<Vec<KeptRow>, PortError> {
+                Ok(Vec::new())
+            }
+            fn kept_whole(&self, _: &str, _: u64) -> Result<Option<KeptWhole>, PortError> {
+                Ok(None)
+            }
+            fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+                self.commit(&[Change::RemoveKept {
+                    kept_id: kept_id.to_owned(),
+                }])?;
+                Ok(1)
+            }
+            fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+                self.commit(&[Change::RemoveKeptOf {
+                    panel_id: panel_id.to_owned(),
+                }])?;
+                Ok(1)
+            }
+            fn wipe(&self, _: u64) -> Result<(), PortError> {
+                Ok(())
             }
             fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
                 self.0

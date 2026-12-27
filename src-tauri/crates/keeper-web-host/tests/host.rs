@@ -121,6 +121,9 @@ impl Keeperd {
             .arg("--data-dir")
             .arg(home.data())
             .env("RUST_LOG", "info")
+            // Its settings are read below this home, never the person's.
+            .env("HOME", home.home.path())
+            .env("XDG_CONFIG_HOME", home.home.path().join("config"))
             .env_remove("KEEPER_WIRE_DEBUG_ON")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

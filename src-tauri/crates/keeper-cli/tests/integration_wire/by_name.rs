@@ -43,7 +43,7 @@ fn state_dir() -> tempfile::TempDir {
 /// Run `keeper-cli --json <args> --state <state>` to its end, off the
 /// runtime: (code, the last JSON line of stdout).
 async fn cli(state: &Path, args: &[&str]) -> (Option<i32>, Value, String) {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.arg("--json")
         .args(args)
         .arg("--state")
@@ -303,7 +303,7 @@ async fn lines(child: &mut Reaped, n: usize) -> (Vec<Value>, std::process::Child
 
 fn follow(state: &Path) -> Reaped {
     Reaped(
-        Command::new(BIN)
+        crate::own_home::alone(Command::new(BIN))
             .args([
                 "--json",
                 "sessions",

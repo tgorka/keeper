@@ -25,7 +25,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PKGS="${KEEPER_NIX_PKGS:-pkg-config webkitgtk_4_1 gtk3 libsoup_3 glib openssl librsvg}"
+PKGS="${KEEPER_NIX_PKGS:-pkg-config webkitgtk_4_1 gtk3 libsoup_3 glib openssl librsvg gnumake perl}"
 server="" shots=""
 while [ $# -gt 0 ]; do
   case "$1" in

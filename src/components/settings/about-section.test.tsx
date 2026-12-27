@@ -138,6 +138,7 @@ const DESKTOP_CAPABILITIES = {
   overlayTitleBar: false,
   companionInside: false,
   transcription: false,
+  graphView: false,
 };
 
 const UPDATE_ENDPOINT = "https://github.com/tgorka/keeper/releases/latest/download/latest.json";

@@ -35,4 +35,12 @@ newerCatalog?: boolean,
  * Strip; on a `/state`-only batch a renderer keeps the slot it last
  * saw. Left out of the operation's schema, as `newer_catalog` is.
  */
-slot?: string, };
+slot?: string, 
+/**
+ * `true` on a batch that carries the definition of a surface the person
+ * restored from a saved state (D-125): no agent listens to it, and
+ * `a2ui.action_emit` refuses it, so its buttons rest. Omitted otherwise;
+ * on a `/state`-only batch a renderer keeps what it last saw. Left out of
+ * the operation's schema, as `newer_catalog` is.
+ */
+restored?: boolean, };

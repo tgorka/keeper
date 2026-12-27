@@ -1213,6 +1213,7 @@ describe("PhoneShell persistent offline pill (Story 14.6)", () => {
     overlayTitleBar: false,
     companionInside: false,
     transcription: false,
+    graphView: false,
   };
 
   /** Hydrate the capabilities mirror as the reduced (iOS/phone) tier. */

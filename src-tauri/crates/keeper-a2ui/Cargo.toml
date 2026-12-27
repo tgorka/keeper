@@ -18,6 +18,8 @@ workspace = true
 # catalog and LIMITS.
 [dependencies]
 keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+# The one tag policy, for the tags of a saved state's file (D-125).
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 # The replica port E04's SyncularBackend writes through (a `port`); the
 # composition root injects keeper-replica's handle.
 keeper-ports = { path = "../keeper-ports" }
@@ -28,7 +30,11 @@ rusqlite = { workspace = true }
 # The catalog's JSON Schema, as keeper-cli and keeper-graph-api take it.
 jsonschema = { version = "0.33", default-features = false }
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `float_roundtrip`: a number read from a saved state's text is the number
+# that was written (D-125); without it one of 17 digits may come back changed
+# in its last. Loro turns it on too, so this changes no build: it is said here
+# because this crate relies on it.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true }
 hex = { workspace = true }
 # Owner-token digests compared in constant time. BSD-3-Clause; already in
@@ -50,7 +56,7 @@ keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
 futures-core = { workspace = true, optional = true }
 
 [features]
-# The a2ui module of keeper's runtime: the eight `a2ui.*` operations bound to
+# The a2ui module of keeper's runtime: the `a2ui.*` operations bound to
 # one store. Off by default; only the shell turns it on (keeper-cli links no
 # A2UI crate but as a dev-dependency, A2UI/AD-1).
 module = ["keeper-a2ui-api/catalogue", "dep:keeper-runtime-api", "dep:futures-core"]
