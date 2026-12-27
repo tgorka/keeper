@@ -1001,21 +1001,53 @@ impl Files {
     }
 
     /// Take over what a commit cut short had already stored of `pending`'s
-    /// bytes, if anything; `false` when that cannot be asked now.
-    fn recover_staged(&self, pending: &mut Pending) -> Result<bool, FilesError> {
+    /// bytes, if anything.
+    fn recover_staged(&self, pending: &mut Pending) -> Result<Recovered, FilesError> {
         let Some(transfer) = &self.transfer else {
-            return Ok(false);
+            return Ok(Recovered::Wait);
         };
         let handoff = self.queue.handoff(&pending.request_id);
+        match handoff.try_exists() {
+            Ok(false) => return Ok(Recovered::Continue),
+            Ok(true) => {}
+            Err(error) => return Err(FilesError::storage("recover staged handoff", &error)),
+        }
+        // Before promoting a surviving handoff receipt, check the source path without
+        // following symlinks: `NotFound` preserves crash recovery when the source was
+        // removed after staging, I/O errors fail closed, and symlinks or mismatched
+        // `(dev, inode)` drop as `SourceChanged` instead of promoting.
+        if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
+            match std::fs::symlink_metadata(body) {
+                Ok(meta) => {
+                    let bad = meta.file_type().is_symlink()
+                        || !meta.is_file()
+                        || pending.source_id.is_some_and(|exp| {
+                            let now_dev = crate::local::held::dev_of_metadata(body, &meta);
+                            let now_ino =
+                                keeper_folder::stability::FileSample::from_metadata(&meta).inode;
+                            (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
+                                || (exp.inode != 0 && now_ino != exp.inode)
+                        });
+                    if bad {
+                        self.queue.settle(&pending.request_id, None)?;
+                        crate::queue::Queue::release_handoff(&handoff)?;
+                        return Ok(Recovered::Changed);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(FilesError::storage("put", &error)),
+            }
+        }
         match transfer.recover_put(&handoff, &pending.content_id, pending.size) {
             Ok(Some(staged)) => {
                 // Historic send counters belong to the handoff, not to this replay call.
                 pending.body = PendingBody::after_stage(staged).2;
+                pending.source_id = None;
                 self.queue.settle(&pending.request_id, Some(pending))?;
-                Ok(true)
+                Ok(Recovered::Continue)
             }
-            Ok(None) => Ok(true),
-            Err(error) if unreachable(&error) => Ok(false),
+            Ok(None) => Ok(Recovered::Continue),
+            Err(error) if unreachable(&error) => Ok(Recovered::Wait),
             Err(error) => Err(error.into()),
         }
     }
@@ -1077,8 +1109,13 @@ impl Files {
             if matches!(pending.body, Some(PendingBody::Source(_)))
                 && self.goes_into_temp(&pending)?
             {
-                if !self.recover_staged(&mut pending)? {
-                    return Ok(report);
+                match self.recover_staged(&mut pending)? {
+                    Recovered::Continue => {}
+                    Recovered::Wait => return Ok(report),
+                    Recovered::Changed => {
+                        report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
+                        return Ok(report);
+                    }
                 }
                 if matches!(pending.body, Some(PendingBody::Source(_))) {
                     self.queue.settle(&pending.request_id, None)?;
@@ -1099,10 +1136,15 @@ impl Files {
                 }
             }
             let handoff = self.queue.handoff(&pending.request_id);
-            if matches!(pending.body, Some(PendingBody::Source(_)))
-                && !self.recover_staged(&mut pending)?
-            {
-                return Ok(report);
+            if matches!(pending.body, Some(PendingBody::Source(_))) {
+                match self.recover_staged(&mut pending)? {
+                    Recovered::Continue => {}
+                    Recovered::Wait => return Ok(report),
+                    Recovered::Changed => {
+                        report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
+                        return Ok(report);
+                    }
+                }
             }
             // Validate queued source files BEFORE taking away write marks so a changed,
             // missing, or unreadable source never clears marks first.
@@ -1771,6 +1813,13 @@ impl Files {
             Delivered::Receipt(row) => Ok(Sent::Answer(row)),
         }
     }
+}
+
+/// Outcome of checking a staged handoff receipt in [`Files::recover_staged`].
+enum Recovered {
+    Continue,
+    Wait,
+    Changed,
 }
 
 /// Result of verifying a queued `PendingBody::Source` path before staging or reviving its parent.

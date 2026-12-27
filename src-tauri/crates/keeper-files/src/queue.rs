@@ -164,7 +164,21 @@ impl Queue {
 
     pub(crate) fn release_handoff(path: &std::path::Path) -> Result<(), FilesError> {
         match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    let parent = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or(std::path::Path::new("."));
+                    #[cfg(test)]
+                    crate::folder::seam::synced(parent);
+                    std::fs::File::open(parent)
+                        .and_then(|dir| dir.sync_all())
+                        .map_err(|e| FilesError::storage("release staged handoff", &e))?;
+                }
+                Ok(())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(FilesError::storage("release staged handoff", &e)),
         }

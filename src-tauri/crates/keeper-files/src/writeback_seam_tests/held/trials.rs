@@ -3733,10 +3733,13 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
         }
     }
 
+    type CapturedHandoff = Arc<std::sync::Mutex<Option<(PathBuf, Vec<u8>)>>>;
+
     struct LockDirAfterUpload {
         inner: Arc<dyn ScopedFileTransfer>,
         dir_to_lock: PathBuf,
         armed: Arc<AtomicBool>,
+        captured_handoff: CapturedHandoff,
     }
     impl ScopedFileTransfer for LockDirAfterUpload {
         fn stage_put(
@@ -3751,6 +3754,11 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
                 .inner
                 .stage_put(file, media_type, target, handoff, progress);
             if res.is_ok() && self.armed.swap(false, Ordering::SeqCst) {
+                if let Some(path) = handoff {
+                    if let Ok(bytes) = fs::read(path) {
+                        *self.captured_handoff.lock().unwrap() = Some((path.to_path_buf(), bytes));
+                    }
+                }
                 fs::set_permissions(&self.dir_to_lock, fs::Permissions::from_mode(0o000)).unwrap();
             }
             res
@@ -3906,10 +3914,12 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
 
     let state = h.dev._state.path().to_path_buf();
     let armed_put = Arc::new(AtomicBool::new(true));
+    let captured_handoff = Arc::new(std::sync::Mutex::new(None));
     let wrapped_put: Arc<dyn ScopedFileTransfer> = Arc::new(LockDirAfterUpload {
         inner: transfer(&h.world, &state),
         dir_to_lock: locked_dir.clone(),
         armed: Arc::clone(&armed_put),
+        captured_handoff: Arc::clone(&captured_handoff),
     });
     let files_put = Files::new(
         "http://stand-in",
@@ -3919,6 +3929,7 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
     )
     .unwrap()
     .with_receipt_wait(Duration::from_millis(500));
+    crate::folder::seam::DIR_SYNCS.with(|syncs| syncs.borrow_mut().clear());
     let flush_res = files_put.flush();
     assert!(
         !armed_put.load(Ordering::SeqCst),
@@ -3929,27 +3940,91 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
         "PermissionDenied from post-stage_put symlink_metadata must fail closed: {flush_res:?}"
     );
     assert_eq!(live_with(&h.world, q_body), 0);
+    let release_syncs: Vec<PathBuf> = crate::folder::seam::DIR_SYNCS.with(|s| s.borrow().clone());
+    assert!(
+        release_syncs.iter().any(|p| p == &state),
+        "release_handoff must fsync the handoff parent directory ({}): {release_syncs:?}",
+        state.display()
+    );
 
-    // A second flush while the source directory is STILL locked must NOT promote the
-    // unverified staged handoff receipt without re-verifying the source.
+    // Even if the handoff receipt survived on disk (simulated power-loss resurrection or
+    // failed unlink), a second flush while the source directory is STILL locked must NOT
+    // promote the unverified staged handoff receipt without re-verifying the source.
+    let (handoff_path, handoff_bytes) = captured_handoff
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stage_put wrote a handoff receipt");
+    fs::write(&handoff_path, &handoff_bytes).unwrap();
     let second_flush_res = files_put.flush();
     fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(
         matches!(second_flush_res, Err(crate::FilesError::Storage(_))),
-        "second flush while source stays unreadable must not promote unverified handoff: {second_flush_res:?}"
+        "second flush with surviving handoff while source stays unreadable must not promote: {second_flush_res:?}"
     );
     assert_eq!(
         live_with(&h.world, q_body),
         0,
-        "unverified handoff must not have been committed on second flush"
+        "surviving handoff must not have been committed on second flush"
     );
 
-    // Once permissions are restored, a subsequent flush re-verifies the source and commits
-    // cleanly without wedging the queue.
+    // Restore normal flush of q_body (with clean surviving handoff removed) so FIFO
+    // stays clean and q_body commits cleanly once unlocked.
+    let _ = fs::remove_file(&handoff_path);
     let third_flush = files_put.flush().expect("flush after unlock");
     assert_eq!(third_flush.len(), 1);
     assert_eq!(third_flush[0].outcome, crate::PutOutcome::Accepted);
     assert_eq!(live_with(&h.world, q_body), 1);
+
+    // Now test surviving handoff when source inode was swapped before replay.
+    let swapped_dir2 = outside.path().join("swapped_handoff2");
+    fs::create_dir(&swapped_dir2).unwrap();
+    let swapped_src2 = swapped_dir2.join("s2.md");
+    let s2_body = b"second body swapped under handoff";
+    fs::write(&swapped_src2, s2_body).unwrap();
+    h.offline(true);
+    let queued_s2 = h
+        .dev
+        .files
+        .put(&swapped_src2, &at("s2_out.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(queued_s2.outcome, crate::PutOutcome::Queued);
+    h.offline(false);
+    let armed_s2 = Arc::new(AtomicBool::new(true));
+    let cap_s2 = Arc::new(std::sync::Mutex::new(None));
+    let wrapped_s2: Arc<dyn ScopedFileTransfer> = Arc::new(LockDirAfterUpload {
+        inner: transfer(&h.world, &state),
+        dir_to_lock: swapped_dir2.clone(),
+        armed: Arc::clone(&armed_s2),
+        captured_handoff: Arc::clone(&cap_s2),
+    });
+    let files_s2 = Files::new(
+        "http://stand-in",
+        h.dev._replica.source(DOMAIN),
+        Some(wrapped_s2),
+        &Layout::under(&state),
+    )
+    .unwrap()
+    .with_receipt_wait(Duration::from_millis(500));
+    let err_s2 = files_s2.flush();
+    fs::set_permissions(&swapped_dir2, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(err_s2, Err(crate::FilesError::Storage(_))));
+    let (s2_handoff_path, s2_handoff_bytes) = cap_s2
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("stage_put wrote s2 handoff receipt");
+    fs::write(&s2_handoff_path, &s2_handoff_bytes).unwrap();
+    save_by_rename(&swapped_src2, s2_body);
+    let dropped_s2 = files_s2.flush().expect("flush swapped surviving handoff");
+    assert_eq!(dropped_s2.len(), 1);
+    assert_eq!(
+        dropped_s2[0].outcome,
+        crate::PutOutcome::Dropped(crate::Dropped::SourceChanged),
+        "surviving handoff with swapped source inode must drop as SourceChanged: {dropped_s2:?}"
+    );
+    assert!(!s2_handoff_path.exists());
+    assert_eq!(live_with(&h.world, s2_body), 0);
 
     // (c) Post-upload_proposal symlink_metadata PermissionDenied in review.rs::operation must fail
     // closed rather than returning WireOp.
@@ -3962,6 +4037,7 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
         inner: transfer(&h.world, &state),
         dir_to_lock: prop_dir.clone(),
         armed: Arc::clone(&armed_prop),
+        captured_handoff: Arc::new(std::sync::Mutex::new(None)),
     });
     let files_prop = Files::new(
         "http://stand-in",
