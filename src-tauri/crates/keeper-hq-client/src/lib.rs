@@ -586,6 +586,12 @@ pub struct Hq {
     pending_enrolled_count: std::sync::atomic::AtomicUsize,
     /// True while a background task is reconciling `pending_enrolled`.
     flushing_pending_enrolled: std::sync::atomic::AtomicBool,
+    /// Number of `keep_enrolled` `spawn_blocking` operations currently in
+    /// flight holding `lifecycle` and an off-queue `PendingEnrolled`; lets a
+    /// subsequent `Hq::settle()` wait for a cancelled blocking persistence
+    /// call even when `pending_enrolled_count` temporarily reached `0`
+    /// (Round 16, P1-1).
+    in_flight_keep: std::sync::atomic::AtomicUsize,
     /// Independent retry timer for `pending_enrolled` and deferred
     /// `restart_needed` recovery; decoupled from `Inner::sign_in` so switching
     /// servers or another server's successful enrollment never strands a
@@ -818,6 +824,7 @@ impl Hq {
             pending_enrolled: Mutex::default(),
             pending_enrolled_count: std::sync::atomic::AtomicUsize::new(0),
             flushing_pending_enrolled: std::sync::atomic::AtomicBool::new(false),
+            in_flight_keep: std::sync::atomic::AtomicUsize::new(0),
             pending_retry: Mutex::default(),
             forgot_epoch: Mutex::default(),
             contacts: Arc::default(),

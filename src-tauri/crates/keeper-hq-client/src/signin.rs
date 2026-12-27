@@ -496,6 +496,130 @@ impl Drop for RequeueOnDrop<'_> {
     }
 }
 
+pub(crate) struct CommittedKeep {
+    server: ServerUrl,
+    adopted: bool,
+    databases: usize,
+    record: Pairing,
+    authorization: Authorization,
+}
+
+pub(crate) enum SyncKeep {
+    Committed(Box<CommittedKeep>),
+    Orphan(Box<PendingEnrolled>),
+    DeferredLocked(Box<PendingEnrolled>),
+    RetryableError {
+        pending: Box<PendingEnrolled>,
+        error: HqError,
+    },
+    PermanentError {
+        server: ServerUrl,
+        ask: Ask,
+        error: HqError,
+    },
+}
+
+/// Guard held inside `keep_enrolled`'s `spawn_blocking` closure before
+/// `SyncKeepDelivery` is constructed so even a panic decrements
+/// `Hq::in_flight_keep` before releasing `lifecycle` (Round 16, P1-1).
+struct InFlightKeepGuard {
+    hq: Arc<Hq>,
+    lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
+    armed: bool,
+}
+
+impl InFlightKeepGuard {
+    fn new(hq: Arc<Hq>, lifecycle: tokio::sync::OwnedMutexGuard<()>) -> Self {
+        hq.in_flight_keep.fetch_add(1, Ordering::SeqCst);
+        Self {
+            hq,
+            lifecycle: Some(lifecycle),
+            armed: true,
+        }
+    }
+
+    fn into_delivery(mut self, outcome: SyncKeep) -> SyncKeepDelivery {
+        self.armed = false;
+        SyncKeepDelivery {
+            hq: Arc::clone(&self.hq),
+            lifecycle: self.lifecycle.take(),
+            outcome: Some(outcome),
+            in_flight_armed: true,
+        }
+    }
+}
+
+impl Drop for InFlightKeepGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.hq.in_flight_keep.fetch_sub(1, Ordering::SeqCst);
+        }
+        drop(self.lifecycle.take());
+    }
+}
+
+/// Owned payload transferred over `keep_enrolled`'s `tokio::sync::oneshot`
+/// channel: handles BOTH `tx.send` returning `Err` AND `rx` dropping after
+/// `tx.send` returned `Ok(())` (Round 16, P1-1 & P1-2), re-queueing any
+/// unpersisted credential and decrementing `Hq::in_flight_keep` BEFORE
+/// releasing `lifecycle`.
+pub(crate) struct SyncKeepDelivery {
+    hq: Arc<Hq>,
+    lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
+    outcome: Option<SyncKeep>,
+    in_flight_armed: bool,
+}
+
+impl SyncKeepDelivery {
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        hq: Arc<Hq>,
+        lifecycle: tokio::sync::OwnedMutexGuard<()>,
+        outcome: SyncKeep,
+    ) -> Self {
+        hq.in_flight_keep.fetch_add(1, Ordering::SeqCst);
+        Self {
+            hq,
+            lifecycle: Some(lifecycle),
+            outcome: Some(outcome),
+            in_flight_armed: true,
+        }
+    }
+
+    fn into_parts(mut self) -> (Option<tokio::sync::OwnedMutexGuard<()>>, Option<SyncKeep>) {
+        if self.in_flight_armed {
+            self.in_flight_armed = false;
+            self.hq.in_flight_keep.fetch_sub(1, Ordering::SeqCst);
+        }
+        (self.lifecycle.take(), self.outcome.take())
+    }
+}
+
+impl Drop for SyncKeepDelivery {
+    fn drop(&mut self) {
+        if let Some(outcome) = self.outcome.take() {
+            match outcome {
+                SyncKeep::DeferredLocked(pending) | SyncKeep::Orphan(pending) => {
+                    self.hq.push_pending_enrolled_back(*pending, false);
+                }
+                SyncKeep::RetryableError { pending, .. } => {
+                    self.hq.push_pending_enrolled_back(*pending, true);
+                }
+                SyncKeep::Committed(_) | SyncKeep::PermanentError { .. } => {}
+            }
+        }
+        if self.in_flight_armed {
+            self.in_flight_armed = false;
+            self.hq.in_flight_keep.fetch_sub(1, Ordering::SeqCst);
+        }
+        // Release `lifecycle` strictly LAST so any subsequent `Hq::settle()`
+        // waiting on `lifecycle` observes both the re-queued entry and
+        // `in_flight_keep == 0`.
+        drop(self.lifecycle.take());
+    }
+}
+
 /// Independent wall-clock retry timer owned by [`Hq`] (outside
 /// `Inner::sign_in`) for [`Hq::pending_enrolled`] and deferred
 /// `restart_needed` recovery so switching servers or another server's
@@ -1522,6 +1646,13 @@ impl Hq {
     /// retained entries, offloading blocking keychain/disk I/O off the Tokio
     /// async workers (Round 13 #2/#4, Round 14 #1/#2, Round 15 #4).
     pub(super) async fn flush_pending_enrolled_for_settle(&self) {
+        // Wait for any orphaned `spawn_blocking` persistence left over from a
+        // previously cancelled `settle()` before checking whether the queue is
+        // empty (Round 16, P1-1). Cancel-safe and deadlock-free because
+        // `settle()` holds exclusive `sending.write()`.
+        while self.in_flight_keep.load(Ordering::SeqCst) > 0 {
+            drop(self.lifecycle.lock().await);
+        }
         let pending = self.pending_enrolled_count.load(Ordering::SeqCst);
         if pending == 0 {
             return;
@@ -1875,35 +2006,15 @@ impl Hq {
         };
         let server_for_panic = pending.server.clone();
         let ask_for_panic = pending.ask;
-        struct CommittedKeep {
-            server: ServerUrl,
-            adopted: bool,
-            databases: usize,
-            record: Pairing,
-            authorization: Authorization,
-        }
-        enum SyncKeep {
-            Committed(Box<CommittedKeep>),
-            Orphan(Box<PendingEnrolled>),
-            DeferredLocked(Box<PendingEnrolled>),
-            RetryableError {
-                pending: Box<PendingEnrolled>,
-                error: HqError,
-            },
-            PermanentError {
-                server: ServerUrl,
-                ask: Ask,
-                error: HqError,
-            },
-        }
         // Offload all synchronous keychain and filesystem persistence off the
-        // Tokio async workers via `oneshot` so shutdown settlement
-        // (`Hq::settle`) honors caller timeouts even if the OS secret service
-        // blocks, re-queues any unpersisted credential BEFORE releasing
-        // `lifecycle` if the caller timed out, and re-checks protected-store
-        // admission after potentially slow keychain reads (Round 14 #1/#2/#5,
-        // Round 15 #2/#4/#5).
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        // Tokio async workers via `oneshot` carrying an owned
+        // `SyncKeepDelivery` guard so shutdown settlement (`Hq::settle`) honors
+        // caller timeouts even if the OS secret service blocks, re-queues any
+        // unpersisted credential AND decrements `in_flight_keep` BEFORE
+        // releasing `lifecycle` whether `tx.send` fails OR `rx` drops after
+        // `tx.send` succeeded (Round 14-16).
+        let (tx, rx) = tokio::sync::oneshot::channel::<SyncKeepDelivery>();
+        let in_flight = InFlightKeepGuard::new(Arc::clone(&hq), lifecycle);
         tokio::task::spawn_blocking(move || {
             let outcome = (|| -> SyncKeep {
                 if !hq.may_work_now() {
@@ -1997,24 +2108,25 @@ impl Hq {
                     },
                 }
             })();
-            if let Err((lifecycle, dropped_outcome)) = tx.send((lifecycle, outcome)) {
-                // Caller was cancelled (e.g. shutdown timeout): re-queue any
-                // unpersisted credential BEFORE dropping `lifecycle` so a
-                // subsequent `settle()` can recover it (Round 15, P1 #4).
-                match dropped_outcome {
-                    SyncKeep::DeferredLocked(pending) | SyncKeep::Orphan(pending) => {
-                        hq.push_pending_enrolled_back(*pending, false);
-                    }
-                    SyncKeep::RetryableError { pending, .. } => {
-                        hq.push_pending_enrolled_back(*pending, true);
-                    }
-                    SyncKeep::Committed(_) | SyncKeep::PermanentError { .. } => {}
-                }
-                drop(lifecycle);
-            }
+            // Transfer ownership of `(lifecycle, outcome)` into
+            // `SyncKeepDelivery`: if `rx` already dropped (`Err`), or if `rx`
+            // drops after `Ok(())` before polling, `SyncKeepDelivery::drop`
+            // re-queues any unpersisted entry and decrements `in_flight_keep`
+            // before dropping `lifecycle`.
+            let delivery = in_flight.into_delivery(outcome);
+            let _ = tx.send(delivery);
         });
         let (lifecycle, outcome) = match rx.await {
-            Ok(pair) => pair,
+            Ok(delivery) => match delivery.into_parts() {
+                (Some(lifecycle), Some(outcome)) => (lifecycle, outcome),
+                _ => {
+                    return KeepOutcome::PermanentError {
+                        server: server_for_panic,
+                        ask: ask_for_panic,
+                        error: HqError::Sentence("empty persistence delivery".to_owned()),
+                    };
+                }
+            },
             Err(error) => {
                 return KeepOutcome::PermanentError {
                     server: server_for_panic,

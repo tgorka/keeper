@@ -3670,3 +3670,133 @@ async fn round15_starvation_forget_race_settle_cancel_admission_and_actor_rollba
         hq.shutdown().await;
     }
 }
+
+/// Round 16 (P1-1 & P1-2):
+/// 1. Single-server (last-item) `settle()` timeout while `spawn_blocking` holds
+///    `lifecycle` and `pending_enrolled_count == 0`: a subsequent `settle()`
+///    MUST wait for `in_flight_keep` via `lifecycle` and recover/persist the
+///    credential instead of returning early on `pending == 0`.
+/// 2. Dropping a `tokio::sync::oneshot::Receiver<SyncKeepDelivery>` after
+///    `tx.send` returned `Ok(())` MUST re-queue the buffered `PendingEnrolled`
+///    and decrement `in_flight_keep` BEFORE releasing `lifecycle`.
+#[tokio::test]
+async fn round16_single_server_settle_cancel_and_oneshot_drop_recovery() {
+    // P1-1: Single-server cancelled `settle()` followed immediately by a second
+    // `settle()` recovers and persists Server A even though
+    // `pending_enrolled_count` dropped to 0 while `spawn_blocking` ran.
+    {
+        let world = World::new(true);
+        world.holds(PAIRED_TOKEN, "ana.1", None, false);
+        let release = world.hold("after", "/devices/enroll");
+        let hq = world.hq();
+        let unlocked = Arc::new(AtomicBool::new(true));
+        hq.set_may_work_now({
+            let unlocked = Arc::clone(&unlocked);
+            Arc::new(move || unlocked.load(Ordering::SeqCst))
+        });
+        hq.start().await.expect("starts");
+        world.until_asked("/devices/enroll", 1).await;
+        unlocked.store(false, Ordering::SeqCst);
+        drop(release);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(hq.has_pending_enrolled());
+
+        // Single server A: first settle() pops A (`pending_enrolled_count == 0`),
+        // blocks 1s in `keychain_get` with a transient read failure, and times
+        // out at 250ms.
+        *lock(&world.platform.keychain_get_delay) = Some(Duration::from_secs(1));
+        world
+            .platform
+            .fail_keychain_get
+            .store(true, Ordering::SeqCst);
+        unlocked.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let first = tokio::time::timeout(Duration::from_millis(250), hq.settle()).await;
+        assert!(first.is_err(), "first settle() must time out promptly");
+        assert!(started.elapsed() < Duration::from_millis(800));
+        assert!(
+            !hq.has_pending_enrolled(),
+            "queue is empty while single server A is in-flight inside spawn_blocking"
+        );
+        assert_eq!(hq.in_flight_keep.load(Ordering::SeqCst), 1);
+
+        // Immediately call second settle() while A's `spawn_blocking` is STILL
+        // running: MUST wait on `lifecycle` via `in_flight_keep`, see A
+        // re-queued, and persist A!
+        *lock(&world.platform.keychain_get_delay) = None;
+        world
+            .platform
+            .fail_keychain_get
+            .store(false, Ordering::SeqCst);
+        hq.settle().await;
+        let persisted = world
+            .kept()
+            .expect("second settle() must wait for single in-flight server and persist it");
+        assert_ne!(persisted.token, PAIRED_TOKEN);
+        assert!(persisted.bound.is_some());
+        assert!(!hq.has_pending_enrolled());
+        assert_eq!(hq.in_flight_keep.load(Ordering::SeqCst), 0);
+        hq.shutdown().await;
+    }
+
+    // P1-2: `tx.send(delivery)` returns `Ok(())`, THEN `rx` is dropped before
+    // `rx.await` polls it: `SyncKeepDelivery::drop` MUST re-queue the buffered
+    // `PendingEnrolled` and decrement `in_flight_keep` BEFORE releasing
+    // `lifecycle`.
+    {
+        let world = World::new(true);
+        let release = world.hold("after", "/devices/enroll");
+        let hq = world.hq();
+        let unlocked = Arc::new(AtomicBool::new(true));
+        hq.set_may_work_now({
+            let unlocked = Arc::clone(&unlocked);
+            Arc::new(move || unlocked.load(Ordering::SeqCst))
+        });
+        hq.start().await.expect("starts");
+        hq.set_server(&world.fake.base).await.expect("sets");
+        world.until_asked("/devices/enroll", 1).await;
+        unlocked.store(false, Ordering::SeqCst);
+        drop(release);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let popped = hq
+            .pop_front_pending_enrolled()
+            .expect("queued Ask::New credential");
+        assert!(!hq.has_pending_enrolled());
+
+        let lifecycle = Arc::clone(&hq.lifecycle).lock_owned().await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<signin::SyncKeepDelivery>();
+        let delivery = signin::SyncKeepDelivery::for_test(
+            Arc::clone(&hq),
+            lifecycle,
+            signin::SyncKeep::RetryableError {
+                pending: Box::new(popped.pending),
+                error: HqError::Sentence("transient".to_owned()),
+            },
+        );
+        assert_eq!(hq.in_flight_keep.load(Ordering::SeqCst), 1);
+        assert!(
+            tx.send(delivery).is_ok(),
+            "tx.send succeeds while rx is still alive"
+        );
+        // Simulate cancellation dropping `rx` after `tx.send` returned `Ok(())`.
+        drop(rx);
+        assert_eq!(
+            hq.in_flight_keep.load(Ordering::SeqCst),
+            0,
+            "dropping rx with buffered SyncKeepDelivery must decrement in_flight_keep"
+        );
+        assert!(
+            hq.has_pending_enrolled(),
+            "dropping rx with buffered SyncKeepDelivery must re-queue PendingEnrolled"
+        );
+        // `lifecycle` is released and unlocked settle() persists the recovered credential!
+        unlocked.store(true, Ordering::SeqCst);
+        hq.settle().await;
+        assert!(
+            world.kept().is_some(),
+            "credential recovered from dropped oneshot receiver must persist on settle()"
+        );
+        assert!(!hq.has_pending_enrolled());
+        hq.shutdown().await;
+    }
+}
