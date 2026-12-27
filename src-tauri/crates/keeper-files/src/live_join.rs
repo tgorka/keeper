@@ -276,7 +276,24 @@ impl Files {
                     if draft.changes_nothing() {
                         owned.remove();
                     } else {
-                        drafts.set_aside_owned(owned, &draft)?;
+                        match drafts.set_aside_owned(owned, &draft) {
+                            Ok(crate::live_draft::SetAside::Moved) => {}
+                            Ok(crate::live_draft::SetAside::DestinationOccupied) => {
+                                tracing::warn!(
+                                    entry_id = %found.entry_id,
+                                    "files: conflict copy destination already occupied; preserving draft"
+                                );
+                                waiting += 1;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    entry_id = %found.entry_id,
+                                    "files: a live draft could not be set aside"
+                                );
+                                waiting += 1;
+                            }
+                        }
                     }
                 }
                 continue;

@@ -2679,11 +2679,21 @@ impl LiveSession {
     }
 
     fn set_aside(&self, owned: OwnedDraft, draft: &LiveDraft) {
-        let aside = self.drafts.as_ref().map_or(Ok(()), |drafts| {
-            drafts.set_aside_owned(owned, draft).map(drop)
-        });
-        if let Err(error) = aside {
-            tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not set aside");
+        match self
+            .drafts
+            .as_ref()
+            .map(|drafts| drafts.set_aside_owned(owned, draft))
+        {
+            Some(Ok(crate::live_draft::SetAside::Moved)) | None => {}
+            Some(Ok(crate::live_draft::SetAside::DestinationOccupied)) => {
+                tracing::warn!(
+                    entry_id = %self.entry_id,
+                    "files: conflict copy destination already occupied; preserving draft"
+                );
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%error, entry_id = %self.entry_id, "files: a live draft was not set aside");
+            }
         }
     }
 
