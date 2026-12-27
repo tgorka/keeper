@@ -61,6 +61,11 @@ pub const NO_ELIGIBLE_WRITER_MESSAGE: &str =
 pub const OFFLINE_LIVE_MESSAGE: &str =
     "Offline — your edits stay here and will merge when you reconnect.";
 
+/// Plain-English message when edits that have not reached the drive could not be written to this
+/// device's disk either.
+pub const DRAFT_NOT_KEPT_LIVE_MESSAGE: &str =
+    "This device could not keep a copy of your latest edits. Until they are saved, copy them somewhere safe before you close this file.";
+
 /// Plain-English message when the underlying file was deleted while live.
 pub const ENTRY_DELETED_LIVE_MESSAGE: &str =
     "This file was deleted on the drive. Your live text stays open here so nothing is lost.";

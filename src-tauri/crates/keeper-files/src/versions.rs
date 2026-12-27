@@ -1035,7 +1035,7 @@ impl Files {
 pub struct Waiting {
     puts: Vec<Pending>,
     #[cfg(feature = "module")]
-    drafts: (LiveDrafts, HashSet<std::ffi::OsString>),
+    drafts: crate::live_draft::DraftIndex,
 }
 
 impl Waiting {
@@ -1048,11 +1048,7 @@ impl Waiting {
         let mut puts = Queue::new(layout.queue_file.clone()).load()?;
         puts.retain(|put| !put.landed);
         #[cfg(feature = "module")]
-        let drafts = {
-            let drafts = LiveDrafts::of(layout);
-            let names = drafts.names()?;
-            (drafts, names)
-        };
+        let drafts = LiveDrafts::draft_names_in(layout)?;
         Ok(Self {
             puts,
             #[cfg(feature = "module")]
@@ -1070,7 +1066,7 @@ impl Waiting {
                     && keeper_files_api::names::fold(name) == entry.name_fold)
         });
         #[cfg(feature = "module")]
-        let put = put || self.drafts.0.is_among(&self.drafts.1, &entry.id);
+        let put = put || LiveDrafts::has_entry_in(&self.drafts, &entry.id);
         put
     }
 }

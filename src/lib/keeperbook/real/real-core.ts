@@ -438,6 +438,24 @@ export class RealCore {
     return kept.map((name) => JSON.parse(readFileSync(path.join(dir, name), "utf8")));
   }
 
+  /** The drafts of a killed core as a keeper before this one wrote them: without a word on what their ground is. */
+  agesDrafts(): void {
+    const dir = path.join(this.dir, "files", "live-drafts");
+    for (const name of readdirSync(dir).filter((it) => it.endsWith(".json"))) {
+      const { ground_is_sure: _, ...draft } = JSON.parse(
+        readFileSync(path.join(dir, name), "utf8"),
+      );
+      writeFileSync(path.join(dir, name), JSON.stringify(draft));
+    }
+  }
+
+  /** Whether anything of a live page waits on this device's disk, in whatever form. */
+  owesNothing(): boolean {
+    const dir = path.join(this.dir, "files", "live-drafts");
+    if (!existsSync(dir)) return true;
+    return !readdirSync(dir).some((name) => /\.(json|copy|words)$/.test(name));
+  }
+
   offline(): void {
     this.relay.cut();
   }
