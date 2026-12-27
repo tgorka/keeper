@@ -22,12 +22,13 @@ export function standRoom(
   rock: Rect | null,
   askBeside = false,
   stones?: readonly PlacedRoomStone[] | null,
+  hideMultiRocks = false,
 ): void {
   if (stage === null) return;
   const on = room !== null && rock !== null;
   const multi = on && stones != null && stones.length >= 2;
   stage.toggleAttribute("data-roomed", on);
-  stage.toggleAttribute("data-roomed-multi", multi);
+  stage.toggleAttribute("data-roomed-multi", multi && !hideMultiRocks);
   stage.toggleAttribute("data-room-ask", on && askBeside);
   for (const stone of stage.querySelectorAll<HTMLElement>(`[data-place="river"], [${UNDER}]`)) {
     if (on) {

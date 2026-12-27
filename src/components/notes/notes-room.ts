@@ -139,7 +139,7 @@ function useRoomNeed(): void {
   );
   const openPanels = usePanelsStore((s) => s.panels.filter((panel) => !panel.folded).length);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (need === undefined) return;
     need(dockOpen ? DOCK_FOLDS_RAIL_BELOW_PX : openPanels >= 2 ? NOTES_SPLIT_NEED_PX : 0);
   }, [need, dockOpen, openPanels]);

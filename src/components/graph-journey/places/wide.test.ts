@@ -461,8 +461,13 @@ describe("several stones in one room", () => {
       expect(tallMade.askBeside).toBe(true);
     }
 
-    // Below spec.map height -> multiStoneRoom returns null directly.
+    // Below spec.map height, zero/negative dimensions, or NaN inputs -> multiStoneRoom returns null.
     expect(multiStoneRoom({ width: 1440, height: 699 }, 250, NOTES_STONES)).toBeNull();
+    expect(multiStoneRoom({ width: 0, height: 900 }, 250, NOTES_STONES)).toBeNull();
+    expect(multiStoneRoom({ width: -100, height: 900 }, 250, NOTES_STONES)).toBeNull();
+    expect(multiStoneRoom({ width: Number.NaN, height: 900 }, 250, NOTES_STONES)).toBeNull();
+    expect(multiStoneRoom({ width: 1440, height: Number.NaN }, 250, NOTES_STONES)).toBeNull();
+    expect(multiStoneRoom({ width: 1440, height: 900 }, Number.NaN, NOTES_STONES)).toBeNull();
   });
 
   it("keeps every face clear of the house light, flags, Pins, neighbours, edges and Ask across all scenes and Inspector states", () => {

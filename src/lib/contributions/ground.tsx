@@ -339,6 +339,7 @@ function Standing({
       way.current = null;
       asking.current = null;
       setNeed(null);
+      setFaces(null);
       abandoned?.stays?.();
     },
     [id],
@@ -519,7 +520,7 @@ function Standing({
               view={view.id}
               title={view.title}
               face={face}
-              faces={asked?.stones !== undefined ? faces : null}
+              faces={stones !== undefined ? faces : null}
               makesWay={makesWay}
               handle={room as RefObject<RoomHandle | null>}
               onLeave={onLeave}

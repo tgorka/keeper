@@ -1007,13 +1007,15 @@ describe("RoomGround bridge for Back and Forward", () => {
     expect(renders).toBe(afterFirstPlace);
 
     // Requesting dynamic width (split panels 840 or assistant dock 1136) disables multi-stone
-    // tiers cleanly and restores them once need returns to 0.
+    // tiers cleanly and immediately clears faces passed to Room without waiting for the map.
     act(() => notesRoom.current?.need(840));
     expect(map.room?.width).toBe(840);
     expect(map.room?.stones).toBeUndefined();
+    expect(notesRoom.current?.faces).toBeNull();
     act(() => notesRoom.current?.need(1136));
     expect(map.room?.width).toBe(1136);
     expect(map.room?.stones).toBeUndefined();
+    expect(notesRoom.current?.faces).toBeNull();
     act(() => notesRoom.current?.need(0));
     expect(map.room?.width).toBe(648);
     expect(map.room?.stones).toBe(NOTES_STONES);

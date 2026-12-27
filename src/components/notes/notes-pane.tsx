@@ -630,7 +630,7 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
         position: "absolute",
         left: faces.rail.left,
         top: faces.rail.top,
-        width: faces.rail.width,
+        width: rail.folded ? stripPx : faces.rail.width,
         height: faces.rail.height,
         minWidth: 0,
       };
@@ -638,7 +638,7 @@ export function NotesPane({ pairing }: { pairing?: ViewPairing }) {
         position: "absolute",
         left: listFace.left,
         top: listFace.top,
-        width: listFace.width,
+        width: list.folded ? stripPx : listFace.width,
         height: listFace.height,
         minWidth: 0,
       };

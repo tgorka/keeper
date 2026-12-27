@@ -19,12 +19,13 @@
 }
 
 /* The ground the view is read on: the rock's shade, feathered into the rock, and under the light's switch that stands beside it. The
- * face's edges are what `stone-room.ts` counts with. */
-.journey-plane[data-roomed] [data-place="river"] > .journey-face {
+ * face's edges are what `stone-room.ts` counts with. Narrowed to single-stone rooms so the hidden river rock's scrim never paints
+ * across multi-stone water gaps (`data-roomed-multi`). */
+.journey-plane[data-roomed]:not([data-roomed-multi]) [data-place="river"] > .journey-face {
   inset: 12% 10% 10% 13%;
 }
 
-.journey-plane[data-roomed] [data-place="river"] > .journey-face::before {
+.journey-plane[data-roomed]:not([data-roomed-multi]) [data-place="river"] > .journey-face::before {
   visibility: visible;
   inset: -8% -7%;
   border-radius: 10%;

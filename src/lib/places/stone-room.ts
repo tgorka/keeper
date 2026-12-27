@@ -138,7 +138,7 @@ export function multiStoneRoom(
   clear: number,
   spec: MultiStoneSpec,
 ): MultiStoneRoom | null {
-  if (height < spec.map) return null;
+  if (!(width > 0 && height >= spec.map && Number.isFinite(clear))) return null;
   const channel = clamp(width * 0.013, 12, 24);
   const gap = clamp(width * 0.011, 10, 16);
   const rightPlain = width - channel;

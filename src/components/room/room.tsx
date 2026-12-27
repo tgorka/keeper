@@ -463,7 +463,11 @@ export default function RoomOverRiver(props: RoomProps) {
     >
       <header
         className="room-bar"
-        style={barFace !== null ? { left: barFace.left, width: barFace.width } : undefined}
+        style={
+          barFace !== null
+            ? { left: barFace.left, top: barFace.top, width: barFace.width }
+            : undefined
+        }
       >
         <button
           ref={backButton}

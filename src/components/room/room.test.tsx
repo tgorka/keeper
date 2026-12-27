@@ -488,7 +488,7 @@ describe("several stones in one room", () => {
 
     expect(region).toHaveAttribute("data-faces", "3");
     expect(room.faces).toEqual(THREE_FACES);
-    expect(bar).toHaveStyle({ left: "558px", width: "518px" });
+    expect(bar).toHaveStyle({ left: "558px", top: "0px", width: "518px" });
     expect(region.matches(noneSelector)).toBe(true);
     expect(pane.matches(noneSelector)).toBe(true);
     expect(css).toMatch(
@@ -498,16 +498,26 @@ describe("several stones in one room", () => {
       /\.room\[data-size="stone"\]\[data-faces\]\s+\[data-face\]\s*\{[^}]*pointer-events:\s*auto;/,
     );
 
+    // Staggered face top is honored on .room-bar too.
+    again({
+      view: "notes",
+      title: "Notes",
+      face: BOUNDS,
+      faces: { ...THREE_FACES, editor: { ...THREE_FACES.editor, top: 18 } },
+    });
+    expect(bar).toHaveStyle({ left: "558px", top: "18px", width: "518px" });
+
     // 3 stones -> 2 stones -> 1 stone -> full screen -> 3 stones: ONE mount throughout.
     again({ view: "notes", title: "Notes", face: BOUNDS, faces: TWO_FACES });
     expect(region).toHaveAttribute("data-faces", "2");
     expect(room.faces).toEqual(TWO_FACES);
-    expect(bar).toHaveStyle({ left: "365px", width: "523px" });
+    expect(bar).toHaveStyle({ left: "365px", top: "0px", width: "523px" });
 
     again({ view: "notes", title: "Notes", face: FACE, faces: null });
     expect(region).not.toHaveAttribute("data-faces");
     expect(room.faces).toBeNull();
     expect(bar.style.left).toBe("");
+    expect(bar.style.top).toBe("");
     expect(bar.style.width).toBe("");
     expect(region.matches(noneSelector)).toBe(false);
 

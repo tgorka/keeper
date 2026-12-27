@@ -1,4 +1,6 @@
 /** The real map while a view of keeper's stands over it (D-123): what it tells the room, whose the keys are, and what asks first. */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -193,7 +195,16 @@ describe("the stone under a view", () => {
         stones: NOTES_STONES,
       });
       // 1440x900: 3 decorative rocks, data-roomed-multi set, bounding-box-local faces reported.
+      const css = readFileSync(resolve(__dirname, "./room-stone.css"), "utf8");
+      const scrimMatch = css.match(/([^}]+)::before\s*\{\s*visibility:\s*visible;/);
+      expect(scrimMatch).not.toBeNull();
+      const singleScrimBaseSelector = (scrimMatch?.[1] ?? "").trim();
+
       expect(roomed()).toHaveAttribute("data-roomed-multi");
+      const riverFace = document.querySelector<HTMLElement>('[data-place="river"] > .journey-face');
+      expect(riverFace).not.toBeNull();
+      // Multi-stone must NOT match the single-stone `visibility: visible` scrim rule across water gaps.
+      expect(riverFace?.matches(singleScrimBaseSelector)).toBe(false);
       const list3 = document.querySelector<HTMLElement>(".room-multi-stones");
       expect(list3).not.toBeNull();
       expect(list3).toHaveAttribute("aria-hidden", "true");
@@ -235,6 +246,8 @@ describe("the stone under a view", () => {
       });
       await waitFor(() => expect(document.querySelector(".room-multi-stones")).toBeNull());
       expect(roomed()).not.toHaveAttribute("data-roomed-multi");
+      // Single-stone room DOES match the single-stone `visibility: visible` scrim rule.
+      expect(riverFace?.matches(singleScrimBaseSelector)).toBe(true);
       expect(door.place.mock.lastCall).toHaveLength(1);
       expect(door.place.mock.lastCall?.[0]).not.toBeNull();
 
@@ -345,6 +358,27 @@ describe("what is asked for from outside, or once more", () => {
     fireEvent.click(bar());
     fireEvent.keyDown(bar(), { key: "Enter" });
     await waitFor(() => expect(door.leave).toHaveBeenCalled());
+  });
+
+  it("sinks room stones behind an unfolded Search dropdown even when a prior search answer sits underneath", async () => {
+    const { door } = await under(
+      {
+        view: "notes",
+        title: "Notes",
+        width: 648,
+        height: 320,
+        stones: NOTES_STONES,
+      },
+      ask,
+    );
+    const plane = document.querySelector<HTMLElement>(".journey-plane") as HTMLElement;
+    expect(plane).not.toHaveAttribute("data-sunk");
+    fireEvent.click(bar());
+    await waitFor(() => expect(door.makeWay).toHaveBeenLastCalledWith(true));
+    expect(plane).toHaveAttribute("data-sunk");
+    fireEvent.keyDown(bar(), { key: "Escape" });
+    await waitFor(() => expect(door.makeWay).toHaveBeenLastCalledWith(false));
+    expect(plane).not.toHaveAttribute("data-sunk");
   });
 
   it("leads down from the bar to the answer under the view", async () => {
@@ -504,6 +538,7 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
   function Harness() {
     const [active, setActive] = useState<RoomView | null>(null);
     const [face, setFace] = useState<Rect | null | undefined>(undefined);
+    const [faces, setFaces] = useState<Readonly<Record<string, Rect>> | null>(null);
     const [covered, setCovered] = useState(false);
     const [makeWayCount, setMakeWayCount] = useState(0);
     const makesWay = makeWayCount > 0;
@@ -593,7 +628,21 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
         },
         focus: () => roomHandle.current?.focus(),
         owns: (event) => roomHandle.current?.owns(event) ?? false,
-        place: (next) => setFace((was) => (sameRect(was, next) ? was : next)),
+        place: (next, nextFaces = null) => {
+          setFace((was) => (sameRect(was, next) ? was : next));
+          setFaces((was) => {
+            if (was === nextFaces) return was;
+            if (was === null || nextFaces === null) return nextFaces;
+            const a = Object.keys(was);
+            const b = Object.keys(nextFaces);
+            if (
+              a.length === b.length &&
+              a.every((k) => b.includes(k) && sameRect(was[k], nextFaces[k]))
+            )
+              return was;
+            return nextFaces;
+          });
+        },
         makeWay,
       }),
       [passGuard, makeWay],
@@ -626,7 +675,8 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
           : {
               view: active,
               title: ROOM_TITLES[active],
-              width: 640,
+              width: active === "notes" ? 648 : 640,
+              ...(active === "notes" ? { height: 320, stones: NOTES_STONES } : {}),
               covered,
               door,
             },
@@ -646,6 +696,7 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
             view={active}
             title={ROOM_TITLES[active]}
             face={face}
+            faces={active === "notes" ? faces : null}
             makesWay={makesWay}
             handle={roomHandle}
             onLeave={() => passGuard(() => setActive(null))}
@@ -1343,5 +1394,61 @@ describe("room visits in Back and Forward", () => {
     fireEvent.keyDown(flagBtn, { key: "ArrowRight", altKey: true });
     expect(await screen.findByRole("region", { name: "Sync" })).toBeInTheDocument();
     expect(h.state.view).toBe("sync");
+  });
+
+  it("hides multi-stone rocks during OpenFile canLeave makeRoomWay without churning room.faces, and restores them on veto", async () => {
+    let resolveLeave: ((allow: boolean) => void) | null = null;
+    const canLeave = vi.fn(
+      () =>
+        new Promise<boolean>((done) => {
+          resolveLeave = done;
+        }),
+    );
+    function DraftViewer({ frame }: LeafViewerProps) {
+      useEffect(() => {
+        frame?.say({ canLeave });
+      }, [frame]);
+      return <div data-testid="draft-file">Unsaved file</div>;
+    }
+
+    const h = renderGroundHarness({ shellMore: { LeafViewer: DraftViewer } });
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const folder of ["Notes", "Journal", "2026"]) await enterFolder(folder);
+    const fileRow = document.querySelector<HTMLElement>(
+      `.journey-face [data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    fireEvent.doubleClick(fileRow);
+    await screen.findByTestId("draft-file");
+
+    h.openView("notes");
+    await screen.findByRole("region", { name: "Notes" });
+    expect(roomed()).toHaveAttribute("data-roomed-multi");
+    expect(document.querySelectorAll(".room-multi-stones [data-room-stone]")).toHaveLength(3);
+    const facesBefore = h.state.roomApi?.faces;
+    expect(Object.keys(facesBefore ?? {})).toEqual(["rail", "list", "editor"]);
+
+    // Jump via Places behind to 2026 (no file): OpenFile's canLeave triggers makeRoomWay(true).
+    fireEvent.click(await screen.findByRole("button", { name: "Places behind" }));
+    const items = await screen.findAllByRole("menuitem");
+    fireEvent.click(
+      items.find(
+        (el) => el.textContent?.startsWith("2026") && el.textContent.includes(", Folder"),
+      ) as HTMLElement,
+    );
+    await waitFor(() => expect(canLeave).toHaveBeenCalledTimes(1));
+
+    // Multi-stone rocks hide so the underlying river rock backs the file prompt solidly,
+    // while room.faces stays intact (no layout churn on the hidden Notes room).
+    expect(h.state.makesWay).toBe(true);
+    expect(roomed()).not.toHaveAttribute("data-roomed-multi");
+    expect(document.querySelector(".room-multi-stones")).toBeNull();
+    expect(h.state.roomApi?.faces).toBe(facesBefore);
+
+    // Refusing ("Keep editing") restores multi-stone rocks and Notes cleanly.
+    await act(async () => resolveLeave?.(false));
+    expect(h.state.makesWay).toBe(false);
+    expect(roomed()).toHaveAttribute("data-roomed-multi");
+    expect(document.querySelectorAll(".room-multi-stones [data-room-stone]")).toHaveLength(3);
+    expect(h.state.roomApi?.faces).toBe(facesBefore);
   });
 });

@@ -1545,6 +1545,25 @@ describe("service visibility in the mounted pane", () => {
     });
     expect(screen.queryAllByRole("separator")).toHaveLength(0);
 
+    // Manually folding notes-rail or notes-list on 3 stones clamps the folded strip to 48 px
+    // without remounting PanelStrip or NoteEditor.
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_COLLAPSE_PREFIX} notes rail` }));
+    expect(railEl).toHaveAttribute("data-folded", "true");
+    expect(railEl).toHaveStyle({ width: "48px" });
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_COLLAPSE_PREFIX} note list` }));
+    expect(listEl).toHaveAttribute("data-folded", "true");
+    expect(listEl).toHaveStyle({ width: "48px" });
+    expect(screen.getByTestId("note-editor")).toBe(editorEl);
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_EXPAND_PREFIX} notes rail` }));
+    fireEvent.click(screen.getByRole("button", { name: `${COLUMN_EXPAND_PREFIX} note list` }));
+    expect(railEl).toHaveStyle({ width: "197px" });
+    expect(listEl).toHaveStyle({ width: "257px" });
+    // Clear the cookie writes from the manual toggles above before checking 2-stone auto-fold.
+    // biome-ignore lint/suspicious/noDocumentCookie: clearing cookie state before asserting 2-stone auto-fold does not mutate it
+    document.cookie = `${COLUMN_FOLD_COOKIE}=; path=/; max-age=0`;
+    columnFoldStore.setState({ columns: columnsAtFirstRun(), away: [], opened: null });
+
     // 2. 3 stones -> 2 stones: rail auto-folds to 48 px on the list rock without writing the cookie.
     rerender(element({ left: 212, top: 158, width: 888, height: 470 }, twoFaces));
     expect(screen.getByTestId("note-editor")).toBe(editorEl);
