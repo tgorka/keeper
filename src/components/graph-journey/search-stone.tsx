@@ -210,10 +210,11 @@ export function SearchStone(props: SearchStoneProps) {
             {filters.length > 0 && (
               // biome-ignore lint/a11y/useSemanticElements: a group of filter toggles, not a form's fieldset.
               <div role="group" aria-label="Narrowed to" className="journey-found-filters">
-                {filters.map(({ key, label, without }) => (
+                {filters.map(({ key, label, excluded, without }) => (
                   <Chip
                     key={key}
                     pressed
+                    excluded={excluded}
                     title={`Search without “${label}”`}
                     onClick={() => props.onAsk(without)}
                   >

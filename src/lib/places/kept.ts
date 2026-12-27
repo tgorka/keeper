@@ -57,6 +57,7 @@ const QUESTION: Record<keyof SearchQuestion, (value: unknown) => boolean> = {
   kind: (value) => value === null || isKind(value),
   priorities: (value) => Array.isArray(value) && value.every(isPriority),
   tags: isTexts,
+  excludedTags: (value) => value === undefined || isTexts(value),
   properties: isTexts,
   literal: (value) => value === undefined || typeof value === "boolean",
 };
