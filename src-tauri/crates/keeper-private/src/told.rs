@@ -487,7 +487,10 @@ impl HistoryReplay {
         let before_size = val_u64("before_value", "size");
         let after_size = val_u64("after_value", "size");
 
-        if let Some(before_cid) = of("before_content_id") {
+        let before_cid = of("before_content_id").or_else(|| val_str("before_value", "content_id"));
+        let after_cid = of("after_content_id").or_else(|| val_str("after_value", "content_id"));
+
+        if let Some(before_cid) = before_cid {
             let roles = before_name
                 .or(self.current_name.as_deref())
                 .map_or(Roles::NONE, Roles::of_name);
@@ -513,7 +516,7 @@ impl HistoryReplay {
             }
         }
 
-        let had_after_cid = if let Some(after_cid) = of("after_content_id") {
+        let had_after_cid = if let Some(after_cid) = after_cid {
             self.current_content = Some(after_cid.to_owned());
             true
         } else {
@@ -653,11 +656,13 @@ pub(crate) fn filter_files_history(
         let Value::Object(mut item) = event_val else {
             continue;
         };
-        if item.get("event").is_some_and(|ev| local_sight.tells(ev)) {
+        let Some(ev) = item.get("event").filter(|v| v.is_object()) else {
+            continue;
+        };
+        if local_sight.tells(ev) {
             continue;
         }
         let Some(Value::Array(ops)) = item.remove("ops") else {
-            kept_events.push(Value::Object(item));
             continue;
         };
         let had = ops.len();
@@ -695,7 +700,12 @@ pub(crate) fn filter_files_history(
             let after_cid_blocked = op
                 .get("after_content_id")
                 .and_then(Value::as_str)
-                .is_some_and(|cid| cid_blocked(&entity_id, cid, after_size));
+                .is_some_and(|cid| cid_blocked(&entity_id, cid, after_size))
+                || op
+                    .get("after_value")
+                    .and_then(|v| v.get("content_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|cid| cid_blocked(&entity_id, cid, after_size));
             let after_rev_blocked = op
                 .get("after_revision")
                 .and_then(Value::as_str)
@@ -713,7 +723,12 @@ pub(crate) fn filter_files_history(
             let before_cid_blocked = op
                 .get("before_content_id")
                 .and_then(Value::as_str)
-                .is_some_and(|cid| cid_blocked(&entity_id, cid, before_size));
+                .is_some_and(|cid| cid_blocked(&entity_id, cid, before_size))
+                || op
+                    .get("before_value")
+                    .and_then(|v| v.get("content_id"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|cid| cid_blocked(&entity_id, cid, before_size));
             let before_rev_blocked = op
                 .get("before_revision")
                 .and_then(Value::as_str)

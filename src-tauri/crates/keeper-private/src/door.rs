@@ -184,32 +184,121 @@ fn validate_history_op<'a>(
                         return None;
                     }
                 }
+                if let Some(cid) = obj.get("content_id") {
+                    if !cid.is_null() && cid.as_str().is_none_or(str::is_empty) {
+                        return None;
+                    }
+                }
             }
         }
     }
     if entity_type == "entry" {
         match operation {
             "create" => {
-                let name = map
-                    .get("after_value")
-                    .and_then(Value::as_object)
-                    .and_then(|obj| obj.get("name"))
-                    .and_then(Value::as_str)?;
-                if name.is_empty() {
+                if map.get("before_revision").is_some_and(|v| !v.is_null())
+                    || map.get("before_content_id").is_some_and(|v| !v.is_null())
+                    || map.get("before_value").is_some_and(|v| !v.is_null())
+                {
+                    return None;
+                }
+                let av = map.get("after_value").and_then(Value::as_object)?;
+                av.get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                if av.get("kind").and_then(Value::as_str) == Some("dir") {
+                    if map.get("after_content_id").is_some_and(|v| !v.is_null())
+                        || av.get("content_id").is_some_and(|v| !v.is_null())
+                    {
+                        return None;
+                    }
+                } else if av.get("kind").is_none()
+                    || av.get("kind").and_then(Value::as_str) == Some("file")
+                {
+                    let cid = map
+                        .get("after_content_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    if av
+                        .get("content_id")
+                        .is_some_and(|val_cid| val_cid.as_str() != Some(cid))
+                    {
+                        return None;
+                    }
+                } else {
                     return None;
                 }
             }
             "replace" => {
-                map.get("before_content_id")
+                let before_cid = map
+                    .get("before_content_id")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())?;
-                map.get("after_content_id")
+                let after_cid = map
+                    .get("after_content_id")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())?;
+                let bv = map.get("before_value").and_then(Value::as_object)?;
+                let av = map.get("after_value").and_then(Value::as_object)?;
+                if bv
+                    .get("content_id")
+                    .is_some_and(|val_cid| val_cid.as_str() != Some(before_cid))
+                    || av
+                        .get("content_id")
+                        .is_some_and(|val_cid| val_cid.as_str() != Some(after_cid))
+                {
+                    return None;
+                }
             }
             "move" => {
-                map.get("before_value").and_then(Value::as_object)?;
-                map.get("after_value").and_then(Value::as_object)?;
+                let bv = map.get("before_value").and_then(Value::as_object)?;
+                let av = map.get("after_value").and_then(Value::as_object)?;
+                let is_carried = bv.len() == 1
+                    && av.len() == 1
+                    && bv
+                        .get("drive_key")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .zip(
+                            av.get("drive_key")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty()),
+                        )
+                        .is_some_and(|(before_dk, after_dk)| before_dk != after_dk);
+                if !is_carried {
+                    bv.get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    av.get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                }
+                if map.get("before_content_id").and_then(Value::as_str)
+                    != map.get("after_content_id").and_then(Value::as_str)
+                {
+                    return None;
+                }
+            }
+            "delete" | "restore" => {
+                let (want_before, want_after) = if operation == "delete" {
+                    ("live", "deleted")
+                } else {
+                    ("deleted", "live")
+                };
+                if map
+                    .get("before_value")
+                    .and_then(Value::as_object)
+                    .and_then(|bv| bv.get("lifecycle"))
+                    .is_some_and(|lc| lc.as_str() != Some(want_before))
+                    || map
+                        .get("after_value")
+                        .and_then(Value::as_object)
+                        .and_then(|av| av.get("lifecycle"))
+                        .is_some_and(|lc| lc.as_str() != Some(want_after))
+                    || map.get("before_content_id").and_then(Value::as_str)
+                        != map.get("after_content_id").and_then(Value::as_str)
+                {
+                    return None;
+                }
             }
             _ => {}
         }

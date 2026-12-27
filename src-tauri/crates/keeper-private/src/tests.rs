@@ -2182,4 +2182,167 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         res4[0]["events"].as_array().expect("events").is_empty(),
         "valid follow-up after empty-ops page must replay cleanly and hide rev 1: {res4:?}"
     );
+
+    // Case 5 (P1): move ops stripped of `name` (not a carried cross-drive `drive_key` move)
+    // must fail validation on both short initial pages and refreshes and never poison the cache.
+    let eid_move = id("stripmov");
+    let priv_move_bytes = b"Secret under stripped move #private\n";
+    let priv_move_cid = content_id(priv_move_bytes);
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(priv_move_cid.clone(), priv_move_bytes.to_vec());
+    tables.put(
+        "files_entries",
+        json!({"id": eid_move, "parent_id": root, "name": "m.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": open_cid, "size": open_bin.len()}),
+    );
+    let m_create = ev(
+        20,
+        "01MV0000000000000000000020",
+        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "create",
+            "after_revision": "1", "after_content_id": priv_move_cid,
+            "after_value": {"name": "m.bin", "size": priv_move_bytes.len()}}]),
+    );
+    let m_stripped_move = ev(
+        21,
+        "01MV0000000000000000000021",
+        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "move",
+            "before_revision": "1", "after_revision": "2",
+            "before_value": {"parent_id": root}, "after_value": {"parent_id": root}}]),
+    );
+    let m_real_move_md = ev(
+        21,
+        "01MV0000000000000000000021",
+        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "move",
+            "before_revision": "1", "after_revision": "2",
+            "before_value": {"name": "m.bin"}, "after_value": {"name": "m.md"}}]),
+    );
+    let m_real_move_bin = ev(
+        22,
+        "01MV0000000000000000000022",
+        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "move",
+            "before_revision": "2", "after_revision": "3",
+            "before_value": {"name": "m.md"}, "after_value": {"name": "m.bin"}}]),
+    );
+    let m_replace = ev(
+        23,
+        "01MV0000000000000000000023",
+        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "replace",
+            "before_revision": "3", "after_revision": "4",
+            "before_content_id": priv_move_cid, "after_content_id": open_cid,
+            "before_value": {"size": priv_move_bytes.len()},
+            "after_value": {"size": open_bin.len()}}]),
+    );
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        // Initial short page with stripped move name -> rejected -> refresh also has stripped move
+        q.push_back(page_of(
+            vec![m_create.clone(), m_stripped_move.clone(), m_replace.clone()],
+            "23",
+        ));
+        q.push_back(page_of(
+            vec![m_create.clone(), m_stripped_move.clone(), m_replace.clone()],
+            "23",
+        ));
+    }
+    let res5 = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid_move}}),
+        )
+        .expect("res5");
+    assert!(
+        res5[0]["events"].as_array().expect("events").is_empty(),
+        "stripped move without name must fail closed: {res5:?}"
+    );
+    // Subsequent valid query must NOT hit poisoned cache; replays cleanly and hides rev 1.
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(vec![m_create.clone()], "20"));
+        q.push_back(page_of(
+            vec![
+                m_create.clone(),
+                m_real_move_md.clone(),
+                m_real_move_bin.clone(),
+                m_replace.clone(),
+            ],
+            "23",
+        ));
+    }
+    let res5_next = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 1, "filter": {"entity_id": eid_move}}),
+        )
+        .expect("res5_next");
+    assert!(
+        res5_next[0]["events"]
+            .as_array()
+            .expect("events")
+            .is_empty(),
+        "valid follow-up after stripped move must replay cleanly and hide rev 1: {res5_next:?}"
+    );
+
+    // Case 6 (P1): creation missing `after_content_id` while `after_value.content_id` carries
+    // a private Markdown content ID must be rejected and never expose the content ID.
+    let eid_nocid = id("nocidmd");
+    let priv_nocid_bytes = b"Secret with missing after_content_id #private\n";
+    let priv_nocid = content_id(priv_nocid_bytes);
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(priv_nocid.clone(), priv_nocid_bytes.to_vec());
+    let bad_create = ev(
+        30,
+        "01NC0000000000000000000030",
+        json!([{"entity_type": "entry", "entity_id": eid_nocid, "operation": "create",
+            "after_revision": "1",
+            "after_value": {"kind": "file", "name": "secret.md", "content_id": priv_nocid,
+                "size": priv_nocid_bytes.len()}}]),
+    );
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(vec![bad_create.clone()], "30"));
+        q.push_back(page_of(vec![bad_create.clone()], "30"));
+    }
+    let res6 = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid_nocid}}),
+        )
+        .expect("res6");
+    assert!(
+        !Value::Array(res6.into_iter().map(Value::Object).collect())
+            .to_string()
+            .contains(&priv_nocid),
+        "create missing after_content_id must not expose after_value.content_id"
+    );
+
+    // Case 7 (P2): event items with missing or null `ops` must be dropped rather than
+    // returning malformed headers with `op_count: 1`.
+    let missing_ops_ev =
+        json!({"event": {"id": "01NO0000000000000000000040", "seq": "40", "op_count": 1}});
+    let null_ops_ev = json!({"event": {"id": "01NO0000000000000000000041", "seq": "41", "op_count": 1}, "ops": null});
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(vec![missing_ops_ev, null_ops_ev], "41"));
+    }
+    let res7 = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid}}),
+        )
+        .expect("res7");
+    assert!(
+        res7[0]["events"].as_array().expect("events").is_empty(),
+        "events with missing or null ops must be dropped: {res7:?}"
+    );
 }
