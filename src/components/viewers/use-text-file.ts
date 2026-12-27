@@ -421,72 +421,74 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
         saveQueuesRef.current.set(mine, queue);
       }
       const myQueue = queue;
+      // Count every queued + active save synchronously at enqueue time so an earlier save's
+      // `finally` never sees `0` while a later save is queued for the same generation.
+      myQueue.count += 1;
+      if (generation.current === mine) {
+        dirtyRef.current = contentRef.current !== persistedRef.current || editVersion.current > 0;
+        setSavingCount(myQueue.count);
+      }
 
       const runSave = async (): Promise<boolean> => {
-        const declined = (reason: string): false => {
-          console.info(`keeper: not saving ${source.label} — ${reason}`);
-          return false;
-        };
-        if (generation.current !== mine) {
-          return false;
-        }
-        if (source.unreachable !== null) {
-          return declined(source.unreachable.reason);
-        }
-        // While another file opens, the buffer still holds the text of the one before.
-        if (requestedVm === null || requestedLoading || requestedLoadedKey !== draftKey) {
-          return declined("it has not finished opening.");
-        }
-        if (requestedVm.binary) {
-          return declined(
-            "its bytes are not text, so there is nothing an editor could write back.",
-          );
-        }
-        if (requestedVm.oversize) {
-          return declined(
-            `it is ${requestedVm.sizeLabel} and only the first part was loaded; saving would truncate it.`,
-          );
-        }
-        if (requestedText === persistedRef.current && !again) {
-          return declined("nothing changed.");
-        }
-        if (overChanged.current) {
-          overChanged.current = false;
-          setError(CHANGED_MEANWHILE);
-          return declined("it changed since this text was written; a second save replaces it.");
-        }
-        myQueue.count += 1;
-        if (generation.current === mine) {
-          dirtyRef.current = contentRef.current !== persistedRef.current || editVersion.current > 0;
-          setSavingCount(myQueue.count);
-        }
-        let succeeded = false;
         try {
-          await source.write(requestedText);
-          succeeded = true;
-          // Strictly distinguish clean baseline (version 0) from user edits (version >= 1) so a
-          // clean `save(true)` can never settle/drop a later edit `B` at version 1.
-          if (requestedHeld !== null && requestedVersion > 0) {
-            settleDraft(requestedHeld, requestedVersion);
-          }
-          if (generation.current !== mine) {
-            return true;
-          }
-          base.current = requestedText;
-          persistedRef.current = requestedText;
-          // Only now. A rejection must leave the file dirty so the next save tries
-          // again, and must never roll the buffer back: losing what someone typed
-          // is worse than showing text the disk does not have yet.
-          setPersisted(requestedText);
-          setError(null);
-          return true;
-        } catch (failure) {
-          logFailure("textFile.save")(failure);
+          const declined = (reason: string): false => {
+            console.info(`keeper: not saving ${source.label} — ${reason}`);
+            return false;
+          };
           if (generation.current !== mine) {
             return false;
           }
-          setError(sentence(failure, `keeper could not save ${source.label}.`));
-          return false;
+          if (source.unreachable !== null) {
+            return declined(source.unreachable.reason);
+          }
+          // While another file opens, the buffer still holds the text of the one before.
+          if (requestedVm === null || requestedLoading || requestedLoadedKey !== draftKey) {
+            return declined("it has not finished opening.");
+          }
+          if (requestedVm.binary) {
+            return declined(
+              "its bytes are not text, so there is nothing an editor could write back.",
+            );
+          }
+          if (requestedVm.oversize) {
+            return declined(
+              `it is ${requestedVm.sizeLabel} and only the first part was loaded; saving would truncate it.`,
+            );
+          }
+          if (requestedText === persistedRef.current && !again) {
+            return declined("nothing changed.");
+          }
+          if (overChanged.current) {
+            overChanged.current = false;
+            setError(CHANGED_MEANWHILE);
+            return declined("it changed since this text was written; a second save replaces it.");
+          }
+          try {
+            await source.write(requestedText);
+            // Strictly distinguish clean baseline (version 0) from user edits (version >= 1) so a
+            // clean `save(true)` can never settle/drop a later edit `B` at version 1.
+            if (requestedHeld !== null && requestedVersion > 0) {
+              settleDraft(requestedHeld, requestedVersion);
+            }
+            if (generation.current !== mine) {
+              return true;
+            }
+            base.current = requestedText;
+            persistedRef.current = requestedText;
+            // Only now. A rejection must leave the file dirty so the next save tries
+            // again, and must never roll the buffer back: losing what someone typed
+            // is worse than showing text the disk does not have yet.
+            setPersisted(requestedText);
+            setError(null);
+            return true;
+          } catch (failure) {
+            logFailure("textFile.save")(failure);
+            if (generation.current !== mine) {
+              return false;
+            }
+            setError(sentence(failure, `keeper could not save ${source.label}.`));
+            return false;
+          }
         } finally {
           myQueue.count = Math.max(0, myQueue.count - 1);
           if (generation.current === mine) {
@@ -494,16 +496,16 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
               contentRef.current !== persistedRef.current ||
               (myQueue.count > 0 && editVersion.current > 0);
             setSavingCount(myQueue.count);
-            // Reconcile if save failed while the buffer had been undone back to disk base.
+            // Reconcile once the entire generation queue drains (after either success or failure):
+            // if the current buffer matches the final persisted text, settle any remaining version.
             if (
-              !succeeded &&
               myQueue.count === 0 &&
               contentRef.current === persistedRef.current &&
               !overChanged.current &&
-              requestedHeld !== null &&
+              heldRef.current !== null &&
               editVersion.current > 0
             ) {
-              settleDraft(requestedHeld, editVersion.current);
+              settleDraft(heldRef.current, editVersion.current);
             }
           }
         }

@@ -879,4 +879,112 @@ describe("useTextFile, reloading", () => {
     ]);
     unmount();
   });
+
+  it("does not let a failed save settle an undo to A before a queued save of C finishes (B7 queue count)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let rejectB = (_err: unknown) => {};
+    let resolveC = () => {};
+    syncWriteEntry
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_done, fail) => {
+            rejectB = fail;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((done) => {
+            resolveC = done;
+          }),
+      );
+
+    const { result, unmount } = await mounted("vault-1", "queue-fail-then-succeed.txt");
+    // 1. Edit B (v1) and start save B.
+    act(() => result.current.setContent("B"));
+    let saveB: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveB = result.current.save();
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "queue-fail-then-succeed.txt", "B"),
+    );
+
+    // 2. Edit C (v2) and queue save C behind B.
+    let saveC: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      result.current.setContent("C");
+      saveC = result.current.save();
+    });
+
+    // 3. Undo back to A (v3) while B is in flight and C is queued.
+    act(() => result.current.setContent("A"));
+
+    // 4. Reject B: C is still queued, so B's finally MUST NOT settle v3!
+    await act(async () => {
+      rejectB({ code: "internal", message: "transient write failure", retriable: true });
+      expect(await saveB).toBe(false);
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "queue-fail-then-succeed.txt", "C"),
+    );
+
+    // 5. Accept C: persisted is now C while buffer is A -> dirty A (v3) MUST survive unmount!
+    await act(async () => {
+      resolveC();
+      expect(await saveC).toBe(true);
+    });
+    expect(result.current.persisted).toBe("C");
+    expect(result.current.content).toBe("A");
+    expect(result.current.dirty).toBe(true);
+    unmount();
+
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        ended: [],
+        texts: [expect.objectContaining({ text: "A", version: 3 })],
+      },
+    ]);
+  });
+
+  it("settles a clean buffer undone back to A when a clean save(true) succeeds (B7 ghost recovery)", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    syncReadText.mockResolvedValueOnce(opened("A"));
+    let resolveA = () => {};
+    syncWriteEntry.mockImplementationOnce(
+      () =>
+        new Promise<void>((done) => {
+          resolveA = done;
+        }),
+    );
+
+    const { result, unmount } = await mounted("vault-1", "clean-retry-undo.txt");
+    expect(result.current.dirty).toBe(false);
+
+    // Start clean retry `save(true)` on A (v0), type B (v1), undo back to A (v2).
+    let saveA: Promise<boolean> = Promise.resolve(false);
+    act(() => {
+      saveA = result.current.save(true);
+    });
+    await waitFor(() =>
+      expect(syncWriteEntry).toHaveBeenCalledWith("vault-1", "clean-retry-undo.txt", "A"),
+    );
+    act(() => result.current.setContent("B"));
+    act(() => result.current.setContent("A"));
+
+    // Clean `save(true)` succeeds: queue drains to 0 with buffer === persisted ("A") -> settle v2!
+    await act(async () => {
+      resolveA();
+      expect(await saveA).toBe(true);
+    });
+    expect(result.current.dirty).toBe(false);
+    unmount();
+
+    // No ghost recovery copy left in untold().texts!
+    const allTexts = untold().flatMap((u) => u.texts);
+    expect(allTexts).toEqual([]);
+  });
 });
