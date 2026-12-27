@@ -17,6 +17,8 @@ mod phone;
 mod readers;
 #[cfg(feature = "module")]
 mod relying;
+#[cfg(feature = "module")]
+mod reopened;
 mod review;
 mod sync_view;
 mod text;
