@@ -686,32 +686,28 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     }
   });
 
-  it("opens a file that is named elsewhere over its folder's stone, and Back leads out by it (E03-REQ-01)", async () => {
-    resetRequestedPlaceForTest();
-    primaryViewStore.setState({ view: RIVER_VIEW });
+  it("opens the file of a row over the feature it is a row of, and goes to what is a folder (E03-REQ-01)", async () => {
     rig();
-    try {
-      const LeafViewer: JourneyShell["LeafViewer"] = ({ node }) => <p>{`The file ${node.id}`}</p>;
-      await opened({ shell: { LeafViewer } });
-      goTo("Messages");
-      await screen.findByRole("heading", { name: "Messages" });
-      const onArrive = vi.fn();
-      act(() => {
-        landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-0"), { open: true, onArrive });
-      });
-      expect(await screen.findByText("The file f-notes-0")).toBeInTheDocument();
-      expect(onArrive).toHaveBeenCalledOnce();
-
-      // Without being asked to open it, the same lead only picks its row.
-      act(() => {
-        landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-1"));
-      });
-      await waitFor(() => expect(screen.queryByText(/^The file/)).toBeNull());
-      expect(river().querySelector('[data-row="f-notes-1"]')).not.toBeNull();
-      expect(crumbs().slice(0, 2)).toEqual(["All drives", "Notes"]);
-    } finally {
-      resetRequestedPlaceForTest();
-    }
+    const LeafViewer: JourneyShell["LeafViewer"] = ({ node }) => <p>{`The file ${node.id}`}</p>;
+    const row = (id: string, title: string) => ({
+      id,
+      title,
+      opens: true,
+      target: { to: "file" as const, link: nodeLink("tgdrive", id) },
+    });
+    const rows = [row("f-notes-0", "A conflict"), row(RIVER_IDS.notes, "What became a folder")];
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages" ? { ...place, face: { ...place.face, rows } } : place,
+    );
+    await opened({ places, shell: { LeafViewer } });
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    fireEvent.click(screen.getByRole("button", { name: /^Open What became a folder/ }));
+    await screen.findByRole("list", { name: "Notes entries" });
+    fireEvent.click(back());
+    await screen.findByRole("heading", { name: "Messages" });
+    fireEvent.click(screen.getByRole("button", { name: /^Open A conflict/ }));
+    expect(await screen.findByText("The file f-notes-0")).toBeInTheDocument();
   });
 
   it("says nothing itself of a node it does not know when somebody else has the file", async () => {

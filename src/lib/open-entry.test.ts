@@ -157,6 +157,26 @@ describe("openEntry", () => {
     unmount();
   });
 
+  it("moves nobody who took another step on the map while the folder was read", async () => {
+    let turn = 1;
+    const { unmount } = renderHook(() =>
+      useRequestedNode(
+        async () => LOCATED,
+        false,
+        undefined,
+        () => turn,
+      ),
+    );
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const left = openEntry(AT);
+    turn = 2;
+    await act(async () => left);
+    expect(requestedNodeStore.getState().link).toBeNull();
+    expect(view()).toBe(RIVER_VIEW);
+    expect(target()).toBeNull();
+    unmount();
+  });
+
   it("leaves nothing waiting when the person stays in a room", async () => {
     const release = holdViewDoor(() => {});
     try {

@@ -20,7 +20,13 @@ import { filesReadonlyRoots } from "@/lib/ipc/client";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { setLinkOpener } from "@/lib/links/link-opener";
-import { type EntryPlace, openInFiles, openOnItsStone, standingNode } from "@/lib/open-entry";
+import {
+  asking,
+  type EntryPlace,
+  openInFiles,
+  openOnItsStone,
+  standingNode,
+} from "@/lib/open-entry";
 import { openCompanionConversations } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
@@ -176,7 +182,7 @@ export async function findInDrives(domain: string, path: string): Promise<EntryP
  * holds, or a person who went elsewhere meanwhile changes no view.
  */
 export async function openKeeperLink(link: string): Promise<boolean> {
-  const from = primaryViewStore.getState().view;
+  const still = asking();
   try {
     const target = await coreClient().call("link.resolve", { link });
     if (target.kind !== "path") {
@@ -186,13 +192,14 @@ export async function openKeeperLink(link: string): Promise<boolean> {
       return false;
     }
     const place = await findInDrives(target.domain, target.path);
-    if (place === null || primaryViewStore.getState().view !== from) {
+    if (place === null || !still()) {
       return false;
     }
     const { node: _, ...inDrive } = place;
     const inFiles = () => openInFiles({ ...inDrive, open: true });
-    if (openOnItsStone(place, inFiles)) return true;
-    if (!presentView("files")) return false;
+    const files = presentView("files") !== undefined;
+    if (openOnItsStone(place, files ? inFiles : undefined)) return true;
+    if (!files) return false;
     inFiles();
     return true;
   } catch (raw: unknown) {

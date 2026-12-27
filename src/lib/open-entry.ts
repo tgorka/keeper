@@ -16,7 +16,7 @@ import { filesReadonlyListAll } from "@/lib/files-list-all";
 import type { ReadOnlyEntryVm } from "@/lib/ipc/gen/ReadOnlyEntryVm";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { nodeLink } from "@/lib/links/keeper-link";
-import { canLandOnRiverNow, landOnRiverNodeNow } from "@/lib/places/requested-place";
+import { canLandOnRiverNow, landOnRiverNodeNow, mapTurn } from "@/lib/places/requested-place";
 import { type FilesTarget, showEntryInFiles } from "@/lib/stores/files-target";
 import { hasViewDoor, primaryViewStore } from "@/lib/stores/primary-view";
 
@@ -31,13 +31,32 @@ export function standingNode(entry: Pick<ReadOnlyEntryVm, "node"> | undefined): 
   return node != null && node.lifecycle === "active" ? node.id : null;
 }
 
+let asked = 0;
+
+/**
+ * Tells whether the person is still where they are now, in the same view and on the same stone, and
+ * has asked for nothing else. What is looked up takes its time, and moves nobody who went on.
+ */
+export function stillHere(): () => boolean {
+  const mine = asked;
+  const turn = mapTurn();
+  const { view } = primaryViewStore.getState();
+  return () => mine === asked && turn === mapTurn() && primaryViewStore.getState().view === view;
+}
+
+/** {@link stillHere} of what the person asks for now, which takes the place of what they asked before. */
+export function asking(): () => boolean {
+  asked += 1;
+  return stillHere();
+}
+
 /**
  * Ask the river for `place`. `false`: it cannot, and nothing was asked. `shown` runs once the river
- * stands there, `inFiles` where the map turns out not to know the node.
+ * stands there, `inFiles` where the map turns out not to know the node; without it the map says so.
  */
 export function openOnItsStone(
   place: EntryPlace,
-  inFiles: () => void,
+  inFiles: (() => void) | undefined,
   shown?: () => void,
 ): boolean {
   if (place.node === null || primaryViewStore.getState().view === "files") return false;
@@ -68,15 +87,11 @@ export async function withNode(target: Omit<FilesTarget, "seq">): Promise<EntryP
   return { ...target, node };
 }
 
-let asked = 0;
-
 /** Open the entry `target` names, unless another was asked for or the person went elsewhere meanwhile. */
 export async function openEntry(target: Omit<FilesTarget, "seq">): Promise<void> {
-  asked += 1;
-  const mine = asked;
-  const { view } = primaryViewStore.getState();
+  const still = asking();
   const place = await withNode(target);
-  if (mine !== asked || primaryViewStore.getState().view !== view) return;
+  if (!still()) return;
   const inFiles = () => openInFiles(target);
   if (!openOnItsStone(place, inFiles)) inFiles();
 }

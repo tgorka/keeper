@@ -90,10 +90,12 @@ land straight on the Settings stone drilled into their category with the targete
 the organisation's drive has a `settings/` folder), wide or sensitive sections open the Settings room on that section,
 and cancelling an unsaved edit in a room or open file leaves nothing waiting behind.
 
-**A file opens where it lies.** Press a link to a file, a conflict, something a connection found, an item of the inbox or a page of
-the calendar, or let an agent show you a file: the map goes to its folder and the file opens over the stone, and Back leads out by the
-folder to where you were. A folder is simply gone to. A file the map does not know yet opens in Files, and what you press inside Files
-stays there; pressing a file in Files that is open on the stone leads back to it, so that it is never open twice.
+**A file opens where it is pressed.** A conflict, something a connection found, an item of the inbox or a page of the calendar opens
+over the stone its row is on, and Back closes it to that row. A link in a note or a chat, and a file an agent shows you, open over the
+folder they lie in: the map goes there, and Back leads out by the folder to where you were. A folder is simply gone to. If you go on or
+begin to write while keeper is still looking, you are left alone; what an agent wanted to show waits with its sign. A file the map does
+not know yet opens in Files, and what you press inside Files stays there; pressing a file in Files that is open on the stone leads back
+to it, so that it is never open twice.
 
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.

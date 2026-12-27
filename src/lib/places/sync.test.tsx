@@ -97,7 +97,7 @@ describe("syncVm", () => {
     // It stands under its drive, and does not look like one.
     expect(vm?.face.rows.map(({ inset }) => inset ?? false)).toEqual([false, false, true]);
     expect(vm?.face.rows[2]).toMatchObject({
-      target: { to: "node", link: BRIEF_NODE },
+      target: { to: "file", link: BRIEF_NODE },
       drive: { domain: "neuradrive", server: SYNC_SERVER },
       atMs: Date.UTC(2026, 11, 21, 10, 15),
     });
@@ -414,7 +414,7 @@ describe("SyncPlace", () => {
     });
     render(<SyncPlace />);
     await later(0);
-    expect(row("Harbor project brief")?.target).toEqual({ to: "node", link: BRIEF_NODE });
+    expect(row("Harbor project brief")?.target).toEqual({ to: "file", link: BRIEF_NODE });
     expect(graphNodeOfEntry).not.toHaveBeenCalled();
     // The same conflicts are looked up once, however often the overview is read.
     await later(SYNC_EVERY_MS * 3);
@@ -448,7 +448,7 @@ describe("SyncPlace", () => {
     const node = { id: "n-a", title: "A", lifecycle: "active" };
     vi.mocked(graphNodeOfEntry).mockResolvedValue({ node } as never);
     await later(60_000);
-    expect(row("A")?.target).toEqual({ to: "node", link: "keeper://d/neuradrive/node/n-a" });
+    expect(row("A")?.target).toEqual({ to: "file", link: "keeper://d/neuradrive/node/n-a" });
   });
 
   it("shows the file in Files where neither it nor its folder is on the map", async () => {

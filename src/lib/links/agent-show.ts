@@ -13,8 +13,8 @@
 import { createStore } from "zustand/vanilla";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
-import { type EntryPlace, openOnItsStone, withNode } from "@/lib/open-entry";
-import { canLandOnRiverNow } from "@/lib/places/requested-place";
+import { type EntryPlace, openOnItsStone, stillHere, withNode } from "@/lib/open-entry";
+import { canLandOnRiverNow, forgetRiverRequests } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { inClient } from "@/lib/stores/companion-inside";
 import { type FilesTarget, filesTargetStore } from "@/lib/stores/files-target";
@@ -160,24 +160,33 @@ function openPathTarget(
   event: Extract<WindowShowEvent, { kind: "path" }>,
   commitActive: () => void,
   token: number,
+  wait: () => void,
 ): void {
   const { domain, drive, folder, entryId } = event;
   const known =
     drive !== undefined && folder !== undefined && entryId !== undefined
       ? { domain, drive, folder, entryId }
       : null;
+  const still = stillHere();
+  const typing = isUserTyping();
   /** It was asked for itself: a file opens, as one a link leads to does. */
   const show = ({ node, ...target }: EntryPlace) => {
     if (token !== pendingApplyToken) return;
+    // Its folder was read meanwhile: whoever went on, or began to write, is asked first.
+    if (!still() || (isUserTyping() && !typing)) {
+      wait();
+      return;
+    }
+    const files = canShowView("files");
     const inFiles = () => {
-      if (token !== pendingApplyToken || !canShowView("files")) return;
+      if (token !== pendingApplyToken || !files) return;
       switchViewKeepingDrafts("files", () => {
         if (token !== pendingApplyToken) return;
         commitActive();
         filesTargetStore.getState().show({ ...target, open: true });
       });
     };
-    if (!openOnItsStone({ ...target, node }, inFiles, commitActive)) inFiles();
+    if (!openOnItsStone({ ...target, node }, files ? inFiles : undefined, commitActive)) inFiles();
   };
   if (known !== null && !canLandOnRiverNow()) {
     show({ ...known, node: null });
@@ -214,6 +223,8 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
 
   apply(event) {
     const token = ++pendingApplyToken;
+    // The file of an earlier show may still be on its way.
+    forgetRiverRequests();
     const state = get();
     // Keep the person's ORIGINAL place from before the first agent show in a row.
     const returnTo: AgentShowReturnTo = state.returnTo ?? {
@@ -231,7 +242,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
       });
     };
     if (event.kind === "path") {
-      openPathTarget(event, commitActive, token);
+      openPathTarget(event, commitActive, token, () => set({ waiting: event }));
     } else if (canShowView(RIVER_VIEW)) {
       switchViewKeepingDrafts(RIVER_VIEW, commitActive);
     } else if (!hasViewDoor() && mountedRiver() !== null) {
@@ -241,6 +252,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
 
   goBack() {
     const token = ++pendingApplyToken;
+    forgetRiverRequests();
     const { returnTo } = get();
     if (returnTo === null) {
       set({ active: null, waiting: null });

@@ -2289,6 +2289,8 @@ export default function RiverView({
   /** The question of the answer that stands, and whether the open file stands before it. */
   const answering = found === null ? null : askedFor(found);
   const filed = file.shown(answering);
+  const openShown = useRef(openLeaf);
+  openShown.current = filed ? openLeaf : null;
   /** From an answer to the stone under it nothing is left, not even a file that is open there. */
   const endsAnswer = (to: string | GraphRiverNodeVm) =>
     standing && (typeof to === "string" ? to : to.id) === frame?.focus;
@@ -2788,10 +2790,22 @@ export default function RiverView({
       else onMissing();
       return null;
     }
+    const { node, path } = state.hit;
+    const opens = open === true && node.kind !== "Collection";
+    // Open before them already: there is nothing to leave for it.
+    const leaf = openShown.current;
+    if (
+      opens &&
+      leaf !== null &&
+      atlasRef.current?.idOf(leaf.place.drive, leaf.place.id) === node.id
+    ) {
+      return { ...state.drive, node: leaf.place.id, title: node.title };
+    }
     return new Promise<LocatedRiverNode | null>((done) => {
       const resolve = (located: LocatedRiverNode | null) => {
-        const { node, path } = state.hit;
-        if (located !== null && open && node.kind !== "Collection") {
+        if (located !== null && opens) {
+          // What stands over the map, as a room's chat, would lie over the file.
+          setOpened(null);
           openedNow.current(node, path, "inside");
         }
         done(located);
@@ -2819,7 +2833,9 @@ export default function RiverView({
             title: hit.node.title,
           };
           navigateToNode(state);
-          if (there && !hiddenBefore && onPlaceRef.current === null && !standingRef.current) {
+          // A file is opened once the map has drawn that the one before it is gone: Back leads by both.
+          const at = there && !hiddenBefore && onPlaceRef.current === null && !standingRef.current;
+          if (at && !opens) {
             resolve(located);
           } else {
             awaitingNodeArrival.current = {
@@ -2850,6 +2866,11 @@ export default function RiverView({
     if (asked !== walk.ticket()) return;
     if (typeof state === "string") {
       setRefusal(ASTRAY[state]);
+      return;
+    }
+    // Named as a file, and a folder now: that is gone to.
+    if (state.hit.node.kind === "Collection") {
+      goNode(state, through);
       return;
     }
     setRefusal(null);
@@ -2885,7 +2906,7 @@ export default function RiverView({
     });
   };
   useRequestedPlace(places.byId, goPlace, detached, frame && room === null ? walk.landing : null);
-  useRequestedNode(goNodeLink, detached, frame && room === null ? walk.landing : null);
+  useRequestedNode(goNodeLink, detached, frame && room === null ? walk.landing : null, walk.ticket);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
     const search = kept.find((one) => one.id === id);
     if (search === undefined) return;
@@ -3371,6 +3392,8 @@ export default function RiverView({
   // that domain. A detached window never does.
   const { goTo: goToNode, failures } = river;
   const { leave: leaveFile, open: putFile } = file;
+  const { leave: leaveRawFile } = rawFile;
+  const { press } = walk;
   const { leave: leaveHere } = walk;
   const goTo = useCallback(
     (to: RiverFocus) => {
@@ -3439,12 +3462,16 @@ export default function RiverView({
     const restore = (raw: unknown) => {
       const snap = raw as AgentRiverSnap | null;
       if (snap === null) return;
-      const cur = agentShowRef.current;
-      if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
-      else cur.endSearch();
-      putFile(snap.openLeaf);
-      setSelection(snap.selection);
-      void cur.revisit(snap.request, snap.bankOffset);
+      // A file that is on its way is not wanted any more, and one that is open says whether it may go.
+      press();
+      leaveRawFile(() => {
+        const cur = agentShowRef.current;
+        if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
+        else cur.endSearch();
+        putFile(snap.openLeaf);
+        setSelection(snap.selection);
+        void cur.revisit(snap.request, snap.bankOffset);
+      });
     };
     const unregister = registerRiverShowHost({
       snapshot: (): AgentRiverSnap => {
@@ -3472,6 +3499,7 @@ export default function RiverView({
     };
     const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>, fromRoom: boolean) => {
       const cur = agentShowRef.current;
+      press();
       putFile(null);
       if (active.kind === "node") {
         setSelection(null);
@@ -3501,7 +3529,7 @@ export default function RiverView({
       unregister();
       unsub();
     };
-  }, [detached, failures, goTo, putFile]);
+  }, [detached, failures, goTo, putFile, leaveRawFile, press]);
 
   // A row picked, a filter or a search begun after a link was opened is the later choice: the map may
   // still arrive, but the link's note is not selected over it. What stood there before is not one.

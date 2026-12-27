@@ -91,7 +91,7 @@ describe("what the inbox says", () => {
       drive: { domain: "tgdrive", server: SERVER },
       atMs: 30,
       inset: true,
-      target: { to: "node", link: "keeper://d/tgdrive/node/n-Idea.md" },
+      target: { to: "file", link: "keeper://d/tgdrive/node/n-Idea.md" },
     });
     expect(call).toMatchObject({ detail: "No place yet", drive: { domain: "neuradrive" } });
     expect(vm.reading).toMatchObject({ tone: "fresh", text: "1 to review" });

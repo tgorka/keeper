@@ -73,6 +73,10 @@ export const requestedNodeStore = createStore<RequestedNodeState>()(() => ({
 
 let pendingPlaceMeta: { seq: number; own: boolean; onArrive?: () => void } | null = null;
 let pendingNodeMeta: (RequestRiverNodeOptions & { seq: number }) | null = null;
+/** How often the person moved on the map in this window: its walk's ticket, while there is one. */
+let turnOf: (() => number) | null = null;
+export const mapTurn = (): number => turnOf?.() ?? 0;
+
 let inFlightPlaceSeq: number | null = null;
 let inFlightNodeSeq: number | null = null;
 
@@ -109,6 +113,12 @@ function forgetRequest(): void {
   requestedPlaceStore.setState(({ placeId, seq }) =>
     placeId === null && !activeInFlight ? { placeId, seq } : { placeId: null, seq: seq + 1 },
   );
+}
+
+/** What was asked of the river and has not come is not wanted any more. */
+export function forgetRiverRequests(): void {
+  forgetRequest();
+  forgetNodeRequest();
 }
 
 function forgetNodeRequest(): void {
@@ -337,9 +347,18 @@ export function useRequestedNode(
   ) => Promise<LocatedRiverNode | null>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
+  turn: (() => number) | null = null,
 ): void {
   const goNodeRef = useRef(goNodeLink);
   goNodeRef.current = goNodeLink;
+
+  useEffect(() => {
+    if (detached || turn === null) return;
+    turnOf = turn;
+    return () => {
+      if (turnOf === turn) turnOf = null;
+    };
+  }, [detached, turn]);
 
   useEffect(() => {
     if (detached || landing === null) return;
@@ -406,4 +425,5 @@ export function resetRequestedPlaceForTest(): void {
   inFlightNodeSeq = null;
   requestedPlaceStore.setState({ placeId: null, seq: 0 });
   requestedNodeStore.setState({ link: null, seq: 0 });
+  turnOf = null;
 }

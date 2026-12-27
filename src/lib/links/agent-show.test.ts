@@ -1,5 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { filesReadonlyListAll } from "@/lib/files-list-all";
 import {
   agentShowByBadge,
   agentShowByLabel,
@@ -9,7 +10,12 @@ import {
   resetAgentShowForTest,
   type WindowShowEvent,
 } from "@/lib/links/agent-show";
-import { resetRequestedPlaceForTest, useRequestedNode } from "@/lib/places/requested-place";
+import { asking } from "@/lib/open-entry";
+import {
+  requestedNodeStore,
+  resetRequestedPlaceForTest,
+  useRequestedNode,
+} from "@/lib/places/requested-place";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { filesTargetStore } from "@/lib/stores/files-target";
@@ -30,6 +36,34 @@ vi.mock("./open-link", async (original) => ({
   findInDrives: vi.fn(),
 }));
 
+vi.mock("@/lib/files-list-all", () => ({ filesReadonlyListAll: vi.fn() }));
+
+/** As Rust sends it for a file it knows: drive, folder and entry, never the node. */
+const knownPath = (seq: number): WindowShowEvent => ({
+  seq,
+  server: "https://hq.example",
+  domain: "alpha",
+  by: "mcp",
+  bringForward: true,
+  kind: "path",
+  path: "docs/plan.md",
+  drive: "notes",
+  folder: "docs",
+  entryId: "e-1",
+});
+/** Its folder answers when told to. */
+function slowFolder() {
+  let answer = () => {};
+  const entry = { id: "e-1", path: "docs/plan.md", node: { id: "n-1", lifecycle: "active" } };
+  vi.mocked(filesReadonlyListAll).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        answer = () => resolve({ path: "docs", entries: [entry] } as never);
+      }),
+  );
+  return () => act(async () => answer());
+}
+
 function nodeEvent(
   overrides: Partial<Extract<WindowShowEvent, { kind: "node" }>> = {},
 ): WindowShowEvent {
@@ -48,6 +82,7 @@ function nodeEvent(
 describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
   beforeEach(() => {
     resetAgentShowForTest();
+    vi.mocked(filesReadonlyListAll).mockReset().mockRejectedValue(new Error("offline"));
     primaryViewStore.setState({ view: "inbox" });
     filesTargetStore.setState({ target: null });
     document.body.innerHTML = "";
@@ -216,6 +251,56 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       resetRequestedPlaceForTest();
       capabilitiesStore.setState({ hydrated: false });
     }
+  });
+
+  describe("a file whose folder is still being read", () => {
+    beforeEach(() => {
+      capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+      homeStore.getState().applyHome(homeVm());
+      resetRequestedPlaceForTest();
+      primaryViewStore.setState({ view: "notes" });
+    });
+    afterEach(() => {
+      resetRequestedPlaceForTest();
+      capabilitiesStore.setState({ hydrated: false });
+    });
+
+    it("opens by the node its folder lists", async () => {
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(1));
+      expect(primaryViewStore.getState().view).toBe("notes");
+      await answer();
+      expect(filesReadonlyListAll).toHaveBeenLastCalledWith("alpha", "notes", "docs");
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(requestedNodeStore.getState().link).toBe("keeper://d/alpha/node/n-1");
+    });
+
+    it.each<[string, () => void]>([
+      [
+        "began to write",
+        () => document.body.appendChild(document.createElement("textarea")).focus(),
+      ],
+      ["went elsewhere", () => primaryViewStore.setState({ view: "settings" })],
+      ["asked for something themselves", () => void asking()],
+    ])("waits for a person who %s meanwhile", async (_, meanwhile) => {
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(1));
+      meanwhile();
+      const { view } = primaryViewStore.getState();
+      await answer();
+      expect(primaryViewStore.getState().view).toBe(view);
+      expect(agentShowStore.getState()).toMatchObject({ active: null, waiting: { seq: 1 } });
+      expect(requestedNodeStore.getState().link).toBeNull();
+    });
+
+    it("does not come after Back", async () => {
+      const answer = slowFolder();
+      agentShowStore.getState().receive(knownPath(1));
+      await answer();
+      expect(requestedNodeStore.getState().link).not.toBeNull();
+      agentShowStore.getState().goBack();
+      expect(requestedNodeStore.getState().link).toBeNull();
+    });
   });
 
   it("never interrupts someone typing: waits quietly with a sign and keeps focus", () => {

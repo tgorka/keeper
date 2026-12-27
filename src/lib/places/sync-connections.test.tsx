@@ -106,7 +106,7 @@ describe("a drive's connections under Sync (E11-REQ-25)", () => {
     ]);
     expect(vm.reading).toMatchObject({ tone: "warn", text: "2 conflicts" });
     const [inFiles, onTheMap] = vm.face.rows.filter(({ icon }) => icon === "conflict");
-    expect(onTheMap.target).toEqual({ to: "node", link: "keeper://d/alpha/node/n2" });
+    expect(onTheMap.target).toEqual({ to: "file", link: "keeper://d/alpha/node/n2" });
     if (inFiles.target?.to !== "elsewhere") throw new Error("it leads to Files");
     inFiles.target.run();
     // Its folder is asked for the node first; here nothing answers, so Files has it.
