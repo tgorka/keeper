@@ -345,6 +345,43 @@ pub fn is_real_database_dir(data_dir: &Path, server: &ServerUrl, database: &str)
     !dmeta.file_type().is_symlink() && dmeta.is_dir()
 }
 
+/// Whether opening/clearing a listed domain's replica and files state under
+/// `data_dir` is free of symlinks (`NotFound` is safe because a freshly joined
+/// domain creates its directory and replica file; any symlink or non-`NotFound`
+/// metadata error on `hq/`, `hq/servers/`, `server_dir`, `<db>`, `<actor>.sqlite`,
+/// or `<actor>.files` returns `false`).
+#[must_use]
+pub fn is_safe_replica_path(
+    data_dir: &Path,
+    server: &ServerUrl,
+    database: &str,
+    actor: &str,
+) -> bool {
+    if reject_linked_server_dir(data_dir, server).is_err() {
+        return false;
+    }
+    let db_dir = server_dir(data_dir, server).join(database);
+    match std::fs::symlink_metadata(&db_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return false,
+        Ok(_) => {}
+    }
+    let rep = replica(data_dir, server, database, actor);
+    match std::fs::symlink_metadata(&rep) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
+        Ok(_) => {}
+    }
+    let fstate = files_state(data_dir, server, database, actor);
+    match std::fs::symlink_metadata(&fstate) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+        Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
+    }
+}
+
 /// Best-effort conservative inventory while metadata or a database directory is
 /// unreadable: separates real database directories holding a replica or waiting
 /// directory for `actor` (`held`) from symlinked or uninspectable `<db>`

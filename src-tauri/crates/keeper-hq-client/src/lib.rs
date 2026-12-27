@@ -495,6 +495,10 @@ pub struct Hq {
     /// immediately after `Authorization::save` replaces `authorization.json`.
     #[cfg(test)]
     fail_auth_save_after_write: std::sync::atomic::AtomicBool,
+    /// When set by tests, simulates a post-rename `sync_server_dir` failure
+    /// immediately after actor-switch `save_kept_domains` replaces `domains.json`.
+    #[cfg(test)]
+    fail_domains_reset_after_write: std::sync::atomic::AtomicBool,
     /// When set by tests, invoked inside `apply_discovery` immediately after
     /// the discovery decision lock releases and before `keep_waiting_stale`
     /// runs, proving departing domains are already fenced against live publish.
@@ -714,6 +718,8 @@ impl Hq {
             wall_offset: std::sync::atomic::AtomicI64::new(0),
             #[cfg(test)]
             fail_auth_save_after_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_domains_reset_after_write: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             before_stale_persist: Mutex::new(None),
             device_name,
@@ -2037,9 +2043,6 @@ impl Hq {
                             });
                         }
                     }
-                    if any_left {
-                        let _ = self.persist_domains(&data_dir, &server, Some(generation));
-                    }
                     {
                         let mut inner = lock(&self.inner);
                         if inner.generation != generation {
@@ -2051,6 +2054,7 @@ impl Hq {
                             blind_always_listed: blind_always_listed.clone(),
                         };
                     }
+                    let mut primary_saved = false;
                     if !pending.is_empty() || blind_always_listed.is_some() {
                         // Persist BOTH `pending` markers AND any unresolved
                         // blind discovery window into `hq/servers/<server>.waiting-stale.json`
@@ -2069,10 +2073,38 @@ impl Hq {
                                     changed = true;
                                 }
                             }
-                            if changed {
-                                let _ = keep_waiting_stale(&ws, &data_dir, &server).await;
+                            primary_saved = if changed {
+                                keep_waiting_stale(&ws, &data_dir, &server).await
+                            } else {
+                                true
+                            };
+                        }
+                    }
+                    if !pending.is_empty() && !primary_saved && !domains_unreadable {
+                        // Primary `waiting-stale.json` is corrupt or unwritable
+                        // while `domains.json` IS trustworthy: durably persist
+                        // every pending marker into `domains.json`'s private
+                        // `privateStale` field (never exposed in "You left") so
+                        // restarting + repairing `waiting-stale.json` to empty
+                        // cannot drop unconfirmed departures (INV-2).
+                        let mut private_added = false;
+                        {
+                            let mut inner = lock(&self.inner);
+                            if inner.generation != generation {
+                                return Ok(());
+                            }
+                            for entry in &pending {
+                                if inner.private_stale.insert(entry.clone()) {
+                                    private_added = true;
+                                }
                             }
                         }
+                        if private_added {
+                            any_left = true;
+                        }
+                    }
+                    if any_left {
+                        let _ = self.persist_domains(&data_dir, &server, Some(generation));
                     }
                     if !authorization.open.is_empty() {
                         rejoin_deferred = true;
@@ -2240,6 +2272,34 @@ impl Hq {
                         }
                     }
                     active_stale = Some(candidate_stale);
+                    // Reject any listed domain whose server/database directory,
+                    // replica file, or files state is symlinked or unreadable
+                    // BEFORE persisting `authorization.open`, running
+                    // `clear_left`, or opening replicas via `Connection::open`.
+                    let unsafe_listed: Vec<String> = authorization
+                        .open
+                        .iter()
+                        .filter(|name| {
+                            !databases::is_safe_replica_path(
+                                &data_dir,
+                                &server,
+                                name,
+                                &pairing.actor_id,
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                    for name in unsafe_listed {
+                        tracing::warn!(
+                            database = %name,
+                            "refusing to open or clear a domain through a symlinked or unreadable path; deferring"
+                        );
+                        rejoin_deferred = true;
+                        authorization.open.retain(|open| open != &name);
+                        if !deferred_rejoins.iter().any(|(d, _)| d == &name) {
+                            deferred_rejoins.push((name, None));
+                        }
+                    }
                 }
             }
         }
@@ -2651,6 +2711,14 @@ impl Hq {
             next_retry = Some(next_retry.map_or(retry, |w| w.min(retry)));
             self.publish();
         }
+        // Defense in depth: never run `clear_left` or `open_all` on any domain
+        // whose directory, replica, or files state is symlinked or unreadable.
+        let reopen: Vec<(String, bool)> = reopen
+            .into_iter()
+            .filter(|(name, _)| {
+                databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
+            })
+            .collect();
         // A domain the person rejoined serves files again; clear any left marker
         // from an earlier departure before readers check it (119.1).
         if !authorization.removed {
@@ -3899,13 +3967,29 @@ impl Hq {
             } else {
                 None
             };
-            if let Err(error) = databases::save_kept_domains(data_dir, server, &reset) {
+            let reset_saved = match databases::save_kept_domains(data_dir, server, &reset) {
+                #[cfg(test)]
+                Ok(()) if self.fail_domains_reset_after_write.load(Ordering::SeqCst) => Err(
+                    std::io::Error::other("injected post-rename domains sync failure"),
+                ),
+                other => other,
+            };
+            if let Err(error) = reset_saved {
+                // Restore `prev_kept` on disk in case `save_kept_domains`
+                // failed after renaming `domains.json.new -> domains.json`
+                // (e.g. post-rename `sync_server_dir` failure), and invalidate
+                // the cache if restoration cannot be confirmed.
+                let restored_disk =
+                    databases::save_kept_domains(data_dir, server, &prev_kept).is_ok();
                 if let Some(prev_gen) = prev_gen {
                     let mut inner = lock(&self.inner);
                     if inner.server.as_ref() == Some(server) {
                         inner.actor_switch_fenced = false;
                         inner.generation = prev_gen;
                     }
+                }
+                if same_server {
+                    *kept_guard = restored_disk.then_some(prev_kept);
                 }
                 return Err(HqError::Sentence(format!(
                     "keeper could not reset server domains before switching accounts: {error}"

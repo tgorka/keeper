@@ -3576,6 +3576,26 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
                 .any(|db| db.name == "crew"),
             "ordinary reopen() must NOT admit a symlinked database directory into inner.dbs"
         );
+        // Round-24 Finding #2: even when the FIRST discovery LISTS symlinked
+        // `crew/`, discovery MUST defer it and NEVER open it via `open_all`
+        // or run `clear_left` inside the external symlink target!
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("discovery listing symlinked crew defers safely");
+        assert!(
+            !hq2.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "listed discovery must NOT open a symlinked database directory into inner.dbs"
+        );
+        assert!(
+            !databases::Authorization::load(&world.data_dir(), &address)
+                .open
+                .contains(&"crew".to_owned()),
+            "listed discovery must NOT persist symlinked crew in authorization.open"
+        );
         hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
             .await
             .expect("discovery omitting symlinked crew");
@@ -3590,5 +3610,127 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "symlinked database directory still retains conservative internal marker"
         );
         hq2.shutdown().await;
+
+        // 43. Round-24 Finding #1 (combine #22 + #41: corrupt `waiting-stale.json`
+        //     + inaccessible `crew/` + readable `domains.json`): departure in
+        //     the `Unreadable` branch MUST persist `(crew, ana)` into
+        //     `domains.json`'s private `privateStale` field (NOT `domains.left`)
+        //     so after shutting down, repairing `waiting-stale.json` to empty,
+        //     and restoring `crew/`, restarting and rejoining drains `ana_card`
+        //     with ZERO publish (INV-2)!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_card = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana")
+            .join("drive-card.toml.json");
+        hq.shutdown().await;
+        let stale_path = databases::waiting_stale_file(&world.data_dir(), &address);
+        std::fs::write(&stale_path, b"{corrupt").expect("corrupt waiting-stale.json");
+        let crew_dir = databases::server_dir(&world.data_dir(), &address).join("crew");
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 crew dir");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("Unreadable discovery with corrupt waiting-stale.json and inaccessible crew");
+        assert!(
+            !hq2.domains().borrow().left.iter().any(|l| l.name == "crew"),
+            "Unreadable branch must NOT expose unconfirmed crew in user-visible domains.left"
+        );
+        assert!(
+            databases::load_kept_domains_strict(&world.data_dir(), &address)
+                .expect("domains.json readable")
+                .private_stale
+                .contains(&databases::StaleWaiting {
+                    database: "crew".to_owned(),
+                    actor_id: "ana".to_owned(),
+                }),
+            "Unreadable branch must persist privateStale fallback in domains.json when waiting-stale.json is corrupt"
+        );
+        hq2.shutdown().await;
+        // Repair `waiting-stale.json` to EMPTY and restore `crew/`, restart and rejoin!
+        std::fs::write(&stale_path, b"{\"entries\":[]}").expect("repair waiting-stale.json empty");
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700 crew dir");
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        let hq3 = device(&world, &server, Some(hers())).await;
+        until(
+            "crew links cleanly after corrupt-stale + inaccessible-crew recovery",
+            || linked(&hq3, "crew"),
+        )
+        .await;
+        assert!(
+            !ana_card.exists(),
+            "stale waiting card drained via privateStale after repairing waiting-stale.json to empty"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale waiting card must NEVER publish (INV-2)"
+        );
+        hq3.shutdown().await;
+
+        // 44. Round-24 P2 (post-rename `save_kept_domains` failure during
+        //     actor-switch reset MUST restore `prev_kept` onto disk instead of
+        //     leaving an empty reset `domains.json` behind!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("ana departs crew");
+        let ana_gen = generation(&hq);
+        let bob_discovery = routes::Discovery {
+            actor_id: "bob".to_owned(),
+            client_id: "bob.1".to_owned(),
+            ..described(&hers())
+        };
+        *lock(&world.routes.redeem_discovery) = Some(bob_discovery);
+        hq.fail_domains_reset_after_write
+            .store(true, Ordering::SeqCst);
+        assert!(
+            hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+            "actor switch must fail on post-rename domains sync error"
+        );
+        hq.fail_domains_reset_after_write
+            .store(false, Ordering::SeqCst);
+        assert_eq!(
+            generation(&hq),
+            ana_gen,
+            "failed post-rename domains reset must restore Ana's generation"
+        );
+        assert!(
+            databases::load_domains_strict(&world.data_dir(), &address)
+                .expect("domains.json intact")
+                .is_kept("crew"),
+            "failed post-rename domains reset must restore Ana's kept domains.json on disk (not leave reset envelope)"
+        );
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        hq.shutdown().await;
     }
 }
