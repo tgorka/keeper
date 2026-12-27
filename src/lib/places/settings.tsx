@@ -17,6 +17,7 @@ import type {
 import { goToView } from "@/lib/go-to-view";
 import type { HomeVm } from "@/lib/ipc/client";
 import type { RegistryCategoryVm } from "@/lib/ipc/gen/RegistryCategoryVm";
+import { openSetting } from "@/lib/open-setting";
 import type { SettingsCategoryId, SettingsSectionId } from "@/lib/settings-categories";
 import {
   categoryHasStoneSummary,
@@ -27,7 +28,6 @@ import {
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews, useHomeStore } from "@/lib/stores/hidden-views";
 import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-stone";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
 import { type DriveFolder, findSettingsFolder, useDriveFolders } from "./drive-folders";
 import { publishPlace } from "./published";
@@ -272,9 +272,7 @@ function readSettingsStoneScroll(): { top: number; bodyTop: number } {
 
 const go: SettingsGo = {
   section(id) {
-    // Named first: Settings lands on it as it opens. Hidden, it is not left waiting for the next.
-    settingsUiStore.getState().revealSection(id);
-    if (!goToView("settings")) settingsUiStore.getState().clearReveal();
+    openSetting(id);
   },
   category(id) {
     const { top, bodyTop } = readSettingsStoneScroll();

@@ -76,11 +76,11 @@ import {
 } from "@/lib/links/agent-show-river";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { openSetting } from "@/lib/open-setting";
 import { useRequestedPlace } from "@/lib/places/requested-place";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
-import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
-import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { RIVER_VIEW } from "@/lib/stores/primary-view";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
 import { Lanterns, LightOverlay } from "./ambience.tsx";
@@ -270,8 +270,7 @@ function Landscape({ id }: { id: LandscapeId }) {
 }
 
 function openDriveSettings() {
-  settingsUiStore.getState().revealSection("sync");
-  primaryViewStore.getState().setView("settings");
+  openSetting("sync");
 }
 
 /**

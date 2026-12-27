@@ -5,6 +5,7 @@
  * update status for `Updates & about`.
  */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { selfRestartNote } from "@/components/settings/about-section";
 import { DEVICE_NAME_SAVE, DEVICE_NAME_TITLE } from "@/components/settings/device-name-section";
@@ -14,6 +15,7 @@ import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabiliti
 import { configLayersStore } from "@/lib/stores/config-layers";
 import { defaultAgentStore } from "@/lib/stores/default-agent";
 import { platformStore } from "@/lib/stores/platform";
+import { settingsStoneStore } from "@/lib/stores/settings-stone";
 import { updateStore } from "@/lib/stores/update";
 import { voiceStore } from "@/lib/stores/voice";
 
@@ -154,6 +156,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  settingsStoneStore.getState().reset();
   configLayersStore.setState({ layers: null, error: null });
   defaultAgentStore.setState({
     vm: null,
@@ -331,5 +334,110 @@ describe("SettingsStoneBody (all-in-river E02-REQ-02)", () => {
   it("returns null for room-only categories without a stone summary", () => {
     const { container } = render(<SettingsStoneBody bodyKey="sync" />);
     expect(container).toBeEmptyDOMElement();
+  });
+});
+
+describe("SettingsStoneBody section scroll & focus (all-in-river E02-REQ-05)", () => {
+  it("scrolls the targeted stone section into view and focuses its heading under StrictMode, surviving competing focusRiver focus", async () => {
+    const decoy = document.createElement("h3");
+    decoy.tabIndex = -1;
+    decoy.dataset.focusHome = "";
+    document.body.append(decoy);
+
+    try {
+      settingsStoneStore.getState().openSection("account", "device-name");
+      const { container } = render(
+        <StrictMode>
+          <SettingsStoneBody bodyKey="account" />
+        </StrictMode>,
+      );
+
+      // Simulate `view.focusRiver("place")` synchronously stealing focus to `[data-focus-home]`
+      // right after commit (before our `requestAnimationFrame` focus runs).
+      decoy.focus();
+      expect(decoy).toHaveFocus();
+
+      const section = container.querySelector<HTMLElement>('[data-settings-section="device-name"]');
+      expect(section).not.toBeNull();
+
+      await waitFor(() => {
+        const heading = section?.querySelector<HTMLElement>("h1, h2, h3, h4, h5, h6");
+        expect(heading).not.toBeNull();
+        expect(heading).toHaveFocus();
+      });
+      const heading = section?.querySelector<HTMLElement>("h1, h2, h3, h4, h5, h6");
+      expect(heading).toHaveAttribute("tabindex", "-1");
+      expect(section?.scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+      expect(settingsStoneStore.getState().focusSection).toBeNull();
+      expect(settingsStoneStore.getState().focusId).toBeNull();
+    } finally {
+      decoy.remove();
+    }
+  });
+
+  it("focuses the first focusable control when a section has no heading element (Storage)", async () => {
+    settingsStoneStore.getState().openSection("privacy", "storage");
+    const { container } = render(<SettingsStoneBody bodyKey="privacy" />);
+
+    const storageSection = container.querySelector<HTMLElement>(
+      '[data-settings-section="storage"]',
+    );
+    expect(storageSection).not.toBeNull();
+    await waitFor(() => {
+      const target = document.getElementById("honor-remote-deletions");
+      expect(target).not.toBeNull();
+      expect(target).toHaveFocus();
+    });
+    expect(storageSection?.scrollIntoView).toHaveBeenCalledWith({ block: "nearest" });
+    expect(settingsStoneStore.getState().focusSection).toBeNull();
+  });
+
+  it("focuses a named focusId once the section hydrates and re-focuses when already standing on the stone", async () => {
+    settingsStoneStore.getState().openSection("notifications", "notifications", "notify-previews");
+    render(<SettingsStoneBody bodyKey="notifications" />);
+
+    const toggle = await screen.findByRole("switch", { name: /message previews/i });
+    await waitFor(() => expect(toggle).toHaveFocus());
+    expect(settingsStoneStore.getState().focusSection).toBeNull();
+
+    // Move focus away while still standing on the same stone category, then openSection again.
+    toggle.blur();
+    expect(toggle).not.toHaveFocus();
+    settingsStoneStore.getState().openSection("notifications", "notifications", "notify-previews");
+    await waitFor(() => expect(toggle).toHaveFocus());
+  });
+
+  it("waits for an async stone section (Voice) to render before landing focus, without clearing another category's focus", async () => {
+    let resolveVoice: ((value: unknown) => void) | null = null;
+    ipc.voiceAvailability.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveVoice = resolve;
+        }),
+    );
+
+    // Mount `privacy` while `agents`/`voice` is targeted: `privacy` must NOT clear `voice`'s focus!
+    settingsStoneStore.getState().openSection("agents", "voice");
+    const { rerender, container } = render(<SettingsStoneBody bodyKey="privacy" />);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(settingsStoneStore.getState().focusSection).toBe("voice");
+
+    // Now switch to `agents` while `voiceAvailability` is still pending.
+    rerender(<SettingsStoneBody bodyKey="agents" />);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(settingsStoneStore.getState().focusSection).toBe("voice");
+
+    // Resolve `voiceAvailability` so VoiceSection renders.
+    (resolveVoice as ((value: unknown) => void) | null)?.({
+      kind: "noMicrophone",
+      message: "No microphone found.",
+    });
+
+    await waitFor(() => {
+      const voiceSection = container.querySelector<HTMLElement>('[data-settings-section="voice"]');
+      expect(voiceSection).not.toBeNull();
+      expect(voiceSection?.contains(document.activeElement)).toBe(true);
+    });
+    expect(settingsStoneStore.getState().focusSection).toBeNull();
   });
 });

@@ -14,10 +14,16 @@ import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 import {
   COMPANION_PLACE_ID,
+  type LocatedRiverNode,
+  landOnRiverNodeNow,
+  landOnRiverNow,
   openCompanionConversations,
+  requestedNodeStore,
   requestedPlaceStore,
+  requestRiverNode,
   requestRiverPlace,
   resetRequestedPlaceForTest,
+  useRequestedNode,
   useRequestedPlace,
 } from "./requested-place";
 
@@ -218,5 +224,86 @@ describe("useRequestedPlace", () => {
     requestRiverPlace(COMPANION_PLACE_ID);
     renderHook(() => useRequestedPlace(new Map([[COMPANION_PLACE_ID, companion]]), goPlace, true));
     expect(goPlace).not.toHaveBeenCalled();
+  });
+
+  it("forwards { own: true } and runs onArrive only when goPlace commits without being superseded", async () => {
+    const settings = { id: "settings", title: "Settings" } as PlaceVm;
+    const places = new Map<string, PlaceVm>([
+      ["settings", settings],
+      [COMPANION_PLACE_ID, companion],
+    ]);
+
+    // 1. Committed arrival runs onArrive and passes { own: true }.
+    const onArrive = vi.fn();
+    const goPlace = vi.fn(async () => true);
+    requestRiverPlace("settings", { own: true, onArrive });
+    const hook = renderHook(() => useRequestedPlace(places, goPlace, false));
+    expect(goPlace).toHaveBeenCalledWith("settings", { own: true });
+    await act(async () => {});
+    expect(onArrive).toHaveBeenCalledTimes(1);
+
+    // 2. Refused goPlace (went === false) does NOT run onArrive.
+    const refusedArrive = vi.fn();
+    goPlace.mockResolvedValueOnce(false);
+    act(() => requestRiverPlace("settings", { own: true, onArrive: refusedArrive }));
+    await act(async () => {});
+    expect(refusedArrive).not.toHaveBeenCalled();
+
+    // 3. Superseded request does NOT run the old onArrive even when the old promise resolves true.
+    let resolveFirst = (_: boolean) => {};
+    goPlace.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => (resolveFirst = resolve)),
+    );
+    const firstArrive = vi.fn();
+    const secondArrive = vi.fn();
+    act(() => requestRiverPlace("settings", { own: true, onArrive: firstArrive }));
+    act(() => requestRiverPlace(COMPANION_PLACE_ID, { onArrive: secondArrive }));
+    await act(async () => resolveFirst(true));
+    expect(firstArrive).not.toHaveBeenCalled();
+    expect(secondArrive).toHaveBeenCalledTimes(1);
+    hook.unmount();
+  });
+
+  it("landOnRiverNow returns false without parking a pending listener when journey is absent", () => {
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.getState().applyRegistry(registryWithoutJourney());
+    try {
+      expect(landOnRiverNow("settings", { own: true })).toBe(false);
+      expect(requestedPlaceStore.getState().placeId).toBeNull();
+      shellRegistryStore.getState().applyRegistry(full);
+      expect(primaryViewStore.getState().view).toBe("inbox");
+      expect(requestedPlaceStore.getState().placeId).toBeNull();
+    } finally {
+      shellRegistryStore.getState().applyRegistry(full);
+    }
+  });
+});
+
+describe("useRequestedNode", () => {
+  it("opens a requested node link and fires onArrive only on committed arrival", async () => {
+    const onArrive = vi.fn();
+    const located = {
+      server: "https://hq.example",
+      domain: "alpha",
+      node: "m-study",
+      title: "study",
+    };
+    const goNode = vi.fn<() => Promise<LocatedRiverNode | null>>(async () => located);
+    const { unmount } = renderHook(() => useRequestedNode(goNode, false));
+
+    expect(landOnRiverNodeNow("keeper://d/alpha/node/m-study", { onArrive })).toBe(true);
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study");
+    await act(async () => {});
+    expect(onArrive).toHaveBeenCalledWith(located);
+
+    // Refused arrival (null) does not call onArrive.
+    const refused = vi.fn();
+    goNode.mockResolvedValueOnce(null);
+    act(() => requestRiverNode("keeper://d/alpha/node/other", { onArrive: refused }));
+    await act(async () => {});
+    expect(refused).not.toHaveBeenCalled();
+    expect(requestedNodeStore.getState().link).toBeNull();
+    unmount();
   });
 });

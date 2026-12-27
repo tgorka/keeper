@@ -10,8 +10,10 @@ import { createStore } from "zustand/vanilla";
 import type { PlaceVm } from "@/components/graph-journey/places/contract";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { currentRiverState } from "@/lib/room/river-state";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
+import { platformStore } from "@/lib/stores/platform";
 import {
   hasViewDoor,
   primaryViewStore,
@@ -24,9 +26,34 @@ export const COMPANION_PLACE_ID = "companion";
 /** T3 Code's client on the map's large stone. */
 export const CONVERSATION_PLACE_ID = "conversation";
 
+export interface RequestRiverPlaceOptions {
+  /** Open the place's own stone even when it also lives on a drive folder (e.g. org `settings/`). */
+  own?: boolean;
+  /** Runs once `goPlace` actually commits (`went === true` and matching request `seq`). */
+  onArrive?: () => void;
+}
+
+export interface LocatedRiverNode {
+  readonly server: string;
+  readonly domain: string;
+  readonly node: string;
+  readonly title: string;
+}
+
+export interface RequestRiverNodeOptions {
+  /** Runs once the River actually arrives on the target node (`located !== null` and matching `seq`). */
+  onArrive?: (located: LocatedRiverNode) => void;
+}
+
 export interface RequestedPlaceState {
   /** `null` once a map answered it, or the person left the river before one could. */
   placeId: string | null;
+  seq: number;
+}
+
+export interface RequestedNodeState {
+  /** `null` once a map answered it, or the person left the river before one could. */
+  link: string | null;
   seq: number;
 }
 
@@ -35,15 +62,47 @@ export const requestedPlaceStore = createStore<RequestedPlaceState>()(() => ({
   seq: 0,
 }));
 
+export const requestedNodeStore = createStore<RequestedNodeState>()(() => ({
+  link: null,
+  seq: 0,
+}));
+
+let pendingPlaceMeta: { seq: number; own: boolean; onArrive?: () => void } | null = null;
+let pendingNodeMeta: { seq: number; onArrive?: (located: LocatedRiverNode) => void } | null = null;
+
 /** Request that the river map stand on `placeId` as soon as that place is published. */
-export function requestRiverPlace(placeId: string): void {
-  requestedPlaceStore.setState((state) => ({ placeId, seq: state.seq + 1 }));
+export function requestRiverPlace(placeId: string, options?: RequestRiverPlaceOptions): void {
+  requestedPlaceStore.setState((state) => {
+    const seq = state.seq + 1;
+    pendingPlaceMeta =
+      options?.own === true || options?.onArrive !== undefined
+        ? { seq, own: options.own === true, onArrive: options.onArrive }
+        : null;
+    return { placeId, seq };
+  });
+}
+
+/** Request that the river map travel to a node link (`keeper://d/<domain>/node/<id>`). */
+export function requestRiverNode(link: string, options?: RequestRiverNodeOptions): void {
+  requestedNodeStore.setState((state) => {
+    const seq = state.seq + 1;
+    pendingNodeMeta = options?.onArrive !== undefined ? { seq, onArrive: options.onArrive } : null;
+    return { link, seq };
+  });
 }
 
 /** Nobody answers it any more: `seq` rises, so whoever asked can tell that from an answer. */
 function forgetRequest(): void {
+  pendingPlaceMeta = null;
   requestedPlaceStore.setState(({ placeId, seq }) =>
     placeId === null ? { placeId, seq } : { placeId: null, seq: seq + 1 },
+  );
+}
+
+function forgetNodeRequest(): void {
+  pendingNodeMeta = null;
+  requestedNodeStore.setState(({ link, seq }) =>
+    link === null ? { link, seq } : { link: null, seq: seq + 1 },
   );
 }
 
@@ -62,7 +121,30 @@ function isRiverPresent(): boolean {
   ).some((entry) => entry.id === RIVER_VIEW);
 }
 
-function landOnRiver(placeId: string): boolean {
+/** Whether the River can be landed on right now (healthy desktop River, not hidden/failed/reduced). */
+export function canLandOnRiverNow(): boolean {
+  if (currentRiverState() !== "there") {
+    return false;
+  }
+  const caps = capabilitiesStore.getState();
+  if (caps.hydrated && isReducedCapabilityPlatform(caps)) {
+    return false;
+  }
+  if (platformStore.getState().disclosure !== null) {
+    return false;
+  }
+  return isRiverPresent();
+}
+
+function switchToRiver(commit: () => void): void {
+  if (primaryViewStore.getState().view === RIVER_VIEW || hasViewDoor()) {
+    primaryViewStore.getState().setView(RIVER_VIEW, commit);
+  } else {
+    leaveKeepingDrafts(() => primaryViewStore.getState().setView(RIVER_VIEW, commit));
+  }
+}
+
+function landOnRiver(placeId: string, options?: RequestRiverPlaceOptions): boolean {
   if (hiddenViews().includes(RIVER_VIEW)) {
     clearPendingRiver();
     return false;
@@ -76,12 +158,33 @@ function landOnRiver(placeId: string): boolean {
     return false;
   }
   clearPendingRiver();
-  const commit = () => requestRiverPlace(placeId);
-  if (primaryViewStore.getState().view === RIVER_VIEW || hasViewDoor()) {
-    primaryViewStore.getState().setView(RIVER_VIEW, commit);
-  } else {
-    leaveKeepingDrafts(() => primaryViewStore.getState().setView(RIVER_VIEW, commit));
+  switchToRiver(() => requestRiverPlace(placeId, options));
+  return true;
+}
+
+/**
+ * Land immediately on `placeId` on the River without parking a deferred hydration listener.
+ * Returns `false` when the River is not `"there"` (absent, hidden, failed, or reduced-capability).
+ */
+export function landOnRiverNow(placeId: string, options?: RequestRiverPlaceOptions): boolean {
+  if (!canLandOnRiverNow()) {
+    return false;
   }
+  clearPendingRiver();
+  switchToRiver(() => requestRiverPlace(placeId, options));
+  return true;
+}
+
+/**
+ * Land immediately on a folder/node link on the River without parking a deferred hydration listener.
+ * Returns `false` when the River is not `"there"` (absent, hidden, failed, or reduced-capability).
+ */
+export function landOnRiverNodeNow(link: string, options?: RequestRiverNodeOptions): boolean {
+  if (!canLandOnRiverNow()) {
+    return false;
+  }
+  clearPendingRiver();
+  switchToRiver(() => requestRiverNode(link, options));
   return true;
 }
 
@@ -92,8 +195,8 @@ export const openCompanionConversations = (): boolean => openOnRiver(COMPANION_P
  * Navigate to `placeId` on the river. Returns `true` if the river view is shown now, or `false` if
  * waiting for the river view to join the registry (or if the river is unavailable/hidden).
  */
-export function openOnRiver(placeId: string): boolean {
-  if (landOnRiver(placeId)) {
+export function openOnRiver(placeId: string, options?: RequestRiverPlaceOptions): boolean {
+  if (landOnRiver(placeId, options)) {
     return true;
   }
   if (hiddenViews().includes(RIVER_VIEW)) {
@@ -104,7 +207,7 @@ export function openOnRiver(placeId: string): boolean {
     return false;
   }
   // River is not in the registry yet: park the request for hydration and land once it joins.
-  requestRiverPlace(placeId);
+  requestRiverPlace(placeId, options);
   clearPendingRiver();
   const initialView = primaryViewStore.getState().view;
   const check = () => {
@@ -112,7 +215,7 @@ export function openOnRiver(placeId: string): boolean {
       clearPendingRiver();
       return;
     }
-    void landOnRiver(placeId);
+    void landOnRiver(placeId, options);
   };
   const offRegistry = shellRegistryStore.subscribe(check);
   const offCaps = capabilitiesStore.subscribe(check);
@@ -151,7 +254,7 @@ const LANDED = { current: null };
  */
 export function useRequestedPlace(
   placesById: ReadonlyMap<string, PlaceVm>,
-  goPlace: (id: string) => Promise<boolean>,
+  goPlace: (id: string, options?: { own?: boolean }) => Promise<boolean>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
 ): void {
@@ -165,10 +268,20 @@ export function useRequestedPlace(
       if (landing.current !== null) return;
       const { placeId, seq } = requestedPlaceStore.getState();
       if (placeId === null || !placesById.has(placeId)) return;
+      const meta = pendingPlaceMeta?.seq === seq ? pendingPlaceMeta : null;
+      pendingPlaceMeta = null;
       requestedPlaceStore.setState({ placeId: null, seq });
-      void goPlaceRef.current(placeId).then((went) => {
-        if (!went && requestedPlaceStore.getState().seq === seq)
+      const going = meta?.own
+        ? goPlaceRef.current(placeId, { own: true })
+        : goPlaceRef.current(placeId);
+      void going.then((went) => {
+        if (went) {
+          if (requestedPlaceStore.getState().seq === seq) {
+            meta?.onArrive?.();
+          }
+        } else if (requestedPlaceStore.getState().seq === seq) {
           requestedPlaceStore.setState({ placeId: null, seq: seq + 1 });
+        }
       }, logFailure("places.requested"));
     };
     tryOpen();
@@ -187,7 +300,56 @@ export function useRequestedPlace(
   }, [detached]);
 }
 
+/**
+ * Follow requested node links in the main river window once the map has a frame and is not landing
+ * on a restored visit. Fires `onArrive` only when `goNodeLink` commits arrival on the node.
+ */
+export function useRequestedNode(
+  goNodeLink: (link: string) => Promise<LocatedRiverNode | null>,
+  detached: boolean,
+  landing: { readonly current: unknown } | null = LANDED,
+): void {
+  const goNodeRef = useRef(goNodeLink);
+  goNodeRef.current = goNodeLink;
+
+  useEffect(() => {
+    if (detached || landing === null) return;
+    const tryOpen = () => {
+      if (landing.current !== null) return;
+      const { link, seq } = requestedNodeStore.getState();
+      if (link === null) return;
+      const meta = pendingNodeMeta?.seq === seq ? pendingNodeMeta : null;
+      pendingNodeMeta = null;
+      requestedNodeStore.setState({ link: null, seq });
+      void goNodeRef.current(link).then((located) => {
+        if (located !== null) {
+          if (requestedNodeStore.getState().seq === seq) {
+            meta?.onArrive?.(located);
+          }
+        } else if (requestedNodeStore.getState().seq === seq) {
+          requestedNodeStore.setState({ link: null, seq: seq + 1 });
+        }
+      }, logFailure("places.requestedNode"));
+    };
+    tryOpen();
+    return requestedNodeStore.subscribe(tryOpen);
+  });
+  useEffect(() => {
+    if (detached) return;
+    const off = primaryViewStore.subscribe(({ view }, before) => {
+      if (view !== before.view && view !== RIVER_VIEW) forgetNodeRequest();
+    });
+    return () => {
+      off();
+      if (primaryViewStore.getState().view !== RIVER_VIEW) forgetNodeRequest();
+    };
+  }, [detached]);
+}
+
 export function resetRequestedPlaceForTest(): void {
   clearPendingRiver();
+  pendingPlaceMeta = null;
+  pendingNodeMeta = null;
   requestedPlaceStore.setState({ placeId: null, seq: 0 });
+  requestedNodeStore.setState({ link: null, seq: 0 });
 }

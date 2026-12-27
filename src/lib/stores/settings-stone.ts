@@ -6,7 +6,7 @@
  */
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
-import type { SettingsCategoryId } from "@/lib/settings-categories";
+import type { SettingsCategoryId, SettingsSectionId } from "@/lib/settings-categories";
 
 export interface SettingsStoneState {
   /** Currently drilled-in category on the Settings stone, or `null` for the top-level list. */
@@ -19,6 +19,12 @@ export interface SettingsStoneState {
   returnBodyTop: number;
   /** Monotonic counter bumped on each return to the category list so restoration runs once. */
   returnSeq: number;
+  /** Section to scroll into view and focus inside `SettingsStoneBody`, or `null`. */
+  focusSection: SettingsSectionId | null;
+  /** Optional element id inside `focusSection` to focus; `null` targets the section heading or first control. */
+  focusId: string | null;
+  /** Monotonic counter bumped on each focus request so landing runs once and survives StrictMode. */
+  focusSeq: number;
   /** Drill into `category`, saving the row id and scroll offsets to restore on return. */
   openCategory: (
     category: SettingsCategoryId,
@@ -26,6 +32,14 @@ export interface SettingsStoneState {
     returnTop: number,
     returnBodyTop?: number,
   ) => void;
+  /** Drill into `category` and target `section` (with optional `focusId`) once mounted. */
+  openSection: (
+    category: SettingsCategoryId,
+    section: SettingsSectionId,
+    focusId?: string | null,
+  ) => void;
+  /** Clear pending focus only when `seq` matches the active focus request. */
+  clearFocus: (seq: number) => void;
   /** Return to the top-level category list and signal exact scroll/focus restoration. */
   backToCategories: () => void;
   /** Clear all drill-in state. */
@@ -38,15 +52,41 @@ const INITIAL = {
   returnTop: 0,
   returnBodyTop: 0,
   returnSeq: 0,
+  focusSection: null as SettingsSectionId | null,
+  focusId: null as string | null,
+  focusSeq: 0,
 };
 
 export const settingsStoneStore = createStore<SettingsStoneState>()((set) => ({
   ...INITIAL,
   openCategory: (category, returnRow, returnTop, returnBodyTop = 0) =>
-    set({ category, returnRow, returnTop, returnBodyTop }),
+    set((state) => ({
+      category,
+      returnRow,
+      returnTop,
+      returnBodyTop,
+      focusSection: null,
+      focusId: null,
+      focusSeq: state.focusSeq + 1,
+    })),
+  openSection: (category, section, focusId = null) =>
+    set((state) => ({
+      category,
+      returnRow: `category:${category}`,
+      returnTop: 0,
+      returnBodyTop: 0,
+      focusSection: section,
+      focusId: focusId ?? null,
+      focusSeq: state.focusSeq + 1,
+    })),
+  clearFocus: (seq) =>
+    set((state) => (state.focusSeq === seq ? { focusSection: null, focusId: null } : state)),
   backToCategories: () =>
     set((state) => ({
       category: null,
+      focusSection: null,
+      focusId: null,
+      focusSeq: state.focusSeq + 1,
       returnSeq: state.returnRow !== null ? state.returnSeq + 1 : state.returnSeq,
     })),
   reset: () => set(INITIAL),

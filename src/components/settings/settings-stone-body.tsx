@@ -30,6 +30,7 @@ import { categoryHasStoneSummary, stoneSectionsOf } from "@/lib/settings-surface
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { refreshConfigLayers } from "@/lib/stores/config-layers";
 import { usePlatformStore } from "@/lib/stores/platform";
+import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-stone";
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
 import { useUpdateStore } from "@/lib/stores/update";
 import { cn } from "@/lib/utils";
@@ -205,6 +206,9 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [rendered, setRendered] = useState<ReadonlySet<string> | null>(null);
+  const focusSection = useSettingsStone((s) => s.focusSection);
+  const focusId = useSettingsStone((s) => s.focusId);
+  const focusSeq = useSettingsStone((s) => s.focusSeq);
 
   useLayoutEffect(() => {
     const root = containerRef.current;
@@ -225,6 +229,100 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
     observer.observe(root, { childList: true, subtree: true });
     return () => observer.disconnect();
   }, [stoneIds]);
+
+  // Scroll a targeted stone section into view and focus its named control (or section heading /
+  // first focusable control) once mounted and enabled. Deferred to `requestAnimationFrame` so
+  // `view.focusRiver("place")` in `use-walk.ts` and `PlaceStone`'s subhead focus cannot steal
+  // focus back; clears only matching `focusSeq` once landed so StrictMode double-effects and
+  // delayed `LateSettingsPlace` / async section hydration survive intact (all-in-river E02-REQ-05).
+  useEffect(() => {
+    const root = containerRef.current;
+    if (focusSection === null || root === null || !stoneIds.includes(focusSection)) {
+      return;
+    }
+    let cancelled = false;
+    let raf: number | null = null;
+    const seq = focusSeq;
+
+    const resolveTarget = (sectionEl: HTMLElement): HTMLElement | null => {
+      if (focusId !== null) {
+        const named =
+          sectionEl.querySelector<HTMLElement>(`#${CSS.escape(focusId)}`) ??
+          root.ownerDocument.getElementById(focusId);
+        if (named === null) return null;
+        if (/^H[1-6]$/.test(named.tagName) && !named.hasAttribute("tabindex")) {
+          named.tabIndex = -1;
+        }
+        return named;
+      }
+      const heading = sectionEl.querySelector<HTMLElement>("h1, h2, h3, h4, h5, h6");
+      if (heading !== null) {
+        if (!heading.hasAttribute("tabindex")) {
+          heading.tabIndex = -1;
+        }
+        return heading;
+      }
+      const control = sectionEl.querySelector<HTMLElement>(
+        'button:not([disabled]):not([aria-disabled="true"]), input:not([disabled]):not([aria-disabled="true"]):not([type="hidden"]), select:not([disabled]):not([aria-disabled="true"]), textarea:not([disabled]):not([aria-disabled="true"]), a[href], [tabindex]:not([tabindex="-1"]):not([aria-disabled="true"])',
+      );
+      if (control !== null) {
+        return control;
+      }
+      if (!sectionEl.hasAttribute("tabindex")) {
+        sectionEl.tabIndex = -1;
+      }
+      return sectionEl;
+    };
+
+    const tryLand = (): boolean => {
+      if (cancelled) return false;
+      const sectionEl = root.querySelector<HTMLElement>(
+        `[data-settings-section="${CSS.escape(focusSection)}"]`,
+      );
+      if (sectionEl === null || sectionEl.childElementCount === 0) {
+        return false;
+      }
+      const target = resolveTarget(sectionEl);
+      if (target === null) {
+        return false;
+      }
+      sectionEl.scrollIntoView?.({ block: "nearest" });
+      target.focus();
+      if (target.ownerDocument.activeElement !== target) {
+        return false;
+      }
+      target.scrollIntoView?.({ block: "nearest" });
+      settingsStoneStore.getState().clearFocus(seq);
+      return true;
+    };
+
+    const schedule = () => {
+      if (cancelled || raf !== null) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        if (tryLand()) {
+          observer.disconnect();
+        }
+      });
+    };
+
+    const observer = new MutationObserver(() => {
+      schedule();
+    });
+    observer.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["disabled", "hidden", "inert", "tabindex"],
+    });
+    schedule();
+
+    return () => {
+      cancelled = true;
+      if (raf !== null) cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [focusSection, focusId, focusSeq, stoneIds]);
 
   const notes = slots.flatMap(({ id, slot }) =>
     rendered === null || rendered.has(id) ? (slot.staysHere ?? []) : [],
