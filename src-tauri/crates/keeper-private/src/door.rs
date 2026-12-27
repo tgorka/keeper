@@ -126,16 +126,109 @@ fn event_anchor(item: &Value) -> Option<(u128, String)> {
     Some((seq, id.to_owned()))
 }
 
+/// Validates one `files.history` operation payload against the contract so
+/// malformed or stripped operations never enter or poison a cached replay.
+fn validate_history_op<'a>(
+    op: &'a Value,
+    expected_entity: Option<&str>,
+) -> Option<&'a Map<String, Value>> {
+    let map = op.as_object()?;
+    let entity_type = map.get("entity_type")?.as_str()?;
+    if !matches!(entity_type, "entry" | "review") {
+        return None;
+    }
+    let entity_id = map.get("entity_id")?.as_str()?;
+    if entity_id.is_empty() {
+        return None;
+    }
+    if let Some(expected) = expected_entity {
+        if entity_id != expected {
+            return None;
+        }
+    }
+    let operation = map.get("operation")?.as_str()?;
+    if !matches!(
+        operation,
+        "create" | "replace" | "move" | "delete" | "restore"
+    ) {
+        return None;
+    }
+    for rev_key in ["before_revision", "after_revision"] {
+        if let Some(val) = map.get(rev_key) {
+            if !val.is_null() {
+                let raw = val.as_str()?;
+                if canonical_seq(raw).is_none_or(|n| n == 0) {
+                    return None;
+                }
+            }
+        }
+    }
+    for cid_key in ["before_content_id", "after_content_id"] {
+        if let Some(val) = map.get(cid_key) {
+            if !val.is_null() && val.as_str().is_none_or(str::is_empty) {
+                return None;
+            }
+        }
+    }
+    for val_key in ["before_value", "after_value"] {
+        if let Some(val) = map.get(val_key) {
+            if !val.is_null() {
+                let obj = val.as_object()?;
+                if let Some(name) = obj.get("name") {
+                    if !name.is_null() && name.as_str().is_none_or(str::is_empty) {
+                        return None;
+                    }
+                }
+                if let Some(size) = obj.get("size") {
+                    if !size.is_null() && size.as_u64().is_none() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    if entity_type == "entry" {
+        match operation {
+            "create" => {
+                let name = map
+                    .get("after_value")
+                    .and_then(Value::as_object)
+                    .and_then(|obj| obj.get("name"))
+                    .and_then(Value::as_str)?;
+                if name.is_empty() {
+                    return None;
+                }
+            }
+            "replace" => {
+                map.get("before_content_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+                map.get("after_content_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?;
+            }
+            "move" => {
+                map.get("before_value").and_then(Value::as_object)?;
+                map.get("after_value").and_then(Value::as_object)?;
+            }
+            _ => {}
+        }
+    }
+    Some(map)
+}
+
 /// Validates a single `files.history` response page against the contract:
 /// `events` array within `limit`, canonical `scanned_through >= after_seq`,
-/// strictly ascending event sequences `> after_seq` with valid `(seq, id)` and
-/// `ops` arrays, `scanned_through >= last_event.seq`, and `scanned_through ==
+/// strictly ascending event sequences `> after_seq` with valid `(seq, id)`,
+/// non-empty validated `ops` arrays (matching `expected_entity` and `op_count`
+/// when present), `scanned_through >= last_event.seq`, and `scanned_through ==
 /// last_event.seq` when full (`events.len() == limit`).
-fn validate_history_page(
-    page: &Map<String, Value>,
+fn validate_history_page<'a>(
+    page: &'a Map<String, Value>,
     after_seq: u128,
     limit: usize,
-) -> Option<(&[Value], u128)> {
+    expected_entity: Option<&str>,
+) -> Option<(&'a [Value], u128)> {
     let events = page.get("events")?.as_array()?;
     if events.len() > limit {
         return None;
@@ -150,7 +243,37 @@ fn validate_history_page(
         if seq <= prev_seq {
             return None;
         }
-        item.get("ops")?.as_array()?;
+        let ops = item.get("ops")?.as_array()?;
+        if ops.is_empty() {
+            return None;
+        }
+        if let Some(op_count_val) = item.get("event").and_then(|e| e.get("op_count")) {
+            if !op_count_val.is_null() {
+                let op_count = op_count_val
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())?;
+                if op_count == 0 {
+                    return None;
+                }
+                if expected_entity.is_none() {
+                    if ops.len() != op_count {
+                        return None;
+                    }
+                } else if ops.len() > op_count {
+                    return None;
+                }
+            }
+        }
+        let mut saw_entry = false;
+        for op in ops {
+            let map = validate_history_op(op, expected_entity)?;
+            if map.get("entity_type").and_then(Value::as_str) == Some("entry") {
+                saw_entry = true;
+            }
+        }
+        if expected_entity.is_some() && !saw_entry {
+            return None;
+        }
         prev_seq = seq;
     }
     if scanned_seq < prev_seq {
@@ -1170,7 +1293,7 @@ impl Lesser {
                     break;
                 }
                 let Some((events, _scanned_seq)) =
-                    validate_history_page(page, after_seq, HISTORY_LIMIT)
+                    validate_history_page(page, after_seq, HISTORY_LIMIT, Some(entity_id))
                 else {
                     replay.mark_incomplete();
                     return (replay, None);
@@ -1178,9 +1301,28 @@ impl Lesser {
 
                 let mut start_idx = 0;
                 if let Some(anchor) = expected_anchor.take() {
-                    if events.first().and_then(event_anchor).as_ref() != Some(&anchor) {
+                    let Some(first) = events.first() else {
+                        restarted = true;
+                        break;
+                    };
+                    if event_anchor(first).as_ref() != Some(&anchor) {
                         // Continuity could not be proved (server restored to an earlier
                         // head or diverged at `anchor.0`): rebuild cleanly from `"0"`.
+                        restarted = true;
+                        break;
+                    }
+                    let anchor_ops: Vec<&Map<String, Value>> = first
+                        .get("ops")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_object)
+                        .filter(|map| {
+                            map.get("entity_type").and_then(Value::as_str) != Some("review")
+                                && map.get("entity_id").and_then(Value::as_str) == Some(entity_id)
+                        })
+                        .collect();
+                    if !replay.matches_event(&anchor, &anchor_ops) {
                         restarted = true;
                         break;
                     }
@@ -1188,26 +1330,24 @@ impl Lesser {
                 }
 
                 for item in &events[start_idx..] {
-                    let mut matched = false;
-                    for op in item
+                    let Some(anchor) = event_anchor(item) else {
+                        replay.mark_incomplete();
+                        return (replay, None);
+                    };
+                    let entity_ops: Vec<&Map<String, Value>> = item
                         .get("ops")
                         .and_then(Value::as_array)
                         .into_iter()
                         .flatten()
-                    {
-                        let Some(map) = op.as_object() else {
-                            continue;
-                        };
-                        if map.get("entity_type").and_then(Value::as_str) == Some("review") {
-                            continue;
-                        }
-                        if map.get("entity_id").and_then(Value::as_str) == Some(entity_id) {
-                            replay.add_op(map);
-                            matched = true;
-                        }
-                    }
-                    if matched {
-                        last_event = event_anchor(item);
+                        .filter_map(Value::as_object)
+                        .filter(|map| {
+                            map.get("entity_type").and_then(Value::as_str) != Some("review")
+                                && map.get("entity_id").and_then(Value::as_str) == Some(entity_id)
+                        })
+                        .collect();
+                    if !entity_ops.is_empty() {
+                        replay.record_event(anchor.clone(), &entity_ops);
+                        last_event = Some(anchor);
                     }
                 }
                 if events.len() < HISTORY_LIMIT {
@@ -1305,7 +1445,8 @@ impl Lesser {
         let valid_complete_events = if rows.len() == 1 && after_is_zero && !has_narrow_filter {
             limit
                 .and_then(|lim| {
-                    validate_history_page(&rows[0], 0, lim).filter(|(events, _)| events.len() < lim)
+                    validate_history_page(&rows[0], 0, lim, single_entity)
+                        .filter(|(events, _)| events.len() < lim)
                 })
                 .map(|(events, _)| events)
         } else {
@@ -1316,9 +1457,12 @@ impl Lesser {
         let mut histories: HashMap<String, Arc<EntryHistory>> = HashMap::new();
         if let (Some(first_events), None) = (valid_complete_events, single_entity) {
             let mut replays: HashMap<String, HistoryReplay> = HashMap::new();
-            let mut anchors: HashMap<String, Option<(u128, String)>> = HashMap::new();
+            let mut anchors: HashMap<String, (u128, String)> = HashMap::new();
             for item in first_events {
-                let item_anchor = event_anchor(item);
+                let Some(item_anchor) = event_anchor(item) else {
+                    continue;
+                };
+                let mut per_entity: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
                 for op in item
                     .get("ops")
                     .and_then(Value::as_array)
@@ -1335,14 +1479,20 @@ impl Lesser {
                         continue;
                     };
                     if observed.contains(eid) {
-                        replays.entry(eid.to_owned()).or_default().add_op(map);
-                        anchors.insert(eid.to_owned(), item_anchor.clone());
+                        per_entity.entry(eid.to_owned()).or_default().push(map);
                     }
+                }
+                for (eid, entity_ops) in per_entity {
+                    replays
+                        .entry(eid.clone())
+                        .or_default()
+                        .record_event(item_anchor.clone(), &entity_ops);
+                    anchors.insert(eid, item_anchor.clone());
                 }
             }
             for (eid, replay) in replays {
                 let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(&eid)));
-                if let Some(Some(last_event)) = anchors.remove(&eid) {
+                if let Some(last_event) = anchors.remove(&eid) {
                     self.cache_history(&eid, CachedHistory { replay, last_event });
                 }
                 histories.insert(eid, snap);
@@ -1356,25 +1506,24 @@ impl Lesser {
                     let mut replay = HistoryReplay::default();
                     let mut last_event = None;
                     for item in first_events {
-                        let mut matched = false;
-                        for op in item
+                        let Some(item_anchor) = event_anchor(item) else {
+                            continue;
+                        };
+                        let entity_ops: Vec<&Map<String, Value>> = item
                             .get("ops")
                             .and_then(Value::as_array)
                             .into_iter()
                             .flatten()
-                        {
-                            if let Some(map) = op.as_object() {
-                                if map.get("entity_type").and_then(Value::as_str) != Some("review")
+                            .filter_map(Value::as_object)
+                            .filter(|map| {
+                                map.get("entity_type").and_then(Value::as_str) != Some("review")
                                     && map.get("entity_id").and_then(Value::as_str)
                                         == Some(eid.as_str())
-                                {
-                                    replay.add_op(map);
-                                    matched = true;
-                                }
-                            }
-                        }
-                        if matched {
-                            last_event = event_anchor(item);
+                            })
+                            .collect();
+                        if !entity_ops.is_empty() {
+                            replay.record_event(item_anchor.clone(), &entity_ops);
+                            last_event = Some(item_anchor);
                         }
                     }
                     let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(eid)));
@@ -1392,13 +1541,58 @@ impl Lesser {
                     .get(&(self.server.clone(), self.domain.clone(), eid.clone()))
                     .cloned();
                 let (replay, last_event) = self.fetch_entry_history(eid, cached);
-                let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(eid)));
-                if let (Some(last_event), false) = (last_event, replay.is_incomplete()) {
+                // Verify that every event touching `eid` in the caller's `rows`
+                // belongs to the exact same timeline (identical `(seq, id)` and
+                // ops) as the live `replay`; otherwise the server restored or
+                // diverged between the caller's response and our replay, so we
+                // must withhold `eid`'s ops from this stale response.
+                let mut rows_consistent = !replay.is_incomplete();
+                if rows_consistent {
+                    'check_rows: for row in &rows {
+                        for item in row
+                            .get("events")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                        {
+                            let row_ops: Vec<&Map<String, Value>> = item
+                                .get("ops")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_object)
+                                .filter(|map| {
+                                    map.get("entity_type").and_then(Value::as_str) != Some("review")
+                                        && map.get("entity_id").and_then(Value::as_str)
+                                            == Some(eid.as_str())
+                                })
+                                .collect();
+                            if row_ops.is_empty() {
+                                continue;
+                            }
+                            let Some(item_anchor) = event_anchor(item) else {
+                                rows_consistent = false;
+                                break 'check_rows;
+                            };
+                            if !replay.matches_event(&item_anchor, &row_ops) {
+                                rows_consistent = false;
+                                break 'check_rows;
+                            }
+                        }
+                    }
+                }
+                let mut snap = replay.snapshot(hidden.entry_meta.get(eid));
+                if !rows_consistent {
+                    snap.incomplete = true;
+                }
+                if let (Some(last_event), false, true) =
+                    (last_event, replay.is_incomplete(), rows_consistent)
+                {
                     self.cache_history(eid, CachedHistory { replay, last_event });
                 } else {
                     self.evict_history(eid);
                 }
-                histories.insert(eid.clone(), snap);
+                histories.insert(eid.clone(), Arc::new(snap));
             }
         }
 

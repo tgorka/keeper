@@ -2,12 +2,13 @@
 //! for what does not come from the replica's rows, the server's answers and what
 //! an operation is asked and answers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use keeper_graph_protocol::is_ulid;
 use keeper_graph_protocol::private::{is_private, judge, Judged};
 use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::hidden::{EntryMeta, Hidden, Roles};
 use crate::judged::Judgements;
@@ -370,12 +371,86 @@ pub(crate) struct EntryHistory {
     pub(crate) incomplete: bool,
 }
 
+/// Deterministic canonical JSON encoder (object keys sorted lexicographically)
+/// used to fingerprint an entry's ops per event independently of feature flags.
+fn write_canonical_json(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(num) => out.extend_from_slice(num.to_string().as_bytes()),
+        Value::String(text) => {
+            if let Ok(encoded) = serde_json::to_vec(text) {
+                out.extend_from_slice(&encoded);
+            }
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            out.push(b'{');
+            for (idx, (key, val)) in sorted.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(encoded) = serde_json::to_vec(key) {
+                    out.extend_from_slice(&encoded);
+                }
+                out.push(b':');
+                write_canonical_json(val, out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// SHA-256 fingerprint of an entry's ordered non-review ops within one event.
+pub(crate) fn ops_digest(ops: &[&Map<String, Value>]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let mut buf = Vec::new();
+    hasher.update(b"[");
+    for (idx, op) in ops.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b",");
+        }
+        buf.clear();
+        let sorted: BTreeMap<&str, &Value> = op.iter().map(|(k, v)| (k.as_str(), v)).collect();
+        buf.push(b'{');
+        for (k_idx, (key, val)) in sorted.into_iter().enumerate() {
+            if k_idx > 0 {
+                buf.push(b',');
+            }
+            if let Ok(encoded) = serde_json::to_vec(key) {
+                buf.extend_from_slice(&encoded);
+            }
+            buf.push(b':');
+            write_canonical_json(val, &mut buf);
+        }
+        buf.push(b'}');
+        hasher.update(&buf);
+    }
+    hasher.update(b"]");
+    hasher.finalize().into()
+}
+
 /// Chronological replayer that builds an [`EntryHistory`] from `files.history`
-/// ops without tainting unrelated revisions of the same entry.
+/// ops without tainting unrelated revisions of the same entry, and records the
+/// exact `(seq, event_id) -> ops_digest` map so caller responses from a
+/// pre-restore or divergent timeline cannot be filtered against a rebuilt
+/// replay that omits them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryReplay {
     current_name: Option<String>,
     current_content: Option<String>,
+    event_digests: HashMap<(u128, String), [u8; 32]>,
     history: EntryHistory,
 }
 
@@ -472,6 +547,21 @@ impl HistoryReplay {
         }
     }
 
+    pub(crate) fn record_event(&mut self, anchor: (u128, String), ops: &[&Map<String, Value>]) {
+        for op in ops {
+            self.add_op(op);
+        }
+        self.event_digests.insert(anchor, ops_digest(ops));
+    }
+
+    pub(crate) fn matches_event(
+        &self,
+        anchor: &(u128, String),
+        ops: &[&Map<String, Value>],
+    ) -> bool {
+        self.event_digests.get(anchor) == Some(&ops_digest(ops))
+    }
+
     pub(crate) fn mark_incomplete(&mut self) {
         self.history.incomplete = true;
     }
@@ -522,14 +612,17 @@ pub(crate) fn filter_files_history(
         if hidden.contents.contains(cid) {
             return true;
         }
-        if let Some((roles, hist_size)) = histories
-            .get(entity_id)
-            .and_then(|hist| hist.content_roles.get(cid))
-        {
-            if roles.is_none() {
-                return judged.is_all_private(cid);
+        if let Some(hist) = histories.get(entity_id) {
+            if hist.incomplete {
+                return true;
             }
-            return judged.open_for_roles(*roles, cid, size.or(*hist_size)) != Some(true);
+            if let Some((roles, hist_size)) = hist.content_roles.get(cid) {
+                if roles.is_none() {
+                    return judged.is_all_private(cid);
+                }
+                return judged.open_for_roles(*roles, cid, size.or(*hist_size)) != Some(true);
+            }
+            return true;
         }
         if let Some(meta) = hidden.entry_meta.get(entity_id).filter(|m| m.file) {
             let roles = Roles::of_name(&meta.name);
@@ -644,7 +737,7 @@ pub(crate) fn filter_files_history(
             }
             kept_ops.push(Value::Object(op));
         }
-        if had > 0 && kept_ops.is_empty() {
+        if kept_ops.is_empty() {
             continue;
         }
         if kept_ops.len() < had {
