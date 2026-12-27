@@ -4440,3 +4440,102 @@ fn private_edge_holds_and_looking_fail_closed_behind_door() {
         "formerly public .md tagged private on disk must not be counted in looking: {limited_looking}"
     );
 }
+
+#[test]
+fn non_taggable_symlink_fails_closed_in_card_stats_and_holds() {
+    use std::collections::HashMap;
+
+    struct MapTexts(HashMap<String, Vec<u8>>);
+    impl keeper_private::Texts for MapTexts {
+        fn here(&self, _: keeper_private::At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            self.0.get(content).cloned()
+        }
+        fn fetch(
+            &self,
+            _: keeper_private::At<'_>,
+            content: &str,
+            _: u64,
+            _: u64,
+        ) -> Option<Vec<u8>> {
+            self.0.get(content).cloned()
+        }
+    }
+
+    let mut h = Here::pinned(false);
+    let good_bytes = b"\x89PNG\r\n\x1a\ngood-image-bytes".to_vec();
+    let photo_bytes = b"\x89PNG\r\n\x1a\nphoto-image-bytes".to_vec();
+    let pin_only_bytes = b"\x89PNG\r\n\x1a\npin-only-image".to_vec();
+
+    let good_id = h.world.file("good.png", &good_bytes);
+    let photo_id = h.world.file("photo.png", &photo_bytes);
+    let pin_only_id = h.world.file("pin-only.png", &pin_only_bytes);
+    h.passes(2);
+
+    // Pin all three explicitly so `pins` table holds each non-taggable entry.
+    for id in [&good_id, &photo_id, &pin_only_id] {
+        h.sql(&format!(
+            "INSERT OR REPLACE INTO pins (server, domain, entry_id, drive, at_ms) \
+             VALUES ('http://stand-in', '{DOMAIN}', '{id}', '{DRIVE}', 1000)"
+        ));
+    }
+
+    // Modify both `good.png` and `photo.png` before a simulated stop so post-stop look holds both
+    // as `Differs`.
+    fs::write(h.path("good.png"), b"\x89PNG\r\n\x1a\ngood-modified").unwrap();
+    fs::write(h.path("photo.png"), b"\x89PNG\r\n\x1a\nphoto-modified").unwrap();
+    h.stop();
+    h.passes(4);
+
+    // Remove `pin-only.png` from `materialized` after passes finish so it exercises the
+    // non-materialized present-pin branch in `visible_drive_card_stats`.
+    h.sql(&format!(
+        "DELETE FROM materialized WHERE entry_id = '{pin_only_id}'"
+    ));
+
+    // Replace non-taggable `photo.png` and `pin-only.png` with symlinks on Unix (or remove on
+    // non-Unix).
+    #[cfg(unix)]
+    {
+        fs::remove_file(h.path("photo.png")).unwrap();
+        std::os::unix::fs::symlink(h.path("good.png"), h.path("photo.png")).unwrap();
+        fs::remove_file(h.path("pin-only.png")).unwrap();
+        std::os::unix::fs::symlink(h.path("good.png"), h.path("pin-only.png")).unwrap();
+    }
+    #[cfg(not(unix))]
+    {
+        fs::remove_file(h.path("photo.png")).unwrap();
+        fs::remove_file(h.path("pin-only.png")).unwrap();
+    }
+
+    let door = keeper_private::Door::new(None, Arc::new(MapTexts(HashMap::new())));
+    let limited = h.opened().without_passes().behind(&door);
+
+    let card = limited.drive_card(DRIVE).expect("drive_card");
+    assert_eq!(
+        card.materialized, 1,
+        "symlinked non-taggable photo.png must be excluded from materialized count: {card:?}"
+    );
+    assert_eq!(
+        card.materialized_bytes,
+        good_bytes.len() as u64,
+        "symlinked non-taggable photo.png must be excluded from materialized_bytes: {card:?}"
+    );
+    assert_eq!(
+        card.pinned, 1,
+        "symlinked non-taggable pins must be excluded from pinned count: {card:?}"
+    );
+
+    let held = card.held.expect("held");
+    assert_eq!(
+        held.to_check, 1,
+        "symlinked non-taggable photo.png must be excluded from to_check: {held:?}"
+    );
+    let shown: Vec<&str> = held.lines.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(shown, vec!["good.png"], "unexpected held lines: {held:?}");
+
+    let res = limited.choose_held(DRIVE, Some("photo.png"), HeldChoice::Theirs, None);
+    assert!(
+        matches!(res, Err(crate::FilesError::Private)),
+        "named choose_held on symlinked non-taggable photo.png must refuse with Private, got {res:?}"
+    );
+}

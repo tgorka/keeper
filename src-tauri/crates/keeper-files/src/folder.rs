@@ -760,6 +760,30 @@ impl DirHandle {
         Ok(())
     }
 
+    /// Open regular file `name` here once without following symbolic links,
+    /// returning the open handle together with `(dev, FileSample)` read from
+    /// `fstat` on that exact descriptor.
+    pub(crate) fn open_regular_no_follow(
+        &self,
+        name: &OsStr,
+    ) -> io::Result<(std::fs::File, u64, FileSample)> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        use rustix::fs::{openat, Mode, OFlags};
+        let fd = openat(
+            &self.fd,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let file = std::fs::File::from(fd);
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+        }
+        Ok((file, meta.dev(), FileSample::from_metadata(&meta)))
+    }
+
     /// The regular file `name` here, at most `limit` bytes of it, never
     /// read through a link.
     pub(crate) fn read_small(&self, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
@@ -1147,18 +1171,22 @@ impl DirHandle {
         file.sync_all()
     }
 
+    /// Open regular file `name` here once without following symbolic links or
+    /// reparse points, returning the open handle together with `(dev, FileSample)`
+    /// queried on that exact handle.
+    pub(crate) fn open_regular_no_follow(
+        &self,
+        name: &OsStr,
+    ) -> io::Result<(std::fs::File, u64, FileSample)> {
+        open_path_no_follow(&self.path.join(name))
+    }
+
     /// The regular file `name` here, at most `limit` bytes of it, never
     /// read through a link.
     pub(crate) fn read_small(&self, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
-        use std::io::Read as _;
-        let path = self.path.join(name);
-        if !std::fs::symlink_metadata(&path)?.is_file() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
-        }
+        let (file, _, _) = self.open_regular_no_follow(name)?;
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(limit)
-            .read_to_end(&mut bytes)?;
+        file.take(limit).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -1188,6 +1216,76 @@ fn changed_ns(meta: &std::fs::Metadata) -> i128 {
         .map_or(0, |since| {
             i128::try_from(since.as_nanos()).unwrap_or(i128::MAX)
         })
+}
+
+/// Open a regular file at `path` once without following a final symbolic link
+/// or reparse point, returning the open handle together with `(dev, FileSample)`
+/// inspected on that exact handle.
+#[cfg(unix)]
+pub(crate) fn open_path_no_follow(path: &Path) -> io::Result<(std::fs::File, u64, FileSample)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    use rustix::fs::{open, Mode, OFlags};
+
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    Ok((file, meta.dev(), FileSample::from_metadata(&meta)))
+}
+
+#[cfg(windows)]
+pub(crate) fn open_path_no_follow(path: &Path) -> io::Result<(std::fs::File, u64, FileSample)> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 || !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    let dev = crate::local::held::dev_of_metadata(path, &meta);
+    Ok((file, dev, FileSample::from_metadata(&meta)))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn open_path_no_follow(path: &Path) -> io::Result<(std::fs::File, u64, FileSample)> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a file"));
+    }
+    let dev = crate::local::held::dev_of_metadata(path, &meta);
+    Ok((file, dev, FileSample::from_metadata(&meta)))
+}
+
+/// Read at most `limit` bytes from an already-open regular file handle,
+/// returning an error if the file grows beyond `limit`.
+pub(crate) fn read_bounded(file: std::fs::File, limit: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 impl DirHandle {

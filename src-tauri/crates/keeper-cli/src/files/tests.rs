@@ -4353,3 +4353,290 @@ fn cli_check_and_release_mode_filter_card_stats_flushed_and_round() {
         "visible pin failure z-vis-1.md should remain in Check round: {chk}"
     );
 }
+
+#[test]
+fn cli_check_and_release_mode_sanitize_restricted_flush_and_round_errors() {
+    use sha2::{Digest as _, Sha256};
+
+    let state = TempDir::new().expect("state");
+    let folder = TempDir::new().expect("folder");
+    let token_file = state.path().join("tok");
+    fs::write(&token_file, "test-token\n").expect("write token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+
+    let server_url = "http://127.0.0.1:1";
+    // Trailing space in queued `planned_name` makes `conflict_copy_name`'s `admit_name` fail,
+    // deterministically triggering `FilesError::Storage("no free conflict name for secret-diary.md ")`
+    // during offline flush when a `conflict` receipt is already recorded in `files_receipts`.
+    let client_id = "a.c";
+    let args = Args {
+        state: state.path().to_path_buf(),
+        url: server_url.to_owned(),
+        database: DOMAIN.to_owned(),
+        actor: "a".to_owned(),
+        client: client_id.to_owned(),
+        opening: Opening::with_file(token_file, Duration::from_millis(50)),
+    };
+    let layout = Layout::under(&args.state);
+
+    seed_replica(state.path(), DOMAIN, client_id);
+    let drive_root = "01J0000000000000000000R00T";
+    let drive_key = format!("{DOMAIN}/main");
+    let secret_id = "01J00000000000000000SECRET";
+    let broken_priv_id = "01J00000000000000000BROKEN";
+    let missing_parent_id = "01J00000000000000000NOPRNT";
+    let req_id = "01J0000000000000000000REQ1";
+    let secret_bytes = b"---\ntags: [private]\n---\nmy secret diary\n";
+    let secret_cid = format!("sha256:{:x}", Sha256::digest(secret_bytes));
+
+    {
+        let conn = rusqlite::Connection::open(state.path().join(format!("{DOMAIN}.sqlite")))
+            .expect("open replica sqlite");
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?1, '1', '01J000000000000000000000E1', 'sha256:0', ?2, 'a', ?3, 1)",
+            rusqlite::params![
+                DOMAIN,
+                json!([{"name": "main", "root_id": drive_root}]).to_string(),
+                client_id,
+            ],
+        )
+        .expect("seed files_head");
+        conn.execute(
+            "INSERT INTO files_entries
+             (id, domain, drive_key, parent_id, name, name_fold, kind, content_id, size, media_type, mtime_ms, mode, revision, lifecycle, created_event_id, updated_event_id, updated_seq, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?2, ?3, ?1, 'main', 'main', 'dir', NULL, NULL, NULL, NULL, 'normal', '1', 'live', '01J000000000000000000000E1', '01J000000000000000000000E1', '1', 'a', ?4, 1)",
+            rusqlite::params![drive_root, DOMAIN, drive_key, client_id],
+        )
+        .expect("seed root");
+        conn.execute(
+            "INSERT INTO files_entries
+             (id, domain, drive_key, parent_id, name, name_fold, kind, content_id, size, media_type, mtime_ms, mode, revision, lifecycle, created_event_id, updated_event_id, updated_seq, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?2, ?3, ?4, 'secret-diary.md', 'secret-diary.md', 'file', ?5, ?6, 'text/markdown', 1000, 'normal', '2', 'live', '01J000000000000000000000E1', '01J000000000000000000000E1', '1', 'a', ?7, 1)",
+            rusqlite::params![
+                secret_id,
+                DOMAIN,
+                drive_key,
+                drive_root,
+                secret_cid,
+                secret_bytes.len() as i64,
+                client_id,
+            ],
+        )
+        .expect("seed secret");
+        // Seed a hidden pinned entry with a broken parent_id so `on_round()` -> `sync_pins()` ->
+        // `path_of()` fails with a `Row` error naming `broken_priv_id` / `missing_parent_id`.
+        conn.execute(
+            "INSERT INTO files_entries
+             (id, domain, drive_key, parent_id, name, name_fold, kind, content_id, size, media_type, mtime_ms, mode, revision, lifecycle, created_event_id, updated_event_id, updated_seq, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?2, ?3, ?4, 'broken-secret.md', 'broken-secret.md', 'file', ?5, ?6, 'text/markdown', 1000, 'normal', '1', 'live', '01J000000000000000000000E1', '01J000000000000000000000E1', '1', 'a', ?7, 1)",
+            rusqlite::params![
+                broken_priv_id,
+                DOMAIN,
+                drive_key,
+                missing_parent_id,
+                secret_cid,
+                secret_bytes.len() as i64,
+                client_id,
+            ],
+        )
+        .expect("seed broken secret");
+        let scope = keeper_files::client_scope("a", client_id);
+        let receipt_id = format!("files.put/{req_id}/{scope}");
+        conn.execute(
+            "INSERT INTO files_receipts
+             (id, client_scope, descriptor, request_id, request_digest, outcome, reason, event_id, seq, detail, recorded_at_ms, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?2, 'files.put', ?3, 'sha256:0', 'conflict', 'files.conflict', NULL, NULL, '{}', 1000, 'a', ?4, 1)",
+            rusqlite::params![receipt_id, scope, req_id, client_id],
+        )
+        .expect("seed conflict receipt");
+    }
+
+    let cache = keeper_files::cache::Cache::open(&layout.cache_dir).expect("cache");
+    fs::write(cache.path(&secret_cid).expect("cache path"), secret_bytes).expect("stage cache");
+
+    let bound = super::run(
+        &args,
+        &Command::Folder {
+            drive: "main".to_owned(),
+            folder: folder.path().to_path_buf(),
+        },
+    );
+    assert_eq!(bound["ok"], json!(true), "{bound}");
+
+    // Seed pin for `broken_priv_id` so `on_round()` hits `path_of()` error naming hidden IDs.
+    {
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("open files.sqlite");
+        conn.execute(
+            "INSERT OR REPLACE INTO pins (server, domain, entry_id, drive, at_ms)
+             VALUES (?1, ?2, ?3, 'main', 1000)",
+            rusqlite::params![server_url, DOMAIN, broken_priv_id],
+        )
+        .expect("seed broken pin");
+    }
+
+    // Write queued put with `body: null` matching the pre-seeded conflict receipt.
+    let queue_json = json!([
+        {
+            "request_id": req_id,
+            "drive": "main",
+            "op": {
+                "op": "replace",
+                "entry_id": secret_id,
+                "expected_revision": "1",
+                "parent_id": drive_root,
+                "name": "secret-diary.md "
+            },
+            "content_id": secret_cid,
+            "size": secret_bytes.len(),
+            "mtime_ms": 1000,
+            "body": null,
+            "domain": DOMAIN,
+            "membership": 0
+        }
+    ]);
+    fs::write(&layout.queue_file, queue_json.to_string()).expect("write queue");
+
+    let chk = super::run(
+        &args,
+        &Command::Check {
+            drive: "main".to_owned(),
+            path: None,
+            choose: None,
+        },
+    );
+    assert_eq!(chk["ok"], json!(true), "{chk}");
+    assert_eq!(
+        chk["round_error"]["code"],
+        json!("row"),
+        "Check should report sanitized row round_error: {chk}"
+    );
+    let chk_text = chk.to_string();
+    for forbidden in [
+        "secret-diary",
+        "broken-secret.md",
+        secret_id,
+        broken_priv_id,
+        missing_parent_id,
+        req_id,
+    ] {
+        assert!(
+            !chk_text.contains(forbidden),
+            "Check round_error leaked {forbidden}: {chk}"
+        );
+    }
+
+    // Also prove Check --choose's second `on_round()` error (returned directly from `answer_with`)
+    // never leaks hidden entry IDs.
+    let choose_err = super::run(
+        &args,
+        &Command::Check {
+            drive: "main".to_owned(),
+            path: None,
+            choose: Some(CheckArg::Theirs),
+        },
+    );
+    assert_eq!(choose_err["ok"], json!(false), "{choose_err}");
+    assert_eq!(choose_err["code"], json!("row"), "{choose_err}");
+    let choose_err_text = choose_err.to_string();
+    for forbidden in [broken_priv_id, missing_parent_id, "broken-secret.md"] {
+        assert!(
+            !choose_err_text.contains(forbidden),
+            "Check --choose second on_round() error leaked {forbidden}: {choose_err}"
+        );
+    }
+
+    // Also prove CLI `flush_error` (via live FilesServer + `run_opened`) sanitizes `put.rs:2103`
+    // `Storage("no free conflict name for secret-diary\0.md")` on ReleaseMode and Check.
+    let state2 = TempDir::new().expect("state2");
+    let server2 = FilesServer::new(DOMAIN);
+    server2.set_objects(|_| true);
+    let root2 = server2.create_drive("owner", "main");
+    let sec_v1 = b"---\ntags: [private]\n---\ncli diary v1\n";
+    let sec_v2 = b"---\ntags: [private]\n---\ncli diary v2\n";
+    let sec_v1_cid = format!("sha256:{:x}", Sha256::digest(sec_v1));
+    let sec_v2_cid = format!("sha256:{:x}", Sha256::digest(sec_v2));
+    let sec_id2 = server2.create_file(
+        "owner",
+        &root2,
+        "secret-diary.md",
+        &sec_v1_cid,
+        sec_v1.len() as u64,
+    );
+    let replica2 = FilesReplica::new(Arc::clone(&server2), "a", "a.c", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "a", "a.c") {
+        replica2.subscribe(unit).expect("subscribe");
+    }
+    replica2.pull();
+    let layout2 = Layout::under(state2.path());
+    let source2 = replica2.source(DOMAIN);
+    let files2 = super::files_over(SERVER_URL, &source2, None, &layout2, state2.path(), None)
+        .expect("files2");
+    files2.subscribe_drives().expect("drives");
+    replica2.pull();
+    files2.stage_bytes(sec_v1).expect("stage v1");
+    files2.stage_bytes(sec_v2).expect("stage v2");
+    server2.replace_file("owner", &sec_id2, &sec_v2_cid, sec_v2.len() as u64);
+    replica2.pull();
+
+    let flush_req_id = "01J00000000000000000000CF2";
+    let queue2 = json!([
+        {
+            "request_id": flush_req_id,
+            "drive": "main",
+            "op": {
+                "op": "replace",
+                "entry_id": sec_id2,
+                "expected_revision": "1",
+                "parent_id": root2,
+                "name": "secret-diary\u{0000}.md"
+            },
+            "content_id": sec_v1_cid,
+            "size": sec_v1.len(),
+            "mtime_ms": 1000,
+            "body": null,
+            "written": true,
+            "domain": DOMAIN,
+            "membership": 0
+        }
+    ]);
+    fs::write(&layout2.queue_file, queue2.to_string()).expect("write queue2");
+    let args2 = Args {
+        state: state2.path().to_path_buf(),
+        url: SERVER_URL.to_owned(),
+        database: DOMAIN.to_owned(),
+        actor: "a".to_owned(),
+        client: "a.c".to_owned(),
+        opening: Opening::with_file(state2.path().join("tok"), Duration::from_millis(50)),
+    };
+    let rm2 = super::run_opened(
+        &args2,
+        SERVER_URL,
+        &source2,
+        None,
+        &files2,
+        &Command::ReleaseMode {
+            drive: "main".to_owned(),
+            mode: None,
+            slot: None,
+            ttl_ms: None,
+        },
+    )
+    .expect("run_opened ReleaseMode");
+    assert_eq!(
+        rm2["flush_error"]["code"],
+        json!("storage"),
+        "CLI ReleaseMode must report sanitized storage flush_error: {rm2}"
+    );
+    let rm2_text = rm2.to_string();
+    for forbidden in ["secret-diary", sec_id2.as_str(), flush_req_id] {
+        assert!(
+            !rm2_text.contains(forbidden),
+            "CLI ReleaseMode flush_error leaked {forbidden}: {rm2}"
+        );
+    }
+}

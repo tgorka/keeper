@@ -3146,9 +3146,7 @@ impl Files {
                 continue;
             }
             let size = row.size_bytes.unwrap_or(0);
-            if keeper_private::can_hold_a_tag(&entry.name)
-                && !self.local_disk_is_open(drive, &path, size)?
-            {
+            if !self.local_disk_is_open(drive, &path, size)? {
                 continue;
             }
             mat_count = mat_count.saturating_add(1);
@@ -3180,10 +3178,7 @@ impl Files {
             {
                 continue;
             }
-            if entry.kind == Kind::File
-                && keeper_private::can_hold_a_tag(&entry.name)
-                && !self.local_disk_if_present_is_open(drive, &path)?
-            {
+            if entry.kind == Kind::File && !self.local_disk_if_present_is_open(drive, &path)? {
                 continue;
             }
             pin_count = pin_count.saturating_add(1);

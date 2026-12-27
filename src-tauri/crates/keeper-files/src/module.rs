@@ -529,6 +529,54 @@ pub fn failure_answer(error: &FilesError) -> Value {
     answer
 }
 
+/// Sanitized error document for maintenance operations (`flush`, `on_round`)
+/// that run on the unfiltered store when answering a restricted view.
+/// Preserves [`FilesError::Private`] verbatim and replaces all other error
+/// messages and details with generic non-identifying text carrying only the
+/// stable error code.
+#[must_use]
+pub fn restricted_maintenance_failure(error: &FilesError) -> Value {
+    if matches!(error, FilesError::Private) {
+        return failure_answer(error);
+    }
+    let code = code_of(error);
+    let sentence = match error {
+        FilesError::Offline(_) => "offline",
+        FilesError::Unanswered(_) => "sent; no receipt yet",
+        FilesError::Storage(_) => "local storage operation failed",
+        FilesError::Row(_) => "replica row could not be read",
+        FilesError::Marked(_) => "file mark prevented update",
+        FilesError::Local(keeper_files_api::local::LocalRefusal::Looking { .. }) => {
+            "the drive is still being checked after a stop"
+        }
+        FilesError::Local(keeper_files_api::local::LocalRefusal::NoFolder { .. }) => {
+            "no folder is bound for the drive"
+        }
+        FilesError::Local(keeper_files_api::local::LocalRefusal::Left { .. }) => {
+            keeper_files_api::local::LEFT_SENTENCE
+        }
+        FilesError::Local(_) => "local files operation refused",
+        FilesError::Declined(_) => "release declined by drive mode",
+        _ => "files operation failed",
+    };
+    json!({"ok": false, "code": code, "error": sentence})
+}
+
+/// Sanitized error document for a restricted-view command failure.
+/// Preserves [`FilesError::Private`] verbatim, strips raw `Storage`, `Row`,
+/// and `Marked` error strings that may embed local paths or entry identifiers,
+/// and leaves structured command refusals intact for caller filtering.
+#[must_use]
+pub fn restricted_command_failure(error: &FilesError) -> Value {
+    match error {
+        FilesError::Private => failure_answer(error),
+        FilesError::Storage(_) | FilesError::Row(_) | FilesError::Marked(_) => {
+            restricted_maintenance_failure(error)
+        }
+        _ => failure_answer(error),
+    }
+}
+
 /// `error` as an operation's error: its reason is the code 116.4's verbs
 /// printed, its detail their sentence, and its data their structured
 /// `detail`, so the command line prints the same JSON (123.7).
@@ -1154,9 +1202,12 @@ fn call_read_flushing(
                     (told, None)
                 }
                 Err(e) => {
-                    let error = failure_answer(&e);
-                    let visible = !view.lesser || view.source.replica.lets_out(&error);
-                    (Vec::new(), visible.then_some(error))
+                    let error = if view.lesser {
+                        restricted_maintenance_failure(&e)
+                    } else {
+                        failure_answer(&e)
+                    };
+                    (Vec::new(), Some(error))
                 }
             }
         }
@@ -1164,9 +1215,12 @@ fn call_read_flushing(
             if !matches!(has_cleanups, Ok(false)) {
                 let _ = maintenance.flush();
             }
-            let error = failure_answer(&e);
-            let visible = !view.lesser || view.source.replica.lets_out(&error);
-            (Vec::new(), visible.then_some(error))
+            let error = if view.lesser {
+                restricted_maintenance_failure(&e)
+            } else {
+                failure_answer(&e)
+            };
+            (Vec::new(), Some(error))
         }
     };
     let at = json!(view.at());
@@ -6589,6 +6643,143 @@ mod tests {
         assert!(
             store2.row(&secret_id).expect("mat2").is_some(),
             "direct behind-wrapped flush must not drop hidden materialized row"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_flushing_behind_door_sanitizes_hidden_storage_error() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::Door as WireDoor;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+        use tempfile::TempDir;
+
+        use crate::Layout;
+
+        let domain = "alpha";
+        let server_url = "https://hq.example";
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("owner", "main");
+        let secret_bytes = b"---\ntags: [private]\n---\nprivate diary\n";
+        let secret_v2 = b"---\ntags: [private]\n---\nprivate diary v2\n";
+        let pub_bytes = b"visible body\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let secret_cid = cid(secret_bytes);
+        let secret_v2_cid = cid(secret_v2);
+        let pub_cid = cid(pub_bytes);
+
+        let secret_id = server.create_file(
+            "owner",
+            &root,
+            "secret-diary.md",
+            &secret_cid,
+            secret_bytes.len() as u64,
+        );
+        server.create_file("owner", &root, "pub.md", &pub_cid, pub_bytes.len() as u64);
+
+        // NUL in queued `planned_name` makes `conflict_copy_name`'s `admit_name` fail,
+        // deterministically triggering `FilesError::Storage("no free conflict name for secret-diary\0.md")`
+        // during `flush()` without needing 1,000 synthetic conflict entries.
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.dev", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.dev") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = TempDir::new().expect("state");
+        let layout = Layout::under(state.path());
+        let source = replica.source(domain);
+        {
+            let files = Files::new(server_url, source.clone(), None, &layout)
+                .expect("files")
+                .without_passes();
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+            files.stage_bytes(secret_bytes).expect("stage secret");
+            files.stage_bytes(secret_v2).expect("stage secret v2");
+            files.stage_bytes(pub_bytes).expect("stage pub");
+        }
+
+        // Advance `secret-diary.md` on the server to revision 2 so a queued Replace expecting
+        // revision 1 produces a real `Outcome::Conflict` receipt on flush.
+        server.replace_file("owner", &secret_id, &secret_v2_cid, secret_v2.len() as u64);
+        replica.pull();
+
+        let pending_req_id = "01J00000000000000000000CF1";
+        let queue_json = json!([
+            {
+                "request_id": pending_req_id,
+                "drive": "main",
+                "op": {
+                    "op": "replace",
+                    "entry_id": secret_id,
+                    "expected_revision": "1",
+                    "parent_id": root,
+                    "name": "secret-diary\u{0000}.md"
+                },
+                "content_id": secret_cid,
+                "size": secret_bytes.len(),
+                "mtime_ms": 1000,
+                "body": null,
+                "domain": domain,
+                "membership": 0
+            }
+        ]);
+        std::fs::write(&layout.queue_file, queue_json.to_string()).expect("write queue");
+
+        let open_source = source.clone();
+        let open_layout = layout.clone();
+        let open_files = move || {
+            Files::new(server_url, open_source.clone(), None, &open_layout)
+                .map(Files::without_passes)
+                .map_err(|e| e.to_string())
+        };
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files),
+        }]);
+        let door = module.door(Some(&state.path().join("private.db")));
+        let module = module.behind(door).flush_on_read();
+
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_runtime, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+
+        let reply = local
+            .relayed(
+                Relayed::Wire(WireDoor::Cli),
+                "files.ls",
+                json!({
+                    "target": {"server": server_url, "domain": domain},
+                    "drive": "main"
+                }),
+            )
+            .await
+            .expect("files.ls");
+        assert_eq!(
+            reply["flush_error"]["code"],
+            json!("storage"),
+            "flush should report sanitized storage error: {reply}"
+        );
+        let text = reply.to_string();
+        assert!(
+            !text.contains("secret-diary")
+                && !text.contains(&secret_id)
+                && !text.contains(pending_req_id),
+            "restricted module flush_error leaked hidden filename or id: {reply}"
         );
     }
 }

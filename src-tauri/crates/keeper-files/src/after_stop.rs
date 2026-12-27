@@ -1981,10 +1981,18 @@ impl Files {
         self.source.replica.lets_out(&Value::Object(place))
     }
 
-    /// Whether a held or materialized local file on disk is open under the
-    /// shared tag rule. Non-taggable filenames are open; taggable files are
-    /// read through the bound directory handle without following links and
-    /// judged fail-closed on any missing file, symlink, or read error.
+    /// Open the regular file at `path` below `bound` once without following
+    /// symbolic links along any component or at the leaf.
+    fn open_at(root: &DirHandle, path: &str) -> std::io::Result<(std::fs::File, u64, FileSample)> {
+        let (parents, leaf_name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = root.descend(parents.split('/').filter(|part| !part.is_empty()), false)?;
+        dir.open_regular_no_follow(OsStr::new(leaf_name))
+    }
+
+    /// Whether a held or materialized local file on disk is a readable regular
+    /// non-symlink file and, for taggable filenames, open under the shared tag
+    /// rule. Fails closed on any missing file, symlink, non-regular entry,
+    /// unreadable file, or tag refusal.
     pub(crate) fn local_disk_is_open(
         &self,
         drive: &str,
@@ -1992,11 +2000,9 @@ impl Files {
         size_hint: u64,
     ) -> Result<bool, FilesError> {
         let name = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
-        if !keeper_private::can_hold_a_tag(name) {
-            return Ok(true);
-        }
+        let taggable = keeper_private::can_hold_a_tag(name);
         let max_bytes = keeper_private::max_bytes_for(name);
-        if size_hint > max_bytes {
+        if taggable && size_hint > max_bytes {
             return Ok(false);
         }
         let Some(folder) = self.local.folder_binding(drive)?.folder else {
@@ -2005,69 +2011,60 @@ impl Files {
         let Ok(bound) = self.bound_folder(drive, &folder)? else {
             return Ok(false);
         };
-        let Ok(Some((dir, _, sample))) = sample_at(&bound.dir, path) else {
+        let Ok((file, _, sample)) = Self::open_at(&bound.dir, path) else {
             return Ok(false);
         };
+        if !taggable {
+            return Ok(true);
+        }
         if sample.size > max_bytes {
             return Ok(false);
         }
-        let Ok(bytes) = dir.read_small(leaf(path), max_bytes.saturating_add(1)) else {
+        let Ok(bytes) = crate::folder::read_bounded(file, max_bytes) else {
             return Ok(false);
         };
         Ok(keeper_private::judge_bytes(name, &bytes))
     }
 
-    /// Whether a file at `path` inside `drive`'s bound folder is open when
+    /// Whether a file at `path` inside `drive`'s bound folder is a readable
+    /// regular file (and open under the shared tag rule if taggable) when
     /// present on disk. Returns `Ok(true)` only when no entry exists at `path`
-    /// (caller must still check manifest visibility) or when the regular file
-    /// reads cleanly and passes [`keeper_private::judge_bytes`]; fails closed
-    /// on any symlink, non-regular entry, unbound folder, or read error.
+    /// (caller must still check manifest visibility) or when the single
+    /// no-follow open succeeds and passes any tag check; fails closed on any
+    /// symlink, non-regular entry, unbound folder, or read error.
     pub(crate) fn local_disk_if_present_is_open(
         &self,
         drive: &str,
         path: &str,
     ) -> Result<bool, FilesError> {
-        let name = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
-        if !keeper_private::can_hold_a_tag(name) {
-            return Ok(true);
-        }
         let Some(folder) = self.local.folder_binding(drive)?.folder else {
             return Ok(true);
         };
         let Ok(bound) = self.bound_folder(drive, &folder)? else {
             return Ok(false);
         };
-        let (parents, leaf_name) = path.rsplit_once('/').unwrap_or(("", path));
-        let dir = match bound
-            .dir
-            .descend(parents.split('/').filter(|part| !part.is_empty()), false)
-        {
-            Ok(dir) => dir,
+        let (file, _, sample) = match Self::open_at(&bound.dir, path) {
+            Ok(opened) => opened,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(_) => return Ok(false),
         };
-        let target_path = dir.path().join(leaf_name);
-        match std::fs::symlink_metadata(&target_path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
-            Err(_) => Ok(false),
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Ok(false),
-            Ok(meta) => {
-                let max_bytes = keeper_private::max_bytes_for(name);
-                if meta.len() > max_bytes {
-                    return Ok(false);
-                }
-                let Ok(bytes) = dir.read_small(OsStr::new(leaf_name), max_bytes.saturating_add(1))
-                else {
-                    return Ok(false);
-                };
-                Ok(keeper_private::judge_bytes(name, &bytes))
-            }
+        let name = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
+        if !keeper_private::can_hold_a_tag(name) {
+            return Ok(true);
         }
+        let max_bytes = keeper_private::max_bytes_for(name);
+        if sample.size > max_bytes {
+            return Ok(false);
+        }
+        let Ok(bytes) = crate::folder::read_bounded(file, max_bytes) else {
+            return Ok(false);
+        };
+        Ok(keeper_private::judge_bytes(name, &bytes))
     }
 
-    /// Read bounded bytes of a regular file at `rel` inside `drive`'s bound
-    /// folder without following links, verifying optional `(dev, inode)` when
-    /// provided.
+    /// Open a regular file at `rel` inside `drive`'s bound folder once without
+    /// following links, verify optional `(dev, inode)` on that exact opened
+    /// handle, and read at most `max_bytes` bytes from the same handle.
     pub(crate) fn local_disk_bytes_in_drive(
         &self,
         drive: &str,
@@ -2077,7 +2074,7 @@ impl Files {
     ) -> Option<Vec<u8>> {
         let folder = self.local.folder_binding(drive).ok()?.folder?;
         let bound = self.bound_folder(drive, &folder).ok()?.ok()?;
-        let (dir, dev, sample) = sample_at(&bound.dir, rel).ok()??;
+        let (file, dev, sample) = Self::open_at(&bound.dir, rel).ok()?;
         if let Some(exp) = expected_source {
             if (exp.dev != 0 && dev != 0 && dev != exp.dev)
                 || (exp.inode != 0 && sample.inode != exp.inode)
@@ -2088,13 +2085,7 @@ impl Files {
         if sample.size > max_bytes {
             return None;
         }
-        let bytes = dir
-            .read_small(leaf(rel), max_bytes.saturating_add(1))
-            .ok()?;
-        if u64::try_from(bytes.len()).ok()? > max_bytes {
-            return None;
-        }
-        Some(bytes)
+        crate::folder::read_bounded(file, max_bytes).ok()
     }
 
     /// Whether a held entry may be shown or chosen through a restricted view.

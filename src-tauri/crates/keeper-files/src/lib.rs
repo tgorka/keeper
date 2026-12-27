@@ -873,86 +873,24 @@ impl Files {
     }
 }
 
-/// Read at most `limit` bytes from a regular file at `path` without following a
-/// final symbolic link, checking optional `(dev, inode)` when provided.
-#[cfg(unix)]
+/// Open a regular file at `path` once without following a final symbolic link
+/// or reparse point, verify optional `(dev, inode)` on that exact handle, and
+/// read at most `limit` bytes from the same handle.
 fn read_regular_no_follow(
     path: &Path,
     limit: u64,
     expected_source: Option<queue::SourceIdentity>,
 ) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-
-    use rustix::fs::{open, Mode, OFlags};
-
-    let fd = open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()?;
-    let file = std::fs::File::from(fd);
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
+    let (file, dev, sample) = crate::folder::open_path_no_follow(path).ok()?;
     if let Some(exp) = expected_source {
-        let now_dev = crate::local::held::dev_of_metadata(path, &meta);
-        let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
-        if (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
-            || (exp.inode != 0 && now_ino != exp.inode)
+        if (exp.dev != 0 && dev != 0 && dev != exp.dev)
+            || (exp.inode != 0 && sample.inode != exp.inode)
         {
             return None;
         }
     }
-    if meta.len() > limit {
+    if sample.size > limit {
         return None;
     }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if u64::try_from(bytes.len()).ok()? > limit {
-        return None;
-    }
-    Some(bytes)
-}
-
-#[cfg(not(unix))]
-fn read_regular_no_follow(
-    path: &Path,
-    limit: u64,
-    expected_source: Option<queue::SourceIdentity>,
-) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-
-    let link_meta = std::fs::symlink_metadata(path).ok()?;
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    if let Some(exp) = expected_source {
-        let now_dev = crate::local::held::dev_of_metadata(path, &meta);
-        let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
-        if (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
-            || (exp.inode != 0 && now_ino != exp.inode)
-        {
-            return None;
-        }
-    }
-    if meta.len() > limit {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if u64::try_from(bytes.len()).ok()? > limit {
-        return None;
-    }
-    Some(bytes)
+    crate::folder::read_bounded(file, limit).ok()
 }
