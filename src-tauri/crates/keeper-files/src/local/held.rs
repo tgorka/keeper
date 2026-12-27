@@ -19,6 +19,11 @@ use super::store::{db_err, map_seen, u64_to_i64, LocalStore, Seen};
 use crate::after_stop::HeldWhy;
 use crate::FilesError;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HELD_ROWS_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Made with the rest of the store's tables.
 pub(super) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS unsure (
@@ -275,8 +280,9 @@ impl LocalStore {
     }
 
     /// The files of `looked` were looked at, and `holds` came of it, while `drive` is still
-    /// bound at `generation`: `lost` entries are forgotten too. `false`, changing nothing, if
-    /// `drive` was bound anew meanwhile.
+    /// bound at `generation`: `lost` entries are forgotten and `displaced` pre-stop inodes
+    /// are remembered in the same transaction. `false`, changing nothing, if `drive` was bound
+    /// anew meanwhile.
     pub(crate) fn looked_at_in(
         &self,
         drive: &str,
@@ -284,6 +290,7 @@ impl LocalStore {
         lost: &[&str],
         looked: &[&str],
         holds: &[Hold],
+        displaced: &[(u64, &str)],
     ) -> Result<bool, FilesError> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction().map_err(db_err)?;
@@ -306,7 +313,7 @@ impl LocalStore {
                     .map_err(db_err)?;
             }
         }
-        self.write_looks(&tx, looked, holds)?;
+        self.write_looks(&tx, looked, holds, displaced)?;
         tx.commit().map_err(db_err)?;
         Ok(true)
     }
@@ -315,7 +322,7 @@ impl LocalStore {
     pub(crate) fn looked_at(&self, looked: &[&str], holds: &[Hold]) -> Result<(), FilesError> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction().map_err(db_err)?;
-        self.write_looks(&tx, looked, holds)?;
+        self.write_looks(&tx, looked, holds, &[])?;
         tx.commit().map_err(db_err)
     }
 
@@ -324,6 +331,7 @@ impl LocalStore {
         tx: &rusqlite::Transaction<'_>,
         looked: &[&str],
         holds: &[Hold],
+        displaced: &[(u64, &str)],
     ) -> Result<(), FilesError> {
         for id in looked {
             tx.prepare_cached(
@@ -368,6 +376,14 @@ impl LocalStore {
                     })
                     .map_err(db_err)?;
             }
+        }
+        for &(inode, content_id) in displaced {
+            if inode == 0 {
+                continue;
+            }
+            tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")
+                .and_then(|mut row| row.execute(params![self.held_id_key(inode, 0, 0), content_id]))
+                .map_err(db_err)?;
         }
         Ok(())
     }
@@ -415,6 +431,8 @@ impl LocalStore {
 
     /// The entries of `drive` that are held or not looked at yet.
     pub(crate) fn held_rows(&self, drive: &str) -> Result<HashSet<String>, FilesError> {
+        #[cfg(test)]
+        HELD_ROWS_READS.with(|n| n.set(n.get() + 1));
         let unsure = self.unsure(drive)?.into_iter();
         let holds = self.holds(drive)?.into_iter();
         let held = holds
@@ -680,7 +698,7 @@ impl LocalStore {
         if !same {
             return Ok(false);
         }
-        self.write_looks(&tx, &[], holds)?;
+        self.write_looks(&tx, &[], holds, &[])?;
         if done {
             tx.execute(
                 "DELETE FROM unwalked WHERE server = ?1 AND domain = ?2 AND drive = ?3",

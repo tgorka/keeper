@@ -55,6 +55,11 @@ pub(crate) mod seam {
         /// Runs once a copy's bytes are written and flushed, before they
         /// take their name; given the name's path.
         pub(crate) static MID_COPY: RefCell<Option<Look>> = const { RefCell::new(None) };
+        /// Runs right after hard-linking in `link_and_unlink`, before unlinking
+        /// the source; given the source path.
+        pub(crate) static AFTER_LINK: RefCell<Option<Look>> = const { RefCell::new(None) };
+        /// Makes the unlink half of `link_and_unlink` fail with PermissionDenied.
+        pub(crate) static FAIL_UNLINK: Cell<bool> = const { Cell::new(false) };
         /// Each directory flushed, in order.
         pub(crate) static DIR_SYNCS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
         /// A rename into a directory at or below this path from one outside
@@ -87,6 +92,18 @@ pub(crate) mod seam {
                 hook(target);
             }
         });
+    }
+
+    pub(crate) fn after_link(source: &Path) {
+        AFTER_LINK.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook(source);
+            }
+        });
+    }
+
+    pub(crate) fn fail_unlink() -> bool {
+        FAIL_UNLINK.with(Cell::get)
     }
 
     pub(crate) fn synced(dir: &Path) {
@@ -505,7 +522,17 @@ impl DirHandle {
         use rustix::fs::{linkat, AtFlags};
         match linkat(&self.fd, name, &to.fd, to_name, AtFlags::empty()) {
             Ok(()) => {
-                let _ = self.remove_file(name);
+                #[cfg(test)]
+                seam::after_link(&self.path.join(name));
+                #[cfg(test)]
+                if seam::fail_unlink() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                if let Err(error) = self.remove_file(name) {
+                    if error.kind() != io::ErrorKind::NotFound {
+                        return Err(error);
+                    }
+                }
                 Ok(())
             }
             Err(rustix::io::Errno::EXIST) => Err(io::ErrorKind::AlreadyExists.into()),
@@ -513,10 +540,11 @@ impl DirHandle {
         }
     }
 
-    /// Move the regular file `name` here to `to_name` in `to` atomically, only
-    /// while nothing holds `to_name` there: a no-clobber rename, or an atomic
-    /// hard link followed by unlinking the source when the volume has no
-    /// no-clobber rename. Never falls back to a non-atomic check-then-rename.
+    /// Move keeper's private regular temp file `name` here to `to_name` in `to`
+    /// atomically, only while nothing holds `to_name` there: a no-clobber
+    /// rename, or an atomic hard link followed by unlinking the private source
+    /// when the volume has no no-clobber rename. Never falls back to a
+    /// non-atomic check-then-rename.
     pub(crate) fn publish_if_absent(
         &self,
         name: &OsStr,
@@ -535,10 +563,10 @@ impl DirHandle {
     }
 
     /// Move `name` here to `to_name` in `to` only while nothing holds
-    /// `to_name` there: a no-clobber rename, then an atomic hard link + unlink
-    /// for regular files, and only where neither is supported (such as a
-    /// directory on a volume without no-clobber rename) a plain rename after a
-    /// look finds the name free. Never across volumes.
+    /// `to_name` there: a no-clobber rename, and where the volume has none, a
+    /// plain atomic rename after a look finds the name free (never a hard-link
+    /// plus unlink that could unlink a concurrently replaced user source).
+    /// Never across volumes.
     pub(crate) fn rename_if_absent(
         &self,
         name: &OsStr,
@@ -550,17 +578,11 @@ impl DirHandle {
                 if no_clobber_unsupported(&error)
                     && error.kind() != io::ErrorKind::CrossesDevices =>
             {
-                match self.link_and_unlink(name, to, to_name) {
-                    Ok(()) => Ok(()),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
-                    Err(_) => {
-                        use rustix::fs::{statat, AtFlags};
-                        match statat(&to.fd, to_name, AtFlags::SYMLINK_NOFOLLOW) {
-                            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-                            Err(rustix::io::Errno::NOENT) => self.rename_over(name, to, to_name),
-                            Err(error) => Err(error.into()),
-                        }
-                    }
+                use rustix::fs::{statat, AtFlags};
+                match statat(&to.fd, to_name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+                    Err(rustix::io::Errno::NOENT) => self.rename_over(name, to, to_name),
+                    Err(error) => Err(error.into()),
                 }
             }
             renamed => renamed,
@@ -968,7 +990,11 @@ impl DirHandle {
         let from = self.path.join(name);
         let target = to.path.join(to_name);
         std::fs::hard_link(&from, &target)?;
-        let _ = std::fs::remove_file(&from);
+        if let Err(error) = std::fs::remove_file(&from) {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -1483,5 +1509,58 @@ mod tests {
         assert!(unsupported.is_err());
         assert!(!folder.path().join("b.txt").exists());
         assert!(folder.path().join("tmp2").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_if_absent_does_not_unlink_replaced_source_and_publish_reports_unlink_error() {
+        use super::seam::{AFTER_LINK, FAIL_UNLINK, NO_CLOBBER};
+        let folder = tempfile::TempDir::new().expect("folder");
+        let dir = DirHandle::open(folder.path()).expect("open");
+        std::fs::write(folder.path().join("a.txt"), b"old bytes").expect("a");
+        let fresh = b"fresh save arriving right after link";
+        let root = folder.path().to_path_buf();
+        let link_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_ran = std::sync::Arc::clone(&link_ran);
+        AFTER_LINK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |source: &std::path::Path| {
+                hook_ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                let tmp = root.join(".editor.tmp");
+                std::fs::write(&tmp, fresh).expect("editor tmp");
+                std::fs::rename(&tmp, source).expect("atomic save over source");
+            }));
+        });
+        NO_CLOBBER.with(|on| on.set(true));
+        let _ = dir.rename_if_absent("a.txt".as_ref(), &dir, ".keeper.aside".as_ref());
+        NO_CLOBBER.with(|on| on.set(false));
+        AFTER_LINK.with(|hook| *hook.borrow_mut() = None);
+        if link_ran.load(std::sync::atomic::Ordering::SeqCst) {
+            let preserved = [
+                folder.path().join("a.txt"),
+                folder.path().join(".keeper.aside"),
+            ]
+            .into_iter()
+            .any(|p| std::fs::read(p).ok().as_deref() == Some(fresh));
+            assert!(
+                preserved,
+                "fresh save was deleted by link+unlink fallback on rename_if_absent"
+            );
+        }
+        assert!(
+            !link_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "rename_if_absent must not use link_and_unlink fallback"
+        );
+
+        // publish_if_absent must report an unlink failure rather than silently returning Ok.
+        std::fs::write(folder.path().join("tmp3"), b"body").expect("tmp3");
+        NO_CLOBBER.with(|on| on.set(true));
+        FAIL_UNLINK.with(|on| on.set(true));
+        let unlink_res = dir.publish_if_absent("tmp3".as_ref(), &dir, "c.txt".as_ref());
+        FAIL_UNLINK.with(|on| on.set(false));
+        NO_CLOBBER.with(|on| on.set(false));
+        assert!(
+            unlink_res.is_err(),
+            "publish_if_absent must propagate unlink errors"
+        );
     }
 }

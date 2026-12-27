@@ -1827,3 +1827,400 @@ fn mark_cleanups_wait_for_look_before_removing_mark() {
     );
     assert!(after.mark_cleanups().unwrap().is_empty());
 }
+
+#[test]
+fn reverse_and_take_mark_refuse_while_drive_is_unwalked() {
+    use keeper_ports::written::{MarkStays, WrittenMarks};
+    use std::sync::Mutex;
+
+    struct RecordingMarks(Mutex<Vec<String>>);
+    impl WrittenMarks for RecordingMarks {
+        fn take_away(&self, entry_id: &str) -> Result<(), MarkStays> {
+            self.0.lock().unwrap().push(entry_id.to_owned());
+            Ok(())
+        }
+    }
+
+    let mut h = Here::new(false);
+    // 1. Create event by ana -> reversal plan is Delete (no Replace op).
+    fs::write(h.path("created.md"), WHOLE).unwrap();
+    let put_create = h
+        .dev
+        .files
+        .put(&h.path("created.md"), &at("created.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(put_create.outcome, crate::PutOutcome::Accepted);
+    let create_event = h.world.server.events().last().unwrap().0.id.clone();
+
+    // 2. Delete event by ana -> reversal plan is Restore (no Replace op).
+    let del_id = h.file("deleted.md", WHOLE);
+    h.passes(2);
+    h.world.server.delete_entry("ana", &del_id);
+    let delete_event = h.world.server.events().last().unwrap().0.id.clone();
+
+    // 3. Replace event by ana -> for reverse_as & take_mark.
+    let rep_id = h.file("replaced.md", WHOLE);
+    h.passes(2);
+    fs::write(h.path("replaced.md"), b"second version of replaced").unwrap();
+    let put_rep = h
+        .dev
+        .files
+        .put(&h.path("replaced.md"), &at("replaced.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(put_rep.outcome, crate::PutOutcome::Accepted);
+    let replace_event = h.world.server.events().last().unwrap().0.id.clone();
+    h.dev._replica.pull();
+
+    // Simulate unclean stop with unavailable folder so even passless mode stays unwalked.
+    h.stop();
+    let hidden_base = TempDir::new().unwrap();
+    let hidden = hidden_base.path().join("folder-unavailable");
+    fs::rename(h.folder.path(), &hidden).unwrap();
+
+    let marks = Arc::new(RecordingMarks(Mutex::new(Vec::new())));
+    let after = h
+        .opened()
+        .without_passes()
+        .with_marks(Arc::clone(&marks) as Arc<dyn WrittenMarks>);
+    let cmds_before = h.world.server.commands();
+
+    let err_create = after.reverse(&create_event).unwrap_err();
+    assert!(
+        matches!(
+            err_create,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::Looking { ref drive })
+                if drive == DRIVE
+        ),
+        "reverse of Create (Delete plan) must refuse while drive is unwalked: {err_create:?}"
+    );
+    let err_delete = after.reverse(&delete_event).unwrap_err();
+    assert!(
+        matches!(
+            err_delete,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::Looking { ref drive })
+                if drive == DRIVE
+        ),
+        "reverse of Delete (Restore plan) must refuse while drive is unwalked: {err_delete:?}"
+    );
+    let err_rev_as = after
+        .reverse_as(&replace_event, &ulid::Ulid::new().to_string())
+        .unwrap_err();
+    assert!(
+        matches!(
+            err_rev_as,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::Looking { ref drive })
+                if drive == DRIVE
+        ),
+        "reverse_as must refuse while drive is unwalked: {err_rev_as:?}"
+    );
+    let err_mark = after.take_mark(&rep_id).unwrap_err();
+    assert!(
+        matches!(
+            err_mark,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::Looking { ref drive })
+                if drive == DRIVE
+        ),
+        "take_mark must refuse while drive is unwalked: {err_mark:?}"
+    );
+    assert!(
+        marks.0.lock().unwrap().is_empty(),
+        "no mark may be taken while drive is unwalked"
+    );
+    assert_eq!(
+        h.world.server.commands(),
+        cmds_before,
+        "no server command may leave while drive is unwalked"
+    );
+
+    fs::rename(&hidden, h.folder.path()).unwrap();
+}
+
+#[test]
+fn displaced_pre_stop_inode_is_still_held_under_new_name() {
+    let half = &WHOLE[..WHOLE.len() / 2];
+
+    // (a) Truncated a.md renamed to b.md and replaced by a fresh post-boot file at a.md before first walk.
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    h.passes(2);
+    fs::write(h.path("a.md"), half).unwrap();
+    h.stop();
+    fs::rename(h.path("a.md"), h.path("b.md")).unwrap();
+    save_by_rename(&h.path("a.md"), b"fresh post-boot replacement");
+    h.passes(4);
+    assert!(
+        h.to_check().iter().any(|p| p == "b.md"),
+        "displaced pre-stop inode at b.md must be held: {:?} {:?}",
+        h.lines(),
+        h.sent()
+    );
+    assert_eq!(live_with(&h.world, half), 0, "{:?}", h.sent());
+
+    // (b) Truncated d.md deleted on server and renamed to e.md before first walk.
+    let mut h2 = Here::new(false);
+    let d_id = h2.file("d.md", WHOLE);
+    h2.passes(2);
+    fs::write(h2.path("d.md"), half).unwrap();
+    delete_on_server(&h2.world, &d_id);
+    h2.stop();
+    fs::rename(h2.path("d.md"), h2.path("e.md")).unwrap();
+    h2.passes(4);
+    assert!(
+        h2.to_check().iter().any(|p| p == "e.md"),
+        "server-deleted displaced inode at e.md must be held: {:?} {:?}",
+        h2.lines(),
+        h2.sent()
+    );
+    assert_eq!(live_with(&h2.world, half), 0, "{:?}", h2.sent());
+
+    // (c) Displaced inode moved to an offline second drive that reconnects after drive 1 finishes walking.
+    let mut h3 = Here::new(false);
+    h3.file("a.md", WHOLE);
+    h3.world.server.create_drive("owner", "other");
+    h3.dev._replica.pull();
+    h3.dev.files.subscribe_drives().unwrap();
+    h3.dev._replica.pull();
+    let base = TempDir::new().unwrap();
+    let second_path = base.path().join("other");
+    let offline_path = base.path().join("other-offline");
+    fs::create_dir_all(&second_path).unwrap();
+    h3.dev.files.set_folder("other", &second_path).unwrap();
+    h3.passes(2);
+    fs::write(h3.path("a.md"), half).unwrap();
+    h3.stop();
+    fs::rename(h3.path("a.md"), second_path.join("b.md")).unwrap();
+    save_by_rename(&h3.path("a.md"), b"fresh post-boot replacement");
+    fs::rename(&second_path, &offline_path).unwrap();
+    h3.passes(4);
+    assert_eq!(live_with(&h3.world, half), 0);
+    fs::rename(&offline_path, &second_path).unwrap();
+    h3.passes(4);
+    let other_held = h3.dev.files.held_files("other").unwrap();
+    assert!(
+        other_held
+            .as_ref()
+            .is_some_and(|vm| vm.lines.iter().any(|l| l.path == "b.md")),
+        "displaced inode reappearing on second drive must be held: {other_held:?}"
+    );
+    assert_eq!(live_with(&h3.world, half), 0, "{:?}", h3.sent());
+}
+
+#[test]
+fn direct_put_refuses_unsure_outside_folder_and_copy_in_place() {
+    let half = &WHOLE[..WHOLE.len() / 2];
+
+    // (a) Pre-stop unsure file moved outside bound folder before first walk: direct put must refuse.
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    h.passes(2);
+    fs::write(h.path("a.md"), half).unwrap();
+    h.stop();
+    let outside_dir = TempDir::new().unwrap();
+    let outside = outside_dir.path().join("escaped.md");
+    fs::rename(h.path("a.md"), &outside).unwrap();
+    let err = h
+        .dev
+        .files
+        .put(&outside, &at("escaped.md"), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::ToCheck { .. })
+        ),
+        "direct put of unsure inode moved outside folder must be refused: {err:?}"
+    );
+    assert_eq!(live_with(&h.world, half), 0);
+
+    // (b) After choosing Theirs (HeldWhy::Copy in place), direct put over original must be refused,
+    // while send_copy still uploads the conflict copy and recovers the original.
+    let mut h2 = Here::new(false);
+    let id = h2.file("a.md", WHOLE);
+    h2.passes(2);
+    h2.cut("a.md", Left::Half);
+    h2.offline(true);
+    h2.passes(2);
+    h2.offline(false);
+    h2.passes(2);
+    assert!(h2.to_check().iter().any(|p| p == "a.md"));
+    h2.offline(true);
+    assert_eq!(h2.choose(Some("a.md"), HeldChoice::Theirs), 1);
+    h2.offline(false);
+    let direct = h2
+        .dev
+        .files
+        .put(&h2.path("a.md"), &at("a.md"), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(
+            direct,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::ToCheck { .. })
+        ),
+        "direct put of HeldWhy::Copy in place must refuse: {direct:?}"
+    );
+    assert_eq!(
+        h2.on_the_drive(&id),
+        Some(cid(WHOLE)),
+        "original must stay untouched"
+    );
+    // The drive's own recovery (send_copy) still completes cleanly.
+    h2.passes(4);
+    assert_eq!(h2.on_the_drive(&id), Some(cid(WHOLE)));
+    assert_eq!(h2.read("a.md").as_deref(), Some(WHOLE));
+    assert_eq!(live_with(&h2.world, half), 1, "conflict copy uploaded");
+}
+
+#[cfg(unix)]
+#[test]
+fn take_file_refuses_without_atomic_rename_preserving_concurrent_save() {
+    use crate::folder::seam::{AFTER_LINK, NO_CLOBBER};
+    let mut h = Here::new(false);
+    h.file("a.md", WHOLE);
+    h.passes(2);
+    // Truncate to empty so look_at_rows invokes take_empty -> take_file.
+    h.cut("a.md", Left::Empty);
+    let fresh = b"fresh save arriving during take_file";
+    let root = h.folder.path().to_path_buf();
+    AFTER_LINK.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |source: &std::path::Path| {
+            let tmp = root.join(".editor.tmp");
+            fs::write(&tmp, fresh).unwrap();
+            fs::rename(&tmp, source).unwrap();
+        }));
+    });
+    NO_CLOBBER.with(|on| on.set(true));
+    h.passes(2);
+    NO_CLOBBER.with(|on| on.set(false));
+    AFTER_LINK.with(|hook| *hook.borrow_mut() = None);
+    // Without atomic rename_no_clobber, take_file must refuse rather than running link+unlink.
+    // Either a.md stays empty (held as Differs, never deleted via link+unlink) or fresh survived.
+    assert!(
+        h.path("a.md").exists(),
+        "a.md must not vanish under NO_CLOBBER fallback: {:?}",
+        h.files()
+    );
+    assert!(
+        h.to_check().iter().any(|p| p == "a.md") || h.read("a.md").as_deref() == Some(fresh),
+        "empty file must stay held when take_file refuses without atomic rename: {:?} {:?}",
+        h.lines(),
+        h.files()
+    );
+}
+
+#[test]
+fn pull_only_keep_propagates_remote_delete_and_move_after_stop() {
+    let mut h = Here::new(false);
+    let del_id = h.world.file("clean_del.md", b"delete me upstream");
+    let mov_id = h.world.file("clean_move.md", b"move me upstream");
+    let edit_id = h.world.file("edited.md", b"keep local edit");
+    h.dev._replica.pull();
+    let rule = crate::keep::KeepRule {
+        drive: DRIVE.to_owned(),
+        folder: h.folder.path().to_path_buf(),
+        below: None,
+        pins: vec!["**".to_owned()],
+    };
+    let first = h.dev.files.keep(&rule).unwrap();
+    assert_eq!(first.arrived.len(), 3);
+    h.stop();
+    // Locally edit edited.md (must be protected); delete/move clean files upstream.
+    fs::write(h.path("edited.md"), b"local unsent changes").unwrap();
+    delete_on_server(&h.world, &del_id);
+    delete_on_server(&h.world, &edit_id);
+    h.world
+        .server
+        .move_entry("owner", &mov_id, &h.world.root, "moved.md");
+    h.dev._replica.pull();
+    let before = h.world.server.events().len();
+    for _ in 0..2 {
+        let _ = h.dev.files.keep(&rule).unwrap();
+    }
+    assert!(
+        !h.path("clean_del.md").exists(),
+        "remote deletion of verified clean file must propagate in keep"
+    );
+    assert!(
+        !h.path("clean_move.md").exists(),
+        "old path of remotely moved clean file must go in keep"
+    );
+    assert_eq!(
+        h.read("moved.md").as_deref(),
+        Some(&b"move me upstream"[..]),
+        "remote move of verified clean file must propagate in keep"
+    );
+    assert_eq!(
+        h.read("edited.md").as_deref(),
+        Some(&b"local unsent changes"[..]),
+        "locally modified file must stay protected from remote deletion"
+    );
+    assert_eq!(
+        h.world.server.events().len(),
+        before,
+        "pull-only keep must never mutate server"
+    );
+}
+
+#[test]
+fn failed_folder_move_retry_keeps_folder_whole() {
+    let mut h = Here::pinned(false);
+    let half = &WHOLE[..WHOLE.len() / 2];
+    let (bag_id, bag_held) = h.file_in("bag", "b.md", b"version one");
+    let bag_intact = h.world.server.create_file(
+        "owner",
+        &bag_id,
+        "c.md",
+        &h.world.store.seed(WHOLE),
+        u64::try_from(WHOLE.len()).unwrap(),
+    );
+    h.fetch("bag/c.md");
+    h.passes(2);
+    replace_on_server(&h.world, &bag_held, WHOLE);
+    fs::write(h.path("bag/b.md"), half).unwrap();
+    h.stop();
+    h.passes(2);
+    assert!(h.to_check().iter().any(|p| p == "bag/b.md"));
+    // Rename bag -> bag renamed while offline so structure() fails (sent_ok = false).
+    fs::rename(h.path("bag"), h.path("bag renamed")).unwrap();
+    h.offline(true);
+    h.passes(1);
+    // Reconnect and run an edge round BEFORE write-back retries the folder move.
+    h.offline(false);
+    let _ = h.dev.files.on_round();
+    assert!(
+        !h.path("bag").exists(),
+        "failed folder move must not turn deferred Differs hold into Missing and recreate bag/"
+    );
+    h.passes(5);
+    assert_eq!(
+        h.world.server.entry(&bag_id).unwrap().name,
+        "bag renamed",
+        "{:?} {:?}",
+        h.sent(),
+        h.lines()
+    );
+    assert_eq!(
+        h.world.server.entry(&bag_intact).unwrap().parent_id,
+        bag_id,
+        "intact file must stay inside renamed bag"
+    );
+    assert_eq!(h.on_the_drive(&bag_held), Some(cid(WHOLE)));
+    assert_eq!(live_with(&h.world, half), 0);
+}
+
+#[test]
+fn sync_pins_caches_held_rows_once_per_drive() {
+    use crate::local::held::HELD_ROWS_READS;
+    let h = Here::pinned(false);
+    for i in 0..12 {
+        h.world
+            .file(&format!("pin-{i:02}.md"), format!("body {i}").as_bytes());
+    }
+    h.dev._replica.pull();
+    HELD_ROWS_READS.with(|n| n.set(0));
+    h.dev.files.sync_pins(&mut |_| {}).unwrap();
+    let reads = HELD_ROWS_READS.with(|n| n.get());
+    assert!(
+        reads <= 1,
+        "sync_pins must read held_rows at most once per drive, got {reads}"
+    );
+}

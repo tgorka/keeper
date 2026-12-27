@@ -670,6 +670,9 @@ impl Files {
                 "files.preview_reversal: ready preview has an empty plan".to_owned(),
             ));
         }
+        // Gate the entire reversal plan (Delete, Restore, Move, Replace) before taking
+        // any mark or sending `files.reverse`.
+        self.refuse_if_looking(&preview.plan)?;
         let mut seen = HashSet::new();
         let mut given: Vec<&WireOp> = Vec::new();
         for op in &preview.plan {
@@ -687,11 +690,6 @@ impl Files {
             }
             if seen.insert(id.as_str()) {
                 given.push(op);
-            }
-        }
-        if !given.is_empty() {
-            if let Some(looking) = self.still_looked_at(&json!({ "operations": given }))? {
-                return Err(looking);
             }
         }
         for op in &given {
@@ -838,6 +836,18 @@ impl Files {
     /// # Errors
     /// As [`Files::reverse`].
     pub fn reverse_as(&self, event_id: &str, request_id: &str) -> Result<Committed, FilesError> {
+        let drives = self.looked_at_now()?;
+        if !drives.is_empty() {
+            let preview = self.preview_reversal(event_id)?;
+            if preview.plan.is_empty() {
+                if let Some(drive) = drives.into_iter().next() {
+                    return Err(FilesError::Local(
+                        keeper_files_api::local::LocalRefusal::Looking { drive },
+                    ));
+                }
+            }
+            self.refuse_if_looking(&preview.plan)?;
+        }
         self.expect_committed(
             "files.reverse",
             request_id.to_owned(),

@@ -415,6 +415,16 @@ impl Files {
         let (still, anew): (Vec<&Seen>, Vec<&Seen>) =
             (unsure.iter()).partition(|was| rows.get(&was.entry_id) == Some(was));
         let mut sure: Vec<&str> = anew.iter().map(|was| was.entry_id.as_str()).collect();
+        let mut displaced: Vec<(u64, &str)> = anew
+            .iter()
+            .filter(|was| {
+                was.inode != 0
+                    && rows
+                        .get(&was.entry_id)
+                        .is_none_or(|now| now.inode != was.inode)
+            })
+            .map(|was| (was.inode, was.content_id.as_str()))
+            .collect();
         let mut spelled = Spelled::new(&bound.dir);
         let look_at = |at: &str| match sample_at(&bound.dir, at) {
             Ok(there) => Ok(there.map(|(_, sample)| sample)),
@@ -489,10 +499,17 @@ impl Files {
             match there {
                 Err(()) => holds.push(unread(&nothing)),
                 Ok(None) if entry.is_some() || awaited => holds.push(gone(&nothing)),
-                Ok(None) => {}
+                Ok(None) => {
+                    if was.inode != 0 {
+                        displaced.push((was.inode, was.content_id.as_str()));
+                    }
+                }
                 // No fetch goes on into what is somebody's.
                 Ok(Some(sample)) if start.is_before(&sample) => {
                     self.local.end_flight(&was.entry_id)?;
+                    if was.inode != 0 && sample.inode != was.inode {
+                        displaced.push((was.inode, was.content_id.as_str()));
+                    }
                 }
                 Ok(Some(sample)) if identity_of(was, &sample) && sample.ctime_ns < lately => {
                     if unknown && self.server_has(was)? {
@@ -504,12 +521,19 @@ impl Files {
                     continue;
                 }
                 // The drive has another file there: that one's row speaks of it.
-                Ok(Some(_)) if self.is_anothers(was) => {}
+                Ok(Some(sample)) if self.is_anothers(was) => {
+                    if was.inode != 0 && sample.inode != was.inode {
+                        displaced.push((was.inode, was.content_id.as_str()));
+                    }
+                }
                 Ok(Some(_)) => {
                     any = true;
                     let Ok(Some((dir, sample))) = sample_at(&bound.dir, &at) else {
                         continue;
                     };
+                    if was.inode != 0 && sample.inode != was.inode {
+                        displaced.push((was.inode, was.content_id.as_str()));
+                    }
                     // Saved while the others were looked at.
                     if start.is_before(&sample) {
                         self.local.end_flight(&was.entry_id)?;
@@ -557,13 +581,27 @@ impl Files {
             sure.push(&was.entry_id);
             // What was done is not done again, whatever comes in between.
             if noted.elapsed() >= NOTE_EVERY {
-                if !self.note_looks(drive, &bound.generation, &mut lost, &mut sure, &mut holds)? {
+                if !self.note_looks(
+                    drive,
+                    &bound.generation,
+                    &mut lost,
+                    &mut sure,
+                    &mut holds,
+                    &mut displaced,
+                )? {
                     return Ok(false);
                 }
                 noted = Instant::now();
             }
         }
-        if !self.note_looks(drive, &bound.generation, &mut lost, &mut sure, &mut holds)? {
+        if !self.note_looks(
+            drive,
+            &bound.generation,
+            &mut lost,
+            &mut sure,
+            &mut holds,
+            &mut displaced,
+        )? {
             return Ok(false);
         }
         Ok(more)
@@ -576,10 +614,11 @@ impl Files {
         lost: &mut Vec<&str>,
         sure: &mut Vec<&str>,
         holds: &mut Vec<Hold>,
+        displaced: &mut Vec<(u64, &str)>,
     ) -> Result<bool, FilesError> {
         let kept = self
             .local
-            .looked_at_in(drive, generation, lost, sure, holds)?;
+            .looked_at_in(drive, generation, lost, sure, holds, displaced)?;
         if kept && !holds.is_empty() {
             let count = holds.len();
             tracing::info!(count, "files: held after a stop of the system");
@@ -587,6 +626,7 @@ impl Files {
         lost.clear();
         sure.clear();
         holds.clear();
+        displaced.clear();
         Ok(kept)
     }
 
@@ -648,12 +688,32 @@ impl Files {
         }
     }
 
+    /// Refuse an entry-mutating set of operations while any drive it names is still looked at
+    /// after an unclean stop.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Local`] (`Looking`) when a target drive has not finished its first walk,
+    /// or [`FilesError::Storage`] / [`FilesError::Replica`] on read failure.
+    pub fn refuse_if_looking(
+        &self,
+        operations: &[keeper_files_api::wire::WireOp],
+    ) -> Result<(), FilesError> {
+        if operations.is_empty() {
+            return Ok(());
+        }
+        if let Some(looking) = self.still_looked_at(&json!({ "operations": operations }))? {
+            return Err(looking);
+        }
+        Ok(())
+    }
+
     /// The gate for entry-mutating requests leaving this device ([`Files::deliver`]): holds
     /// any request naming `id`, `entry_id`, or `parent_id` while a drive it changes is still
     /// looked at (or while any drive is looked at if none of the named IDs is in this replica
     /// yet). Requests whose payload names no entry (proposal decisions, event acknowledgements,
-    /// retention settings) do not send local folder state and are not held here (`Files::reverse`
-    /// checks its replaced targets separately before taking marks).
+    /// retention settings) do not send local folder state and are not held here (`Files::reverse`,
+    /// `Files::reverse_as`, and `Files::take_mark` check the look gate separately).
     pub(crate) fn still_looked_at(
         &self,
         payload: &Value,
@@ -723,7 +783,7 @@ impl Files {
         let apart = ulid::Ulid::new().to_string();
         let aside = format!(".keeper.{apart}.tmp");
         let aside = OsStr::new(&aside);
-        if !closed(leaf) || dir.rename_if_absent(leaf, dir, aside).is_err() {
+        if !closed(leaf) || dir.rename_no_clobber(leaf, dir, aside).is_err() {
             return false;
         }
         #[cfg(test)]
@@ -743,7 +803,7 @@ impl Files {
         // Where somebody has put another there meanwhile, it stands beside that one.
         let mut beside = OsString::from(format!("{apart} "));
         beside.push(leaf);
-        let back = |name: &OsStr| dir.rename_if_absent(aside, dir, name);
+        let back = |name: &OsStr| dir.publish_if_absent(aside, dir, name);
         if let Err(error) = back(leaf).or_else(|_| back(&beside)) {
             tracing::warn!(%error, "files: a file could not be put back");
         }
@@ -1913,11 +1973,22 @@ impl Files {
     /// Refuse to send `file` as it lies in a drive's folder while it is to check there, or
     /// may be what a stop left of it: also under another name, and through a link.
     pub(crate) fn refuse_held_file(&self, file: &std::path::Path) -> Result<(), FilesError> {
+        self.refuse_held_file_for(file, None)
+    }
+
+    /// As [`Self::refuse_held_file`], allowing only the conflict-copy upload of a `Copy` hold
+    /// in place when `copy_of_entry` names that hold's own entry.
+    pub(crate) fn refuse_held_file_for(
+        &self,
+        file: &std::path::Path,
+        copy_of_entry: Option<&str>,
+    ) -> Result<(), FilesError> {
         let Ok(Some(sample)) = FileSample::of(file) else {
             return Ok(());
         };
         let real = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
         let file = real(file);
+        let start = self.local.start()?;
         let mut copy_in_place = false;
         for row in self.local.drives()? {
             let Some(folder) = row.folder else {
@@ -1927,26 +1998,25 @@ impl Files {
             let below = below.and_then(|below| below.to_str());
             let place = below.map(fold_path);
             // What would wait as it is now may be what the stop left.
-            if place.is_some()
-                && self.is_looked_at(&row.drive)?
-                && !self.local.start()?.is_before(&sample)
-            {
+            if place.is_some() && self.is_looked_at(&row.drive)? && !start.is_before(&sample) {
                 let drive = row.drive;
                 return Err(FilesError::Local(LocalRefusal::Looking { drive }));
             }
             let holds = self.local.holds(&row.drive)?;
-            // One whose copy a person chose goes in from its own place as that.
-            if place.as_ref().is_some_and(|at| {
-                holds.iter().any(|hold| {
-                    hold.why == HeldWhy::Copy
-                        && &fold_path(&hold.file.path) == at
-                        && identity_of(&hold.file, &sample)
-                })
-            }) {
+            // One whose copy a person chose goes in only from its own place as its conflict copy.
+            let is_allowed_copy = |hold: &Hold| {
+                copy_of_entry.is_some_and(|of| of == hold.file.entry_id)
+                    && hold.why == HeldWhy::Copy
+                    && place.as_ref() == Some(&fold_path(&hold.file.path))
+                    && identity_of(&hold.file, &sample)
+            };
+            if holds.iter().any(is_allowed_copy) {
                 copy_in_place = true;
             }
             let is_it = |hold: &Hold| {
-                (hold.why.is_to_check() || hold.why == HeldWhy::Unread)
+                !is_allowed_copy(hold)
+                    && (hold.why.is_to_check()
+                        || matches!(hold.why, HeldWhy::Unread | HeldWhy::Copy))
                     && (identity_of(&hold.file, &sample)
                         || place.as_ref() == Some(&fold_path(&hold.file.path)))
             };
@@ -1956,7 +2026,15 @@ impl Files {
             }
         }
         if !copy_in_place {
-            let start = self.local.start()?;
+            if self
+                .local
+                .unsure_all()?
+                .iter()
+                .any(|was| was.inode != 0 && was.inode == sample.inode && !start.is_before(&sample))
+            {
+                let path = file.display().to_string();
+                return Err(FilesError::Local(LocalRefusal::ToCheck { path }));
+            }
             let remembered = self.local.remembered_holds()?;
             if remembered.iter().any(|rem| {
                 rem.inode == sample.inode

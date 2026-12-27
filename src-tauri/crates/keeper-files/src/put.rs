@@ -453,6 +453,34 @@ impl Files {
         )
     }
 
+    /// [`Files::put_planned`] for uploading the conflict copy of a `Copy`-held file
+    /// in place (`after_stop::send_copy`): allows only a `Create` conflict copy naming
+    /// that hold's own entry.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn put_planned_copy(
+        &self,
+        file: &Path,
+        drive: String,
+        op: PendingOp,
+        conflict_of: Option<String>,
+        written: bool,
+        progress: &mut dyn FnMut(Progress),
+        still: &dyn Fn() -> bool,
+    ) -> Result<PutReport, FilesError> {
+        self.put_planned_inner(
+            file,
+            drive,
+            op,
+            conflict_of,
+            written,
+            progress,
+            still,
+            Relies::Nothing,
+            false,
+            true,
+        )
+    }
+
     /// [`Files::put`] for a held file a person explicitly chose to send in
     /// passless mode: skips only the held-file refusal while still obeying the
     /// drive look gate.
@@ -474,6 +502,7 @@ impl Files {
             &|| true,
             Relies::Nothing,
             true,
+            false,
         )
     }
 
@@ -499,6 +528,7 @@ impl Files {
             still,
             relies,
             false,
+            false,
         )
     }
 
@@ -514,9 +544,14 @@ impl Files {
         still: &dyn Fn() -> bool,
         relies: Relies<'_>,
         allow_held: bool,
+        allow_copy_of: bool,
     ) -> Result<PutReport, FilesError> {
         if !allow_held {
-            self.refuse_held_file(file)?;
+            let copy_of = match (&op, allow_copy_of) {
+                (PendingOp::Create { .. }, true) => conflict_of.as_deref(),
+                _ => None,
+            };
+            self.refuse_held_file_for(file, copy_of)?;
         }
         // While the drive's files here are looked at the put waits, and its bytes with it.
         let looked_at = self.is_looked_at(&drive)?;

@@ -2044,8 +2044,10 @@ impl Files {
         let mut sent_ok = true;
         let mut stirred = false;
         self.structure(&mut scans, &mut sent_ok, &mut stirred)?;
-        for scan in &scans {
-            self.settle_deferred_folder_holds(&scan.drive, &scan.disk)?;
+        if sent_ok {
+            for scan in &scans {
+                self.settle_deferred_folder_holds(&scan.drive, &scan.disk)?;
+            }
         }
         let mut puts = Vec::new();
         for scan in &mut scans {
@@ -4018,15 +4020,27 @@ impl Files {
                 sentence: UPLOADING_SENTENCE.to_owned(),
             });
         };
-        let put = self.put_planned(
-            &abs,
-            drive.clone(),
-            op,
-            conflict_of,
-            written,
-            &mut progress,
-            &still,
-        );
+        let put = if as_copy {
+            self.put_planned_copy(
+                &abs,
+                drive.clone(),
+                op,
+                conflict_of,
+                written,
+                &mut progress,
+                &still,
+            )
+        } else {
+            self.put_planned(
+                &abs,
+                drive.clone(),
+                op,
+                conflict_of,
+                written,
+                &mut progress,
+                &still,
+            )
+        };
         let put = match put {
             Ok(put) => put,
             Err(error) => {

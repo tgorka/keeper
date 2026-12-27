@@ -254,6 +254,7 @@ impl Files {
         if self.local.pin_floor(&drive)? != rule.below {
             self.set_pin_floor(&drive, rule.below)?;
         }
+        self.reconcile_keep_unsure(&drive, &rule.folder, &generation)?;
         self.follow_drive(&drive)?;
         let mut report = KeepReport {
             drive: drive.clone(),
@@ -285,6 +286,77 @@ impl Files {
         report.arrived.sort();
         self.name_anomalies(&report);
         Ok(report)
+    }
+
+    /// Verify pre-stop `unsure` entries on a pull-only `keep` drive by reading
+    /// and hashing each file in place without uploading or mutating the server.
+    /// Entries whose on-disk bytes provably match their recorded `content_id`
+    /// are cleared from `unsure` so `follow_drive` can propagate upstream
+    /// deletions and moves; modified, damaged, or missing files remain
+    /// protected in `unsure`.
+    fn reconcile_keep_unsure(
+        &self,
+        drive: &str,
+        folder: &Path,
+        generation: &str,
+    ) -> Result<(), FilesError> {
+        let unsure = self.local.unsure(drive)?;
+        if unsure.is_empty() {
+            return Ok(());
+        }
+        let Ok(bound) = self.bound_folder(drive, folder)? else {
+            return Ok(());
+        };
+        if bound.generation != generation {
+            return Ok(());
+        }
+        let mut clean: Vec<&str> = Vec::new();
+        for was in &unsure {
+            let Some((dir, leaf)) = reach(&bound.dir, &was.path) else {
+                continue;
+            };
+            let Ok(Some((_, sample))) = dir.file(&leaf) else {
+                continue;
+            };
+            let Ok(mut file) = dir.open_file(&leaf) else {
+                continue;
+            };
+            let Ok(before) = file.metadata().map(|meta| FileSample::from_metadata(&meta)) else {
+                continue;
+            };
+            let Ok(read) = digest(&mut file) else {
+                continue;
+            };
+            let Ok(Some((_, after))) = dir.file(&leaf) else {
+                continue;
+            };
+            let unchanged = before.size == after.size
+                && before.mtime_ns == after.mtime_ns
+                && before.inode == after.inode
+                && after.size == sample.size
+                && after.mtime_ns == sample.mtime_ns
+                && after.inode == sample.inode;
+            if read == was.content_id && unchanged {
+                if !identity_of(was, &after) {
+                    let _ = self.local.set_seen(
+                        &Seen {
+                            size: after.size,
+                            mtime_ns: after.mtime_ns,
+                            inode: after.inode,
+                            ..was.clone()
+                        },
+                        generation,
+                    )?;
+                }
+                clean.push(was.entry_id.as_str());
+            }
+        }
+        if !clean.is_empty() {
+            let _ = self
+                .local
+                .looked_at_in(drive, generation, &[], &clean, &[], &[])?;
+        }
+        Ok(())
     }
 
     /// Check every file this device holds of `drive` against its row.

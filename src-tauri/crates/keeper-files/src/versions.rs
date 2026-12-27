@@ -609,6 +609,9 @@ impl Files {
     ///
     /// [`FilesError::Marked`]: the mark stays, so the bytes may not go.
     pub fn take_mark(&self, entry_id: &str) -> Result<bool, FilesError> {
+        if let Some(looking) = self.still_looked_at(&json!({ "id": entry_id }))? {
+            return Err(looking);
+        }
         Ok(self.unmark(entry_id)? == Unmarked::Done)
     }
 
