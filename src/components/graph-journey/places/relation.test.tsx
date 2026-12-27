@@ -182,6 +182,7 @@ describe("what a relation asks", () => {
           kind: null,
           priorities: [],
           tags: [],
+          excludedTags: [],
           properties: [],
         },
       },

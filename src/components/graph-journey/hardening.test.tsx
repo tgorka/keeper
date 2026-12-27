@@ -573,7 +573,12 @@ describe("graph.find's limits (finding 5)", () => {
     return t;
   }
   const add = (label: string, value: string) => {
-    const input = within(filterBar()).getByRole("textbox", { name: label });
+    const input = within(filterBar()).getByRole(
+      label === "Filter by tag" ? "combobox" : "textbox",
+      {
+        name: label,
+      },
+    );
     fireEvent.change(input, { target: { value } });
     fireEvent.keyDown(input, { key: "Enter" });
   };

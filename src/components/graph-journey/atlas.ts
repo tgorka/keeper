@@ -165,6 +165,14 @@ interface Known {
   stones: Map<string, Promise<GraphRiverStoneVm>>;
   /** The way from the root to a folder a topic tags. */
   paths: Map<string, Promise<GraphRiverNodeVm[]>>;
+  /** The domain's tags, read once per revision from `graph.vocabulary`. */
+  tags: Promise<readonly TagOption[]> | null;
+}
+
+/** One tag offered for filtering, with how many active nodes carry it across the read drives. */
+export interface TagOption {
+  text: string;
+  count: number;
 }
 
 /** A collection a stone reads its members from; `except` is a member drawn elsewhere. */
@@ -254,6 +262,7 @@ export interface AtlasSearch extends AskedWhere {
   kind: string | null;
   priorities: GraphRiverPriority[];
   tags: string[];
+  excludedTags?: string[];
   properties: string[];
   limit: number;
   after?: string | null;
@@ -720,6 +729,7 @@ export class Atlas {
         children: new Map(),
         stones: new Map(),
         paths: new Map(),
+        tags: null,
       };
       this.known.set(key, known);
     }
@@ -2071,6 +2081,9 @@ export class Atlas {
       ...(question.kind === null ? {} : { kind: question.kind }),
       ...(question.priorities.length === 0 ? {} : { priorities: question.priorities }),
       ...(question.tags.length === 0 ? {} : { tags: question.tags }),
+      ...((question.excludedTags?.length ?? 0) === 0
+        ? {}
+        : { excluded_tags: question.excludedTags }),
       ...(question.properties.length === 0 ? {} : { properties: question.properties }),
     };
     const asks = scope.places.map(
@@ -2189,6 +2202,58 @@ export class Atlas {
     return (await byQuery()).propertiesCalled(this, written, this.readable(hidden));
   }
 
+  /** Every tag used across the visible (or selected) drives on this device, most used first. */
+  async tags(
+    hidden: readonly string[] = [],
+    drives: readonly string[] | null = null,
+  ): Promise<TagOption[]> {
+    if (!this.queries) return [];
+    const asked =
+      drives === null
+        ? this.readable(hidden)
+        : this.drives.filter(
+            (drive) => drives.includes(driveKey(drive)) && !this.absent.has(driveKey(drive)),
+          );
+    if (asked.length === 0) return [];
+    const perDrive = await Promise.allSettled(
+      asked.map((drive) => {
+        const key = driveKey(drive);
+        const known = this.of(drive);
+        if (known.tags !== null) return known.tags;
+        const reading = this.client
+          .call("graph.vocabulary", { target: { server: drive.server, domain: drive.domain } })
+          .then(
+            (output) => {
+              const list = output.tags.map(({ text, count }) => ({ text, count }));
+              // If `forget(drive)` invalidated this entry while in flight, do not rewind `known`.
+              if (this.known.get(key) !== known) return list;
+              this.noted(drive, output.revision);
+              const current = this.of(drive);
+              if (current.tags === null) current.tags = Promise.resolve(list);
+              return list;
+            },
+            (error: unknown) => {
+              if (known.tags === reading) known.tags = null;
+              if (!notHere(error)) logPart(error);
+              return [] as readonly TagOption[];
+            },
+          );
+        known.tags = reading;
+        return reading;
+      }),
+    );
+    const merged = new Map<string, number>();
+    for (const result of perDrive) {
+      if (result.status !== "fulfilled") continue;
+      for (const { text, count } of result.value) {
+        merged.set(text, (merged.get(text) ?? 0) + count);
+      }
+    }
+    return [...merged.entries()]
+      .map(([text, count]) => ({ text, count }))
+      .sort((a, b) => b.count - a.count || byText(a.text, b.text));
+  }
+
   /** The hit a node of a query's answer is. */
   hitOf(drive: DomainVm, one: GraphPlacedNodeVm): SearchHit {
     const placed = this.placed(drive, one);
@@ -2231,8 +2296,13 @@ function narrowed(input: Omit<GraphFindInput, "target">): boolean {
   return (
     input.text != null ||
     input.kind != null ||
-    [input.tags, input.priorities, input.incoming, input.outgoing, input.properties].some(
-      (list) => (list?.length ?? 0) > 0,
-    )
+    [
+      input.tags,
+      input.excluded_tags,
+      input.priorities,
+      input.incoming,
+      input.outgoing,
+      input.properties,
+    ].some((list) => (list?.length ?? 0) > 0)
   );
 }

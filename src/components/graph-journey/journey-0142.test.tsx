@@ -462,7 +462,7 @@ describe("one current-stone file browser (E04-REQ-04..08)", () => {
     expect(within(list).getAllByRole("link")).toHaveLength(23);
     expect(filterField()).toHaveFocus();
     const add = (name: string, value: string) => {
-      const input = screen.getByRole("textbox", { name });
+      const input = screen.getByRole(name === "Filter by tag" ? "combobox" : "textbox", { name });
       fireEvent.change(input, { target: { value } });
       fireEvent.keyDown(input, { key: "Enter" });
     };
