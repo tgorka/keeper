@@ -32,8 +32,17 @@ export const MOCK_LINUX_UPDATE_HOW = MOCK_NIX
  *  build: the Mac's glyph chord, or Rust's `chord_label` for Linux. */
 export const MOCK_ACTIONS = (
   [
+    ["open-river", "Open River", null, null],
+    ["open-home", "Open Home", null, null],
     ["open-inbox", "Open Inbox", "⌘1", "Alt+1"],
     ["open-archive", "Open Archive", "⌘2", "Alt+2"],
+    ["open-agents", "Open Agents", null, null],
+    ["open-sync", "Open Sync", null, null],
+    ["open-files", "Open Files", null, null],
+    ["open-notes", "Open Notes", null, null],
+    ["open-keeperbook", "Open Keeperbook", null, null],
+    ["open-graph", "Open Graph", null, null],
+    ["open-settings", "Open Settings", null, null],
     ["new-chat", "New Chat", "⌘N", "Alt+N"],
     ["notes-new", "New Note", "⌘⌥N", "Ctrl+Alt+N"],
     ["notes-capture", "Quick Capture", "⌘⌥K", "Ctrl+Alt+K"],

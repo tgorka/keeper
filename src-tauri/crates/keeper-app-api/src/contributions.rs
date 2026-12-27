@@ -1,9 +1,9 @@
 //! App-module UI contribution identifiers and static contribution catalogue.
 
 use keeper_runtime_api::{
-    CapabilityFlag, CommandArgument, CommandContribution, Condition, Contributions, DocumentArea,
-    PanelKindDecl, Requirement, SettingsCategoryDecl, SettingsSectionContribution, SlotDecl,
-    SlotFill, ViewContribution,
+    ActionContribution, CapabilityFlag, CommandArgument, CommandContribution, Condition,
+    Contributions, DocumentArea, PanelKindDecl, Requirement, SettingsCategoryDecl,
+    SettingsSectionContribution, SlotDecl, SlotFill, ViewContribution,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -860,8 +860,91 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             condition: Condition::ALWAYS,
         },
     ],
-    // Keeper's own actions stay in `keeper_core::palette`.
-    actions: &[],
+    // Navigation actions for app views not already listed in `keeper_core::palette`
+    // (all-in-river E01-REQ-10), each gated with the exact `Condition` of its
+    // `ViewContribution`. None carries a shortcut chip: no shipped JS hook binds one.
+    actions: &[
+        ActionContribution {
+            id: "open-home",
+            title: "Open Home",
+            category: "Navigation",
+            keywords: &["home", "drives", "start"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+        ActionContribution {
+            id: "open-agents",
+            title: "Open Agents",
+            category: "Navigation",
+            keywords: &["agents", "sessions", "ai"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+        ActionContribution {
+            id: "open-sync",
+            title: "Open Sync",
+            category: "Navigation",
+            keywords: &["sync", "drives", "replication"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+        ActionContribution {
+            id: "open-files",
+            title: "Open Files",
+            category: "Navigation",
+            keywords: &["files", "folders", "documents"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+        ActionContribution {
+            id: "open-notes",
+            title: "Open Notes",
+            category: "Navigation",
+            keywords: &["notes", "vault", "markdown"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::on(CapabilityFlag::Notes),
+        },
+        ActionContribution {
+            id: "open-keeperbook",
+            title: "Open Keeperbook",
+            category: "Navigation",
+            keywords: &["keeperbook", "notebooks", "handwriting", "ink"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::on(CapabilityFlag::Notes),
+        },
+        ActionContribution {
+            id: "open-graph",
+            title: "Open Graph",
+            category: "Navigation",
+            keywords: &["graph", "knowledge", "nodes"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::on(CapabilityFlag::GraphView),
+        },
+        ActionContribution {
+            id: "open-settings",
+            title: "Open Settings",
+            category: "Navigation",
+            keywords: &["settings", "preferences", "config"],
+            shortcut: None,
+            requires_open_chat: false,
+            toggle_group: None,
+            condition: Condition::ALWAYS,
+        },
+    ],
     panel_kinds: &[
         PanelKindDecl {
             id: PanelKind::Note.id(),
@@ -1203,7 +1286,32 @@ mod tests {
         // texts; what keeper does: seven views, four settings, and how a log opens; old versions: two
         // views, a page, a setting; and how a room opens.
         assert_eq!(CONTRIBUTIONS.fills.len(), 27);
+        assert_eq!(CONTRIBUTIONS.actions.len(), 8);
         assert_eq!(CONTRIBUTIONS.commands.len(), 2);
+    }
+
+    #[test]
+    fn contributed_navigation_actions_match_their_view_conditions() {
+        let mut seen = HashSet::new();
+        for action in CONTRIBUTIONS.actions {
+            assert!(seen.insert(action.id), "duplicate action id: {}", action.id);
+            assert_eq!(action.category, "Navigation", "{}", action.id);
+            assert_eq!(action.shortcut, None, "{}", action.id);
+            let view_id = action
+                .id
+                .strip_prefix("open-")
+                .expect("navigation action id starts with open-");
+            let view = CONTRIBUTIONS
+                .views
+                .iter()
+                .find(|v| v.id == view_id)
+                .unwrap_or_else(|| panic!("no view matching {}", action.id));
+            assert_eq!(
+                action.condition, view.condition,
+                "condition mismatch for {}",
+                action.id
+            );
+        }
     }
 
     /// E03-REQ-01, E03-REQ-03: a node's four slots take modules' fills alone,

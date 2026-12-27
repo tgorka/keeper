@@ -501,4 +501,88 @@ mod tests {
             ["fixture-on-graph"]
         );
     }
+
+    /// E01-REQ-10: the app's contributed view-navigation actions pass the
+    /// reserved-id start check, honor `Notes` and `GraphView` capability
+    /// conditions, and surface in `PaletteIndex::query` and `registry_sections`.
+    #[test]
+    fn contributed_view_navigation_actions_gate_and_query() {
+        let core = Core::start(start_with()).expect("the app's own list starts");
+        let base_caps = capabilities(false);
+        let base_ids: Vec<String> = present(core.runtime().actions(), &base_caps, true)
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(
+            base_ids,
+            [
+                "open-home",
+                "open-agents",
+                "open-sync",
+                "open-files",
+                "open-settings",
+            ]
+        );
+
+        let full_caps = CapabilitiesVm {
+            notes: true,
+            graph_view: true,
+            ..base_caps
+        };
+        let extra = present(core.runtime().actions(), &full_caps, true);
+        let full_ids: Vec<&str> = extra.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            full_ids,
+            [
+                "open-home",
+                "open-agents",
+                "open-sync",
+                "open-files",
+                "open-notes",
+                "open-keeperbook",
+                "open-graph",
+                "open-settings",
+            ]
+        );
+
+        let index = keeper_core::palette::PaletteIndex::new();
+        for (needle, expected_id) in [
+            ("settings", "open-settings"),
+            ("keeperbook", "open-keeperbook"),
+            ("files", "open-files"),
+            ("agents", "open-agents"),
+            ("sync", "open-sync"),
+            ("home", "open-home"),
+            ("notes", "open-notes"),
+            ("graph", "open-graph"),
+        ] {
+            let res = index.query(
+                needle,
+                keeper_core::vm::PaletteMode::Action,
+                false,
+                true,
+                true,
+                false,
+                false,
+                &extra,
+            );
+            assert!(
+                res.actions.iter().any(|a| a.id == expected_id),
+                "query `{needle}` missing `{expected_id}` in {:?}",
+                res.actions.iter().map(|a| &a.id).collect::<Vec<_>>()
+            );
+        }
+
+        let sections = keeper_core::palette::registry_sections(true, true, false, false, &extra);
+        let nav = sections
+            .iter()
+            .find(|s| s.category == "Navigation")
+            .expect("Navigation section");
+        for id in full_ids {
+            assert!(
+                nav.items.iter().any(|item| item.id == id),
+                "Navigation section missing `{id}`"
+            );
+        }
+    }
 }

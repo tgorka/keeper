@@ -32,7 +32,21 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   works too. Measured in WebKitGTK with software drawing, covered against unmounted: at rest 2.5 % of a core against 2.0; a letter 12.6 ms
   against 11.1 at 5 changes a second and 11.5 against 12.1 at 20; coming back 155 ms against 254. Memory and the real graphics card are
   not measured yet.
-- **Alt 1 to 5 are the flags in a view too.** On Linux they win there over keeper's view chords, as they do on the map.
+- **Alt 1 to 5 are the flags in a view too (AR/AD-9, E01-REQ-07).** On Linux, while the River is active (`riverState === "there"`),
+  `riverFlagsOwnNumberChords()` yields `Alt+1..5` in `useViewShortcuts`, `useApprovalShortcut`, `useBridgesShortcut`, and
+  `useRecordingShortcut` so the River's flags own them everywhere (keeping `Alt+7` for Companion, macOS `⌘1..5`, and Linux `Alt+1..5`
+  whenever the River is absent, hidden, or failed); the command palette and cheat sheet withhold `Alt+1..5` shortcut badges while flags
+  own them.
+- **Every way in lands over the River (E01-REQ-08, E01-REQ-09, E01-REQ-10).** Raising keeper with the OS global summon hotkey leaves the
+  window on the River or whichever room was open when `riverState === "there"` (retaining the legacy Inbox raise without a River). When
+  this device's home hides a standing desktop room while the River is present and healthy, `leaveHiddenView` closes the room back to
+  `RIVER_VIEW` before falling back to `present[0]` (leaving phone stack roots and requests from non-hidden views untouched). Links
+  (`keeper://view/<id>`, `keeper://d/...`), `window.show` (restoring the exact open room and underlying River snapshot on Back),
+  notifications, tray note triggers, and start views all route through `primaryViewStore` / `holdViewDoor` / `leaveKeepingDrafts`
+  (re-entrancy safe). Every view, the River, and Settings has a capability-gated Navigation action in the palette via module
+  `ActionContribution`s (`open-river` from `keeper-graph`; `open-home`, `open-agents`, `open-sync`, `open-files`, `open-notes`,
+  `open-keeperbook`, `open-graph`, `open-settings` from `keeper-app-api`), filtered by `ACTION_VIEW` against hidden views and dispatched
+  through `actions.ts`.
 - **Ask stays beside the stone where free water fits.** When `roomAskWater` finds at least `OF_A_CONVERSATION.bank` (210 px) of free water
   between channels to the right of a room's rock (capped at 418 px), the folded Ask bar and unfolded conversation stand there
   (`data-room-ask`), clearing the room's drawn face by at least 6 px (`about` is `null` while a room stands so hidden map nodes never

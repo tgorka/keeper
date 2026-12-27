@@ -9,7 +9,7 @@
  */
 import { toast } from "sonner";
 import { hiddenViews } from "@/lib/stores/hidden-views";
-import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 
 /**
  * Each view's name, as the shell registry titles it. Spelled here because quick
@@ -35,7 +35,8 @@ export const VIEW_NAME: Record<PrimaryView, string> = {
 
 /** What a person reads when they ask for something of a hidden view. */
 export function hiddenViewSentence(view: PrimaryView): string {
-  return `keeper does not show ${VIEW_NAME[view]} on this device.`;
+  const name = view === RIVER_VIEW ? "River" : VIEW_NAME[view];
+  return `keeper does not show ${name} on this device.`;
 }
 
 /** Whether `view` is not hidden; when it is, the person is told so. */
