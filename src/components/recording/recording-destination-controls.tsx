@@ -88,6 +88,7 @@ import {
   recordingSettingsStore,
   useRecordingSettings,
 } from "@/lib/stores/recording-settings";
+import { savedWhen } from "@/lib/typed-fields";
 
 /** Field label (recording voice: sentence case). */
 export const DESTINATION_FOLDER_LABEL = "Folder";
@@ -541,6 +542,7 @@ export function RecordingDestinationControls({
           <Label htmlFor={templateFieldId}>{DESTINATION_TEMPLATE_LABEL}</Label>
           <div className="flex min-w-0 items-center gap-1">
             <Input
+              {...savedWhen(template === null || template === settings?.pathTemplate)}
               id={templateFieldId}
               className="w-64 font-mono text-xs"
               data-testid={DESTINATION_TEMPLATE_TESTID}

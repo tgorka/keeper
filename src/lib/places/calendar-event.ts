@@ -24,6 +24,7 @@ import { logFailure } from "@/lib/failure";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { onTied, tieTo, untie, type What } from "@/lib/meetings";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import type { JoinedEvent } from "./calendar-days";
 import type { EventHere } from "./calendar-open";
 
@@ -155,6 +156,7 @@ export function eventFace(state: EventState, go: EventGo): PlaceFace {
           value: asking.text,
           placeholder: `Its title, in ${of.at.domain}`,
           change: go.change,
+          typed: NOTHING_TO_KEEP,
         },
       ],
       acts: [],

@@ -21,6 +21,7 @@ import { type PromptToken, replaceSpan, tokenAtCaret } from "@/lib/notes/prompt-
 import { notesFiltersStore, type TagChip, useNotesFiltersStore } from "@/lib/stores/notes-filters";
 import { notesVaultsStore, useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 export function SearchField({
@@ -239,6 +240,7 @@ export function SearchField({
               {children}
             </div>
             <textarea
+              {...NOTHING_TO_KEEP}
               {...NO_TEXT_SUBSTITUTION}
               ref={attach}
               rows={1}

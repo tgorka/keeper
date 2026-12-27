@@ -52,6 +52,7 @@ import {
   notesBodyWrite,
 } from "@/lib/ipc/client";
 import { attachmentName, bodyWithAttachments, planAttachments } from "@/lib/notes/attach";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 
 /** The dialog's accessible name, and the word on the control that opens it. */
 export const ATTACH_TO_NOTE_LABEL = "Attach to note";
@@ -230,6 +231,7 @@ export function AttachToNoteDialog({ vaultId, sources, onClose }: AttachToNoteDi
         </DialogHeader>
 
         <Input
+          {...NOTHING_TO_KEEP}
           aria-label={ATTACH_SEARCH_LABEL}
           placeholder={ATTACH_SEARCH_LABEL}
           value={query}

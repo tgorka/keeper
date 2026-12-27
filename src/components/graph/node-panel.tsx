@@ -48,6 +48,7 @@ import { HeldWords, keptTextsStore, type Turn, turnNow } from "@/lib/kept-texts"
 import { showEntryInFiles } from "@/lib/stores/files-target";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import { GraphCombobox } from "./graph-combobox";
 
@@ -714,6 +715,7 @@ function NodeHeader({
           }}
         >
           <Input
+            {...KEPT}
             aria-label="Title"
             value={title}
             onChange={(e) => {
@@ -811,6 +813,7 @@ function NodeHeader({
           }}
         >
           <Textarea
+            {...KEPT}
             aria-label="Description"
             value={description}
             onChange={(e) => {

@@ -14,6 +14,7 @@ import { notesServiceFileNamesGet, notesServiceFileNamesSet } from "@/lib/ipc/cl
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useSettingLocked } from "@/lib/stores/config-layers";
 import { useNotesSearchState } from "@/lib/stores/notes-search-state";
+import { SAVED_ON_LEAVING } from "@/lib/typed-fields";
 
 export const NOTES_SEARCH_SETTINGS_TITLE = "Notes search";
 export const NOTES_MEANING_OFF_NOTICE =
@@ -90,6 +91,7 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
         <Label htmlFor="notes-service-files">Service files</Label>
         <FileControlled settingKey="notes.service_file_names" />
         <Input
+          {...SAVED_ON_LEAVING}
           id="notes-service-files"
           value={names}
           disabled={!loaded || saving || serviceFilesLocked}

@@ -29,6 +29,7 @@ import {
   useRecordingSettingsWriter,
 } from "@/lib/stores/recording-settings";
 import { refreshTranscription, useTranscriptionStore } from "@/lib/stores/transcription";
+import { savedWhen } from "@/lib/typed-fields";
 
 /** Segment-size field label (recording voice: sentence case). */
 export const SEGMENT_SIZE_LABEL = "Segment size (MB)";
@@ -124,6 +125,7 @@ export function RecordingSettingsControls() {
       <div className="flex items-center justify-between gap-2">
         <Label htmlFor={segmentFieldId}>{SEGMENT_SIZE_LABEL}</Label>
         <Input
+          {...savedWhen(segmentDraft === null)}
           id={segmentFieldId}
           type="number"
           min={RECORDING_SEGMENT_MB_MIN}
@@ -146,6 +148,7 @@ export function RecordingSettingsControls() {
       <div className="flex items-center justify-between gap-2">
         <Label htmlFor={durationFieldId}>{DURATION_CAP_LABEL}</Label>
         <Input
+          {...savedWhen(durationDraft === null)}
           id={durationFieldId}
           type="number"
           min={RECORDING_DURATION_CAP_MINUTES_MIN}

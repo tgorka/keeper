@@ -34,6 +34,7 @@ import { Told } from "./told";
 import { useCheck } from "./use-check";
 import { writeName } from "./write-name";
 import "./cypher.css";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 
 const LABEL = "Cypher query";
 
@@ -324,6 +325,7 @@ export default function CypherPanel(props: CypherPanelProps) {
             <div ref={host} hidden={!mounted} />
             {!mounted && (
               <textarea
+                {...NOTHING_TO_KEEP}
                 ref={plain}
                 aria-label={LABEL}
                 aria-describedby={line}

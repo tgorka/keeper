@@ -40,6 +40,7 @@ import {
 import { purgeDrafts } from "@/lib/kept-drafts";
 import { useSettingLocked } from "@/lib/stores/config-layers";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { SECRET, savedWhen } from "@/lib/typed-fields";
 
 export const AGENTS_SERVER_TITLE = "Agents server";
 export const AGENTS_SERVER_NOTE =
@@ -183,6 +184,7 @@ export function AgentsServerSection({ open }: { open: boolean }) {
           }}
         >
           <Input
+            {...savedWhen(draft.trim() === (status.server ?? ""))}
             id={`${id}-server`}
             inputMode="url"
             value={draft}
@@ -277,6 +279,7 @@ export function AgentsServerSection({ open }: { open: boolean }) {
           <Label htmlFor={`${id}-code`}>{PAIR_CODE_LABEL}</Label>
           <div className="flex min-w-0 items-center gap-2">
             <Input
+              {...SECRET}
               id={`${id}-code`}
               value={code}
               autoComplete="off"

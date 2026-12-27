@@ -48,6 +48,7 @@ import { useAccountsStore } from "@/lib/stores/accounts";
 import { composerStore } from "@/lib/stores/composer";
 import { newChatStore, useNewChatStore } from "@/lib/stores/new-chat";
 import { roomsStore } from "@/lib/stores/rooms";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 
 export function NewChatDialog() {
   const isOpen = useNewChatStore((s) => s.isOpen);
@@ -287,6 +288,7 @@ function NewChatForm({ onNotInvited }: { onNotInvited: (made: MadeGroup) => void
                   {support?.identifierHint ?? "Identifier"}
                 </Label>
                 <Input
+                  {...NOTHING_TO_KEEP}
                   id="new-chat-identifier"
                   aria-label="Identifier"
                   value={identifier}

@@ -38,6 +38,7 @@ import {
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { clock } from "./editor/media-playback";
 
 export const MEDIA_PICKER_TITLE = "Insert a media player";
@@ -200,6 +201,7 @@ function RecordingChoices({
         Search recordings
       </label>
       <Input
+        {...NOTHING_TO_KEEP}
         id={`${id}-search`}
         placeholder="Search recordings"
         value={query}

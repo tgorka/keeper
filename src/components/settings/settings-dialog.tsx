@@ -88,6 +88,7 @@ import { presentSections, useShellRegistry } from "@/lib/stores/shell-registry";
 import { verificationStore } from "@/lib/stores/verification";
 import { useVoiceStore } from "@/lib/stores/voice";
 import { wizardStore } from "@/lib/stores/wizard";
+import { savedWhen } from "@/lib/typed-fields";
 
 interface SettingsDialogProps {
   /** Whether the dialog is open (controlled by the caller). */
@@ -935,6 +936,7 @@ export function PrivacySection({ open }: { open: boolean }) {
         <div className="flex shrink-0 items-center gap-2">
           <FileControlled settingKey="undo_send.window" />
           <Input
+            {...savedWhen(chatWindow.failure === null)}
             id="undo-send-window"
             type="number"
             min={0}
@@ -957,6 +959,7 @@ export function PrivacySection({ open }: { open: boolean }) {
         <div className="flex shrink-0 items-center gap-2">
           <FileControlled settingKey="undo_send.agent_window" />
           <Input
+            {...savedWhen(agentWindow.failure === null)}
             id="undo-send-agent-window"
             type="number"
             min={0}

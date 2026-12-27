@@ -9,6 +9,7 @@
  * values land solely in the local session manifest.
  */
 import { create } from "zustand";
+import { keepsTextsOf } from "@/lib/kept-store-texts";
 
 export interface RecordingMetaCustomRow {
   /** The field's user-chosen name. */
@@ -45,6 +46,20 @@ const EMPTY: RecordingMetaFields = {
   tags: "",
   custom: [],
 };
+
+/** The fields as one text, a line for each that holds something: as they are kept where nobody saved them. */
+export function metaText({ title, participants, note, tags, custom }: RecordingMetaFields): string {
+  return [
+    ["Title", title],
+    ["Participants", participants],
+    ["Note", note],
+    ["Tags", tags],
+    ...custom.map(({ name, value }) => [name, value]),
+  ]
+    .filter(([label, value], at) => value !== "" || (at > 3 && label !== ""))
+    .map(([label, value]) => `${label}: ${value}`)
+    .join("\n");
+}
 
 interface RecordingMetaState {
   /** The fields describing the NEXT session (cleared by `consume`). */
@@ -85,6 +100,15 @@ export const recordingMetaStore = create<RecordingMetaState>((set, get) => ({
 }));
 
 export const useRecordingMeta = recordingMetaStore;
+
+const keepNext = keepsTextsOf(() => recordingMetaStore.setState({ fields: EMPTY, last: null }));
+recordingMetaStore.subscribe(({ fields }, before) => {
+  if (fields === before.fields) return;
+  const text = metaText(fields);
+  keepNext(
+    text === "" ? [] : [{ of: "next recording", name: "Details of the next recording", text }],
+  );
+});
 
 /**
  * The next-session metadata as it crosses the wire: every field optional, an

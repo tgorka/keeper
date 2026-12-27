@@ -102,6 +102,7 @@ import { voiceAuthorize, voiceAvailability, voiceLocaleSet, voiceWakeSet } from 
 import { useFailureNotice } from "@/lib/stores/failure-notices";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { isListening, useVoiceStore, voiceStore } from "@/lib/stores/voice";
+import { savedWhen } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** The switch's label. */
@@ -300,6 +301,7 @@ export function VoiceWake({ className }: { className?: string } = {}) {
           {WAKE_PHRASE_LABEL}
         </Label>
         <Input
+          {...savedWhen(draft === held)}
           id={phraseId}
           value={draft}
           disabled={busy}
@@ -320,6 +322,7 @@ export function VoiceWake({ className }: { className?: string } = {}) {
           {STOP_PHRASE_LABEL}
         </Label>
         <Input
+          {...savedWhen(stopDraft === heldStop)}
           id={stopId}
           value={stopDraft}
           disabled={busy}

@@ -15,6 +15,7 @@ import { editCounts, followEdits } from "@/lib/close-edits";
 import {
   chatDraftRevision,
   draftsWritten,
+  type FlushReason,
   failedChatDrafts,
   followFailedChatDrafts,
   hasActiveChatWrites,
@@ -50,12 +51,15 @@ import {
   type Untold,
   untold,
 } from "@/lib/kept-texts";
+import { followTypedFields } from "@/lib/typed-fields";
 
 export const WORDS_AFTER_MS = 400;
 export const WORDS_AT_LEAST_MS = 1_500;
 export const ANSWERED_WITHIN_MS = 5_000;
 /** Bound for an immediate shutdown flush, inside Rust's 3 s `WRITTEN_WITHIN`. */
 export const STOP_ANSWERED_WITHIN_MS = 2_000;
+/** How long the page may take for its answer, by why it is asked. */
+const stopAnsweredWithin = (_reason: FlushReason): number => STOP_ANSWERED_WITHIN_MS;
 const AGAIN_MS = 250;
 const AGAIN_LATER_MS = 5_000;
 const KEPT_TOAST = "kept-text";
@@ -137,6 +141,7 @@ export function startCloseReport(): CloseReport {
   };
 
   const unfollowChatFailures = followFailedChatDrafts(syncFailureBanner);
+  const unfollowFields = followTypedFields();
 
   /** This page's number with Rust; `null` until it is known. What waits on the disk is another question. */
   let page: number | null = null;
@@ -272,7 +277,7 @@ export function startCloseReport(): CloseReport {
     // deadline inside Rust's 3 s `WRITTEN_WITHIN`. Starting `writeAllNow(reason)` first invokes
     // every registered writer synchronously up to its first `await`, so dirty notes and recording
     // notes rescue synchronously BEFORE `flushTexts` snapshots `untold()`.
-    const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
+    const deadline = Date.now() + stopAnsweredWithin(reason);
     const remainingMs = () => Math.max(0, deadline - Date.now());
     const runBoundedWriting = () => {
       const writing = writeAllNow(reason).then(async (all) => (await draftsWritten()) && all);
@@ -692,6 +697,7 @@ export function startCloseReport(): CloseReport {
       for (const timer of [pause, latest, retry, again]) clearTimeout(timer);
       unfollow();
       unfollowChatFailures();
+      unfollowFields();
     },
   };
 }

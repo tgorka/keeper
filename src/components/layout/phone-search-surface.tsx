@@ -44,6 +44,7 @@ import {
   searchSurfaceStore,
   useSearchSurfaceStore,
 } from "@/lib/stores/search-surface";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Debounce (ms) before a keystroke fires `palette_query` (matches the desktop palette). */
@@ -288,6 +289,7 @@ export function PhoneSearchSurface() {
                     </span>
                   </InputGroupAddon>
                   <InputGroupInput
+                    {...NOTHING_TO_KEEP}
                     autoFocus
                     value={value}
                     onChange={(e) => setValue(e.target.value)}

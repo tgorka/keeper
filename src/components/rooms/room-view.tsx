@@ -50,12 +50,15 @@ import {
 } from "react";
 import { Button } from "@/components/ui/button";
 import { type CoreInput, type CoreOutput, coreClient, isCoreError } from "@/lib/core";
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { formatRoomTimestamp } from "@/lib/format-time";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import {
   clearSentFromDraft,
+  isRoomDraftKept,
   placeHandoverInRoomDraft,
   readRoomDraft,
   roomDraftKey,
@@ -230,6 +233,10 @@ export const RoomView = forwardRef<RoomViewHandle, RoomViewProps>(function RoomV
     }
   }, [draftHandover, view, handOverDraft, roomId]);
 
+  useEffect(
+    () => writesWhenAsked(() => isRoomDraftKept(targetKeyRef.current, draftRef.current)),
+    [],
+  );
   const updateDraft = useCallback(
     (next: string) => {
       draftRef.current = next;
@@ -1257,6 +1264,7 @@ export const RoomView = forwardRef<RoomViewHandle, RoomViewProps>(function RoomV
 
             <div className="flex items-end gap-2">
               <textarea
+                {...KEPT}
                 ref={composerRef}
                 aria-label="Message"
                 rows={2}

@@ -56,6 +56,7 @@ import {
 import { accountStore, useAccountStore } from "@/lib/stores/account";
 import { ANDROID_FACTS } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { SECRET } from "@/lib/typed-fields";
 
 export const SETUP_SHEET_TITLE = "Set up an account";
 export const SETUP_RESOLVING = "Reading the setup link…";
@@ -251,6 +252,7 @@ export function SetupLinkField({ id }: { id: string }) {
       <Label htmlFor={id}>{SETUP_LINK_LABEL}</Label>
       <div className="flex flex-wrap gap-2">
         <Input
+          {...SECRET}
           id={id}
           className="min-w-48 flex-1 font-mono"
           autoComplete="off"

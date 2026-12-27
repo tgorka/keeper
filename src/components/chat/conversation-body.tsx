@@ -54,6 +54,7 @@ import { UtdStub } from "@/components/chat/utd-stub";
 import { Skeleton } from "@/components/ui/skeleton";
 import { isInFront, useInFront } from "@/hooks/use-in-front";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import type {
   FileAnswers,
@@ -89,6 +90,7 @@ import {
   unsubscribeTyping,
 } from "@/lib/ipc/client";
 import { subscribeThread } from "@/lib/ipc/messenger/threads";
+import { keptTextsStore } from "@/lib/kept-texts";
 import { useRoom } from "@/lib/room/room";
 import { useAccountStatus } from "@/lib/stores/account-status";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -485,6 +487,7 @@ export function ConversationBody({
     setPagination({ state: "idle", hitStart: false });
     setPaginationError(false);
     paginatingRef.current = false;
+    const { editors } = keptTextsStore.getState();
     prevScrollHeight.current = 0;
     wasNearBottom.current = true;
     prevItemCount.current = 0;
@@ -562,7 +565,9 @@ export function ConversationBody({
         void unsubscribeTimeline(accountId, subscriptionId);
       }
       const { thread: name } = timeline.getState();
-      if (name !== null && underWay.current === 0) {
+      // What somebody else typed here stays theirs: their composer has it kept.
+      const isTheirs = keptTextsStore.getState().editors === editors;
+      if (name !== null && underWay.current === 0 && isTheirs) {
         // An edit's text is that message's, not something to send.
         const editing = composer.getState().pending?.mode === "edit";
         const text = editing ? beforeEdit.current : unsent.current;
@@ -944,6 +949,10 @@ export function ConversationBody({
   const keepingUnsent = useCallback(
     async (send: () => Promise<void>) => {
       underWay.current += 1;
+      // Of an answer that is on its way from a thread that was closed nobody knows yet whether it goes.
+      const forget = writesWhenAsked(
+        () => threadName.current === null || timeline.getState().view !== null,
+      );
       try {
         await send();
       } catch (raw) {
@@ -959,6 +968,7 @@ export function ConversationBody({
         }
         throw raw;
       } finally {
+        forget();
         underWay.current -= 1;
       }
     },

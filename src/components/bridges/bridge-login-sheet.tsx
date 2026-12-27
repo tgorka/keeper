@@ -43,6 +43,7 @@ import type { BridgeLoginVm, LoginFieldVm } from "@/lib/ipc/client";
 import { bridgeBotRoom } from "@/lib/ipc/client";
 import { useHiddenViews } from "@/lib/stores/home";
 import { roomsStore } from "@/lib/stores/rooms";
+import { SECRET } from "@/lib/typed-fields";
 
 /** How long "Linked ✓" shows before the Sheet auto-advances (ms). */
 const SUCCESS_AUTO_ADVANCE_MS = 1500;
@@ -338,6 +339,7 @@ function FieldInput({
       {isCodeField(field.fieldType) ? (
         <InputGroup>
           <InputGroupInput
+            {...SECRET}
             id={`bridge-login-field-${field.id}`}
             inputMode="numeric"
             autoComplete="one-time-code"
@@ -347,6 +349,7 @@ function FieldInput({
         </InputGroup>
       ) : (
         <Input
+          {...SECRET}
           id={`bridge-login-field-${field.id}`}
           type={isSecretField(field.fieldType) ? "password" : "text"}
           value={value}

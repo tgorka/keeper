@@ -45,6 +45,7 @@ import { RecordingNoteStub } from "@/components/recording/recording-note-stub";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { logFailure } from "@/lib/failure";
 import type { RecordingSessionMetaVm, RecordingSummaryVm } from "@/lib/ipc/client";
 import {
@@ -56,7 +57,7 @@ import {
 import { formatSize } from "@/lib/recording-format";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { REVEAL_LABEL } from "@/lib/stores/platform";
-import type { RecordingMetaFields } from "@/lib/stores/recording-meta";
+import { metaText, type RecordingMetaFields } from "@/lib/stores/recording-meta";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 
@@ -417,6 +418,15 @@ export function RecordingSummaryCard({
   // untitled session is exactly that case), and nothing to send twice while a
   // save is in flight.
   const saveDisabled = saving || (!titleChanged && !detailsChanged);
+  const kept = useKeptField({
+    of: JSON.stringify(["recording", sessionFolder]),
+    name: `Details of ${named ? `“${effectiveTitle}”` : "a recording"}`,
+    text: editing ? metaText({ ...details, title: draft }) : null,
+    base: metaText({
+      ...(stored === null ? EMPTY_DETAILS : detailsOf(stored)),
+      title: effectiveTitle ?? "",
+    }),
+  });
 
   /**
    * Commit the edit; print a refusal in the fault slot and keep the editor open
@@ -461,6 +471,7 @@ export function RecordingSummaryCard({
         setMoved({ from: sessionFolder, summary });
         onRetitled?.(summary);
       }
+      kept.settle();
       setEditing(false);
     } catch (raw) {
       logFailure("recording.retitle")(raw);
@@ -487,7 +498,7 @@ export function RecordingSummaryCard({
             active-recording banner keeps its ticking elapsed out of one. */}
         <div className="flex flex-col gap-1">
           {editing ? (
-            <div className="flex flex-col gap-3">
+            <div {...kept.field} className="flex flex-col gap-3">
               <div className="flex items-center gap-1">
                 <Input
                   ref={fieldRef}

@@ -14,6 +14,7 @@ import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
 import { filesRoles, filesSetRoles } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { savedWhen } from "@/lib/typed-fields";
 
 export const DRIVE_ROLES_LEGEND = "What this drive holds";
 export const DRIVE_ROLES_SAVE_LABEL = "Save roles";
@@ -51,6 +52,7 @@ export function DriveRoles({ domain, drive }: { domain: string; drive: string })
   const [draft, setDraft] = useState<Draft | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [isSaved, setSaved] = useState(true);
 
   useEffect(() => {
     let live = true;
@@ -81,6 +83,7 @@ export function DriveRoles({ domain, drive }: { domain: string; drive: string })
     try {
       await filesSetRoles(domain, drive, rolesOf(current));
       setNotice("Saved.");
+      setSaved(true);
     } catch (raw: unknown) {
       logFailure("files.setRoles")(raw);
       setNotice(syncErrorMessage(raw));
@@ -108,14 +111,16 @@ export function DriveRoles({ domain, drive }: { domain: string; drive: string })
               {label}
             </label>
             <Input
+              {...savedWhen(isSaved)}
               aria-label={`${label} folder`}
               className="min-w-0 flex-1"
               disabled={!entry.on}
               placeholder={DRIVE_ROLES_ROOT_PLACEHOLDER}
               value={entry.folder}
-              onChange={(event) =>
-                setDraft({ ...draft, [role]: { ...entry, folder: event.target.value } })
-              }
+              onChange={(event) => {
+                setSaved(false);
+                setDraft({ ...draft, [role]: { ...entry, folder: event.target.value } });
+              }}
             />
           </div>
         );

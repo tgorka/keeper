@@ -5,6 +5,7 @@ import { Label } from "@/components/ui/label";
 import { logFailure } from "@/lib/failure";
 import { type PushGatewayVm, pushGatewayGet, pushGatewaySet } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { savedWhen } from "@/lib/typed-fields";
 
 /** The field's label (98.1, Q4). */
 export const PUSH_GATEWAY_LABEL = "Push gateway";
@@ -99,6 +100,7 @@ export function PushGatewayField({ open }: { open: boolean }) {
         }}
       >
         <Input
+          {...savedWhen(draft.trim() === (held?.url ?? ""))}
           id={inputId}
           inputMode="url"
           value={draft}

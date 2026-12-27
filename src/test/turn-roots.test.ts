@@ -21,16 +21,26 @@ const ROOTS = {
 /** What holds words that are not on the disk yet. Each is mounted under a root above, and nowhere else. */
 const HOLDS_WORDS = [
   "components/agents/session-view.tsx",
+  "components/approval/approval-pane.tsx",
   "components/chat/composer.tsx",
+  "components/chat/conversation-body.tsx",
+  "components/chat/room-people/inline-edit.tsx",
+  "components/chat/room-people/new-group.tsx",
   "components/graph-journey/leaf-viewer.tsx",
+  "components/graph-journey/rules-dialog.tsx",
+  "components/graph-journey/topic-dialog.tsx",
   "components/graph/node-panel.tsx",
+  "components/layout/recording-summary-card.tsx",
   "components/notes/note-editor.tsx",
   "components/recording/recording-note-stub.tsx",
+  "components/rooms/create-room-form.tsx",
+  "components/sessions/promote-panel.tsx",
+  "components/transcription/transcript-viewer.tsx",
   "components/viewers/comments/comments-panel.tsx",
   "components/viewers/use-text-file.ts",
 ];
 const HOLDS =
-  /\b(useUnkeptFile|useSessionDraft|useKeptDraft|useNotesBody|writesWhenAsked|holdFile)\(/;
+  /\b(useUnkeptFile|useSessionDraft|useKeptDraft|useKeptField|useNotesBody|writesWhenAsked|holdFile)\(|<KeepsText\b/;
 
 function sources(dir = src): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -47,6 +57,13 @@ it("has one key on the root of what a person writes in, in every window", () => 
     const text = read(file);
     expect(text, file).toContain(root);
     expect(text, file).toContain("const editors = useEditorsKey(");
+  }
+});
+
+it("has the same key on the dialogs that stand beside that root and are written in", () => {
+  const shell = read("components/layout/app-shell.tsx");
+  for (const dialog of ["LazyNewChatDialog", "LazyTranscribeAFileHost"]) {
+    expect(shell).toContain(`<${dialog} key={editors} />`);
   }
 });
 

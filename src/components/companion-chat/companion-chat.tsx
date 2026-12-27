@@ -49,10 +49,12 @@ import {
   type SelectionRange,
 } from "@/components/voice/dictation-mic";
 import { coreClient, isCoreError } from "@/lib/core";
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import type { CompanionSettingsVm } from "@/lib/ipc/gen/CompanionSettingsVm";
 import { useCompanion } from "@/lib/stores/companion";
 import { openCompanion } from "@/lib/stores/companion-inside";
+import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import {
   type ChatEntry,
@@ -73,6 +75,7 @@ import {
   clearPendingSend,
   clearSentFromDraft,
   hasAppliedHandover,
+  isChatDraftKept,
   markAppliedHandover,
   mergeDraftText,
   mintCommandId,
@@ -738,6 +741,10 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
       void openCompanion({ threadId }).catch(logFailure("companion.open"));
     }, [onOpenInCompanion, threadId]);
 
+    useEffect(
+      () => writesWhenAsked(() => isChatDraftKept(threadIdRef.current, draftRef.current)),
+      [],
+    );
     const handleDraftChange = useCallback(
       (value: string) => {
         setDraftSynced(value);
@@ -1070,6 +1077,7 @@ export const CompanionChat = forwardRef<CompanionChatHandle, CompanionChatProps>
           )}
           <div className="flex items-end gap-2">
             <textarea
+              {...KEPT}
               ref={inputRef}
               aria-label="Message"
               data-testid="companion-chat-input"

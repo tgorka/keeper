@@ -40,6 +40,7 @@ import { useNetworksStore } from "@/lib/stores/networks";
 import { roomsStore, useRoomsStore } from "@/lib/stores/rooms";
 import type { SearchScope } from "@/lib/stores/search";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Debounce (ms) before a keystroke fires `searchArchive`. */
@@ -332,6 +333,7 @@ export function SearchPanel({
 
       <InputGroup>
         <InputGroupInput
+          {...NOTHING_TO_KEEP}
           autoFocus
           placeholder="Search messages"
           value={query}
@@ -340,6 +342,7 @@ export function SearchPanel({
         />
         <InputGroupAddon align="inline-end">
           <input
+            {...NOTHING_TO_KEEP}
             type="date"
             aria-label="Start date"
             className="bg-transparent text-xs text-muted-foreground outline-none"
@@ -347,6 +350,7 @@ export function SearchPanel({
             onChange={(e) => setStartDate(e.target.value === "" ? null : e.target.value)}
           />
           <input
+            {...NOTHING_TO_KEEP}
             type="date"
             aria-label="End date"
             className="bg-transparent text-xs text-muted-foreground outline-none"
@@ -359,6 +363,7 @@ export function SearchPanel({
       {/* Filter controls: sender field + Chat/Network/Account pickers. */}
       <div className="flex flex-wrap items-center gap-2">
         <input
+          {...NOTHING_TO_KEEP}
           {...NO_TEXT_SUBSTITUTION}
           type="text"
           list="search-sender-suggestions"

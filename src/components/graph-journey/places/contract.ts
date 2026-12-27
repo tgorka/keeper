@@ -13,6 +13,7 @@
  * nothing by itself, and taking it down leaves what it leads to alone.
  */
 import type { ComponentType } from "react";
+import type { FieldMark } from "@/lib/typed-fields";
 import type { SearchQuestion } from "../search-question";
 
 // ── What keeper keeps for the person on this device ──────────────────────────────────────────
@@ -263,6 +264,8 @@ export interface PlaceField {
   value: string;
   placeholder?: string;
   change(value: string): void;
+  /** Who answers for what is typed here when keeper quits or locks. Without it keeper does not say that all is kept. */
+  typed?: FieldMark;
 }
 
 /** What changes a setting. Each answers as an act does: a sentence refuses, and the old value stands. */

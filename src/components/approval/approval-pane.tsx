@@ -31,21 +31,21 @@ import { toast } from "sonner";
 import { DraftedSection } from "@/components/approval/drafted-section";
 import { Avatar, AvatarBadge, AvatarFallback } from "@/components/ui/avatar";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { useReducedMotion } from "@/hooks/use-reduced-motion";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSwipeActions } from "@/hooks/use-swipe-actions";
 import { accountHueVar } from "@/lib/account-hue";
 import { readChord } from "@/lib/chord";
+import { clearDraft, saveDraft } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
 import { formatDraftAge } from "@/lib/format-time";
 import {
   type ApprovalDraftVm,
   approveDraft,
-  clearDraft,
   clearDraftMirror,
   listPendingDrafts,
   mirrorDraft,
-  saveDraft,
 } from "@/lib/ipc/client";
 import { draftsStore, usePendingDraftKeys } from "@/lib/stores/drafts";
 import { meantForAnother, rowsJustMoved, useDraftedCount } from "@/lib/stores/proposed-drafts";
@@ -247,7 +247,8 @@ export function ApprovalPane() {
       if (nextBody === draft.body) {
         return;
       }
-      saveDraft(draft.accountId, draft.roomId, nextBody).catch(
+      // One that is refused waits there, and is asked for again when keeper quits or locks.
+      saveDraft(draft.accountId, draft.roomId, nextBody, `Draft for ${draft.displayName}`).catch(
         sayFailure("approval.saveEdit", "keeper couldn't save the draft."),
       );
       mirrorDraft(draft.accountId, draft.roomId, nextBody).catch(
@@ -389,6 +390,14 @@ function ApprovalRow({
 }: ApprovalRowProps) {
   const [editValue, setEditValue] = useState(draft.body);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  /** The body the editor was opened on. */
+  const [seed, setSeed] = useState(draft.body);
+  const kept = useKeptField({
+    of: JSON.stringify(["approval", draft.accountId, draft.roomId]),
+    name: `Draft for ${draft.displayName} (${draft.accountUserId})`,
+    text: editing ? editValue : null,
+    base: seed,
+  });
   // ---- Phone touch idioms (Story 13.6) ------------------------------------
   // Row-tap opens the inline editor, an explicit ≥44pt Approve button approves
   // through the same single gate the desktop ⌘Enter uses, and a trailing swipe
@@ -432,6 +441,7 @@ function ApprovalRow({
     if (editing && !wasEditingRef.current) {
       committedRef.current = false;
       setEditValue(bodyRef.current);
+      setSeed(bodyRef.current);
       textareaRef.current?.focus();
     }
     wasEditingRef.current = editing;
@@ -575,6 +585,7 @@ function ApprovalRow({
           {editing ? (
             <textarea
               {...NO_TEXT_SUBSTITUTION}
+              {...kept.field}
               ref={textareaRef}
               data-slot="approval-editor"
               value={editValue}

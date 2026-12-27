@@ -5,6 +5,7 @@
 import { X } from "lucide-react";
 import { type ReactNode, type Ref, useState } from "react";
 import type { GraphRiverPriority } from "@/lib/core/gen/operations";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 export const BANDS: GraphRiverPriority[] = ["high", "normal", "low"];
@@ -130,6 +131,7 @@ export function AddChip({
   const [value, setValue] = useState("");
   return (
     <input
+      {...NOTHING_TO_KEEP}
       ref={inputRef}
       className="journey-input journey-chip-input"
       aria-label={label}

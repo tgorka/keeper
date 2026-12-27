@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input";
 import { PopoverContent } from "@/components/ui/popover";
 import type { NoteTagTerm } from "@/lib/ipc/client";
 import type { TagChip } from "@/lib/stores/notes-filters";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 export const TAG_TERM_PAINT = {
@@ -132,6 +133,7 @@ export function SignedPopover({
     >
       {query && (
         <Input
+          {...NOTHING_TO_KEEP}
           ref={search}
           aria-label="Find a tag"
           value={query.value}

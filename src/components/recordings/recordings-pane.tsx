@@ -83,6 +83,7 @@ import {
   useTranscriptionStore,
 } from "@/lib/stores/transcription";
 import { NO_TEXT_SUBSTITUTION } from "@/lib/text-entry";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 
 /** Debounce (ms) before a filter change fires `searchRecordings`. */
 const DEBOUNCE_MS = 200;
@@ -420,6 +421,7 @@ export function RecordingsPane() {
             menus; everything selected becomes a removable chip below. */}
         <InputGroup>
           <InputGroupInput
+            {...NOTHING_TO_KEEP}
             placeholder="Search recordings"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -427,6 +429,7 @@ export function RecordingsPane() {
           />
           <InputGroupAddon align="inline-end">
             <input
+              {...NOTHING_TO_KEEP}
               type="date"
               aria-label="Start date"
               className="bg-transparent text-muted-foreground text-xs outline-none"
@@ -434,6 +437,7 @@ export function RecordingsPane() {
               onChange={(e) => setStartDate(e.target.value === "" ? null : e.target.value)}
             />
             <input
+              {...NOTHING_TO_KEEP}
               type="date"
               aria-label="End date"
               className="bg-transparent text-muted-foreground text-xs outline-none"
@@ -445,6 +449,7 @@ export function RecordingsPane() {
 
         <div className="flex flex-wrap items-center gap-2">
           <input
+            {...NOTHING_TO_KEEP}
             {...NO_TEXT_SUBSTITUTION}
             type="text"
             placeholder="Participant"

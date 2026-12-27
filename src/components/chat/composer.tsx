@@ -68,6 +68,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { IconHint } from "@/components/ui/tooltip";
 import { BAR_CLASS, useBarFold } from "@/hooks/use-bar-fold";
 import { useInlineSlash } from "@/hooks/use-inline-slash";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { useSlashMenu } from "@/hooks/use-slash-menu";
 import {
@@ -77,6 +78,7 @@ import {
   loadDraft,
   markChatDraftQueued,
   saveDraft,
+  workLost,
   writesWhenAsked,
 } from "@/lib/draft-writes";
 import { logFailure, sayFailure } from "@/lib/failure";
@@ -93,7 +95,7 @@ import {
   mirrorDraft,
 } from "@/lib/ipc/client";
 import { asShownPhoto } from "@/lib/shown-photo";
-import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
+import { attachmentId, isTrayEmpty, type PendingAttachment } from "@/lib/stores/attachments";
 import type { PendingContext } from "@/lib/stores/composer";
 import {
   useConversationAttachments,
@@ -104,6 +106,7 @@ import { draftsStore, useRemoteDraft } from "@/lib/stores/drafts";
 import { useIncognito } from "@/lib/stores/incognito";
 import { outboxStore } from "@/lib/stores/outbox";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Derive a chip display name for a pending attachment (its filename). */
@@ -676,6 +679,8 @@ export function Composer({
   }, [clearOwnDraft]);
 
   useEffect(() => writesWhenAsked(() => flushDraft()), [flushDraft]);
+  // Files that are not sent are in this page alone.
+  useEffect(() => writesWhenAsked(() => isTrayEmpty(tray.getState())), [tray]);
 
   /**
    * Delete the persisted draft + its marker after a successful send / composer clear
@@ -761,6 +766,25 @@ export function Composer({
   // message re-prefills, but typing within one edit is not clobbered. The outgoing
   // draft is stashed first so cancel can restore it.
   const editTargetKey = pending?.mode === "edit" ? pending.targetKey : null;
+  // Neither of these is the room's draft: the new words of a sent message, and an answer in a thread.
+  const chat = draftLabel ?? "a chat";
+  useKeptField({
+    of: JSON.stringify(["edited message", accountId, roomId]),
+    name: `Edited message, ${chat}`,
+    text: editTargetKey === null ? null : draft,
+    base: editPrefill ?? "",
+  });
+  useKeptField({
+    of: JSON.stringify(["thread", accountId, roomId]),
+    name: `Answer in a thread, ${chat}`,
+    text:
+      transport !== "matrix" || keepsDraft
+        ? null
+        : editTargetKey === null
+          ? draft
+          : preEditDraft.current,
+    goesOn: true,
+  });
   const prefilledFor = useRef<string | null>(null);
   useEffect(() => {
     if (editTargetKey !== null && prefilledFor.current !== editTargetKey) {
@@ -1489,6 +1513,7 @@ export function Composer({
       }
     } catch (raw) {
       if (settleBatch(id)) {
+        workLost();
         throw raw;
       }
     } finally {
@@ -1890,6 +1915,7 @@ export function Composer({
           </>
         )}
         <Textarea
+          {...KEPT}
           ref={textareaRef}
           aria-label="Message"
           {...(inline.open

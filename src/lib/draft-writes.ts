@@ -210,12 +210,13 @@ export function saveDraft(
 
 /**
  * Delete the chat's draft where it reads as one of `own`: it was sent, or emptied. What another window
- * wrote there stays, and Rust decides that as it deletes. Whether one stays.
+ * wrote there stays, and Rust decides that as it deletes. Without `own` it goes whatever it reads. Whether
+ * one stays.
  */
 export async function clearDraft(
   accountId: string,
   roomId: string,
-  own: readonly string[],
+  own?: readonly string[],
   label = defaultChatLabel(roomId),
 ): Promise<boolean> {
   startedChatRevision += 1;
@@ -223,7 +224,9 @@ export async function clearDraft(
   await ask(
     keyOf(accountId, roomId),
     async () => {
-      stays = await core.clearDraft(accountId, roomId, own);
+      stays = await (own === undefined
+        ? core.clearDraft(accountId, roomId)
+        : core.clearDraft(accountId, roomId, own));
     },
     label,
   );

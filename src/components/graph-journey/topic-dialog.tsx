@@ -18,6 +18,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useKeptField } from "@/hooks/use-kept-field";
 import type { CoreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { driveKey } from "./atlas";
@@ -280,6 +281,23 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
   /** What was typed there; `null` while it follows the name, or the topics beside it. */
   const [ownTag, setOwnTag] = useState<string | null>(null);
   const [ownNumber, setOwnNumber] = useState<string | null>(null);
+  const { node } = frame.ask;
+  const keptTitle = useKeptField(
+    {
+      of: JSON.stringify(["new topic", node.id, "name"]),
+      name: `New topic in ${node.title}: its name`,
+      text: title,
+    },
+    setTitle,
+  );
+  const keptDescription = useKeptField(
+    {
+      of: JSON.stringify(["new topic", node.id, "sentence"]),
+      name: `New topic in ${node.title}: what it is about`,
+      text: description,
+    },
+    setDescription,
+  );
   const above = offer.node.tag ?? null;
   const first = useRef<HTMLInputElement>(null);
   useEffect(() => first.current?.focus(), []);
@@ -299,14 +317,17 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
       submit="Make topic"
       ready={title.trim() !== "" && tag.trim() !== "" && numbered}
       onSubmit={() =>
-        run(() =>
-          makeTopic(client, offer, {
+        run(async () => {
+          const made = await makeTopic(client, offer, {
             title,
             description,
             tag,
             priority: number === "" ? null : Number(number),
-          }),
-        )
+          });
+          keptTitle.settle();
+          keptDescription.settle();
+          return made;
+        })
       }
     >
       <div className="journey-action-body">
@@ -314,6 +335,7 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
           Name
         </label>
         <input
+          {...keptTitle.field}
           ref={first}
           id={`${id}-name`}
           type="text"
@@ -328,6 +350,7 @@ function NewTopic({ client, offer, topics, frame, run }: FormProps) {
           In one sentence, what it is about
         </label>
         <input
+          {...keptDescription.field}
           id={`${id}-sentence`}
           type="text"
           className="journey-action-input"

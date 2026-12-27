@@ -49,6 +49,7 @@ import { IconHint } from "@/components/ui/tooltip";
 import type { EmojiMatch } from "@/lib/emoji/match";
 import { logFailure } from "@/lib/failure";
 import { INSERT_WIDGET_LABEL, NOTE_WIDGETS, type NoteWidgetChoice } from "@/lib/notes/widgets";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import type { FormatAction } from "./editor/format-commands";
 
@@ -427,6 +428,7 @@ export function FormatToolbar({ onAction, onInsertWidget }: FormatToolbarProps) 
             Search emoji
           </label>
           <Input
+            {...NOTHING_TO_KEEP}
             id={`${ids}-emoji`}
             className="h-8"
             placeholder="Search emoji"
@@ -501,6 +503,7 @@ export function FormatToolbar({ onAction, onInsertWidget }: FormatToolbarProps) 
               Rows
             </label>
             <Input
+              {...NOTHING_TO_KEEP}
               id={`${ids}-rows`}
               type="number"
               min={1}
@@ -514,6 +517,7 @@ export function FormatToolbar({ onAction, onInsertWidget }: FormatToolbarProps) 
               Columns
             </label>
             <Input
+              {...NOTHING_TO_KEEP}
               id={`${ids}-columns`}
               type="number"
               min={1}

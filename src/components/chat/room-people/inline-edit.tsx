@@ -4,16 +4,20 @@ import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { IconHint } from "@/components/ui/tooltip";
+import { useKeptField } from "@/hooks/use-kept-field";
 import { plain } from "@/lib/people/people";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
 export function InlineEdit({
+  of,
   label,
   value,
   empty,
   required = false,
   save,
 }: {
+  /** Whose it is, as no other field of this name. */
+  of: string;
   label: string;
   value: string | null;
   /** What stands there while there is no value. */
@@ -30,6 +34,15 @@ export function InlineEdit({
   const change = useRef<HTMLButtonElement>(null);
   const editing = draft !== null && save !== null;
   const text = draft?.trim() ?? "";
+  const kept = useKeptField(
+    {
+      of: JSON.stringify([of, label]),
+      name: value ? `${label} of a room, now “${value}”` : `${label} of a room`,
+      text: editing ? draft : null,
+      base: value ?? "",
+    },
+    setDraft,
+  );
 
   // The focus goes back to the button the field came from.
   const was = useRef(false);
@@ -125,6 +138,7 @@ export function InlineEdit({
         {label}, for everyone in the room
       </label>
       <Input
+        {...kept.field}
         id={`${id}-field`}
         autoFocus
         value={draft}

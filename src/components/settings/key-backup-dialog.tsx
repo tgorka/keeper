@@ -44,6 +44,7 @@ import {
 } from "@/lib/ipc/client";
 import { keyBackupStore, useKeyBackupModalOpen } from "@/lib/stores/key-backup";
 import { ANDROID_FACTS, DESKTOP_FACTS } from "@/lib/stores/platform";
+import { SECRET } from "@/lib/typed-fields";
 
 /** The recovery key's save control, its done state and its failure, as this
  * device's Rust words them (`DesktopVm`, `AndroidVm`); the Mac's text before
@@ -308,6 +309,7 @@ function RestoreBody() {
       </Label>
       <InputGroup>
         <InputGroupTextarea
+          {...SECRET}
           id="recovery-key-input"
           className="font-mono text-xs"
           rows={3}

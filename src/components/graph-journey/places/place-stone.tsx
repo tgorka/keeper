@@ -39,6 +39,7 @@ import {
   stoneRoom,
 } from "@/lib/places/stone-room";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { savedWhen } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";
@@ -186,6 +187,7 @@ function Field({ field }: { field: PlaceField }) {
         {field.label}
       </label>
       <input
+        {...field.typed}
         id={id}
         type="text"
         autoComplete="off"
@@ -240,6 +242,7 @@ function NumberControl({ control, off, busy, label, of, change }: ControlProps<"
   return (
     <span className="place-setting-number">
       <input
+        {...savedWhen(typed === null)}
         type="text"
         inputMode="numeric"
         autoComplete="off"

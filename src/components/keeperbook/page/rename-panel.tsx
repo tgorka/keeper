@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { logFailure } from "@/lib/failure";
 import { ShelfFailure } from "@/lib/keeperbook/shelf";
+import { savedWhen } from "@/lib/typed-fields";
 
 /**
  * Another name for the page. The field shows the present one until something is typed. A name that somebody else gave it
@@ -67,6 +68,7 @@ export function RenamePanel({
   return (
     <form noValidate onSubmit={submit} className="flex flex-col gap-2 px-2 pb-2">
       <Input
+        {...savedWhen(draft === null)}
         data-first-focus=""
         aria-label="Name"
         aria-invalid={problem !== null}

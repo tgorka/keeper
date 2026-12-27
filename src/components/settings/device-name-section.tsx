@@ -23,6 +23,7 @@ import {
   hqStatusUnsubscribe,
 } from "@/lib/ipc/client";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { savedWhen } from "@/lib/typed-fields";
 
 export const DEVICE_NAME_TITLE = "This device's name";
 export const DEVICE_NAME_NOTE =
@@ -117,6 +118,7 @@ export function DeviceNameSection({ open, onChanged }: { open: boolean; onChange
         }}
       >
         <Input
+          {...savedWhen(draft.trim() === vm.name)}
           aria-labelledby={`${id}-title`}
           aria-describedby={`${id}-source`}
           className="min-w-0 flex-1 basis-40"

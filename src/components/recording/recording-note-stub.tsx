@@ -64,6 +64,7 @@ import {
 import { keepDraft, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
 import { HeldWords } from "@/lib/kept-texts";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { KEPT } from "@/lib/typed-fields";
 
 /** The stub's heading — names what the box is for, in the recording voice. */
 export const NOTE_STUB_HEADING = "Note about this recording";
@@ -568,6 +569,7 @@ export function RecordingNoteStub({ folder }: RecordingNoteStubProps) {
         </p>
       </div>
       <Textarea
+        {...KEPT}
         ref={bodyRef}
         className="min-h-24 text-sm"
         data-testid={NOTE_STUB_BODY_TESTID}

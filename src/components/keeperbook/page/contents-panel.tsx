@@ -2,6 +2,7 @@ import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
 import { plainWords } from "@/lib/keeperbook/sanitize";
 import type { ImageElement, PageDoc, PageElement, PageModel } from "@/lib/keeperbook/types";
+import { savedWhen } from "@/lib/typed-fields";
 import { ChromeButton } from "./chrome-button";
 import { PanelLabel } from "./chrome-popover";
 import { bandTops } from "./page-geometry";
@@ -268,6 +269,7 @@ function Description({
   return (
     <div className="w-full">
       <Input
+        {...savedWhen(draft === null)}
         aria-label="Picture description"
         aria-describedby={theirs === null ? undefined : id}
         placeholder="Picture description"

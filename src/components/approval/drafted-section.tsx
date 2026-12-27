@@ -32,6 +32,7 @@ import {
   textOf,
   useDrafted,
 } from "@/lib/stores/proposed-drafts";
+import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 export const DRAFTED_TITLE = "From programs on this computer";
@@ -224,6 +225,7 @@ function DraftedCard({ draft }: { draft: MessagesDraftVm }) {
         </figcaption>
         {editing ? (
           <Textarea
+            {...KEPT}
             autoFocus
             aria-label="Text of the draft"
             // What is on its way is what stands here.

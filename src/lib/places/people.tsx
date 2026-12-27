@@ -52,6 +52,7 @@ import {
 import { accountStatusStore } from "@/lib/stores/account-status";
 import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCompanion } from "@/lib/stores/companion";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { loadingPlace, PEOPLE_SIGN } from "./later";
 import { publishedStore, publishPlace } from "./published";
 import { useSeen } from "./views-here";
@@ -474,7 +475,14 @@ export function peopleVm(state: PeoplePlaceState): PlaceVm | null {
               },
             ],
       fields: [
-        { id: "name", label: "Name", value: name, placeholder: "Find by name", change: go.narrow },
+        {
+          id: "name",
+          label: "Name",
+          value: name,
+          placeholder: "Find by name",
+          change: go.narrow,
+          typed: NOTHING_TO_KEEP,
+        },
       ],
       acts: unread.length > 0 ? [tryAgain] : [],
       rows,

@@ -117,6 +117,7 @@ import { REVEAL_LABEL } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { recordingMetaStore } from "@/lib/stores/recording-meta";
 import { truncateGraphemes } from "@/lib/truncate";
+import { SAVED_ON_LEAVING, savedWhen } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Which control the value's shape implies. */
@@ -1308,6 +1309,7 @@ function SuggestedProperty({
   return (
     <>
       <Input
+        {...SAVED_ON_LEAVING}
         aria-label={entry.key}
         list={listId}
         defaultValue={entry.text}
@@ -1506,6 +1508,7 @@ function PropertyControl({ entry, onChange }: PropertyControlProps) {
   const inputType = INPUT_TYPES[entry.kind];
   return (
     <Input
+      {...SAVED_ON_LEAVING}
       aria-label={entry.key}
       type={inputType}
       defaultValue={entry.text}
@@ -1727,6 +1730,7 @@ function NodeText({
   const [typed, setTyped] = useState<string | null>(null);
   return (
     <Input
+      {...savedWhen(typed === null)}
       aria-label={name}
       value={typed ?? held}
       className="h-7 flex-1 text-xs"

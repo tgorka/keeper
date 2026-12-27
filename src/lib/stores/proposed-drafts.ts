@@ -27,6 +27,7 @@ import type { MessagesDraftsVm } from "@/lib/ipc/gen/MessagesDraftsVm";
 import type { MessagesDraftVm } from "@/lib/ipc/gen/MessagesDraftVm";
 import { roomsAt } from "@/lib/ipc/messenger/addresses";
 import { nextDrafts, settleDraft, waitingDrafts } from "@/lib/ipc/messenger/drafts";
+import { keepsTextsOf } from "@/lib/kept-store-texts";
 import { accountsStore } from "@/lib/stores/accounts";
 import { roomsStore } from "@/lib/stores/rooms";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -82,6 +83,19 @@ const NOTHING: ProposedDraftsState = {
 };
 
 export const proposedDraftsStore = createStore<ProposedDraftsState>()(() => NOTHING);
+
+const keepEdits = keepsTextsOf(() => proposedDraftsStore.setState({ edits: {} }));
+proposedDraftsStore.subscribe(({ edits, drafts, rooms }, before) => {
+  if (edits === before.edits) return;
+  keepEdits(
+    (drafts ?? []).flatMap(({ id, room, text: base }) => {
+      const text = edits[id];
+      if (text === undefined || text === base) return [];
+      const name = `Draft of a program for ${rooms[room]?.[0]?.name ?? room}`;
+      return [{ of: `drafted ${id}`, name, text, base }];
+    }),
+  );
+});
 
 /** The revision of the list shown, and the newest one heard of: an older answer changes nothing. */
 let shown = 0;

@@ -60,6 +60,12 @@ export function readChatDraft(threadId: string): string {
   }
 }
 
+/** Whether the draft is on this device as `text`, and not in this page alone. */
+export function isChatDraftKept(threadId: string, text: string): boolean {
+  if (text === "") return true;
+  return storage() !== fallbackStore && readChatDraft(threadId) === text;
+}
+
 export function writeChatDraft(threadId: string, text: string): void {
   try {
     const store = storage();

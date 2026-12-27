@@ -64,6 +64,7 @@ import { readCookies, writeCookie } from "@/components/ui/cookie-writer";
 import { useWindowedRows } from "@/components/ui/window-list";
 import { notesCsvSetCell } from "@/lib/ipc/client";
 import { NO_TEXT_SUBSTITUTION_ATTRIBUTES, withoutTextSubstitution } from "@/lib/text-entry";
+import { KEPT } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 import type { LanguageId, RenderedView, ViewerFormat } from "@/lib/viewers";
 import type { PassageSelection } from "@/lib/viewers/comment-types";
@@ -696,6 +697,7 @@ function HtmlPane({
     <div className="flex h-full min-h-0 flex-col">
       {aligned || readOnly ? null : <Notice>{NOT_EDITABLE_HERE}</Notice>}
       <div
+        {...KEPT}
         ref={hostRef}
         data-testid={HTML_PANE_TESTID}
         className="keeper-html-page min-h-0 flex-1 overflow-auto px-3 py-2 text-sm"

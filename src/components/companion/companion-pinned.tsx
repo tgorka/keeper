@@ -18,6 +18,7 @@ import {
   usePinnedCompanion,
 } from "@/lib/stores/pinned-companion";
 import { syncErrorMessage } from "@/lib/stores/sync";
+import { savedWhen } from "@/lib/typed-fields";
 
 export function CompanionPinned({ busy }: { busy: boolean }) {
   const id = useId();
@@ -125,6 +126,7 @@ export function CompanionPinned({ busy }: { busy: boolean }) {
         <div className="flex flex-col gap-1">
           <Label htmlFor={`${id}-label`}>Name</Label>
           <Input
+            {...savedWhen(trimmedLabel === (pinned?.label ?? ""))}
             id={`${id}-label`}
             type="text"
             value={label}

@@ -29,6 +29,7 @@ import {
 import { searchLeaveOut, searchLeftOut } from "@/lib/ipc/client";
 import type { SearchLeaves } from "@/lib/ipc/gen/SearchLeaves";
 import type { SearchLeftOutVm } from "@/lib/ipc/gen/SearchLeftOutVm";
+import { savedWhen } from "@/lib/typed-fields";
 
 export const LEFT_OUT_TITLE = "What the search leaves out";
 export const LEFT_OUT_NOTE =
@@ -188,6 +189,7 @@ function DriveList({ drive, left }: { drive: SearchLeftOutVm; left: LeftOut }) {
           No meaning is read of a file larger than
         </Label>
         <Input
+          {...savedWhen(size === null)}
           id={`${id}-size`}
           type="number"
           min={1}

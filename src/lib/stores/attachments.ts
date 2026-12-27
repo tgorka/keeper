@@ -15,6 +15,7 @@
  * cancel) without needing the path/bytes to be unique.
  */
 import { createStore, type StoreApi } from "zustand/vanilla";
+import { workBegan } from "@/lib/draft-writes";
 
 /** An attachment ingested by an OS file path (attach button / drag-drop). */
 export interface PathAttachment {
@@ -71,9 +72,13 @@ export function attachmentId(): string {
   return `att-${nextId}`;
 }
 
+/** Whether nothing waits in the tray, or is on its way into it: what does is in this page alone. */
+export const isTrayEmpty = ({ pending, reading }: AttachmentsState): boolean =>
+  pending.length === 0 && reading === 0;
+
 /** A tray for one open conversation's composer. */
 export function createAttachmentsStore(): StoreApi<AttachmentsState> {
-  return createStore<AttachmentsState>()((set) => ({
+  const store = createStore<AttachmentsState>()((set) => ({
     pending: [],
     reading: 0,
     reads: (by) => set((s) => ({ reading: s.reading + by })),
@@ -83,6 +88,11 @@ export function createAttachmentsStore(): StoreApi<AttachmentsState> {
     remove: (id) => set((s) => ({ pending: s.pending.filter((a) => a.id !== id) })),
     clear: () => set({ pending: [] }),
   }));
+  // Whoever asks just now asks once more ({@link isTrayEmpty}).
+  store.subscribe((now, before) => {
+    if (now.pending.length > before.pending.length || now.reading > before.reading) workBegan();
+  });
+  return store;
 }
 
 /**

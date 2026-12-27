@@ -37,6 +37,7 @@ import {
   unlockState,
   unlockSubmit,
 } from "@/lib/lock/unlock-ipc";
+import { SECRET } from "@/lib/typed-fields";
 
 export interface UnlockScreenIpc {
   getState: () => Promise<UnlockStateVm>;
@@ -389,6 +390,7 @@ export function UnlockScreen({ ipc = DEFAULT_IPC }: UnlockScreenProps) {
             <div className="flex flex-col gap-2">
               <Label htmlFor={inputId}>{fieldLabel}</Label>
               <Input
+                {...SECRET}
                 ref={inputRef}
                 id={inputId}
                 name={isEntry ? "password" : "recovery-key"}

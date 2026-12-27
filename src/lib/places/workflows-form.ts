@@ -3,6 +3,8 @@
  * identifier validation, and persistent drafts (story 5.4, C5-REQ-12).
  */
 import type { PlaceChoice, PlaceField } from "@/components/graph-journey/places/contract";
+import { writesWhenAsked } from "@/lib/draft-writes";
+import { KEPT } from "@/lib/typed-fields";
 
 /** Maximum inline input size in UTF-8 bytes (16 KiB, `keeper-hq/docs/jobs.md`). */
 export const WORKFLOW_INPUT_MAX_BYTES = 16_384;
@@ -155,6 +157,7 @@ export function buildSchemaControls(
       label,
       value: raw,
       placeholder: prop.description ?? (prop.type === "string" ? "" : "0"),
+      typed: KEPT,
       change: (next) => onChange(key, next),
     });
   }
@@ -240,6 +243,15 @@ export const EMPTY_START_DRAFT: WorkflowStartDraft = {
   jsonInput: "{}",
   schemaValues: {},
 };
+
+// A draft the browser's store did not take is in this page alone.
+writesWhenAsked(() => {
+  try {
+    return [...memoryDrafts].every(([key, value]) => window.localStorage.getItem(key) === value);
+  } catch {
+    return memoryDrafts.size === 0;
+  }
+});
 
 function storageGet(key: string): string | null {
   try {

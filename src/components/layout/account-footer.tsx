@@ -90,6 +90,7 @@ import { useShowVerifyBadgeForAccount } from "@/lib/stores/encryption-status";
 import { incognitoStore } from "@/lib/stores/incognito";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore, useSettingsOpen } from "@/lib/stores/settings-ui";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 interface AccountFooterProps {
@@ -283,6 +284,7 @@ function SignOutDialog({
         {armed && (
           <div className="flex flex-col gap-2">
             <Input
+              {...NOTHING_TO_KEEP}
               aria-label={`Type ${userId} to confirm deletion`}
               autoComplete="off"
               value={typedIdentity}

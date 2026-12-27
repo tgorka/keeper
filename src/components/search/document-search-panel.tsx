@@ -26,6 +26,7 @@ import { goToView } from "@/lib/go-to-view";
 import { useNotesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
 import type { SearchSource } from "@/lib/stores/search";
+import { NOTHING_TO_KEEP } from "@/lib/typed-fields";
 import { cn } from "@/lib/utils";
 
 /** Testid prefix for one result row, suffixed with its flat index. */
@@ -161,6 +162,7 @@ export function DocumentSearchPanel({
     <div className="flex min-h-0 flex-col gap-3">
       <InputGroup>
         <InputGroupInput
+          {...NOTHING_TO_KEEP}
           autoFocus
           placeholder="Search notes"
           value={query}
