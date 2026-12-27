@@ -9,34 +9,33 @@
 //!
 //! So a copy is taken at once into keeper's own folder ([`Picked::take`]), one folder for each pick,
 //! and goes only when keeper has its bytes somewhere else: by the word of whoever took them over
-//! ([`Picked::let_go`], [`Picked::kept_at`], [`Files::let_go_sent`]), or, for what an earlier run or
-//! an earlier keeper left, when a drive names a live file with the very same content and nothing
-//! waits to send it ([`Picked::settle`]). Everything else stays, and is told to the person
-//! ([`left_vm`]).
+//! ([`Picked::let_go`], [`Picked::kept_at`], [`Files::let_go_sent`]), or, for what is left of an
+//! earlier run or an earlier keeper, when a drive names a live file with the very same content, the
+//! server says now that its store holds it, and no put on this device waits to send it
+//! ([`Picked::settle`]). Everything else stays, and is told to the person ([`left_vm`]). So does a
+//! document that is a folder (a package): there is no one content to compare it by.
 //!
 //! On a computer the chooser answers the person's own file. Nothing here touches one: only what
 //! lies in the folders [`Picked`] was given is ever moved or deleted.
 
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use keeper_files_api::rows::Lifecycle;
+use keeper_ports::transfer::DownloadReference;
+use keeper_ports::LinkState;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ts_rs::TS;
 
 use crate::cache::digest_file;
 use crate::organise::{count_text, size_text, source_path, UploadRunVm};
-use crate::queue::PendingBody;
-use crate::{Files, FilesError};
+use crate::queue::{PendingBody, Queue};
+use crate::{Files, FilesError, Layout};
 
 /// The folders under `tmp` the web view's chooser makes, by how their names begin.
 const WEB_VIEW: [&str; 3] = ["WKFileUploadPanel-", "WKWebFileUpload-", "WKVideoUpload-"];
-
-/// How the name of a copy begins while it is deleted: out of the picker's reach first.
-const GOING: &str = ".keeper-going-";
 
 /// The most copies named to the person; all are counted.
 const NAMED: usize = 50;
@@ -56,9 +55,28 @@ pub struct Picked {
 pub struct Left {
     pub path: PathBuf,
     pub size: u64,
-    stamp: Stamp,
-    /// A put still waits to send it.
+    /// `None` for a folder, which is never deleted here.
+    stamp: Option<Stamp>,
+    /// A put of a domain this device has open still waits to send it, and its drive says so.
     pub waits: bool,
+}
+
+impl Left {
+    /// `None` when nothing lies at `path`, or a link.
+    fn at(path: PathBuf) -> Option<Self> {
+        let stamp = Stamp::of(&path);
+        let size = match &stamp {
+            Some(stamp) => stamp.size,
+            None if is_folder(&path) => size_below(&path),
+            None => return None,
+        };
+        Some(Self {
+            path,
+            size,
+            stamp,
+            waits: false,
+        })
+    }
 }
 
 /// Which file it was: a name is given anew by the next pick.
@@ -109,9 +127,17 @@ impl Picked {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return Ok(path.to_path_buf());
         };
-        if Stamp::of(path).is_none() || !self.is_systems(folder) {
+        // The caches' own folders lie beside a photo's copy; a document's never do.
+        let copies = (Stamp::of(path).is_some() && self.is_caches(folder))
+            || ((Stamp::of(path).is_some() || is_folder(path)) && self.is_choosers(folder));
+        if !copies {
             return Ok(path.to_path_buf());
         }
+        self.moved(path, name)
+    }
+
+    /// Move the copy at `path` into a new folder of keeper's own, out of any chooser's reach.
+    fn moved(&self, path: &Path, name: &OsStr) -> std::io::Result<PathBuf> {
         let own = self.own.join(ulid::Ulid::new().to_string());
         make_private(&own)?;
         let to = own.join(name);
@@ -122,20 +148,17 @@ impl Picked {
         Ok(to)
     }
 
-    /// Whether the system lays picked copies in `folder`.
-    fn is_systems(&self, folder: &Path) -> bool {
-        // `/var` is a link to `/private/var` on a phone, and either may be said.
-        let (Ok(folder), tmp, caches) = (
-            folder.canonicalize(),
-            self.tmp.canonicalize().ok(),
-            self.caches.canonicalize().ok(),
-        ) else {
-            return false;
-        };
-        caches.is_some_and(|caches| caches == folder)
-            || (tmp.is_some()
-                && folder.parent() == tmp.as_deref()
-                && is_pickers(folder.file_name()))
+    /// Whether `folder` is the one the dialog plugin lays a photo's copy in.
+    fn is_caches(&self, folder: &Path) -> bool {
+        same_place(folder, &self.caches)
+    }
+
+    /// Whether `folder` is one below `tmp` that a chooser lays its copies in.
+    fn is_choosers(&self, folder: &Path) -> bool {
+        is_pickers(folder.file_name())
+            && folder
+                .parent()
+                .is_some_and(|parent| same_place(parent, &self.tmp))
     }
 
     /// Whether `path` is a copy in keeper's own folder.
@@ -155,15 +178,8 @@ impl Picked {
         if !self.owns(path) {
             return;
         }
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(%error, "files: a picked copy that is kept elsewhere is still here");
-            }
-            _ => {
-                if let Some(folder) = path.parent() {
-                    let _ = std::fs::remove_dir(folder);
-                }
-            }
+        if let Err(error) = delete(path) {
+            tracing::warn!(%error, "files: a picked copy that is kept elsewhere is still here");
         }
     }
 
@@ -191,72 +207,58 @@ impl Picked {
     /// anybody can pick a file, it is what earlier runs left.
     #[must_use]
     pub fn left(&self) -> Vec<Left> {
-        let mut folders = vec![self.caches.clone()];
-        folders.extend(folders_in(&self.own, |_| true));
-        folders.extend(folders_in(&self.tmp, |name| is_pickers(Some(name))));
-        let mut left: Vec<Left> = folders
-            .iter()
-            .filter_map(|folder| std::fs::read_dir(folder).ok())
-            .flat_map(|entries| entries.filter_map(Result::ok))
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                !name.starts_with('.') || name.starts_with(GOING)
-            })
-            .filter_map(|entry| {
-                let path = entry.path();
-                Stamp::of(&path).map(|stamp| Left {
-                    path,
-                    size: stamp.size,
-                    stamp,
-                    waits: false,
-                })
-            })
-            .collect();
+        // Beside a photo's copy lie the caches' own folders and hidden files.
+        let photos = entries_in(&self.caches).filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            !name.starts_with('.') && !is_folder(path)
+        });
+        let own = entries_in(&self.own).filter(|folder| is_folder(folder));
+        let choosers =
+            entries_in(&self.tmp).filter(|at| is_pickers(at.file_name()) && is_folder(at));
+        let others = own.chain(choosers).flat_map(|folder| entries_in(&folder));
+        let mut left: Vec<Left> = photos.chain(others).filter_map(Left::at).collect();
         left.sort_by(|one, other| one.path.cmp(&other.path));
         left
     }
 
-    /// Delete each copy of `left` that one of `domains` has: a live file of a drive with the very
-    /// same content, which the server took. What stays is answered. `domains` are all this device
-    /// holds: one that cannot answer keeps every copy, as a put of its own may wait for it.
+    /// Delete each copy of `left` one of `domains` is sure to have, and answer what stays: `domains`
+    /// are those this device could open, with their transfer, and `states` the files state folder of
+    /// every domain, account and server it ever held one for. One queue of theirs that cannot be read
+    /// keeps every copy, as a put in it may wait for any.
     #[must_use]
-    pub fn settle(&self, left: Vec<Left>, domains: &[Files]) -> Vec<Left> {
+    pub fn settle(&self, left: Vec<Left>, domains: &[Files], states: &[PathBuf]) -> Vec<Left> {
         left.into_iter()
-            .filter_map(|copy| self.settled(copy, domains))
+            .filter_map(|copy| self.settled(copy, domains, states))
             .collect()
     }
 
-    fn settled(&self, mut copy: Left, domains: &[Files]) -> Option<Left> {
+    fn settled(&self, mut copy: Left, domains: &[Files], states: &[PathBuf]) -> Option<Left> {
+        let Some(stamp) = copy.stamp.clone() else {
+            return is_folder(&copy.path).then_some(copy);
+        };
         // It went meanwhile, or another file has its name now, which is somebody's newer pick.
-        if Stamp::of(&copy.path).as_ref() != Some(&copy.stamp) {
+        if Stamp::of(&copy.path).as_ref() != Some(&stamp) {
             return None;
         }
-        let known = || -> Result<(bool, bool), FilesError> {
-            let mut same_size = HashSet::new();
+        let mut had = || -> Result<bool, FilesError> {
             for files in domains {
-                if files.waits_for_copy(&copy.path)? {
-                    return Ok((true, false));
+                if reads(&files.queue, &copy.path)? {
+                    copy.waits = true;
+                    return Ok(false);
                 }
-                same_size.extend(files.live_contents_of_size(copy.size)?);
             }
-            // A long file is read only when there is something to hold it against.
-            if same_size.is_empty() {
-                return Ok((false, false));
-            }
-            let (hex, _) = digest_file(&copy.path)
-                .map_err(|error| FilesError::storage("picked copy", &error))?;
-            Ok((false, same_size.contains(&format!("sha256:{hex}"))))
+            copy.waits = false;
+            Ok(!waits_in(states, &copy.path)? && held(domains, &copy.path, stamp.size)?)
         };
-        let (waits, had) = known().unwrap_or_else(|error| {
-            tracing::warn!(%error, "files: whether a picked copy is still needed is not known");
-            (copy.waits, false)
-        });
-        copy.waits = waits;
-        if !had {
-            return Some(copy);
+        match had() {
+            Ok(false) => return Some(copy),
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(%error, "files: whether a picked copy is still needed is not known");
+                return Some(copy);
+            }
         }
-        match self.remove(&copy) {
+        match self.remove(&copy.path, &stamp) {
             Ok(()) => None,
             Err(error) => {
                 tracing::warn!(%error, "files: a picked copy a drive has is still here");
@@ -265,26 +267,39 @@ impl Picked {
         }
     }
 
-    /// Delete `copy` and no other file that may have taken its name: it is moved out of the picker's
-    /// reach, looked at again, and only then deleted.
-    fn remove(&self, copy: &Left) -> std::io::Result<()> {
-        let Some(folder) = copy.path.parent() else {
+    /// Delete the copy at `path` and no other file that may have taken its name: one of the system's
+    /// is moved out of the chooser's reach, looked at again, and only then deleted.
+    fn remove(&self, path: &Path, stamp: &Stamp) -> std::io::Result<()> {
+        let Some(name) = path.file_name() else {
             return Ok(());
         };
-        let going = folder.join(format!("{GOING}{}", ulid::Ulid::new()));
-        std::fs::rename(&copy.path, &going)?;
-        if Stamp::of(&going).as_ref() != Some(&copy.stamp) {
-            // Nothing is replaced: where the name is taken again, it stays under this one, and is
-            // among what is left.
-            return crate::put::rename_no_clobber(&going, &copy.path);
+        if self.owns(path) {
+            return delete(path);
         }
-        std::fs::remove_file(&going)?;
-        // Its own folder goes with it; one with anything in it does not.
-        if folder != self.caches {
-            let _ = std::fs::remove_dir(folder);
+        let at = self.moved(path, name)?;
+        if Stamp::of(&at).as_ref() != Some(stamp) {
+            // Nothing is replaced: where the name is taken again, it stays here, and is among what is
+            // left at the next start.
+            crate::put::rename_no_clobber(&at, path)?;
+            if let Some(folder) = at.parent() {
+                let _ = std::fs::remove_dir(folder);
+            }
+            return Ok(());
         }
-        Ok(())
+        delete(&at)
     }
+}
+
+/// Delete keeper's own copy at `path` and the folder it alone was in.
+fn delete(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::remove_dir(folder);
+    }
+    Ok(())
 }
 
 /// Whether `name` is a folder of `tmp` a chooser lays its copies in.
@@ -294,15 +309,38 @@ fn is_pickers(name: Option<&OsStr>) -> bool {
     })
 }
 
-fn folders_in(at: &Path, wanted: impl Fn(&OsStr) -> bool) -> Vec<PathBuf> {
-    std::fs::read_dir(at)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter(|entry| wanted(&entry.file_name()))
-        .map(|entry| entry.path())
-        .collect()
+/// Whether both are one folder: `/var` is a link to `/private/var` on a phone, and either may be said.
+fn same_place(one: &Path, other: &Path) -> bool {
+    match (one.canonicalize(), other.canonicalize()) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => false,
+    }
+}
+
+/// Whether a folder lies at `path`; a link to one is none.
+fn is_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+fn entries_in(at: &Path) -> impl Iterator<Item = PathBuf> {
+    let entries = std::fs::read_dir(at).into_iter().flatten();
+    entries.filter_map(Result::ok).map(|entry| entry.path())
+}
+
+/// The bytes of the files below the folder `at`.
+fn size_below(at: &Path) -> u64 {
+    let mut folders = vec![at.to_path_buf()];
+    let mut size = 0;
+    while let Some(folder) = folders.pop() {
+        for path in entries_in(&folder) {
+            match Stamp::of(&path) {
+                Some(stamp) => size += stamp.size,
+                None if is_folder(&path) => folders.push(path),
+                None => {}
+            }
+        }
+    }
+    size
 }
 
 fn make_private(folder: &Path) -> std::io::Result<()> {
@@ -322,45 +360,109 @@ fn tail(path: &Path) -> (Option<&OsStr>, Option<&OsStr>) {
     (path.parent().and_then(Path::file_name), path.file_name())
 }
 
-impl Files {
-    /// Whether a put of this device still reads the copy at `path`, whosever it is.
-    fn waits_for_copy(&self, path: &Path) -> Result<bool, FilesError> {
-        Ok(self.queue.load_raw()?.iter().any(|pending| {
-            matches!(&pending.body, Some(PendingBody::Source(source)) if tail(source) == tail(path))
-        }))
-    }
+/// Whether a put in `queue` still reads the copy at `path`, whosever it is.
+fn reads(queue: &Queue, path: &Path) -> Result<bool, FilesError> {
+    Ok(queue.load_raw()?.iter().any(|pending| {
+        matches!(&pending.body, Some(PendingBody::Source(source)) if tail(source) == tail(path))
+    }))
+}
 
-    /// The contents of the domain's live files of `size` bytes. A row comes from the server, and it
-    /// names a content only once the store has it.
-    fn live_contents_of_size(&self, size: u64) -> Result<Vec<String>, FilesError> {
+/// Whether a put waits for the copy at `path` in the queue of any of `states`: a domain of another
+/// server or account sends it when the person is back there.
+fn waits_in(states: &[PathBuf], path: &Path) -> Result<bool, FilesError> {
+    for state in states {
+        if reads(&Queue::new(Layout::under(state).queue_file), path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether one of `domains` is sure to have the content of the `size` bytes at `path`.
+fn held(domains: &[Files], path: &Path, size: u64) -> Result<bool, FilesError> {
+    let mut of_size = Vec::new();
+    for files in domains {
+        let rows = files.live_of_size(size)?;
+        of_size.extend(rows.into_iter().map(|row| (files, row)));
+    }
+    // A long file is read only when there is something to hold it against.
+    if of_size.is_empty() {
+        return Ok(false);
+    }
+    let content = content_of(path)?;
+    Ok(of_size
+        .iter()
+        .any(|(files, (entry, theirs))| *theirs == content && files.server_has(entry, theirs)))
+}
+
+fn content_of(path: &Path) -> Result<String, FilesError> {
+    let (hex, _) = digest_file(path).map_err(|error| FilesError::storage("picked copy", &error))?;
+    Ok(format!("sha256:{hex}"))
+}
+
+impl Files {
+    /// The domain's live files of `size` bytes, as this device knows them: each one's entry and
+    /// content.
+    fn live_of_size(&self, size: u64) -> Result<Vec<(String, String)>, FilesError> {
         let rows = self.source.replica.query(
-            "SELECT content_id FROM files_entries WHERE domain = ? AND size = ? \
+            "SELECT id, content_id FROM files_entries WHERE domain = ? AND size = ? \
              AND lifecycle = 'live'",
             &[json!(self.at().domain), json!(size)],
         )?;
+        let text = |row: &serde_json::Map<String, serde_json::Value>, name: &str| {
+            row.get(name)?.as_str().map(str::to_owned)
+        };
         Ok(rows
             .iter()
-            .filter_map(|row| row.get("content_id")?.as_str().map(str::to_owned))
+            .filter_map(|row| Some((text(row, "id")?, text(row, "content_id")?)))
             .collect())
     }
 
+    /// Whether the server says now that `entry` names `content` and its store holds it, as before a
+    /// file kept here is let go. What this device knows may be old: without a link it is not asked.
+    fn server_has(&self, entry: &str, content: &str) -> bool {
+        let Some(transfer) = &self.transfer else {
+            return false;
+        };
+        self.source.replica.state().link == LinkState::Connected
+            && transfer
+                .prove_held(content, DownloadReference::Entry { entry_id: entry })
+                .is_ok()
+    }
+
     /// After an upload of `sources` that answered `run`: let each of keeper's own copies among them
-    /// go whose very bytes are in an entry the upload made. A file that waits, was refused or was
-    /// not confirmed keeps its copy.
-    pub fn let_go_sent(&self, picked: &Picked, sources: &[String], run: &UploadRunVm) {
+    /// go whose very bytes are in an entry the upload made, and answer those a put still waits to
+    /// send, for [`Picked::settle`]. One that was refused or not confirmed keeps its copy too.
+    /// `states` as there.
+    #[must_use]
+    pub fn let_go_sent(
+        &self,
+        picked: &Picked,
+        sources: &[String],
+        run: &UploadRunVm,
+        states: &[PathBuf],
+    ) -> Vec<Left> {
         let made: Vec<&str> = run
             .outcomes
             .iter()
             .filter_map(|outcome| outcome.entry_id.as_deref())
             .collect();
-        if made.is_empty() {
-            return;
-        }
+        let mut waiting = Vec::new();
         for path in sources.iter().filter_map(|raw| source_path(raw)) {
-            if !picked.owns(&path) {
+            if !picked.owns(&path) || is_folder(&path) {
                 continue;
             }
-            match self.holds_in(&path, &made) {
+            let mut arrived = || -> Result<bool, FilesError> {
+                if reads(&self.queue, &path)? {
+                    waiting.extend(Left::at(path.clone()).map(|copy| Left {
+                        waits: true,
+                        ..copy
+                    }));
+                    return Ok(false);
+                }
+                Ok(!waits_in(states, &path)? && self.holds_in(&path, &made)?)
+            };
+            match arrived() {
                 Ok(true) => picked.let_go(&path),
                 Ok(false) => {}
                 Err(error) => {
@@ -368,15 +470,14 @@ impl Files {
                 }
             }
         }
+        waiting
     }
 
     fn holds_in(&self, path: &Path, entries: &[&str]) -> Result<bool, FilesError> {
-        if self.waits_for_copy(path)? {
+        if entries.is_empty() {
             return Ok(false);
         }
-        let (hex, _) =
-            digest_file(path).map_err(|error| FilesError::storage("picked copy", &error))?;
-        let content = format!("sha256:{hex}");
+        let content = content_of(path)?;
         for id in entries {
             let entry = self.entry(id)?;
             if entry.is_some_and(|entry| {
@@ -401,10 +502,9 @@ pub struct PickedLeftVm {
     pub files: Vec<String>,
 }
 
-/// What to tell the person of `left`; one a put waits to send is told by its drive. `all_asked` is
-/// `false` when a drive could not be asked.
+/// What to tell the person of `left`; one a put waits to send is told by its drive.
 #[must_use]
-pub fn left_vm(left: &[Left], all_asked: bool) -> PickedLeftVm {
+pub fn left_vm(left: &[Left]) -> PickedLeftVm {
     let mut kept: Vec<&Left> = left.iter().filter(|copy| !copy.waits).collect();
     if kept.is_empty() {
         return PickedLeftVm::default();
@@ -416,14 +516,12 @@ pub fn left_vm(left: &[Left], all_asked: bool) -> PickedLeftVm {
         "copies of files you picked are",
     );
     let size = size_text(kept.iter().map(|copy| copy.size).sum());
-    let why = if all_asked {
-        "keeper did not find the same content in your drives, so it deletes nothing. What you sent \
-         in a chat is counted here too."
-    } else {
-        "keeper could not ask every drive whether it has them, so it deletes nothing."
-    };
     PickedLeftVm {
-        sentence: Some(format!("{copies} still on this device ({size}). {why}")),
+        // Whatever kept it: no drive has it, one could not be asked, or a folder has no one content.
+        sentence: Some(format!(
+            "{copies} still on this device ({size}). keeper deletes such a copy only when it is sure \
+             that one of your drives has the same content. What you sent in a chat is counted here too."
+        )),
         files: kept
             .iter()
             .take(NAMED)
@@ -577,32 +675,49 @@ mod tests {
     }
 
     #[test]
+    fn a_document_that_is_a_folder_is_taken_whole_told_and_never_deleted() {
+        let phone = phone();
+        let inbox = phone.dir.path().join("tmp/dev.example-Inbox");
+        fs::create_dir_all(inbox.join("Talk.key/Data")).expect("folder");
+        phone.put("tmp/dev.example-Inbox/Talk.key/Data/a.jpg", b"abcd");
+        phone.put("tmp/dev.example-Inbox/Talk.key/index", b"ef");
+        let taken = phone.picked.take(&inbox.join("Talk.key"));
+        assert!(phone.picked.owns(&taken) && taken.join("Data/a.jpg").exists());
+        phone.picked.let_go(&taken);
+        let left = phone.picked.settle(phone.picked.left(), &[], &[]);
+        assert_eq!(left_vm(&left).files, ["Talk.key, 6 bytes"]);
+        assert!(taken.join("Data/a.jpg").exists());
+        // A folder of the caches is nobody's document.
+        let caches = phone.dir.path().join("Caches/web");
+        assert_eq!(phone.picked.take(&caches), caches);
+    }
+
+    #[test]
     fn with_no_drive_to_ask_nothing_is_deleted_and_the_person_is_told() {
         let phone = phone();
         phone.put("tmp/dev.example-Inbox/a.pdf", &[0; 1500]);
         phone.put("Caches/b.jpg", b"b");
-        let left = phone.picked.settle(phone.picked.left(), &[]);
+        let left = phone.picked.settle(phone.picked.left(), &[], &[]);
         assert_eq!(left.len(), 2);
         assert_eq!(phone.names().len(), 2);
-        let vm = left_vm(&left, true);
+        let vm = left_vm(&left);
         assert_eq!(vm.files, ["a.pdf, 1.5 KB", "b.jpg, 1 byte"]);
         assert_eq!(
             vm.sentence.as_deref(),
             Some(
-                "2 copies of files you picked are still on this device (1.5 KB). keeper did not \
-                 find the same content in your drives, so it deletes nothing. What you sent in a \
-                 chat is counted here too."
+                "2 copies of files you picked are still on this device (1.5 KB). keeper deletes \
+                 such a copy only when it is sure that one of your drives has the same content. \
+                 What you sent in a chat is counted here too."
             )
         );
-        let one = left_vm(&left[..1], false).sentence.expect("a sentence");
+        let one = left_vm(&left[..1]).sentence.expect("a sentence");
         assert!(one.starts_with("1 copy of a file you picked is still on this device ("));
-        assert!(one.contains("could not ask every drive"));
 
         let waiting = Left {
             waits: true,
             ..left[0].clone()
         };
-        assert_eq!(left_vm(&[waiting], true), PickedLeftVm::default());
+        assert_eq!(left_vm(&[waiting]), PickedLeftVm::default());
     }
 
     #[test]
@@ -613,12 +728,18 @@ mod tests {
         let left = phone.picked.left();
         // Written beside it and moved over it, as the system lays one there.
         fs::rename(phone.put("tmp/new", b"newer"), phone.dir.path().join(inbox)).expect("rename");
-        phone.picked.remove(&left[0]).expect("remove");
+        let stamp = left[0].stamp.clone().expect("a file");
+        phone.picked.remove(&left[0].path, &stamp).expect("remove");
+        assert_eq!(
+            phone.names(),
+            ["a.pdf"],
+            "back under its name, and nowhere else"
+        );
         assert_eq!(
             fs::read(phone.dir.path().join(inbox)).expect("read"),
             b"newer"
         );
-        assert!(phone.picked.settle(left, &[]).is_empty());
+        assert!(phone.picked.settle(left, &[], &[]).is_empty());
         assert_eq!(
             fs::read(phone.dir.path().join(inbox)).expect("read"),
             b"newer"

@@ -17,11 +17,14 @@ use keeper_files::Files;
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 const PICKED_DIR: &str = "picked";
 
-/// Where this device's copies lie, where it has any.
-static HERE: OnceLock<Picked> = OnceLock::new();
+/// Where this device's copies lie, where it has any, and its data directory.
+static HERE: OnceLock<(Picked, PathBuf)> = OnceLock::new();
 
-/// What earlier runs left, less what a drive was seen to have since.
+/// What earlier runs left and what waits since this one began, less what a drive was seen to have.
 static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
+
+/// One [`settle`] at a time: it asks servers, and nobody waits for [`LEFT`] meanwhile.
+static SETTLING: Mutex<()> = Mutex::new(());
 
 /// The copies read into an agent's message that is not sent yet, by the handles of [`handed`].
 static HANDED: LazyLock<Mutex<HashMap<String, PathBuf>>> = LazyLock::new(Mutex::default);
@@ -39,35 +42,39 @@ pub(crate) fn begin(data_dir: &Path) {
     };
     let picked = Picked::new(data_dir.join(PICKED_DIR), std::env::temp_dir(), caches);
     *locked(&LEFT) = picked.left();
-    let _ = HERE.set(picked);
+    let _ = HERE.set((picked, data_dir.to_path_buf()));
 }
 
 /// The file a chooser answered, in keeper's own folder when it is the system's copy.
 pub(crate) fn take(path: PathBuf) -> PathBuf {
     match HERE.get() {
-        Some(picked) => picked.take(&path),
+        Some((picked, _)) => picked.take(&path),
         None => path,
     }
 }
 
 /// The file at `path` is sent, or waits in a queue that has its bytes.
 pub(crate) fn let_go(path: &Path) {
-    if let Some(picked) = HERE.get() {
+    if let Some((picked, _)) = HERE.get() {
         picked.let_go(path);
     }
 }
 
 /// The file at `path` was copied to `kept`.
 pub(crate) fn kept_at(path: &Path, kept: &Path) {
-    if let Some(picked) = HERE.get() {
+    if let Some((picked, _)) = HERE.get() {
         picked.kept_at(path, kept);
     }
 }
 
 /// `files` uploaded `sources` and answered `run`.
 pub(crate) fn uploaded(files: &Files, sources: &[String], run: &UploadRunVm) {
-    if let Some(picked) = HERE.get() {
-        files.let_go_sent(picked, sources, run);
+    let Some((picked, data_dir)) = HERE.get() else {
+        return;
+    };
+    if let Some(states) = states(data_dir) {
+        let waiting = files.let_go_sent(picked, sources, run, &states);
+        locked(&LEFT).extend(waiting);
     }
 }
 
@@ -92,39 +99,52 @@ fn of_handles(handed: &mut HashMap<String, PathBuf>, handles: &[String]) -> Vec<
     paths.collect()
 }
 
-/// Every domain this device holds, opened; `false` beside them when one could not be.
-fn domains() -> (Vec<Files>, bool) {
-    let Some(hq) = crate::hq_ipc::service() else {
-        return (Vec::new(), true);
-    };
-    let known = hq.domains().borrow().domains.clone();
-    let opened: Vec<Files> = known
-        .iter()
-        .filter_map(|domain| {
-            crate::files_readonly_ipc::open(&hq, &domain.name, false)
-                .map_err(|error| tracing::debug!(%error, "files: a domain was not asked for picked copies"))
-                .ok()
-        })
-        .collect();
-    let all = opened.len() == known.len();
-    (opened, all)
+/// The files state of every domain this device ever held one for, whichever server and account it is
+/// of; `None` when that cannot be told, and then no copy is deleted.
+fn states(data_dir: &Path) -> Option<Vec<PathBuf>> {
+    keeper_hq_client::databases::files_states(data_dir)
+        .map_err(|error| tracing::warn!(%error, "files: which queues lie here is not known"))
+        .ok()
 }
 
-/// Let what earlier runs left go where a drive has it, once every domain can be asked; what to tell
-/// the person of the rest. Reads files and the replica: never on the async runtime.
+/// Every domain that can be opened now, with its transfer, which asks the server.
+fn domains() -> Vec<Files> {
+    let Some(hq) = crate::hq_ipc::service() else {
+        return Vec::new();
+    };
+    let known = hq.domains().borrow().domains.clone();
+    let open = |name: &str| {
+        crate::files_readonly_ipc::open(&hq, name, true)
+            .map_err(
+                |error| tracing::debug!(%error, "files: a domain was not asked for picked copies"),
+            )
+            .ok()
+    };
+    known
+        .iter()
+        .filter_map(|domain| open(&domain.name))
+        .collect()
+}
+
+/// Let what is left go where a drive is sure to have it; what to tell the person of the rest. Reads
+/// files and asks servers: never on the async runtime.
 pub(crate) fn settle() -> PickedLeftVm {
-    let Some(picked) = HERE.get() else {
+    let Some((picked, data_dir)) = HERE.get() else {
         return PickedLeftVm::default();
     };
-    let mut left = locked(&LEFT);
-    if left.is_empty() {
+    let _one = locked(&SETTLING);
+    let asked = locked(&LEFT).clone();
+    if asked.is_empty() {
         return PickedLeftVm::default();
     }
-    let (domains, all) = domains();
-    if all {
-        *left = picked.settle(std::mem::take(&mut *left), &domains);
+    if let Some(states) = states(data_dir) {
+        let stay = picked.settle(asked.clone(), &domains(), &states);
+        // What came to wait meanwhile was not asked about.
+        let mut left = locked(&LEFT);
+        left.retain(|copy| asked.iter().all(|one| one.path != copy.path));
+        left.extend(stay);
     }
-    left_vm(&left, all)
+    left_vm(&locked(&LEFT))
 }
 
 /// Take what the web's file chooser answered into keeper's own folder: each path where it is now, in
@@ -139,7 +159,7 @@ pub async fn picked_take(paths: Vec<String>) -> Result<Vec<String>, IpcError> {
     blocking(move || paths.into_iter().map(taken).collect()).await
 }
 
-/// The copies of picked files that earlier runs left and no drive is seen to have.
+/// The copies of picked files that are left here and that no drive is sure to have.
 #[tauri::command]
 pub async fn picked_left() -> Result<PickedLeftVm, IpcError> {
     blocking(settle).await

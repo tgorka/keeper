@@ -4,7 +4,7 @@
 //! stand-in, with no live server.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use keeper_accounts_api::Role;
 use keeper_files::organise::{
     Collide, OrganiseError, UploadOutcomeKind, UploadProgressVm, UploadRunVm, NO_FOLDER_SENTENCE,
 };
-use keeper_files::picked::Picked;
+use keeper_files::picked::{Left, Picked};
 use keeper_files::readonly::{Writes, SHADOW_REASON};
 use keeper_files::{Files, Layout};
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -58,7 +58,7 @@ struct Device {
     replica: Arc<FilesReplica>,
     files: Files,
     /// The device's state; kept alive for the test's length.
-    _state: TempDir,
+    state: TempDir,
     picks: TempDir,
 }
 
@@ -111,7 +111,7 @@ fn device_over(world: &World, source: impl FnOnce(&Arc<FilesReplica>) -> Source)
     Device {
         replica,
         files,
-        _state: dir,
+        state: dir,
         picks: TempDir::new().expect("picks"),
     }
 }
@@ -384,8 +384,22 @@ fn upload(dev: &Device, picked: &Picked, sources: &[String]) -> UploadRunVm {
         .upload_run(plan, Collide::Skip, &mut |_| {}, &|| false)
         .expect("run");
     dev.replica.pull();
-    dev.files.let_go_sent(picked, sources, &run);
+    let _ = dev.files.let_go_sent(picked, sources, &run, &[]);
     run
+}
+
+/// The names of what stays of all that lies there, the domain and the queues of `states` asked.
+fn settled(dev: &Device, picked: &Picked, states: &[PathBuf]) -> Vec<String> {
+    let left = picked.settle(picked.left(), std::slice::from_ref(&dev.files), states);
+    let paths =
+        |left: &[Left]| -> Vec<PathBuf> { left.iter().map(|one| one.path.clone()).collect() };
+    assert_eq!(
+        paths(&left),
+        paths(&picked.left()),
+        "the others are off the disk"
+    );
+    let name = |path: &PathBuf| Some(path.file_name()?.to_string_lossy().into_owned());
+    paths(&left).iter().filter_map(name).collect()
 }
 
 #[test]
@@ -431,23 +445,87 @@ fn a_copy_a_put_waits_to_send_stays_until_the_drive_has_it() {
     dev.replica.set_online(false);
     world.store.set_reachable(false);
     let copy = pick(&dev, &picked, "a.txt", b"same");
-    let run = upload(&dev, &picked, std::slice::from_ref(&copy));
+    let sources = std::slice::from_ref(&copy);
+    let run = upload(&dev, &picked, sources);
     assert_eq!(run.waiting, 1);
     assert!(Path::new(&copy).exists());
-
-    // keeper is closed and opened again: this is what an earlier run left.
+    // This run settles it, or, once keeper is closed and opened again, the next one does.
+    let told = dev.files.let_go_sent(&picked, sources, &run, &[]);
     let domains = std::slice::from_ref(&dev.files);
-    let left = picked.settle(picked.left(), domains);
-    assert_eq!(left.len(), 1);
-    assert!(left[0].waits);
-    assert_eq!(fs::read(&copy).expect("copy"), b"same");
-
+    let left = picked.settle(picked.left(), domains, &[]);
+    assert!(left.len() == 1 && left[0].waits);
+    assert_eq!(told, left);
     dev.replica.set_online(true);
     world.store.set_reachable(true);
+    let left = picked.settle(left, domains, &[]);
+    assert!(left.len() == 1 && left[0].waits, "it is not sent yet");
+    assert_eq!(fs::read(&copy).expect("copy"), b"same");
+
     dev.files.flush().expect("flush");
     assert_eq!(content_at(&dev, "Docs/a.txt"), Some(sha(b"same")));
-    assert!(picked.settle(left, domains).is_empty());
+    assert!(picked.settle(left, domains, &[]).is_empty());
     assert!(!Path::new(&copy).exists());
+}
+
+#[test]
+fn a_copy_stays_while_the_server_does_not_say_it_has_it() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    write(dev.picks.path(), "kept.txt", b"1234");
+    upload(&dev, &picked, &[source(&dev, "kept.txt")]);
+    write(dev.picks.path(), "Caches/photo.jpg", b"1234");
+
+    // The device's own rows may be old: no link, a refused grant, or a store without the bytes.
+    dev.replica.set_online(false);
+    assert_eq!(settled(&dev, &picked, &[]), ["photo.jpg"]);
+    dev.replica.set_online(true);
+    world.store.refuse_grant("*", 403, "files.download_refused");
+    assert_eq!(settled(&dev, &picked, &[]), ["photo.jpg"]);
+    world.store.allow_grants();
+    world.store.set_reachable(false);
+    assert_eq!(settled(&dev, &picked, &[]), ["photo.jpg"]);
+    world.store.set_reachable(true);
+    assert!(settled(&dev, &picked, &[]).is_empty());
+}
+
+#[test]
+fn a_copy_stays_while_a_queue_of_another_domain_names_it_or_cannot_be_read() {
+    let world = World::new();
+    let dev = device(&world);
+    let other = device(&world);
+    let picked = phone_picks(&dev);
+    let copy = pick(&dev, &picked, "a.txt", b"same");
+    let sources = std::slice::from_ref(&copy);
+    let send = |dev: &Device| {
+        let plan = dev.files.upload_plan(OPEN, DRIVE, "Docs", sources);
+        dev.files
+            .upload_run(plan.expect("plan"), Collide::Skip, &mut |_| {}, &|| false)
+            .expect("run")
+    };
+    // It waits in a domain this device does not have open now.
+    other.replica.set_online(false);
+    world.store.set_reachable(false);
+    assert_eq!(send(&other).waiting, 1);
+    world.store.set_reachable(true);
+    let sent = send(&dev);
+    assert_eq!(sent.sent, 1);
+    dev.replica.pull();
+
+    let states = [&dev, &other].map(|dev| dev.state.path().to_path_buf());
+    let queue = Layout::under(&states[1]).queue_file;
+    let waits = fs::read(&queue).expect("the queue");
+    for bytes in [&waits[..], b"not a queue"] {
+        fs::write(&queue, bytes).expect("write");
+        let told = dev.files.let_go_sent(&picked, sources, &sent, &states);
+        assert!(told.is_empty(), "no put of this domain waits");
+        assert_eq!(settled(&dev, &picked, &states), ["a.txt"]);
+    }
+    fs::write(&queue, b"[]").expect("write");
+    let _ = dev.files.let_go_sent(&picked, sources, &sent, &states);
+    assert!(!Path::new(&copy).exists());
+    write(dev.picks.path(), "Caches/photo.jpg", b"same");
+    assert!(settled(&dev, &picked, &states).is_empty());
 }
 
 #[test]
@@ -472,14 +550,7 @@ fn an_old_copy_goes_only_when_a_live_file_has_its_very_content() {
     write(dev.picks.path(), "Caches/photo.jpg", b"1234");
     write(dev.picks.path(), &format!("{inbox}/other.txt"), b"4321");
     write(dev.picks.path(), &format!("{inbox}/gone.txt"), b"5678");
-    let left = picked.settle(picked.left(), std::slice::from_ref(&dev.files));
-    let mut names: Vec<_> = left
-        .iter()
-        .filter_map(|copy| copy.path.file_name())
-        .collect();
-    names.sort();
-    assert_eq!(names, ["gone.txt", "other.txt"]);
-    assert_eq!(picked.left().len(), 2, "and the others are off the disk");
+    assert_eq!(settled(&dev, &picked, &[]), ["gone.txt", "other.txt"]);
     assert!(dev.picks.path().join("kept.txt").exists());
 }
 

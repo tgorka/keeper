@@ -18,10 +18,11 @@ it("says what Rust says and names each copy, two of one name too", async () => {
 });
 
 it.each([
-  ["there is nothing to say", () => Promise.resolve({ sentence: null, files: [] })],
-  ["Rust cannot say", () => Promise.reject(new Error("no"))],
+  ["there is nothing to say", { sentence: null, files: [] }],
+  ["Rust cannot say", null],
 ])("is not there while %s", async (_, answer) => {
-  left.mockImplementation(answer);
+  if (answer) left.mockResolvedValue(answer);
+  else left.mockRejectedValue(new Error("no"));
   const { container } = render(<PickedCopies open />);
   await waitFor(() => expect(left).toHaveBeenCalledTimes(1));
   await Promise.resolve();
