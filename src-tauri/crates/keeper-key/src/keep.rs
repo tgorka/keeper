@@ -1387,23 +1387,24 @@ async fn open_unlocked(
         return Err(OpenFailure::Refused(Refusal::NoSession));
     }
 
-    // Bloker 3: run the blocking FUSE `statfs` liveness check off-thread (raced
-    // with cancel) right before returning to synchronous `finish_opening`.
+    // Bloker 2/3: run the blocking FUSE `statfs` liveness check off-thread
+    // (raced with child exit AND cancel) right before returning to synchronous
+    // `finish_opening`.
     if let Some(open) = open_folder.as_mut() {
-        let alive = tokio::select! {
-            alive = open.mounted.is_alive_async() => alive,
-            () = wait_cancelled(&mut cancel) => {
+        match open.mounted.is_alive_cancellable(&mut cancel).await {
+            Some(true) => {}
+            Some(false) => {
+                if let Some(open) = open_folder {
+                    return Err(clean_death_or_fail(open.mounted).await);
+                }
+                return Err(OpenFailure::Refused(Refusal::FolderMount));
+            }
+            None => {
                 if let Some(open) = open_folder {
                     return Err(unmount_or_fail(open.mounted, Refusal::Shutting).await);
                 }
                 return Err(OpenFailure::Refused(Refusal::Shutting));
             }
-        };
-        if !alive {
-            if let Some(open) = open_folder {
-                return Err(clean_death_or_fail(open.mounted).await);
-            }
-            return Err(OpenFailure::Refused(Refusal::FolderMount));
         }
     }
 
@@ -1626,8 +1627,10 @@ async fn open_folder_cancellable(
     if *cancel.borrow() {
         return Err(unmount_or_fail(mounted, Refusal::Shutting).await);
     }
-    if !mounted.is_alive_async().await {
-        return Err(clean_death_or_fail(mounted).await);
+    match mounted.is_alive_cancellable(cancel).await {
+        Some(true) => {}
+        Some(false) => return Err(clean_death_or_fail(mounted).await),
+        None => return Err(unmount_or_fail(mounted, Refusal::Shutting).await),
     }
 
     tracing::info!(

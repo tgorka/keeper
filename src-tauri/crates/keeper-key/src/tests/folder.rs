@@ -37,14 +37,16 @@ use crate::durability::{
     DIRIV_NAME, LONGNAME_PREFIX, LONGNAME_SUFFIX, MAX_SUN_PATH_BYTES,
 };
 use crate::folder::{
-    assert_bare_locked_at, check_bare_entries, check_gocryptfs_version,
-    check_sentinel_owner_and_type, classify_expected_fuse_mount, classify_mount_status,
-    clean_closed_folder, combine_mount_and_cleanup, confirm_bare_relocked, drive_label,
-    find_busy_holders, find_gocryptfs, inspect_mountinfo, mount_status, parse_gocryptfs_version,
-    parse_mountinfo, prepare_bare_folder, recv_fuse_fd, recv_fuse_fd_async, scan_proc_root,
-    sentinel_path, spawn_stderr_drain, stage_non_dumpable_gocryptfs, validate_runtime_dir,
-    verify_and_lock_bare, verify_bare_sentinel_if_searchable, BusyScan, FolderConfig, FolderError,
-    HolderKind, MountStatus,
+    assert_bare_locked_at, assert_bare_locked_at_async, check_bare_entries,
+    check_gocryptfs_version, check_sentinel_owner_and_type, classify_expected_fuse_mount,
+    classify_mount_status, classify_unmount_target, clean_closed_folder, cleanup_partial_mount,
+    combine_mount_and_cleanup, confirm_bare_relocked, drive_label, find_busy_holders,
+    find_gocryptfs, finish_with_relock, inspect_mountinfo, mount_status, parse_gocryptfs_version,
+    parse_mountinfo, poll_unmount_status_bounded, prepare_bare_folder, race_alive_with_cancel,
+    recv_fuse_fd, recv_fuse_fd_async, scan_proc_root, sentinel_path, spawn_stderr_drain,
+    stage_non_dumpable_gocryptfs, validate_runtime_dir, verify_and_lock_bare,
+    verify_and_lock_bare_sync, verify_bare_sentinel_if_searchable, BusyScan, FolderConfig,
+    FolderError, HolderKind, MountStatus, MountedFolder, UnmountTarget,
 };
 
 #[test]
@@ -1768,4 +1770,426 @@ fn kill_at_every_step_of_pair_start_and_stop_recovers_and_never_fakes_clean() {
             assert!(pair::in_use(&fd, &fm).is_ok());
         }
     }
+}
+
+/// Round-4 Bloker 1: on EVERY exit path of `verify_and_lock_bare` (valid,
+/// empty, extra file, or searchable symlink sentinel) AND `assert_bare_locked_at`,
+/// failure to confirm `0000` MUST return `FolderError::RelockFailed` (taking
+/// priority over validation/I/O errors so callers NEVER confirm `Tell::Done` or
+/// `State::Locked`).
+#[tokio::test(flavor = "current_thread")]
+async fn bare_relock_failure_takes_priority_over_validation_errors() {
+    // 1. `finish_with_relock` always prioritizes `RelockFailed` over validation/IO.
+    for primary in [
+        Ok(()),
+        Err(FolderError::BareFolderNotEmpty),
+        Err(FolderError::BareFolderDamaged("bad sentinel".into())),
+        Err(FolderError::Io(io::Error::other("read failed"))),
+    ] {
+        let err = finish_with_relock(primary, Err(FolderError::RelockFailed("stuck 0400".into())))
+            .unwrap_err();
+        assert!(
+            matches!(err, FolderError::RelockFailed(_)) && err.is_teardown_failure(),
+            "RelockFailed must win over validation/IO errors: {err}"
+        );
+    }
+    assert!(matches!(
+        finish_with_relock::<()>(Err(FolderError::BareFolderNotEmpty), Ok(())),
+        Err(FolderError::BareFolderNotEmpty)
+    ));
+    assert_eq!(finish_with_relock(Ok(42_u32), Ok(())).unwrap(), 42);
+
+    // 2. Real `verify_and_lock_bare_sync` exits on extra file, missing sentinel,
+    //    `0700` searchable symlink sentinel, and valid dir ALL prioritize
+    //    `RelockFailed` when relock confirmation fails.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let uid = rustix::process::geteuid().as_raw();
+    let open_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+    // (a) Extra uninvited file (`BareFolderNotEmpty`) + relock fails -> RelockFailed.
+    let extra_dir = root.join("extra-relock");
+    prepare_bare_folder(&extra_dir).unwrap();
+    fs::set_permissions(&extra_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(extra_dir.join("stray.txt"), b"x").unwrap();
+    fs::set_permissions(&extra_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let fd = rfs::open(&extra_dir, open_flags, Mode::empty()).unwrap();
+    let stat = rfs::fstat(&fd).unwrap();
+    let err = verify_and_lock_bare_sync(&extra_dir, fd, stat, uid, |_| {
+        Err(FolderError::RelockFailed(
+            "simulated 0400 relock failure".into(),
+        ))
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, FolderError::RelockFailed(_)) && err.is_teardown_failure(),
+        "extra-file early exit must prioritize RelockFailed: {err}"
+    );
+    fs::set_permissions(&extra_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // (b) Empty bare dir (`BareFolderDamaged`) + relock fails -> RelockFailed.
+    let empty_dir = root.join("empty-relock");
+    fs::create_dir(&empty_dir).unwrap();
+    fs::set_permissions(&empty_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let fd = rfs::open(&empty_dir, open_flags, Mode::empty()).unwrap();
+    let stat = rfs::fstat(&fd).unwrap();
+    let err = verify_and_lock_bare_sync(&empty_dir, fd, stat, uid, |_| {
+        Err(FolderError::RelockFailed(
+            "simulated empty relock failure".into(),
+        ))
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, FolderError::RelockFailed(_)) && err.is_teardown_failure(),
+        "empty-dir early exit must prioritize RelockFailed: {err}"
+    );
+    fs::set_permissions(&empty_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // (c) Already-searchable `0700` dir with symlink sentinel + relock fails -> RelockFailed.
+    let sym_dir = root.join("sym-relock");
+    let decoy = root.join("decoy-relock");
+    fs::write(&decoy, b"x").unwrap();
+    fs::create_dir(&sym_dir).unwrap();
+    symlink(&decoy, sentinel_path(&sym_dir)).unwrap();
+    fs::set_permissions(&sym_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let fd = rfs::open(&sym_dir, open_flags, Mode::empty()).unwrap();
+    let stat = rfs::fstat(&fd).unwrap();
+    let err = verify_and_lock_bare_sync(&sym_dir, fd, stat, uid, |_| {
+        Err(FolderError::RelockFailed(
+            "simulated searchable relock failure".into(),
+        ))
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, FolderError::RelockFailed(_)) && err.is_teardown_failure(),
+        "searchable symlink early exit must prioritize RelockFailed: {err}"
+    );
+    fs::set_permissions(&sym_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // (d) Valid dir + relock fails -> RelockFailed; valid dir + real relock -> Ok.
+    let ok_dir = root.join("ok-relock");
+    prepare_bare_folder(&ok_dir).unwrap();
+    let fd = rfs::open(&ok_dir, open_flags, Mode::empty()).unwrap();
+    let stat = rfs::fstat(&fd).unwrap();
+    let err = verify_and_lock_bare_sync(&ok_dir, fd, stat, uid, |_| {
+        Err(FolderError::RelockFailed(
+            "simulated valid relock failure".into(),
+        ))
+    })
+    .unwrap_err();
+    assert!(matches!(err, FolderError::RelockFailed(_)));
+    let fd2 = rfs::open(&ok_dir, open_flags, Mode::empty()).unwrap();
+    let stat2 = rfs::fstat(&fd2).unwrap();
+    let _locked =
+        verify_and_lock_bare_sync(&ok_dir, fd2, stat2, uid, confirm_bare_relocked).unwrap();
+    assert_eq!(fs::symlink_metadata(&ok_dir).unwrap().mode() & 0o777, 0);
+
+    // 3. `assert_bare_locked_at` (and async wrapper) returns `RelockFailed`
+    //    (not `BareFolderDamaged`/`Io`) when `bare_fd` cannot be locked to 0000
+    //    (real kernel check on root-owned `/` where `chmod 0000` gets EPERM).
+    let unmounted_path = root.join("not-a-mount");
+    fs::create_dir(&unmounted_path).unwrap();
+    let root_fd = rfs::open("/", open_flags, Mode::empty()).unwrap();
+    let root_stat = rfs::fstat(&root_fd).unwrap();
+    let err = assert_bare_locked_at(
+        &unmounted_path,
+        &root_fd,
+        (root_stat.st_dev, root_stat.st_ino),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, FolderError::RelockFailed(_)) && err.is_teardown_failure(),
+        "assert_bare_locked_at must surface RelockFailed when bare_fd stays non-0000: {err}"
+    );
+    let err_async = assert_bare_locked_at_async(
+        &unmounted_path,
+        &root_fd,
+        (root_stat.st_dev, root_stat.st_ino),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_async, FolderError::RelockFailed(_)));
+    fs::set_permissions(&ok_dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Round-4 Bloker 2: `poll_unmount_status_bounded` bounds frozen FUSE `statfs`
+/// by the unmount deadline on `current_thread` (never hanging indefinitely),
+/// `assert_bare_locked_at_async` runs off-thread, and `race_alive_with_cancel`
+/// cancels cleanly OR catches child exit while a FUSE `statfs` probe is stalled.
+#[tokio::test(flavor = "current_thread")]
+async fn frozen_fuse_unmount_poll_respects_deadline_and_liveness_cancels_on_current_thread() {
+    // 1. Frozen `mount_status` probe inside `poll_unmount_status_bounded`
+    //    returns `Err(pending)` right at `deadline` without blocking `current_thread`.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let started = tokio::time::Instant::now();
+    let deadline = started + Duration::from_millis(80);
+    let pending = poll_unmount_status_bounded(deadline, move || {
+        let _ = rx.recv();
+        Ok(MountStatus::Live)
+    })
+    .await
+    .expect_err("frozen FUSE probe must time out at deadline and return pending handle");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "poll_unmount_status_bounded exceeded deadline: {:?}",
+        started.elapsed()
+    );
+    // Unblocking FUSE (simulating `fusermount3 -u -z` + `kill`) lets the worker exit cleanly.
+    let _ = tx.send(());
+    let _ = timeout(Duration::from_secs(2), pending)
+        .await
+        .expect("unblocked probe exits promptly");
+
+    // 2. `race_alive_with_cancel` cancels immediately while FUSE probe is stalled
+    //    on `current_thread`, and also detects child death while stalled.
+    let mut child = tokio::process::Command::new("sleep")
+        .arg("60")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let cancel_trigger = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_tx.send_replace(true);
+    });
+    let res = timeout(
+        Duration::from_millis(500),
+        race_alive_with_cancel(&mut child, &mut cancel_rx, std::future::pending::<bool>()),
+    )
+    .await
+    .expect("cancel must abort stalled liveness probe on current_thread");
+    assert_eq!(res, None, "cancelled liveness probe must return None");
+    let _ = cancel_trigger.await;
+
+    // Now test child death racing a stalled FUSE probe (with cancel = false).
+    let (_cancel_tx2, mut cancel_rx2) = watch::channel(false);
+    let pid = child.id().expect("child pid");
+    let killer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Ok(raw) = i32::try_from(pid) {
+            if let Some(p) = rustix::process::Pid::from_raw(raw) {
+                let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+            }
+        }
+    });
+    let res2 = timeout(
+        Duration::from_millis(500),
+        race_alive_with_cancel(&mut child, &mut cancel_rx2, std::future::pending::<bool>()),
+    )
+    .await
+    .expect("child exit must wake stalled liveness probe on current_thread");
+    assert_eq!(res2, Some(false), "dead child must return Some(false)");
+    let _ = killer.await;
+
+    // 3. `assert_bare_locked_at_async` works cleanly on `current_thread`.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mp = root.join("bare-async");
+    prepare_bare_folder(&mp).unwrap();
+    let bare_fd = rfs::open(
+        &mp,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let st = rfs::fstat(&bare_fd).unwrap();
+    assert_bare_locked_at_async(&mp, &bare_fd, (st.st_dev, st.st_ino))
+        .await
+        .unwrap();
+    fs::set_permissions(&mp, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Round-4 Bloker 3: before EVERY `fusermount3 -u` / `-u -z` call (`unmount`,
+/// `clean_after_death`, `cleanup_partial_mount`), `/proc/self/mountinfo`
+/// identity (`mount_id` + single unstacked `keeper-folder` root FUSE) is
+/// verified. On any foreign, stacked, or replaced mount, `fusermount3` is NEVER
+/// invoked AND the owned `gocryptfs` child is ALWAYS `SIGKILL`ed and reaped.
+#[tokio::test(flavor = "current_thread")]
+async fn unmount_clean_death_and_partial_cleanup_refuse_foreign_mount_and_kill_child() {
+    // 1. Pure classifier covers absent, exact owned, wrong mount_id, stacked,
+    //    nested, subdir bind-mount, and foreign FUSE.
+    let target = Path::new("/home/alice/keeper");
+    let mi_owned =
+        "77 1 0:50 / /home/alice/keeper rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw\n";
+    let (exact, nested) = inspect_mountinfo(mi_owned, target);
+    assert_eq!(
+        classify_unmount_target(&exact, nested, None),
+        UnmountTarget::Owned(77)
+    );
+    assert_eq!(
+        classify_unmount_target(&exact, nested, Some(77)),
+        UnmountTarget::Owned(77)
+    );
+    assert_eq!(
+        classify_unmount_target(&exact, nested, Some(88)),
+        UnmountTarget::ForeignOrStacked
+    );
+    assert_eq!(
+        classify_unmount_target(&[], false, None),
+        UnmountTarget::Absent
+    );
+
+    for (label, mi) in [
+        (
+            "subdir bind-mount",
+            "78 1 0:50 /sub /home/alice/keeper rw - fuse.gocryptfs keeper-folder rw\n",
+        ),
+        (
+            "foreign FUSE",
+            "79 1 0:51 / /home/alice/keeper rw - fuse.sshfs other rw\n",
+        ),
+        (
+            "stacked ext4 over keeper",
+            "77 1 0:50 / /home/alice/keeper rw - fuse.gocryptfs keeper-folder rw\n\
+             80 77 8:1 / /home/alice/keeper rw - ext4 /dev/sda1 rw\n",
+        ),
+        (
+            "stacked keeper over ext4",
+            "80 1 8:1 / /home/alice/keeper rw - ext4 /dev/sda1 rw\n\
+             77 80 0:50 / /home/alice/keeper rw - fuse.gocryptfs keeper-folder rw\n",
+        ),
+        (
+            "stacked two keeper mounts",
+            "77 1 0:50 / /home/alice/keeper rw - fuse.gocryptfs keeper-folder rw\n\
+             81 77 0:52 / /home/alice/keeper rw - fuse.gocryptfs keeper-folder rw\n",
+        ),
+        (
+            "nested mount underneath",
+            "77 1 0:50 / /home/alice/keeper rw - fuse.gocryptfs keeper-folder rw\n\
+             82 77 8:2 / /home/alice/keeper/sub rw - ext4 /dev/sda2 rw\n",
+        ),
+    ] {
+        let (exact, nested) = inspect_mountinfo(mi, target);
+        assert_eq!(
+            classify_unmount_target(&exact, nested, Some(77)),
+            UnmountTarget::ForeignOrStacked,
+            "case '{label}' must refuse fusermount3"
+        );
+        assert_eq!(
+            classify_unmount_target(&exact, nested, None),
+            UnmountTarget::ForeignOrStacked,
+            "case '{label}' with unknown mount_id must also refuse fusermount3"
+        );
+    }
+
+    // 2. End-to-end against a real foreign mount in `/proc/self/mountinfo`
+    //    (`/proc`) with a real marker-script `fusermount3` and real child
+    //    processes (`sleep 60`): NONE of `clean_after_death`, `unmount`, or
+    //    `cleanup_partial_mount` may invoke `fusermount3`, and ALL THREE must
+    //    SIGKILL + reap the owned child and return `Err(UnmountFailed)`.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let marker = root.join("fusermount3-was-called");
+    let fake_fm = root.join("fake-fusermount3");
+    fs::write(
+        &fake_fm,
+        format!("#!/bin/sh\necho called > '{}'\nexit 0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_fm, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let bare_dir = root.join("bare-placeholder");
+    prepare_bare_folder(&bare_dir).unwrap();
+    let cipher_dir = root.join("cipher-placeholder");
+    fs::create_dir(&cipher_dir).unwrap();
+    let open_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+    let assert_pid_dead_and_reaped = |raw_pid: u32, label: &str| {
+        let pid = rustix::process::Pid::from_raw(i32::try_from(raw_pid).unwrap()).unwrap();
+        assert_eq!(
+            rustix::process::test_kill_process(pid),
+            Err(Errno::SRCH),
+            "{label}: owned child pid {raw_pid} must be killed and reaped (no orphan)"
+        );
+    };
+
+    // (a) `MountedFolder::clean_after_death` on foreign mount `/proc` with live child.
+    let child_a = tokio::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid_a = child_a.id().unwrap();
+    let bare_fd_a = rfs::open(&bare_dir, open_flags, Mode::empty()).unwrap();
+    let st_a = rfs::fstat(&bare_fd_a).unwrap();
+    let mf_a = MountedFolder::for_test(
+        PathBuf::from("/proc"),
+        cipher_dir.clone(),
+        bare_fd_a,
+        (st_a.st_dev, st_a.st_ino),
+        999_991,
+        fake_fm.clone(),
+        root.join("ctl-a"),
+        child_a,
+    );
+    let err_a = mf_a.clean_after_death().await.unwrap_err();
+    assert!(
+        matches!(err_a, FolderError::UnmountFailed(_)),
+        "clean_after_death on foreign mount must return UnmountFailed: {err_a}"
+    );
+    assert!(
+        !marker.exists(),
+        "clean_after_death must NEVER invoke fusermount3 on a foreign mount"
+    );
+    assert_pid_dead_and_reaped(pid_a, "clean_after_death");
+
+    // (b) `MountedFolder::unmount` on foreign mount `/proc` with live child.
+    let child_b = tokio::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid_b = child_b.id().unwrap();
+    let bare_fd_b = rfs::open(&bare_dir, open_flags, Mode::empty()).unwrap();
+    let st_b = rfs::fstat(&bare_fd_b).unwrap();
+    let mf_b = MountedFolder::for_test(
+        PathBuf::from("/proc"),
+        cipher_dir.clone(),
+        bare_fd_b,
+        (st_b.st_dev, st_b.st_ino),
+        999_992,
+        fake_fm.clone(),
+        root.join("ctl-b"),
+        child_b,
+    );
+    let err_b = mf_b.unmount().await.unwrap_err();
+    assert!(
+        matches!(err_b, FolderError::UnmountFailed(_)),
+        "unmount on foreign mount must return UnmountFailed: {err_b}"
+    );
+    assert!(
+        !marker.exists(),
+        "unmount must NEVER invoke fusermount3 on a foreign mount"
+    );
+    assert_pid_dead_and_reaped(pid_b, "unmount");
+
+    // (c) `cleanup_partial_mount` on foreign mount `/proc` with live child.
+    let child_c = tokio::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid_c = child_c.id().unwrap();
+    let bare_fd_c = rfs::open(&bare_dir, open_flags, Mode::empty()).unwrap();
+    let st_c = rfs::fstat(&bare_fd_c).unwrap();
+    let err_c = cleanup_partial_mount(
+        Some(child_c),
+        None,
+        &fake_fm,
+        Path::new("/proc"),
+        Some(999_993),
+        &root.join("ctl-c"),
+        &bare_fd_c,
+        (st_c.st_dev, st_c.st_ino),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err_c, FolderError::UnmountFailed(_)),
+        "cleanup_partial_mount on foreign mount must return UnmountFailed: {err_c}"
+    );
+    assert!(
+        !marker.exists(),
+        "cleanup_partial_mount must NEVER invoke fusermount3 on a foreign mount"
+    );
+    assert_pid_dead_and_reaped(pid_c, "cleanup_partial_mount");
+
+    fs::set_permissions(&bare_dir, fs::Permissions::from_mode(0o700)).unwrap();
 }

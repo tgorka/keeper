@@ -22,6 +22,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::{self, IoSliceMut, Write as _};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
@@ -49,8 +50,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
-use tokio::task::AbortHandle;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::task::{AbortHandle, JoinHandle};
+use tokio::time::{sleep, timeout, timeout_at, Instant};
 
 use crate::durability;
 
@@ -527,6 +528,58 @@ pub(crate) fn expected_mountinfo_present(
         && exact[0].mount_id == expected_mount_id)
 }
 
+/// Pure `/proc/self/mountinfo` authorization decision before any
+/// `fusermount3 -u` or `fusermount3 -u -z` call (never blocks on FUSE `statfs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnmountTarget {
+    /// No mount at or underneath `mount_point` — nothing to unmount.
+    Absent,
+    /// Single unstacked root `fuse.gocryptfs` (`keeper-folder`,
+    /// `mount_root == "/"`) mount matching `expected_mount_id` (when known),
+    /// with no nested mounts underneath — safe to unmount.
+    Owned(u64),
+    /// Foreign mount, stacked mounts (`exact.len() > 1`), nested mount
+    /// underneath, subdirectory bind-mount (`mount_root != "/"`), or replaced
+    /// `mount_id` — NEVER invoke `fusermount3`!
+    ForeignOrStacked,
+}
+
+pub(crate) fn classify_unmount_target(
+    exact: &[MountEntry],
+    nested: bool,
+    expected_mount_id: Option<u64>,
+) -> UnmountTarget {
+    if exact.is_empty() && !nested {
+        return UnmountTarget::Absent;
+    }
+    match exact {
+        [entry] if !nested && entry.is_expected_keeper_fuse() => {
+            if let Some(want_id) = expected_mount_id {
+                if entry.mount_id != want_id {
+                    return UnmountTarget::ForeignOrStacked;
+                }
+            }
+            UnmountTarget::Owned(entry.mount_id)
+        }
+        _ => UnmountTarget::ForeignOrStacked,
+    }
+}
+
+pub(crate) fn inspect_unmount_target(
+    target: &Path,
+    expected_mount_id: Option<u64>,
+) -> io::Result<UnmountTarget> {
+    if !is_clean_absolute(target) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "mount_point must be a canonical absolute path",
+        ));
+    }
+    let contents = fs::read_to_string("/proc/self/mountinfo")?;
+    let (exact, nested) = inspect_mountinfo(&contents, target);
+    Ok(classify_unmount_target(&exact, nested, expected_mount_id))
+}
+
 /// Parses `gocryptfs --version` output and returns `(major, minor, patch)` if
 /// it meets the `>= 2.7.0` minimum (`Q-9`).
 ///
@@ -957,12 +1010,15 @@ pub(crate) fn assert_bare_locked_at(
     bare_fd: &OwnedFd,
     expected_bare_dev_ino: (u64, u64),
 ) -> Result<(), FolderError> {
-    if mount_status(mount_point)? != MountStatus::None {
+    let status = mount_status(mount_point).map_err(|err| {
+        FolderError::UnmountFailed(format!("cannot verify mount status after teardown: {err}"))
+    })?;
+    if status != MountStatus::None {
         return Err(FolderError::UnmountFailed(
             "mount still present in mountinfo after unmount".into(),
         ));
     }
-    assert_bare_locked(bare_fd)?;
+    confirm_bare_relocked(bare_fd)?;
     let visible = rfs::statat(rfs::CWD, mount_point, AtFlags::SYMLINK_NOFOLLOW).map_err(|err| {
         FolderError::UnmountFailed(format!("cannot stat visible mount_point: {err}"))
     })?;
@@ -976,6 +1032,26 @@ pub(crate) fn assert_bare_locked_at(
         ));
     }
     Ok(())
+}
+
+/// Offloads [`assert_bare_locked_at`] onto a blocking worker thread so its
+/// `mount_status` (`statfs`) and `lstat` calls never run on `current_thread`.
+pub(crate) async fn assert_bare_locked_at_async(
+    mount_point: &Path,
+    bare_fd: &OwnedFd,
+    expected_bare_dev_ino: (u64, u64),
+) -> Result<(), FolderError> {
+    let mp = mount_point.to_path_buf();
+    let cloned = bare_fd.try_clone().map_err(|err| {
+        FolderError::RelockFailed(format!(
+            "cannot clone bare_fd for bare-lock verification: {err}"
+        ))
+    })?;
+    tokio::task::spawn_blocking(move || assert_bare_locked_at(&mp, &cloned, expected_bare_dev_ino))
+        .await
+        .map_err(|err| {
+            FolderError::UnmountFailed(format!("bare-lock verification task failed: {err}"))
+        })?
 }
 
 /// Strictly validates bare-folder `getdents64` entries read under mode `0400`
@@ -1026,6 +1102,28 @@ pub(crate) fn confirm_bare_relocked(bare_fd: &OwnedFd) -> Result<(), FolderError
     let _ = BareLockGuard::set_mode(bare_fd, Mode::empty());
     assert_bare_locked(bare_fd)
         .map_err(|err| FolderError::RelockFailed(format!("failed to confirm 0000 lock: {err}")))
+}
+
+/// Offloads [`confirm_bare_relocked`] onto a blocking worker thread.
+pub(crate) async fn confirm_bare_relocked_async(bare_fd: &OwnedFd) -> Result<(), FolderError> {
+    let cloned = bare_fd.try_clone().map_err(|err| {
+        FolderError::RelockFailed(format!("cannot clone bare_fd for relock: {err}"))
+    })?;
+    tokio::task::spawn_blocking(move || confirm_bare_relocked(&cloned))
+        .await
+        .map_err(|err| FolderError::RelockFailed(format!("bare relock task failed: {err}")))?
+}
+
+/// Combines a primary validation/read result with [`confirm_bare_relocked`],
+/// ALWAYS giving [`FolderError::RelockFailed`] priority over validation or I/O
+/// errors so an unconfirmed `0000` lock can never be downgraded into a
+/// non-fatal `Refused` / `Tell::Done`.
+pub(crate) fn finish_with_relock<T>(
+    primary: Result<T, FolderError>,
+    relock: Result<(), FolderError>,
+) -> Result<T, FolderError> {
+    relock?;
+    primary
 }
 
 /// Verifies `.keeper-closed` type and `st_uid` when `bare_fd` ALREADY had
@@ -1118,54 +1216,18 @@ pub fn prepare_bare_folder(mount_point: &Path) -> Result<(), FolderError> {
     Ok(())
 }
 
-/// Clears a dead FUSE mount (`ENOTCONN`), refuses a live (or foreign/nested)
-/// mount, verifies that the bare folder contains **only** `.keeper-closed`
-/// using mode **`0400`** (read without search `x`, so concurrent lookups never
-/// observe `ENOENT`), restores `0000`, and returns the pinned `O_PATH`
-/// descriptor of the bare directory.
-pub(crate) async fn verify_and_lock_bare(
-    mount_point: &Path,
-    fusermount3: Option<&Path>,
+/// Synchronous body of [`verify_and_lock_bare`] once `bare_fd` has been opened
+/// and verified to be a non-FUSE directory owned by `uid`. Every exit path
+/// (success OR early validation/read error) runs `relock(&bare_fd)` and gives
+/// [`FolderError::RelockFailed`] priority over validation/I/O errors.
+pub(crate) fn verify_and_lock_bare_sync(
+    mp: &Path,
+    bare_fd: OwnedFd,
+    stat: rfs::Stat,
+    uid: u32,
+    relock: impl FnOnce(&OwnedFd) -> Result<(), FolderError>,
 ) -> Result<OwnedFd, FolderError> {
-    if !is_clean_absolute(mount_point) {
-        return Err(FolderError::Config(
-            "mount_point must be a canonical absolute path".into(),
-        ));
-    }
-    match mount_status_async(mount_point.to_path_buf()).await? {
-        MountStatus::None => {}
-        MountStatus::Live => return Err(FolderError::AlreadyMounted),
-        MountStatus::Dead => {
-            let tool = match fusermount3 {
-                Some(path) => path.to_path_buf(),
-                None => find_fusermount3()?,
-            };
-            lazy_unmount(&tool, mount_point).await?;
-            if mount_status_async(mount_point.to_path_buf()).await? != MountStatus::None {
-                return Err(FolderError::UnmountFailed(
-                    "dead mount did not clear after fusermount3 -u -z".into(),
-                ));
-            }
-        }
-    }
-
-    let mp = mount_point.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let bare_fd = rfs::open(&mp, flags, Mode::empty()).map_err(|err| {
-            FolderError::BareFolderDamaged(format!("cannot open bare folder: {err}"))
-        })?;
-        let stat = rfs::fstat(&bare_fd)?;
-        let uid = geteuid().as_raw();
-        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory || stat.st_uid != uid {
-            return Err(FolderError::BareFolderDamaged(
-                "mount point is not a directory owned by this user".into(),
-            ));
-        }
-        if is_fuse_magic(&rfs::fstatfs(&bare_fd)?) {
-            return Err(FolderError::AlreadyMounted);
-        }
-
+    let check_outcome: Result<(), FolderError> = (|| {
         // Important #7: if `bare_fd` ALREADY had owner `+x` before locking down
         // (fresh or tampered non-`0000` dir on start/`--clean`), verify
         // `.keeper-closed`'s type and `st_uid` now (zero NEW `ENOENT` window,
@@ -1202,11 +1264,73 @@ pub(crate) async fn verify_and_lock_bare(
             check_bare_entries(&entries)?;
         }
 
-        assert_bare_locked_at(&mp, &bare_fd, (stat.st_dev, stat.st_ino))?;
-        Ok(bare_fd)
+        Ok(())
+    })();
+
+    // Confirm `0000` unconditionally on EVERY exit path (both `Ok` and early
+    // validation/read `Err`), giving `RelockFailed` priority over validation or
+    // I/O errors so callers NEVER confirm `Tell::Done` or `State::Locked` when
+    // the bare folder could not be relocked to `0000`.
+    finish_with_relock(check_outcome, relock(&bare_fd))?;
+
+    assert_bare_locked_at(mp, &bare_fd, (stat.st_dev, stat.st_ino))?;
+    Ok(bare_fd)
+}
+
+/// Clears a dead FUSE mount (`ENOTCONN`), refuses a live (or foreign/nested)
+/// mount, verifies that the bare folder contains **only** `.keeper-closed`
+/// using mode **`0400`** (read without search `x`, so concurrent lookups never
+/// observe `ENOENT`), restores `0000`, and returns the pinned `O_PATH`
+/// descriptor of the bare directory.
+pub(crate) async fn verify_and_lock_bare(
+    mount_point: &Path,
+    fusermount3: Option<&Path>,
+) -> Result<OwnedFd, FolderError> {
+    if !is_clean_absolute(mount_point) {
+        return Err(FolderError::Config(
+            "mount_point must be a canonical absolute path".into(),
+        ));
+    }
+    match mount_status_async(mount_point.to_path_buf()).await? {
+        MountStatus::None => {}
+        MountStatus::Live => return Err(FolderError::AlreadyMounted),
+        MountStatus::Dead => {
+            let tool = match fusermount3 {
+                Some(path) => path.to_path_buf(),
+                None => find_fusermount3()?,
+            };
+            verified_lazy_unmount(&tool, mount_point, None).await?;
+            if mount_status_async(mount_point.to_path_buf()).await? != MountStatus::None {
+                return Err(FolderError::UnmountFailed(
+                    "dead mount did not clear after fusermount3 -u -z".into(),
+                ));
+            }
+        }
+    }
+
+    let mp = mount_point.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let bare_fd = rfs::open(&mp, flags, Mode::empty()).map_err(|err| {
+            FolderError::BareFolderDamaged(format!("cannot open bare folder: {err}"))
+        })?;
+        let stat = rfs::fstat(&bare_fd)?;
+        let uid = geteuid().as_raw();
+        if FileType::from_raw_mode(stat.st_mode) != FileType::Directory || stat.st_uid != uid {
+            return Err(FolderError::BareFolderDamaged(
+                "mount point is not a directory owned by this user".into(),
+            ));
+        }
+        if is_fuse_magic(&rfs::fstatfs(&bare_fd)?) {
+            return Err(FolderError::AlreadyMounted);
+        }
+
+        verify_and_lock_bare_sync(&mp, bare_fd, stat, uid, confirm_bare_relocked)
     })
     .await
-    .map_err(|err| FolderError::BareFolderDamaged(err.to_string()))?
+    .map_err(|err| {
+        FolderError::RelockFailed(format!("bare folder verification task failed: {err}"))
+    })?
 }
 
 /// Startup and `ExecStopPost` cleanup (`keeperd --keep-key --clean`).
@@ -1247,13 +1371,102 @@ async fn run_fusermount(tool: &Path, args: &[&str], mount_point: &Path) -> io::R
     }
 }
 
-async fn lazy_unmount(tool: &Path, mount_point: &Path) -> Result<(), FolderError> {
-    if !run_fusermount(tool, &["-u", "-z"], mount_point).await? {
+/// Verifies `/proc/self/mountinfo` identity (`exact.len() == 1`,
+/// `is_expected_keeper_fuse()`, matching `expected_mount_id` when known, zero
+/// nested mounts) immediately before running `fusermount3 -u -z`, refusing to
+/// touch any foreign, stacked, or replaced mount.
+async fn verified_lazy_unmount(
+    tool: &Path,
+    mount_point: &Path,
+    expected_mount_id: Option<u64>,
+) -> Result<(), FolderError> {
+    match inspect_unmount_target(mount_point, expected_mount_id)
+        .map_err(|err| FolderError::UnmountFailed(format!("mountinfo check failed: {err}")))?
+    {
+        UnmountTarget::Absent => return Ok(()),
+        UnmountTarget::ForeignOrStacked => {
+            return Err(FolderError::UnmountFailed(
+                "refusing to lazy-unmount foreign, stacked, or replaced mount".into(),
+            ));
+        }
+        UnmountTarget::Owned(_) => {}
+    }
+    let ok = run_fusermount(tool, &["-u", "-z"], mount_point)
+        .await
+        .map_err(|err| FolderError::UnmountFailed(format!("fusermount3 -u -z failed: {err}")))?;
+    if !ok {
         return Err(FolderError::UnmountFailed(
             "fusermount3 -u -z failed".into(),
         ));
     }
     Ok(())
+}
+
+/// Ensures an owned `gocryptfs` child process is terminated and reaped so no
+/// orphaned process retains the encryption key in memory, even when unmount is
+/// refused because of a foreign/stacked/replaced mount.
+async fn kill_and_reap_child(child: &mut Child, graceful_first: bool) -> bool {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return true;
+    }
+    if graceful_first {
+        if matches!(timeout(CHILD_WAIT, child.wait()).await, Ok(Ok(_))) {
+            return true;
+        }
+        if let Some(raw_pid) = child.id().and_then(|p| i32::try_from(p).ok()) {
+            if let Some(pid) = Pid::from_raw(raw_pid) {
+                let _ = kill_process(pid, Signal::TERM);
+            }
+        }
+        if matches!(timeout(CHILD_WAIT, child.wait()).await, Ok(Ok(_))) {
+            return true;
+        }
+    }
+    let _ = child.kill().await;
+    matches!(timeout(CHILD_WAIT, child.wait()).await, Ok(Ok(_)))
+}
+
+/// Awaits a blocking `mount_status` probe bounded by `deadline`. Returns:
+/// - `Ok(true)` if the mount is already gone (`MountStatus::None`),
+/// - `Ok(false)` if still mounted or transiently errored before `deadline`,
+/// - `Err(pending)` if `deadline` elapsed while blocked (e.g. frozen FUSE), so
+///   the caller escalates immediately to lazy unmount + kill and can join
+///   `pending` once FUSE unblocks with `ENOTCONN`.
+pub(crate) async fn poll_unmount_status_bounded<F>(
+    deadline: Instant,
+    probe: F,
+) -> Result<bool, JoinHandle<io::Result<MountStatus>>>
+where
+    F: FnOnce() -> io::Result<MountStatus> + Send + 'static,
+{
+    let mut task = tokio::task::spawn_blocking(probe);
+    match timeout_at(deadline, &mut task).await {
+        Ok(Ok(Ok(MountStatus::None))) => Ok(true),
+        Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) | Ok(Err(_)) => Ok(false),
+        Err(_) => Err(task),
+    }
+}
+
+/// Races an async liveness probe with owned child exit and cancellation so a
+/// frozen FUSE `statfs` never stalls cancellation on a `current_thread`
+/// runtime. Returns `Some(true)` if alive, `Some(false)` if dead/lost, or
+/// `None` if `cancel` fired first.
+pub(crate) async fn race_alive_with_cancel<F>(
+    child: &mut Child,
+    cancel: &mut watch::Receiver<bool>,
+    probe: F,
+) -> Option<bool>
+where
+    F: Future<Output = bool>,
+{
+    if !matches!(child.try_wait(), Ok(None)) {
+        return Some(false);
+    }
+    tokio::select! {
+        alive = probe => Some(alive),
+        _status = child.wait() => Some(false),
+        () = wait_cancelled(cancel) => None,
+    }
 }
 
 /// Receives exactly one descriptor over a Unix socket (`SCM_RIGHTS` with
@@ -1536,22 +1749,24 @@ pub(crate) fn spawn_stderr_drain(
 
 /// Cleans up a partially mounted folder after any error between `fusermount3`
 /// and full readiness: kills & reaps `gocryptfs`, stops stderr drain, removes
-/// `-ctlsock`, confirms `bare_fd` is `0000` BEFORE any lazy unmount, lazily
-/// unmounts if still mounted, and verifies the visible `mount_point` identity
-/// and `0000` mode, propagating any cleanup error.
-async fn cleanup_partial_mount(
+/// `-ctlsock`, confirms `bare_fd` is `0000` BEFORE any lazy unmount, verifies
+/// `/proc/self/mountinfo` identity (refusing `fusermount3` on foreign, stacked,
+/// or swapped mounts), lazily unmounts if ours, and verifies the visible
+/// `mount_point` identity and `0000` mode off-thread.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn cleanup_partial_mount(
     mut child: Option<Child>,
     stderr_drain: Option<AbortHandle>,
     fusermount3: &Path,
     mount_point: &Path,
+    expected_mount_id: Option<u64>,
     ctl_path: &Path,
     bare_fd: &OwnedFd,
     bare_dev_ino: (u64, u64),
 ) -> Result<(), FolderError> {
     let mut first_err: Option<FolderError> = None;
     if let Some(ref mut proc) = child {
-        let _ = proc.kill().await;
-        if !matches!(timeout(CHILD_WAIT, proc.wait()).await, Ok(Ok(_))) {
+        if !kill_and_reap_child(proc, false).await {
             first_err = Some(FolderError::UnmountFailed(
                 "gocryptfs process did not exit during partial-mount cleanup".into(),
             ));
@@ -1562,17 +1777,26 @@ async fn cleanup_partial_mount(
     }
     let _ = fs::remove_file(ctl_path);
     // Confirm `0000` on `bare_fd` BEFORE attempting lazy unmount so we never
-    // uncover a non-`0000` bare folder.
-    if let Err(err) = confirm_bare_relocked(bare_fd) {
-        return Err(first_err.unwrap_or(err));
-    }
-    match mount_status_async(mount_point.to_path_buf()).await {
-        Ok(MountStatus::None) => {}
-        Ok(MountStatus::Live | MountStatus::Dead) => {
-            if let Err(err) = lazy_unmount(fusermount3, mount_point).await {
+    // uncover a non-`0000` bare folder. `RelockFailed` takes priority.
+    confirm_bare_relocked_async(bare_fd).await?;
+    let mut refused_foreign = false;
+    match inspect_unmount_target(mount_point, expected_mount_id) {
+        Ok(UnmountTarget::Absent) => {}
+        Ok(UnmountTarget::Owned(_)) => {
+            if let Err(err) =
+                verified_lazy_unmount(fusermount3, mount_point, expected_mount_id).await
+            {
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
+            }
+        }
+        Ok(UnmountTarget::ForeignOrStacked) => {
+            refused_foreign = true;
+            if first_err.is_none() {
+                first_err = Some(FolderError::UnmountFailed(
+                    "refusing to unmount foreign, stacked, or replaced mount during partial-mount cleanup".into(),
+                ));
             }
         }
         Err(err) => {
@@ -1581,9 +1805,14 @@ async fn cleanup_partial_mount(
             }
         }
     }
-    if let Err(err) = assert_bare_locked_at(mount_point, bare_fd, bare_dev_ino) {
-        if first_err.is_none() {
-            first_err = Some(err);
+    if !refused_foreign {
+        if let Err(err) = assert_bare_locked_at_async(mount_point, bare_fd, bare_dev_ino).await {
+            if matches!(err, FolderError::RelockFailed(_)) {
+                return Err(err);
+            }
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
         }
     }
     match first_err {
@@ -1705,10 +1934,16 @@ impl MountedFolder {
 
         // Narrow mount window: `0300` ONLY around `fusermount3`. Every exit
         // path from this `async` block drops `_guard` AND flows unconditionally
-        // into `confirm_bare_relocked(&bare_fd)?` BEFORE any error cleanup!
+        // into `confirm_bare_relocked_async(&bare_fd).await?` BEFORE cleanup!
         let fuse_outcome: Result<OwnedFd, FolderError> = async {
-            // Confirm `mount_point` was not swapped before opening `0300`.
-            let cur_mount = rfs::statat(rfs::CWD, &config.mount_point, AtFlags::SYMLINK_NOFOLLOW)?;
+            // Confirm `mount_point` was not swapped before opening `0300`
+            // (off-thread so no path stat ever blocks `current_thread`).
+            let mp_check = config.mount_point.clone();
+            let cur_mount = tokio::task::spawn_blocking(move || {
+                rfs::statat(rfs::CWD, &mp_check, AtFlags::SYMLINK_NOFOLLOW)
+            })
+            .await
+            .map_err(|err| FolderError::BareFolderDamaged(err.to_string()))??;
             if (cur_mount.st_dev, cur_mount.st_ino) != bare_dev_ino {
                 return Err(FolderError::BareFolderDamaged(
                     "mount point changed before mount".into(),
@@ -1786,12 +2021,11 @@ impl MountedFolder {
         }
         .await;
 
-        // B5 + Bloker 2: ALWAYS confirm `0000` on `bare_fd` BEFORE proceeding
-        // to ANY async lazy_unmount or starting `gocryptfs`. ANY relock error
-        // (BareFolderDamaged, AlreadyMounted, Io) maps to `RelockFailed` so
-        // callers treat it as a fatal teardown failure without uncovering the
-        // bare folder via lazy_unmount.
-        confirm_bare_relocked(&bare_fd)?;
+        // B5 + Bloker 1/2: ALWAYS confirm `0000` on `bare_fd` off-thread BEFORE
+        // proceeding to ANY async lazy unmount or starting `gocryptfs`. ANY
+        // relock error maps to `RelockFailed` so callers treat it as a fatal
+        // teardown failure without uncovering the bare folder via lazy unmount.
+        confirm_bare_relocked_async(&bare_fd).await?;
         let fuse_fd = match fuse_outcome {
             Ok(fd) => fd,
             Err(err) => {
@@ -1800,12 +2034,80 @@ impl MountedFolder {
                     None,
                     &fusermount3,
                     &config.mount_point,
+                    None,
                     &ctl_path,
                     &bare_fd,
                     bare_dev_ino,
                 )
                 .await;
                 return Err(combine_mount_and_cleanup(err, clean));
+            }
+        };
+
+        // Pin the exact `mount_id` created by `fusermount3` before starting
+        // `gocryptfs` so any partial-mount cleanup refuses foreign, stacked, or
+        // replaced mounts.
+        let partial_mount_id = match inspect_unmount_target(&config.mount_point, None) {
+            Ok(UnmountTarget::Owned(id)) => id,
+            Ok(UnmountTarget::ForeignOrStacked) => {
+                drop(fuse_fd);
+                let clean = cleanup_partial_mount(
+                    None,
+                    None,
+                    &fusermount3,
+                    &config.mount_point,
+                    None,
+                    &ctl_path,
+                    &bare_fd,
+                    bare_dev_ino,
+                )
+                .await;
+                return Err(combine_mount_and_cleanup(
+                    FolderError::MountFailed(
+                        "foreign or stacked mount detected after fusermount3".into(),
+                    ),
+                    clean,
+                ));
+            }
+            Ok(UnmountTarget::Absent) => {
+                drop(fuse_fd);
+                let clean = cleanup_partial_mount(
+                    None,
+                    None,
+                    &fusermount3,
+                    &config.mount_point,
+                    None,
+                    &ctl_path,
+                    &bare_fd,
+                    bare_dev_ino,
+                )
+                .await;
+                return Err(combine_mount_and_cleanup(
+                    FolderError::MountFailed(
+                        "mount missing from mountinfo after fusermount3".into(),
+                    ),
+                    clean,
+                ));
+            }
+            Err(err) => {
+                drop(fuse_fd);
+                let clean = cleanup_partial_mount(
+                    None,
+                    None,
+                    &fusermount3,
+                    &config.mount_point,
+                    None,
+                    &ctl_path,
+                    &bare_fd,
+                    bare_dev_ino,
+                )
+                .await;
+                return Err(combine_mount_and_cleanup(
+                    FolderError::MountFailed(format!(
+                        "could not inspect mountinfo after fusermount3: {err}"
+                    )),
+                    clean,
+                ));
             }
         };
 
@@ -1816,6 +2118,7 @@ impl MountedFolder {
                 None,
                 &fusermount3,
                 &config.mount_point,
+                Some(partial_mount_id),
                 &ctl_path,
                 &bare_fd,
                 bare_dev_ino,
@@ -1836,6 +2139,7 @@ impl MountedFolder {
                 None,
                 &fusermount3,
                 &config.mount_point,
+                Some(partial_mount_id),
                 &ctl_path,
                 &bare_fd,
                 bare_dev_ino,
@@ -1874,6 +2178,7 @@ impl MountedFolder {
                     None,
                     &fusermount3,
                     &config.mount_point,
+                    Some(partial_mount_id),
                     &ctl_path,
                     &bare_fd,
                     bare_dev_ino,
@@ -1913,6 +2218,7 @@ impl MountedFolder {
                 stderr_drain,
                 &fusermount3,
                 &config.mount_point,
+                Some(partial_mount_id),
                 &ctl_path,
                 &bare_fd,
                 bare_dev_ino,
@@ -1971,6 +2277,7 @@ impl MountedFolder {
                 stderr_drain,
                 &fusermount3,
                 &config.mount_point,
+                Some(partial_mount_id),
                 &ctl_path,
                 &bare_fd,
                 bare_dev_ino,
@@ -1983,8 +2290,9 @@ impl MountedFolder {
         }
 
         // Now that FUSE is live and `Inode.bridge` is initialized, wait briefly
-        // for `-ctlsock` to answer `EncryptPath` with `ErrNo == 0` and capture
-        // the exact `mount_id` of our unstacked root `fuse.gocryptfs` mount.
+        // for `-ctlsock` to answer `EncryptPath` with `ErrNo == 0` and confirm
+        // the exact `partial_mount_id` of our unstacked root `fuse.gocryptfs`
+        // mount.
         let ctl_deadline = Instant::now() + HELPER_WAIT;
         let mount_id = loop {
             if *cancel.borrow() {
@@ -1993,6 +2301,7 @@ impl MountedFolder {
                     stderr_drain,
                     &fusermount3,
                     &config.mount_point,
+                    Some(partial_mount_id),
                     &ctl_path,
                     &bare_fd,
                     bare_dev_ino,
@@ -2011,6 +2320,7 @@ impl MountedFolder {
                         stderr_drain,
                         &fusermount3,
                         &config.mount_point,
+                        Some(partial_mount_id),
                         &ctl_path,
                         &bare_fd,
                         bare_dev_ino,
@@ -2030,6 +2340,7 @@ impl MountedFolder {
                         stderr_drain,
                         &fusermount3,
                         &config.mount_point,
+                        Some(partial_mount_id),
                         &ctl_path,
                         &bare_fd,
                         bare_dev_ino,
@@ -2045,7 +2356,10 @@ impl MountedFolder {
             }
             if durability::probe_ctl(&ctl_path).await.is_ok() {
                 let probed = tokio::select! {
-                    res = expected_fuse_mount_async(config.mount_point.clone(), None) => res,
+                    res = expected_fuse_mount_async(
+                        config.mount_point.clone(),
+                        Some(partial_mount_id),
+                    ) => res,
                     () = wait_cancelled(cancel) => continue,
                 };
                 if let Ok(Some(id)) = probed {
@@ -2058,6 +2372,7 @@ impl MountedFolder {
                     stderr_drain,
                     &fusermount3,
                     &config.mount_point,
+                    Some(partial_mount_id),
                     &ctl_path,
                     &bare_fd,
                     bare_dev_ino,
@@ -2109,16 +2424,24 @@ impl MountedFolder {
         self.child.id()
     }
 
-    /// Blocking-safe async liveness check (runs FUSE `statfs` inside
-    /// `spawn_blocking`): requires a live child AND the exact unstacked root
-    /// `fuse.gocryptfs` (`keeper-folder`, matching `mount_id`) mount.
-    pub(crate) async fn is_alive_async(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-            && matches!(
-                expected_fuse_mount_async(self.config.mount_point.clone(), Some(self.mount_id))
-                    .await,
+    /// Blocking-safe, cancellable liveness check (runs FUSE `statfs` inside
+    /// `spawn_blocking`, raced with owned child exit AND `cancel`): returns
+    /// `Some(true)` if the child is alive and our single unstacked root
+    /// `fuse.gocryptfs` (`keeper-folder`, matching `mount_id`) mount answers,
+    /// `Some(false)` if dead/lost/stacked/replaced, or `None` if cancelled.
+    pub(crate) async fn is_alive_cancellable(
+        &mut self,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Option<bool> {
+        let mp = self.config.mount_point.clone();
+        let mount_id = self.mount_id;
+        race_alive_with_cancel(&mut self.child, cancel, async move {
+            matches!(
+                expected_fuse_mount_async(mp, Some(mount_id)).await,
                 Ok(Some(_))
             )
+        })
+        .await
     }
 
     /// Pure non-blocking commit-point check (NEVER invokes FUSE `statfs` on
@@ -2148,48 +2471,141 @@ impl MountedFolder {
         self.child.wait().await
     }
 
-    /// Tears down after an unexpected `gocryptfs` exit: clears the dead mount,
-    /// removes the control socket, enforces & verifies `0000` on both `bare_fd`
-    /// and the visible `mount_point`, and returns any teardown failure.
+    /// Tears down after an unexpected `gocryptfs` exit OR mount-identity loss
+    /// (stacked/replaced mount while our child may still be alive): ALWAYS
+    /// `SIGKILL`s + reaps the owned `gocryptfs` child, confirms `0000` on
+    /// `bare_fd` off-thread, refuses to call `fusermount3` on any foreign,
+    /// stacked, or replaced mount, lazily unmounts ONLY our verified `mount_id`,
+    /// and verifies the visible `mount_point` identity and `0000` off-thread.
     pub(crate) async fn clean_after_death(mut self) -> Result<(), FolderError> {
+        let exited = kill_and_reap_child(&mut self.child, false).await;
         if let Some(drain) = self.stderr_drain.take() {
             drain.abort();
         }
         let _ = fs::remove_file(&self.ctl_path);
-        if mount_status_async(self.config.mount_point.clone()).await? != MountStatus::None {
-            lazy_unmount(&self.fusermount3, &self.config.mount_point).await?;
+        confirm_bare_relocked_async(&self.bare_fd).await?;
+
+        let mut unmount_err: Option<FolderError> = None;
+        match inspect_unmount_target(&self.config.mount_point, Some(self.mount_id)) {
+            Ok(UnmountTarget::Absent) => {}
+            Ok(UnmountTarget::Owned(_)) => {
+                if let Err(err) = verified_lazy_unmount(
+                    &self.fusermount3,
+                    &self.config.mount_point,
+                    Some(self.mount_id),
+                )
+                .await
+                {
+                    unmount_err = Some(err);
+                }
+            }
+            Ok(UnmountTarget::ForeignOrStacked) => {
+                unmount_err = Some(FolderError::UnmountFailed(
+                    "refusing to unmount foreign, stacked, or replaced mount after child death"
+                        .into(),
+                ));
+            }
+            Err(err) => {
+                unmount_err = Some(FolderError::UnmountFailed(err.to_string()));
+            }
         }
-        BareLockGuard::set_mode(&self.bare_fd, Mode::empty())?;
-        assert_bare_locked_at(&self.config.mount_point, &self.bare_fd, self.bare_dev_ino)?;
+        if let Some(err) = unmount_err {
+            return Err(err);
+        }
+        if !exited {
+            return Err(FolderError::UnmountFailed(
+                "gocryptfs process did not exit after SIGKILL".into(),
+            ));
+        }
+        assert_bare_locked_at_async(&self.config.mount_point, &self.bare_fd, self.bare_dev_ino)
+            .await?;
         Ok(())
     }
 
-    /// Cleanly unmounts the folder: tries `fusermount3 -u` for [`UNMOUNT_GRACE`],
-    /// enumerates busy open/mmap/cwd holders off the async thread (logging
-    /// drive labels only, never inner filenames) if still busy, falls back to
-    /// `fusermount3 -u -z` + ending `gocryptfs`, verifies confirmed `Ok(Ok(_))`
-    /// child exit, unmounted state, and visible bare-folder identity + `0000`.
+    /// Cleanly unmounts the folder: verifies `/proc/self/mountinfo` identity
+    /// (`mount_id` + single unstacked `keeper-folder` FUSE) before EVERY
+    /// `fusermount3 -u` or `-u -z` call, bounds grace-window `fusermount3 -u`
+    /// and `mount_status` probes by `deadline` so frozen FUSE always escalates
+    /// to lazy unmount + `kill`, ALWAYS terminates & reaps the owned `gocryptfs`
+    /// child (even when unmount is refused due to foreign/stacked/replaced
+    /// mounts), confirms `0000` on `bare_fd` off-thread, and verifies the
+    /// visible bare-folder identity + `0000` off-thread.
     pub(crate) async fn unmount(mut self) -> Result<BusyScan, FolderError> {
         let mut busy = BusyScan::default();
         let deadline = Instant::now() + UNMOUNT_GRACE;
         let mut unmounted = false;
+        let mut identity_error: Option<FolderError> = None;
+        let mut unmount_error: Option<FolderError> = None;
+        let mut pending_probes: Vec<JoinHandle<io::Result<MountStatus>>> = Vec::new();
 
         loop {
-            if run_fusermount(&self.fusermount3, &["-u"], &self.config.mount_point).await? {
-                unmounted = true;
-                break;
+            match inspect_unmount_target(&self.config.mount_point, Some(self.mount_id)) {
+                Ok(UnmountTarget::Absent) => {
+                    unmounted = true;
+                    break;
+                }
+                Ok(UnmountTarget::ForeignOrStacked) => {
+                    identity_error = Some(FolderError::UnmountFailed(
+                        "refusing to unmount foreign, stacked, or replaced mount".into(),
+                    ));
+                    break;
+                }
+                Err(err) => {
+                    identity_error = Some(FolderError::UnmountFailed(err.to_string()));
+                    break;
+                }
+                Ok(UnmountTarget::Owned(_)) => {}
             }
-            if mount_status_async(self.config.mount_point.clone()).await? == MountStatus::None {
-                unmounted = true;
-                break;
+
+            let step = timeout_at(
+                deadline,
+                run_fusermount(&self.fusermount3, &["-u"], &self.config.mount_point),
+            )
+            .await;
+            match step {
+                Ok(Ok(true)) => {
+                    unmounted = true;
+                    break;
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(%err, "fusermount3 -u failed during grace window; escalating");
+                    break;
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "fusermount3 -u timed out during unmount grace window; escalating"
+                    );
+                    break;
+                }
             }
+
             if Instant::now() >= deadline {
                 break;
             }
-            sleep(UNMOUNT_POLL).await;
+            let mp = self.config.mount_point.clone();
+            match poll_unmount_status_bounded(deadline, move || mount_status(&mp)).await {
+                Ok(true) => {
+                    unmounted = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(pending) => {
+                    tracing::warn!(
+                        "mount_status check timed out on frozen FUSE during unmount grace; escalating"
+                    );
+                    pending_probes.push(pending);
+                    break;
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            sleep(UNMOUNT_POLL.min(deadline.saturating_duration_since(now))).await;
         }
 
-        if !unmounted {
+        if !unmounted && identity_error.is_none() {
             let skip: Vec<u32> = self.child_pid().into_iter().collect();
             let mp = self.config.mount_point.clone();
             busy = tokio::task::spawn_blocking(move || find_busy_holders(&mp, &skip))
@@ -2216,37 +2632,89 @@ impl MountedFolder {
                     "busy-holder scan was incomplete; callers should hold all drives"
                 );
             }
-            lazy_unmount(&self.fusermount3, &self.config.mount_point).await?;
-        }
-
-        // Wait for `gocryptfs` to exit; escalate SIGTERM -> SIGKILL and require
-        // confirmed `Ok(Ok(_))` child termination before claiming closed.
-        let mut exited = matches!(timeout(CHILD_WAIT, self.child.wait()).await, Ok(Ok(_)));
-        if !exited {
-            if let Some(raw_pid) = self.child.id().and_then(|p| i32::try_from(p).ok()) {
-                if let Some(pid) = Pid::from_raw(raw_pid) {
-                    let _ = kill_process(pid, Signal::TERM);
+            match inspect_unmount_target(&self.config.mount_point, Some(self.mount_id)) {
+                Ok(UnmountTarget::Absent) => {}
+                Ok(UnmountTarget::Owned(_)) => {
+                    if let Err(err) = verified_lazy_unmount(
+                        &self.fusermount3,
+                        &self.config.mount_point,
+                        Some(self.mount_id),
+                    )
+                    .await
+                    {
+                        unmount_error = Some(err);
+                    }
+                }
+                Ok(UnmountTarget::ForeignOrStacked) => {
+                    identity_error = Some(FolderError::UnmountFailed(
+                        "refusing to lazy-unmount foreign, stacked, or replaced mount".into(),
+                    ));
+                }
+                Err(err) => {
+                    identity_error = Some(FolderError::UnmountFailed(err.to_string()));
                 }
             }
-            exited = matches!(timeout(CHILD_WAIT, self.child.wait()).await, Ok(Ok(_)));
         }
-        if !exited {
-            let _ = self.child.kill().await;
-            exited = matches!(timeout(CHILD_WAIT, self.child.wait()).await, Ok(Ok(_)));
+
+        // Wait for `gocryptfs` to exit; escalate SIGTERM -> SIGKILL (or SIGKILL
+        // immediately on unmount/identity error) and require confirmed exit so
+        // no orphaned process retains the key in memory.
+        let graceful_first = identity_error.is_none() && unmount_error.is_none();
+        let exited = kill_and_reap_child(&mut self.child, graceful_first).await;
+        if identity_error.is_none() {
+            for pending in pending_probes {
+                let _ = timeout(CHILD_WAIT, pending).await;
+            }
         }
         if let Some(drain) = self.stderr_drain.take() {
             drain.abort();
         }
         let _ = fs::remove_file(&self.ctl_path);
-        BareLockGuard::set_mode(&self.bare_fd, Mode::empty())?;
+        confirm_bare_relocked_async(&self.bare_fd).await?;
 
+        if let Some(err) = identity_error {
+            return Err(err);
+        }
+        if let Some(err) = unmount_error {
+            return Err(err);
+        }
         if !exited {
             return Err(FolderError::UnmountFailed(
                 "gocryptfs process did not exit after SIGKILL".into(),
             ));
         }
-        assert_bare_locked_at(&self.config.mount_point, &self.bare_fd, self.bare_dev_ino)?;
+        assert_bare_locked_at_async(&self.config.mount_point, &self.bare_fd, self.bare_dev_ino)
+            .await?;
         Ok(busy)
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_test(
+        mount_point: PathBuf,
+        cipher_dir: PathBuf,
+        bare_fd: OwnedFd,
+        bare_dev_ino: (u64, u64),
+        mount_id: u64,
+        fusermount3: PathBuf,
+        ctl_path: PathBuf,
+        child: Child,
+    ) -> Self {
+        Self {
+            config: FolderConfig {
+                version: CONFIG_VERSION,
+                mount_point,
+                cipher_dir,
+            },
+            cipher_dev_ino: (0, 0),
+            bare_dev_ino,
+            mount_id,
+            fusermount3,
+            ctl_path,
+            bare_fd,
+            child,
+            stderr_drain: None,
+        }
     }
 }
 
