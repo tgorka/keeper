@@ -104,6 +104,9 @@ export class FakeShelf implements Shelf {
   notes = (place: ShelfPlace) => this.at(place, this.ordinary);
   pageText = async (entry: PageEntry) => this.texts[entry.id] ?? null;
   pageImage: Shelf["pageImage"];
+  legacyWork: Shelf["legacyWork"];
+  adoptLegacy: Shelf["adoptLegacy"];
+  discardLegacy: Shelf["discardLegacy"];
   noteText = async (entry: OrdinaryNote) => this.texts[entry.id] ?? null;
 
   async createNotebook(place: ShelfPlace, name: string) {
