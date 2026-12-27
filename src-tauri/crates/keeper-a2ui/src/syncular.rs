@@ -2155,6 +2155,19 @@ impl StateBackend for SyncularBackend {
         Ok(())
     }
 
+    /// `a2ui.db` first, guarded inside `BEGIN IMMEDIATE` right before commit;
+    /// rows are queued only after the guarded commit succeeds.
+    fn commit_guarded(
+        &self,
+        changes: &[Change],
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        let now = self.inner.clock.now_ms();
+        self.inner.local.commit_at_guarded(changes, now, guard)?;
+        self.queue_logged(changes, Origin::Local, now);
+        Ok(())
+    }
+
     /// `a2ui.db` first, its blobs marked as a replica's; only deletions of
     /// this device's rows of an older document are queued.
     fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {

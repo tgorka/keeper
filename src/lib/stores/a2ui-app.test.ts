@@ -591,5 +591,51 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    // 5. A stale successful write cannot confirm a newer discarded edit and must block dismissal.
+    vi.useFakeTimers();
+    try {
+      const form = [
+        { id: "root", component: "Column", children: ["first"] },
+        { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+      ];
+      const base = createMemoryA2uiTransport();
+      base.setOwner("alpha");
+      base.agent.upsert("dismiss_stale_ack", { components: form });
+      let releaseKeep!: () => void;
+      const keepGate = new Promise<void>((resolve) => {
+        releaseKeep = resolve;
+      });
+      let keeps = 0;
+      resetA2uiAppForTest({
+        subscribe: base.transport.subscribe,
+        call: async (op, input) => {
+          const answer = await base.transport.call(op, input);
+          if (op === "a2ui.typed_keep" && ++keeps === 1) {
+            await keepGate;
+          }
+          return answer;
+        },
+      });
+      startA2uiSurfaces();
+      await vi.advanceTimersByTimeAsync(0);
+      const app = a2uiApp();
+      app.rememberDraft("dismiss_stale_ack", { a: "first" });
+      const firstFlush = app.flushTyped("dismiss_stale_ack");
+      await vi.advanceTimersByTimeAsync(0);
+      app.rememberDraft("dismiss_stale_ack", { a: "second" });
+      const dismissed = dismissA2uiSurface("dismiss_stale_ack");
+      await vi.advanceTimersByTimeAsync(0);
+      base.setOwner("beta");
+      base.agent.patch("dismiss_stale_ack", [{ path: "/state/item", value: 1 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      releaseKeep();
+      await vi.advanceTimersByTimeAsync(0);
+      await firstFlush;
+      expect(await dismissed).toBe(false);
+      expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

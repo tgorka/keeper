@@ -65,11 +65,11 @@ pub struct A2uiBatchVm {
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional)]
     pub restored: Option<bool>,
-    /// The active signed-in account and panel document turn token for this
-    /// live surface, delivered to the person's local watch stream only so the
-    /// renderer can invalidate stale drafts immediately on account or document
-    /// changes. Omitted on deletion batches and never delivered to agents. Left
-    /// out of the operation's schema, as `newer_catalog` is.
+    // The active signed-in account and panel document turn token for this
+    // live surface, delivered to the person's local watch stream only so the
+    // renderer can invalidate stale drafts immediately on account or document
+    // changes. Omitted on deletion batches and never delivered to agents. Left
+    // out of the operation's schema, as `newer_catalog` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "catalogue", schemars(skip))]
     #[ts(optional, type = "number")]

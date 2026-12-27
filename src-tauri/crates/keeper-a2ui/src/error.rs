@@ -109,6 +109,10 @@ impl From<PortError> for A2uiError {
                 reason::TYPED_OWNER_CHANGED,
                 "this kept state holds unsent typed text for another account",
             ),
+            PortError::OwnerChanged => Self::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "the signed-in account or panel changed; read typed text again before writing",
+            ),
             other => {
                 tracing::warn!(error = %other, "a2ui store port failed");
                 Self::internal(other.to_string())

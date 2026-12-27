@@ -297,3 +297,49 @@ it("withholds windowEndSaid when an in-flight owner-switch hydration discards un
   stop();
   expect(windowEndSaid).not.toHaveBeenCalled();
 });
+
+it("withholds windowEndSaid when a stale successful write resolves after a newer edit was discarded on owner switch", async () => {
+  const form = [
+    { id: "root", component: "Column", children: ["first"] },
+    { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+  ];
+  const base = createMemoryA2uiTransport();
+  base.setOwner("alpha");
+  base.agent.upsert("window_end_stale_ack", { components: form });
+  let releaseKeep!: () => void;
+  const keepGate = new Promise<void>((resolve) => {
+    releaseKeep = resolve;
+  });
+  let keeps = 0;
+  resetA2uiAppForTest({
+    subscribe: base.transport.subscribe,
+    call: async (op, input) => {
+      const answer = await base.transport.call(op, input);
+      if (op === "a2ui.typed_keep" && ++keeps === 1) {
+        await keepGate;
+      }
+      return answer;
+    },
+  });
+  startA2uiSurfaces();
+  await settle();
+  const app = a2uiApp();
+  app.rememberDraft("window_end_stale_ack", { a: "first" });
+  const firstFlush = app.flushTyped("window_end_stale_ack");
+  await settle();
+  app.rememberDraft("window_end_stale_ack", { a: "second" });
+
+  const stop = followEnd();
+  say({ page: 7, token: 23, keep: false });
+  await settle();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+
+  base.setOwner("beta");
+  base.agent.patch("window_end_stale_ack", [{ path: "/state/item", value: 1 }]);
+  await settle();
+  releaseKeep();
+  await settle();
+  await firstFlush;
+  stop();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+});

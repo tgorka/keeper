@@ -119,6 +119,9 @@ pub enum PortError {
     /// A kept state holds unsent typed text belonging to another account and
     /// cannot be removed by the current account.
     OtherOwnerTyped,
+    /// The authoritative signed-in account or panel document changed before
+    /// the write committed.
+    OwnerChanged,
 }
 
 impl fmt::Display for PortError {
@@ -131,6 +134,7 @@ impl fmt::Display for PortError {
             Self::OtherOwnerTyped => {
                 f.write_str("kept state holds unsent typed text for another account")
             }
+            Self::OwnerChanged => f.write_str("signed-in account or panel changed before commit"),
         }
     }
 }
@@ -644,6 +648,23 @@ pub trait StateBackend: Send + Sync {
     /// # Errors
     /// [`PortError::Storage`]: nothing of `changes` was applied.
     fn commit(&self, changes: &[Change]) -> Result<(), PortError>;
+
+    /// Apply `changes` all or none, durably, only when `guard` succeeds
+    /// immediately before commit. Transactional backends evaluate `guard`
+    /// inside the write transaction immediately before `COMMIT`, rolling back
+    /// every change if `guard` fails.
+    ///
+    /// # Errors
+    /// Any [`PortError`] returned by `guard` or [`StateBackend::commit`];
+    /// nothing of `changes` was committed.
+    fn commit_guarded(
+        &self,
+        changes: &[Change],
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        guard()?;
+        self.commit(changes)
+    }
 
     /// Apply `changes` that came from a replica (an [`Arrival`] the store
     /// took): as [`StateBackend::commit`], and a replicating backend never

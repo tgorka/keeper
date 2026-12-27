@@ -287,13 +287,15 @@ impl LocalSqliteBackend {
     }
 
     /// One `IMMEDIATE` transaction: every change or none; `arrived` marks
-    /// the blobs it stores as a replica's, and the deltas it appends record
-    /// `created_ms` as when they were written.
+    /// the blobs it stores as a replica's, the deltas it appends record
+    /// `created_ms` as when they were written, and `guard` (when provided) runs
+    /// inside the write transaction immediately before `COMMIT`.
     fn commit_as(
         &self,
         changes: &[Change],
         arrived: bool,
         created_ms: Option<u64>,
+        guard: Option<&dyn Fn() -> Result<(), PortError>>,
     ) -> Result<(), PortError> {
         let mut conn = self.conn()?;
         let tx = conn
@@ -302,6 +304,9 @@ impl LocalSqliteBackend {
         let mut removed_any = false;
         for change in changes {
             removed_any |= apply(&tx, change, arrived, created_ms)?;
+        }
+        if let Some(guard) = guard {
+            guard()?;
         }
         tx.commit().map_err(storage)?;
         // The changes are durable: a log that cannot be cut now is no failure of
@@ -316,7 +321,18 @@ impl LocalSqliteBackend {
     /// so a replicating backend sends each one with the same
     /// `created_at_ms` every time.
     pub(crate) fn commit_at(&self, changes: &[Change], now_ms: u64) -> Result<(), PortError> {
-        self.commit_as(changes, false, Some(now_ms))
+        self.commit_as(changes, false, Some(now_ms), None)
+    }
+
+    /// As [`LocalSqliteBackend::commit_at`], running `guard` inside the
+    /// `BEGIN IMMEDIATE` transaction immediately before `COMMIT`.
+    pub(crate) fn commit_at_guarded(
+        &self,
+        changes: &[Change],
+        now_ms: u64,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        self.commit_as(changes, false, Some(now_ms), Some(guard))
     }
 
     /// Clear the tombstone the floors of `surface_ids` keep: surfaces
@@ -1092,12 +1108,21 @@ impl StateBackend for LocalSqliteBackend {
 
     /// One `IMMEDIATE` transaction: every change or none.
     fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
-        self.commit_as(changes, false, None)
+        self.commit_as(changes, false, None, None)
+    }
+
+    /// One `IMMEDIATE` transaction guarded immediately before `COMMIT`.
+    fn commit_guarded(
+        &self,
+        changes: &[Change],
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<(), PortError> {
+        self.commit_as(changes, false, None, Some(guard))
     }
 
     /// As [`StateBackend::commit`], its blobs marked as a replica's.
     fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
-        self.commit_as(changes, true, None)
+        self.commit_as(changes, true, None, None)
     }
 
     /// No remote side: nothing arrives, so the callback is never called.

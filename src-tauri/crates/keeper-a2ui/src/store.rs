@@ -1101,6 +1101,36 @@ impl Store {
         tracker.verify_turn(surface_id, surface_epoch, presented)
     }
 
+    /// Commit-time guard verifying `presented` is still the active turn token
+    /// for the current owner snapshot and `(surface_id, surface_epoch)`.
+    pub(super) fn guard_typed_turn(
+        &self,
+        surface_id: &str,
+        surface_epoch: u64,
+        presented: u64,
+    ) -> Result<(), PortError> {
+        match self.verify_typed_turn(surface_id, surface_epoch, presented) {
+            Ok(_) => Ok(()),
+            Err(error) if error.reason() == Some(reason::TYPED_OWNER_CHANGED) => {
+                Err(PortError::OwnerChanged)
+            }
+            Err(error) => Err(PortError::Storage(error.to_string())),
+        }
+    }
+
+    /// Commit-time guard verifying the authoritative owner snapshot still
+    /// matches `expected`.
+    pub(super) fn guard_owner_snapshot(&self, expected: &OwnerSnapshot) -> Result<(), PortError> {
+        let current = self
+            .owner_snapshot()
+            .map_err(|error| PortError::Storage(error.to_string()))?;
+        if current == *expected {
+            Ok(())
+        } else {
+            Err(PortError::OwnerChanged)
+        }
+    }
+
     /// Drop issued turns for older document generations of `surface_id`.
     pub(super) fn prune_typed_turns(&self, surface_id: &str, keep_epoch: Option<u64>) {
         if let Ok(mut tracker) = self.owner.lock() {
@@ -2106,7 +2136,14 @@ impl Store {
         actions.push(action);
         changes.extend(Self::trim_actions(id, &mut actions));
 
-        self.backend.commit(&changes)?;
+        if let Some(expected_turn) = input.turn {
+            let live_epoch = live.row.epoch;
+            self.backend.commit_guarded(&changes, &|| {
+                self.guard_typed_turn(id, live_epoch, expected_turn)
+            })?;
+        } else {
+            self.backend.commit(&changes)?;
+        }
 
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {

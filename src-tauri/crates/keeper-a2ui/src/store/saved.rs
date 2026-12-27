@@ -1243,7 +1243,8 @@ impl Store {
         }
         changes.extend(told);
 
-        // Revalidate owner snapshot inside the write lock right before commit (C1).
+        // Revalidate owner snapshot inside the write lock and atomically inside
+        // the backend write transaction right before commit (C1).
         if self.owner_snapshot()? != *initial_owner {
             return Err(A2uiError::refuse(
                 reason::TYPED_OWNER_CHANGED,
@@ -1251,7 +1252,8 @@ impl Store {
             ));
         }
 
-        self.backend.commit(&changes)?;
+        self.backend
+            .commit_guarded(&changes, &|| self.guard_owner_snapshot(initial_owner))?;
         self.prune_typed_turns(id, Some(row.epoch));
 
         let live = inner
@@ -1341,7 +1343,8 @@ impl Store {
             });
         }
 
-        // Revalidate owner snapshot inside the write lock right before commit (C1).
+        // Revalidate owner snapshot inside the write lock and atomically inside
+        // the backend write transaction right before commit (C1).
         if self.owner_snapshot()? != *initial_owner {
             return Err(A2uiError::refuse(
                 reason::TYPED_OWNER_CHANGED,
@@ -1349,7 +1352,8 @@ impl Store {
             ));
         }
 
-        self.backend.commit(&changes)?;
+        self.backend
+            .commit_guarded(&changes, &|| self.guard_owner_snapshot(initial_owner))?;
 
         for victim in given_up {
             self.evicted(&mut inner, &victim);

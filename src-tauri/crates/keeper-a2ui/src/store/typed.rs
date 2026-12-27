@@ -72,17 +72,20 @@ impl Store {
             let (turn, revision, erased) = {
                 let inner = self.write()?;
                 let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
-                let owner =
-                    self.verify_typed_turn(&input.surface_id, live.row.epoch, input.turn)?;
+                let live_epoch = live.row.epoch;
+                let owner = self.verify_typed_turn(&input.surface_id, live_epoch, input.turn)?;
                 let secrets = validate::secret_draft_paths(components_of(live));
                 let mut typed = input.typed;
                 validate::strip_secret_typed(&mut typed, &secrets);
                 let revision = live.row.revision;
                 if typed.is_empty() {
-                    self.backend.commit(&[Change::DeleteTyped {
-                        surface_id: input.surface_id.clone(),
-                        owner,
-                    }])?;
+                    self.backend.commit_guarded(
+                        &[Change::DeleteTyped {
+                            surface_id: input.surface_id.clone(),
+                            owner,
+                        }],
+                        &|| self.guard_typed_turn(&input.surface_id, live_epoch, input.turn),
+                    )?;
                     (input.turn, revision, true)
                 } else {
                     let ordered = keys_in_order(typed);
@@ -98,13 +101,16 @@ impl Store {
                     let json = serde_json::to_string(&ordered)
                         .map_err(|e| A2uiError::internal(e.to_string()))?;
                     let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
-                    self.backend.commit(&[Change::PutTyped {
-                        surface_id: input.surface_id.clone(),
-                        owner,
-                        typed: json,
-                        bytes,
-                        updated_at_ms: now,
-                    }])?;
+                    self.backend.commit_guarded(
+                        &[Change::PutTyped {
+                            surface_id: input.surface_id.clone(),
+                            owner,
+                            typed: json,
+                            bytes,
+                            updated_at_ms: now,
+                        }],
+                        &|| self.guard_typed_turn(&input.surface_id, live_epoch, input.turn),
+                    )?;
                     (input.turn, revision, removed_or_replaced)
                 }
             };

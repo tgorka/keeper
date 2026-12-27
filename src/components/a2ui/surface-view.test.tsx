@@ -1138,5 +1138,195 @@ describe("a rendered A2UI surface over the mirror", () => {
       unmount();
       mirror.dispose();
     }
+
+    // 3. Pure numeric root stays an array when its first child container mixes numeric and named keys.
+    {
+      const nestedMixed = [
+        { id: "root", component: "Column", children: ["first", "second"] },
+        { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/0/0" } },
+        {
+          id: "second",
+          component: "TextField",
+          label: "Second",
+          value: { "@path": "/draft/0/name" },
+        },
+      ];
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "numeric_root_mixed_child";
+      fake.agent.upsert(surfaceId, { components: nestedMixed });
+      const mirror = createA2uiMirror(fake.transport);
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("First", "zero");
+      await type("Second", "named");
+      await mirror.flushTyped(surfaceId);
+      expect(fake.peekTyped(surfaceId)).toEqual({
+        "/draft/0/0": "zero",
+        "/draft/0/name": "named",
+      });
+      expect(mirror.draft(surfaceId)).toEqual([{ "0": "zero", name: "named" }]);
+      unmount();
+      mirror.dispose();
+    }
+  });
+
+  it("hides quarantined drafts across remounts, repeated locked redraws, failed resyncs, and locked action preflight, and never sends unscoped edits on B's turn", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const form = [
+      { id: "root", component: "Column", children: ["first", "second", "send"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+      { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "send", context: { a: { "@path": "/draft/a" } } } },
+      },
+    ];
+
+    // 1. Dirty locked revalidation hides A across remounts and repeated locked redraws under B.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "locked_remount_panel";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      mirror.start();
+      await flushTick();
+      mirror.rememberDraft(surfaceId, { a: "alpha-unsaved" });
+      const firstMount = await act(async () => render(view(mirror, surfaceId)));
+      expect(screen.getByLabelText("First")).toHaveValue("alpha-unsaved");
+
+      await act(async () => {
+        fake.setOwner("beta");
+        fake.setLocked(true);
+        fake.agent.patch(surfaceId, [{ path: "/state/item", value: 1 }]);
+        await flushTick();
+      });
+      expect(screen.getByLabelText("First")).toHaveValue("");
+      firstMount.unmount();
+
+      const remount = await act(async () => render(view(mirror, surfaceId)));
+      expect(screen.getByLabelText("First")).toHaveValue("");
+      await act(async () => {
+        fake.agent.upsert(surfaceId, { components: form });
+        await flushTick();
+      });
+      expect(screen.getByLabelText("First")).toHaveValue("");
+      remount.unmount();
+      mirror.dispose();
+    }
+
+    // 2. Locked action preflight clears A from screen under B and emits no action.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "locked_preflight_panel";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "alpha-only" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      fake.setOwner("beta");
+      fake.setLocked(true);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        await flushTick();
+      });
+      expect(fake.actions).toHaveLength(0);
+      expect(mirror.store.getState().surfaces[surfaceId]?.pendingActionId).toBeNull();
+      expect(screen.getByLabelText("First")).not.toHaveValue("alpha-only");
+      unmount();
+      mirror.dispose();
+    }
+
+    // 3. Rejected state_get resync does not leave A visible after a buffered B turn.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "resync_fail_panel";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "alpha-only" });
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (op === "a2ui.state_get") {
+              throw new Error("offline");
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn() },
+      );
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      expect(screen.getByLabelText("First")).toHaveValue("alpha-only");
+      await act(async () => {
+        fake.dropNextBatch();
+        fake.agent.patch(surfaceId, [{ path: "/state/item", value: 1 }]);
+        fake.setOwner("beta");
+        fake.agent.patch(surfaceId, [{ path: "/state/item", value: 2 }]);
+        await flushTick();
+      });
+      expect(screen.getByLabelText("First")).not.toHaveValue("alpha-only");
+      unmount();
+      mirror.dispose();
+    }
+
+    // 4. Unscoped input during a delayed locked opening cannot leak into B's sibling edit or Send click.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "unscoped_send_panel";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.setLocked(true);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            try {
+              return await fake.transport.call(op, input);
+            } finally {
+              if (n === 1) {
+                await gate;
+              }
+            }
+          },
+        },
+        { report: vi.fn() },
+      );
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("First", "alpha-only");
+      await act(async () => {
+        fake.setOwner("beta");
+        fake.setLocked(false);
+        fake.agent.upsert(surfaceId, { components: form });
+        await flushTick();
+        release();
+        await flushTick();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        await flushTick();
+      });
+      expect(fake.actions.some((a) => a.context.a === "alpha-only")).toBe(false);
+      await type("Second", "beta-local");
+      await mirror.flushTyped(surfaceId);
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/b": "beta-local" });
+      unmount();
+      mirror.dispose();
+    }
   });
 });

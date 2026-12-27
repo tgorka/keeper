@@ -4040,6 +4040,13 @@ fn erasure_pending_aba_race_never_clears_newer_failure_and_completes_wipe() {
         fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
             self.inner.commit(changes)
         }
+        fn commit_guarded(
+            &self,
+            changes: &[Change],
+            guard: &dyn Fn() -> Result<(), PortError>,
+        ) -> Result<(), PortError> {
+            self.inner.commit_guarded(changes, guard)
+        }
         fn commit_arrival(&self, changes: &[Change]) -> Result<(), PortError> {
             self.inner.commit_arrival(changes)
         }

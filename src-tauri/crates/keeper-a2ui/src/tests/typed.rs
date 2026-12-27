@@ -3430,3 +3430,491 @@ fn state_watch_stamps_authoritative_turn_for_person_and_omits_for_agent() {
     assert_eq!(person_patch.turn, Some(turn_b));
     assert_eq!(agent_patch.turn, None);
 }
+
+/// Switching the active account AFTER `emit_action`'s initial turn check
+/// (during `Clock::now_ms` or right before `LocalSqliteBackend`'s SQLite
+/// `COMMIT`) must refuse `emit_action` with `CONFLICT`
+/// (`a2ui_typed_owner_changed`), roll back the transaction, leave 0 actions in
+/// SQLite, and deliver nothing to the agent. The same commit-time guard also
+/// protects `typed_keep` and `surface_restore`.
+#[test]
+fn emit_action_and_typed_commits_refuse_owner_switch_right_before_sqlite_commit() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Barrier, Condvar};
+
+    use keeper_a2ui_api::{
+        Change, Floors, KeptRow, KeptWhole, PeerId, PortError, RemoteCallback, StateBackend,
+        StoredSurface,
+    };
+
+    use crate::{Clock, LocalSqliteBackend};
+
+    // 1. Owner switch while `emit_action` is paused inside `Clock::now_ms`
+    //    (after initial `verify_typed_turn` has already succeeded).
+    {
+        struct PausingClock {
+            base: u64,
+            arm: AtomicBool,
+            entered: Barrier,
+            release: (Mutex<bool>, Condvar),
+        }
+
+        impl Clock for PausingClock {
+            fn now_ms(&self) -> u64 {
+                if self.arm.swap(false, Ordering::SeqCst) {
+                    self.entered.wait();
+                    let (lock, cv) = &self.release;
+                    let mut ready = lock.lock().expect("lock");
+                    while !*ready {
+                        ready = cv.wait(ready).expect("wait");
+                    }
+                }
+                self.base
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let alpha = TypedOwner::paired("https://example.test", "alpha");
+        let beta = TypedOwner::paired("https://example.test", "beta");
+        let owner = SwitchableOwner::new(alpha);
+        let clock = Arc::new(PausingClock {
+            base: T0,
+            arm: AtomicBool::new(false),
+            entered: Barrier::new(2),
+            release: (Mutex::new(false), Condvar::new()),
+        });
+        let store = Arc::new(
+            Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
+                .expect("open"),
+        );
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert("clock_race_panel"))
+            .expect("upsert")
+            .owner_token;
+        let turn_a = turn_for(&store, "clock_race_panel");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "clock_race_panel".to_owned(),
+                typed: object(json!({"/draft/name": "alpha-draft"})),
+                turn: turn_a,
+            })
+            .expect("seed");
+
+        clock.arm.store(true, Ordering::SeqCst);
+        let store_for_thread = Arc::clone(&store);
+        let handle = std::thread::spawn(move || {
+            store_for_thread.action_emit(ActionEmitInput {
+                surface_id: "clock_race_panel".to_owned(),
+                action_id: "01J00000000000000000000010".to_owned(),
+                source_component_id: "send".to_owned(),
+                event: "send".to_owned(),
+                context: object(json!({"name": "alpha-draft"})),
+                turn: Some(turn_a),
+            })
+        });
+
+        // Wait until `emit_action` passed initial verification and entered `clock.now_ms()`.
+        clock.entered.wait();
+        // Verify SQLite still holds 0 actions before switching owner A -> B.
+        let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+        let before: i64 = conn
+            .query_row("SELECT count(*) FROM action", [], |r| r.get(0))
+            .expect("count before");
+        assert_eq!(before, 0);
+
+        owner.set(beta);
+        {
+            let (lock, cv) = &clock.release;
+            *lock.lock().expect("lock") = true;
+            cv.notify_all();
+        }
+
+        let err = handle
+            .join()
+            .expect("thread")
+            .expect_err("must refuse after owner switch");
+        assert_eq!(err.code(), Code::Conflict);
+        assert_eq!(err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+        let after: i64 = conn
+            .query_row("SELECT count(*) FROM action", [], |r| r.get(0))
+            .expect("count after");
+        assert_eq!(after, 0);
+        let actions = store
+            .action_poll(
+                Caller::Agent,
+                ActionPollInput {
+                    surface_id: "clock_race_panel".to_owned(),
+                    owner_token: token,
+                    cursor: None,
+                    limit: None,
+                },
+            )
+            .expect("poll")
+            .actions;
+        assert!(actions.is_empty());
+    }
+
+    // 2. Owner switch right before `LocalSqliteBackend::commit_guarded` commits
+    //    must roll back `emit_action`, `typed_keep`, and `surface_restore`.
+    {
+        type GuardHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+        struct SwitchOnCommitBackend {
+            inner: LocalSqliteBackend,
+            on_guarded: GuardHook,
+        }
+
+        impl StateBackend for SwitchOnCommitBackend {
+            fn peer_id(&self) -> Result<PeerId, PortError> {
+                self.inner.peer_id()
+            }
+            fn load(&self) -> Result<Vec<StoredSurface>, PortError> {
+                self.inner.load()
+            }
+            fn surface(&self, surface_id: &str) -> Result<Option<StoredSurface>, PortError> {
+                self.inner.surface(surface_id)
+            }
+            fn floors(&self) -> Result<Floors, PortError> {
+                self.inner.floors()
+            }
+            fn kept(&self, now_ms: u64, owner: &TypedOwner) -> Result<Vec<KeptRow>, PortError> {
+                self.inner.kept(now_ms, owner)
+            }
+            fn kept_whole(
+                &self,
+                kept_id: &str,
+                now_ms: u64,
+                owner: &TypedOwner,
+            ) -> Result<Option<KeptWhole>, PortError> {
+                self.inner.kept_whole(kept_id, now_ms, owner)
+            }
+            fn typed_get(
+                &self,
+                surface_id: &str,
+                owner: &TypedOwner,
+            ) -> Result<Option<String>, PortError> {
+                self.inner.typed_get(surface_id, owner)
+            }
+            fn surface_typed_raw(
+                &self,
+                surface_id: &str,
+            ) -> Result<Vec<Option<String>>, PortError> {
+                self.inner.surface_typed_raw(surface_id)
+            }
+            fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
+                self.inner.typed_dropped(owner)
+            }
+            fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+                self.inner.remove_kept(kept_id, owner)
+            }
+            fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+                self.inner.remove_kept_of(panel_id, owner)
+            }
+            fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
+                self.inner.wipe(now_ms)
+            }
+            fn commit(&self, changes: &[Change]) -> Result<(), PortError> {
+                self.inner.commit(changes)
+            }
+            fn commit_guarded(
+                &self,
+                changes: &[Change],
+                guard: &dyn Fn() -> Result<(), PortError>,
+            ) -> Result<(), PortError> {
+                if let Some(hook) = self.on_guarded.lock().expect("hook").take() {
+                    hook();
+                }
+                self.inner.commit_guarded(changes, guard)
+            }
+            fn on_remote(&self, callback: RemoteCallback) {
+                self.inner.on_remote(callback);
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let alpha = TypedOwner::paired("https://example.test", "alpha");
+        let beta = TypedOwner::paired("https://example.test", "beta");
+        let gamma = TypedOwner::paired("https://example.test", "gamma");
+        let owner = Arc::new(SwitchableOwner::new(alpha.clone()));
+        let on_guarded: GuardHook = Arc::new(Mutex::new(None));
+        let backend = SwitchOnCommitBackend {
+            inner: LocalSqliteBackend::open(dir.path()).expect("sqlite"),
+            on_guarded: Arc::clone(&on_guarded),
+        };
+        let store =
+            Store::open_with_owner(Box::new(backend), ManualClock::at(T0), owner.provider())
+                .expect("open");
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert("commit_race_panel"))
+            .expect("upsert")
+            .owner_token;
+        let turn_a = turn_for(&store, "commit_race_panel");
+
+        // Arm switch alpha -> beta right before SQLite commit in `emit_action`.
+        {
+            let owner_clone = Arc::clone(&owner);
+            let beta_clone = beta.clone();
+            *on_guarded.lock().expect("hook") = Some(Box::new(move || owner_clone.set(beta_clone)));
+        }
+        let err = store
+            .action_emit(ActionEmitInput {
+                surface_id: "commit_race_panel".to_owned(),
+                action_id: "01J00000000000000000000011".to_owned(),
+                source_component_id: "send".to_owned(),
+                event: "send".to_owned(),
+                context: object(json!({"name": "alpha-only"})),
+                turn: Some(turn_a),
+            })
+            .expect_err("emit_action rolled back");
+        assert_eq!(err.code(), Code::Conflict);
+        assert_eq!(err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+        let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+        let action_count: i64 = conn
+            .query_row("SELECT count(*) FROM action", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(action_count, 0);
+        assert!(store
+            .action_poll(
+                Caller::Agent,
+                ActionPollInput {
+                    surface_id: "commit_race_panel".to_owned(),
+                    owner_token: token.clone(),
+                    cursor: None,
+                    limit: None,
+                },
+            )
+            .expect("poll")
+            .actions
+            .is_empty());
+
+        // Arm switch beta -> gamma right before SQLite commit in `typed_keep`.
+        let turn_b = turn_for(&store, "commit_race_panel");
+        {
+            let owner_clone = Arc::clone(&owner);
+            let gamma_clone = gamma.clone();
+            *on_guarded.lock().expect("hook") =
+                Some(Box::new(move || owner_clone.set(gamma_clone)));
+        }
+        let keep_err = store
+            .typed_keep(TypedKeepInput {
+                surface_id: "commit_race_panel".to_owned(),
+                typed: object(json!({"/draft/name": "beta-only"})),
+                turn: turn_b,
+            })
+            .expect_err("typed_keep rolled back");
+        assert_eq!(keep_err.code(), Code::Conflict);
+        assert_eq!(keep_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+        let typed_count: i64 = conn
+            .query_row("SELECT count(*) FROM typed", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(typed_count, 0);
+
+        // Arm switch gamma -> alpha right before SQLite commit in `surface_restore`.
+        let turn_g = turn_for(&store, "commit_race_panel");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "commit_race_panel".to_owned(),
+                typed: object(json!({"/draft/name": "gamma-saved"})),
+                turn: turn_g,
+            })
+            .expect("seed gamma");
+        let mut replacement = form_upsert("commit_race_panel");
+        replacement.title = Some("Replaced panel".to_owned());
+        replacement.owner_token = token;
+        store
+            .surface_upsert(Caller::Agent, replacement)
+            .expect("replace to keep");
+        let kept_id = store
+            .kept_list(&KeptListInput::default())
+            .expect("list")
+            .kept[0]
+            .kept_id
+            .clone();
+        {
+            let owner_clone = Arc::clone(&owner);
+            let alpha_clone = alpha.clone();
+            *on_guarded.lock().expect("hook") =
+                Some(Box::new(move || owner_clone.set(alpha_clone)));
+        }
+        let restore_err = store
+            .surface_restore(&SurfaceRestoreInput {
+                text: None,
+                kept_id: Some(kept_id),
+                here: Some("commit_race_panel".to_owned()),
+            })
+            .expect_err("surface_restore rolled back");
+        assert_eq!(restore_err.code(), Code::Conflict);
+        assert_eq!(restore_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+        assert!(store
+            .typed_get(TypedGetInput {
+                surface_id: "commit_race_panel".to_owned(),
+            })
+            .expect("alpha typed")
+            .typed
+            .is_empty());
+    }
+}
+
+/// Corrupt `owner_server` or `owner_person` columns (invalid UTF-8, `BLOB`, or
+/// `INTEGER`) on both live `typed` and historical `kept_typed` rows must never
+/// be skipped during secret reclassification; every reclassified byte must be
+/// replaced with the damaged sentinel and physically wiped from `.db`, `-wal`,
+/// and `-shm`.
+#[test]
+fn corrupt_owner_columns_are_wiped_during_secret_reclassification() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+    arrive_name_surface(&store, "corrupt_owner_panel", 1, 1, false);
+
+    let live_utf8 = "SYNTHETIC-CORRUPT-LIVE-UTF8-55101";
+    let kept_utf8 = "SYNTHETIC-CORRUPT-KEPT-UTF8-55102";
+    let live_blob = "SYNTHETIC-CORRUPT-LIVE-BLOB-55103";
+    let kept_int = "SYNTHETIC-CORRUPT-KEPT-INT-55104";
+
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "corrupt_owner_panel".to_owned(),
+            typed: object(json!({"/draft/name": kept_utf8})),
+            turn: turn_for(&store, "corrupt_owner_panel"),
+        })
+        .expect("seed kept");
+    arrive_name_surface(&store, "corrupt_owner_panel", 1, 2, false);
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "corrupt_owner_panel".to_owned(),
+            typed: object(json!({"/draft/name": live_utf8})),
+            turn: turn_for(&store, "corrupt_owner_panel"),
+        })
+        .expect("seed live");
+
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("conn");
+    let kept_seq: i64 = conn
+        .query_row(
+            "SELECT seq FROM kept WHERE surface_id = 'corrupt_owner_panel' LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .expect("kept seq");
+
+    // 1. Corrupt existing live & kept owner columns with invalid UTF-8 TEXT.
+    assert_eq!(
+        conn.execute(
+            "UPDATE typed SET owner_server = CAST(X'fffe' AS TEXT) \
+             WHERE surface_id = 'corrupt_owner_panel'",
+            [],
+        )
+        .expect("corrupt live utf8"),
+        1
+    );
+    assert_eq!(
+        conn.execute(
+            "UPDATE kept_typed SET owner_person = CAST(X'80ff' AS TEXT) \
+             WHERE kept_seq = ?1",
+            [kept_seq],
+        )
+        .expect("corrupt kept utf8"),
+        1
+    );
+
+    // 2. Also simulate non-STRICT storage corruption (BLOB / INTEGER in owner
+    //    columns) by recreating the tables without STRICT and inserting rows
+    //    holding BLOB and INTEGER owner values alongside valid JSON secrets.
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         ALTER TABLE typed RENAME TO typed_old;
+         CREATE TABLE typed (
+             surface_id TEXT NOT NULL,
+             owner_server TEXT,
+             owner_person TEXT,
+             typed TEXT NOT NULL,
+             bytes INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL
+         );
+         INSERT INTO typed SELECT * FROM typed_old;
+         DROP TABLE typed_old;
+         ALTER TABLE kept_typed RENAME TO kept_typed_old;
+         CREATE TABLE kept_typed (
+             kept_seq INTEGER NOT NULL,
+             owner_server TEXT,
+             owner_person TEXT,
+             typed TEXT NOT NULL,
+             bytes INTEGER NOT NULL
+         );
+         INSERT INTO kept_typed SELECT * FROM kept_typed_old;
+         DROP TABLE kept_typed_old;
+         PRAGMA foreign_keys = ON;",
+    )
+    .expect("relax strict for corruption fixture");
+
+    let live_blob_json = json!({"/draft/name": live_blob}).to_string();
+    conn.execute(
+        "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, updated_at_ms) \
+         VALUES ('corrupt_owner_panel', X'deadbeef', NULL, ?1, ?2, ?3)",
+        rusqlite::params![
+            live_blob_json,
+            i64::try_from(live_blob_json.len()).expect("len"),
+            i64::try_from(T0).expect("t0")
+        ],
+    )
+    .expect("insert blob/null live row");
+
+    let kept_int_json = json!({"/draft/name": kept_int}).to_string();
+    conn.execute(
+        "INSERT INTO kept_typed (kept_seq, owner_server, owner_person, typed, bytes) \
+         VALUES (?1, 42, X'c0ffee', ?2, ?3)",
+        rusqlite::params![
+            kept_seq,
+            kept_int_json,
+            i64::try_from(kept_int_json.len()).expect("len")
+        ],
+    )
+    .expect("insert int/blob kept row");
+
+    // Sanity check: all four synthetic markers exist on disk before reclassification.
+    for marker in [live_utf8, kept_utf8, live_blob, kept_int] {
+        assert!(
+            count_marker_in_db_files(dir.path(), marker)
+                .iter()
+                .sum::<usize>()
+                >= 1,
+            "marker {marker} should be present before reclassification"
+        );
+    }
+
+    // Reclassify `/draft/name` as secret -> every row (regardless of corrupt owner
+    // column) must be replaced with the damaged sentinel and wiped off disk.
+    arrive_name_surface(&store, "corrupt_owner_panel", 1, 3, true);
+    assert!(!store.has_erasure_pending());
+
+    for marker in [live_utf8, kept_utf8, live_blob, kept_int] {
+        assert_eq!(
+            count_marker_in_db_files(dir.path(), marker),
+            [0, 0, 0],
+            "marker {marker} leaked on disk after secret reclassification"
+        );
+    }
+
+    let live_sentinels: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT typed FROM typed WHERE surface_id = 'corrupt_owner_panel'")
+            .expect("stmt");
+        stmt.query_map([], |r| r.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("collect")
+    };
+    assert_eq!(live_sentinels, vec!["[damaged]", "[damaged]"]);
+
+    let kept_sentinels: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT typed FROM kept_typed WHERE kept_seq = ?1")
+            .expect("stmt");
+        stmt.query_map([kept_seq], |r| r.get(0))
+            .expect("rows")
+            .collect::<Result<_, _>>()
+            .expect("collect")
+    };
+    assert_eq!(kept_sentinels, vec!["[damaged]", "[damaged]"]);
+}
