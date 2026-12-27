@@ -1549,14 +1549,7 @@ impl Lesser {
         Ok(rows
             .into_iter()
             .filter_map(|row| {
-                filter_files_history(
-                    row,
-                    &hidden,
-                    &self.door.judged,
-                    also,
-                    &histories,
-                    single_entity,
-                )
+                filter_files_history(row, params, &hidden, &self.door.judged, also, &histories)
             })
             .collect())
     }
@@ -1708,13 +1701,7 @@ impl Replica for Lesser {
                 .filter_map(|row| filter_evidence_snapshot(row, &hidden, &self.door.judged, &also))
                 .collect());
         }
-        if operation_id == "files.history"
-            && rows
-                .first()
-                .and_then(|row| row.get("events"))
-                .and_then(Value::as_array)
-                .is_some()
-        {
+        if operation_id == "files.history" {
             return self.filter_history_rows(rows, &params, hidden, &also);
         }
         let sight = Sight {

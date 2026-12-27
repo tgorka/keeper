@@ -1400,25 +1400,29 @@ fn history_ev(seq: u128, event_id: &str, mut ops: Value) -> Value {
             }
         }
     }
-    let last_review_kind = ops
+    let last_review_av = ops
         .as_array()
         .and_then(|arr| arr.last())
         .filter(|op| op.get("entity_type").and_then(Value::as_str) == Some("review"))
         .and_then(|op| op.get("after_value"));
-    let (descriptor, reverses_event_id) = match last_review_kind
+    let (descriptor, reverses_event_id) = match last_review_av
         .and_then(|av| av.get("kind"))
         .and_then(Value::as_str)
     {
         Some("acknowledgement") => ("files.acknowledge", Value::Null),
         Some("reversal") => (
             "files.reverse",
-            last_review_kind
+            last_review_av
                 .and_then(|av| av.get("target_event_id"))
                 .cloned()
                 .unwrap_or(Value::Null),
         ),
         _ => ("files.change", Value::Null),
     };
+    let actor_id = last_review_av
+        .and_then(|av| av.get("reviewer_actor"))
+        .and_then(Value::as_str)
+        .unwrap_or("person:ana");
     json!({
         "event": {
             "id": event_id,
@@ -1426,9 +1430,9 @@ fn history_ev(seq: u128, event_id: &str, mut ops: Value) -> Value {
             "seq": seq.to_string(),
             "page_key": "mine/2025-11",
             "descriptor": descriptor,
-            "request_id": event_id,
+            "request_id": "01J0000000000000000000REQ1",
             "request_digest": "1".repeat(64),
-            "actor_id": "person:ana",
+            "actor_id": actor_id,
             "client_id": "device",
             "origin_class": "human",
             "origin_actor": null,
@@ -2782,13 +2786,10 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         json!([
             {"id": "01RV0000000000000000000082/0", "domain": DOMAIN,
              "event_id": "01RV0000000000000000000082", "ordinal": 0, "page_key": "mine/2025-11",
-             "entity_type": "entry", "entity_id": id("revopen"), "operation": "create",
-             "before_revision": null, "after_revision": "1",
-             "before_value": null, "before_content_id": null, "after_content_id": open_cid,
-             "after_value": {"kind": "file", "drive_key": "mine/notes", "parent_id": root,
-                 "name": "open.bin", "name_fold": "open.bin", "content_id": open_cid,
-                 "size": open_bin.len(), "media_type": "application/octet-stream",
-                 "mtime_ms": 1_795_478_400_000_i64, "mode": "normal", "lifecycle": "live"}},
+             "entity_type": "entry", "entity_id": id("revopen"), "operation": "delete",
+             "before_revision": "1", "after_revision": "2",
+             "before_value": {"lifecycle": "live"}, "after_value": {"lifecycle": "deleted"},
+             "before_content_id": open_cid, "after_content_id": open_cid},
             {"id": "01RV0000000000000000000082/1", "domain": DOMAIN,
              "event_id": "01RV0000000000000000000082", "ordinal": 1, "page_key": "mine/2025-11",
              "entity_type": "review", "entity_id": "01K0000000000000000000S074",

@@ -4046,9 +4046,11 @@ mod tests {
         );
 
         // Missing envelope fields or u32-overflow ordinal on review ops must be dropped.
+        let mut ack_ev = event_header(&ulid_of("ev8"), "8", "files.acknowledge", 1);
+        ack_ev["actor_id"] = json!("person:reviewer");
         let base_review = json!({
             "events": [{
-                "event": event_header(&ulid_of("ev8"), "8", "files.acknowledge", 1),
+                "event": ack_ev,
                 "ops": [{
                     "id": format!("{}/0", ulid_of("ev8")), "domain": domain,
                     "event_id": ulid_of("ev8"), "ordinal": 0, "page_key": "mine/2025-11",
@@ -4823,6 +4825,226 @@ mod tests {
                         filter_page(bad, params, false),
                         json!([]),
                         "invalid review header `{mode}` must be rejected"
+                    );
+                }
+            }
+
+            // Round-16 invariants: person-approved job proposal (`files.decide` with
+            // `origin_class: "human"` + `approval_basis: "proposal"` + job columns),
+            // no-create reversal, unique ack targets, ack reviewer/origin/basis/request_id,
+            // page-level cursor/sequence/filter checks, and fail-closed missing `events`.
+            {
+                use keeper_files_api::rules::{decide, propose};
+
+                // 1. Writer-generated job proposal approved by a person (`files.decide`) passes.
+                let job_caller: keeper_files_api::caller::Caller = serde_json::from_value(json!({
+                    "kind": "job",
+                    "actor_id": "job:test",
+                    "grant": {"grant_id": ulid_of("r16grt"), "grant_revision": "1"},
+                    "files": [{"roots": [ulid_of("r16rt")], "classes": ["write"], "mode": "propose"}]
+                }))
+                .expect("job caller");
+                let mut m_job = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                m_job.roles.insert(
+                    "person:ana".into(),
+                    serde_json::from_value(json!("owner")).expect("role"),
+                );
+                let srv_of = |n: &str| -> Server {
+                    serde_json::from_value(json!({
+                        "event_id": ulid_of(&format!("r16ev{n}")),
+                        "recorded_at_ms": 1_795_478_400_000_i64,
+                        "client_id": "device"
+                    }))
+                    .expect("server")
+                };
+                evaluate(
+                    &mut m_job,
+                    &actor,
+                    "files.change",
+                    &json!({"version": 1, "request_id": ulid_of("r16rq1"), "payload": {"operations": [
+                        {"op": "create", "kind": "dir", "id": ulid_of("r16rt"), "name": "notes"},
+                        {"op": "create", "kind": "dir", "id": ulid_of("r16sb"), "parent_id": ulid_of("r16rt"), "name": "old"}
+                    ]}}),
+                    &srv_of("1"),
+                )
+                .expect("seed dir");
+                let prop = propose(
+                    &mut m_job,
+                    &job_caller,
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of("r16rq2"),
+                        "job": {"job_id": ulid_of("r16jb"), "ordinal": 1, "attempt_id": ulid_of("r16at")},
+                        "payload": {
+                            "proposal_id": ulid_of("r16pr"),
+                            "base_revision": null,
+                            "reviewers": ["person:ana"],
+                            "expires_at_ms": null,
+                            "change": {"operations": [
+                                {"op": "move", "id": ulid_of("r16sb"), "parent_id": ulid_of("r16rt"), "name": "new", "expected_revision": "1"}
+                            ]}
+                        }
+                    }),
+                    &srv_of("2"),
+                )
+                .expect("propose");
+                decide(
+                    &mut m_job,
+                    &actor,
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of("r16rq3"),
+                        "payload": {"decisions": [{
+                            "proposal_id": ulid_of("r16pr"),
+                            "proposal_revision": "1",
+                            "proposal_digest": prop.proposal_digest,
+                            "decision": "approve"
+                        }]}
+                    }),
+                    &srv_of("3"),
+                )
+                .expect("decide");
+                let job_params = json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": ulid_of("r16sb")}});
+                let job_page =
+                    serde_json::to_value(history(&m_job, &actor, &job_params).expect("history"))
+                        .expect("json");
+                assert_eq!(
+                    job_page["events"][1]["event"]["descriptor"],
+                    json!("files.decide")
+                );
+                assert_eq!(
+                    job_page["events"][1]["event"]["origin_class"],
+                    json!("human")
+                );
+                assert_eq!(
+                    job_page["events"][1]["event"]["job_id"],
+                    json!(ulid_of("r16jb"))
+                );
+                assert_eq!(
+                    filter_page(job_page.clone(), job_params, false),
+                    job_page["events"],
+                    "person-approved job proposal must remain visible"
+                );
+
+                // 2. Reversal cannot contain an entry `create`.
+                let (mut rev_create, rev_p, _) = run_writer("reverse", Some("r14child"));
+                let mut item = rev_create["events"][0].clone();
+                item["event"]["descriptor"] = json!("files.reverse");
+                item["event"]["reverses_event_id"] = json!(ulid_of("r16pv"));
+                item["event"]["seq"] = json!("2");
+                item["event"]["op_count"] = json!(2);
+                item["ops"][0]["ordinal"] = json!(0);
+                item["ops"][0]["id"] = json!(format!(
+                    "{}/0",
+                    item["ops"][0]["event_id"].as_str().expect("id")
+                ));
+                rev_create["events"] = json!([item]);
+                assert_eq!(filter_page(rev_create, rev_p, false), json!([]));
+
+                // 3. Duplicate acknowledgement targets dropped.
+                let (mut dup_ack, dup_p, _) = run_writer("ack", None);
+                let ack_ops = dup_ack["events"][2]["ops"].as_array_mut().expect("ops");
+                for k in ["target_event_id", "target_delta_digest"] {
+                    ack_ops[1]["after_value"][k] = ack_ops[0]["after_value"][k].clone();
+                }
+                let shown_dup = filter_page(dup_ack, dup_p, false);
+                assert!(
+                    !shown_dup
+                        .as_array()
+                        .expect("events")
+                        .iter()
+                        .any(|ev| ev["event"]["seq"] == "3"),
+                    "duplicate ack targets must be dropped"
+                );
+
+                // 4. Review-only page ordering, cursor, filter, and ack-specific checks.
+                for mode in [
+                    "after",
+                    "past-scanned",
+                    "full-cursor",
+                    "duplicate-seq",
+                    "wrong-actor",
+                    "bad-page",
+                    "bad-item",
+                    "bad-domain",
+                    "bad-page-key",
+                    "bad-job",
+                    "bad-release",
+                    "bad-origin",
+                    "bad-basis",
+                    "bad-request-id",
+                    "wrong-reviewer",
+                ] {
+                    let (mut page, mut p, _) = run_writer("ack", Some("r14revB"));
+                    let ev = &mut page["events"][0];
+                    match mode {
+                        "after" => p["after"] = json!("3"),
+                        "past-scanned" => page["scanned_through"] = json!("2"),
+                        "full-cursor" => {
+                            p["limit"] = json!(1);
+                            page["scanned_through"] = json!("4");
+                        }
+                        "duplicate-seq" => {
+                            let other = ev.clone();
+                            page["events"].as_array_mut().expect("events").push(other);
+                        }
+                        "wrong-actor" => p["filter"]["actor_id"] = json!("person:bob"),
+                        "bad-page" => page["extra"] = json!("bad"),
+                        "bad-item" => ev["extra"] = json!("bad"),
+                        "bad-domain" => ev["ops"][0]["domain"] = json!("other"),
+                        "bad-page-key" => ev["ops"][0]["page_key"] = json!("other"),
+                        "bad-job" => ev["event"]["job_id"] = json!(ulid_of("r16jb")),
+                        "bad-release" => {
+                            ev["event"]["approval_basis"] = json!({
+                                "basis": "release", "release_id": "r",
+                                "released_by_actor": "x", "released_by_client": "y"
+                            });
+                            ev["event"]["context_id"] = json!(ulid_of("r16cx"));
+                        }
+                        "bad-origin" => ev["event"]["origin_class"] = json!("agent"),
+                        "bad-basis" => ev["event"]["approval_basis"] = json!({"basis": "import"}),
+                        "bad-request-id" => ev["event"]["request_id"] = json!("invalid"),
+                        _ => ev["ops"][0]["after_value"]["reviewer_actor"] = json!("person:bob"),
+                    }
+                    assert_eq!(
+                        filter_page(page, p, false),
+                        json!([]),
+                        "invalid review page `{mode}` must be rejected"
+                    );
+                }
+
+                // 5. Missing or non-array `events` fails closed (returns zero rows).
+                for bad_page in [
+                    json!({"scanned_through": "0"}),
+                    json!({"events": null, "scanned_through": "0"}),
+                    json!({"events": {}, "scanned_through": "0", "extra": "unexpected"}),
+                ] {
+                    let tables = Arc::new(Tables::new());
+                    *tables.remote.lock().expect("remote") =
+                        vec![bad_page.as_object().expect("obj").clone()];
+                    let door = Door::new(None, Arc::new(EmptyTexts));
+                    let lesser = door.source(
+                        "https://example.invalid",
+                        &Source {
+                            database: domain.to_owned(),
+                            replica: tables,
+                            actor: "ana".to_owned(),
+                            client: "device".to_owned(),
+                        },
+                    );
+                    let rows = lesser
+                        .replica
+                        .remote_query(
+                            "files.history",
+                            json!({"version": 1, "after": "0", "limit": 50}),
+                        )
+                        .expect("query");
+                    assert!(
+                        rows.is_empty(),
+                        "non-array events must return no rows: {rows:?}"
                     );
                 }
             }

@@ -676,6 +676,70 @@ const EVENT_DESCRIPTORS: [&str; 9] = [
     "files.acknowledge",
 ];
 
+/// Validated `files.history` query parameters (`keeper-files-api::history::HistoryParams`).
+pub(crate) struct HistoryQuery<'a> {
+    pub(crate) after: u128,
+    pub(crate) limit: usize,
+    pub(crate) entity_id: Option<&'a str>,
+    pub(crate) actor_id: Option<&'a str>,
+    pub(crate) origin_class: Option<&'a str>,
+    pub(crate) change_set_id: Option<&'a str>,
+}
+
+impl<'a> HistoryQuery<'a> {
+    pub(crate) fn parse(params: &'a Value) -> Option<Self> {
+        const HISTORY_LIMIT: usize = 100;
+        let obj = params.as_object()?;
+        if obj.get("version").and_then(Value::as_u64) != Some(1) {
+            return None;
+        }
+        let after = canonical_seq(obj.get("after")?.as_str()?)?;
+        let limit = obj
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=HISTORY_LIMIT).contains(n))?;
+        let (entity_id, actor_id, origin_class, change_set_id) = match obj.get("filter") {
+            None | Some(Value::Null) => (None, None, None, None),
+            Some(Value::Object(f)) => {
+                const FILTER_KEYS: [&str; 4] =
+                    ["entity_id", "actor_id", "origin_class", "change_set_id"];
+                if !f.keys().all(|k| FILTER_KEYS.contains(&k.as_str())) {
+                    return None;
+                }
+                let opt = |k: &str| match f.get(k) {
+                    None | Some(Value::Null) => Some(None),
+                    Some(v) => v.as_str().filter(|s| !s.is_empty()).map(Some),
+                };
+                let entity_id = opt("entity_id")?;
+                let actor_id = opt("actor_id")?;
+                let origin_class = opt("origin_class")?;
+                if let Some(oc) = origin_class {
+                    if !matches!(oc, "human" | "agent" | "tool" | "import" | "job") {
+                        return None;
+                    }
+                }
+                let change_set_id = opt("change_set_id")?;
+                if let Some(cs) = change_set_id {
+                    if !is_ulid(cs) {
+                        return None;
+                    }
+                }
+                (entity_id, actor_id, origin_class, change_set_id)
+            }
+            Some(_) => return None,
+        };
+        Some(Self {
+            after,
+            limit,
+            entity_id,
+            actor_id,
+            origin_class,
+            change_set_id,
+        })
+    }
+}
+
 /// Validated `files.history` event header metadata extracted by
 /// [`validate_history_event`].
 pub(crate) struct ValidatedEvent<'a> {
@@ -684,21 +748,36 @@ pub(crate) struct ValidatedEvent<'a> {
     pub(crate) domain: &'a str,
     pub(crate) page_key: &'a str,
     pub(crate) descriptor: &'a str,
+    pub(crate) actor_id: &'a str,
+    pub(crate) origin_class: &'a str,
+    pub(crate) change_set_id: Option<&'a str>,
     pub(crate) reverses_event_id: Option<&'a str>,
     pub(crate) op_count: u32,
 }
 
-fn valid_approval_basis(val: &Value) -> Option<&str> {
+enum ValidBasis<'a> {
+    Direct,
+    Import,
+    Approval(&'a str),
+    Proposal(&'a str),
+    Grant,
+    Release,
+}
+
+fn valid_approval_basis(val: &Value) -> Option<ValidBasis<'_>> {
     let obj = val.as_object()?;
     let basis = obj.get("basis")?.as_str()?;
-    let req_str = |k: &str| {
-        obj.get(k)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    };
-    let ok = match basis {
-        "direct" | "import" => obj.len() == 1,
-        "approval" => obj.len() == 2 && req_str("approval_id"),
+    let req_str = |k: &str| obj.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    match basis {
+        "direct" => (obj.len() == 1).then_some(ValidBasis::Direct),
+        "import" => (obj.len() == 1).then_some(ValidBasis::Import),
+        "approval" => {
+            if obj.len() == 2 {
+                req_str("approval_id").map(ValidBasis::Approval)
+            } else {
+                None
+            }
+        }
         "proposal" => {
             const PROPOSAL_KEYS: [&str; 7] = [
                 "basis",
@@ -709,40 +788,46 @@ fn valid_approval_basis(val: &Value) -> Option<&str> {
                 "proposer_client",
                 "proposer_context",
             ];
-            obj.keys().all(|k| PROPOSAL_KEYS.contains(&k.as_str()))
-                && req_str("proposal_id")
-                && req_str("proposal_revision")
-                && req_str("proposal_digest")
-                && req_str("proposer_actor")
-                && req_str("proposer_client")
+            let ok = obj.keys().all(|k| PROPOSAL_KEYS.contains(&k.as_str()))
+                && req_str("proposal_revision").is_some()
+                && req_str("proposal_digest").is_some()
+                && req_str("proposer_actor").is_some()
+                && req_str("proposer_client").is_some()
                 && match obj.get("proposer_context") {
                     None | Some(Value::Null) => true,
                     Some(v) => v.as_str().is_some_and(|s| !s.is_empty()),
-                }
+                };
+            if ok {
+                req_str("proposal_id").map(ValidBasis::Proposal)
+            } else {
+                None
+            }
         }
         "grant" => {
-            obj.len() == 4
-                && req_str("grant_id")
-                && req_str("grant_revision")
+            let ok = obj.len() == 4
+                && req_str("grant_id").is_some()
+                && req_str("grant_revision").is_some()
                 && matches!(
                     obj.get("mode").and_then(Value::as_str),
                     Some("ask" | "propose" | "apply")
-                )
+                );
+            ok.then_some(ValidBasis::Grant)
         }
         "release" => {
-            obj.len() == 4
-                && req_str("release_id")
-                && req_str("released_by_actor")
-                && req_str("released_by_client")
+            let ok = obj.len() == 4
+                && req_str("release_id").is_some()
+                && req_str("released_by_actor").is_some()
+                && req_str("released_by_client").is_some();
+            ok.then_some(ValidBasis::Release)
         }
-        _ => false,
-    };
-    ok.then_some(basis)
+        _ => None,
+    }
 }
 
 /// Validates a `files.history` event header against the closed `rows::Event`
-/// schema (`rows.rs:97-126`), `helpers::check_event` invariants, and contract
-/// `op_count` bounds (`1..=128`, or `2..=129` on `files.reverse`).
+/// schema (`rows.rs:97-126`), `files.decide`/`files.acknowledge`/`files.reverse`
+/// contract invariants (`syncular/README.md:2076-2092`), and contract `op_count`
+/// bounds (`1..=128`, or `2..=129` on `files.reverse`).
 pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>> {
     const MAX_CHANGE_OPS: u32 = 128;
     const MAX_REVERSAL_OPS: u32 = 129;
@@ -765,13 +850,16 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
     if !EVENT_DESCRIPTORS.contains(&descriptor) {
         return None;
     }
-    let _request_id = req_str("request_id")?;
+    let request_id = req_str("request_id")?;
+    if !is_ulid(request_id) {
+        return None;
+    }
     let request_digest = req_str("request_digest")?;
     let delta_digest = req_str("delta_digest")?;
     if !is_hex64(request_digest) || !is_hex64(delta_digest) {
         return None;
     }
-    let _actor_id = req_str("actor_id")?;
+    let actor_id = req_str("actor_id")?;
     let _client_id = req_str("client_id")?;
     let origin_class = req_str("origin_class")?;
     if !matches!(origin_class, "human" | "agent" | "tool" | "import" | "job") {
@@ -782,24 +870,67 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
     let context_id = opt_str("context_id")?;
     let approval_id = opt_str("approval_id")?;
     let basis = valid_approval_basis(ev.get("approval_basis")?)?;
-    let _proposal_id = opt_str("proposal_id")?;
-    if let Some(cs) = opt_str("change_set_id")? {
+    let proposal_id = opt_str("proposal_id")?;
+    let change_set_id = opt_str("change_set_id")?;
+    if let Some(cs) = change_set_id {
         if !is_ulid(cs) {
             return None;
         }
     }
     let job_id = opt_str("job_id")?;
+    if let Some(jid) = job_id {
+        if !is_ulid(jid) {
+            return None;
+        }
+    }
     let job_ordinal = match ev.get("job_ordinal") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_i64().filter(|n| *n >= 0)?),
     };
     let job_attempt_id = opt_str("job_attempt_id")?;
-    let has_job = job_id.is_some() || job_ordinal.is_some() || job_attempt_id.is_some();
-    if has_job && origin_class != "job" {
+    if let Some(aid) = job_attempt_id {
+        if !is_ulid(aid) {
+            return None;
+        }
+    }
+    let has_any_job = job_id.is_some() || job_ordinal.is_some() || job_attempt_id.is_some();
+    let has_all_job = job_id.is_some() && job_ordinal.is_some() && job_attempt_id.is_some();
+    // Job columns appear either on a direct job event (`origin_class == "job"`)
+    // or on a person's proposal approval inheriting a job's proposal
+    // (`origin_class == "human"` with `approval_basis.basis == "proposal"`,
+    // `syncular/README.md:2078`).
+    if has_any_job
+        && (!has_all_job
+            || !(origin_class == "job"
+                || (origin_class == "human" && matches!(basis, ValidBasis::Proposal(_)))))
+    {
         return None;
     }
-    if basis == "release" && (approval_id.is_some() || has_origin_chain || context_id.is_some()) {
-        return None;
+    match basis {
+        ValidBasis::Approval(aid) => {
+            if approval_id != Some(aid) || proposal_id.is_some() {
+                return None;
+            }
+        }
+        ValidBasis::Proposal(pid) => {
+            if proposal_id != Some(pid) || approval_id.is_some() {
+                return None;
+            }
+        }
+        ValidBasis::Release => {
+            if approval_id.is_some()
+                || has_origin_chain
+                || context_id.is_some()
+                || proposal_id.is_some()
+            {
+                return None;
+            }
+        }
+        ValidBasis::Direct | ValidBasis::Import | ValidBasis::Grant => {
+            if approval_id.is_some() || proposal_id.is_some() {
+                return None;
+            }
+        }
     }
     match ev.get("event_time_ms") {
         None | Some(Value::Null) => {}
@@ -815,6 +946,11 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
     };
     let is_reversal = descriptor == "files.reverse";
     if is_reversal != reverses_event_id.is_some() {
+        return None;
+    }
+    if descriptor == "files.acknowledge"
+        && (origin_class != "human" || !matches!(basis, ValidBasis::Direct))
+    {
         return None;
     }
     let op_count = ev
@@ -836,6 +972,9 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
         domain,
         page_key,
         descriptor,
+        actor_id,
+        origin_class,
+        change_set_id,
         reverses_event_id,
         op_count,
     })
@@ -845,7 +984,9 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
 /// schemas, matching `event_id`/`domain`/`page_key`, strictly ascending
 /// zero-based `ordinal < op_count`, exact `ops.len() == op_count` when
 /// unfiltered (`expected_entity.is_none()`), and descriptor-specific entity
-/// type, review kind, reversal target, and reserved trailing review slot rules.
+/// type, review kind, reviewer identity, unique acknowledgement targets,
+/// no-create reversal invariant, reversal target, and reserved trailing review
+/// slot rules.
 pub(crate) fn validate_event_ops<'a>(
     ev: &ValidatedEvent<'_>,
     ops: &'a [Value],
@@ -865,6 +1006,7 @@ pub(crate) fn validate_event_ops<'a>(
 
     let mut out = Vec::with_capacity(ops.len());
     let mut prev_ordinal: Option<u32> = None;
+    let mut ack_targets: HashSet<&str> = HashSet::new();
     for op in ops {
         let map = validate_history_op(op, expected_entity)?;
         if map.get("event_id").and_then(Value::as_str) != Some(ev.id)
@@ -885,12 +1027,14 @@ pub(crate) fn validate_event_ops<'a>(
         let entity_type = map.get("entity_type").and_then(Value::as_str)?;
         match ev.descriptor {
             "files.acknowledge" => {
-                if entity_type != "review"
-                    || map
-                        .get("after_value")
-                        .and_then(|v| v.get("kind"))
-                        .and_then(Value::as_str)
-                        != Some("acknowledgement")
+                if entity_type != "review" {
+                    return None;
+                }
+                let av = map.get("after_value").and_then(Value::as_object)?;
+                let target = av.get("target_event_id").and_then(Value::as_str)?;
+                if av.get("kind").and_then(Value::as_str) != Some("acknowledgement")
+                    || av.get("reviewer_actor").and_then(Value::as_str) != Some(ev.actor_id)
+                    || !ack_targets.insert(target)
                 {
                     return None;
                 }
@@ -899,7 +1043,11 @@ pub(crate) fn validate_event_ops<'a>(
                 let target = ev.reverses_event_id?;
                 let review_slot = ev.op_count - 1;
                 if entity_type == "entry" {
-                    if ord >= review_slot {
+                    // No inverse operation produces `create` (`commit.rs:87-120`),
+                    // and slot `op_count - 1` is reserved for the trailing review op.
+                    if ord >= review_slot
+                        || map.get("operation").and_then(Value::as_str) == Some("create")
+                    {
                         return None;
                     }
                 } else if entity_type == "review" {
@@ -907,6 +1055,7 @@ pub(crate) fn validate_event_ops<'a>(
                     if ord != review_slot
                         || av.get("kind").and_then(Value::as_str) != Some("reversal")
                         || av.get("target_event_id").and_then(Value::as_str) != Some(target)
+                        || av.get("reviewer_actor").and_then(Value::as_str) != Some(ev.actor_id)
                     {
                         return None;
                     }
@@ -1823,11 +1972,11 @@ impl HistoryReplay {
 /// and keeps open saved-panel and pure-binary revisions accessible.
 pub(crate) fn filter_files_history(
     mut row: Map<String, Value>,
+    params: &Value,
     hidden: &Hidden,
     judged: &Judgements,
     also: &HashSet<String>,
     histories: &HashMap<String, Arc<EntryHistory>>,
-    expected_entity: Option<&str>,
 ) -> Option<Map<String, Value>> {
     let local_sight = Sight {
         hidden,
@@ -1869,20 +2018,52 @@ pub(crate) fn filter_files_history(
             .is_some_and(|cid| cid_blocked(entity_id, cid, None))
     };
 
+    // A `files.history` response without an `events` array or canonical
+    // `scanned_through` is not a valid `HistoryPage` and fails closed.
     let Some(Value::Array(events)) = row.remove("events") else {
-        return match local_sight.without(Value::Object(row)) {
-            Some(Value::Object(row)) => Some(row),
-            _ => None,
-        };
+        return None;
     };
-    if row.len() != 1
-        || row
-            .get("scanned_through")
+    let scanned_str = row
+        .get("scanned_through")
+        .and_then(Value::as_str)
+        .map(str::to_owned)?;
+    let scanned_seq = canonical_seq(&scanned_str)?;
+    let empty_page = || {
+        let mut out = Map::new();
+        out.insert("events".to_owned(), Value::Array(Vec::new()));
+        out.insert(
+            "scanned_through".to_owned(),
+            Value::String(scanned_str.clone()),
+        );
+        Some(out)
+    };
+    if row.len() != 1 {
+        return empty_page();
+    }
+    let Some(query) = HistoryQuery::parse(params) else {
+        return empty_page();
+    };
+    if scanned_seq < query.after || events.len() > query.limit {
+        return empty_page();
+    }
+    let mut prev_seq = query.after;
+    for item in &events {
+        let Some(seq) = item
+            .get("event")
+            .and_then(|e| e.get("seq"))
             .and_then(Value::as_str)
             .and_then(canonical_seq)
-            .is_none()
-    {
-        return None;
+            .filter(|n| *n > prev_seq)
+        else {
+            return empty_page();
+        };
+        prev_seq = seq;
+    }
+    if scanned_seq < prev_seq {
+        return empty_page();
+    }
+    if events.len() == query.limit && (events.is_empty() || scanned_seq != prev_seq) {
+        return empty_page();
     }
 
     let mut kept_events = Vec::with_capacity(events.len());
@@ -1902,11 +2083,21 @@ pub(crate) fn filter_files_history(
         let Some(validated_ev) = validate_history_event(ev) else {
             continue;
         };
+        if query.actor_id.is_some_and(|a| validated_ev.actor_id != a)
+            || query
+                .origin_class
+                .is_some_and(|o| validated_ev.origin_class != o)
+            || query
+                .change_set_id
+                .is_some_and(|cs| validated_ev.change_set_id != Some(cs))
+        {
+            continue;
+        }
         let ev_id = validated_ev.id.to_owned();
         let Some(ops_slice) = item.get("ops").and_then(Value::as_array) else {
             continue;
         };
-        if validate_event_ops(&validated_ev, ops_slice, expected_entity).is_none() {
+        if validate_event_ops(&validated_ev, ops_slice, query.entity_id).is_none() {
             continue;
         }
         let Some(Value::Array(ops)) = item.remove("ops") else {
