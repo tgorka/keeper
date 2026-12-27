@@ -210,19 +210,27 @@ export interface Waiting {
   until?: "press" | HTMLElement;
 }
 
+const INERT_SUBSCRIBE = () => () => {};
+const INERT_GET = () => null;
+
 /**
  * `part`, once it is here; the first time `open` asks for it, that is a moment later. Until then
  * Escape takes the press back, and one taken back opens nothing when the part comes. A part that does
- * not come closes what was opened and says so, and the next press asks again.
+ * not come closes what was opened and says so, and the next press asks again. Passing `null` keeps
+ * the hook inert with zero subscriptions.
  */
-export function usePressed<T>(part: PressedPart<T>, open: boolean, waiting: Waiting): T | null {
-  const here = useSyncExternalStore(part.subscribe, part.get);
+export function usePressed<T>(
+  part: PressedPart<T> | null,
+  open: boolean,
+  waiting: Waiting,
+): T | null {
+  const here = useSyncExternalStore(part?.subscribe ?? INERT_SUBSCRIBE, part?.get ?? INERT_GET);
   const latest = useRef(waiting);
   latest.current = waiting;
-  const waits = open && here === null;
+  const waits = part !== null && open && here === null;
   const { until } = waiting;
   useEffect(() => {
-    if (!waits) return;
+    if (part === null || !waits) return;
     const wait = new AbortController();
     const options = { capture: true, signal: wait.signal };
     const awaited = () => !wait.signal.aborted;

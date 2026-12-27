@@ -158,7 +158,7 @@ describe("pointerStep", () => {
   });
 });
 
-describe("isAskAboutKey & isAskAboutRepeat (story 3.4, A3-REQ-05)", () => {
+describe("isAskAboutKey & isAskAboutRepeat (story 3.4)", () => {
   const savedDesktop = platformStore.getState().desktop;
   const setChord = (chord: "linux" | "mac" | "windows") =>
     platformStore.setState({

@@ -1,6 +1,6 @@
 /**
- * Lazy pressed handoff runner for Ask about this (story 3.4, A3-REQ-05) and Inspector saved/live
- * "Conversations about this" activation (A3-REQ-06).
+ * Lazy pressed handoff runner for Ask about this and Inspector saved/live
+ * "Conversations about this" activation (story 3.4).
  *
  * Holds full target resolution & validation (`ask-target.ts`), stone/file action builders,
  * Linux `Alt+A` dispatch, held-key queueing, single-flight watchdog & fixed refusals
@@ -119,6 +119,8 @@ export interface AskLaunchOptions {
   fromMenu?: boolean;
   fromAltA?: boolean;
   fileOwnsEvent?: boolean;
+  /** Exact opener element River's `lost()` may restore focus to once when closing the menu. */
+  menuRestore?: HTMLElement | null;
 }
 
 /** Compact press-time snapshot captured in `RiverView` before a cold `ASK_HANDOFF.load()`. */
@@ -135,6 +137,7 @@ export interface ColdAskPress {
   startLeafKey: string | null;
   startLeafEditVersion: number | null;
   startActive: Element | null;
+  menuRestore?: HTMLElement | null;
 }
 
 /** Immutable press-time snapshot captured BEFORE cold imports, key release, or leave approval. */
@@ -155,6 +158,7 @@ export interface CapturedAskPress {
   readonly startLeafKey: string | null;
   readonly startLeafEditVersion: number | null;
   readonly startActive: Element | null;
+  readonly menuRestore: HTMLElement | null;
   readonly startFocusSelector: string | null;
 }
 
@@ -165,6 +169,7 @@ export interface AskCancellationState {
   awaitingLeave: boolean;
   modalOpen: boolean;
   modalEverOpened: boolean;
+  expectedFocus: Element | null;
 }
 
 export interface AskLiveContext {
@@ -194,6 +199,7 @@ export interface AskLiveContext {
   authorityGen(): number;
   getLink(link: string): LinkState | undefined;
   readLink(link: string, options?: ReadLinkOptions): Promise<LinkState>;
+  isMenuRestoring?: () => boolean;
   openViewer(
     target?: GraphRiverNodeVm,
     leafPath?: readonly GraphRiverNodeVm[],
@@ -316,6 +322,7 @@ export function captureAskPress(
     startLeafEditVersion:
       cur.filed && cur.openLeaf !== null ? (cur.rawFile.door.current?.editVersion() ?? null) : null,
     startActive,
+    menuRestore: options.fromMenu === true ? (options.menuRestore ?? null) : null,
     startFocusSelector:
       fromInspector && startActive instanceof HTMLElement
         ? startActive.dataset.testid === "inspector-ask-about"
@@ -691,7 +698,9 @@ export function launchCapturedAsk(
     awaitingLeave: false,
     modalOpen: false,
     modalEverOpened: false,
+    expectedFocus: press.startActive,
   };
+  let pendingMenuRestore: HTMLElement | null = press.fromMenu ? press.menuRestore : null;
 
   let cancelKeys: (() => void) | null = null;
   const dropPendingKeys = () => {
@@ -700,15 +709,35 @@ export function launchCapturedAsk(
     cancel?.();
   };
 
-  const onBlur = () => {
-    state.blurred = true;
+  let cleaned = false;
+  let cancelPending: (() => void) | null = null;
+  const cleanupAll = () => {
+    if (cleaned) return;
+    cleaned = true;
     dropPendingKeys();
-  };
-  const onVis = () => {
-    if (document.visibilityState !== "visible") {
-      state.blurred = true;
-      dropPendingKeys();
+    if (cancelPending !== null && cancelRef.current === cancelPending) {
+      cancelRef.current = null;
     }
+    window.removeEventListener("blur", onBlur);
+    document.removeEventListener("visibilitychange", onVis);
+    document.removeEventListener("focusin", onFocusIn, true);
+    document.removeEventListener("focusout", onFocusOut, true);
+  };
+
+  const abandon = (reason: "blur" | "focus") => {
+    if (reason === "blur") state.blurred = true;
+    else state.focusMoved = true;
+    cleanupAll();
+  };
+
+  const isAllowedMenuRestore = (target: EventTarget | null): target is HTMLElement =>
+    pendingMenuRestore !== null &&
+    target === pendingMenuRestore &&
+    host.live.current.isMenuRestoring?.() === true;
+
+  const onBlur = () => abandon("blur");
+  const onVis = () => {
+    if (document.visibilityState !== "visible") abandon("blur");
   };
   const onFocusIn = (event: FocusEvent) => {
     if ((state.modalOpen || state.awaitingLeave) && isModalElement(event.target)) {
@@ -716,9 +745,13 @@ export function launchCapturedAsk(
       state.modalEverOpened = true;
       return;
     }
-    if (event.target !== press.startActive) {
-      state.focusMoved = true;
-      dropPendingKeys();
+    if (isAllowedMenuRestore(event.target)) {
+      state.expectedFocus = pendingMenuRestore;
+      pendingMenuRestore = null;
+      return;
+    }
+    if (event.target !== state.expectedFocus) {
+      abandon("focus");
     }
   };
   const onFocusOut = (event: FocusEvent) => {
@@ -730,20 +763,24 @@ export function launchCapturedAsk(
         state.modalEverOpened = true;
         return;
       }
-      if (next !== press.startActive) {
-        state.focusMoved = true;
-        dropPendingKeys();
+      if (isAllowedMenuRestore(next)) {
+        return;
+      }
+      if (next !== state.expectedFocus) {
+        abandon("focus");
       }
       return;
     }
+    const awaitingMenuClose =
+      press.fromMenu &&
+      (pendingMenuRestore !== null || state.expectedFocus?.closest('[role="menu"]') != null);
     if (
-      !press.fromMenu &&
-      press.startActive !== null &&
-      press.startActive.isConnected &&
-      event.target === press.startActive
+      !awaitingMenuClose &&
+      state.expectedFocus !== null &&
+      state.expectedFocus.isConnected &&
+      event.target === state.expectedFocus
     ) {
-      state.focusMoved = true;
-      dropPendingKeys();
+      abandon("focus");
     }
   };
 
@@ -751,16 +788,6 @@ export function launchCapturedAsk(
   document.addEventListener("visibilitychange", onVis);
   document.addEventListener("focusin", onFocusIn, true);
   document.addEventListener("focusout", onFocusOut, true);
-  let cleaned = false;
-  const cleanupAll = () => {
-    if (cleaned) return;
-    cleaned = true;
-    dropPendingKeys();
-    window.removeEventListener("blur", onBlur);
-    document.removeEventListener("visibilitychange", onVis);
-    document.removeEventListener("focusin", onFocusIn, true);
-    document.removeEventListener("focusout", onFocusOut, true);
-  };
 
   const start = () => {
     cancelKeys = null;
@@ -786,10 +813,8 @@ export function launchCapturedAsk(
     });
     if (!waited) {
       cancelKeys = stopKeys;
-      cancelRef.current = () => {
-        state.blurred = true;
-        cleanupAll();
-      };
+      cancelPending = () => abandon("blur");
+      cancelRef.current = cancelPending;
     }
   } else {
     start();
@@ -827,6 +852,7 @@ export function launchColdAsk(
       startLeafKey: cold.startLeafKey,
       startLeafEditVersion: cold.startLeafEditVersion,
       startActive: cold.startActive,
+      menuRestore: cold.options?.fromMenu === true ? (cold.menuRestore ?? null) : null,
       startFocusSelector,
     },
     host,
@@ -919,18 +945,18 @@ export function handleRiverAltA(
 function focusStillOwned(press: CapturedAskPress, state: AskCancellationState): boolean {
   if (state.focusMoved) return false;
   if (!press.keyboard) return true;
-  if (
-    press.startActive === null ||
-    press.startActive === document.body ||
-    press.startActive === document.documentElement
-  ) {
+  const expected = state.expectedFocus;
+  if (expected === null || expected === document.body || expected === document.documentElement) {
     return true;
   }
-  if (press.startActive.isConnected) {
-    return document.activeElement === press.startActive;
+  if (expected.isConnected) {
+    return document.activeElement === expected;
   }
-  // A closed menu item unmounts and resets activeElement to body; reject if focus moved elsewhere.
-  return document.activeElement === null || document.activeElement === document.body;
+  // A closed menu item unmounts and resets activeElement to body if no opener was restored;
+  // reject if focus moved to any other element.
+  return (
+    press.fromMenu && (document.activeElement === null || document.activeElement === document.body)
+  );
 }
 
 export function runAskDispatch(
@@ -1165,8 +1191,8 @@ export function settleAboutOpen(actionId: number, opened: boolean): void {
 }
 
 /**
- * Resolve and open a verified saved Chat Log node from `NodeConversations` inside River (story 3.4,
- * A3-REQ-06). Requires a fresh link resolution (never cached positive hits), an active live file
+ * Resolve and open a verified saved Chat Log node from `NodeConversations` inside River (story 3.4).
+ * Requires a fresh link resolution (never cached positive hits), an active live file
  * binding (`graph.view_node` internal locator + non-empty `entry_id`), the exact `(server, domain,
  * local nodeId)` place, and stay-open leave approval followed by a final synchronous authorization
  * check BEFORE closing or replacing any open file. Resolves `true` only once the transition commits.
@@ -1389,7 +1415,7 @@ export async function openSavedAboutNode(
 }
 
 /**
- * Pre-open guard for activating a verified live row in `NodeConversations` (story 3.4, A3-REQ-06):
+ * Pre-open guard for activating a verified live row in `NodeConversations` (story 3.4):
  * shares held-key release (cancelled on blur), stay-open file leave approval, and the action-scoped
  * Inspector return token with Ask while respecting `options.isCurrent()` across every async boundary.
  */

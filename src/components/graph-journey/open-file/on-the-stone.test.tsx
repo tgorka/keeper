@@ -914,7 +914,7 @@ describe("Alt+1..5 flags across sidebar, open files, dialogs, and covered shells
   });
 });
 
-describe("Ask about an open file & dirty-file leave guard (story 3.4, A3-REQ-05)", () => {
+describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
   it("runs dirty-file leave guard BEFORE native IPC, consumes approval once on conversation stone, and lets Alt+A work on non-editing open files", async () => {
     await ASK_HANDOFF.load();
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
@@ -1750,6 +1750,109 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4, A3-REQ-05)
       errorSpy.mockRestore();
       warnSpy.mockRestore();
       clearMocks();
+    }
+  });
+
+  it("installs modal focus observers only when required and cleans them up across pending-leave replacements", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let resolveLeave: ((may: boolean) => void) | null = null;
+    function PendingLeaveViewer({ frame }: LeafViewerProps) {
+      useEffect(() => {
+        frame?.say({
+          title: { text: "Harbor walk" },
+          canLeave: () =>
+            new Promise<boolean>((resolve) => {
+              resolveLeave = resolve;
+            }),
+        });
+      }, [frame]);
+      return <div data-testid="pending-leave-viewer">Viewer</div>;
+    }
+
+    const ask = vi.fn(async () => true);
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+    let captureFocusAdds = 0;
+    let captureFocusRemoves = 0;
+    const origAdd = document.addEventListener.bind(document);
+    const origRem = document.removeEventListener.bind(document);
+    const addSpy = vi.spyOn(document, "addEventListener").mockImplementation(((
+      type: string,
+      fn: EventListenerOrEventListenerObject,
+      opts?: boolean | AddEventListenerOptions,
+    ) => {
+      const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+      if (type === "focusin" && cap) captureFocusAdds += 1;
+      return origAdd(type, fn, opts);
+    }) as typeof document.addEventListener);
+    const remSpy = vi.spyOn(document, "removeEventListener").mockImplementation(((
+      type: string,
+      fn: EventListenerOrEventListenerObject,
+      opts?: boolean | EventListenerOptions,
+    ) => {
+      const cap = typeof opts === "boolean" ? opts : opts?.capture === true;
+      if (type === "focusin" && cap) captureFocusRemoves += 1;
+      return origRem(type, fn, opts);
+    }) as typeof document.removeEventListener);
+    try {
+      render(
+        <RiverView
+          shell={{
+            ...shellWith(port),
+            LeafViewer: PendingLeaveViewer,
+            conversation: {
+              localEnvironment: () => "env-local",
+              canChat: () => true,
+              linuxShortcuts: () => true,
+              openInT3: vi.fn(async () => true),
+              ask,
+            },
+          }}
+        />,
+      );
+      await screen.findByRole("list", { name: "All drives entries" });
+      for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+        const stone = await waitFor(() => {
+          const el = document.querySelector<HTMLElement>(
+            `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+          );
+          if (el === null) throw new Error(`no way to ${id}`);
+          return el;
+        });
+        if (stone.dataset.row === undefined) fireEvent.click(stone);
+        else fireEvent.doubleClick(stone);
+        if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+        await waitFor(() => expect(river()).toBe(id));
+      }
+      await screen.findByRole("list", { name: "2026 entries" });
+      fireEvent.doubleClick(row(WALK));
+      await screen.findByTestId("pending-leave-viewer");
+
+      // 1. Ordinary leave via Back -> installs ZERO capture focusin listeners.
+      captureFocusAdds = 0;
+      captureFocusRemoves = 0;
+      fireEvent.click(inBar("Back to list"));
+      await waitFor(() => expect(resolveLeave).not.toBeNull());
+      expect(captureFocusAdds).toBe(0);
+
+      // 2. Replace pending ordinary leave with modal-watching Ask leave -> installs observers cleanly,
+      // then replace back with ordinary Back leave -> immediately tears down the modal observer!
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      const addsAfterAsk = captureFocusAdds;
+      expect(addsAfterAsk).toBeGreaterThan(0);
+      fireEvent.click(inBar("Back to list"));
+      // Settle the pending leave and verify every capture focusin observer was removed.
+      await act(async () => {
+        resolveLeave?.(false);
+        resolveLeave = null;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(captureFocusRemoves).toBe(captureFocusAdds);
+    } finally {
+      addSpy.mockRestore();
+      remSpy.mockRestore();
     }
   });
 });

@@ -12610,3 +12610,517 @@ async fn story_3_4_dispatcher_distinguishes_malformed_absent_and_valid_node_ids(
     assert_eq!(ok["rows"].as_array().unwrap().len(), 0);
     assert_eq!(ok["partial"], false);
 }
+
+/// Story 3.4: Real SQLite replica + `HqDrives` + `HqAboutSourceFreshness`
+/// regression for edge-only deletion during the final `Switch::on()` settings
+/// read. Removing the sole incoming active `okf:links_to` edge increments the
+/// replica's `rows`/`outbox` while leaving the exact visibility digest,
+/// `binding_revision`, `drives_revision`, shelf, project, listing, and
+/// connection completely unchanged. Both coalesced recipients AND an
+/// independently paused second recipient after one clean completion MUST refuse
+/// with `Fault::Busy` (never publishing the obsolete saved row), and a fresh
+/// read afterward MUST return empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_final_settings_read_edge_only_removal_refuses_stale_publication() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Condvar, Mutex};
+
+    use keeper_companion::about_node::{about_node, COOLDOWN_MS};
+    use keeper_companion::Fault;
+    use keeper_companion_api::{AboutNodeInput, AboutRelation};
+    use keeper_ports::companion::{
+        AboutDriveError, AboutDriveReply, AboutDriveTarget, BoxFuture, DriveError, DriveFacts,
+        NeighbourDriveQuery, NeighbourDriveReply, SessionFile, Switch,
+    };
+    use keeper_testkit::companion::FakeClock;
+    use tokio::sync::{watch, Notify};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Scenario {
+        SingleLeaderInFinalSettingsRead,
+        CoalescedSecondRecipientInFinalSettingsRead,
+    }
+
+    struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (m, cv) = &*self.0;
+            *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+    }
+
+    struct CountdownBarrierSwitch {
+        on: AtomicBool,
+        gen: AtomicU64,
+        block_on_hit: AtomicUsize,
+        entered: Arc<Notify>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+        changed: watch::Sender<u64>,
+    }
+
+    impl Switch for CountdownBarrierSwitch {
+        fn on(&self) -> bool {
+            let should_block = loop {
+                let cur = self.block_on_hit.load(Ordering::SeqCst);
+                if cur == 0 {
+                    break false;
+                }
+                if self
+                    .block_on_hit
+                    .compare_exchange_weak(cur, cur - 1, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    break cur == 1;
+                }
+            };
+            if should_block {
+                self.entered.notify_waiters();
+                let (m, cv) = &*self.gate;
+                let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*released {
+                    released = cv.wait(released).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            self.on.load(Ordering::SeqCst)
+        }
+
+        fn changed(&self) -> BoxFuture<'static, ()> {
+            let mut rx = self.changed.subscribe();
+            Box::pin(async move {
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            })
+        }
+
+        fn generation(&self) -> u64 {
+            self.gen.load(Ordering::SeqCst)
+        }
+    }
+
+    type HoldGate = (Arc<Notify>, Arc<(Mutex<bool>, Condvar)>);
+
+    struct ObservedHqDrives {
+        inner: Arc<HqDrives>,
+        about_hold: Mutex<Option<HoldGate>>,
+        stamp_calls: AtomicUsize,
+        on_first_stamp_done: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        second_stamp_hold: Mutex<Option<HoldGate>>,
+    }
+
+    impl Drives for ObservedHqDrives {
+        fn drives(&self) -> Vec<DriveFacts> {
+            self.inner.drives()
+        }
+        fn opening(&self, id: &str) -> bool {
+            self.inner.opening(id)
+        }
+        fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
+            self.inner.keeps_path(id, path)
+        }
+        fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile> {
+            self.inner.session_template(title, date, stamp)
+        }
+        fn resolve_neighbours(
+            &self,
+            query: &NeighbourDriveQuery,
+            expected_stamp: &str,
+            cancelled: &AtomicBool,
+        ) -> NeighbourDriveReply {
+            self.inner
+                .resolve_neighbours(query, expected_stamp, cancelled)
+        }
+        fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+            let n = self.stamp_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let res = self.inner.neighbours_stamp(cancelled);
+            if n == 1 {
+                if let Some(cb) = self
+                    .on_first_stamp_done
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    cb();
+                }
+            } else if n == 2 {
+                if let Some((entered, gate)) = self
+                    .second_stamp_hold
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    entered.notify_waiters();
+                    let (m, cv) = &*gate;
+                    let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
+                    while !*released && !cancelled.load(Ordering::Acquire) {
+                        let (next, _) = cv
+                            .wait_timeout(released, Duration::from_millis(10))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        released = next;
+                    }
+                }
+            }
+            res
+        }
+        fn binding_revision(&self) -> u64 {
+            self.inner.binding_revision()
+        }
+        fn about_node(
+            &self,
+            target: &AboutDriveTarget,
+            cancelled: &AtomicBool,
+        ) -> Result<AboutDriveReply, AboutDriveError> {
+            if let Some((entered, gate)) = self
+                .about_hold
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                entered.notify_waiters();
+                let (m, cv) = &*gate;
+                let mut released = m.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*released && !cancelled.load(Ordering::Acquire) {
+                    let (next, _) = cv
+                        .wait_timeout(released, Duration::from_millis(10))
+                        .unwrap_or_else(PoisonError::into_inner);
+                    released = next;
+                }
+            }
+            self.inner.about_node(target, cancelled)
+        }
+    }
+
+    let server = crate::test_support::TEST_SERVER;
+
+    for scenario in [
+        Scenario::SingleLeaderInFinalSettingsRead,
+        Scenario::CoalescedSecondRecipientInFinalSettingsRead,
+    ] {
+        let root1 = about_ulid(700);
+        let e_target = about_ulid(701);
+        let n_target = about_ulid(702);
+        let e_saved = about_ulid(703);
+        let n_saved = about_ulid(704);
+        let edge_id = about_ulid(705);
+
+        let dir = tempfile::tempdir().unwrap();
+        let hq = holding_quiet_linked(dir.path(), "work", |path| {
+            let conn = rusqlite::Connection::open(path).expect("replica");
+            let drives_json = json!([{"name": "files", "root_id": &root1}]).to_string();
+            conn.execute(
+                "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, \
+                 author_actor, author_client, _syncular_version) VALUES ('work', 'work', '1', \
+                 'e1', 'd1', ?1, 'ana', 'dev1', 1)",
+                [&drives_json],
+            )
+            .unwrap();
+            seed_file_entry(
+                &conn, "work", "files", &root1, &root1, "files", "dir", "live",
+            );
+            seed_file_entry(
+                &conn, "work", "files", &e_target, &root1, "spec.md", "file", "live",
+            );
+            seed_kg_node(
+                &conn,
+                "work",
+                &n_target,
+                "Resource",
+                "Spec Note",
+                &json!({
+                    "$locator": {"kind": "internal", "locator": format!("files:work/{e_target}")}
+                })
+                .to_string(),
+                "active",
+                None,
+            );
+            seed_kg_file_ref(&conn, "work", &e_target, &n_target, "Resource");
+
+            // Saved Chat Log qualified ONLY by one incoming active `okf:links_to` edge
+            // (zero `t3_about` entries!).
+            seed_saved_chat_node(
+                &conn,
+                "work",
+                "files",
+                &root1,
+                &e_saved,
+                "edge-only-chat.md",
+                &n_saved,
+                "Edge Only Saved Chat",
+                "env-saved",
+                "org/repo",
+                "t-edge-only",
+                Some(1),
+                &[],
+            );
+            seed_kg_edge(
+                &conn,
+                "work",
+                &edge_id,
+                &n_saved,
+                &n_target,
+                "okf:links_to",
+                "active",
+            );
+        })
+        .await;
+
+        let hq_drives = Arc::new(HqDrives::default());
+        let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+            Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+            ShellLink::new(),
+        ));
+        hq_drives.set_shell(shell);
+
+        let about_entered = Arc::new(Notify::new());
+        let about_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release_about = ReleaseOnDrop(Arc::clone(&about_gate));
+
+        let stamp2_entered = Arc::new(Notify::new());
+        let stamp2_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release_stamp2 = ReleaseOnDrop(Arc::clone(&stamp2_gate));
+
+        let switch_entered = Arc::new(Notify::new());
+        let switch_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release_switch = ReleaseOnDrop(Arc::clone(&switch_gate));
+
+        let switch = Arc::new(CountdownBarrierSwitch {
+            on: AtomicBool::new(true),
+            gen: AtomicU64::new(1),
+            block_on_hit: AtomicUsize::new(0),
+            entered: Arc::clone(&switch_entered),
+            gate: Arc::clone(&switch_gate),
+            changed: watch::Sender::new(0),
+        });
+
+        // Direct real `HqAboutSourceFreshness` proof before spawning tasks:
+        // `about_node` returns a live in-memory freshness token that stays
+        // `true` until edge mutation.
+        let direct_target = AboutDriveTarget {
+            server: server.to_owned(),
+            domain: "work".to_owned(),
+            node_id: n_target.clone(),
+        };
+        let direct_reply = hq_drives
+            .about_node(&direct_target, &AtomicBool::new(false))
+            .expect("direct about_node ok");
+        assert_eq!(direct_reply.candidates.len(), 1);
+        assert_eq!(
+            direct_reply.candidates[0].relation,
+            keeper_ports::companion::AboutDriveRelation::LinksHere
+        );
+        let direct_freshness = direct_reply
+            .source_freshness
+            .expect("HqDrives attaches opaque in-memory source_freshness token");
+        assert!(direct_freshness.is_still_fresh());
+
+        let on_first_stamp_done: Option<Arc<dyn Fn() + Send + Sync>> = match scenario {
+            Scenario::SingleLeaderInFinalSettingsRead => {
+                let sw = Arc::clone(&switch);
+                Some(Arc::new(move || {
+                    // Only one caller is running: hit #1 is `until_off` post-check
+                    // after `neighbours_stamp` #1; hit #2 is `finalize_about_node`'s
+                    // exact final `check_switched_on_before_deadline`.
+                    sw.block_on_hit.store(2, Ordering::SeqCst);
+                }))
+            }
+            Scenario::CoalescedSecondRecipientInFinalSettingsRead => None,
+        };
+
+        let observed = Arc::new(ObservedHqDrives {
+            inner: Arc::clone(&hq_drives),
+            about_hold: Mutex::new(
+                matches!(
+                    scenario,
+                    Scenario::CoalescedSecondRecipientInFinalSettingsRead
+                )
+                .then(|| (Arc::clone(&about_entered), Arc::clone(&about_gate))),
+            ),
+            stamp_calls: AtomicUsize::new(0),
+            on_first_stamp_done: Mutex::new(on_first_stamp_done),
+            second_stamp_hold: Mutex::new(
+                matches!(
+                    scenario,
+                    Scenario::CoalescedSecondRecipientInFinalSettingsRead
+                )
+                .then(|| (Arc::clone(&stamp2_entered), Arc::clone(&stamp2_gate))),
+            ),
+        });
+
+        let clock = Arc::new(FakeClock::at(100_000));
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+            switch: Arc::clone(&switch) as Arc<dyn Switch>,
+            redactor: Arc::new(KeeperRedactor),
+            clock: Arc::clone(&clock) as Arc<dyn keeper_ports::companion::Clock>,
+            history: Arc::new(keeper_testkit::companion::MemoryHistory::default()),
+            drives: Arc::clone(&observed) as Arc<dyn Drives>,
+        });
+
+        let make_input = || AboutNodeInput {
+            server: server.to_owned(),
+            domain: "work".to_owned(),
+            node_id: n_target.clone(),
+        };
+
+        let mut about_wait = Box::pin(about_entered.notified());
+        about_wait.as_mut().enable();
+        let mut stamp2_wait = Box::pin(stamp2_entered.notified());
+        stamp2_wait.as_mut().enable();
+        let mut switch_wait = Box::pin(switch_entered.notified());
+        switch_wait.as_mut().enable();
+
+        let paused_handle = match scenario {
+            Scenario::SingleLeaderInFinalSettingsRead => {
+                let c1 = Arc::clone(&companion);
+                let in1 = make_input();
+                let leader = tokio::spawn(async move { about_node(&c1, in1).await });
+                tokio::time::timeout(Duration::from_secs(2), switch_wait)
+                    .await
+                    .expect("leader paused in its final Switch::on() read");
+                leader
+            }
+            Scenario::CoalescedSecondRecipientInFinalSettingsRead => {
+                let c1 = Arc::clone(&companion);
+                let in1 = make_input();
+                let mut leader = tokio::spawn(async move { about_node(&c1, in1).await });
+                tokio::time::timeout(Duration::from_secs(2), about_wait)
+                    .await
+                    .expect("about_node entered");
+
+                let mut waiters_rx = companion
+                    .about_node()
+                    .in_flight_waiters_rx()
+                    .expect("in-flight active");
+                let c2 = Arc::clone(&companion);
+                let in2 = make_input();
+                let mut waiter = tokio::spawn(async move { about_node(&c2, in2).await });
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    waiters_rx
+                        .wait_for(|&n| n >= 1)
+                        .await
+                        .expect("waiter joined");
+                })
+                .await
+                .expect("waiter joined");
+
+                // Release `about_node` scan so both leader and joined waiter proceed to
+                // `verify_recipient_drive_stamp`.
+                {
+                    let (m, cv) = &*about_gate;
+                    *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    cv.notify_all();
+                }
+
+                tokio::time::timeout(Duration::from_secs(2), stamp2_wait)
+                    .await
+                    .expect("second recipient entered neighbours_stamp");
+
+                // First recipient completes cleanly with the edge-qualified saved row
+                // while the second recipient is parked inside `neighbours_stamp` #2.
+                let (first_res, second_handle) =
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        tokio::select! {
+                            res = &mut leader => (res.expect("leader join"), waiter),
+                            res = &mut waiter => (res.expect("waiter join"), leader),
+                        }
+                    })
+                    .await
+                    .expect("first recipient completed");
+                let first_vm = first_res.expect("first recipient must succeed cleanly");
+                assert_eq!(first_vm.rows.len(), 1);
+                assert_eq!(first_vm.rows[0].thread_id, "t-edge-only");
+                assert_eq!(first_vm.rows[0].relation, AboutRelation::LinksHere);
+                assert_eq!(
+                    first_vm.rows[0].saved_node_id.as_deref(),
+                    Some(n_saved.as_str())
+                );
+
+                // Now ONLY the second recipient is running. Arm the barrier for its
+                // OWN final `Switch::on()` read (hit #1 = `until_off` post-check after
+                // `neighbours_stamp`, hit #2 = final `check_switched_on_before_deadline`).
+                switch.block_on_hit.store(2, Ordering::SeqCst);
+                {
+                    let (m, cv) = &*stamp2_gate;
+                    *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+                    cv.notify_all();
+                }
+                tokio::time::timeout(Duration::from_secs(2), switch_wait)
+                    .await
+                    .expect("second recipient paused in its own final Switch::on() read");
+                second_handle
+            }
+        };
+
+        // Snapshot exact visibility digest, `binding_revision`, `drives_revision`,
+        // and replica state BEFORE edge-only deletion.
+        let source = hq.sources().into_iter().next().expect("work source");
+        let not_cancelled = AtomicBool::new(false);
+        let state_before = source.replica.state();
+        let vis_before = match compute_source_visibility_hash(&source, state_before, &not_cancelled)
+        {
+            SourceVisibilityDigest::Exact(digest) => digest,
+            _ => panic!("expected exact visibility digest before edge removal"),
+        };
+        let binding_rev_before = hq_drives.binding_revision();
+        let drives_rev_before = companion.notices().drives_revision();
+
+        // Remove ONLY the incoming `okf:links_to` edge in real SQLite without
+        // touching the Resource node, files, shelf, project, binding, or connection!
+        source
+            .replica
+            .mutate(vec![keeper_ports::RowOp::Delete {
+                table: "kg_edges".to_owned(),
+                row_id: edge_id.clone(),
+                base_version: None,
+            }])
+            .expect("delete okf:links_to edge");
+
+        let state_after = source.replica.state();
+        assert!(
+            state_after.rows != state_before.rows || state_after.outbox != state_before.outbox,
+            "edge deletion must advance replica rows/outbox"
+        );
+        let vis_after = match compute_source_visibility_hash(&source, state_after, &not_cancelled) {
+            SourceVisibilityDigest::Exact(digest) => digest,
+            _ => panic!("expected exact visibility digest after edge removal"),
+        };
+        assert_eq!(
+            vis_after, vis_before,
+            "edge-only deletion leaves exact file/node visibility digest unchanged"
+        );
+        assert_eq!(hq_drives.binding_revision(), binding_rev_before);
+        assert_eq!(companion.notices().drives_revision(), drives_rev_before);
+        assert!(
+            !direct_freshness.is_still_fresh(),
+            "synchronous in-memory source freshness token must immediately detect edge-only deletion"
+        );
+
+        // Release final settings read barrier (device switch remains ON!).
+        {
+            let (m, cv) = &*switch_gate;
+            *m.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+
+        let res = tokio::time::timeout(Duration::from_secs(2), paused_handle)
+            .await
+            .expect("paused recipient timeout")
+            .expect("paused recipient join");
+        assert_eq!(
+            res,
+            Err(Fault::Busy),
+            "paused recipient must refuse stale edge-only row after final settings read ({scenario:?})"
+        );
+
+        // Subsequent fresh read after cooldown succeeds cleanly with ZERO rows!
+        clock.advance(COOLDOWN_MS + 1);
+        let fresh = about_node(&companion, make_input())
+            .await
+            .expect("fresh read after edge deletion");
+        assert!(
+            fresh.rows.is_empty(),
+            "fresh read after edge-only deletion must be empty ({scenario:?}): {fresh:?}"
+        );
+    }
+}

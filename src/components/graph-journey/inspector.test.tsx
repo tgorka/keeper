@@ -857,7 +857,7 @@ describe("axe (E02-REQ-44)", () => {
   });
 });
 
-describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () => {
+describe("Inspector Ask reactivity & return token (story 3.4)", () => {
   beforeEach(() => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
   });
@@ -1005,7 +1005,7 @@ describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () =>
   });
 });
 
-describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", () => {
+describe("Inspector Conversations about this section (story 3.4)", () => {
   beforeEach(() => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
   });
@@ -1034,6 +1034,7 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
         target,
         graphTick,
         focusHeadingToken,
+        onBeginActivation,
         onOpenSavedNode,
       }: AboutSectionProps) {
         if (graphTick !== undefined) seenTicks.push(graphTick);
@@ -1049,16 +1050,22 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
             </h4>
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                const activation = onBeginActivation?.() ?? undefined;
                 void onOpenSavedNode(
                   {
                     server: target.server,
                     domain: target.domain,
                     nodeId: RIVER_IDS.winterLight,
                   },
-                  { keyboard: false, isCurrent: () => true },
-                )
-              }
+                  {
+                    actionId: activation?.actionId,
+                    activation,
+                    keyboard: false,
+                    isCurrent: () => true,
+                  },
+                );
+              }}
             >
               Open saved chat
             </button>
@@ -1506,6 +1513,17 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
     expect(staleByActivation).toBe(false);
     expect(openedLeaves2).toEqual([]);
 
+    // Missing activation (e.g. onBeginActivation returned null) MUST refuse cleanly without taking a later ticket!
+    const loadRefuseSpy = vi.spyOn(ASK_HANDOFF, "load");
+    const missingActivation = await triggerSavedRef.current?.(
+      { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain, nodeId: RIVER_IDS.winterLight },
+      { keyboard: false, isCurrent: () => true },
+    );
+    expect(missingActivation).toBe(false);
+    expect(openedLeaves2).toEqual([]);
+    expect(loadRefuseSpy).not.toHaveBeenCalled();
+    loadRefuseSpy.mockRestore();
+
     const realHandoff = ASK_HANDOFF.get();
     let resolveHandoff!: () => void;
     const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
@@ -1596,8 +1614,16 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
     // Now test ASK_HANDOFF.load() rejection in both openSavedAbout and beforeAboutLiveOpen.
     const handoffErr = new Error("CANARY_HANDOFF_PATH /private/ask-handoff.tsx failed");
     handoffErr.stack = "Error: CANARY_HANDOFF_STACK at /private/ask-handoff.tsx:3";
+    const probeBeginRef: { current: AboutSectionProps["onBeginActivation"] } = {
+      current: undefined,
+    };
     const workingAboutSection = vi.fn(async () => {
-      return function ProbeSection({ onOpenSavedNode, onBeforeOpen }: AboutSectionProps) {
+      return function ProbeSection({
+        onBeginActivation,
+        onOpenSavedNode,
+        onBeforeOpen,
+      }: AboutSectionProps) {
+        probeBeginRef.current = onBeginActivation;
         triggerSavedRef.current = onOpenSavedNode;
         triggerBeforeRef.current = onBeforeOpen ?? null;
         return <section data-testid="probe-about-section" />;
@@ -1629,6 +1655,7 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
     const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
     const loadSpy = vi.spyOn(ASK_HANDOFF, "load").mockRejectedValue(handoffErr);
     try {
+      // Missing activation on either saved or live open refuses before touching ASK_HANDOFF.load().
       expect(
         await triggerSavedRef.current?.(
           {
@@ -1640,6 +1667,30 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
         ),
       ).toBe(false);
       expect(await triggerBeforeRef.current?.({ isCurrent: () => true })).toBe(false);
+      expect(loadSpy).not.toHaveBeenCalled();
+
+      const actSaved = probeBeginRef.current?.() ?? undefined;
+      expect(actSaved).toBeDefined();
+      expect(
+        await triggerSavedRef.current?.(
+          {
+            server: RIVER_DOMAIN.server,
+            domain: RIVER_DOMAIN.domain,
+            nodeId: RIVER_IDS.winterLight,
+          },
+          { actionId: actSaved?.actionId, activation: actSaved, isCurrent: () => true },
+        ),
+      ).toBe(false);
+      const actLive = probeBeginRef.current?.() ?? undefined;
+      expect(actLive).toBeDefined();
+      expect(
+        await triggerBeforeRef.current?.({
+          actionId: actLive?.actionId,
+          activation: actLive,
+          isCurrent: () => true,
+        }),
+      ).toBe(false);
+      expect(loadSpy).toHaveBeenCalledTimes(2);
 
       const serialized = JSON.stringify({
         body: document.body.textContent,

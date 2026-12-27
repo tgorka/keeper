@@ -196,7 +196,12 @@ function RelationNoteBody({ relation, anchor, onAsk, onGo, onClose }: RelationNo
     onClose();
     const back = anchor.isConnected
       ? anchor
-      : map.current?.querySelector<HTMLElement>('[data-place="river"] [data-stone-button]');
+      : (map.current?.querySelector<HTMLElement>(
+          '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]',
+        ) ??
+        map.current?.querySelector<HTMLElement>(
+          '[data-place-link], [data-place="parent"] [data-stone-button]',
+        ));
     // Neither this nor the first focus may scroll the map to what it lands on.
     back?.focus({ preventScroll: true });
   };

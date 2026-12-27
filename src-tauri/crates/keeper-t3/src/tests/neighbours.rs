@@ -3329,6 +3329,102 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
             "redaction of {needle:?} must drop subject"
         );
     }
+
+    // Shared cross-language vector file (`subject_vectors.json`): every valid
+    // vector (including `©\u{FE0F}`, `®\u{FE0F}`, `™\u{FE0E}`, Arabic ZWNJ,
+    // emoji ZWJ/modifiers) must pass `parse_about_subject`, snapshot
+    // `decode_projection`, AND HTTP `decode::transcript_for`, and every invalid
+    // vector (including `x\u{0600}\u{200D}y`, `x\u{06DD}\u{200D}y`, regional
+    // indicator `\u{1F1E6}\u{200D}`, `é\u{200D}`) must produce ZERO evidence.
+    let shared: Value = serde_json::from_str(include_str!(
+        "../../../keeper-ports/tests/subject_vectors.json"
+    ))
+    .expect("parse shared subject_vectors.json");
+    let shared_valid = shared["valid"].as_array().expect("valid array");
+    let shared_invalid = shared["invalid"].as_array().expect("invalid array");
+    assert!(!shared_valid.is_empty());
+    assert!(!shared_invalid.is_empty());
+
+    for entry in shared_valid {
+        let name = entry["name"].as_str().expect("name");
+        let text = entry["text"].as_str().expect("text");
+        let domain = entry["domain"].as_str().expect("domain");
+        let node_id = entry["nodeId"].as_str().expect("nodeId");
+        let want = expected(
+            domain,
+            node_id,
+            &keeper_link_api::node_link(domain, node_id),
+        );
+        assert_eq!(
+            crate::parse_about_subject(text),
+            Some(want.clone()),
+            "shared valid vector {name:?} failed parse_about_subject"
+        );
+        let snap_facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [synthetic_user_item(0, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("shared valid snapshot decode");
+        assert_eq!(
+            snap_facts.explicit_subjects,
+            vec![want.clone()],
+            "shared valid vector {name:?} failed snapshot decode_projection"
+        );
+        let http_tx = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({
+                "threadId": THREAD_ID,
+                "title": "Shared valid",
+                "items": [synthetic_user_item(0, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("shared valid http decode");
+        assert_eq!(
+            http_tx.messages[0].about_subject,
+            Some(want),
+            "shared valid vector {name:?} failed HTTP decode::transcript_for"
+        );
+    }
+
+    for entry in shared_invalid {
+        let name = entry["name"].as_str().expect("name");
+        let text = entry["text"].as_str().expect("text");
+        assert_eq!(
+            crate::parse_about_subject(text),
+            None,
+            "shared invalid vector {name:?} must be rejected by parse_about_subject"
+        );
+        let snap_facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [synthetic_user_item(0, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("shared invalid snapshot decode");
+        assert!(
+            snap_facts.explicit_subjects.is_empty(),
+            "shared invalid vector {name:?} must produce zero snapshot evidence"
+        );
+        let http_tx = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({
+                "threadId": THREAD_ID,
+                "title": "Shared invalid",
+                "items": [synthetic_user_item(0, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("shared invalid http decode");
+        assert_eq!(
+            http_tx.messages[0].about_subject, None,
+            "shared invalid vector {name:?} must produce zero HTTP evidence"
+        );
+    }
 }
 
 /// Snapshot extraction extracts explicit canonical subjects for notes, files,

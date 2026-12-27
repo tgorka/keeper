@@ -1,6 +1,6 @@
 /**
  * Desktop-only companion Ask and "Conversations about this" registration for River
- * (story 3.4, A3-REQ-05, A3-REQ-06).
+ * (story 3.4).
  *
  * Kept behind its own build-excluded composition boundary (`scripts/vite-mobile-companion-trim.ts`)
  * so mobile builds omit desktop subscriptions, formatter imports, and About-section wiring, and so

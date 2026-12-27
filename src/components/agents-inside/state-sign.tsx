@@ -1,5 +1,5 @@
 /**
- * Shared lightweight conversation-state sign and accessible words (story 3.4, A3-REQ-06).
+ * Shared lightweight conversation-state sign and accessible words (story 3.4).
  *
  * Extracted from `sidebar/row.tsx` so desktop Inspector surfaces (`NodeConversations`) reuse the
  * exact same status glyphs and accessible labels without importing the sidebar tree.

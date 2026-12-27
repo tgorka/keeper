@@ -214,7 +214,7 @@ import {
 } from "./river-edges";
 import { type KeptTops, NO_TOPS, RiverStoneFace } from "./river-stone-face";
 import { SearchBar, type SearchBarHandle } from "./search-bar";
-import { answerTitle, foundIn, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
+import { answerTitle, hitTitle, SEARCH_STONE, SEARCH_STONE_VM } from "./search-found";
 import { NO_QUESTION, type SearchQuestion } from "./search-question";
 import { useBarRoom } from "./search-room";
 import type { JourneyShell } from "./shell-port";
@@ -258,8 +258,7 @@ const faceRect = (
 
 /** The stone's own filter field, wherever it is mounted. */
 const FILTER_FIELD = "[data-filter-field]";
-/** The first result on the search stone, and the stone itself when it lists none. */
-const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
+/** The search stone when it stands in the river. */
 const FOUND_STONE = "[data-search-answer]";
 /** What takes focus on whatever stands in the river: the stone's name. */
 const RIVER_HOME = '[data-place="river"] [data-stone-button], [data-place-stone] [data-focus-home]';
@@ -398,6 +397,8 @@ const PLACE_STONE_VM: GraphRiverStoneVm = {
 const CAME_FROM = "journey-came-from";
 /** A feature's neighbour in the bank's slot `at`. */
 const neighbourId = (at: number): string => `${PLACE_STONE}:${at}`;
+/** Stable relation endpoint id for a feature's bank link `id`. */
+const neighbourEnd = (id: string): string => `${PLACE_STONE}:link:${id}`;
 
 /** What the map needs of the places (epic-journey-places): the flags, and a feature's own stone. */
 interface PlacesProps {
@@ -666,8 +667,10 @@ function JourneyMap(
   const about = found?.about;
   const holding = useMemo(
     () =>
-      about === undefined ? [] : foundIn(about, frame.focus, (id) => atlas?.isRoot(id) ?? false),
-    [about, frame.focus, atlas],
+      about === undefined || answerStone === null
+        ? []
+        : answerStone.foundIn(about, frame.focus, (id) => atlas?.isRoot(id) ?? false),
+    [about, answerStone, frame.focus, atlas],
   );
   /** The stone in the river. */
   const riverId = found !== null ? SEARCH_STONE : place !== null ? PLACE_STONE : frame.focus;
@@ -1051,14 +1054,7 @@ function JourneyMap(
     return [
       ...drawnEdges(effectiveEdges, boxes, rows, names),
       ...(place !== null && feature !== null && river !== undefined
-        ? feature.bankEdges(place.face.links, placeBoxes.map(inStage), inStage(river)).map(
-            (edge, at): DrawnEdge => ({
-              ...edge,
-              ...(place.face.links[at]?.inward
-                ? { from: neighbourId(at), to: PLACE_STONE }
-                : { from: PLACE_STONE, to: neighbourId(at) }),
-            }),
-          )
+        ? feature.bankEdges(place.face.links, placeBoxes.map(inStage), inStage(river), PLACE_STONE)
         : []),
       // A feature's own stone says what it is connected to by itself.
       ...(place === null ? tieEdges(props.ties, flagBoxes, river, rows, size, riverId) : []),
@@ -1505,49 +1501,52 @@ function JourneyMap(
             </>
           }
         />
-        {showBankTrack && bankMetrics !== null && (
-          <div
-            className="journey-bank-track"
-            aria-hidden
-            title="Scroll sub-collections"
-            style={{
-              top: bankMetrics.top,
-              height: bankMetrics.height,
-            }}
-            onPointerDown={(event) => {
-              if (event.button !== 0) return;
-              event.preventDefault();
-              event.stopPropagation();
-              const track = event.currentTarget;
-              trackGrab.current =
-                event.target === track
-                  ? trackThumbHeight / 2
-                  : event.clientY - (event.target as HTMLElement).getBoundingClientRect().top;
-              track.setPointerCapture?.(event.pointerId);
-              const ratio =
-                (event.clientY - track.getBoundingClientRect().top - trackGrab.current) /
-                Math.max(1, bankMetrics.height - trackThumbHeight);
-              jumpBankTo(ratio * maxScrollOffset);
-            }}
-            onPointerMove={(event) => {
-              if (!event.currentTarget.hasPointerCapture?.(event.pointerId)) return;
-              const ratio =
-                (event.clientY -
-                  event.currentTarget.getBoundingClientRect().top -
-                  trackGrab.current) /
-                Math.max(1, bankMetrics.height - trackThumbHeight);
-              jumpBankTo(ratio * maxScrollOffset);
-            }}
-          >
-            <div
-              className="journey-bank-thumb"
-              style={{
-                height: trackThumbHeight,
-                transform: `translateY(${trackThumbY}px)`,
-              }}
-            />
-          </div>
-        )}
+        {showBankTrack &&
+          bankMetrics !== null &&
+          (() => {
+            const jumpTrack = (track: Element, y: number) =>
+              jumpBankTo(
+                ((y - track.getBoundingClientRect().top - trackGrab.current) /
+                  Math.max(1, bankMetrics.height - trackThumbHeight)) *
+                  maxScrollOffset,
+              );
+            return (
+              <div
+                className="journey-bank-track"
+                aria-hidden
+                title="Scroll sub-collections"
+                style={{
+                  top: bankMetrics.top,
+                  height: bankMetrics.height,
+                }}
+                onPointerDown={(event) => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  const track = event.currentTarget;
+                  trackGrab.current =
+                    event.target === track
+                      ? trackThumbHeight / 2
+                      : event.clientY - (event.target as HTMLElement).getBoundingClientRect().top;
+                  track.setPointerCapture?.(event.pointerId);
+                  jumpTrack(track, event.clientY);
+                }}
+                onPointerMove={(event) => {
+                  if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+                    jumpTrack(event.currentTarget, event.clientY);
+                  }
+                }}
+              >
+                <div
+                  className="journey-bank-thumb"
+                  style={{
+                    height: trackThumbHeight,
+                    transform: `translateY(${trackThumbY}px)`,
+                  }}
+                />
+              </div>
+            );
+          })()}
         {!connected &&
           !talking &&
           (!sources || !writing) &&
@@ -2137,25 +2136,8 @@ export default function RiverView({
 
   /** Focus the first result, or the search stone when it lists none; whether one stands. */
   const top = found?.hits[0]?.id ?? null;
-  const focusFound = (): boolean => {
-    const answer = mapRef.current?.querySelector<HTMLElement>(FOUND_STONE) ?? null;
-    if (answer === null) return false;
-    const first = answer.querySelector<HTMLElement>(FIRST_FOUND);
-    const list = answer.querySelector<HTMLElement>(".journey-face-scroller");
-    const table = answer.querySelector<HTMLElement>("[data-answer-table]");
-    if (table === null && first === null && top !== null) {
-      // Scrolled away from it: the list goes back to its top first. A table may still be on its way:
-      // the stone has the cursor until it is there.
-      if (list === null) answer.focus({ preventScroll: true });
-      setRevealFound(top);
-      return true;
-    }
-    for (const one of [list, table]) if (one !== null) one.scrollTop = 0;
-    // A table's first row may have nothing to go to, and all of it: then it has the cursor itself.
-    const target = first ?? table?.querySelector<HTMLElement>("[data-row]") ?? table ?? answer;
-    target.focus({ preventScroll: true });
-    return true;
-  };
+  const focusFound = (): boolean =>
+    answerStone?.focusFoundOn(mapRef.current, top, setRevealFound) ?? false;
 
   /** Out of the bar: down into the answer, or one step of Escape (EXPERIENCE.md › Escape). */
   const leaveBar = (to: "answer" | "bar") => {
@@ -2186,18 +2168,32 @@ export default function RiverView({
   const held = useRef<Element | null>(null);
   /** What had it when a menu took it: a menu that only copied something gives it back. */
   const beforeMenu = useRef<Element | null>(null);
+  /** True only during River's synchronous `lost()` focus restoration from a closing menu. */
+  const menuRestoringRef = useRef(false);
+  const menuRestoreTarget = (): HTMLElement | null =>
+    beforeMenu.current instanceof HTMLElement && beforeMenu.current.isConnected
+      ? beforeMenu.current
+      : (answerStone?.foundTarget(mapRef.current, top)?.target ??
+        mapRef.current?.querySelector<HTMLElement>(RIVER_HOME) ??
+        null);
   const lost = () => {
     const gone = held.current;
     if (gone === null || gone.isConnected || focusAfter.current !== null) return;
     held.current = null;
     const active = document.activeElement;
     if (active !== null && active !== document.body) return;
-    const back = gone.closest(MENU) === null ? null : beforeMenu.current;
-    if (back instanceof HTMLElement && back.isConnected) {
-      back.focus({ preventScroll: true });
-      return;
+    const fromMenu = gone.closest(MENU) !== null;
+    const back = fromMenu ? beforeMenu.current : null;
+    menuRestoringRef.current = fromMenu;
+    try {
+      if (back instanceof HTMLElement && back.isConnected) {
+        back.focus({ preventScroll: true });
+        return;
+      }
+      if (!focusFound()) focusHome();
+    } finally {
+      menuRestoringRef.current = false;
     }
-    if (!focusFound()) focusHome();
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: each of them may have unmounted what had focus.
   useEffect(lost, [found?.question, search.unfolded]);
@@ -2219,28 +2215,17 @@ export default function RiverView({
   useEffect(() => {
     const { found: was, order } = listed.current;
     listed.current = { found, order: search.order };
-    // Another question's answer, or none, is told above.
-    if (focused === null || found === null || was?.question !== found.question) return;
-    if (document.activeElement !== document.body) return;
-    // The person put them in another order: it begins at its top.
-    if (order !== search.order) {
-      focusFound();
-      return;
-    }
-    const has = (id: string) => found.hits.some((hit) => hit.id === id);
-    if (has(focused)) {
-      setRevealFound(focused);
-      return;
-    }
-    const at = was.hits.findIndex(({ id }) => id === focused);
-    const next = was.hits.slice(at + 1).find(({ id }) => has(id));
-    if (next === undefined) {
-      searchRef.current?.focus();
-      return;
-    }
-    const row = mapRef.current?.querySelector<HTMLElement>(`[data-row="${CSS.escape(next.id)}"]`);
-    if (row == null) setRevealFound(next.id);
-    else row.focus();
+    answerStone?.focusAfterSearchTick(
+      mapRef.current,
+      focused,
+      found,
+      was,
+      order,
+      search.order,
+      focusFound,
+      () => searchRef.current?.focus(),
+      setRevealFound,
+    );
   }, [found]);
 
   // Travelling by any way ends the search: the person has gone on. A stone that gained or lost a
@@ -3024,17 +3009,19 @@ export default function RiverView({
     for (const flag of places.flags) if (flag !== null) named(flagEnd(flag.slot), flag.title);
     if (placeHere !== null) {
       named(PLACE_STONE, placeHere.title);
-      placeHere.face.links.forEach(({ title }, at) => void named(neighbourId(at), title));
+      for (const { id, title } of placeHere.face.links) named(neighbourEnd(id), title);
     }
     if (found !== null) named(SEARCH_STONE, answerTitle(found));
     return nodes;
   }, [frame, river.bankCache, selection?.node, rowsHere, places.flags, placeHere, found]);
   const hasEdgeEnds = (edge: DrawnEdge): boolean =>
     atlas !== null &&
-    edge.from !== undefined &&
-    edge.to !== undefined &&
+    !!edge.from &&
+    !!edge.to &&
     ends.has(edge.from) &&
-    ends.has(edge.to);
+    ends.has(edge.to) &&
+    (!edge.id.startsWith("place:") ||
+      (feature?.hasPlaceEdge(edge, placeHere, PLACE_STONE) ?? false));
   const relatedValid = related !== null && hasEdgeEnds(related.edge);
   const RelationNote = usePressed(RELATION_NOTE, relatedValid, {
     close: () => setRelated(null),
@@ -3047,9 +3034,13 @@ export default function RiverView({
     setRelated(null);
     const active = document.activeElement;
     if (active === null || active === document.body || !active.isConnected) {
-      (anchor.isConnected ? anchor : mapRef.current?.querySelector<HTMLElement>(RIVER_HOME))?.focus(
-        { preventScroll: true },
-      );
+      (anchor.isConnected
+        ? anchor
+        : (mapRef.current?.querySelector<HTMLElement>(RIVER_HOME) ??
+          mapRef.current?.querySelector<HTMLElement>(
+            '[data-place-link], [data-place="parent"] [data-stone-button]',
+          ))
+      )?.focus({ preventScroll: true });
     }
   }, [related, relatedValid]);
   const edgeTitle = useCallback((id: string) => ends.get(id)?.title, [ends]);
@@ -3064,7 +3055,7 @@ export default function RiverView({
     }
     const flag = places.flags.find((one) => one !== null && flagEnd(one.slot) === id);
     if (flag != null) goFlag(flag.slot);
-    const neighbour = placeHere?.face.links.find((_, at) => neighbourId(at) === id);
+    const neighbour = placeHere?.face.links.find((one) => neighbourEnd(one.id) === id);
     if (neighbour !== undefined) goTarget(neighbour.target);
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: another stone in the river has other edges.
@@ -3649,16 +3640,18 @@ export default function RiverView({
   /** Travel to the collection that holds a result and show it there, picked. */
   const showOnMap = file.first((hit: FinderHit, drive: DomainVm) => {
     if (frame === null) return;
-    const holder = hit.collection?.id ?? null;
-    walk.leave(hit.node.id);
-    walk.toMap(holder);
-    leaveFilter();
-    uncover([drive]);
-    keepIncomingOf(null);
-    setSelection({ id: hit.node.id, holder, node: hit.node, path: hit.path });
-    setReveal(hit.node.id);
-    if (holder === null || holder === frame.focus) search.end();
-    else river.travel(holder, Math.max(hit.path.length, 1));
+    answerStone?.showFoundOnMap(hit, drive, {
+      frameFocus: frame.focus,
+      leave: walk.leave,
+      toMap: walk.toMap,
+      leaveFilter,
+      uncover,
+      clearIncoming: () => keepIncomingOf(null),
+      select: setSelection,
+      reveal: setReveal,
+      endSearch: search.end,
+      travel: river.travel,
+    });
   });
 
   const inspectFound = (hit: SearchHit) => {
@@ -4010,7 +4003,7 @@ export default function RiverView({
     shell?.conversation?.ask !== undefined || shell?.conversation?.aboutSection !== undefined;
   const askAvailable = useCanAskAbout(shell?.conversation);
   const askHandoff = usePressed(
-    ASK_HANDOFF,
+    hasDesktopCompanion ? ASK_HANDOFF : null,
     shell?.conversation?.ask !== undefined && askAvailable,
     { refuse: NEVER },
   );
@@ -4069,8 +4062,9 @@ export default function RiverView({
     ticket: walk.ticket,
     press: walk.press,
     authorityGen: () => authRef.current.gen,
-    getLink: places.links.get,
+    getLink: places.links.proof,
     readLink: places.links.read,
+    isMenuRestoring: () => menuRestoringRef.current,
     openViewer,
     shell,
     detached,
@@ -4140,20 +4134,20 @@ export default function RiverView({
 
   const queueAsk = (source: AskSource, options?: AskLaunchOptions) => {
     if (source.kind === "none") return;
-    if (source.kind === "refuse") {
-      setRefusal(source.sentence);
-      return;
-    }
+    if (source.kind === "refuse") return setRefusal(source.sentence);
+    const fromMenu = options?.fromMenu === true || document.activeElement?.closest(MENU) !== null;
+    const menuRestore = fromMenu ? menuRestoreTarget() : null;
+    const nextOptions = fromMenu ? { ...options, fromMenu: true, menuRestore } : options;
     const handoff = ASK_HANDOFF.get();
     if (handoff !== null) {
-      handoff.launchAsk(source, askHost, cancelPendingAskRef, options);
+      handoff.launchAsk(source, askHost, cancelPendingAskRef, nextOptions);
       return;
     }
     const live = askLiveRef.current;
     const cold: ColdAskPress = {
       actionId: nextAskActionId(),
       source,
-      options,
+      options: nextOptions,
       startTicket: live.ticket(),
       startAuthorityGen: live.authorityGen(),
       startFocus: live.frame?.focus ?? null,
@@ -4163,6 +4157,7 @@ export default function RiverView({
       startLeafKey: leafKeyOf(live.openLeaf),
       startLeafEditVersion: live.filed ? (live.rawFile.door.current?.editVersion() ?? null) : null,
       startActive: document.activeElement,
+      menuRestore,
     };
     cancelPendingAskRef.current?.();
     const ac = new AbortController();
@@ -4170,7 +4165,10 @@ export default function RiverView({
     const cancel = () => {
       gone = true;
       ac.abort();
+      if (cancelPendingAskRef.current === cancel) cancelPendingAskRef.current = null;
     };
+    const isRestore = (t: EventTarget | null): t is HTMLElement =>
+      cold.menuRestore != null && t === cold.menuRestore && menuRestoringRef.current;
     const sig = { signal: ac.signal };
     const cap = { capture: true, signal: ac.signal };
     addEventListener("blur", cancel, sig);
@@ -4179,14 +4177,29 @@ export default function RiverView({
       () => document.visibilityState !== "visible" && cancel(),
       sig,
     );
-    document.addEventListener("focusin", (e) => e.target !== cold.startActive && cancel(), cap);
+    document.addEventListener(
+      "focusin",
+      (e) => {
+        if (isRestore(e.target)) {
+          cold.startActive = e.target;
+          cold.menuRestore = null;
+        } else if (e.target !== cold.startActive) cancel();
+      },
+      cap,
+    );
     document.addEventListener(
       "focusout",
       (e) => {
+        const next = e.relatedTarget;
         if (
-          e.relatedTarget !== null
-            ? e.relatedTarget !== cold.startActive
-            : !options?.fromMenu && cold.startActive?.isConnected && e.target === cold.startActive
+          next !== null
+            ? !isRestore(next) && next !== cold.startActive
+            : !(
+                fromMenu &&
+                (cold.menuRestore !== null || cold.startActive?.closest(MENU) != null)
+              ) &&
+              cold.startActive?.isConnected &&
+              e.target === cold.startActive
         ) {
           cancel();
         }
@@ -4225,7 +4238,7 @@ export default function RiverView({
 
   // With nothing focused a key goes to the page, not to the map: the places' keys are heard there too
   // while River is on screen, before keeper's own views hear them (Alt 1 to 5 are theirs on Linux).
-  // Linux `Alt+A` is also owned here (story 3.4, A3-REQ-05), before the body-only restriction.
+  // Linux `Alt+A` is also owned here (story 3.4), before the body-only restriction.
   const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
   fromNowhere.current = (event) => {
     if (shellCovered) return;
@@ -4581,8 +4594,11 @@ export default function RiverView({
         // A press gives a button no focus in a Mac's webview.
         onPointerDown={(event) => goneTo(event.target)}
         onFocus={(event) => {
-          if (event.target.closest(MENU) !== null && held.current?.closest(MENU) == null) {
-            beforeMenu.current = held.current;
+          if (
+            event.target.closest(MENU) !== null &&
+            (!held.current?.isConnected || held.current.closest(MENU) === null)
+          ) {
+            beforeMenu.current = held.current?.isConnected ? held.current : null;
           }
           held.current = event.target;
           goneTo(event.target);

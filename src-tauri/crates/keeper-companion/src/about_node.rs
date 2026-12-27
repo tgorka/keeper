@@ -112,6 +112,9 @@ type SharedReply = Result<AboutDriveReply, Fault>;
 #[cfg(test)]
 type AfterCaptureHook = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(test)]
+type BeforeFinalSwitchHook = Arc<dyn Fn(bool) + Send + Sync>;
+
 struct AboutFlight {
     key: FlightKey,
     done: watch::Sender<Option<SharedReply>>,
@@ -136,7 +139,7 @@ pub struct Slot {
     #[cfg(test)]
     after_capture_hook: Mutex<Option<AfterCaptureHook>>,
     #[cfg(test)]
-    before_final_switch_hook: Mutex<Option<AfterCaptureHook>>,
+    before_final_switch_hook: Mutex<Option<BeforeFinalSwitchHook>>,
 }
 
 impl Default for Slot {
@@ -298,15 +301,15 @@ impl Slot {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_before_final_switch_hook(&self, hook: Option<AfterCaptureHook>) {
+    pub(crate) fn set_before_final_switch_hook(&self, hook: Option<BeforeFinalSwitchHook>) {
         *lock(&self.before_final_switch_hook) = hook;
     }
 
     #[cfg(test)]
-    fn invoke_before_final_switch_hook(&self) {
+    fn invoke_before_final_switch_hook(&self, is_waiter: bool) {
         let hook = lock(&self.before_final_switch_hook).clone();
         if let Some(hook) = hook {
-            hook();
+            hook(is_waiter);
         }
     }
 }
@@ -429,7 +432,7 @@ async fn about_node_inner(
         Err(fault) => return Err(fault),
     };
 
-    let reply = match plan {
+    let (reply, is_waiter) = match plan {
         AboutPlan::Lead(flight, permit) => {
             let guard = AboutFlightGuard {
                 slot: companion.about_node(),
@@ -446,17 +449,19 @@ async fn about_node_inner(
             )
             .await;
             guard.finish(result.clone());
-            result?
+            (result?, false)
         }
-        AboutPlan::Wait(rx) => {
-            run_wait(companion, &ctx, rx, &mut invalidated, &mut drives_rev_rx).await?
-        }
+        AboutPlan::Wait(rx) => (
+            run_wait(companion, &ctx, rx, &mut invalidated, &mut drives_rev_rx).await?,
+            true,
+        ),
     };
 
     finalize_about_node(
         companion,
         &ctx,
         &reply,
+        is_waiter,
         &mut invalidated,
         &mut drives_rev_rx,
     )
@@ -1015,6 +1020,7 @@ async fn finalize_about_node(
     companion: &Companion,
     ctx: &CallContext,
     reply: &AboutDriveReply,
+    #[cfg_attr(not(test), allow(unused_variables))] is_waiter: bool,
     invalidated: &mut watch::Receiver<u64>,
     drives_rev_rx: &mut watch::Receiver<u64>,
 ) -> Result<AboutNodeVm, Fault> {
@@ -1377,7 +1383,9 @@ async fn finalize_about_node(
     // 2. Final authoritative switch check OUTSIDE all locks, verifying
     //    `switch_generation()` both BEFORE and AFTER the awaited settings read.
     #[cfg(test)]
-    companion.about_node().invoke_before_final_switch_hook();
+    companion
+        .about_node()
+        .invoke_before_final_switch_hook(is_waiter);
 
     if companion.switch_generation() != ctx.switch_gen {
         let _ = companion
@@ -1394,13 +1402,20 @@ async fn finalize_about_node(
 
     // --- ZERO `.await` points on the `Ok(vm)` publication path below ---
 
-    // 3. Synchronous deadline, authority, shelf revision, listing rows,
-    //    projects, and saved-pair conflict validation under `listing` ->
-    //    `index.cached`, bracketed by `shelf_rev` and released BEFORE leaf lock.
+    // 3. Synchronous deadline, authority, opaque in-memory source freshness,
+    //    shelf revision, listing rows, projects, and saved-pair conflict
+    //    validation under `listing` -> `index.cached`, bracketed by `shelf_rev`
+    //    and released BEFORE leaf lock. Source freshness is evaluated strictly
+    //    OUTSIDE listing and leaf locks.
     if tokio::time::Instant::now() >= ctx.deadline {
         return Err(Fault::AboutTimeout);
     }
     recheck_call_valid(companion, ctx)?;
+    if let Some(freshness) = &reply.source_freshness {
+        if !freshness.is_still_fresh() {
+            return Err(Fault::Busy);
+        }
+    }
     if companion.notices().revision() != shelf_rev {
         return Err(Fault::Busy);
     }
@@ -1511,9 +1526,13 @@ async fn finalize_about_node(
         return Err(fault);
     }
 
-    // 5. Final synchronous post-leaf shelf revision, connection, switch
-    //    generation, and deadline guards immediately before returning `Ok(vm)`.
-    if companion.notices().revision() != shelf_rev {
+    // 5. Final synchronous post-leaf switch generation, connection, shelf
+    //    revision, opaque in-memory source freshness (strictly OUTSIDE listing
+    //    and leaf locks), and deadline guards immediately before returning `Ok(vm)`.
+    if companion.switch_generation() != ctx.switch_gen {
+        let _ = companion
+            .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+            .await?;
         return Err(Fault::Busy);
     }
     if matches!(ctx.mode, ReadMode::Connected { .. })
@@ -1521,11 +1540,13 @@ async fn finalize_about_node(
     {
         return Err(Fault::Unavailable(CompanionReason::NotConnected));
     }
-    if companion.switch_generation() != ctx.switch_gen {
-        let _ = companion
-            .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
-            .await?;
+    if companion.notices().revision() != shelf_rev {
         return Err(Fault::Busy);
+    }
+    if let Some(freshness) = &reply.source_freshness {
+        if !freshness.is_still_fresh() {
+            return Err(Fault::Busy);
+        }
     }
     if tokio::time::Instant::now() >= ctx.deadline {
         return Err(Fault::AboutTimeout);
@@ -2013,6 +2034,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-offline".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
 
@@ -2254,6 +2276,7 @@ mod tests {
                 }),
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
 
@@ -2353,6 +2376,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
 
@@ -2420,6 +2444,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let (entered, release) = bench.drives.hold_about_node();
@@ -2444,6 +2469,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let (entered2, release2) = bench2.drives.hold_about_node();
@@ -2465,6 +2491,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let (entered3, release3) = bench3.drives.hold_about_node();
@@ -2526,6 +2553,7 @@ mod tests {
                     target_saved: None,
                     stamp: "ok".to_owned(),
                     partial: false,
+                    source_freshness: None,
                 })
             }
         }
@@ -2608,6 +2636,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let (entered, release) = bench.drives.hold_about_node();
@@ -2656,6 +2685,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let vm = about_node(&bench.companion, valid_input())
@@ -2694,6 +2724,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let vm_bytes = about_node(&bench.companion, valid_input())
@@ -2739,6 +2770,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
 
@@ -2938,6 +2970,7 @@ mod tests {
                 }),
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let vm = about_node(&bench.companion, valid_input())
@@ -3046,6 +3079,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let amb = about_node(&bench.companion, valid_input())
@@ -3081,6 +3115,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let offline = about_node(&bench.companion, valid_input())
@@ -3195,6 +3230,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let clean = about_node(&bench.companion, valid_input())
@@ -3359,6 +3395,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-1".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let amb = about_node(&bench.companion, valid_input())
@@ -3544,6 +3581,7 @@ mod tests {
                         target_saved: None,
                         stamp: "stamp-initial".to_owned(),
                         partial: false,
+                        source_freshness: None,
                     }),
                 );
 
@@ -3759,6 +3797,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-stalled-switch".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let companion = Companion::new(Lent {
@@ -3797,23 +3836,27 @@ mod tests {
 
     /// Story 3.4: Place a barrier specifically in the FINAL `Switch::on()` read
     /// of `finalize_about_node` for BOTH leader AND joined waiter (simultaneously
-    /// coalesced AND with the joined waiter paused independently after the leader
-    /// completed). Mutate while paused in that final settings read:
+    /// coalesced AND with the explicitly identified joined waiter paused
+    /// independently after the leader completed). Mutate while paused in that
+    /// final settings read:
     /// (a) replace same-freshness subject set with empty,
     /// (b) evict a project (both full watch-style eviction and raw listing eviction),
     /// (c) add a conflicting local listing row,
-    /// (d) disconnect while the device switch stays on.
-    /// Release the settings reader and assert neither leader nor joined waiter
-    /// publishes a stale VM.
+    /// (d) disconnect while the device switch stays on,
+    /// (e) remove a sole incoming `okf:links_to` edge without changing visibility
+    ///     revision, `binding_revision`, shelf, project, listing, or connection.
+    /// Release the settings reader and assert every paused recipient refuses to
+    /// publish a stale VM (and for edge-only removal, a fresh read returns empty).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn story_3_4_final_settings_read_barrier_rejects_stale_leader_and_waiter() {
-        #[derive(Clone, Copy, Debug)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum FinalMutation {
             ReplaceSameFreshnessEmpty,
             EvictProjectWithShelfBump,
             EvictProjectRawListing,
             AddConflictingLocalRow,
             DisconnectSwitchStaysOn,
+            EdgeOnlyRemovalUnchangedVisibility,
         }
 
         #[derive(Clone, Copy, Debug)]
@@ -3822,11 +3865,32 @@ mod tests {
             WaiterPausedIndependently,
         }
 
+        #[derive(Default)]
+        struct HookBarrierState {
+            seen_leader: bool,
+            seen_waiter: bool,
+            release_waiter: bool,
+            aborted: bool,
+        }
+
         struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
         impl Drop for ReleaseOnDrop {
             fn drop(&mut self) {
                 let (m, cv) = &*self.0;
                 *lock(m) = true;
+                cv.notify_all();
+            }
+        }
+
+        struct ReleaseHookState(Arc<(Mutex<HookBarrierState>, std::sync::Condvar)>);
+        impl Drop for ReleaseHookState {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                let mut st = lock(m);
+                st.seen_leader = true;
+                st.seen_waiter = true;
+                st.release_waiter = true;
+                st.aborted = true;
                 cv.notify_all();
             }
         }
@@ -3877,6 +3941,7 @@ mod tests {
                 FinalMutation::EvictProjectRawListing,
                 FinalMutation::AddConflictingLocalRow,
                 FinalMutation::DisconnectSwitchStaysOn,
+                FinalMutation::EdgeOnlyRemovalUnchangedVisibility,
             ] {
                 let mut script = Script::connected();
                 script.projects = vec![project("p1"), project("p-conflict")];
@@ -3886,13 +3951,15 @@ mod tests {
                     node_id: NODE_ID.to_owned(),
                     uri: keeper_link_api::node_link(DOMAIN, NODE_ID),
                 };
-                script.neighbour_facts.insert(
-                    "t-live".to_owned(),
-                    NeighbourFacts {
-                        explicit_subjects: vec![subj],
-                        ..NeighbourFacts::default()
-                    },
-                );
+                if mutation != FinalMutation::EdgeOnlyRemovalUnchangedVisibility {
+                    script.neighbour_facts.insert(
+                        "t-live".to_owned(),
+                        NeighbourFacts {
+                            explicit_subjects: vec![subj],
+                            ..NeighbourFacts::default()
+                        },
+                    );
+                }
 
                 let switch_entered = Arc::new(tokio::sync::Notify::new());
                 let switch_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -3934,22 +4001,36 @@ mod tests {
                 drives.set_neighbours_stamp("stamp-final-barrier");
                 drives.verify_subject(SERVER, DOMAIN, NODE_ID);
 
-                // Seed live subject evidence for `t-live`.
-                let _ = neighbours::neighbours(
-                    &companion,
-                    NeighboursInput {
-                        environment_id: ENVIRONMENT.to_owned(),
-                        thread_id: "t-live".to_owned(),
-                    },
-                )
-                .await
-                .expect("seed live subject");
+                if mutation != FinalMutation::EdgeOnlyRemovalUnchangedVisibility {
+                    // Seed live subject evidence for `t-live`.
+                    let _ = neighbours::neighbours(
+                        &companion,
+                        NeighboursInput {
+                            environment_id: ENVIRONMENT.to_owned(),
+                            thread_id: "t-live".to_owned(),
+                        },
+                    )
+                    .await
+                    .expect("seed live subject");
+                }
 
-                // Also seed a local-env saved-only candidate (`t-saved-only`) absent from listing.
-                drives.set_about_node(
-                    target(),
-                    Ok(AboutDriveReply {
-                        candidates: vec![saved_cand(
+                // Seed the saved candidate(s): for edge-only removal, qualify
+                // solely by one incoming `okf:links_to` edge; for the other
+                // cases, seed a local-env saved-only candidate absent from listing.
+                let initial_candidate =
+                    if mutation == FinalMutation::EdgeOnlyRemovalUnchangedVisibility {
+                        saved_cand(
+                            "saved-edge-cand",
+                            "d1",
+                            "env-remote",
+                            "p1",
+                            "t-edge-only",
+                            "Saved edge-only row",
+                            Some(1),
+                            AboutDriveRelation::LinksHere,
+                        )
+                    } else {
+                        saved_cand(
                             "saved-local-cand",
                             "d1",
                             ENVIRONMENT,
@@ -3958,26 +4039,28 @@ mod tests {
                             "Saved local row",
                             Some(1),
                             AboutDriveRelation::About,
-                        )],
+                        )
+                    };
+                drives.set_about_node(
+                    target(),
+                    Ok(AboutDriveReply {
+                        candidates: vec![initial_candidate],
                         target_saved: None,
                         stamp: "stamp-final-barrier".to_owned(),
                         partial: false,
+                        source_freshness: None,
                     }),
                 );
 
-                // Synchronize recipients right before the FINAL `Switch::on()` read.
-                let hook_gate = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
-                let hook_gate_release = Arc::clone(&hook_gate);
-                struct ReleaseHookGate(Arc<(Mutex<usize>, std::sync::Condvar)>);
-                impl Drop for ReleaseHookGate {
-                    fn drop(&mut self) {
-                        let (m, cv) = &*self.0;
-                        *lock(m) = usize::MAX;
-                        cv.notify_all();
-                    }
-                }
-                let _release_hook = ReleaseHookGate(hook_gate_release);
-                let second_recipient_arrived = Arc::new(tokio::sync::Notify::new());
+                // Synchronize recipients right before the FINAL `Switch::on()` read,
+                // explicitly distinguishing leader (`is_waiter == false`) from
+                // joined waiter (`is_waiter == true`).
+                let hook_gate = Arc::new((
+                    Mutex::new(HookBarrierState::default()),
+                    std::sync::Condvar::new(),
+                ));
+                let _release_hook = ReleaseHookState(Arc::clone(&hook_gate));
+                let waiter_parked_notify = Arc::new(tokio::sync::Notify::new());
 
                 match mode {
                     RecipientMode::BothPausedTogether => {
@@ -3985,20 +4068,24 @@ mod tests {
                         let gate = Arc::clone(&hook_gate);
                         companion
                             .about_node()
-                            .set_before_final_switch_hook(Some(Arc::new(move || {
+                            .set_before_final_switch_hook(Some(Arc::new(move |is_waiter| {
                                 tokio::task::block_in_place(|| {
                                     let (m, cv) = &*gate;
-                                    let mut count = lock(m);
-                                    *count = count.saturating_add(1);
-                                    if *count >= 2 {
-                                        // Both leader and waiter finished drive stamp check!
+                                    let mut st = lock(m);
+                                    if is_waiter {
+                                        st.seen_waiter = true;
+                                    } else {
+                                        st.seen_leader = true;
+                                    }
+                                    if st.seen_leader && st.seen_waiter {
+                                        // Both leader and joined waiter finished drive stamp check!
                                         // Arm barrier right before BOTH enter final Switch::on().
                                         sw.armed.store(true, Ordering::SeqCst);
                                         cv.notify_all();
                                     } else {
-                                        while *count < 2 {
-                                            count = cv
-                                                .wait(count)
+                                        while !(st.seen_leader && st.seen_waiter) {
+                                            st = cv
+                                                .wait(st)
                                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                                         }
                                     }
@@ -4008,25 +4095,29 @@ mod tests {
                     RecipientMode::WaiterPausedIndependently => {
                         let sw = Arc::clone(&switch);
                         let gate = Arc::clone(&hook_gate);
-                        let arrived_notify = Arc::clone(&second_recipient_arrived);
+                        let arrived_notify = Arc::clone(&waiter_parked_notify);
                         companion
                             .about_node()
-                            .set_before_final_switch_hook(Some(Arc::new(move || {
+                            .set_before_final_switch_hook(Some(Arc::new(move |is_waiter| {
+                                if !is_waiter {
+                                    // Explicitly identify leader: completes cleanly before mutation.
+                                    let (m, _) = &*gate;
+                                    lock(m).seen_leader = true;
+                                    return;
+                                }
+                                // Explicitly identify joined waiter: park until leader has
+                                // returned `Ok`, then arm barrier for the waiter's OWN final read.
                                 tokio::task::block_in_place(|| {
                                     let (m, cv) = &*gate;
-                                    let mut count = lock(m);
-                                    *count = count.saturating_add(1);
-                                    if *count == 1 {
-                                        // First recipient completes cleanly before mutation.
-                                    } else {
-                                        // Second recipient waits until test says leader is done,
-                                        // then arms barrier for its own independent final read.
-                                        arrived_notify.notify_waiters();
-                                        while *count < 100 {
-                                            count = cv
-                                                .wait(count)
-                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                        }
+                                    let mut st = lock(m);
+                                    st.seen_waiter = true;
+                                    arrived_notify.notify_waiters();
+                                    while !st.release_waiter {
+                                        st = cv
+                                            .wait(st)
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    }
+                                    if !st.aborted {
                                         sw.armed.store(true, Ordering::SeqCst);
                                     }
                                 });
@@ -4040,12 +4131,12 @@ mod tests {
 
                 let mut switch_entered_wait = Box::pin(switch_entered.notified());
                 switch_entered_wait.as_mut().enable();
-                let mut second_wait = Box::pin(second_recipient_arrived.notified());
-                second_wait.as_mut().enable();
+                let mut waiter_parked_wait = Box::pin(waiter_parked_notify.notified());
+                waiter_parked_wait.as_mut().enable();
 
                 let c1 = Arc::clone(&companion);
                 let c2 = Arc::clone(&companion);
-                let mut leader = tokio::spawn(async move { about_node(&c1, valid_input()).await });
+                let leader = tokio::spawn(async move { about_node(&c1, valid_input()).await });
                 tokio::time::timeout(Duration::from_secs(2), scan_wait)
                     .await
                     .unwrap_or_else(|_| panic!("scan entered ({mode:?}, {mutation:?})"));
@@ -4054,7 +4145,7 @@ mod tests {
                     .about_node()
                     .in_flight_waiters_rx()
                     .expect("in-flight active");
-                let mut waiter = tokio::spawn(async move { about_node(&c2, valid_input()).await });
+                let waiter = tokio::spawn(async move { about_node(&c2, valid_input()).await });
                 tokio::time::timeout(Duration::from_secs(2), async {
                     waiters_rx
                         .wait_for(|&n| n >= 1)
@@ -4071,7 +4162,7 @@ mod tests {
                         tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
                         tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>,
                     ),
-                    One(tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>),
+                    JoinedWaiter(tokio::task::JoinHandle<Result<AboutNodeVm, Fault>>),
                 }
 
                 let pending = match mode {
@@ -4100,44 +4191,48 @@ mod tests {
                         PendingRecipients::Both(leader, waiter)
                     }
                     RecipientMode::WaiterPausedIndependently => {
-                        // Wait for the second recipient to park at `before_final_switch_hook`
-                        // AND wait for the first recipient to complete `Ok` cleanly before
-                        // releasing the second recipient into its own final `Switch::on()` read.
-                        tokio::time::timeout(Duration::from_secs(2), second_wait)
+                        // Wait for the explicitly identified joined waiter to park at
+                        // `before_final_switch_hook` AND await the leader directly
+                        // (no `select!`) to prove the leader completed cleanly while
+                        // the joined waiter itself holds the independent final barrier.
+                        tokio::time::timeout(Duration::from_secs(2), waiter_parked_wait)
                             .await
                             .unwrap_or_else(|_| {
-                                panic!("second recipient reached hook ({mode:?}, {mutation:?})")
+                                panic!("joined waiter reached hook ({mode:?}, {mutation:?})")
                             });
-                        let (first_res, second_handle) =
-                            tokio::time::timeout(Duration::from_secs(2), async {
-                                tokio::select! {
-                                    res = &mut leader => (res.expect("leader join"), waiter),
-                                    res = &mut waiter => (res.expect("waiter join"), leader),
-                                }
-                            })
-                            .await
-                            .unwrap_or_else(|_| {
-                                panic!("first recipient completed ({mode:?}, {mutation:?})")
-                            });
-                        assert!(
-                            first_res.is_ok(),
-                            "first recipient should complete cleanly before mutation ({mutation:?}): {first_res:?}"
-                        );
+                        let leader_res = soon(leader).await.expect("leader join");
+                        let leader_vm = leader_res.unwrap_or_else(|err| {
+                            panic!(
+                                "leader must complete cleanly before mutation ({mutation:?}): {err:?}"
+                            )
+                        });
+                        if mutation == FinalMutation::EdgeOnlyRemovalUnchangedVisibility {
+                            assert_eq!(leader_vm.rows.len(), 1);
+                            assert_eq!(leader_vm.rows[0].thread_id, "t-edge-only");
+                            assert_eq!(leader_vm.rows[0].relation, AboutRelation::LinksHere);
+                        }
 
-                        // Release the second recipient to enter its OWN final Switch::on() read.
+                        // Release the explicitly identified joined waiter into its OWN
+                        // final `Switch::on()` read.
                         {
                             let (m, cv) = &*hook_gate;
-                            *lock(m) = 100;
+                            lock(m).release_waiter = true;
                             cv.notify_all();
                         }
                         tokio::time::timeout(Duration::from_secs(2), switch_entered_wait)
                             .await
                             .unwrap_or_else(|_| {
-                                panic!("independent final switch entered ({mode:?}, {mutation:?})")
+                                panic!(
+                                    "joined waiter independent final switch entered ({mode:?}, {mutation:?})"
+                                )
                             });
-                        PendingRecipients::One(second_handle)
+                        PendingRecipients::JoinedWaiter(waiter)
                     }
                 };
+
+                let binding_rev_before = drives.binding_revision();
+                let drives_rev_before = companion.notices().drives_revision();
+                let shelf_rev_before = companion.notices().revision();
 
                 // Mutate while paused specifically inside the FINAL Switch::on() read!
                 match mutation {
@@ -4205,6 +4300,26 @@ mod tests {
                             .fence_and_clear(CompanionReason::NotConnected);
                         companion.bump_connection_generation();
                     }
+                    FinalMutation::EdgeOnlyRemovalUnchangedVisibility => {
+                        // Simulate edge-only removal: replica rows/outbox advance
+                        // (changing the drive stamp) while visibility revision,
+                        // `binding_revision`, shelf, project, listing, and
+                        // connection all stay completely unchanged.
+                        drives.set_neighbours_stamp("stamp-after-edge-removed");
+                        drives.set_about_node(
+                            target(),
+                            Ok(AboutDriveReply {
+                                candidates: Vec::new(),
+                                target_saved: None,
+                                stamp: "stamp-after-edge-removed".to_owned(),
+                                partial: false,
+                                source_freshness: None,
+                            }),
+                        );
+                        assert_eq!(drives.binding_revision(), binding_rev_before);
+                        assert_eq!(companion.notices().drives_revision(), drives_rev_before);
+                        assert_eq!(companion.notices().revision(), shelf_rev_before);
+                    }
                 }
 
                 // Release the final settings read barrier (device switch stays ON!).
@@ -4234,13 +4349,25 @@ mod tests {
                             "waiter must reject stale VM ({mode:?}, {mutation:?})"
                         );
                     }
-                    PendingRecipients::One(paused_handle) => {
-                        let paused_res = soon(paused_handle).await.expect("paused recipient join");
+                    PendingRecipients::JoinedWaiter(paused_waiter) => {
+                        let paused_res = soon(paused_waiter).await.expect("joined waiter join");
                         assert_eq!(
                             paused_res, expected_err,
-                            "independently paused recipient must reject stale VM ({mutation:?})"
+                            "independently paused joined waiter must reject stale VM ({mutation:?})"
                         );
                     }
+                }
+
+                if mutation == FinalMutation::EdgeOnlyRemovalUnchangedVisibility {
+                    companion.about_node().set_before_final_switch_hook(None);
+                    clock.advance(COOLDOWN_MS + 1);
+                    let fresh = about_node(&companion, valid_input())
+                        .await
+                        .expect("fresh read after edge removal");
+                    assert!(
+                        fresh.rows.is_empty(),
+                        "fresh read after edge-only removal must be empty ({mode:?}): {fresh:?}"
+                    );
                 }
             }
         }
@@ -4350,6 +4477,7 @@ mod tests {
                 target_saved: None,
                 stamp: "stamp-flood".to_owned(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let clock = Arc::new(FakeClock::at(100_000));

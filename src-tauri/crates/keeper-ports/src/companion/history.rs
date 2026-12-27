@@ -3,6 +3,7 @@
 //! an async caller runs them off the runtime's workers.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::AboutSubjectLink;
 
@@ -414,15 +415,42 @@ impl std::fmt::Debug for AboutSavedSelf {
     }
 }
 
+/// Opaque, strictly synchronous, in-memory freshness token captured alongside
+/// a verified [`AboutDriveReply`] stamp (Story 3.4).
+///
+/// Implementations MUST perform zero disk I/O, zero SQLite I/O, and zero
+/// blocking waits so the companion module can re-verify source identity and
+/// replica revisions synchronously after its final awaited settings read
+/// (outside listing and leaf locks).
+pub trait AboutSourceFreshness: Send + Sync {
+    /// Returns `true` only if the captured source identity and replica
+    /// `rows`/`outbox` revisions still match their verified values.
+    fn is_still_fresh(&self) -> bool;
+}
+
 /// Strictly read-only reply from [`Drives::about_node`] (Story 3.4).
 /// Redacted in [`std::fmt::Debug`].
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct AboutDriveReply {
     pub candidates: Vec<AboutDriveCandidate>,
     pub target_saved: Option<AboutSavedSelf>,
     pub stamp: String,
     pub partial: bool,
+    /// Optional opaque synchronous in-memory freshness token verified right
+    /// before publication after all `.await` points complete.
+    pub source_freshness: Option<Arc<dyn AboutSourceFreshness>>,
 }
+
+impl PartialEq for AboutDriveReply {
+    fn eq(&self, other: &Self) -> bool {
+        self.candidates == other.candidates
+            && self.target_saved == other.target_saved
+            && self.stamp == other.stamp
+            && self.partial == other.partial
+    }
+}
+
+impl Eq for AboutDriveReply {}
 
 impl std::fmt::Debug for AboutDriveReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

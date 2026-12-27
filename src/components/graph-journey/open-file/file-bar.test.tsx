@@ -194,7 +194,7 @@ describe("the bar under a pen", () => {
   });
 });
 
-describe("frame-supplied Ask control (story 3.4, A3-REQ-05)", () => {
+describe("frame-supplied Ask control (story 3.4)", () => {
   it("fits Ask about this file through measurement and More overflow, forwarding keyboard origin without wiring FileBar isPress", () => {
     const onAsk = vi.fn();
     const store = createFrameStore({ requestRoom: vi.fn(), openFile: vi.fn(), ask: vi.fn() });

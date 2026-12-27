@@ -30,9 +30,9 @@ use keeper_hq_client::Hq;
 use keeper_link_api::{Link, Resource};
 use keeper_ports::companion::{
     is_forbidden_subject_escape, AboutDriveCandidate, AboutDriveError, AboutDriveRelation,
-    AboutDriveReply, AboutDriveTarget, AboutSavedSelf, AboutSubjectLink, BoxFuture, Clock,
-    CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives, History,
-    NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
+    AboutDriveReply, AboutDriveTarget, AboutSavedSelf, AboutSourceFreshness, AboutSubjectLink,
+    BoxFuture, Clock, CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives,
+    History, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
     NeighbourNoteTarget, Redacted, Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode,
     ResolvedNeighbourSubject, SecretError, Secrets, SessionFile, StoreError, Switch, Written,
     ABOUT_SUBJECT_MAX_BYTES,
@@ -390,7 +390,7 @@ impl CompanionHost {
                     }
                     ScanOutcome::Done(Some(fp)) => fp,
                     ScanOutcome::Done(None) => {
-                        if self.drives.binding_gen.load(Ordering::SeqCst) != binding_gen {
+                        if self.drives.live.binding_gen.load(Ordering::SeqCst) != binding_gen {
                             break;
                         }
                         continue;
@@ -1019,18 +1019,153 @@ struct MountObservationState {
     pending_foreground_change: bool,
 }
 
+/// Shared in-memory live binding/mount state of [`HqDrives`], held behind an
+/// `Arc` so [`HqAboutSourceFreshness`] can hold a non-owning `Weak` handle and
+/// synchronously re-verify source identity and replica `rows`/`outbox` with
+/// zero disk or SQLite I/O.
+#[derive(Default)]
+struct HqDrivesLive {
+    shell: RwLock<Option<Arc<dyn Shell>>>,
+    binding_gen: AtomicU64,
+    mount_obs: std::sync::Mutex<MountObservationState>,
+    #[cfg(test)]
+    extra_hqs: RwLock<Vec<Arc<Hq>>>,
+}
+
+impl HqDrivesLive {
+    fn shell_state(&self) -> (u64, Option<BoundHq>) {
+        let guard = self.shell.read().unwrap_or_else(PoisonError::into_inner);
+        let binding_gen = self.binding_gen.load(Ordering::SeqCst);
+        let shell = guard.clone();
+        drop(guard);
+        let bound = shell.and_then(|shell| {
+            let hq = shell.hq()?;
+            Some((shell, hq))
+        });
+        (binding_gen, bound)
+    }
+}
+
+/// Strictly synchronous, non-blocking, in-memory source freshness token
+/// attached to [`HqDrives::about_node`] replies (Story 3.4). Performs zero
+/// disk I/O and zero SQLite queries; safe to evaluate outside listing and leaf
+/// locks after all `.await` points complete.
+struct HqAboutSourceFreshness {
+    live: Weak<HqDrivesLive>,
+    binding_gen: u64,
+    hq: Weak<Hq>,
+    keyed_gen: u64,
+    bindings_rev: u64,
+    mount_change_seq: u64,
+    server: String,
+    target_hq: Weak<Hq>,
+    target_server: String,
+    domain: String,
+    actor: String,
+    client: String,
+    replica: Weak<dyn Replica>,
+    rows: u64,
+    outbox: usize,
+}
+
+impl AboutSourceFreshness for HqAboutSourceFreshness {
+    fn is_still_fresh(&self) -> bool {
+        let Some(live) = self.live.upgrade() else {
+            return false;
+        };
+        if live.binding_gen.load(Ordering::SeqCst) != self.binding_gen
+            || keeper_keyed::generation() != self.keyed_gen
+            || keeper_files::read_only::bindings_revision() != self.bindings_rev
+        {
+            return false;
+        }
+        let mount_seq = live
+            .mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .change_seq;
+        if mount_seq != self.mount_change_seq {
+            return false;
+        }
+        let (Some(orig_hq), Some(orig_target_hq), Some(orig_replica)) = (
+            self.hq.upgrade(),
+            self.target_hq.upgrade(),
+            self.replica.upgrade(),
+        ) else {
+            return false;
+        };
+        let (cur_gen, Some((_shell, cur_hq))) = live.shell_state() else {
+            return false;
+        };
+        if cur_gen != self.binding_gen || !Arc::ptr_eq(&cur_hq, &orig_hq) {
+            return false;
+        }
+        let cur_server = cur_hq.status().borrow().server.clone().unwrap_or_default();
+        if cur_server != self.server {
+            return false;
+        }
+
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut hqs: Vec<(Arc<Hq>, String)> = vec![(cur_hq, cur_server)];
+        #[cfg(test)]
+        {
+            let extras = live
+                .extra_hqs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            for extra in extras {
+                let extra_srv = extra.status().borrow().server.clone().unwrap_or_default();
+                hqs.push((extra, extra_srv));
+            }
+        }
+
+        let mut matched: Option<(Arc<Hq>, String, Source)> = None;
+        for (hq_ref, hq_srv) in hqs {
+            for source in hq_ref.sources() {
+                if source.database == self.domain {
+                    if matched.is_some() {
+                        return false;
+                    }
+                    matched = Some((Arc::clone(&hq_ref), hq_srv.clone(), source));
+                }
+            }
+        }
+        let Some((matched_hq, matched_srv, matched_source)) = matched else {
+            return false;
+        };
+        if !Arc::ptr_eq(&matched_hq, &orig_target_hq)
+            || matched_srv != self.target_server
+            || matched_source.actor != self.actor
+            || matched_source.client != self.client
+            || !Arc::ptr_eq(&matched_source.replica, &orig_replica)
+        {
+            return false;
+        }
+        let state = matched_source.replica.state();
+        if state.rows != self.rows || state.outbox != self.outbox {
+            return false;
+        }
+        live.binding_gen.load(Ordering::SeqCst) == self.binding_gen
+            && keeper_keyed::generation() == self.keyed_gen
+            && keeper_files::read_only::bindings_revision() == self.bindings_rev
+            && live
+                .mount_obs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .change_seq
+                == self.mount_change_seq
+    }
+}
+
 /// The drives of the `Hq` the core is bound to; none before the first
 /// binding.
 struct HqDrives {
-    shell: RwLock<Option<Arc<dyn Shell>>>,
-    binding_gen: AtomicU64,
+    live: Arc<HqDrivesLive>,
     last_keyed_gen: AtomicU64,
-    mount_obs: std::sync::Mutex<MountObservationState>,
     /// Strict leaf lock guarding the single bounded lazy `t3_about` map and
     /// per-source rebuild cooldown; never held across replica or disk I/O.
     about_map: std::sync::Mutex<AboutMapCache>,
-    #[cfg(test)]
-    extra_hqs: RwLock<Vec<Arc<Hq>>>,
     #[cfg(test)]
     after_marker_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
     #[cfg(test)]
@@ -1050,13 +1185,9 @@ struct HqDrives {
 impl Default for HqDrives {
     fn default() -> Self {
         Self {
-            shell: RwLock::new(None),
-            binding_gen: AtomicU64::new(0),
+            live: Arc::new(HqDrivesLive::default()),
             last_keyed_gen: AtomicU64::new(keeper_keyed::generation()),
-            mount_obs: std::sync::Mutex::new(MountObservationState::default()),
             about_map: std::sync::Mutex::new(AboutMapCache::default()),
-            #[cfg(test)]
-            extra_hqs: RwLock::new(Vec::new()),
             #[cfg(test)]
             after_marker_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1077,9 +1208,13 @@ impl Default for HqDrives {
 
 impl HqDrives {
     fn set_shell(&self, shell: Arc<dyn Shell>) {
-        let mut guard = self.shell.write().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self
+            .live
+            .shell
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         *guard = Some(shell);
-        self.binding_gen.fetch_add(1, Ordering::SeqCst);
+        self.live.binding_gen.fetch_add(1, Ordering::SeqCst);
         drop(guard);
         self.clear_about_map_all();
     }
@@ -1087,10 +1222,11 @@ impl HqDrives {
     #[cfg(test)]
     fn set_extra_hqs(&self, extra: Vec<Arc<Hq>>) {
         *self
+            .live
             .extra_hqs
             .write()
             .unwrap_or_else(PoisonError::into_inner) = extra;
-        self.binding_gen.fetch_add(1, Ordering::SeqCst);
+        self.live.binding_gen.fetch_add(1, Ordering::SeqCst);
         self.clear_about_map_all();
     }
 
@@ -1232,7 +1368,8 @@ impl HqDrives {
     }
 
     fn current_watcher_commit_seq(&self) -> u64 {
-        self.mount_obs
+        self.live
+            .mount_obs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .watcher_commit_seq
@@ -1241,6 +1378,7 @@ impl HqDrives {
     #[cfg(test)]
     fn mount_observation_snapshot(&self) -> (Option<[u8; 32]>, u64, bool) {
         let state = self
+            .live
             .mount_obs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -1284,11 +1422,12 @@ impl HqDrives {
             return None;
         }
         let mut state = self
+            .live
             .mount_obs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if cancelled.load(Ordering::Acquire)
-            || self.binding_gen.load(Ordering::SeqCst) != expected_gen
+            || self.live.binding_gen.load(Ordering::SeqCst) != expected_gen
             || state.watcher_commit_seq != watcher_seq_before
         {
             return None;
@@ -1348,10 +1487,11 @@ impl HqDrives {
             return None;
         }
         let mut state = self
+            .live
             .mount_obs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.binding_gen.load(Ordering::SeqCst) != expected_gen {
+        if self.live.binding_gen.load(Ordering::SeqCst) != expected_gen {
             return None;
         }
         let same_scope = state.binding_gen == expected_gen
@@ -1394,7 +1534,8 @@ impl HqDrives {
     }
 
     fn has_shell(&self) -> bool {
-        self.shell
+        self.live
+            .shell
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some()
@@ -1409,15 +1550,7 @@ impl HqDrives {
     }
 
     fn shell_state(&self) -> (u64, Option<BoundHq>) {
-        let guard = self.shell.read().unwrap_or_else(PoisonError::into_inner);
-        let binding_gen = self.binding_gen.load(Ordering::SeqCst);
-        let shell = guard.clone();
-        drop(guard);
-        let bound = shell.and_then(|shell| {
-            let hq = shell.hq()?;
-            Some((shell, hq))
-        });
-        (binding_gen, bound)
+        self.live.shell_state()
     }
 
     fn bound(&self) -> Option<BoundHq> {
@@ -1475,6 +1608,7 @@ impl HqDrives {
         #[cfg(test)]
         {
             let extras = self
+                .live
                 .extra_hqs
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1505,7 +1639,7 @@ impl HqDrives {
                 return None;
             }
             if cancelled.load(Ordering::Acquire)
-                || self.binding_gen.load(Ordering::SeqCst) != gen_before
+                || self.live.binding_gen.load(Ordering::SeqCst) != gen_before
                 || keeper_files::read_only::bindings_revision() != files_rev_before
             {
                 return None;
@@ -1619,6 +1753,8 @@ impl HqDrives {
                 hq: hq_ref,
                 server: hq_srv,
                 source,
+                rows: state.rows,
+                outbox: state.outbox,
                 drives_state,
             });
         }
@@ -1669,6 +1805,7 @@ impl HqDrives {
         #[cfg(test)]
         {
             let extras = self
+                .live
                 .extra_hqs
                 .read()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1832,7 +1969,7 @@ impl HqDrives {
         let state_after = source.replica.state();
         if state_after.rows != state_before.rows
             || state_after.outbox != state_before.outbox
-            || self.binding_gen.load(Ordering::SeqCst) != snap.binding_gen
+            || self.live.binding_gen.load(Ordering::SeqCst) != snap.binding_gen
             || keeper_keyed::generation() != snap.keyed_gen
             || keeper_files::read_only::bindings_revision() != snap.bindings_rev
         {
@@ -2116,7 +2253,11 @@ impl Drives for HqDrives {
         let Some(drive) = FilesRef::parse(id) else {
             return false;
         };
-        let bound = self.shell.read().unwrap_or_else(PoisonError::into_inner);
+        let bound = self
+            .live
+            .shell
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let Some(shell) = bound.as_ref().filter(|shell| shell.hq_ready()) else {
             return true;
         };
@@ -2302,7 +2443,8 @@ impl Drives for HqDrives {
     /// Cheap, non-blocking monotonic revision of this device's drive bindings
     /// and keyed lock generation.
     fn binding_revision(&self) -> u64 {
-        self.binding_gen
+        self.live
+            .binding_gen
             .load(Ordering::SeqCst)
             .wrapping_add(keeper_files::read_only::bindings_revision())
             .wrapping_add(keeper_keyed::generation())
@@ -2375,6 +2517,9 @@ impl Drives for HqDrives {
 
         let source = domain_snap.source.clone();
         let target_hq = Arc::clone(&domain_snap.hq);
+        let target_server = domain_snap.server.clone();
+        let start_rows = domain_snap.rows;
+        let start_outbox = domain_snap.outbox;
         let manifest = ManifestView::new(source.clone()).without_logs();
         let labelled = manifest
             .labelled_entries()
@@ -2502,11 +2647,55 @@ impl Drives for HqDrives {
             return Err(AboutDriveError::Cancelled);
         }
 
+        let after_matching: Vec<&DomainSnapshot> = snap_after
+            .domains
+            .iter()
+            .filter(|d| d.source.database == target.domain)
+            .collect();
+        if after_matching.len() != 1 {
+            self.discard_about_map_entry();
+            return Err(AboutDriveError::Stale);
+        }
+        let after_domain = after_matching[0];
+        if !Arc::ptr_eq(&after_domain.hq, &target_hq)
+            || after_domain.server != target_server
+            || after_domain.source.actor != source.actor
+            || after_domain.source.client != source.client
+            || !Arc::ptr_eq(&after_domain.source.replica, &source.replica)
+            || after_domain.rows != start_rows
+            || after_domain.outbox != start_outbox
+        {
+            self.discard_about_map_entry();
+            return Err(AboutDriveError::Stale);
+        }
+        let freshness = Arc::new(HqAboutSourceFreshness {
+            live: Arc::downgrade(&self.live),
+            binding_gen: snap_after.binding_gen,
+            hq: Arc::downgrade(&snap_after.hq),
+            keyed_gen: snap_after.keyed_gen,
+            bindings_rev: snap_after.bindings_rev,
+            mount_change_seq: snap_after.mount_change_seq,
+            server: snap_after.server.clone(),
+            target_hq: Arc::downgrade(&target_hq),
+            target_server,
+            domain: source.database.clone(),
+            actor: source.actor.clone(),
+            client: source.client.clone(),
+            replica: Arc::downgrade(&source.replica),
+            rows: start_rows,
+            outbox: start_outbox,
+        });
+        if !freshness.is_still_fresh() {
+            self.discard_about_map_entry();
+            return Err(AboutDriveError::Stale);
+        }
+
         Ok(AboutDriveReply {
             candidates,
             target_saved: verified_target.target_saved,
             stamp: snap_after.stamp,
             partial,
+            source_freshness: Some(freshness),
         })
     }
 }
@@ -3039,7 +3228,8 @@ fn compute_visibility_fingerprint(
     source_cache: &mut HashMap<SourceVisibilityKey, CachedSourceSig>,
     cancelled: &AtomicBool,
 ) -> Option<VisibilityFingerprint> {
-    if cancelled.load(Ordering::Acquire) || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+    if cancelled.load(Ordering::Acquire)
+        || drives.live.binding_gen.load(Ordering::SeqCst) != binding_gen
     {
         return None;
     }
@@ -3069,7 +3259,7 @@ fn compute_visibility_fingerprint(
     let mut seen_keys = HashSet::with_capacity(sources.len());
     for source in sources {
         if cancelled.load(Ordering::Acquire)
-            || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+            || drives.live.binding_gen.load(Ordering::SeqCst) != binding_gen
         {
             return None;
         }
@@ -3240,7 +3430,8 @@ fn compute_visibility_fingerprint(
         replica_hasher.update(b"H");
         replica_hasher.update(digest);
     }
-    if cancelled.load(Ordering::Acquire) || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+    if cancelled.load(Ordering::Acquire)
+        || drives.live.binding_gen.load(Ordering::SeqCst) != binding_gen
     {
         return None;
     }
@@ -3348,6 +3539,8 @@ struct DomainSnapshot {
     hq: Arc<Hq>,
     server: String,
     source: Source,
+    rows: u64,
+    outbox: usize,
     drives_state: DomainDrivesState,
 }
 

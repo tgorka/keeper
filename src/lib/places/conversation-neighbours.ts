@@ -667,6 +667,8 @@ interface OwnerRecord {
   env: number;
   epoch: number;
   freshness: RowFreshnessStamp;
+  /** True only after this mounted stone owner has received a verified matching enrichment. */
+  hasDeliveredEnrichment: boolean;
   setStoneState?: (next: StoneStateSnapshot | null) => void;
 }
 
@@ -794,6 +796,7 @@ function deliverToStone(runner: CoordinatorRunner, state: StoneStateSnapshot | n
     runner.enrichedRev === runner.fetchRev
       ? state.enriched
       : null;
+  stone.hasDeliveredEnrichment = verifiedEnriched !== null;
   if (verifiedEnriched === null) {
     clearPendingPulls();
   } else {
@@ -1046,12 +1049,21 @@ function createManagedRunner(owner: OwnerRecord): {
                   : NEIGHBOURS_SUSTAINED_RETRY_MS;
           if (isCurrent) {
             const stone = activeStoneOwnerFor(runner);
-            stone?.setStoneState?.({
-              of: runner.identity,
-              env: runner.env,
-              enriched: runner.enriched,
-              partial: true,
-            });
+            if (stone !== null) {
+              // Preserve previously rendered enrichment only for a steady same-owner stone;
+              // a newly adopted owner without a matching verified revision must never receive
+              // stale links or typed Ask targets on busy.
+              const keepEnriched = stone.hasDeliveredEnrichment ? runner.enriched : null;
+              if (keepEnriched === null) {
+                clearPendingPulls();
+              }
+              stone.setStoneState?.({
+                of: runner.identity,
+                env: runner.env,
+                enriched: keepEnriched,
+                partial: true,
+              });
+            }
             if (shouldRetry) {
               if (retryStep === 2 && superseded) runner.dirty = false;
               scheduleBusyRetry(nextStep, nextDelay);
@@ -1203,13 +1215,25 @@ function reconcileCoordinator(departingSurface?: ObserverSurface): void {
     const hasCurrentEnriched =
       currentRunner.enriched !== null && currentRunner.enrichedRev === currentRunner.fetchRev;
     const upToDate = !changed && !hasOutstandingRefresh(currentRunner);
-    if (owner.surface === "stone" && upToDate && (hasCurrentEnriched || currentRunner.partialNow)) {
-      deliverToStone(currentRunner, {
-        of: currentRunner.identity,
-        env: currentRunner.env,
-        enriched: hasCurrentEnriched ? currentRunner.enriched : null,
-        partial: currentRunner.partialNow,
-      });
+    if (owner.surface === "stone") {
+      if (upToDate && (hasCurrentEnriched || currentRunner.partialNow)) {
+        deliverToStone(currentRunner, {
+          of: currentRunner.identity,
+          env: currentRunner.env,
+          enriched: hasCurrentEnriched ? currentRunner.enriched : null,
+          partial: currentRunner.partialNow,
+        });
+      } else if (!owner.hasDeliveredEnrichment) {
+        clearPendingPulls();
+        if (currentRunner.partialNow) {
+          owner.setStoneState?.({
+            of: currentRunner.identity,
+            env: currentRunner.env,
+            enriched: null,
+            partial: true,
+          });
+        }
+      }
     }
     if (changed) {
       currentRunner.scheduleRefresh({ invalidateDisplayed: false });
@@ -1329,6 +1353,7 @@ function useObservedLocalConversation(
       env,
       epoch,
       freshness: latestFreshnessRef.current,
+      hasDeliveredEnrichment: false,
       ...(surface === "stone" ? { setStoneState: setState } : {}),
     });
     return () => {
@@ -1370,7 +1395,7 @@ export function useConversationNeighbours(
 }
 
 /**
- * Shared single-thread local observation for full-screen `CompanionView` (story 3.4, A3-REQ-06).
+ * Shared single-thread local observation for full-screen `CompanionView` (story 3.4).
  * Observes a proven current local conversation only (never draft routes, linked machines, stale
  * listings, or pending opens), registers NO pull requests, and shares one coordinator across
  * stone <-> full-screen presentation switches.

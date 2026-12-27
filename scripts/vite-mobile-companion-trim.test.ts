@@ -1,6 +1,6 @@
 /**
  * Reduced-artifact and shell-boundary assertions for mobile build-time exclusion of desktop-only
- * Story 3.4 companion / Ask modules (story 3.4, A3-REQ-05, A3-REQ-06).
+ * Story 3.4 companion / Ask modules (story 3.4).
  */
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";

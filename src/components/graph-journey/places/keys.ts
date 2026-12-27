@@ -126,7 +126,7 @@ function isAskAboutChord(event: AskAboutKeyPress, linux: boolean): boolean {
 }
 
 /**
- * Pure Linux `Alt+A` Ask-about-node predicate (story 3.4, A3-REQ-05).
+ * Pure Linux `Alt+A` Ask-about-node predicate (story 3.4).
  * Requires desktop Linux availability, plain Alt, literal `a`/`A` (no physical-key fallback),
  * no AltGraph/Shift/Ctrl/Meta, no repeat/IME/Process/Dead/keyCode 229, and non-editable focus.
  */

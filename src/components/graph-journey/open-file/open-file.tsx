@@ -199,30 +199,57 @@ function Frame(props: OpenFileProps) {
         : {}),
     });
   });
+  const modalWatch = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      modalWatch.current?.();
+      modalWatch.current = null;
+    },
+    [],
+  );
+  const attachModalWatch = useCallback(
+    (onModalFocus: ((open: boolean) => void) | undefined) => {
+      modalWatch.current?.();
+      modalWatch.current = null;
+      if (onModalFocus === undefined) return;
+      let notified = false;
+      const notifyOpen = () => {
+        if (notified) return;
+        notified = true;
+        onModalFocus(true);
+      };
+      if (store.said().leavePrompt === true || isLeaveDialogTarget(document.activeElement)) {
+        notifyOpen();
+      }
+      const offStore = store.subscribe(() => {
+        if (store.said().leavePrompt === true) notifyOpen();
+      });
+      const onFocusIn = (event: FocusEvent) => {
+        if (isLeaveDialogTarget(event.target)) notifyOpen();
+      };
+      document.addEventListener("focusin", onFocusIn, true);
+      modalWatch.current = () => {
+        offStore();
+        document.removeEventListener("focusin", onFocusIn, true);
+        if (notified) {
+          notified = false;
+          onModalFocus(false);
+        }
+      };
+    },
+    [store],
+  );
   const leave = useCallback(
     (go: () => void, not?: () => void, stays = false, options?: FileLeaveOptions) => {
       const codeOnly = options?.codeOnlyLog === true;
       const onModalFocus = options?.onModalFocus;
       const before = way.current;
       way.current = { go, stays, not, codeOnly, onModalFocus };
+      attachModalWatch(onModalFocus);
       if (before !== null) {
         before.not?.();
         return;
       }
-      let modalNotified = false;
-      const notifyModalOpen = () => {
-        if (modalNotified) return;
-        modalNotified = true;
-        (way.current?.onModalFocus ?? onModalFocus)?.(true);
-      };
-      if (store.said().leavePrompt === true) notifyModalOpen();
-      const offStore = store.subscribe(() => {
-        if (store.said().leavePrompt === true) notifyModalOpen();
-      });
-      const onFocusIn = (event: FocusEvent) => {
-        if (isLeaveDialogTarget(event.target)) notifyModalOpen();
-      };
-      document.addEventListener("focusin", onFocusIn, true);
       const late = setTimeout(() => setAsking(true), SHOW_ASKING_MS);
       store
         .mayLeave()
@@ -238,13 +265,12 @@ function Frame(props: OpenFileProps) {
           return false;
         })
         .then((may) => {
-          offStore();
-          document.removeEventListener("focusin", onFocusIn, true);
+          modalWatch.current?.();
+          modalWatch.current = null;
           clearTimeout(late);
           const taken = way.current;
           way.current = null;
           askingRef.current = false;
-          if (modalNotified) (taken?.onModalFocus ?? onModalFocus)?.(false);
           if (mounted.current) setAsking(false);
           if (!mounted.current || !may || taken === null) {
             taken?.not?.();
@@ -254,7 +280,7 @@ function Frame(props: OpenFileProps) {
           else pass(taken.go);
         });
     },
-    [store, pass],
+    [store, pass, attachModalWatch],
   );
   ask.current = (go) => leave(go, undefined, true);
   const back = useCallback(() => {

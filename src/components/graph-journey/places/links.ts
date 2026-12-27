@@ -16,6 +16,8 @@ import type { RiverTick } from "../use-river";
 /** A link's node, with this map's ids. */
 export interface Located {
   drive: DomainVm;
+  /** Local node ID in `drive` proven by `locateLink`. */
+  readonly nodeId?: string;
   /** As a pick travels by it. */
   hit: FinderHit;
   /** What the node's own stone counts; `null` for a file, which has none. */
@@ -86,6 +88,7 @@ export async function locateLink(
     const collection = own.kind === "Collection" ? null : (above[above.length - 1] ?? null);
     return {
       drive,
+      nodeId: own.id,
       hit: {
         node: { ...own, id: atlas.idOf(drive, own.id) },
         incoming: 0,
@@ -112,10 +115,23 @@ export async function locateLink(
 const SETTLE_MS = 1_500;
 
 export interface Links {
-  /** `undefined` until it was read once. */
+  /** Retained display state (`undefined` until it was read once). */
   get(link: string): LinkState | undefined;
+  /**
+   * Current live proof scoped to active `wanted` membership, the current `atlas` instance,
+   * missing-drives set, and graph `tick.seq` generation. Returns `undefined` for unpinned/unwanted
+   * history or entries from earlier atlases/generations.
+   */
+  proof(link: string): LinkState | undefined;
   /** Read it now, or as it was read last unless `options.fresh` is set. */
   read(link: string, options?: ReadLinkOptions): Promise<LinkState>;
+}
+
+interface KnownLink {
+  readonly state: LinkState;
+  readonly atlas: Atlas;
+  readonly seq: number;
+  readonly missing: string;
 }
 
 /** The state of every link of `wanted`, read in the background and again as the drives move. */
@@ -125,7 +141,7 @@ export function useLinks(
   wanted: readonly string[],
   tick: RiverTick,
 ): Links {
-  const [known, setKnown] = useState<ReadonlyMap<string, LinkState>>(new Map());
+  const [known, setKnown] = useState<ReadonlyMap<string, KnownLink>>(new Map());
   const [round, setRound] = useState(0);
   const latest = useRef(known);
   latest.current = known;
@@ -141,6 +157,7 @@ export function useLinks(
   }, [seq]);
 
   const key = [...new Set(wanted)].sort().join("\n");
+  const wantedSet = useMemo(() => new Set(key === "" ? [] : key.split("\n")), [key]);
   // A drive that has come says nothing of itself: what was away in it is looked for again.
   const missing = atlas?.missing.map((one) => one.domain).join() ?? "";
   /** What was asked for in this round: another list of links reads only what is new in it. */
@@ -148,9 +165,12 @@ export function useLinks(
   const asked = useMemo(() => new Set<string>(), [client, atlas, round, missing]);
   const current = useRef(asked);
   current.current = asked;
+  const seqRef = useRef(seq);
+  seqRef.current = seq;
   useEffect(() => {
     const unread = key.split("\n").filter((link) => link !== "" && !asked.has(link));
     if (atlas === null || unread.length === 0) return;
+    const readSeq = seqRef.current;
     for (const link of unread) asked.add(link);
     void Promise.all(
       unread.map(async (link) => [link, await locateLink(client, atlas, link)] as const),
@@ -161,30 +181,40 @@ export function useLinks(
         const next = new Map(held);
         // What could not be read now keeps what it said before, marked stale until a fresh read succeeds.
         for (const [link, state] of read) {
-          if (state !== "failed") {
-            next.set(link, state);
-          } else {
-            const prev = next.get(link);
-            if (prev === undefined) next.set(link, state);
-            else if (typeof prev !== "string") next.set(link, { ...prev, stale: true });
-          }
+          const prev = next.get(link);
+          const nextState =
+            state === "failed" && prev !== undefined && typeof prev.state !== "string"
+              ? { ...prev.state, stale: true }
+              : state;
+          next.set(link, { state: nextState, atlas, seq: readSeq, missing });
         }
         return next;
       });
     });
-  }, [client, atlas, key, asked]);
+  }, [client, atlas, key, asked, missing]);
 
-  return useMemo(
-    () => ({
-      get: (link) => known.get(link),
+  return useMemo(() => {
+    const isCurrent = (entry: KnownLink | undefined): entry is KnownLink =>
+      entry !== undefined &&
+      entry.atlas === atlas &&
+      entry.seq === seq &&
+      entry.missing === missing;
+    return {
+      get: (link) => known.get(link)?.state,
+      proof: (link) => {
+        if (atlas === null || !wantedSet.has(link)) return undefined;
+        const entry = known.get(link);
+        return isCurrent(entry) ? entry.state : undefined;
+      },
       read: async (link, options) => {
         if (options?.fresh !== true && options?.server === undefined) {
           const held = latest.current.get(link);
-          if (held !== undefined && typeof held !== "string" && held.stale !== true) return held;
+          if (isCurrent(held) && typeof held.state !== "string" && held.state.stale !== true) {
+            return held.state;
+          }
         }
         return atlas === null ? "away" : locateLink(client, atlas, link, options);
       },
-    }),
-    [known, client, atlas],
-  );
+    };
+  }, [known, client, atlas, wantedSet, seq, missing]);
 }

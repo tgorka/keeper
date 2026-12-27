@@ -1647,6 +1647,7 @@ export function bankEdges(
   links: readonly PlaceLink[],
   boxes: readonly Rect[],
   stoneBox: Rect,
+  placeStone?: string,
 ): DrawnEdge[] {
   const stone: Point = {
     x: stoneBox.left + stoneBox.width / 2,
@@ -1675,14 +1676,34 @@ export function bankEdges(
         ];
     // The arrow is at the end of the path.
     const [start, end] = link.inward ? [far, near] : [near, far];
+    const endId = placeStone === undefined ? undefined : `${placeStone}:link:${link.id}`;
     return {
       id: `place:${link.id}`,
       links: true,
       name: link.verb,
       path: (beside ? edgePath : uprightPath)(start, end),
       middle: edgeMiddle(start, end),
+      ...(endId === undefined
+        ? {}
+        : link.inward
+          ? { from: endId, to: placeStone }
+          : { from: placeStone, to: endId }),
     };
   });
+}
+
+/** Whether a captured `place:` edge still matches a live bank link (id, verb, direction, and endpoints). */
+export function hasPlaceEdge(
+  edge: Pick<DrawnEdge, "id" | "name" | "from" | "to">,
+  place: PlaceVm | null,
+  placeStone: string,
+): boolean {
+  const live = place?.face.links.find((link) => `place:${link.id}` === edge.id);
+  if (live === undefined || live.verb !== edge.name) return false;
+  const endId = `${placeStone}:link:${live.id}`;
+  return live.inward
+    ? edge.from === endId && edge.to === placeStone
+    : edge.from === placeStone && edge.to === endId;
 }
 
 export interface PlaceStoneKeyHost {

@@ -1,5 +1,5 @@
 /**
- * Shared single-flight runner and fixed-copy error handling for "Ask about this…" (story 3.4, A3-REQ-05).
+ * Shared single-flight runner and fixed-copy error handling for "Ask about this…" (story 3.4).
  *
  * Uses the shared single-flight token from `ask-gate.ts` so every entry point — including lazy
  * imports — enforces one attempt at a time. Logs allowlisted error codes/reasons only and surfaces

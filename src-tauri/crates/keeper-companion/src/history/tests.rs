@@ -50,6 +50,7 @@ const SECRETS: &[&str] = &[
 struct Drive {
     bench: Bench,
     root: TempDir,
+    drive_id: String,
 }
 
 fn reader(id: &str) -> Reader {
@@ -60,15 +61,19 @@ fn reader(id: &str) -> Reader {
     }
 }
 
-fn facts(root: &Path) -> DriveFacts {
+fn facts_for(root: &Path, domain: &str, drive_id: &str) -> DriveFacts {
     DriveFacts {
-        id: DRIVE.to_owned(),
-        domain: "work".to_owned(),
+        id: drive_id.to_owned(),
+        domain: domain.to_owned(),
         name: "files".to_owned(),
         root: Some(root.to_owned()),
         readers: Some(vec![reader("ana")]),
         sessions: Some(ZONE.to_owned()),
     }
+}
+
+fn facts(root: &Path) -> DriveFacts {
+    facts_for(root, "work", DRIVE)
 }
 
 fn project() -> ProjectRecord {
@@ -83,6 +88,11 @@ fn project() -> ProjectRecord {
 
 impl Drive {
     fn new() -> Self {
+        Self::on_domain("work")
+    }
+
+    fn on_domain(domain: &str) -> Self {
+        let drive_id = format!("files:https://hq.example/{domain}/files");
         let secrets = SECRETS.iter().map(|s| (*s).to_owned()).collect();
         let script = Script {
             projects: vec![project()],
@@ -92,9 +102,15 @@ impl Drive {
         bench.clock.set(BEGUN + 3_600_000);
         let root = tempfile::tempdir().expect("a drive");
         std::fs::create_dir(root.path().join(ZONE)).expect("the zone");
-        bench.drives.set(vec![facts(root.path())]);
-        bench.drives.keep(DRIVE, "60-sessions/active");
-        Self { bench, root }
+        bench
+            .drives
+            .set(vec![facts_for(root.path(), domain, &drive_id)]);
+        bench.drives.keep(&drive_id, "60-sessions/active");
+        Self {
+            bench,
+            root,
+            drive_id,
+        }
     }
 
     fn companion(&self) -> &Arc<Companion> {
@@ -109,7 +125,7 @@ impl Drive {
                 &Consent {
                     scope,
                     project_title: None,
-                    drive: DRIVE.to_owned(),
+                    drive: self.drive_id.clone(),
                     readers: vec!["ana".to_owned()],
                     since_ms,
                 },
@@ -2905,4 +2921,93 @@ async fn story_3_4_shaped_save_rejects_nonconforming_subject_vectors() {
         field(&saved_pos, "t3_about"),
         r#"["keeper://d/work/node/node-eof", "keeper://d/work/node/node-crlf", "keeper://d/work/node/node-arabic", "keeper://d/work/node/node-emoji-zwj", "keeper://d/work/node/node-emoji-vs16"]"#
     );
+
+    // Shared cross-language vector file (`subject_vectors.json`): every invalid
+    // vector (including `x\u{0600}\u{200D}y`, `x\u{06DD}\u{200D}y`, regional
+    // indicator `\u{1F1E6}\u{200D}`, `é\u{200D}`) produces ZERO `t3_about` even
+    // when `Message::about_subject` is pre-populated, and every valid vector
+    // (including `©\u{FE0F}`, `®\u{FE0F}`, `™\u{FE0E}`) emits its canonical URI.
+    let shared: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../keeper-ports/tests/subject_vectors.json"
+    ))
+    .expect("parse shared subject_vectors.json");
+    let shared_valid = shared["valid"].as_array().expect("valid array");
+    let shared_invalid = shared["invalid"].as_array().expect("invalid array");
+    assert!(!shared_valid.is_empty());
+    assert!(!shared_invalid.is_empty());
+
+    let shared_subj = AboutSubjectLink {
+        domain: "harbor".to_owned(),
+        node_id: "01JH0000000000000000000021".to_owned(),
+        uri: "keeper://d/harbor/node/01JH0000000000000000000021".to_owned(),
+    };
+    // Use a drive on domain `"harbor"` matching the vectors so invalid vectors
+    // are proven rejected by the subject/Unicode grammar (not domain filtering)
+    // and valid vectors emit `t3_about` verbatim.
+    let shared_neg_drive = Drive::on_domain("harbor");
+    shared_neg_drive.choose(ConsentScope::All, SINCE);
+    let t_shared_neg = thread("t-shared-neg");
+    shared_neg_drive.list(
+        shared_neg_drive.companion(),
+        std::slice::from_ref(&t_shared_neg),
+    );
+    let shared_neg_msgs: Vec<Message> = shared_invalid
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let text = entry["text"].as_str().expect("invalid text");
+            Message {
+                about_subject: Some(shared_subj.clone()),
+                ..message(&format!("m-sneg-{i}"), Role::Person, text)
+            }
+        })
+        .collect();
+    shared_neg_drive.say(&t_shared_neg.id, &shared_neg_msgs);
+    shared_neg_drive
+        .save(shared_neg_drive.companion(), &t_shared_neg.id)
+        .await
+        .expect("saved shared neg");
+    let shared_neg_files = shared_neg_drive.conversations();
+    assert_eq!(shared_neg_files.len(), 1);
+    let saved_shared_neg = shared_neg_drive.read(&shared_neg_files[0]);
+    assert!(
+        !saved_shared_neg.contains("t3_about:"),
+        "shared invalid subject vectors must NEVER produce t3_about:\n{saved_shared_neg}"
+    );
+
+    for (i, entry) in shared_valid.iter().enumerate() {
+        let name = entry["name"].as_str().expect("valid name");
+        let text = entry["text"].as_str().expect("valid text");
+        let domain = entry["domain"].as_str().expect("valid domain");
+        let node_id = entry["nodeId"].as_str().expect("valid nodeId");
+        let want_uri = keeper_link_api::node_link(domain, node_id);
+        let vec_drive = Drive::on_domain(domain);
+        vec_drive.choose(ConsentScope::All, SINCE);
+        let t_valid = thread(&format!("t-shared-pos-{i}"));
+        vec_drive.list(vec_drive.companion(), std::slice::from_ref(&t_valid));
+        let vec_subj = AboutSubjectLink {
+            domain: domain.to_owned(),
+            node_id: node_id.to_owned(),
+            uri: want_uri.clone(),
+        };
+        vec_drive.say(
+            &t_valid.id,
+            &[Message {
+                about_subject: Some(vec_subj),
+                ..message("m-spos-0", Role::Person, text)
+            }],
+        );
+        vec_drive
+            .save(vec_drive.companion(), &t_valid.id)
+            .await
+            .expect("saved shared pos");
+        let vec_files = vec_drive.conversations();
+        assert_eq!(vec_files.len(), 1, "vector {name:?}");
+        let saved_vec = vec_drive.read(&vec_files[0]);
+        assert_eq!(
+            field(&saved_vec, "t3_about"),
+            format!(r#"["{want_uri}"]"#),
+            "shared valid vector {name:?} must emit t3_about"
+        );
+    }
 }

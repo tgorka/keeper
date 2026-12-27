@@ -784,11 +784,10 @@ export function WaterInspector(props: WaterInspectorProps) {
         const result = await directOpenSaved?.(savedTarget, context);
         return result !== false;
       }
+      const activation = context?.activation;
+      if (activation === undefined) return false;
       const originTarget = inspectorLiveRef.current.target;
-      const actionId = context?.activation?.actionId ?? context?.actionId ?? nextAskActionId();
-      const originTicket = context?.activation?.visitTicket ?? askHost.live.current.ticket();
-      const originAuthorityGen =
-        context?.activation?.authorityGen ?? askHost.live.current.authorityGen();
+      const { actionId, visitTicket: originTicket, authorityGen: originAuthorityGen } = activation;
       const guard = attachAboutFocusGuard(context);
       const isCurrent = (): boolean => {
         if (
@@ -864,11 +863,10 @@ export function WaterInspector(props: WaterInspectorProps) {
   const beforeAboutLiveOpen = useCallback(
     async (context?: AboutOpenContext): Promise<boolean> => {
       if (askHost === undefined || aboutTarget === null) return true;
+      const activation = context?.activation;
+      if (activation === undefined) return false;
       const originTarget = aboutTarget;
-      const actionId = context?.activation?.actionId ?? context?.actionId ?? nextAskActionId();
-      const originTicket = context?.activation?.visitTicket ?? askHost.live.current.ticket();
-      const originAuthorityGen =
-        context?.activation?.authorityGen ?? askHost.live.current.authorityGen();
+      const { actionId, visitTicket: originTicket, authorityGen: originAuthorityGen } = activation;
       const guard = attachAboutFocusGuard(context);
       const isCurrent = (): boolean => {
         if (

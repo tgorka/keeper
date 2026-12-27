@@ -45,113 +45,42 @@ function utf8ByteLength(text: string): number {
   return UTF8_ENCODER.encode(text).length;
 }
 
-function isUnsafeScalar(code: number): boolean {
-  return (
-    code < 0x20 ||
-    (code >= 0x7f && code <= 0x9f) ||
-    (code >= 0xd800 && code <= 0xdfff) ||
-    code === 0x00ad ||
-    code === 0x034f ||
-    code === 0x061c ||
-    code === 0x115f ||
-    code === 0x1160 ||
-    code === 0x17b4 ||
-    code === 0x17b5 ||
-    (code >= 0x180b && code <= 0x180f) ||
-    code === 0x200b ||
-    code === 0x200e ||
-    code === 0x200f ||
-    (code >= 0x2028 && code <= 0x202e) ||
-    (code >= 0x2060 && code <= 0x206f) ||
-    code === 0x2800 ||
-    code === 0x3164 ||
-    (code >= 0xfe00 && code <= 0xfe0d) ||
-    code === 0xfeff ||
-    code === 0xffa0 ||
-    (code >= 0xfff0 && code <= 0xfffb) ||
-    (code >= 0x1bca0 && code <= 0x1bca3) ||
-    (code >= 0x1d173 && code <= 0x1d17a) ||
-    (code >= 0xe0000 && code <= 0xe0fff)
-  );
-}
+const UNCONDITIONAL_UNSAFE =
+  /^(?!\u200C|\u200D|\uFE0E|\uFE0F)(?:[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800]|\p{Cs})$/u;
 
-function isConditionalJoinerOrVs(code: number): boolean {
-  return code === 0x200c || code === 0x200d || code === 0xfe0e || code === 0xfe0f;
-}
+const CONDITIONAL_JOINER_OR_VS = /^(?:\u200C|\u200D|\uFE0E|\uFE0F)$/u;
 
-function isArabicScript(code: number): boolean {
-  if (code === 0x061c || code === 0xfeff) return false;
-  return (
-    (code >= 0x0600 && code <= 0x06ff) ||
-    (code >= 0x0750 && code <= 0x077f) ||
-    (code >= 0x0870 && code <= 0x08ff) ||
-    (code >= 0xfb50 && code <= 0xfdff) ||
-    (code >= 0xfe70 && code <= 0xfeff)
-  );
-}
-
-function isEmojiModifier(code: number): boolean {
-  return code >= 0x1f3fb && code <= 0x1f3ff;
-}
-
-function isExtendedPictographic(code: number): boolean {
-  return (
-    (code >= 0x2600 && code <= 0x27bf) ||
-    (code >= 0x1f000 && code <= 0x1faff) ||
-    (code >= 0x231a && code <= 0x231b) ||
-    (code >= 0x23e9 && code <= 0x23f3) ||
-    (code >= 0x23f8 && code <= 0x23fa) ||
-    (code >= 0x25aa && code <= 0x25ab) ||
-    code === 0x25b6 ||
-    code === 0x25c0 ||
-    (code >= 0x25fb && code <= 0x25fe) ||
-    (code >= 0x2934 && code <= 0x2935) ||
-    (code >= 0x2b05 && code <= 0x2b07) ||
-    (code >= 0x2b1b && code <= 0x2b1c) ||
-    code === 0x2b50 ||
-    code === 0x2b55 ||
-    code === 0x3030 ||
-    code === 0x303d ||
-    code === 0x3297 ||
-    code === 0x3299
-  );
-}
-
-function isAllowedJoinerOrVsPredecessor(code: number): boolean {
-  return (
-    code === 0xfe0f || isArabicScript(code) || isEmojiModifier(code) || isExtendedPictographic(code)
-  );
-}
+const ALLOWED_JOINER_PREDECESSOR =
+  /^(?:[\p{Extended_Pictographic}\p{Emoji_Modifier}]|\uFE0F|(?!\p{Cf})\p{Script=Arabic})$/u;
 
 function hasUnsafeControlOrInvisible(text: string, allowConditionalJoiners = true): boolean {
-  let prev: number | null = null;
+  let prev: string | null = null;
   for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
-    if (isUnsafeScalar(code)) return true;
-    if (isConditionalJoinerOrVs(code)) {
-      if (!allowConditionalJoiners || prev === null || !isAllowedJoinerOrVsPredecessor(prev)) {
+    if (UNCONDITIONAL_UNSAFE.test(ch)) return true;
+    if (CONDITIONAL_JOINER_OR_VS.test(ch)) {
+      if (!allowConditionalJoiners || prev === null || !ALLOWED_JOINER_PREDECESSOR.test(prev)) {
         return true;
       }
     }
-    prev = code;
+    prev = ch;
   }
   return false;
 }
 
 function sanitizeTitleScalars(text: string): string {
   let out = "";
-  let prev: number | null = null;
+  let prev: string | null = null;
   for (const ch of text) {
-    const code = ch.codePointAt(0) ?? 0;
     const unsafe =
-      isUnsafeScalar(code) ||
-      (isConditionalJoinerOrVs(code) && (prev === null || !isAllowedJoinerOrVsPredecessor(prev)));
+      UNCONDITIONAL_UNSAFE.test(ch) ||
+      (CONDITIONAL_JOINER_OR_VS.test(ch) &&
+        (prev === null || !ALLOWED_JOINER_PREDECESSOR.test(prev)));
     if (unsafe) {
       out += "\uFFFD";
-      prev = 0xfffd;
+      prev = "\uFFFD";
     } else {
       out += ch;
-      prev = code;
+      prev = ch;
     }
   }
   return out;

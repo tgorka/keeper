@@ -1,5 +1,5 @@
 /**
- * Lazy desktop Inspector section "Conversations about this" (story 3.4, A3-REQ-06):
+ * Lazy desktop Inspector section "Conversations about this" (story 3.4):
  * empty/partial/disconnected/off states, sorting & project-validated merging, fresh local & linked
  * enrichment without stale label copying, bidi isolation, synchronous masking on invalidation,
  * A->B->A race dropping, single 300 ms busy retry, 250 ms cooldown wait & press revalidation,
@@ -1827,6 +1827,249 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
       resolveSaved(true);
       await Promise.resolve();
     });
+    expect(savedBtn).not.toHaveAttribute("aria-disabled");
+  });
+
+  it("never unlocks a newer same-row activation when an older deferred opener settles across a graph refresh", async () => {
+    vi.useFakeTimers();
+    const liveAndSaved = aboutRow("t-local", {
+      title: "Live tide review",
+      relation: "about",
+      savedNodeId: "n-saved-chat",
+      live: { state: "working", needs: null, updatedAtMs: 5_000 },
+    });
+    aboutCall.mockResolvedValue(aboutVm([liveAndSaved]));
+
+    let nextActionId = 200;
+    const onBeginActivation = vi.fn(() => ({
+      actionId: ++nextActionId,
+      visitTicket: 9,
+      authorityGen: 4,
+    }));
+    const onBeforeOpen = vi.fn(async () => true);
+    const onRefuse = vi.fn();
+
+    const liveResolvers: Array<(opened: boolean) => void> = [];
+    const openAboutRow = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          liveResolvers.push(resolve);
+        }),
+    );
+
+    const savedResolvers: Array<(opened: boolean) => void> = [];
+    const onOpenSavedNode = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          savedResolvers.push(resolve);
+        }),
+    );
+
+    const { rerender } = render(
+      <NodeConversations
+        target={TARGET_A}
+        graphTick={1}
+        onBeginActivation={onBeginActivation}
+        onOpenSavedNode={onOpenSavedNode}
+        onRefuse={onRefuse}
+        onBeforeOpen={onBeforeOpen}
+        openAboutRow={openAboutRow}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+
+    // 1. Live row: start opener #1 (deferred).
+    const rowBtn1 = screen.getByRole("button", { name: /^Live tide review/ });
+    rowBtn1.focus();
+    fireEvent.click(rowBtn1, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(openAboutRow).toHaveBeenCalledTimes(1);
+    expect(liveResolvers).toHaveLength(1);
+    expect(rowBtn1).toHaveAttribute("aria-disabled", "true");
+    expect(rowBtn1).toHaveAttribute("aria-busy", "true");
+
+    // Refresh graph -> same row returns while opener #1 is STILL pending.
+    rerender(
+      <NodeConversations
+        target={TARGET_A}
+        graphTick={2}
+        onBeginActivation={onBeginActivation}
+        onOpenSavedNode={onOpenSavedNode}
+        onRefuse={onRefuse}
+        onBeforeOpen={onBeforeOpen}
+        openAboutRow={openAboutRow}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS + ABOUT_COOLDOWN_MS);
+    });
+
+    // Start opener #2 on the EXACT same row and destination (deferred).
+    const rowBtn2 = screen.getByRole("button", { name: /^Live tide review/ });
+    rowBtn2.focus();
+    fireEvent.click(rowBtn2, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(openAboutRow).toHaveBeenCalledTimes(2);
+    expect(liveResolvers).toHaveLength(2);
+    expect(rowBtn2).toHaveAttribute("aria-disabled", "true");
+    expect(rowBtn2).toHaveAttribute("aria-busy", "true");
+
+    // Settle the OLDER opener (#1) while opener #2 is still pending -> MUST NOT unlock!
+    await act(async () => {
+      liveResolvers[0]?.(false);
+      await Promise.resolve();
+    });
+    expect(rowBtn2).toHaveAttribute("aria-disabled", "true");
+    expect(rowBtn2).toHaveAttribute("aria-busy", "true");
+
+    // A third press while opener #2 is still pending MUST NOT start!
+    const beginCallsBeforeThird = onBeginActivation.mock.calls.length;
+    const aboutCallsBeforeThird = aboutCall.mock.calls.length;
+    const beforeOpenCallsBeforeThird = onBeforeOpen.mock.calls.length;
+    fireEvent.click(rowBtn2, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    expect(onBeginActivation).toHaveBeenCalledTimes(beginCallsBeforeThird);
+    expect(aboutCall).toHaveBeenCalledTimes(aboutCallsBeforeThird);
+    expect(onBeforeOpen).toHaveBeenCalledTimes(beforeOpenCallsBeforeThird);
+    expect(openAboutRow).toHaveBeenCalledTimes(2);
+
+    // Once opener #2 settles, busy clears cleanly and a fresh press can proceed!
+    await act(async () => {
+      liveResolvers[1]?.(true);
+      await Promise.resolve();
+    });
+    expect(rowBtn2).not.toHaveAttribute("aria-disabled");
+    expect(rowBtn2).not.toHaveAttribute("aria-busy");
+
+    // 2. Saved copy button: same cross-refresh late-cleanup protection for `onOpenSavedNode`.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    const savedBtn1 = screen.getByRole("button", { name: /Open saved copy/ });
+    savedBtn1.focus();
+    fireEvent.click(savedBtn1, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(onOpenSavedNode).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <NodeConversations
+        target={TARGET_A}
+        graphTick={3}
+        onBeginActivation={onBeginActivation}
+        onOpenSavedNode={onOpenSavedNode}
+        onRefuse={onRefuse}
+        onBeforeOpen={onBeforeOpen}
+        openAboutRow={openAboutRow}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS + ABOUT_COOLDOWN_MS);
+    });
+
+    const savedBtn2 = screen.getByRole("button", { name: /Open saved copy/ });
+    savedBtn2.focus();
+    fireEvent.click(savedBtn2, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(onOpenSavedNode).toHaveBeenCalledTimes(2);
+    expect(savedBtn2).toHaveAttribute("aria-disabled", "true");
+    expect(savedBtn2).toHaveAttribute("aria-busy", "true");
+
+    // Settle older saved opener #1 -> MUST NOT unlock saved opener #2!
+    await act(async () => {
+      savedResolvers[0]?.(false);
+      await Promise.resolve();
+    });
+    expect(savedBtn2).toHaveAttribute("aria-disabled", "true");
+    expect(savedBtn2).toHaveAttribute("aria-busy", "true");
+
+    const aboutCallsBeforeThirdSaved = aboutCall.mock.calls.length;
+    fireEvent.click(savedBtn2, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(aboutCallsBeforeThirdSaved);
+    expect(onOpenSavedNode).toHaveBeenCalledTimes(2);
+
+    // Settling saved opener #2 unlocks cleanly.
+    await act(async () => {
+      savedResolvers[1]?.(true);
+      await Promise.resolve();
+    });
+    expect(savedBtn2).not.toHaveAttribute("aria-disabled");
+    expect(savedBtn2).not.toHaveAttribute("aria-busy");
+  });
+
+  it("treats null from a supplied onBeginActivation as immediate refusal with zero revalidation or opener calls", async () => {
+    vi.useFakeTimers();
+    const liveAndSaved = aboutRow("t-local", {
+      title: "Live tide review",
+      relation: "about",
+      savedNodeId: "n-saved-chat",
+      live: { state: "working", needs: null, updatedAtMs: 5_000 },
+    });
+    aboutCall.mockResolvedValue(aboutVm([liveAndSaved]));
+
+    const onBeginActivation = vi.fn(() => null);
+    const onBeforeOpen = vi.fn(async () => true);
+    const openAboutRow = vi.fn(async () => true);
+    const onOpenSavedNode = vi.fn(async () => true);
+    const onRefuse = vi.fn();
+
+    render(
+      <NodeConversations
+        target={TARGET_A}
+        onBeginActivation={onBeginActivation}
+        onOpenSavedNode={onOpenSavedNode}
+        onRefuse={onRefuse}
+        onBeforeOpen={onBeforeOpen}
+        openAboutRow={openAboutRow}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(1);
+
+    const rowBtn = screen.getByRole("button", { name: /^Live tide review/ });
+    const savedBtn = screen.getByRole("button", { name: /Open saved copy/ });
+
+    // Press live row when capture returns null -> immediate refusal, zero opener/revalidation calls.
+    fireEvent.click(rowBtn, { detail: 1 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    expect(onBeginActivation).toHaveBeenCalledTimes(1);
+    expect(aboutCall).toHaveBeenCalledTimes(1);
+    expect(onBeforeOpen).not.toHaveBeenCalled();
+    expect(openAboutRow).not.toHaveBeenCalled();
+    expect(onOpenSavedNode).not.toHaveBeenCalled();
+    expect(onRefuse).toHaveBeenCalledWith(ABOUT_OPEN_REFUSAL);
+    expect(screen.getByTestId("node-conversations-refusal")).toHaveTextContent(ABOUT_OPEN_REFUSAL);
+    expect(rowBtn).not.toHaveAttribute("aria-disabled");
+
+    // Press saved-copy button when capture returns null -> immediate refusal, zero opener/revalidation calls.
+    fireEvent.click(savedBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    expect(onBeginActivation).toHaveBeenCalledTimes(2);
+    expect(aboutCall).toHaveBeenCalledTimes(1);
+    expect(onBeforeOpen).not.toHaveBeenCalled();
+    expect(openAboutRow).not.toHaveBeenCalled();
+    expect(onOpenSavedNode).not.toHaveBeenCalled();
+    expect(onRefuse).toHaveBeenCalledTimes(2);
     expect(savedBtn).not.toHaveAttribute("aria-disabled");
   });
 });

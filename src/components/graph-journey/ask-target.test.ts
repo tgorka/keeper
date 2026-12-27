@@ -1,5 +1,5 @@
 /**
- * Shared synchronous graph-node target resolver tests (story 3.4, A3-REQ-05).
+ * Shared synchronous graph-node target resolver tests (story 3.4).
  */
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -529,15 +529,41 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
     // Real useLinks marks a previously positive entry stale when a subsequent background refresh fails.
     vi.useFakeTimers();
     try {
-      let attempt = 0;
+      // Real useLinks scopes proof to active wanted membership, current Atlas, and tick.seq generation:
+      // 1. Pin -> fail refresh -> unpin -> fresh typed conversation bank nodeRef MUST qualify!
+      // 2. Pin -> resolve positive -> graph change (before delayed refresh resolves) -> untyped link
+      //    MUST NOT qualify from stale retained display data or historical atlas.placesOf!
+      const linkFirstFail = "keeper://d/alpha/node/n-first-fail";
+      const emptyFrame = {
+        focus: "col",
+        stones: [
+          {
+            node: nodeVm({ id: "col", title: "Journal", kind: "Collection" }),
+            rows: [],
+          } as unknown as GraphRiverStoneVm,
+        ],
+        path: [],
+        revision: "2",
+      } as unknown as RiverFocusContext["frame"];
+      let resolveDelayedLive:
+        | ((val: { kind: "node"; server: string; domain: string; node: string }) => void)
+        | null = null;
+      let liveMode: "ok" | "fail" | "delay" = "ok";
       const client = {
-        call: vi.fn(async (op: string) => {
+        call: vi.fn(async (op: string, input: { link?: string }) => {
           if (op === "link.resolve") {
-            attempt += 1;
-            if (attempt === 1) {
-              return { kind: "node", server: D_ALPHA.server, domain: "alpha", node: "n-live" };
+            if (input.link === linkFirstFail) {
+              throw { code: "INTERNAL", reason: "disk", message: "transient", retryable: true };
             }
-            throw { code: "INTERNAL", reason: "disk", message: "transient", retryable: true };
+            if (liveMode === "fail") {
+              throw { code: "INTERNAL", reason: "disk", message: "transient", retryable: true };
+            }
+            if (liveMode === "delay") {
+              return new Promise((resolve) => {
+                resolveDelayedLive = resolve;
+              });
+            }
+            return { kind: "node", server: D_ALPHA.server, domain: "alpha", node: "n-live" };
           }
           if (op === "graph.river") {
             return {
@@ -554,11 +580,12 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
         missing: [],
         pathOf: () => [],
         idOf: (_drive: DomainVm, id: string) => id,
+        placesOf: (id: string) => (id === "n-live" ? [{ drive: D_ALPHA, id: "n-live" }] : []),
       } as unknown as Atlas;
       const { result, rerender, unmount } = renderHook(
-        ({ seq }: { seq: number }) =>
-          useLinks(client as never, linksAtlas, [linkLive], { seq, event: null, recent: [] }),
-        { initialProps: { seq: 0 } },
+        ({ seq, wanted, atlasRef }: { seq: number; wanted: readonly string[]; atlasRef: Atlas }) =>
+          useLinks(client as never, atlasRef, wanted, { seq, event: null, recent: [] }),
+        { initialProps: { seq: 0, wanted: [linkLive, linkFirstFail], atlasRef: linksAtlas } },
       );
       await act(async () => {
         await Promise.resolve();
@@ -566,9 +593,89 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
       });
       const initial = result.current.get(linkLive);
       expect(typeof initial === "object" && initial.stale).toBeFalsy();
+      expect(result.current.proof(linkLive)).toEqual(initial);
+      expect(result.current.get(linkFirstFail)).toBe("failed");
 
-      // Advance river tick so background refresh fires and fails -> retained entry is marked stale!
-      rerender({ seq: 1 });
+      // Untyped link qualifies at current (atlas, seq=0, wanted) when proof is fresh.
+      expect(
+        resolvePlaceNode(
+          {
+            title: "Live note",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            target: { to: "node", link: linkLive },
+          },
+          [D_ALPHA],
+          { atlas: linksAtlas, frame: emptyFrame, getLink: result.current.proof },
+        ),
+      ).toMatchObject({ kind: "target", target: { nodeId: "n-live", title: "Live note" } });
+
+      // Sequence 2a: Graph change (seq=1) BEFORE delayed refresh timer fires ->
+      // retained display data stays in `get()`, but `proof()` is undefined and untyped link is REJECTED
+      // even though historical `linksAtlas.placesOf("n-live")` still holds it!
+      liveMode = "delay";
+      rerender({ seq: 1, wanted: [linkLive, linkFirstFail], atlasRef: linksAtlas });
+      expect(result.current.get(linkLive)).toEqual(initial);
+      expect(result.current.proof(linkLive)).toBeUndefined();
+      expect(
+        resolvePlaceNode(
+          {
+            title: "Live note",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            target: { to: "node", link: linkLive },
+          },
+          [D_ALPHA],
+          { atlas: linksAtlas, frame: emptyFrame, getLink: result.current.proof },
+        ),
+      ).toEqual({ kind: "none" });
+
+      // Sequence 2b: Timer fires and refresh RPC is STILL in flight -> untyped link STILL REJECTED!
+      await act(async () => {
+        vi.advanceTimersByTime(1_600);
+        await Promise.resolve();
+      });
+      expect(resolveDelayedLive).not.toBeNull();
+      expect(result.current.proof(linkLive)).toBeUndefined();
+      expect(
+        resolvePlaceNode(
+          {
+            title: "Live note",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            target: { to: "node", link: linkLive },
+          },
+          [D_ALPHA],
+          { atlas: linksAtlas, frame: emptyFrame, getLink: result.current.proof },
+        ),
+      ).toEqual({ kind: "none" });
+
+      // Once delayed refresh resolves for seq=1, proof becomes live again!
+      await act(async () => {
+        resolveDelayedLive?.({
+          kind: "node",
+          server: D_ALPHA.server,
+          domain: "alpha",
+          node: "n-live",
+        });
+        resolveDelayedLive = null;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.proof(linkLive)).toBeDefined();
+      expect(
+        resolvePlaceNode(
+          {
+            title: "Live note",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            target: { to: "node", link: linkLive },
+          },
+          [D_ALPHA],
+          { atlas: linksAtlas, frame: emptyFrame, getLink: result.current.proof },
+        ),
+      ).toMatchObject({ kind: "target", target: { nodeId: "n-live" } });
+
+      // Sequence 1: Advance river tick so refresh FAILS -> retained display entry is marked stale,
+      // then UNPIN both nodes -> obsolete stale/failed history MUST NOT veto fresh typed bank nodeRef!
+      liveMode = "fail";
+      rerender({ seq: 2, wanted: [linkLive, linkFirstFail], atlasRef: linksAtlas });
       await act(async () => {
         vi.advanceTimersByTime(1_600);
         await Promise.resolve();
@@ -584,9 +691,65 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
             target: { to: "node", link: linkLive },
           },
           [D_ALPHA],
-          { atlas, frame: liveFrame, getLink: result.current.get },
+          { atlas: linksAtlas, frame: emptyFrame, getLink: result.current.proof },
         ),
       ).toEqual({ kind: "none" });
+
+      // Unpin both nodes!
+      rerender({ seq: 2, wanted: [], atlasRef: linksAtlas });
+      expect(result.current.proof(linkLive)).toBeUndefined();
+      expect(result.current.proof(linkFirstFail)).toBeUndefined();
+      // Fresh typed conversation bank nodeRef MUST qualify even though retained display history failed!
+      expect(
+        resolvePlaceNode(
+          {
+            title: "Live note",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            nodeRef: {
+              server: D_ALPHA.server,
+              domain: "alpha",
+              nodeId: "n-live",
+              title: "Live note",
+            },
+            target: { to: "node", link: linkLive },
+          },
+          [D_ALPHA],
+          { atlas: linksAtlas, frame: emptyFrame, getLink: result.current.proof },
+        ),
+      ).toMatchObject({ kind: "target", target: { nodeId: "n-live", title: "Live note" } });
+      expect(
+        resolvePlaceNode(
+          {
+            title: "Recovered note",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            nodeRef: {
+              server: D_ALPHA.server,
+              domain: "alpha",
+              nodeId: "n-first-fail",
+              title: "Recovered note",
+            },
+            target: { to: "node", link: linkFirstFail },
+          },
+          [D_ALPHA],
+          { atlas: linksAtlas, frame: emptyFrame, getLink: result.current.proof },
+        ),
+      ).toMatchObject({
+        kind: "target",
+        target: { nodeId: "n-first-fail", title: "Recovered note" },
+      });
+
+      // Swapping Atlas instance at the same seq also invalidates prior-Atlas proof immediately.
+      liveMode = "ok";
+      rerender({ seq: 2, wanted: [linkLive], atlasRef: linksAtlas });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(result.current.proof(linkLive)).toBeDefined();
+      const nextAtlas = { ...linksAtlas } as unknown as Atlas;
+      liveMode = "delay";
+      rerender({ seq: 2, wanted: [linkLive], atlasRef: nextAtlas });
+      expect(result.current.proof(linkLive)).toBeUndefined();
       unmount();
     } finally {
       vi.useRealTimers();

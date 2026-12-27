@@ -1,5 +1,5 @@
 /**
- * Lazy desktop Inspector subsection: "Conversations about this" (story 3.4, A3-REQ-06).
+ * Lazy desktop Inspector subsection: "Conversations about this" (story 3.4).
  *
  * Loaded only on desktop main windows when the Inspector is expanded in read mode via
  * `JourneyConversationShell.aboutSection`. Makes zero T3 requests on open; queries the bounded
@@ -19,7 +19,11 @@ import {
   useRef,
   useState,
 } from "react";
-import type { AboutOpenContext, AboutSectionProps } from "@/components/graph-journey/shell-port";
+import type {
+  AboutActivationToken,
+  AboutOpenContext,
+  AboutSectionProps,
+} from "@/components/graph-journey/shell-port";
 import { isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import {
@@ -142,6 +146,12 @@ function findByDataset(
   return null;
 }
 
+interface ActivationOwner {
+  readonly seq: number;
+  readonly gen: number;
+  readonly key: string;
+}
+
 interface LoadedState {
   readonly gen: number;
   readonly key: string;
@@ -175,7 +185,7 @@ export function NodeConversations({
   const prevTargetKeyRef = useRef<string | null>(null);
   const prevRetryTickRef = useRef(0);
   const prevDocHiddenRef = useRef(false);
-  const activatingRef = useRef<string | null>(null);
+  const activatingOwnerRef = useRef<ActivationOwner | null>(null);
   const activationCancelRef = useRef<(() => void) | null>(null);
   const cancelPendingReadRef = useRef<(() => void) | null>(null);
 
@@ -200,7 +210,7 @@ export function NodeConversations({
   const [visibilityTick, setVisibilityTick] = useState(0);
   const [retryTick, setRetryTick] = useState(0);
   const [loaded, setLoaded] = useState<LoadedState | null>(null);
-  const [activatingKey, setActivatingKey] = useState<string | null>(null);
+  const [activatingOwner, setActivatingOwner] = useState<ActivationOwner | null>(null);
   const [inlineRefusal, setInlineRefusal] = useState<{ gen: number; text: string } | null>(null);
 
   const isOff = on === false || status?.enabled === false || status?.reason === "off";
@@ -277,7 +287,7 @@ export function NodeConversations({
       cancelPendingReadRef.current = null;
       activationCancelRef.current?.();
       activationCancelRef.current = null;
-      activatingRef.current = null;
+      activatingOwnerRef.current = null;
     };
   }, []);
 
@@ -331,8 +341,10 @@ export function NodeConversations({
     const gen = currentGen;
     activationCancelRef.current?.();
     activationCancelRef.current = null;
-    activatingRef.current = null;
-    setActivatingKey(null);
+    if (activatingOwnerRef.current !== null && activatingOwnerRef.current.gen !== gen) {
+      activatingOwnerRef.current = null;
+      setActivatingOwner(null);
+    }
     setInlineRefusal(null);
 
     const isNewTarget = prevTargetKeyRef.current !== targetKey;
@@ -601,10 +613,17 @@ export function NodeConversations({
       keyboard: boolean,
       pressedElement: HTMLElement | null,
     ) => {
-      if (activatingRef.current !== null) return;
+      if (activatingOwnerRef.current !== null) return;
       // Synchronously capture River's press-time visit, authority generation, and action id
       // before cooldown and reverse revalidation begin.
-      const activation = onBeginActivation?.() ?? null;
+      let activation: AboutActivationToken | null = null;
+      if (onBeginActivation !== undefined) {
+        activation = onBeginActivation();
+        if (activation === null) {
+          reportRefusal(ABOUT_OPEN_REFUSAL, renderGenRef.current);
+          return;
+        }
+      }
       const actionId = activation?.actionId;
       const gen = renderGenRef.current;
       const actSeq = ++activationSeqRef.current;
@@ -612,8 +631,9 @@ export function NodeConversations({
       const capturedTarget = target;
       const capturedAuthoritySig = authoritySig;
       const actId = `${row.key}:${destination}`;
-      activatingRef.current = actId;
-      setActivatingKey(actId);
+      const owner: ActivationOwner = { seq: actSeq, gen, key: actId };
+      activatingOwnerRef.current = owner;
+      setActivatingOwner(owner);
       setInlineRefusal(null);
 
       let invalidated = false;
@@ -969,9 +989,11 @@ export function NodeConversations({
         if (activationCancelRef.current === invalidate) {
           activationCancelRef.current = null;
         }
-        if (activatingRef.current === actId) {
-          activatingRef.current = null;
-          if (mountedRef.current) setActivatingKey(null);
+        if (activatingOwnerRef.current?.seq === actSeq) {
+          activatingOwnerRef.current = null;
+          if (mountedRef.current) {
+            setActivatingOwner((prev) => (prev?.seq === actSeq ? null : prev));
+          }
         }
       }
     },
@@ -1080,7 +1102,7 @@ export function NodeConversations({
                   : liveStateWords(row.live);
             const relLabel = relationWord(row.relation);
             const hasSaved = row.savedNodeId !== null;
-            const busy = activatingKey !== null;
+            const busy = activatingOwner !== null;
             return (
               <li key={row.key} className="node-conv-item">
                 <button
@@ -1089,7 +1111,7 @@ export function NodeConversations({
                   data-about-row={row.key}
                   aria-disabled={busy || undefined}
                   aria-busy={
-                    activatingKey === `${row.key}:${isLive ? "live" : "saved"}` || undefined
+                    activatingOwner?.key === `${row.key}:${isLive ? "live" : "saved"}` || undefined
                   }
                   onFocus={() => {
                     focusedRef.current = { key: row.key, kind: "row" };
@@ -1151,7 +1173,7 @@ export function NodeConversations({
                     data-about-saved={row.key}
                     aria-disabled={busy || undefined}
                     aria-label={`Open saved copy of ${row.title}`}
-                    aria-busy={activatingKey === `${row.key}:saved` || undefined}
+                    aria-busy={activatingOwner?.key === `${row.key}:saved` || undefined}
                     onFocus={() => {
                       focusedRef.current = { key: row.key, kind: "saved" };
                     }}

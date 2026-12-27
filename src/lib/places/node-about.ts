@@ -1,5 +1,5 @@
 /**
- * Typed client and pure enrichment/sorting logic for `companion.about_node` (story 3.4, A3-REQ-06).
+ * Typed client and pure enrichment/sorting logic for `companion.about_node` (story 3.4).
  */
 import { titleOf } from "@/lib/companion-rows";
 import { type CoreClient, coreClient } from "@/lib/core";

@@ -144,7 +144,7 @@ export interface AboutOpenContext {
 }
 
 /**
- * Props for the lazy desktop "Conversations about this" Inspector section (story 3.4, A3-REQ-06).
+ * Props for the lazy desktop "Conversations about this" Inspector section (story 3.4).
  * Loaded through `JourneyConversationShell.aboutSection` on desktop main windows only; omitted in
  * detached, phone, tablet, standalone, and browser shells.
  */
@@ -217,7 +217,7 @@ export interface JourneyConversationShell {
     target: { environmentId: string; threadId: string },
     options?: AskAttemptOptions,
   ): Promise<boolean>;
-  /** Lazily load the desktop "Conversations about this" Inspector section (A3-REQ-06). */
+  /** Lazily load the desktop "Conversations about this" Inspector section (story 3.4). */
   aboutSection?(): Promise<ComponentType<AboutSectionProps>>;
   elsewhere?: typeof import("@/lib/places/companion-elsewhere").companionElsewhere;
   /** Lazily load keeper's own chat view (`CompanionChat`), when reachable here. */

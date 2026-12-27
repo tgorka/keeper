@@ -579,6 +579,242 @@ def _file_entry_row(entry_id, drive_name, parent_id, name, kind, content_bytes=N
     ]
 
 
+def _is_busy_error(error):
+    return (
+        isinstance(error, dict)
+        and error.get("code") == "REFUSED"
+        and error.get("reason") == "neighbours_busy"
+    )
+
+
+def _assert_forced_cooldown_busy(said, context=""):
+    """Require an immediate follow-up `companion.about_node` call inside the 250 ms
+    cooldown window to fail specifically with `REFUSED / neighbours_busy`."""
+    suffix = f" ({context})" if context else ""
+    assert isinstance(said, dict) and "error" in said, (
+        f"forced cooldown follow-up must return REFUSED/neighbours_busy, got{suffix}: {said!r}"
+    )
+    assert _is_busy_error(said["error"]), (
+        f"forced cooldown follow-up returned unexpected error{suffix}: {said['error']!r}"
+    )
+
+
+def _require_visible_composer_text(state, how):
+    """Require a present, visible, editable composer returning a concrete string
+    (never None). Fails immediately on disappearance instead of coercing to ''."""
+    assert isinstance(state, dict), f"composer state unavailable ({how}): {state!r}"
+    assert state.get("present") is True, f"composer element missing ({how}): {state!r}"
+    assert state.get("visible") is True, f"composer element hidden ({how}): {state!r}"
+    assert state.get("editable") is True, f"composer element not editable ({how}): {state!r}"
+    text = state.get("text")
+    assert isinstance(text, str), f"composer text missing/None ({how}): {state!r}"
+    return text.replace("\r\n", "\n")
+
+
+def _assert_composer_cleared(state, how):
+    """Require the visible editable composer to be present and empty (non-None '')."""
+    text = _require_visible_composer_text(state, how)
+    normalized = text.strip()
+    assert normalized == "", f"composer not empty after clear ({how}): {text!r}"
+    return normalized
+
+
+def _extract_view_extra(view):
+    """Extract the `okf:extra` object from a `graph.view_node` payload."""
+    props = view.get("properties") if isinstance(view, dict) else None
+    if not isinstance(props, list):
+        return None
+    for prop in props:
+        if isinstance(prop, dict) and prop.get("key") == "okf:extra":
+            val = prop.get("value")
+            if isinstance(val, dict):
+                return val
+    return None
+
+
+def _assert_ingested_chat_log_metadata(
+    view,
+    *,
+    label,
+    expected_env,
+    expected_thread,
+    expected_about,
+    expected_entry_id,
+    expected_rel_path,
+    expected_project=None,
+    expected_drive_key=None,
+    replica_binding=None,
+):
+    """Non-vacuously verify an ingested saved Chat Log Resource returned by
+    `graph.view_node` carries a complete valid saved triple (`t3_environment`,
+    non-empty `t3_project`, `t3_thread`), exact canonical `t3_about`, and an
+    active internal physical file binding on the expected drive."""
+    assert isinstance(view, dict), f"{label}: graph.view_node returned non-dict: {view!r}"
+    assert view.get("ok") is True, f"{label}: graph.view_node not ok: {view!r}"
+    assert view.get("lifecycle") == "active", f"{label}: expected active lifecycle: {view!r}"
+    node = view.get("node")
+    assert isinstance(node, dict) and node.get("kind") == "Resource", (
+        f"{label}: expected active Resource node: {view!r}"
+    )
+
+    extra = _extract_view_extra(view)
+    assert isinstance(extra, dict), f"{label}: missing okf:extra properties: {view!r}"
+
+    t3_env = extra.get("t3_environment")
+    assert isinstance(t3_env, str) and t3_env == expected_env, (
+        f"{label}: expected t3_environment={expected_env!r}, got {t3_env!r}"
+    )
+    t3_project = extra.get("t3_project")
+    assert isinstance(t3_project, str) and t3_project.strip() != "", (
+        f"{label}: missing or empty t3_project: {t3_project!r}"
+    )
+    if expected_project is not None:
+        assert t3_project == expected_project, (
+            f"{label}: expected t3_project={expected_project!r}, got {t3_project!r}"
+        )
+    t3_thread = extra.get("t3_thread")
+    assert isinstance(t3_thread, str) and t3_thread == expected_thread, (
+        f"{label}: expected t3_thread={expected_thread!r}, got {t3_thread!r}"
+    )
+    t3_about = extra.get("t3_about")
+    assert isinstance(t3_about, list) and expected_about in t3_about, (
+        f"{label}: missing exact canonical t3_about {expected_about!r} in {t3_about!r}"
+    )
+
+    locator = view.get("locator")
+    assert isinstance(locator, dict), f"{label}: missing internal file locator: {view!r}"
+    assert locator.get("kind") == "internal", f"{label}: expected internal locator: {locator!r}"
+    assert locator.get("entry_id") == expected_entry_id, (
+        f"{label}: expected locator.entry_id={expected_entry_id!r}, got {locator.get('entry_id')!r}"
+    )
+    expected_loc = f"files:{DRIVE}/{expected_entry_id}"
+    assert locator.get("locator") == expected_loc, (
+        f"{label}: expected locator={expected_loc!r}, got {locator.get('locator')!r}"
+    )
+    assert locator.get("path") == expected_rel_path, (
+        f"{label}: expected locator.path={expected_rel_path!r}, got {locator.get('path')!r}"
+    )
+
+    if expected_drive_key is not None or replica_binding is not None:
+        assert isinstance(replica_binding, dict), (
+            f"{label}: missing replica physical drive binding proof: {replica_binding!r}"
+        )
+        assert replica_binding.get("drive_key") == expected_drive_key, (
+            f"{label}: expected drive_key={expected_drive_key!r}, got {replica_binding.get('drive_key')!r}"
+        )
+        assert replica_binding.get("lifecycle") == "live", (
+            f"{label}: expected live files_entries binding: {replica_binding!r}"
+        )
+        assert (
+            replica_binding.get("ref_node_id") == node.get("id")
+            and replica_binding.get("ref_node_kind") == "Resource"
+        ), f"{label}: expected active kg_file_refs Resource binding: {replica_binding!r}"
+
+    return t3_project
+
+
+def self_check_about_helpers():
+    """Fast negative self-check verifying that missing/hidden/non-empty composer
+    states, stripped wrong-drive decoy metadata, and non-busy cooldown answers
+    all fail deterministically instead of passing vacuously."""
+
+    def must_fail(name, fn):
+        try:
+            fn()
+        except AssertionError:
+            return
+        raise AssertionError(f"self_check_about_helpers: {name} unexpectedly passed")
+
+    # 1. Composer checks must fail when composer is missing, None, hidden, non-editable, or non-empty.
+    must_fail("composer missing", lambda: _assert_composer_cleared({"present": False, "visible": False, "editable": False, "text": None}, "neg"))
+    must_fail("composer state None", lambda: _assert_composer_cleared(None, "neg"))
+    must_fail("composer text None", lambda: _assert_composer_cleared({"present": True, "visible": True, "editable": True, "text": None}, "neg"))
+    must_fail("composer hidden", lambda: _assert_composer_cleared({"present": True, "visible": False, "editable": True, "text": ""}, "neg"))
+    must_fail("composer non-editable", lambda: _assert_composer_cleared({"present": True, "visible": True, "editable": False, "text": ""}, "neg"))
+    must_fail("composer still populated", lambda: _assert_composer_cleared({"present": True, "visible": True, "editable": True, "text": 'About "Tide":\n'}, "neg"))
+    same(_assert_composer_cleared({"present": True, "visible": True, "editable": True, "text": ""}, "pos"), "", "present empty composer passes")
+    same(_assert_composer_cleared({"present": True, "visible": True, "editable": True, "text": "\n"}, "pos"), "", "present empty contenteditable newline passes")
+
+    # 2. Wrong-drive decoy metadata validator must pass for complete metadata and fail if any field is stripped.
+    entry_id = node_id(6010)
+    rel_path = "60-sessions/active/wrong-drive/conversations/wrong-drive-chat.md"
+    node_val = node_id(7010)
+
+    def valid_view():
+        return {
+            "ok": True,
+            "lifecycle": "active",
+            "node": {"id": node_val, "kind": "Resource", "title": "Wrong drive chat"},
+            "properties": [
+                {
+                    "key": "okf:extra",
+                    "value": {
+                        "t3_environment": "env-local",
+                        "t3_project": "proj-harbor",
+                        "t3_thread": "thr-1-wrong-drive",
+                        "t3_about": [TIDE_LINK],
+                    },
+                }
+            ],
+            "locator": {
+                "kind": "internal",
+                "entry_id": entry_id,
+                "locator": f"files:{DRIVE}/{entry_id}",
+                "path": rel_path,
+            },
+        }
+
+    def valid_binding():
+        return {
+            "drive_key": f"{DRIVE}/alt",
+            "lifecycle": "live",
+            "ref_node_id": node_val,
+            "ref_node_kind": "Resource",
+        }
+
+    def check_meta(view, binding):
+        return _assert_ingested_chat_log_metadata(
+            view,
+            label="self-check",
+            expected_env="env-local",
+            expected_project="proj-harbor",
+            expected_thread="thr-1-wrong-drive",
+            expected_about=TIDE_LINK,
+            expected_entry_id=entry_id,
+            expected_rel_path=rel_path,
+            expected_drive_key=f"{DRIVE}/alt",
+            replica_binding=binding,
+        )
+
+    same(check_meta(valid_view(), valid_binding()), "proj-harbor", "complete wrong-drive metadata passes")
+
+    for stripped_key in ("t3_environment", "t3_project", "t3_thread", "t3_about"):
+        broken = valid_view()
+        del broken["properties"][0]["value"][stripped_key]
+        must_fail(f"stripped {stripped_key}", lambda b=broken: check_meta(b, valid_binding()))
+
+    wrong_uri = valid_view()
+    wrong_uri["properties"][0]["value"]["t3_about"] = [f"keeper://d/{DRIVE}/node/{ALT_TIDE_NODE}"]
+    must_fail("wrong t3_about URI", lambda: check_meta(wrong_uri, valid_binding()))
+
+    no_locator = valid_view()
+    no_locator["locator"] = None
+    must_fail("missing locator", lambda: check_meta(no_locator, valid_binding()))
+
+    wrong_drive = valid_binding()
+    wrong_drive["drive_key"] = f"{DRIVE}/files"
+    must_fail("wrong drive_key", lambda: check_meta(valid_view(), wrong_drive))
+
+    dead_binding = valid_binding()
+    dead_binding["lifecycle"] = "deleted"
+    must_fail("non-live file binding", lambda: check_meta(valid_view(), dead_binding))
+
+    # 3. Forced cooldown validator must fail if call succeeded or returned a non-busy error.
+    must_fail("cooldown returned value instead of busy", lambda: _assert_forced_cooldown_busy({"value": {"rows": []}}))
+    must_fail("cooldown returned non-busy error", lambda: _assert_forced_cooldown_busy({"error": {"code": "INTERNAL", "reason": "disk"}}))
+    _assert_forced_cooldown_busy({"error": {"code": "REFUSED", "reason": "neighbours_busy"}})
+
+
 class AboutStone(Stone):
     """Isolated synthetic drive with a file-backed Markdown note (carrying a content
     canary), two drives (`files` and `alt`), a sessions folder, and independent
@@ -772,9 +1008,37 @@ class AboutStone(Stone):
 
     @staticmethod
     def _is_busy_error(error):
-        if isinstance(error, dict):
-            return error.get("code") == "REFUSED" and error.get("reason") == "neighbours_busy"
-        return False
+        return _is_busy_error(error)
+
+    @staticmethod
+    def menu_item(name, css="[role=menuitem]"):
+        """Find a visible menu item / button by exact accessible label, excluding
+        aria-hidden shortcut hints (e.g. Linux `Alt A`) and secondary descriptions."""
+        return (
+            "(() => {"
+            f" const want = {json.dumps(name)};"
+            " const clean = (root) => {"
+            "   if (!root) return '';"
+            "   const out = [];"
+            "   const walk = (n) => {"
+            "     if (n.nodeType === 3) { out.push(n.nodeValue || ''); return; }"
+            "     if (n.nodeType !== 1) return;"
+            "     if (n.getAttribute('aria-hidden') === 'true') return;"
+            "     if (n.matches('.journey-context-shortcut, .journey-context-why')) return;"
+            "     for (const child of n.childNodes) walk(child);"
+            "   };"
+            "   walk(root);"
+            "   return out.join('').replace(/\\s+/g, ' ').trim();"
+            " };"
+            f" return [...document.querySelectorAll({json.dumps(css)})].find((e) => {{"
+            "   if (e.getClientRects().length === 0) return false;"
+            "   if (e.getAttribute('aria-label') === want) return true;"
+            "   const label = e.querySelector('.journey-context-label, .journey-menu-label');"
+            "   if (label && clean(label) === want) return true;"
+            "   return clean(e) === want;"
+            " }) ?? null;"
+            "})()"
+        )
 
     def active_threads(self):
         return self.call("core_call", operation="companion.threads", input={"shelf": "active"}) or {}
@@ -786,16 +1050,15 @@ class AboutStone(Stone):
             input={"server": server, "domain": domain, "nodeId": target_id},
         )
 
-    def about_node_query(self, target_id=TIDE_NODE, domain=DRIVE, server=HARBOR_SERVER):
-        elapsed = time.monotonic() - self._last_about_at
-        if elapsed < ABOUT_POLL_INTERVAL_S:
-            time.sleep(ABOUT_POLL_INTERVAL_S - elapsed)
-        self._last_about_at = time.monotonic()
-        said = self.about_node_raw(target_id=target_id, domain=domain, server=server)
-        assert "error" not in said, f"companion.about_node: {said['error']!r}"
-        return said["value"]
-
-    def wait_about_node(self, what, predicate, target_id=TIDE_NODE, within=30):
+    def wait_about_node(
+        self,
+        what,
+        predicate,
+        target_id=TIDE_NODE,
+        domain=DRIVE,
+        server=HARBOR_SERVER,
+        within=30,
+    ):
         """Poll `companion.about_node` spaced past the 250 ms cooldown, tolerating ONLY
         the documented `REFUSED / neighbours_busy` refusal while propagating all others."""
         def step():
@@ -803,7 +1066,7 @@ class AboutStone(Stone):
             if elapsed < ABOUT_POLL_INTERVAL_S:
                 time.sleep(ABOUT_POLL_INTERVAL_S - elapsed)
             self._last_about_at = time.monotonic()
-            said = self.about_node_raw(target_id=target_id)
+            said = self.about_node_raw(target_id=target_id, domain=domain, server=server)
             if "error" in said:
                 if self._is_busy_error(said["error"]):
                     return None
@@ -814,6 +1077,109 @@ class AboutStone(Stone):
             return ans if predicate(ans) else None
 
         return wait(what, step, within, ABOUT_POLL_INTERVAL_S)
+
+    def about_node_query(self, target_id=TIDE_NODE, domain=DRIVE, server=HARBOR_SERVER, within=10):
+        """Bounded ordinary `companion.about_node` probe: retries ONLY documented
+        `REFUSED / neighbours_busy` (e.g. if the Inspector just started the shared
+        250 ms cooldown) while failing immediately on any other error."""
+        return self.wait_about_node(
+            f"companion.about_node({target_id})",
+            lambda ans: isinstance(ans, dict),
+            target_id=target_id,
+            domain=domain,
+            server=server,
+            within=within,
+        )
+
+    def assert_forced_about_cooldown(
+        self,
+        first_target=TIDE_NODE,
+        second_target=ALT_TIDE_NODE,
+        domain=DRIVE,
+        server=HARBOR_SERVER,
+    ):
+        """Deterministically prove the shared 250 ms `companion.about_node` cooldown:
+        complete one clean call in < 200 ms, immediately issue a second call within the
+        same JS turn (zero IPC roundtrip gap), ASSERT `REFUSED / neighbours_busy` is
+        returned (failing if it succeeds or returns another error), and record timestamp
+        for subsequent recovery check."""
+        js = (
+            "(async () => {"
+            " const invoke = window.__TAURI_INTERNALS__.invoke;"
+            f" const server = {json.dumps(server)}, domain = {json.dumps(domain)};"
+            " const t0 = performance.now();"
+            " let first;"
+            " try {"
+            "   const value = await invoke('core_call', { operation: 'companion.about_node',"
+            f"     input: {{ server, domain, nodeId: {json.dumps(first_target)} }} }});"
+            "   first = { value };"
+            " } catch (error) {"
+            "   return { first: { error }, firstMs: Math.round(performance.now() - t0) };"
+            " }"
+            " const firstMs = Math.round(performance.now() - t0);"
+            " const t1 = performance.now();"
+            " let second;"
+            " try {"
+            "   const value = await invoke('core_call', { operation: 'companion.about_node',"
+            f"     input: {{ server, domain, nodeId: {json.dumps(second_target)} }} }});"
+            "   second = { value };"
+            " } catch (error) {"
+            "   second = { error };"
+            " }"
+            " return { first, firstMs, second, gapMs: Math.round(performance.now() - t1) };"
+            "})()"
+        )
+
+        def attempt():
+            elapsed = time.monotonic() - self._last_about_at
+            if elapsed < ABOUT_POLL_INTERVAL_S:
+                time.sleep(ABOUT_POLL_INTERVAL_S - elapsed)
+            self._last_about_at = time.monotonic()
+            res = self.own(js)
+            assert isinstance(res, dict) and isinstance(res.get("first"), dict), (
+                f"forced cooldown probe did not answer: {res!r}"
+            )
+            first = res["first"]
+            if "error" in first:
+                if self._is_busy_error(first["error"]):
+                    return None
+                raise AssertionError(
+                    f"forced cooldown first call failed unexpectedly: {first['error']!r}"
+                )
+            if res.get("firstMs", 999) >= 200:
+                return None
+            return res
+
+        result = wait(
+            "controlled forced-cooldown pair inside 250 ms",
+            attempt,
+            15,
+            ABOUT_POLL_INTERVAL_S,
+        )
+        _assert_forced_cooldown_busy(result.get("second"), f"firstMs={result.get('firstMs')}")
+        self._last_about_at = time.monotonic()
+        return result["first"]["value"]
+
+    def replica_file_binding(self, entry_id, node_id_val):
+        """Read the live physical `files_entries` + `kg_file_refs` binding directly from
+        the offline replica so physical drive identity (`harbor/files` vs `harbor/alt`)
+        is proven alongside `graph.view_node`."""
+        with sqlite3.connect(self._replica_path()) as conn:
+            row = conn.execute(
+                "SELECT f.drive_key, f.lifecycle, r.node_id, r.node_kind "
+                "FROM files_entries f "
+                "JOIN kg_file_refs r ON r.entry_id = f.id AND r.graph = f.domain "
+                "WHERE f.domain = ? AND f.id = ? AND r.node_id = ?",
+                (DRIVE, entry_id, node_id_val),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "drive_key": row[0],
+            "lifecycle": row[1],
+            "ref_node_id": row[2],
+            "ref_node_kind": row[3],
+        }
 
     def _t3_get_json(self, machine, path):
         token = self._read_tokens.get(machine.origin)
@@ -860,24 +1226,42 @@ class AboutStone(Stone):
             "pending_approvals": pending_approvals,
         }
 
-    def raw_draft(self):
-        raw = self.view(f"{self.COMPOSER}?.innerText ?? null")
-        return None if raw is None else raw.replace("\r\n", "\n")
+    def composer_state(self):
+        return self.view(
+            "(() => {"
+            f" const e = {self.COMPOSER};"
+            " if (!e) return { present: false, visible: false, editable: false, text: null };"
+            " const r = e.getBoundingClientRect();"
+            " const style = getComputedStyle(e);"
+            " const visible = r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';"
+            " const editable = Boolean(e.isContentEditable || (e.tagName === 'TEXTAREA' && !e.disabled && !e.readOnly));"
+            " const text = e.tagName === 'TEXTAREA' ? e.value : e.innerText;"
+            " return { present: true, visible, editable, text: typeof text === 'string' ? text : null };"
+            "})()"
+        )
+
+    def raw_draft(self, how="draft"):
+        return _require_visible_composer_text(self.composer_state(), how)
 
     def check_exact_draft(self, how, title=TIDE_TITLE, target_id=TIDE_NODE, canary=TIDE_CANARY):
         self.state("ready", within=40)
         wait(f"T3 is visible for draft ({how})", self.on_screen, 15)
         expected_line = f'About "{title}" (keeper://d/{DRIVE}/node/{target_id}):'
-        wait(
-            f"the exact editable draft is in the composer ({how})",
-            lambda: (self.raw_draft() or "").rstrip("\n") == expected_line,
-            25,
-        )
-        editable = self.view(
-            f"Boolean({self.COMPOSER} && ({self.COMPOSER}.isContentEditable || {self.COMPOSER}.tagName === 'TEXTAREA'))"
-        )
-        same(editable, True, f"composer is editable ({how})")
-        draft = self.raw_draft() or ""
+
+        def populated():
+            st = self.composer_state()
+            if (
+                not isinstance(st, dict)
+                or st.get("present") is not True
+                or st.get("visible") is not True
+                or st.get("editable") is not True
+                or not isinstance(st.get("text"), str)
+            ):
+                return False
+            return st["text"].replace("\r\n", "\n").rstrip("\n") == expected_line
+
+        wait(f"the exact editable draft is in the composer ({how})", populated, 25)
+        draft = self.raw_draft(how)
         assert canary not in draft, f"content canary leaked into draft ({how}): {draft!r}"
         non_empty_lines = [part for part in draft.splitlines() if part.strip()]
         same(non_empty_lines, [expected_line], f"entire expected subject line ({how}): {draft!r}")
@@ -888,42 +1272,64 @@ class AboutStone(Stone):
         same(self.state()["threadId"], None, f"no conversation was made of it ({how})")
         return draft
 
-    def clear_composer(self, how="discard"):
-        """Actually empty T3's composer with Ctrl+A + BackSpace and prove it is blank
-        so an earlier draft can never satisfy a subsequent source check."""
+    def clear_composer(self, expected_draft, how="discard"):
+        """Require a visible editable composer populated with `expected_draft`, clear it
+        with Ctrl+A + BackSpace, and require a present non-None empty string before
+        leaving. Fails immediately if the composer is missing or hidden."""
+        assert isinstance(expected_draft, str) and expected_draft.strip() != "", (
+            f"expected_draft must be non-empty ({how}): {expected_draft!r}"
+        )
+        same(self.on_screen(), True, f"T3 must be visible on screen before clearing composer ({how})")
+        before = self.raw_draft(f"{how} before clear")
+        same(
+            before.rstrip("\n"),
+            expected_draft.rstrip("\n"),
+            f"composer populated with expected draft before clear ({how})",
+        )
         self.press_in(self.COMPOSER)
         wait(f"composer focused for clear ({how})", self.in_view, 10)
         self.key("ctrl+a", "BackSpace")
-        wait(
-            f"composer genuinely empty ({how})",
-            lambda: (self.raw_draft() or "").strip() == "",
-            10,
-        )
-        same((self.raw_draft() or "").strip(), "", f"composer cleared ({how})")
 
-    def discard_draft(self, how="discard"):
-        if self.on_screen():
-            self.clear_composer(how)
+        def cleared():
+            text = self.raw_draft(f"{how} after clear")
+            return text.strip() == ""
+
+        wait(f"composer genuinely empty ({how})", cleared, 10)
+        same(_assert_composer_cleared(self.composer_state(), f"{how} final empty"), "", f"composer cleared ({how})")
+
+    def discard_draft(self, expected_draft, how="discard"):
+        """Unconditionally verify the visible editable composer holds `expected_draft`,
+        clear it, verify it is present and empty, and close the draft surface."""
         if self.views() == "Companion":
+            self.clear_composer(expected_draft, how)
             self.key("shift+F11")
-            wait("returned to River from full-screen draft", lambda: self.views() in ("River", "Atlas"), 15)
-        if self.own(STANDS):
-            if self.on_screen() and (self.raw_draft() or "").strip() != "":
-                self.clear_composer(how)
-            self.tap(self.one(AWAY))
-            self.hidden_now(f"put away discarded draft ({how})")
-            wait(f"stone closed ({how})", lambda: not self.own(STANDS), 10)
+            wait(
+                "returned to River from full-screen draft",
+                lambda: self.views() in ("River", "Atlas"),
+                15,
+            )
+            if self.own(STANDS):
+                self.tap(self.one(AWAY))
+                self.hidden_now(f"put away discarded draft ({how})")
+                wait(f"stone closed ({how})", lambda: not self.own(STANDS), 10)
+            return
+        wait(f"stone stands before discard ({how})", lambda: self.own(STANDS), 10)
+        self.clear_composer(expected_draft, how)
+        self.tap(self.one(AWAY))
+        self.hidden_now(f"put away discarded draft ({how})")
+        wait(f"stone closed ({how})", lambda: not self.own(STANDS), 10)
 
     def open_file_ask_button(self):
-        """Press `Ask about this file` in the open file bar (or its More overflow menu)."""
-        direct = self.named("Ask about this file", "button")
+        """Press `Ask about this file` in the open file bar (or its More overflow menu),
+        matching accessible labels while ignoring aria-hidden shortcut hints."""
+        direct = self.menu_item("Ask about this file", "button")
         if self.own(f"Boolean({direct})"):
             self.tap(direct, within=15)
             return
-        more = self.named("More", "button")
+        more = self.menu_item("More", "button")
         wait("file bar More button", lambda: self.own(f"Boolean({more})"), 15)
         self.tap(more, within=15)
-        self.tap(self.named("Ask about this file", "[role=menuitem]"), within=15)
+        self.tap(self.menu_item("Ask about this file", "[role=menuitem]"), within=15)
 
     def _mint_entry_id(self):
         self._next_entry_num += 1
@@ -1130,7 +1536,7 @@ def asked_about(world):
     row = world.map_row(TIDE_TITLE)
     x, y, width, height = world.at_rest(lambda: world.box(row))
     world.press(x + 60, y + height / 2, 3)
-    world.tap(world.named("Ask about this…", "[role=menuitem]"), within=15)
+    world.tap(world.menu_item("Ask about this…", "[role=menuitem]"), within=15)
     draft = world.check_exact_draft("menu")
     print(f"  the draft: {draft!r}")
     world.still("asked")
@@ -1145,9 +1551,9 @@ def asked_about(world):
     assert_unchanged("in full screen")
     world.key("shift+F11")
     wait("returned from full screen", lambda: world.views() in ("River", "Atlas"), 15)
-    if world.own(STANDS):
-        world.check_exact_draft("returned to stone")
-    world.discard_draft("menu")
+    world.on_the_stone("returned to stone after shrink")
+    returned_draft = world.check_exact_draft("returned to stone")
+    world.discard_draft(returned_draft, "menu")
     assert_unchanged("after menu discard")
 
     # 2. Inspector path with held Enter: waits for keyup and never sends or repeats into T3.
@@ -1158,30 +1564,32 @@ def asked_about(world):
     world.run("xdotool", "keydown", "Return")
     time.sleep(0.5)
     world.run("xdotool", "keyup", "Return")
-    world.check_exact_draft("inspector held Enter")
+    inspector_draft = world.check_exact_draft("inspector held Enter")
     assert_unchanged("after inspector held Enter")
-    world.discard_draft("inspector held Enter")
+    world.discard_draft(inspector_draft, "inspector held Enter")
     assert_unchanged("after inspector held Enter discard")
 
     # 3. Linux Alt+A on the selected row.
     world.tap(row)
     world.key("alt+a")
-    world.check_exact_draft("Alt+A")
+    alt_draft = world.check_exact_draft("Alt+A")
     assert_unchanged("after Alt+A")
-    world.discard_draft("Alt+A")
+    world.discard_draft(alt_draft, "Alt+A")
     assert_unchanged("after Alt+A discard")
 
     # 4. File path: open the file-backed node and activate `Ask about this file`.
     world.twice(row)
     wait(
         "file viewer opened for Tide tables",
-        lambda: world.own(f"Boolean({world.named('Ask about this file', 'button')}) || Boolean({world.named('More', 'button')})"),
+        lambda: world.own(
+            f"Boolean({world.menu_item('Ask about this file', 'button')}) || Boolean({world.menu_item('More', 'button')})"
+        ),
         20,
     )
     world.open_file_ask_button()
-    world.check_exact_draft("Ask about this file")
+    file_draft = world.check_exact_draft("Ask about this file")
     assert_unchanged("after Ask about this file")
-    world.discard_draft("Ask about this file")
+    world.discard_draft(file_draft, "Ask about this file")
     assert_unchanged("after file discard")
 
     # Discarded drafts must create zero `about_node` rows and leave the previous conversation untouched.
@@ -1204,6 +1612,7 @@ def about_node(world):
     changed drive."""
     from linked import Far
 
+    self_check_about_helpers()
     [first] = world.begin(PICNIC)
     world.bind_drives()
 
@@ -1232,37 +1641,34 @@ def about_node(world):
     )
     world.still("about-node-empty")
 
-    # Initial empty control + documented `neighbours_busy` cooldown check before Send.
+    # Initial empty control + deterministic forced-cooldown proof before Send.
     initial_about = world.about_node_query(TIDE_NODE)
     same(initial_about["rows"], [], "initial empty about_node before Send")
-    immediate_followup = world.about_node_raw(TIDE_NODE)
-    if "error" in immediate_followup:
-        same(
-            world._is_busy_error(immediate_followup["error"]),
-            True,
-            f"immediate follow-up within cooldown returns only documented neighbours_busy: {immediate_followup['error']!r}",
-        )
+    forced_first = world.assert_forced_about_cooldown(TIDE_NODE, ALT_TIDE_NODE)
+    same(forced_first["rows"], [], "forced cooldown first probe empty before Send")
     recovered_empty = world.wait_about_node(
-        "about_node recovers cleanly after cooldown",
+        "about_node recovers cleanly after forced 250 ms cooldown",
         lambda ans: isinstance(ans, dict) and ans.get("rows") == [],
         within=10,
     )
     same(recovered_empty["rows"], [], "empty about_node after cooldown recovery")
 
-    # Exercise Alt+A, open file, and held Enter with real composer clears before Send.
+    # Exercise Alt+A, open file, and held Enter with non-vacuous composer clears before Send.
     world.key("alt+a")
-    world.check_exact_draft("about_node Alt+A before Send")
-    world.discard_draft("about_node Alt+A")
+    alt_draft = world.check_exact_draft("about_node Alt+A before Send")
+    world.discard_draft(alt_draft, "about_node Alt+A")
 
     world.twice(row)
     wait(
         "file viewer opened",
-        lambda: world.own(f"Boolean({world.named('Ask about this file', 'button')}) || Boolean({world.named('More', 'button')})"),
+        lambda: world.own(
+            f"Boolean({world.menu_item('Ask about this file', 'button')}) || Boolean({world.menu_item('More', 'button')})"
+        ),
         20,
     )
     world.open_file_ask_button()
-    world.check_exact_draft("about_node file before Send")
-    world.discard_draft("about_node file")
+    file_draft = world.check_exact_draft("about_node file before Send")
+    world.discard_draft(file_draft, "about_node file")
     back_btn = world.one(".journey-file-back")
     if world.own(f"Boolean({back_btn})"):
         world.tap(back_btn, within=15)
@@ -1344,25 +1750,51 @@ def about_node(world):
     )
     world.still("about-node-live")
 
-    # Reopen via keyboard (Enter) and assert unchanged server counters, same visit, and keyboard return.
+    # Reopen via keyboard (Enter) (`enters: false`): verify visible stone bar & native view,
+    # focus on keeper's bar/home, F6 into native client, F6 back to bar, Escape to map & Inspector.
     counters_before_reopen = world.server_counters()
+    in_bar = f"document.hasFocus() && document.activeElement?.closest('{BAR}') !== null"
+    bar_visible = f"Boolean(document.querySelector('{BAR}')?.getClientRects().length)"
     world.own(f"({row_btn}.focus(), 1)")
     world.key("Return")
+    world.on_the_stone("reopened from Inspector")
     world.state("ready", threadId=sent_thread, within=30)
     world.shows("Checked winter tides.")
     same(world.state()["threadId"], sent_thread, "opened exact thread")
     same(world.server_counters(), counters_before_reopen, "server message/run/approval counts unchanged on reopen")
-    # Keyboard return: F6 to stone bar -> Escape returns to the same node visit with Inspector restored.
-    world.key("F6")
-    wait("stone bar focused", lambda: world.own(f"document.hasFocus() && document.activeElement?.closest('{BAR}') !== null"), 10)
-    world.key("Escape")
-    world.hidden_now("keyboard return off stone")
-    wait("returned to Tides folder visit", lambda: "Tides" in (world.own(MAP) or ""), 15)
     wait(
-        "Inspector restored on keyboard return",
-        lambda: world.own("document.querySelector('[data-testid=\"node-conversations\"]') !== null"),
+        "reopened stone bar/home is visible and focused (enters: false)",
+        lambda: world.own(f"{bar_visible} && {in_bar}"),
         15,
     )
+    same(world.in_view(), False, "focus stays on keeper stone bar on Inspector reopen")
+
+    # First F6 moves focus from keeper's stone bar INTO the native T3 client.
+    world.key("F6")
+    wait("first F6 enters native T3 client", world.in_view, 10)
+    same(world.own(in_bar), False, "focus left stone bar after first F6")
+
+    # Second F6 returns focus from the native T3 client back to keeper's stone bar.
+    world.key("F6")
+    wait("second F6 returns focus to stone bar", lambda: world.own(in_bar), 10)
+    same(world.in_view(), False, "focus left native T3 client after second F6")
+
+    # Escape returns to the original Tides folder visit with restored Inspector heading.
+    world.key("Escape")
+    world.hidden_now("keyboard return off stone")
+    wait("stone closed after Escape", lambda: not world.own(STANDS), 10)
+    wait("returned to Tides folder visit", lambda: "Tides" in (world.own(MAP) or ""), 15)
+    wait(
+        "Inspector restored for Tide tables on keyboard return",
+        lambda: world.own(
+            "document.querySelector('.journey-water-inspector')?.dataset.expanded === 'true'"
+        )
+        and (world.text(".journey-water-title") or "").strip() == TIDE_TITLE
+        and "Conversations about this"
+        in (world.text('[data-testid="node-conversations-heading"]') or ""),
+        15,
+    )
+    same((world.text(".journey-water-title") or "").strip(), TIDE_TITLE, "restored Inspector heading")
 
     # Verify sessions role (`sessionsKept`) and known readers before explicit consent and save.
     def ready_harbor_drive():
@@ -1403,10 +1835,11 @@ def about_node(world):
     # same-drive positive control on `files`.
     saved_text = saved_disk_path.read_text("utf-8")
     assert sent_thread in saved_text, "consented Chat Log must carry sent_thread"
+    wrong_drive_thread = f"{sent_thread}-wrong-drive"
     wrong_drive_rel = "60-sessions/active/wrong-drive/conversations/wrong-drive-chat.md"
     wrong_drive_disk = world.alt_folder / wrong_drive_rel
     wrong_drive_disk.parent.mkdir(parents=True, exist_ok=True)
-    wrong_drive_disk.write_text(saved_text.replace(sent_thread, f"{sent_thread}-wrong-drive"), "utf-8")
+    wrong_drive_disk.write_text(saved_text.replace(sent_thread, wrong_drive_thread), "utf-8")
 
     # Drive keeper's real production `graph.edit` (`add_entry` -> `document_facts::read`) for both
     # the same-drive saved Chat Log (`files`) and the wrong-drive copy (`alt`), then cold-restart.
@@ -1414,13 +1847,45 @@ def about_node(world):
         [("files", saved_rel), ("alt", wrong_drive_rel)]
     )
 
-    # Confirm the wrong-drive node actually exists in the domain graph before checking isolation.
+    # Non-vacuously verify BOTH the same-drive positive control (`files`) AND the wrong-drive
+    # negative control (`alt`) carry full valid `t3_environment`/`t3_project`/`t3_thread`,
+    # exact canonical `t3_about` (`TIDE_LINK`), and active physical file bindings on their
+    # respective physical drives before asserting drive-scoped isolation.
+    same_drive_entry_id = world._manifest_entries[("files", saved_rel)]
+    wrong_drive_entry_id = world._manifest_entries[("alt", wrong_drive_rel)]
+    same_view = world.call(
+        "core_call",
+        operation="graph.view_node",
+        input={"target": {"server": HARBOR_SERVER, "domain": DRIVE}, "node": same_drive_saved_node},
+    )
+    saved_project = _assert_ingested_chat_log_metadata(
+        same_view,
+        label="same-drive saved Chat Log (files)",
+        expected_env=world.environment(),
+        expected_thread=sent_thread,
+        expected_about=TIDE_LINK,
+        expected_entry_id=same_drive_entry_id,
+        expected_rel_path=saved_rel,
+        expected_drive_key=f"{DRIVE}/files",
+        replica_binding=world.replica_file_binding(same_drive_entry_id, same_drive_saved_node),
+    )
     wrong_view = world.call(
         "core_call",
         operation="graph.view_node",
         input={"target": {"server": HARBOR_SERVER, "domain": DRIVE}, "node": wrong_drive_saved_node},
     )
-    same(wrong_view.get("ok"), True, "wrong-drive saved Chat Log ingested into domain graph")
+    _assert_ingested_chat_log_metadata(
+        wrong_view,
+        label="wrong-drive saved Chat Log (alt)",
+        expected_env=world.environment(),
+        expected_project=saved_project,
+        expected_thread=wrong_drive_thread,
+        expected_about=TIDE_LINK,
+        expected_entry_id=wrong_drive_entry_id,
+        expected_rel_path=wrong_drive_rel,
+        expected_drive_key=f"{DRIVE}/alt",
+        replica_binding=world.replica_file_binding(wrong_drive_entry_id, wrong_drive_saved_node),
+    )
 
     # After cold restart (unsaved in-memory index forgotten):
     # - same-drive positive control on `files` matches `TIDE_NODE`,

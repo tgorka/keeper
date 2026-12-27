@@ -1,0 +1,183 @@
+{
+  "about": "Shared cross-language subject-line grammar and Unicode test vectors for story 3.4.",
+  "valid": [
+    {
+      "name": "lf blank separator",
+      "text": "About \"Tide tables\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nCheck paragraph two.",
+      "title": "Tide tables",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Check paragraph two."
+    },
+    {
+      "name": "crlf blank separator",
+      "text": "About \"Tide tables\" (keeper://d/harbor/node/01JH0000000000000000000021):\r\n\r\nCheck paragraph two.",
+      "title": "Tide tables",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Check paragraph two."
+    },
+    {
+      "name": "immediate eof after colon",
+      "text": "About \"Tide tables\" (keeper://d/harbor/node/01JH0000000000000000000021):",
+      "title": "Tide tables",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": ""
+    },
+    {
+      "name": "copyright with emoji variation selector",
+      "text": "About \"\u00a9\ufe0f Notice\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\u00a9\ufe0f Notice",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "registered and trademark with variation selectors",
+      "text": "About \"\u00ae\ufe0f \u2122\ufe0e Marks\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\u00ae\ufe0f \u2122\ufe0e Marks",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "arabic zwnj between letters",
+      "text": "About \"\u0628\u200c\u0647\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\u0628\u200c\u0647",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "emoji zwj sequence",
+      "text": "About \"\ud83d\udc69\u200d\ud83d\udd2c Lab\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\ud83d\udc69\u200d\ud83d\udd2c Lab",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "emoji modifier followed by zwj",
+      "text": "About \"\ud83d\udc69\ud83c\udffd\u200d\ud83d\udd2c Lab\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\ud83d\udc69\ud83c\udffd\u200d\ud83d\udd2c Lab",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    },
+    {
+      "name": "pictograph with vs16 and zwj",
+      "text": "About \"\u2600\ufe0f \ud83c\udff3\ufe0f\u200d\ud83c\udf08\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody",
+      "title": "\u2600\ufe0f \ud83c\udff3\ufe0f\u200d\ud83c\udf08",
+      "domain": "harbor",
+      "nodeId": "01JH0000000000000000000021",
+      "body": "Body"
+    }
+  ],
+  "invalid": [
+    {
+      "name": "arabic format control u0600 before zwj",
+      "text": "About \"x\u0600\u200dy\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "arabic end of ayah u06dd before zwj",
+      "text": "About \"x\u06dd\u200dy\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "arabic format control u0600 standalone",
+      "text": "About \"x\u0600y\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "arabic format control u06dd standalone",
+      "text": "About \"x\u06ddy\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "regional indicator before zwj",
+      "text": "About \"\ud83c\udde6\u200dB\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "regional indicator before vs16",
+      "text": "About \"\ud83c\udde6\ufe0fB\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "latin accented e before zwj",
+      "text": "About \"\u00e9\u200d\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "ascii letter before zwj",
+      "text": "About \"a\u200d\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "ascii letter before vs16",
+      "text": "About \"a\ufe0f\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "ascii letter before vs15",
+      "text": "About \"a\ufe0e\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "variation selector ufe00",
+      "text": "About \"a\ufe00\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "cyrillic before zwnj",
+      "text": "About \"\u0430\u200c\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "bidi override",
+      "text": "About \"safe\u202ename\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "soft hyphen",
+      "text": "About \"soft\u00adhyphen\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "braille blank",
+      "text": "About \"a\u2800b\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "double zwj",
+      "text": "About \"\ud83d\udc69\u200d\u200d\ud83d\udd2c\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "empty title",
+      "text": "About \"\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "whitespace only title",
+      "text": "About \"   \" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "mixed crlf and lf separator",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\r\n\nBody"
+    },
+    {
+      "name": "mixed lf and crlf separator",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\r\nBody"
+    },
+    {
+      "name": "single trailing lf",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n"
+    },
+    {
+      "name": "lone cr",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\r"
+    },
+    {
+      "name": "trailing suffix on line one",
+      "text": "About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021): extra\n\nBody"
+    },
+    {
+      "name": "nested keeper uri in title",
+      "text": "About \"See keeper://d/harbor/node/01JH0000000000000000000022\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "blockquote prefix",
+      "text": "> About \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    },
+    {
+      "name": "second line match",
+      "text": "Intro\nAbout \"Tide\" (keeper://d/harbor/node/01JH0000000000000000000021):\n\nBody"
+    }
+  ]
+}

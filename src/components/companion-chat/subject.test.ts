@@ -1,3 +1,6 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   aboutSubject,
@@ -10,6 +13,30 @@ import {
   TITLE_MAX,
   withSubject,
 } from "./subject";
+
+const SHARED_VECTORS_PATH = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "../../../src-tauri/crates/keeper-ports/tests/subject_vectors.json",
+);
+
+interface SharedSubjectVectors {
+  valid: ReadonlyArray<{
+    name: string;
+    text: string;
+    title: string;
+    domain: string;
+    nodeId: string;
+    body: string;
+  }>;
+  invalid: ReadonlyArray<{
+    name: string;
+    text: string;
+  }>;
+}
+
+const SHARED_VECTORS = JSON.parse(
+  readFileSync(SHARED_VECTORS_PATH, "utf8"),
+) as SharedSubjectVectors;
 
 const WALK = { title: "Harbor walk", link: "keeper://d/tgdrive/node/f-1" };
 
@@ -186,15 +213,55 @@ describe("what a message is about", () => {
     expect(readSubject(text)).toEqual({ subject: null, text });
   });
 
+  it("matches the shared cross-language Unicode and grammar vector file", () => {
+    expect(SHARED_VECTORS.valid.length).toBeGreaterThan(0);
+    expect(SHARED_VECTORS.invalid.length).toBeGreaterThan(0);
+
+    for (const vec of SHARED_VECTORS.valid) {
+      const link = `keeper://d/${vec.domain}/node/${vec.nodeId}`;
+      expect(readSubject(vec.text), `valid vector: ${vec.name}`).toEqual({
+        subject: { title: vec.title, link },
+        text: vec.body,
+      });
+      const formatted = aboutSubject({ title: vec.title, link });
+      expect(formatted, `format valid vector: ${vec.name}`).toBe(
+        `About "${vec.title}" (${link}):\n\n`,
+      );
+      expect(readSubject(formatted), `round-trip valid vector: ${vec.name}`).toEqual({
+        subject: { title: vec.title, link },
+        text: "",
+      });
+    }
+
+    for (const vec of SHARED_VECTORS.invalid) {
+      expect(readSubject(vec.text), `invalid vector: ${vec.name}`).toEqual({
+        subject: null,
+        text: vec.text,
+      });
+    }
+  });
+
   it("matches the shared Unicode joiner and variation-selector corpus across reader and formatter", () => {
-    // Disallowed predecessors for U+200C / U+200D / U+FE0E / U+FE0F and U+FE00..U+FE0D.
-    for (const bad of ["é\u200D", "a\u200D", "a\uFE0F", "a\uFE0E", "a\uFE00"]) {
+    // Disallowed format controls and predecessors for U+200C / U+200D / U+FE0E / U+FE0F and U+FE00..U+FE0D.
+    for (const bad of [
+      "x\u0600\u200Dy",
+      "x\u06DD\u200Dy",
+      "\u{1F1E6}\u200DB",
+      "\u{1F1E6}\uFE0FB",
+      "é\u200D",
+      "a\u200D",
+      "a\uFE0F",
+      "a\uFE0E",
+      "a\uFE00",
+    ]) {
       const raw = `About "${bad}" (${WALK.link}):\n\nBody`;
       expect(readSubject(raw), `readSubject(${JSON.stringify(bad)})`).toEqual({
         subject: null,
         text: raw,
       });
       const formatted = aboutSubject({ ...WALK, title: bad });
+      expect(formatted).not.toContain("\u0600");
+      expect(formatted).not.toContain("\u06DD");
       expect(formatted).not.toContain("\u200D");
       expect(formatted).not.toContain("\uFE0F");
       expect(formatted).not.toContain("\uFE0E");
@@ -202,8 +269,11 @@ describe("what a message is about", () => {
       expect(readSubject(formatted).subject).not.toBeNull();
     }
 
-    // Allowed predecessors: Arabic script, Extended Pictographic, Emoji Modifier, and U+FE0F.
+    // Allowed predecessors: Arabic letters (excluding Cf), Extended Pictographic (including ©/®/™),
+    // Emoji Modifier, and U+FE0F.
     for (const good of [
+      "\u00A9\uFE0F Notice",
+      "\u00AE\uFE0F \u2122\uFE0E Marks",
       "\u0628\u200C\u0647",
       "👩\u200D🔬",
       "☀\uFE0F",

@@ -1,5 +1,5 @@
 /**
- * Shared synchronous graph-node target resolver for Ask about this (story 3.4, A3-REQ-05).
+ * Shared synchronous graph-node target resolver for Ask about this (story 3.4).
  *
  * Resolves `{ server, domain, nodeId, title, link }` from the current River model before any
  * asynchronous work begins. Scope equality is `(server, domain, nodeId)`. Validates canonical
@@ -172,7 +172,7 @@ export interface PlaceNodeResolverContext {
   atlas?: Atlas | null;
   /** Currently rendered River frame: provides fresh live place proof without relying on forgotten Atlas history. */
   frame?: AtlasFrame | null;
-  /** Currently resolved live link state (e.g. `places.links.get`); never accepts gone, failed, or stale links. */
+  /** Currently resolved live link proof (e.g. `places.links.proof`); never accepts gone, failed, or stale links. */
   getLink?: (link: string) => LinkState | undefined;
 }
 
@@ -240,11 +240,13 @@ export function resolvePlaceNode(
       ? source.drive.server
       : null;
 
-  // 1. Fresh non-stale live entry from `places.links.get(link)` with exact verified drive and node.
+  // 1. Fresh non-stale live entry from `places.links.proof(link)` with exact verified drive and node.
   if (linkState !== undefined) {
     if (linkState.drive.domain !== parsed.domain) return NONE;
     if (expectedServer !== null && linkState.drive.server !== expectedServer) return NONE;
-    if (context?.atlas != null) {
+    if (linkState.nodeId !== undefined) {
+      if (linkState.nodeId !== parsed.node) return NONE;
+    } else if (context?.atlas != null) {
       const hasExactPlace = context.atlas
         .placesOf(linkState.hit.node.id)
         .some(

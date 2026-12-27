@@ -1,6 +1,6 @@
 /**
  * Node → conversation & node → promotion doors (story 2.6, C2-REQ-17, CV/AD-2, CV/AD-3, CV/AD-5)
- * and shared single-flight Ask runner (story 3.4, A3-REQ-05).
+ * and shared single-flight Ask runner (story 3.4).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";

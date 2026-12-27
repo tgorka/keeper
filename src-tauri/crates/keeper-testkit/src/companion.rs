@@ -19,16 +19,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
 use keeper_ports::companion::{
-    AboutDriveError, AboutDriveReply, AboutDriveTarget, Archived, BoxFuture, BoxStream, Change,
-    Clock, CompanionError, CompanionServer, Consent, ConsentScope, Cursor, DriveError, DriveFacts,
-    Drives, Grant, GrantState, History, LinkState, LinkedThreads, ListAccess, NeighbourDriveQuery,
-    NeighbourDriveReply, NeighbourFacts, NeighbourFileRequest, NeighbourNoteRequest, Organize,
-    Page, ProjectRecord, Refusal, ResolvedNeighbourNode, ResolvedNeighbourSubject, RunPhase,
-    SecretError, Secrets, ServerFacts, ServerLink, SessionFile, Snapshot, SpeechFault,
-    SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta, ThreadItem, ThreadRecord,
-    ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode, WindowPlace,
-    WindowSession, WindowTarget, WorkflowRunRecord, WorkflowsSnapshot, WorkflowsWatchEvent,
-    Written,
+    AboutDriveError, AboutDriveReply, AboutDriveTarget, AboutSourceFreshness, Archived, BoxFuture,
+    BoxStream, Change, Clock, CompanionError, CompanionServer, Consent, ConsentScope, Cursor,
+    DriveError, DriveFacts, Drives, Grant, GrantState, History, LinkState, LinkedThreads,
+    ListAccess, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts, NeighbourFileRequest,
+    NeighbourNoteRequest, Organize, Page, ProjectRecord, Refusal, ResolvedNeighbourNode,
+    ResolvedNeighbourSubject, RunPhase, SecretError, Secrets, ServerFacts, ServerLink, SessionFile,
+    Snapshot, SpeechFault, SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta,
+    ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode,
+    WindowPlace, WindowSession, WindowTarget, WorkflowRunRecord, WorkflowsSnapshot,
+    WorkflowsWatchEvent, Written,
 };
 use tokio::sync::{watch, Notify};
 
@@ -1795,6 +1795,20 @@ impl History for MemoryHistory {
 
 type ResolveGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
 
+struct FixedAboutSourceFreshness {
+    expected_stamp: String,
+    expected_binding_rev: u64,
+    current_stamp: Arc<Mutex<String>>,
+    current_binding_rev: Arc<AtomicU64>,
+}
+
+impl AboutSourceFreshness for FixedAboutSourceFreshness {
+    fn is_still_fresh(&self) -> bool {
+        self.current_binding_rev.load(Ordering::SeqCst) == self.expected_binding_rev
+            && *lock(&self.current_stamp) == self.expected_stamp
+    }
+}
+
 /// The drives a test says this device holds, and the folders of them it says
 /// this device keeps: none until [`FixedDrives::keep`].
 #[derive(Default)]
@@ -1807,8 +1821,8 @@ pub struct FixedDrives {
     neighbour_notes: Mutex<HashMap<NeighbourNoteRequest, ResolvedNeighbourNode>>,
     neighbour_subjects: Mutex<HashMap<(String, String), ResolvedNeighbourSubject>>,
     neighbours_partial: AtomicBool,
-    neighbours_stamp: Mutex<String>,
-    binding_rev: std::sync::atomic::AtomicU64,
+    neighbours_stamp: Arc<Mutex<String>>,
+    binding_rev: Arc<AtomicU64>,
     resolve_gate: Mutex<Option<ResolveGate>>,
     resolve_entered: Mutex<Option<Arc<Notify>>>,
     stamp_gate: Mutex<Option<ResolveGate>>,
@@ -2179,6 +2193,14 @@ impl Drives for FixedDrives {
                 .neighbours_stamp(cancelled)
                 .ok_or(AboutDriveError::Cancelled)?;
         }
+        if reply.source_freshness.is_none() {
+            reply.source_freshness = Some(Arc::new(FixedAboutSourceFreshness {
+                expected_stamp: reply.stamp.clone(),
+                expected_binding_rev: self.binding_rev.load(Ordering::SeqCst),
+                current_stamp: Arc::clone(&self.neighbours_stamp),
+                current_binding_rev: Arc::clone(&self.binding_rev),
+            }));
+        }
         Ok(reply)
     }
 }
@@ -2495,6 +2517,7 @@ mod tests {
                 }),
                 stamp: String::new(),
                 partial: false,
+                source_freshness: None,
             }),
         );
         let reply = drives
@@ -2503,6 +2526,17 @@ mod tests {
         assert_eq!(reply.stamp, "stamp-1");
         assert_eq!(reply.candidates.len(), 1);
         assert!(reply.target_saved.is_some());
+        let freshness = reply
+            .source_freshness
+            .as_ref()
+            .expect("FixedDrives attaches in-memory freshness token");
+        assert!(freshness.is_still_fresh());
+        drives.set_neighbours_stamp("stamp-2");
+        assert!(!freshness.is_still_fresh());
+        drives.set_neighbours_stamp("stamp-1");
+        assert!(freshness.is_still_fresh());
+        drives.bump_binding_revision();
+        assert!(!freshness.is_still_fresh());
 
         cancelled.store(true, Ordering::Release);
         assert_eq!(

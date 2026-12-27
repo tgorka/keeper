@@ -34,7 +34,7 @@ import type { FileOpenMode } from "./open-file-mode";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceMark, type Referring } from "./reference";
 import { awaited, counted, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
-import { answerTitle, hitTitle, SEARCH_STONE } from "./search-found";
+import { answerTitle, type FoundIn, hitTitle, SEARCH_STONE } from "./search-found";
 import type { SearchQuestion } from "./search-question";
 import type { JourneyShell } from "./shell-port";
 import { Lantern } from "./stone";
@@ -785,6 +785,30 @@ export interface FoundKeyHost {
   setInspector(open: boolean): void;
 }
 
+/**
+ * Where most of `hits` are, for the bank: the collections that hold them, fullest first. Nothing
+ * when they are all in one, or in none. The stone the person is on stands on the other bank already
+ * (`here`), and the root holds everything: neither is offered.
+ */
+export function foundIn(
+  hits: readonly SearchHit[],
+  here: string,
+  isRoot: (id: string) => boolean,
+): FoundIn[] {
+  const held = new Map<string, FoundIn>();
+  for (const { placed } of hits) {
+    const node = placed?.collection;
+    if (node == null) continue;
+    const one = held.get(node.id) ?? { node, count: 0 };
+    one.count += 1;
+    held.set(node.id, one);
+  }
+  if (held.size < 2) return [];
+  return [...held.values()]
+    .filter(({ node }) => node.id !== here && !isRoot(node.id))
+    .sort((a, b) => b.count - a.count);
+}
+
 /** "9 found here"; "9+" while not all of the answer is read. */
 export function foundNote(
   holding: readonly { node: GraphRiverNodeVm; count: number }[],
@@ -793,6 +817,115 @@ export function foundNote(
 ): string {
   const count = holding.find(({ node }) => node.id === id)?.count ?? 0;
   return `${count}${rest ? "+" : ""} found here`;
+}
+
+const FIRST_FOUND = `[data-index="0"] [data-row-of="${SEARCH_STONE}"]`;
+const FOUND_STONE = "[data-search-answer]";
+
+/** First focusable target on the standing search stone, or `null` when none stands. */
+export function foundTarget(map: HTMLElement | null, top: string | null) {
+  const answer = map?.querySelector<HTMLElement>(FOUND_STONE) ?? null;
+  if (answer === null) return null;
+  const first = answer.querySelector<HTMLElement>(FIRST_FOUND);
+  const list = answer.querySelector<HTMLElement>(".journey-face-scroller");
+  const table = answer.querySelector<HTMLElement>("[data-answer-table]");
+  const scroll = table === null && first === null && top !== null;
+  return {
+    list,
+    table,
+    scroll,
+    target: scroll
+      ? list === null
+        ? answer
+        : null
+      : (first ?? table?.querySelector<HTMLElement>("[data-row]") ?? table ?? answer),
+  };
+}
+
+/** Focus the first result, or the search stone when it lists none; whether one stands. */
+export function focusFoundOn(
+  map: HTMLElement | null,
+  top: string | null,
+  setRevealFound: (id: string | null) => void,
+): boolean {
+  const at = foundTarget(map, top);
+  if (at === null) return false;
+  if (at.scroll) {
+    at.target?.focus({ preventScroll: true });
+    setRevealFound(top);
+    return true;
+  }
+  for (const one of [at.list, at.table]) if (one !== null) one.scrollTop = 0;
+  at.target?.focus({ preventScroll: true });
+  return true;
+}
+
+/** Restore focus after a background search tick removes or reorders the focused result. */
+export function focusAfterSearchTick(
+  map: HTMLElement | null,
+  focused: string | null,
+  found: SearchAnswer | null,
+  was: SearchAnswer | null,
+  prevOrder: SearchOrder,
+  order: SearchOrder,
+  focusFound: () => void,
+  focusBar: () => void,
+  setRevealFound: (id: string | null) => void,
+): void {
+  if (focused === null || found === null || was?.question !== found.question) return;
+  if (document.activeElement !== document.body) return;
+  if (order !== prevOrder) {
+    focusFound();
+    return;
+  }
+  const has = (id: string) => found.hits.some((hit) => hit.id === id);
+  if (has(focused)) {
+    setRevealFound(focused);
+    return;
+  }
+  const at = was.hits.findIndex(({ id }) => id === focused);
+  const next = was.hits.slice(at + 1).find(({ id }) => has(id));
+  if (next === undefined) {
+    focusBar();
+    return;
+  }
+  const row = map?.querySelector<HTMLElement>(`[data-row="${CSS.escape(next.id)}"]`);
+  if (row == null) setRevealFound(next.id);
+  else row.focus();
+}
+
+/** Travel to the collection holding a search hit and select it there. */
+export function showFoundOnMap(
+  hit: FinderHit,
+  drive: DomainVm,
+  host: {
+    frameFocus: string;
+    leave(through: string | null): void;
+    toMap(holder: string | null): void;
+    leaveFilter(): void;
+    uncover(drives: readonly DomainVm[]): void;
+    clearIncoming(): void;
+    select(next: {
+      id: string;
+      holder: string | null;
+      node: GraphRiverNodeVm;
+      path: readonly GraphRiverNodeVm[];
+    }): void;
+    reveal(id: string): void;
+    endSearch(): void;
+    travel(to: string, depth: number): void;
+  },
+): void {
+  const holder = hit.collection?.id ?? null;
+  host.leave(hit.node.id);
+  host.toMap(holder);
+  host.leaveFilter();
+  host.uncover([drive]);
+  host.clearIncoming();
+  host.select({ id: hit.node.id, holder, node: hit.node, path: hit.path });
+  host.reveal(hit.node.id);
+  if (holder === null || holder === host.frameFocus) host.endSearch();
+  else host.travel(holder, Math.max(hit.path.length, 1));
 }
 
 /** A key on the map while an answer stands; whether it was the search's. */

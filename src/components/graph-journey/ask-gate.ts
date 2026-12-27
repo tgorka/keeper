@@ -1,5 +1,5 @@
 /**
- * Minimal static gate and shared single-flight token for "Ask about this…" (story 3.4, A3-REQ-05).
+ * Minimal static gate and shared single-flight token for "Ask about this…" (story 3.4).
  */
 import { useCallback, useSyncExternalStore } from "react";
 import type { JourneyConversationShell } from "./shell-port";

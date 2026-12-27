@@ -1393,6 +1393,11 @@ impl Owner {
                     // Before the reply, so before any round can journal
                     // a refusal of theirs beside this commit.
                     self.set_aside(earlier, commit);
+                    // Publish the new `rows`/`outbox` state before replying so
+                    // synchronous in-memory freshness checks observe committed
+                    // local writes immediately (including before `drive()`).
+                    self.absorb_changes();
+                    self.publish();
                 }
                 let _ = reply.send(outcome);
             }
@@ -1461,6 +1466,8 @@ impl Owner {
                     self.dirty = true;
                     // As for `Mutate`: before the reply, so before any round.
                     self.set_aside(earlier, commit);
+                    self.absorb_changes();
+                    self.publish();
                 }
                 let _ = reply.send(outcome);
                 self.enforce_cache();
@@ -1893,6 +1900,7 @@ impl Owner {
         }
         self.settle_superseded();
         self.absorb_changes();
+        self.publish();
         // An outcome may have made an upload refusal moot.
         self.prune_refusals();
         // A commit the server took no longer pins its blobs.

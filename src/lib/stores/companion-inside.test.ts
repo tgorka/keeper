@@ -742,7 +742,7 @@ describe("a key that is held", () => {
   });
 });
 
-describe("one-shot Ask draft fencing (story 3.4, A3-REQ-05)", () => {
+describe("one-shot Ask draft fencing (story 3.4)", () => {
   afterEach(() => {
     resetCompanionForTest();
   });

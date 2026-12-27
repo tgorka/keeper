@@ -27,8 +27,8 @@ mod lent;
 
 pub use history::{
     AboutDriveCandidate, AboutDriveError, AboutDriveRelation, AboutDriveReply, AboutDriveTarget,
-    AboutSavedSelf, Consent, ConsentScope, DriveError, DriveFacts, Drives, History,
-    NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
+    AboutSavedSelf, AboutSourceFreshness, Consent, ConsentScope, DriveError, DriveFacts, Drives,
+    History, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
     NeighbourNoteTarget, Reader, ResolvedNeighbourKind, ResolvedNeighbourNode,
     ResolvedNeighbourSubject, SessionFile, StoreError, Written,
 };
@@ -398,32 +398,288 @@ impl std::fmt::Debug for ParsedSubjectLine<'_> {
     }
 }
 
-/// Invisible, bidi, or default-ignorable code points forbidden inside a subject
-/// title or decoded node id. Standalone joiners/variation selectors are checked
-/// with their preceding character in [`title_has_forbidden_char`].
+/// Sorted, disjoint inclusive Unicode 17.0 code-point ranges for
+/// `(\p{Cc} | \p{Cf} | \p{Default_Ignorable_Code_Point} | U+2028 | U+2029 | U+2800)`
+/// excluding the conditional joiner/variation-selector set
+/// `{U+200C, U+200D, U+FE0E, U+FE0F}`. Shared with TypeScript `people.ts` and
+/// `subject.ts` so every `Cc`, `Cf` (including Arabic `U+0600..=U+0605`,
+/// `U+061C`, `U+06DD`, `U+0890..=U+0891`, `U+08E2`), and `Default_Ignorable`
+/// scalar is refused identically across both runtimes.
+const FORBIDDEN_UNSEEN_ALWAYS_RANGES: &[(u32, u32)] = &[
+    (0x0000, 0x001f),
+    (0x007f, 0x009f),
+    (0x00ad, 0x00ad),
+    (0x034f, 0x034f),
+    (0x0600, 0x0605),
+    (0x061c, 0x061c),
+    (0x06dd, 0x06dd),
+    (0x070f, 0x070f),
+    (0x0890, 0x0891),
+    (0x08e2, 0x08e2),
+    (0x115f, 0x1160),
+    (0x17b4, 0x17b5),
+    (0x180b, 0x180f),
+    (0x200b, 0x200b),
+    (0x200e, 0x200f),
+    (0x2028, 0x202e),
+    (0x2060, 0x206f),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xfe00, 0xfe0d),
+    (0xfeff, 0xfeff),
+    (0xffa0, 0xffa0),
+    (0xfff0, 0xfffb),
+    (0x110bd, 0x110bd),
+    (0x110cd, 0x110cd),
+    (0x13430, 0x1343f),
+    (0x1bca0, 0x1bca3),
+    (0x1d173, 0x1d17a),
+    (0xe0000, 0xe0fff),
+];
+
+/// Sorted, disjoint inclusive Unicode 17.0 code-point ranges for the exact
+/// allowed predecessor set of conditional joiners (`U+200C`, `U+200D`) and
+/// variation selectors (`U+FE0E`, `U+FE0F`):
+/// `(\p{Extended_Pictographic} | \p{Emoji_Modifier} | (\p{Script=Arabic} & !\p{Cf}) | U+FE0F)`.
+/// Excludes all `Cf` controls (such as `U+0600`, `U+06DD`) and Regional
+/// Indicators (`U+1F1E6..=U+1F1FF`), while admitting `©` (`U+00A9`), `®`
+/// (`U+00AE`), `™` (`U+2122`), and every exact `Extended_Pictographic`,
+/// `Emoji_Modifier`, and non-`Cf` `Script=Arabic` scalar.
+const ALLOWED_JOINER_OR_VS_PREDECESSOR_RANGES: &[(u32, u32)] = &[
+    (0x00a9, 0x00a9),
+    (0x00ae, 0x00ae),
+    (0x0606, 0x060b),
+    (0x060d, 0x061a),
+    (0x061d, 0x061e),
+    (0x0620, 0x063f),
+    (0x0641, 0x064a),
+    (0x0656, 0x066f),
+    (0x0671, 0x06dc),
+    (0x06de, 0x06ff),
+    (0x0750, 0x077f),
+    (0x0870, 0x088f),
+    (0x0897, 0x08e1),
+    (0x08e3, 0x08ff),
+    (0x203c, 0x203c),
+    (0x2049, 0x2049),
+    (0x2122, 0x2122),
+    (0x2139, 0x2139),
+    (0x2194, 0x2199),
+    (0x21a9, 0x21aa),
+    (0x231a, 0x231b),
+    (0x2328, 0x2328),
+    (0x23cf, 0x23cf),
+    (0x23e9, 0x23f3),
+    (0x23f8, 0x23fa),
+    (0x24c2, 0x24c2),
+    (0x25aa, 0x25ab),
+    (0x25b6, 0x25b6),
+    (0x25c0, 0x25c0),
+    (0x25fb, 0x25fe),
+    (0x2600, 0x2604),
+    (0x260e, 0x260e),
+    (0x2611, 0x2611),
+    (0x2614, 0x2615),
+    (0x2618, 0x2618),
+    (0x261d, 0x261d),
+    (0x2620, 0x2620),
+    (0x2622, 0x2623),
+    (0x2626, 0x2626),
+    (0x262a, 0x262a),
+    (0x262e, 0x262f),
+    (0x2638, 0x263a),
+    (0x2640, 0x2640),
+    (0x2642, 0x2642),
+    (0x2648, 0x2653),
+    (0x265f, 0x2660),
+    (0x2663, 0x2663),
+    (0x2665, 0x2666),
+    (0x2668, 0x2668),
+    (0x267b, 0x267b),
+    (0x267e, 0x267f),
+    (0x2692, 0x2697),
+    (0x2699, 0x2699),
+    (0x269b, 0x269c),
+    (0x26a0, 0x26a1),
+    (0x26a7, 0x26a7),
+    (0x26aa, 0x26ab),
+    (0x26b0, 0x26b1),
+    (0x26bd, 0x26be),
+    (0x26c4, 0x26c5),
+    (0x26c8, 0x26c8),
+    (0x26ce, 0x26cf),
+    (0x26d1, 0x26d1),
+    (0x26d3, 0x26d4),
+    (0x26e9, 0x26ea),
+    (0x26f0, 0x26f5),
+    (0x26f7, 0x26fa),
+    (0x26fd, 0x26fd),
+    (0x2702, 0x2702),
+    (0x2705, 0x2705),
+    (0x2708, 0x270d),
+    (0x270f, 0x270f),
+    (0x2712, 0x2712),
+    (0x2714, 0x2714),
+    (0x2716, 0x2716),
+    (0x271d, 0x271d),
+    (0x2721, 0x2721),
+    (0x2728, 0x2728),
+    (0x2733, 0x2734),
+    (0x2744, 0x2744),
+    (0x2747, 0x2747),
+    (0x274c, 0x274c),
+    (0x274e, 0x274e),
+    (0x2753, 0x2755),
+    (0x2757, 0x2757),
+    (0x2763, 0x2764),
+    (0x2795, 0x2797),
+    (0x27a1, 0x27a1),
+    (0x27b0, 0x27b0),
+    (0x27bf, 0x27bf),
+    (0x2934, 0x2935),
+    (0x2b05, 0x2b07),
+    (0x2b1b, 0x2b1c),
+    (0x2b50, 0x2b50),
+    (0x2b55, 0x2b55),
+    (0x3030, 0x3030),
+    (0x303d, 0x303d),
+    (0x3297, 0x3297),
+    (0x3299, 0x3299),
+    (0xfb50, 0xfd3d),
+    (0xfd40, 0xfdcf),
+    (0xfdf0, 0xfdff),
+    (0xfe0f, 0xfe0f),
+    (0xfe70, 0xfe74),
+    (0xfe76, 0xfefc),
+    (0x10e60, 0x10e7e),
+    (0x10ec2, 0x10ec7),
+    (0x10ed0, 0x10ed8),
+    (0x10efa, 0x10eff),
+    (0x1ee00, 0x1ee03),
+    (0x1ee05, 0x1ee1f),
+    (0x1ee21, 0x1ee22),
+    (0x1ee24, 0x1ee24),
+    (0x1ee27, 0x1ee27),
+    (0x1ee29, 0x1ee32),
+    (0x1ee34, 0x1ee37),
+    (0x1ee39, 0x1ee39),
+    (0x1ee3b, 0x1ee3b),
+    (0x1ee42, 0x1ee42),
+    (0x1ee47, 0x1ee47),
+    (0x1ee49, 0x1ee49),
+    (0x1ee4b, 0x1ee4b),
+    (0x1ee4d, 0x1ee4f),
+    (0x1ee51, 0x1ee52),
+    (0x1ee54, 0x1ee54),
+    (0x1ee57, 0x1ee57),
+    (0x1ee59, 0x1ee59),
+    (0x1ee5b, 0x1ee5b),
+    (0x1ee5d, 0x1ee5d),
+    (0x1ee5f, 0x1ee5f),
+    (0x1ee61, 0x1ee62),
+    (0x1ee64, 0x1ee64),
+    (0x1ee67, 0x1ee6a),
+    (0x1ee6c, 0x1ee72),
+    (0x1ee74, 0x1ee77),
+    (0x1ee79, 0x1ee7c),
+    (0x1ee7e, 0x1ee7e),
+    (0x1ee80, 0x1ee89),
+    (0x1ee8b, 0x1ee9b),
+    (0x1eea1, 0x1eea3),
+    (0x1eea5, 0x1eea9),
+    (0x1eeab, 0x1eebb),
+    (0x1eef0, 0x1eef1),
+    (0x1f004, 0x1f004),
+    (0x1f02c, 0x1f02f),
+    (0x1f094, 0x1f09f),
+    (0x1f0af, 0x1f0b0),
+    (0x1f0c0, 0x1f0c0),
+    (0x1f0cf, 0x1f0d0),
+    (0x1f0f6, 0x1f0ff),
+    (0x1f170, 0x1f171),
+    (0x1f17e, 0x1f17f),
+    (0x1f18e, 0x1f18e),
+    (0x1f191, 0x1f19a),
+    (0x1f1ae, 0x1f1e5),
+    (0x1f201, 0x1f20f),
+    (0x1f21a, 0x1f21a),
+    (0x1f22f, 0x1f22f),
+    (0x1f232, 0x1f23a),
+    (0x1f23c, 0x1f23f),
+    (0x1f249, 0x1f25f),
+    (0x1f266, 0x1f321),
+    (0x1f324, 0x1f393),
+    (0x1f396, 0x1f397),
+    (0x1f399, 0x1f39b),
+    (0x1f39e, 0x1f3f0),
+    (0x1f3f3, 0x1f3f5),
+    (0x1f3f7, 0x1f4fd),
+    (0x1f4ff, 0x1f53d),
+    (0x1f549, 0x1f54e),
+    (0x1f550, 0x1f567),
+    (0x1f56f, 0x1f570),
+    (0x1f573, 0x1f57a),
+    (0x1f587, 0x1f587),
+    (0x1f58a, 0x1f58d),
+    (0x1f590, 0x1f590),
+    (0x1f595, 0x1f596),
+    (0x1f5a4, 0x1f5a5),
+    (0x1f5a8, 0x1f5a8),
+    (0x1f5b1, 0x1f5b2),
+    (0x1f5bc, 0x1f5bc),
+    (0x1f5c2, 0x1f5c4),
+    (0x1f5d1, 0x1f5d3),
+    (0x1f5dc, 0x1f5de),
+    (0x1f5e1, 0x1f5e1),
+    (0x1f5e3, 0x1f5e3),
+    (0x1f5e8, 0x1f5e8),
+    (0x1f5ef, 0x1f5ef),
+    (0x1f5f3, 0x1f5f3),
+    (0x1f5fa, 0x1f64f),
+    (0x1f680, 0x1f6c5),
+    (0x1f6cb, 0x1f6d2),
+    (0x1f6d5, 0x1f6e5),
+    (0x1f6e9, 0x1f6e9),
+    (0x1f6eb, 0x1f6f0),
+    (0x1f6f3, 0x1f6ff),
+    (0x1f7da, 0x1f7ff),
+    (0x1f80c, 0x1f80f),
+    (0x1f848, 0x1f84f),
+    (0x1f85a, 0x1f85f),
+    (0x1f888, 0x1f88f),
+    (0x1f8ae, 0x1f8af),
+    (0x1f8bc, 0x1f8bf),
+    (0x1f8c2, 0x1f8cf),
+    (0x1f8d9, 0x1f8ff),
+    (0x1f90c, 0x1f93a),
+    (0x1f93c, 0x1f945),
+    (0x1f947, 0x1f9ff),
+    (0x1fa58, 0x1fa5f),
+    (0x1fa6e, 0x1faff),
+    (0x1fc00, 0x1fffd),
+];
+
+fn in_ranges(code: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges
+        .binary_search_by(|&(start, end)| {
+            if code < start {
+                std::cmp::Ordering::Greater
+            } else if code > end {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Invisible, format-control (`Cf`), control (`Cc`), or default-ignorable code
+/// points always forbidden inside a subject title or decoded node id.
+/// Standalone joiners/variation selectors (`U+200C`, `U+200D`, `U+FE0E`,
+/// `U+FE0F`) are checked with their preceding character in
+/// [`title_has_forbidden_char`].
 fn forbidden_invisible_always(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00ad}'
-            | '\u{034f}'
-            | '\u{061c}'
-            | '\u{115f}'..='\u{1160}'
-            | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}'
-            | '\u{200b}'
-            | '\u{200e}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{2800}'
-            | '\u{3164}'
-            | '\u{fe00}'..='\u{fe0d}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}'
-            | '\u{1bca0}'..='\u{1bca3}'
-            | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}'
-    )
+    in_ranges(c as u32, FORBIDDEN_UNSEEN_ALWAYS_RANGES)
 }
 
 fn is_conditional_joiner_or_vs(c: char) -> bool {
@@ -431,50 +687,11 @@ fn is_conditional_joiner_or_vs(c: char) -> bool {
 }
 
 /// Exact allowed predecessor set for conditional joiners (`U+200C`, `U+200D`)
-/// and variation selectors (`U+FE0E`, `U+FE0F`), shared with TypeScript
-/// `subject.ts`: `U+FE0F`, Arabic script (excluding `U+061C` and `U+FEFF`),
-/// Emoji Modifier (`U+1F3FB..=U+1F3FF`), and Extended Pictographic ranges.
+/// and variation selectors (`U+FE0E`, `U+FE0F`), derived from pinned Unicode
+/// 17.0 properties shared with TypeScript `subject.ts`:
+/// `Extended_Pictographic | Emoji_Modifier | (Script=Arabic & !Cf) | U+FE0F`.
 fn is_allowed_joiner_or_vs_predecessor(p: char) -> bool {
-    let code = p as u32;
-    if code == 0xfe0f {
-        return true;
-    }
-    let is_arabic = matches!(
-        code,
-        0x0600..=0x06ff
-            | 0x0750..=0x077f
-            | 0x0870..=0x08ff
-            | 0xfb50..=0xfdff
-            | 0xfe70..=0xfeff
-    ) && code != 0x061c
-        && code != 0xfeff;
-    if is_arabic {
-        return true;
-    }
-    if (0x1f3fb..=0x1f3ff).contains(&code) {
-        return true;
-    }
-    matches!(
-        code,
-        0x2600..=0x27bf
-            | 0x1f000..=0x1faff
-            | 0x231a..=0x231b
-            | 0x23e9..=0x23f3
-            | 0x23f8..=0x23fa
-            | 0x25aa..=0x25ab
-            | 0x25b6
-            | 0x25c0
-            | 0x25fb..=0x25fe
-            | 0x2934..=0x2935
-            | 0x2b05..=0x2b07
-            | 0x2b1b..=0x2b1c
-            | 0x2b50
-            | 0x2b55
-            | 0x3030
-            | 0x303d
-            | 0x3297
-            | 0x3299
-    )
+    in_ranges(p as u32, ALLOWED_JOINER_OR_VS_PREDECESSOR_RANGES)
 }
 
 fn title_has_forbidden_char(title: &str) -> bool {
@@ -1572,6 +1789,7 @@ mod tests {
             target_saved: Some(saved_self.clone()),
             stamp: "SENTINEL-STAMP".to_owned(),
             partial: true,
+            source_freshness: None,
         };
         for printed in [
             format!("{target:?}"),
@@ -1664,6 +1882,128 @@ mod tests {
         assert!(!is_valid_subject_node_id("bad\u{fffd}id"));
         assert!(!is_valid_subject_node_id("bad\u{200d}id"));
         assert!(!is_valid_subject_node_id("bad\u{fe0f}id"));
+        assert!(!is_valid_subject_node_id("bad\u{0600}id"));
+        assert!(!is_valid_subject_node_id("bad\u{06dd}id"));
+
+        // Verify pinned Unicode table invariants: strictly sorted, non-overlapping,
+        // non-adjacent, valid scalars, and disjoint from always-forbidden vs
+        // conditional/predecessor sets.
+        let check_sorted_disjoint = |name: &str, ranges: &[(u32, u32)]| {
+            assert!(!ranges.is_empty(), "{name} must not be empty");
+            let mut prev_end: Option<u32> = None;
+            for &(start, end) in ranges {
+                assert!(start <= end, "{name}: inverted range {start:#x}..={end:#x}");
+                assert!(
+                    end <= 0x10_ffff,
+                    "{name}: out-of-bounds scalar {start:#x}..={end:#x}"
+                );
+                assert!(
+                    !(start <= 0xdfff && end >= 0xd800),
+                    "{name}: range overlaps surrogates {start:#x}..={end:#x}"
+                );
+                if let Some(prev) = prev_end {
+                    assert!(
+                        prev + 1 < start,
+                        "{name}: unsorted/overlapping/adjacent {prev:#x} and {start:#x}"
+                    );
+                }
+                prev_end = Some(end);
+            }
+        };
+        check_sorted_disjoint(
+            "FORBIDDEN_UNSEEN_ALWAYS_RANGES",
+            FORBIDDEN_UNSEEN_ALWAYS_RANGES,
+        );
+        check_sorted_disjoint(
+            "ALLOWED_JOINER_OR_VS_PREDECESSOR_RANGES",
+            ALLOWED_JOINER_OR_VS_PREDECESSOR_RANGES,
+        );
+        for c in ['\u{200c}', '\u{200d}', '\u{fe0e}', '\u{fe0f}'] {
+            assert!(
+                !forbidden_invisible_always(c),
+                "conditional scalar U+{:04X} must not be in always-forbidden table",
+                c as u32
+            );
+        }
+        for &(start, end) in ALLOWED_JOINER_OR_VS_PREDECESSOR_RANGES {
+            for code in start..=end {
+                if let Some(ch) = char::from_u32(code) {
+                    assert!(
+                        !forbidden_invisible_always(ch),
+                        "predecessor scalar U+{code:04X} must never overlap always-forbidden table"
+                    );
+                }
+            }
+        }
+        for cf in [
+            '\u{0600}',
+            '\u{0605}',
+            '\u{061c}',
+            '\u{06dd}',
+            '\u{070f}',
+            '\u{0890}',
+            '\u{0891}',
+            '\u{08e2}',
+            '\u{110bd}',
+            '\u{110cd}',
+            '\u{13430}',
+        ] {
+            assert!(
+                forbidden_invisible_always(cf),
+                "format control U+{:04X} must be forbidden",
+                cf as u32
+            );
+            assert!(
+                !is_allowed_joiner_or_vs_predecessor(cf),
+                "format control U+{:04X} must not be an allowed joiner predecessor",
+                cf as u32
+            );
+        }
+        assert!(!is_allowed_joiner_or_vs_predecessor('\u{1f1e6}'));
+        assert!(is_allowed_joiner_or_vs_predecessor('\u{00a9}'));
+        assert!(is_allowed_joiner_or_vs_predecessor('\u{00ae}'));
+        assert!(is_allowed_joiner_or_vs_predecessor('\u{2122}'));
+    }
+
+    /// Story 3.4: Consume the shared cross-language `subject_vectors.json`
+    /// fixture directly so Rust and TypeScript stay in lockstep on every
+    /// valid and invalid subject vector (including `U+0600`, `U+06DD`,
+    /// regional indicators, `©\u{FE0F}`, `®\u{FE0F}`, `™\u{FE0E}`).
+    #[test]
+    fn parse_about_subject_line_matches_shared_subject_vectors() {
+        let doc: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/subject_vectors.json"))
+                .expect("parse subject_vectors.json");
+        let valid = doc["valid"].as_array().expect("valid array");
+        let invalid = doc["invalid"].as_array().expect("invalid array");
+        assert!(!valid.is_empty(), "valid vector corpus must be non-empty");
+        assert!(
+            !invalid.is_empty(),
+            "invalid vector corpus must be non-empty"
+        );
+
+        for entry in valid {
+            let name = entry["name"].as_str().expect("name");
+            let text = entry["text"].as_str().expect("text");
+            let want_title = entry["title"].as_str().expect("title");
+            let domain = entry["domain"].as_str().expect("domain");
+            let node_id = entry["nodeId"].as_str().expect("nodeId");
+            let want_uri = format!("keeper://d/{domain}/node/{node_id}");
+            let parsed = parse_about_subject_line(text)
+                .unwrap_or_else(|| panic!("shared valid vector {name:?} failed: {text:?}"));
+            assert_eq!(parsed.title, want_title, "title mismatch on {name:?}");
+            assert_eq!(parsed.raw_uri, want_uri, "uri mismatch on {name:?}");
+        }
+
+        for entry in invalid {
+            let name = entry["name"].as_str().expect("name");
+            let text = entry["text"].as_str().expect("text");
+            assert_eq!(
+                parse_about_subject_line(text),
+                None,
+                "shared invalid vector {name:?} must be rejected: {text:?}"
+            );
+        }
     }
 
     /// Default `Drives::about_node` fails closed with `AboutDriveError::Unavailable`.
