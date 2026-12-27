@@ -9,7 +9,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openProposedTexts } from "@/lib/open-setting";
-import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { resetProposedTextsStoneForTest } from "@/lib/stores/proposed-texts";
 import {
@@ -38,6 +38,7 @@ import {
 import { docFixture, placesFixture } from "../../../../dev/river-places-fixture";
 import { RIVER_MENU } from "../pressed";
 import RiverView from "../river-view";
+import type { JourneyShell } from "../shell-port";
 import type { PlaceVm } from "./contract";
 
 // A menu comes with its press (`pressed.test.tsx`): here it is there at once.
@@ -681,6 +682,55 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     } finally {
       resetRequestedPlaceForTest();
       resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("opens a file that is named elsewhere over its folder's stone, and Back leads out by it (E03-REQ-01)", async () => {
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    rig();
+    try {
+      const LeafViewer: JourneyShell["LeafViewer"] = ({ node }) => <p>{`The file ${node.id}`}</p>;
+      await opened({ shell: { LeafViewer } });
+      goTo("Messages");
+      await screen.findByRole("heading", { name: "Messages" });
+      const onArrive = vi.fn();
+      act(() => {
+        landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-0"), { open: true, onArrive });
+      });
+      expect(await screen.findByText("The file f-notes-0")).toBeInTheDocument();
+      expect(onArrive).toHaveBeenCalledOnce();
+      expect(crumbs().slice(0, 2)).toEqual(["All drives", "Notes"]);
+
+      // Without being asked to open it, the same lead only picks its row.
+      act(() => {
+        landOnRiverNodeNow(nodeLink("tgdrive", "f-notes-1"));
+      });
+      await waitFor(() => expect(screen.queryByText(/^The file/)).toBeNull());
+      expect(river().querySelector('[data-row="f-notes-1"]')).not.toBeNull();
+    } finally {
+      resetRequestedPlaceForTest();
+    }
+  });
+
+  it("says nothing itself of a node it does not know when somebody else has the file", async () => {
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    rig();
+    try {
+      await opened();
+      const onMissing = vi.fn();
+      act(() => {
+        landOnRiverNodeNow(nodeLink("tgdrive", "f-nowhere"), { open: true, onMissing });
+      });
+      await waitFor(() => expect(onMissing).toHaveBeenCalledOnce());
+      expect(screen.queryByRole("alert")).toBeNull();
+      act(() => {
+        landOnRiverNodeNow(nodeLink("tgdrive", "f-nowhere"));
+      });
+      expect(await screen.findByRole("alert")).toBeInTheDocument();
+    } finally {
+      resetRequestedPlaceForTest();
     }
   });
 
