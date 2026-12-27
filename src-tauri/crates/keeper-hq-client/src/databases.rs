@@ -44,13 +44,37 @@ struct LastServer {
     server: String,
 }
 
+/// Fail closed (`Err(InvalidData)`) if `hq/` is a symbolic link or
+/// non-directory (used for files stored directly under `hq/`).
+fn reject_linked_hq_root(data_dir: &Path) -> std::io::Result<()> {
+    let hq_dir = root(data_dir);
+    match std::fs::symlink_metadata(&hq_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "refusing to traverse a symbolic link in hq root path",
+        )),
+        Ok(meta) if !meta.is_dir() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "hq root path is not a directory",
+        )),
+        Ok(_) => Ok(()),
+    }
+}
+
 /// Remember `server` as the one this device last synced with; a no-op when
-/// it already is.
+/// it already is. Refuses symlinked `hq/` or symlinked `last-server.json` /
+/// staging files.
 pub fn remember_server(data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+    reject_linked_hq_root(data_dir)?;
+    let path = last_server_file(data_dir);
+    let staged = path.with_extension("json.new");
+    reject_linked_file(&path)?;
+    reject_linked_file(&staged)?;
     if remembered_server(data_dir).as_ref() == Some(server) {
         return Ok(());
     }
-    let path = last_server_file(data_dir);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -58,25 +82,40 @@ pub fn remember_server(data_dir: &Path, server: &ServerUrl) -> std::io::Result<(
         server: server.as_str().to_owned(),
     })
     .map_err(std::io::Error::other)?;
-    let staged = path.with_extension("json.new");
-    std::fs::write(&staged, bytes)?;
-    std::fs::rename(staged, path)
+    use std::io::Write as _;
+    let written = std::fs::File::create(&staged)
+        .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&staged, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    written
 }
 
-/// The server this device last synced with; nothing kept, unreadable, or no
-/// longer an address the grammar takes is none.
+/// The server this device last synced with; nothing kept, unreadable,
+/// symlinked, or no longer an address the grammar takes is none.
 pub fn remembered_server(data_dir: &Path) -> Option<ServerUrl> {
-    let bytes = std::fs::read(last_server_file(data_dir)).ok()?;
+    if reject_linked_hq_root(data_dir).is_err() {
+        return None;
+    }
+    let path = last_server_file(data_dir);
+    if reject_linked_file(&path).is_err() {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
     let last: LastServer = serde_json::from_slice(&bytes).ok()?;
     ServerUrl::parse(&last.server).ok().flatten()
 }
 
 /// Forget that this device synced with `server`, when it is the one kept.
 pub fn forget_server(data_dir: &Path, server: &ServerUrl) -> std::io::Result<()> {
+    reject_linked_hq_root(data_dir)?;
+    let path = last_server_file(data_dir);
+    reject_linked_file(&path)?;
     if remembered_server(data_dir).as_ref() != Some(server) {
         return Ok(());
     }
-    match std::fs::remove_file(last_server_file(data_dir)) {
+    match std::fs::remove_file(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -111,16 +150,32 @@ pub fn projection(data_dir: &Path, server: &ServerUrl, database: &str, actor: &s
 }
 
 /// The databases of `server` this device already holds a replica of for
-/// `actor`, by name.
+/// `actor`, by name. Refuses symlinked server/database directories and
+/// symlinked replica files (never following links).
 pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(server_dir(data_dir, server)) else {
+    if reject_linked_server_dir(data_dir, server).is_err() {
+        return Vec::new();
+    }
+    let sdir = server_dir(data_dir, server);
+    let Ok(entries) = std::fs::read_dir(&sdir) else {
         return Vec::new();
     };
     let mut names: Vec<String> = entries
         .flatten()
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| is_database_name(name))
-        .filter(|name| replica(data_dir, server, name, actor).is_file())
+        .filter(|name| {
+            let Ok(dmeta) = std::fs::symlink_metadata(sdir.join(name)) else {
+                return false;
+            };
+            if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+                return false;
+            }
+            matches!(
+                std::fs::symlink_metadata(replica(data_dir, server, name, actor)),
+                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file()
+            )
+        })
         .collect();
     names.sort();
     names
@@ -232,7 +287,13 @@ pub fn held_strict(
         if !db_meta.is_dir() {
             continue;
         }
-        let has_replica = match std::fs::metadata(replica(data_dir, server, &name, actor)) {
+        let has_replica = match std::fs::symlink_metadata(replica(data_dir, server, &name, actor)) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "replica file is a symbolic link",
+                ));
+            }
             Ok(meta) => meta.is_file(),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
@@ -327,7 +388,12 @@ pub fn held_or_unreadable(
         if !db_meta.is_dir() {
             continue;
         }
-        let replica_state = match std::fs::metadata(replica(data_dir, server, &name, actor)) {
+        let replica_state = match std::fs::symlink_metadata(replica(data_dir, server, &name, actor))
+        {
+            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "replica file is a symbolic link",
+            )),
             Ok(meta) => Ok(meta.is_file()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(error) => Err(error),
@@ -492,6 +558,39 @@ pub fn domains_file(data_dir: &Path, server: &ServerUrl) -> PathBuf {
     server_dir(data_dir, server).join("domains.json")
 }
 
+/// On-disk envelope for `hq/servers/<server>/domains.json`: flattens the
+/// public [`keeper_accounts::DomainsVm`] so `keeper-accounts::read_kept_view`
+/// and the UI read the exact same fields unchanged, while carrying private
+/// actor-scoped fallback departure markers (`private_stale`) whenever
+/// `waiting-stale.json` cannot be written for unconfirmed/uninspectable
+/// directories — without ever exposing another actor's domain names in
+/// user-visible `domains.left` ("You left") (INV-2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeptDomains {
+    #[serde(flatten)]
+    pub view: keeper_accounts::DomainsVm,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_stale: Vec<StaleWaiting>,
+}
+
+/// Load `domains.json` including its private fallback markers, failing closed
+/// on symlinked server dirs, symlinked files, or corrupt/unreadable JSON.
+pub fn load_kept_domains_strict(
+    data_dir: &Path,
+    server: &ServerUrl,
+) -> std::io::Result<KeptDomains> {
+    reject_linked_server_dir(data_dir, server)?;
+    let path = domains_file(data_dir, server);
+    reject_linked_file(&path)?;
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(KeptDomains::default()),
+        Err(error) => Err(error),
+    }
+}
+
 /// The view kept for `server`, distinguishing absent (`Ok(default)`) from
 /// unreadable or corrupt JSON (`Err`) so security-critical paths fail closed
 /// instead of silently discarding fallback departure markers.
@@ -499,17 +598,7 @@ pub fn load_domains_strict(
     data_dir: &Path,
     server: &ServerUrl,
 ) -> std::io::Result<keeper_accounts::DomainsVm> {
-    reject_linked_server_dir(data_dir, server)?;
-    let path = domains_file(data_dir, server);
-    reject_linked_file(&path)?;
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Ok(keeper_accounts::DomainsVm::default())
-        }
-        Err(error) => Err(error),
-    }
+    Ok(load_kept_domains_strict(data_dir, server)?.view)
 }
 
 /// The view kept for `server`; nothing kept (or unreadable) is an empty one.
@@ -517,16 +606,44 @@ pub fn load_domains(data_dir: &Path, server: &ServerUrl) -> keeper_accounts::Dom
     load_domains_strict(data_dir, server).unwrap_or_default()
 }
 
+/// Atomically persist [`KeptDomains`] (public [`DomainsVm`] plus private
+/// actor-scoped fallback stale markers) to `domains.json`.
+pub fn save_kept_domains(
+    data_dir: &Path,
+    server: &ServerUrl,
+    kept: &KeptDomains,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    reject_linked_server_dir(data_dir, server)?;
+    let path = domains_file(data_dir, server);
+    let staged = path.with_extension("json.new");
+    reject_linked_file(&path)?;
+    reject_linked_file(&staged)?;
+    std::fs::create_dir_all(server_dir(data_dir, server))?;
+    let bytes = serde_json::to_vec(kept).map_err(std::io::Error::other)?;
+    let written = std::fs::File::create(&staged)
+        .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
+        .and_then(|()| std::fs::rename(&staged, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    written?;
+    sync_server_dir(data_dir, server)
+}
+
 pub fn save_domains(
     data_dir: &Path,
     server: &ServerUrl,
     domains: &keeper_accounts::DomainsVm,
 ) -> std::io::Result<()> {
-    reject_linked_server_dir(data_dir, server)?;
-    let path = domains_file(data_dir, server);
-    reject_linked_file(&path)?;
-    reject_linked_file(&path.with_extension("json.new"))?;
-    keeper_accounts::keep_view(data_dir, server, domains)
+    save_kept_domains(
+        data_dir,
+        server,
+        &KeptDomains {
+            view: domains.clone(),
+            private_stale: Vec::new(),
+        },
+    )
 }
 
 /// One `(database, actor_id)` pair whose `settings_waiting` directory belongs
@@ -1071,6 +1188,53 @@ mod tests {
         assert!(
             WaitingStale::load(dir.path(), &a).is_err(),
             "corrupt waiting-stale.json must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn last_server_and_held_refuse_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = tempfile::tempdir().expect("outside");
+        let target = outside.path().join("victim.txt");
+        std::fs::write(&target, b"keep-me").expect("seed victim");
+        let a = server("https://hq.example.org");
+        std::fs::create_dir_all(root(dir.path())).expect("mkdir hq");
+
+        // Linked staging file must not be overwritten.
+        let staged = last_server_file(dir.path()).with_extension("json.new");
+        symlink(&target, &staged).expect("symlink staging");
+        assert!(remember_server(dir.path(), &a).is_err());
+        assert_eq!(std::fs::read(&target).expect("victim intact"), b"keep-me");
+        std::fs::remove_file(&staged).expect("rm staged symlink");
+
+        // Linked last-server.json must be rejected on read, write, and forget.
+        let ls = last_server_file(dir.path());
+        symlink(&target, &ls).expect("symlink last-server.json");
+        assert!(remembered_server(dir.path()).is_none());
+        assert!(remember_server(dir.path(), &a).is_err());
+        assert!(forget_server(dir.path(), &a).is_err());
+        assert_eq!(std::fs::read(&target).expect("victim intact"), b"keep-me");
+        std::fs::remove_file(&ls).expect("rm ls symlink");
+
+        // Ordinary `held()` must ignore symlinked database dirs and symlinked replica files.
+        let sdir = server_dir(dir.path(), &a);
+        std::fs::create_dir_all(&sdir).expect("mkdir server dir");
+        let fake_db = outside.path().join("fake-crew");
+        std::fs::create_dir_all(&fake_db).expect("mkdir fake-crew");
+        std::fs::write(fake_db.join("ana.sqlite"), b"fake").expect("seed fake replica");
+        symlink(&fake_db, sdir.join("crew")).expect("symlink crew dir");
+        std::fs::create_dir_all(sdir.join("own")).expect("mkdir real own dir");
+        symlink(
+            fake_db.join("ana.sqlite"),
+            sdir.join("own").join("ana.sqlite"),
+        )
+        .expect("symlink replica");
+        assert!(
+            held(dir.path(), &a, "ana").is_empty(),
+            "held() must exclude symlinked db directories and symlinked replica files"
         );
     }
 }

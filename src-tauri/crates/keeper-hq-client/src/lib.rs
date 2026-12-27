@@ -420,6 +420,11 @@ struct Inner {
     /// The person's domains as this device knows them (114.5), kept beside
     /// the replicas ([`databases::load_domains`]).
     domains: DomainsVm,
+    /// Private actor-scoped fallback markers stored in `domains.json`'s
+    /// internal `privateStale` field whenever `waiting-stale.json` cannot be
+    /// persisted for unconfirmed/uninspectable departures (never exposed in
+    /// user-visible `domains.left` / "You left").
+    private_stale: std::collections::BTreeSet<databases::StaleWaiting>,
     /// Set during an actor-switch `domains.json` reset until `reopen()` loads
     /// the new actor's state (or `ActorSwitchReset::rollback` restores the
     /// previous actor): keeps `inner.domains` intact so concurrent `publish()`
@@ -555,7 +560,7 @@ pub struct Hq {
     /// The turn to read the domains' people and which drives are the person's own.
     domains_turn: Mutex<()>,
     /// The view last kept on disk, and the turn to keep it.
-    domains_kept: Mutex<Option<DomainsVm>>,
+    domains_kept: Mutex<Option<databases::KeptDomains>>,
     /// [`REDISCOVERY`], shortened by tests.
     rediscovery_ms: AtomicU64,
     /// What the person's devices share of what they use ([`figures`]).
@@ -1173,7 +1178,7 @@ impl Hq {
                 tracing::warn!(%error, "which agents server this device syncs with could not be kept");
             }
         }
-        let (authorization, domains, waiting_stale) = match (&holding, &pairing) {
+        let (authorization, domains, private_stale, waiting_stale) = match (&holding, &pairing) {
             (Some(holding), Some(_)) => {
                 let mut stale = match databases::WaitingStale::load(&data_dir, holding) {
                     Ok(ws) => WaitingStaleState::Loaded(ws),
@@ -1189,26 +1194,38 @@ impl Hq {
                         }
                     }
                 };
-                let domains = match databases::load_domains_strict(&data_dir, holding) {
-                    Ok(domains) => domains,
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "domains.json could not be read; failing closed on held replicas"
-                        );
-                        stale = WaitingStaleState::Unreadable {
-                            pending: std::collections::BTreeSet::new(),
-                            domains_unreadable: true,
-                            blind_always_listed: None,
-                        };
-                        DomainsVm::default()
-                    }
-                };
-                (Authorization::load(&data_dir, holding), domains, stale)
+                let (domains, private_stale) =
+                    match databases::load_kept_domains_strict(&data_dir, holding) {
+                        Ok(kept) => (
+                            kept.view,
+                            kept.private_stale
+                                .into_iter()
+                                .collect::<std::collections::BTreeSet<_>>(),
+                        ),
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "domains.json could not be read; failing closed on held replicas"
+                            );
+                            stale = WaitingStaleState::Unreadable {
+                                pending: std::collections::BTreeSet::new(),
+                                domains_unreadable: true,
+                                blind_always_listed: None,
+                            };
+                            (DomainsVm::default(), std::collections::BTreeSet::new())
+                        }
+                    };
+                (
+                    Authorization::load(&data_dir, holding),
+                    domains,
+                    private_stale,
+                    stale,
+                )
             }
             _ => (
                 Authorization::default(),
                 DomainsVm::default(),
+                std::collections::BTreeSet::new(),
                 WaitingStaleState::default(),
             ),
         };
@@ -1229,6 +1246,7 @@ impl Hq {
             inner.authorization = authorization.clone();
             inner.waiting_stale = waiting_stale;
             inner.domains = domains;
+            inner.private_stale = private_stale;
             inner.actor_switch_fenced = false;
             inner.answered = false;
             inner.offline = false;
@@ -1269,6 +1287,10 @@ impl Hq {
                     .filter(|name| {
                         !inner.domains.is_kept(name)
                             && !inner.waiting_stale.is_stale(name, &pairing.actor_id)
+                            && !inner.private_stale.contains(&databases::StaleWaiting {
+                                database: name.clone(),
+                                actor_id: pairing.actor_id.clone(),
+                            })
                     })
                     .collect()
             }
@@ -1580,9 +1602,9 @@ impl Hq {
                         domains_unreadable,
                         blind_always_listed,
                     } => {
-                        if let (Ok(mut ws), Ok(disk_domains), Ok(disk_held)) = (
+                        if let (Ok(mut ws), Ok(disk_kept), Ok(disk_held)) = (
                             databases::WaitingStale::load(&data_dir, &server),
-                            databases::load_domains_strict(&data_dir, &server),
+                            databases::load_kept_domains_strict(&data_dir, &server),
                             databases::held_strict(&data_dir, &server, &pairing.actor_id),
                         ) {
                             for entry in &pending {
@@ -1603,6 +1625,10 @@ impl Hq {
                                 }
                                 clear_blind_window = true;
                             }
+                            for entry in disk_kept.private_stale {
+                                inner.private_stale.insert(entry);
+                            }
+                            let disk_domains = disk_kept.view;
                             if domains_unreadable {
                                 let mem_left = std::mem::take(&mut inner.domains.left);
                                 inner.domains = disk_domains;
@@ -1713,7 +1739,13 @@ impl Hq {
                                     .find(|left| left.name == *name)
                                     .cloned();
                                 let kept_left = departed.as_ref().is_some_and(|left| left.kept);
-                                if !ws.is_stale(name, &pairing.actor_id) && !kept_left {
+                                let in_private_stale = inner.private_stale.iter().any(|entry| {
+                                    entry.database == *name && entry.actor_id == pairing.actor_id
+                                });
+                                if !ws.is_stale(name, &pairing.actor_id)
+                                    && !kept_left
+                                    && !in_private_stale
+                                {
                                     return None;
                                 }
                                 Some((name.clone(), departed))
@@ -2119,18 +2151,23 @@ impl Hq {
                             }
                         }
                     }
-                    // If any cleared rejoin also had a `domains.left` marker,
-                    // persist the cleared `domains.json` BEFORE opening it so
-                    // an obsolete `domains.left` on disk can never wipe a
-                    // subsequent legitimate offline Save after restart!
-                    let clears_left = cleared_rejoins
-                        .iter()
-                        .any(|(_, departed)| departed.as_ref().is_some_and(|left| left.kept));
+                    // If any cleared rejoin had a `domains.left` OR private
+                    // `domains.json` fallback marker, persist the cleared
+                    // `domains.json` BEFORE opening it so an obsolete marker
+                    // on disk can never wipe a subsequent legitimate offline
+                    // Save after restart!
+                    let clears_left = cleared_rejoins.iter().any(|(name, departed)| {
+                        departed.as_ref().is_some_and(|left| left.kept)
+                            || lock(&self.inner).private_stale.iter().any(|entry| {
+                                entry.database == *name && entry.actor_id == pairing.actor_id
+                            })
+                    });
                     if clears_left {
                         match self.clear_left_and_persist(
                             &data_dir,
                             &server,
                             generation,
+                            &pairing.actor_id,
                             &cleared_rejoins,
                         ) {
                             Ok(true) => {}
@@ -2149,14 +2186,14 @@ impl Hq {
                         }
                     }
                     // Fallback durability if `waiting-stale.json` failed to
-                    // persist on initial departure: durably record every
-                    // actor-owned departing domain in `domains.json` (`kept =
-                    // true`) BEFORE retirement so a crash before retry still
-                    // triggers drain on rejoin — withholding uninspectable
-                    // directories whose actor ownership is not established!
+                    // persist on initial departure: durably record actor-owned
+                    // departing domains in `domains.left` (`kept = true`) AND
+                    // unconfirmed uninspectable departures in `domains.json`'s
+                    // private `privateStale` field (never shown in "You left")
+                    // so a crash/restart before retry still triggers drain on
+                    // rejoin (INV-2)!
                     if !stale_saved && !departing_names.is_empty() {
                         let left_at = sessions::now_ms();
-                        let mut wrote_any = false;
                         {
                             let mut inner = lock(&self.inner);
                             if inner.generation != generation {
@@ -2164,23 +2201,24 @@ impl Hq {
                             }
                             for name in &departing_names {
                                 if uninspectable_omitted.contains(name) {
-                                    continue;
+                                    inner.private_stale.insert(databases::StaleWaiting {
+                                        database: name.clone(),
+                                        actor_id: pairing.actor_id.clone(),
+                                    });
+                                } else {
+                                    inner.domains.leave(
+                                        name,
+                                        Unsent {
+                                            outbox: 0,
+                                            graph_intents: 0,
+                                            unreadable: true,
+                                        },
+                                        left_at,
+                                    );
                                 }
-                                inner.domains.leave(
-                                    name,
-                                    Unsent {
-                                        outbox: 0,
-                                        graph_intents: 0,
-                                        unreadable: true,
-                                    },
-                                    left_at,
-                                );
-                                wrote_any = true;
                             }
                         }
-                        if wrote_any {
-                            let _ = self.persist_domains(&data_dir, &server, Some(generation));
-                        }
+                        let _ = self.persist_domains(&data_dir, &server, Some(generation));
                     }
                     {
                         let mut inner = lock(&self.inner);
@@ -2419,7 +2457,7 @@ impl Hq {
         // rejoins!).
         let left_names: std::collections::BTreeSet<String> =
             left.iter().map(|(name, _)| name.clone()).collect();
-        let crashed_omitted: Vec<String> = match (&active_stale, authorization.removed) {
+        let mut crashed_omitted: Vec<String> = match (&active_stale, authorization.removed) {
             (Some(ws), false) => ws
                 .entries
                 .iter()
@@ -2432,6 +2470,18 @@ impl Hq {
                 .collect(),
             _ => Vec::new(),
         };
+        if !authorization.removed {
+            let inner = lock(&self.inner);
+            for entry in &inner.private_stale {
+                if entry.actor_id == pairing.actor_id
+                    && !found_set.contains(&entry.database)
+                    && !left_names.contains(&entry.database)
+                    && !crashed_omitted.contains(&entry.database)
+                {
+                    crashed_omitted.push(entry.database.clone());
+                }
+            }
+        }
         if !deferred_retire.is_empty() {
             let mut inner = lock(&self.inner);
             if inner.generation != generation {
@@ -2553,6 +2603,26 @@ impl Hq {
                 (drop_ok && (!replica_exists || domains_saved)).then_some(name)
             })
             .collect();
+        if !eligible_to_clear.is_empty() {
+            let mut private_changed = false;
+            {
+                let mut inner = lock(&self.inner);
+                if inner.generation != generation {
+                    return Ok(());
+                }
+                for name in &eligible_to_clear {
+                    if inner.private_stale.remove(&databases::StaleWaiting {
+                        database: name.clone(),
+                        actor_id: pairing.actor_id.clone(),
+                    }) {
+                        private_changed = true;
+                    }
+                }
+            }
+            if private_changed {
+                let _ = self.persist_domains(&data_dir, &server, Some(generation));
+            }
+        }
         if let Some(mut after_cleanup) = active_stale {
             let mut cleared_any = false;
             for name in &eligible_to_clear {
@@ -2972,7 +3042,7 @@ impl Hq {
         expected_generation: Option<u64>,
     ) -> std::io::Result<bool> {
         let mut kept = lock(&self.domains_kept);
-        let (view, domains_unreadable, stale_unreadable) = {
+        let (snapshot, domains_unreadable, stale_unreadable) = {
             let inner = lock(&self.inner);
             if expected_generation.is_some_and(|gen| inner.generation != gen) {
                 return Ok(false);
@@ -2984,7 +3054,10 @@ impl Hq {
                 return Ok(false);
             }
             (
-                inner.domains.clone(),
+                databases::KeptDomains {
+                    view: inner.domains.clone(),
+                    private_stale: inner.private_stale.iter().cloned().collect(),
+                },
                 inner.waiting_stale.domains_unreadable(),
                 matches!(inner.waiting_stale, WaitingStaleState::Unreadable { .. }),
             )
@@ -2997,26 +3070,28 @@ impl Hq {
             // or while `domains.json` on disk is corrupt/unreadable.
             return Ok(false);
         }
-        if kept.as_ref() == Some(&view) {
+        if kept.as_ref() == Some(&snapshot) {
             return Ok(true);
         }
-        databases::save_domains(data_dir, server, &view)?;
-        *kept = Some(view);
+        databases::save_kept_domains(data_dir, server, &snapshot)?;
+        *kept = Some(snapshot);
         Ok(true)
     }
 
-    /// Atomically remove `cleared` from `inner.domains.left` and persist
-    /// `domains.json` under `self.domains_kept`, rolling back `inner.domains.left`
-    /// before releasing the lock if persistence fails.
+    /// Atomically remove `cleared` from `inner.domains.left` and
+    /// `inner.private_stale` (for `actor_id`) and persist `domains.json` under
+    /// `self.domains_kept`, rolling back in-memory state before releasing the
+    /// lock if persistence fails.
     fn clear_left_and_persist(
         &self,
         data_dir: &std::path::Path,
         server: &ServerUrl,
         generation: u64,
+        actor_id: &str,
         cleared: &[(String, Option<keeper_accounts::LeftDomainVm>)],
     ) -> std::io::Result<bool> {
         let mut kept = lock(&self.domains_kept);
-        let (view, prev_left) = {
+        let (snapshot, prev_left, prev_private_stale) = {
             let mut inner = lock(&self.inner);
             if inner.generation != generation {
                 return Ok(false);
@@ -3028,21 +3103,36 @@ impl Hq {
                 return Ok(false);
             }
             let prev_left = inner.domains.left.clone();
+            let prev_private_stale = inner.private_stale.clone();
             inner
                 .domains
                 .left
                 .retain(|left| !cleared.iter().any(|(name, _)| name == &left.name));
-            (inner.domains.clone(), prev_left)
+            for (name, _) in cleared {
+                inner.private_stale.remove(&databases::StaleWaiting {
+                    database: name.clone(),
+                    actor_id: actor_id.to_owned(),
+                });
+            }
+            (
+                databases::KeptDomains {
+                    view: inner.domains.clone(),
+                    private_stale: inner.private_stale.iter().cloned().collect(),
+                },
+                prev_left,
+                prev_private_stale,
+            )
         };
-        match databases::save_domains(data_dir, server, &view) {
+        match databases::save_kept_domains(data_dir, server, &snapshot) {
             Ok(()) => {
-                *kept = Some(view);
+                *kept = Some(snapshot);
                 Ok(true)
             }
             Err(error) => {
                 let mut inner = lock(&self.inner);
                 if inner.generation == generation {
                     inner.domains.left = prev_left;
+                    inner.private_stale = prev_private_stale;
                 }
                 Err(error)
             }
@@ -3481,7 +3571,12 @@ impl Hq {
         if pairing.actor_id != actor {
             return false;
         }
-        if inner.waiting_stale.is_stale(database, actor) {
+        if inner.waiting_stale.is_stale(database, actor)
+            || inner
+                .private_stale
+                .iter()
+                .any(|entry| entry.database == database && entry.actor_id == actor)
+        {
             return false;
         }
         inner
@@ -3591,8 +3686,8 @@ impl Hq {
                 "keeper could not read departure cleanup state before pairing: {error}"
             ))
         })?;
-        let mut prev_domains =
-            databases::load_domains_strict(data_dir, server).map_err(|error| {
+        let mut prev_kept =
+            databases::load_kept_domains_strict(data_dir, server).map_err(|error| {
                 HqError::Sentence(format!(
                     "keeper could not read saved domain state before pairing: {error}"
                 ))
@@ -3606,6 +3701,11 @@ impl Hq {
             }
         };
         let mut merged = disk_stale.clone();
+        // Migrate all private actor-scoped fallback markers from `domains.json`
+        // directly into `merged` (each already carries its exact `actor_id`).
+        for entry in &prev_kept.private_stale {
+            merged.mark(&entry.database, &entry.actor_id);
+        }
         match mem_state {
             Some(WaitingStaleState::Unreadable {
                 pending,
@@ -3660,7 +3760,7 @@ impl Hq {
         }
         let same_actor = prev_actor == Some(actor_id);
         if !same_actor {
-            for left in &prev_domains.left {
+            for left in &prev_kept.view.left {
                 if !left.kept {
                     continue;
                 }
@@ -3688,7 +3788,7 @@ impl Hq {
             .open
             .iter()
             .filter(|name| {
-                merged.is_stale(name, actor_id) || (same_actor && prev_domains.is_kept(name))
+                merged.is_stale(name, actor_id) || (same_actor && prev_kept.view.is_kept(name))
             })
             .cloned()
             .collect();
@@ -3768,7 +3868,11 @@ impl Hq {
             ));
         }
         let mut reset_guard = None;
-        if !same_actor && (!prev_domains.left.is_empty() || !prev_domains.domains.is_empty()) {
+        if !same_actor
+            && (!prev_kept.view.left.is_empty()
+                || !prev_kept.view.domains.is_empty()
+                || !prev_kept.private_stale.is_empty())
+        {
             // Switching actors on the same server: require both migrated
             // `waiting-stale.json` AND fenced `domains.json` reset to succeed
             // BEFORE installing the new credential. Keep the pre-reset snapshot
@@ -3781,7 +3885,7 @@ impl Hq {
                 ));
             }
             let mut kept_guard = lock(&self.domains_kept);
-            let reset = DomainsVm::default();
+            let reset = databases::KeptDomains::default();
             let prev_gen = if same_server {
                 let mut inner = lock(&self.inner);
                 if inner.server.as_ref() == Some(server) {
@@ -3795,7 +3899,7 @@ impl Hq {
             } else {
                 None
             };
-            if let Err(error) = databases::save_domains(data_dir, server, &reset) {
+            if let Err(error) = databases::save_kept_domains(data_dir, server, &reset) {
                 if let Some(prev_gen) = prev_gen {
                     let mut inner = lock(&self.inner);
                     if inner.server.as_ref() == Some(server) {
@@ -3811,24 +3915,32 @@ impl Hq {
                 *kept_guard = Some(reset);
             }
             reset_guard = Some(ActorSwitchReset {
-                prev_disk_domains: prev_domains,
+                prev_disk_domains: prev_kept,
                 prev_gen,
                 same_server,
             });
         } else if same_actor && !cleared.is_empty() {
-            let had_left = prev_domains
+            let had_left = prev_kept
+                .view
                 .left
                 .iter()
-                .any(|left| cleared.iter().any(|c| c == &left.name));
+                .any(|left| cleared.iter().any(|c| c == &left.name))
+                || prev_kept.private_stale.iter().any(|entry| {
+                    entry.actor_id == actor_id && cleared.iter().any(|c| c == &entry.database)
+                });
             if had_left {
                 let mut kept_guard = lock(&self.domains_kept);
-                prev_domains
+                prev_kept
+                    .view
                     .left
                     .retain(|left| !cleared.iter().any(|c| c == &left.name));
-                match databases::save_domains(data_dir, server, &prev_domains) {
+                prev_kept.private_stale.retain(|entry| {
+                    !(entry.actor_id == actor_id && cleared.iter().any(|c| c == &entry.database))
+                });
+                match databases::save_kept_domains(data_dir, server, &prev_kept) {
                     Ok(()) => {
                         if same_server {
-                            *kept_guard = Some(prev_domains);
+                            *kept_guard = Some(prev_kept);
                         }
                     }
                     Err(error) => {
@@ -3854,7 +3966,7 @@ impl Hq {
 /// channels, generation, and `domains.json` intact without ever exposing a
 /// temporary empty domains view.
 pub(crate) struct ActorSwitchReset {
-    prev_disk_domains: DomainsVm,
+    prev_disk_domains: databases::KeptDomains,
     prev_gen: Option<u64>,
     same_server: bool,
 }
@@ -3874,7 +3986,7 @@ impl ActorSwitchReset {
     fn rollback(self, hq: &Hq, data_dir: &std::path::Path, server: &ServerUrl) {
         let mut kept_guard = lock(&hq.domains_kept);
         let restored_disk =
-            databases::save_domains(data_dir, server, &self.prev_disk_domains).is_ok();
+            databases::save_kept_domains(data_dir, server, &self.prev_disk_domains).is_ok();
         if let Some(prev_gen) = self.prev_gen {
             let mut inner = lock(&hq.inner);
             if inner.server.as_ref() == Some(server) {

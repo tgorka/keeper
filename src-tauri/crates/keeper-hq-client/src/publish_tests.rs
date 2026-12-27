@@ -3447,5 +3447,148 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "Bob's recovery must not delete Ana's waiting card"
         );
         hq2.shutdown().await;
+
+        // 41. Round-23 Finding #1 (combine #37 + #20: narrower authorization +
+        //     inaccessible `crew/` + blocked `waiting-stale.json.new` -> MUST
+        //     persist a durable PRIVATE fallback in `domains.json` WITHOUT
+        //     exposing `crew` in user-visible `domains.left` ("You left"), so
+        //     restarting before async retry, restoring `crew/`, and rejoining
+        //     drains `ana_card` with ZERO publish!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_card = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana")
+            .join("drive-card.toml.json");
+        hq.shutdown().await;
+        Authorization::listed(vec!["own".into(), "makidrive".into()], &without_crew)
+            .save(&world.data_dir(), &address)
+            .expect("save narrower auth");
+        let crew_dir = databases::server_dir(&world.data_dir(), &address).join("crew");
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 crew dir");
+        let stale_staged =
+            databases::waiting_stale_file(&world.data_dir(), &address).with_extension("json.new");
+        std::fs::create_dir(&stale_staged).expect("block waiting-stale.json.new");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("Loaded discovery with inaccessible crew and blocked waiting-stale.json.new");
+        // Verify user-visible `domains.left` does NOT expose unconfirmed `crew`,
+        // while private fallback in `domains.json` DOES record `(crew, ana)`!
+        assert!(
+            !hq2.domains().borrow().left.iter().any(|l| l.name == "crew"),
+            "user-visible domains.left must NOT expose unconfirmed uninspectable crew"
+        );
+        assert!(
+            !keeper_accounts::read_kept_view(&world.data_dir(), address.as_str())
+                .expect("DomainsVm still deserializes cleanly")
+                .left
+                .iter()
+                .any(|l| l.name == "crew"),
+            "keeper_accounts::read_kept_view ignores privateStale and exposes no crew in left"
+        );
+        assert!(
+            databases::load_kept_domains_strict(&world.data_dir(), &address)
+                .expect("loads kept domains")
+                .private_stale
+                .contains(&databases::StaleWaiting {
+                    database: "crew".to_owned(),
+                    actor_id: "ana".to_owned(),
+                }),
+            "privateStale fallback durably persists (crew, ana) when waiting-stale.json.new is blocked"
+        );
+        // Shut down BEFORE async retry succeeds, unblock `waiting-stale.json.new`,
+        // restore `crew/` readability, restart and rejoin `crew`!
+        hq2.shutdown().await;
+        std::fs::remove_dir(&stale_staged).expect("unblock waiting-stale.json.new");
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700 crew dir");
+        server.online.store(false, Ordering::SeqCst);
+        let hq3 = device(&world, &server, None).await;
+        assert!(
+            !hq3.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "reopen() must skip crew while privateStale marks (crew, ana)"
+        );
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        hq3.apply_discovery(generation(&hq3), Ok(described(&hers())))
+            .await
+            .expect("rejoin drains crew via privateStale fallback");
+        until("crew links cleanly", || linked(&hq3, "crew")).await;
+        assert!(
+            !ana_card.exists(),
+            "stale card drained via privateStale fallback"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale card must NEVER publish after blocked waiting-stale + inaccessible crew restart (INV-2)"
+        );
+        assert!(
+            databases::load_kept_domains_strict(&world.data_dir(), &address)
+                .expect("loads kept domains")
+                .private_stale
+                .is_empty(),
+            "privateStale cleared on disk once drained"
+        );
+        hq3.shutdown().await;
+
+        // 42. Round-23 Finding #2 (ordinary `reopen()` MUST ignore symlinked
+        //     `<db>` directories even when the symlink target contains an
+        //     apparent `<actor>.sqlite`, so it never enters live `inner.dbs`
+        //     or leaks into user-visible `domains.left` on departure!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("own links", || linked(&hq, "own")).await;
+        hq.shutdown().await;
+        let outside_db = tempfile::tempdir().expect("outside db target");
+        let real_crew = databases::server_dir(&world.data_dir(), &address).join("crew");
+        std::fs::copy(
+            real_crew.join("ana.sqlite"),
+            outside_db.path().join("ana.sqlite"),
+        )
+        .expect("copy replica to outside target");
+        std::fs::remove_dir_all(&real_crew).expect("remove real crew dir");
+        symlink(outside_db.path(), &real_crew).expect("symlink crew -> outside target");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        assert!(
+            !hq2.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "ordinary reopen() must NOT admit a symlinked database directory into inner.dbs"
+        );
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("discovery omitting symlinked crew");
+        assert!(
+            !hq2.domains().borrow().left.iter().any(|l| l.name == "crew"),
+            "symlinked database directory must NOT enter live departure path or appear in user-visible domains.left"
+        );
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "ana"),
+            "symlinked database directory still retains conservative internal marker"
+        );
+        hq2.shutdown().await;
     }
 }
