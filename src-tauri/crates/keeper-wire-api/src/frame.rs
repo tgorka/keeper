@@ -14,6 +14,13 @@ use serde_json::Value;
 /// The one envelope version this build serves.
 pub const WIRE_V1: &str = "keeper.wire.v1";
 
+/// `ServerHello.state` while `keeperd` serves only `open_window` (wire off).
+pub const STATE_LAUNCHER: &str = "launcher";
+/// `ServerHello.state` while `keeperd` is locked (protected, no key; D-118).
+pub const STATE_LOCKED: &str = "locked";
+/// `ServerHello.state` while `keeperd` needs recovery before opening (D-118).
+pub const STATE_RECOVERY: &str = "recovery";
+
 /// A line is at most this many bytes, its `\n` included, in both directions.
 pub const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -175,13 +182,15 @@ pub struct OpenWindow {
 pub struct ServerHello {
     pub wire: String,
     pub app_version: String,
-    /// Empty while the listener serves no catalogue (`state` `launcher`).
+    /// Empty while the listener serves no catalogue (`state` `launcher`,
+    /// `locked`, or `recovery`).
     pub catalogue_digest: String,
     pub max_line_bytes: u64,
     pub max_in_flight: u32,
     /// `launcher` while keeper's background service answers only
-    /// `open_window` (its wire is off, KD/AD-17); absent while it serves the
-    /// catalogue.
+    /// `open_window` (its wire is off, KD/AD-17), `locked` while its data is
+    /// locked (D-118), `recovery` while its data needs recovery (D-118);
+    /// absent while it serves the catalogue.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
 }

@@ -182,6 +182,46 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         }
     }
 
+    /// Pre-unlock structural check of both envelope and latch (if present)
+    /// without a key and without writing a byte (vault format 14, 48, 73, 75).
+    ///
+    /// - `Ok(Standing::Never)`: neither stands and `!encrypted_store_found`.
+    /// - `Ok(Standing::Recovery)`: protection stands without a present
+    ///   envelope (latch, previous file, or encrypted store found).
+    /// - `Ok(Standing::Protected)`: the present envelope parses for this
+    ///   platform and either the latch is absent or the latch parses with the
+    ///   same header and `envelope.seq >= latch.seq`.
+    /// - `Err(_)`: the envelope or latch is damaged, unreadable, written by
+    ///   another version or platform, names another installation/root, or
+    ///   `envelope.seq < latch.seq` — all of which require recovery and never
+    ///   fall back to plain.
+    pub fn check_unopened(&self, encrypted_store_found: bool) -> Result<Standing, VaultError> {
+        let standing = self.standing(encrypted_store_found)?;
+        if standing != Standing::Protected {
+            return Ok(standing);
+        }
+        let envelope = self.envelope()?;
+        let Some(bytes) = read(&self.latches, &LATCH, LATCH.present)? else {
+            return Ok(Standing::Protected);
+        };
+        let (latch_header, latch_seq) = match Latch::parse_unverified(&bytes) {
+            Ok(parsed) => parsed,
+            Err(FormatError::Unknown) => {
+                return Err(VaultError::OtherVersion {
+                    file: LATCH.present,
+                });
+            }
+            Err(_) => return Err(Recovery::LatchDiffers.into()),
+        };
+        if latch_header != envelope.header {
+            return Err(Recovery::LatchDiffers.into());
+        }
+        if envelope.seq < latch_seq {
+            return Err(Recovery::EnvelopeOlder.into());
+        }
+        Ok(Standing::Protected)
+    }
+
     /// Protects a new installation. `entry` and `recovery` are the keys as they
     /// came back from the person, not as they were shown: that is the proof
     /// that both were kept.

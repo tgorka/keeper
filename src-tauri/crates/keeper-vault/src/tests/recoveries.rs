@@ -611,3 +611,146 @@ fn the_previous_files_speak_beside_one_that_stands() {
     let opened = recover(&mut protection, Source::Given(&first)).unwrap();
     assert_eq!(opened.vault.seq(), 5);
 }
+
+/// Every row of vault format §48 & §73/§75 before any key is known, without
+/// changing a byte on disk.
+#[test]
+fn check_unopened_covers_every_row_of_paragraph_48_without_writing() {
+    // 1. Neither envelope, latch, nor encrypted store -> Never.
+    let empty = World::default();
+    assert_eq!(
+        protection(&empty, Platform::Linux, 90)
+            .check_unopened(false)
+            .unwrap(),
+        Standing::Never
+    );
+    // 2. Neither envelope nor latch, but encrypted store found -> Recovery.
+    assert_eq!(
+        protection(&empty, Platform::Linux, 90)
+            .check_unopened(true)
+            .unwrap(),
+        Standing::Recovery
+    );
+
+    // Build a real protected installation: `written()` advances to seq = 3
+    // (envelopes 1, 2, 3), and one more `set_limits` advances to seq = 4.
+    let mut on = written();
+    assert_eq!(on.vault.seq(), 3);
+    let older_envelope = on.envelopes[0].clone(); // seq = 1
+    let limits = Limits {
+        idle_s: 600,
+        ..Limits::FIRST
+    };
+    on.protection
+        .set_limits(&mut on.vault, limits, None)
+        .unwrap();
+    assert_eq!(on.vault.seq(), 4);
+    assert_eq!(on.protection.envelope().unwrap().seq, 4);
+    let healthy = on.world.snapshot();
+
+    // 3. Healthy (envelope seq == latch seq) -> Protected.
+    let w = World::of(&healthy);
+    assert_eq!(
+        protection(&w, Platform::Linux, 91)
+            .check_unopened(true)
+            .unwrap(),
+        Standing::Protected
+    );
+    assert_eq!(w.snapshot(), healthy);
+
+    // 4. Envelope present, latch absent -> Protected (§48 row 4).
+    let w = World::of(&healthy);
+    w.take_away(1, "latch");
+    let snap = w.snapshot();
+    assert_eq!(
+        protection(&w, Platform::Linux, 91)
+            .check_unopened(true)
+            .unwrap(),
+        Standing::Protected
+    );
+    assert_eq!(w.snapshot(), snap);
+
+    // 5. Envelope absent, latch present -> Recovery (§48 row 3).
+    let w = World::of(&healthy);
+    w.take_away(0, "envelope");
+    let snap = w.snapshot();
+    assert_eq!(
+        protection(&w, Platform::Linux, 91)
+            .check_unopened(false)
+            .unwrap(),
+        Standing::Recovery
+    );
+    assert_eq!(w.snapshot(), snap);
+
+    // 6. Envelope seq < latch seq -> EnvelopeOlder (§48 row 5).
+    let w = World::of(&healthy);
+    w.put(0, "envelope", &older_envelope);
+    let snap = w.snapshot();
+    assert!(matches!(
+        protection(&w, Platform::Linux, 91).check_unopened(true),
+        Err(VaultError::Recovery(Recovery::EnvelopeOlder))
+    ));
+    assert_eq!(w.snapshot(), snap);
+
+    // 7. Envelope seq > latch seq (crashed between envelope & latch) -> Protected (§48 row 6).
+    let w = World::of(&healthy);
+    let earlier_latch = {
+        let p = World::default();
+        let mut prot = protection(&p, Platform::Linux, 7);
+        prot.create(&entry(10), &recovery(20), false).unwrap();
+        p.snapshot()[1]["latch"].clone()
+    };
+    // Same root's seq 1 latch (from on.world's latch.previous written during set_limits).
+    let prev_latch = healthy[1]["latch.previous"].clone();
+    w.put(1, "latch", &prev_latch);
+    assert_eq!(
+        protection(&w, Platform::Linux, 91)
+            .check_unopened(true)
+            .unwrap(),
+        Standing::Protected
+    );
+
+    // 8. Latch from another root/installation -> LatchDiffers.
+    let w = World::of(&healthy);
+    w.put(1, "latch", &earlier_latch);
+    assert!(matches!(
+        protection(&w, Platform::Linux, 91).check_unopened(true),
+        Err(VaultError::Recovery(Recovery::LatchDiffers))
+    ));
+
+    // 9. Corrupt / truncated latch -> LatchDiffers.
+    let w = World::of(&healthy);
+    w.put(1, "latch", b"KLAT");
+    assert!(matches!(
+        protection(&w, Platform::Linux, 91).check_unopened(true),
+        Err(VaultError::Recovery(Recovery::LatchDiffers))
+    ));
+
+    // 10. Unknown version latch (§73) -> OtherVersion { file: "latch" }.
+    let w = World::of(&healthy);
+    let mut newer_latch = healthy[1]["latch"].clone();
+    newer_latch[4] = 99;
+    w.put(1, "latch", &newer_latch);
+    assert!(matches!(
+        protection(&w, Platform::Linux, 91).check_unopened(true),
+        Err(VaultError::OtherVersion { file: "latch" })
+    ));
+
+    // 11. Corrupt / truncated envelope -> EnvelopeDamaged.
+    let w = World::of(&healthy);
+    w.put(0, "envelope", b"KENV");
+    assert!(matches!(
+        protection(&w, Platform::Linux, 91).check_unopened(true),
+        Err(VaultError::Recovery(Recovery::EnvelopeDamaged))
+    ));
+
+    // 12. Unknown version envelope (§73) -> OtherVersion { file: "envelope" }.
+    let w = World::of(&healthy);
+    let mut newer_env = healthy[0]["envelope"].clone();
+    newer_env[4] = 99;
+    w.put(0, "envelope", &newer_env);
+    assert!(matches!(
+        protection(&w, Platform::Linux, 91).check_unopened(true),
+        Err(VaultError::OtherVersion { file: "envelope" })
+    ));
+}

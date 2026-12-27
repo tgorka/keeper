@@ -22,6 +22,9 @@ keeper-daemon = { path = "../keeper-daemon" }
 keeper-wire-api = { path = "../keeper-wire-api" }
 # SQLCipher in place of plain SQLite, and how this device's data stands (D-118).
 keeper-keyed = { path = "../keeper-keyed" }
+# Pre-unlock read-only inspection of envelope and latch (D-118, vault format 48).
+keeper-paths = { path = "../keeper-paths" }
+keeper-vault = { path = "../keeper-vault" }
 dirs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net"] }
 
