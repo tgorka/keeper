@@ -470,6 +470,9 @@ impl Files {
     /// The same for a round, which then sends the copies a person chose and fetches what is
     /// missing.
     pub(crate) fn mend_after_a_stop(&self) -> Result<(), FilesError> {
+        if self.lesser {
+            return Ok(());
+        }
         let _look = self
             .locks
             .look
@@ -488,6 +491,9 @@ impl Files {
     }
 
     pub(crate) fn look_at_drives(&self, within: Duration) -> Result<bool, FilesError> {
+        if self.lesser {
+            return Ok(false);
+        }
         let mut more = false;
         for row in self.local.drives()? {
             if let Some(folder) = row.folder.filter(|_| row.drive != DOMAIN_WIDE) {
@@ -503,6 +509,9 @@ impl Files {
         folder: &std::path::Path,
         within: Duration,
     ) -> Result<bool, FilesError> {
+        if self.lesser {
+            return Ok(false);
+        }
         let unsure = self.local.unsure(drive)?;
         let flights = match self.local.is_unwalked(drive)? {
             true => self.flights(drive)?,
@@ -837,7 +846,7 @@ impl Files {
 
     pub(crate) fn looked_at_now(&self) -> Result<Vec<String>, FilesError> {
         let drives = self.local.unwalked()?;
-        if drives.is_empty() || !self.passless {
+        if drives.is_empty() || !self.passless || self.lesser {
             return Ok(drives);
         }
         let mut wb = WriteBack::only_looking();
@@ -1954,6 +1963,114 @@ impl Files {
         })
     }
 
+    /// Whether a local row (`seen`, `unsure`, or `held`) may be shown through a
+    /// restricted view.
+    fn seen_is_visible(&self, seen: &Seen, include_content: bool) -> bool {
+        if !self.lesser {
+            return true;
+        }
+        let mut place = serde_json::Map::new();
+        place.insert("drive".to_owned(), json!(seen.drive));
+        place.insert("path".to_owned(), json!(seen.path));
+        if !seen.entry_id.is_empty() {
+            place.insert("entry_id".to_owned(), json!(seen.entry_id));
+        }
+        if include_content && !seen.content_id.is_empty() {
+            place.insert("content_id".to_owned(), json!(seen.content_id));
+        }
+        self.source.replica.lets_out(&Value::Object(place))
+    }
+
+    /// Whether a held local file on disk is open under the shared tag rule.
+    /// Non-taggable filenames are open; taggable files are read through the
+    /// bound directory handle without following links and judged fail-closed.
+    fn local_disk_is_open(
+        &self,
+        drive: &str,
+        path: &str,
+        size_hint: u64,
+    ) -> Result<bool, FilesError> {
+        let name = path.rsplit_once('/').map_or(path, |(_, leaf)| leaf);
+        if !keeper_private::can_hold_a_tag(name) {
+            return Ok(true);
+        }
+        let max_bytes = keeper_private::max_bytes_for(name);
+        if size_hint > max_bytes {
+            return Ok(false);
+        }
+        let Some(folder) = self.local.folder_binding(drive)?.folder else {
+            return Ok(false);
+        };
+        let Ok(bound) = self.bound_folder(drive, &folder)? else {
+            return Ok(false);
+        };
+        let Ok(Some((dir, _, sample))) = sample_at(&bound.dir, path) else {
+            return Ok(size_hint == 0);
+        };
+        if sample.size > max_bytes {
+            return Ok(false);
+        }
+        let Ok(bytes) = dir.read_small(leaf(path), max_bytes.saturating_add(1)) else {
+            return Ok(false);
+        };
+        Ok(keeper_private::judge_bytes(name, &bytes))
+    }
+
+    /// Whether a held entry may be shown or chosen through a restricted view.
+    fn hold_is_visible(&self, hold: &Hold) -> Result<bool, FilesError> {
+        if !self.lesser {
+            return Ok(true);
+        }
+        // `HeldWhy::Unread` stores `ctime_ns` in `content_id`, not a content digest.
+        let include_content = hold.why != HeldWhy::Unread;
+        if !self.seen_is_visible(&hold.file, include_content) {
+            return Ok(false);
+        }
+        match hold.why {
+            HeldWhy::Differs | HeldWhy::Stray | HeldWhy::Loose | HeldWhy::Copy => {
+                self.local_disk_is_open(&hold.file.drive, &hold.file.path, hold.file.size)
+            }
+            HeldWhy::Unread => {
+                let name = hold
+                    .file
+                    .path
+                    .rsplit_once('/')
+                    .map_or(hold.file.path.as_str(), |(_, leaf)| leaf);
+                Ok(!hold.file.entry_id.is_empty() && !keeper_private::can_hold_a_tag(name))
+            }
+            HeldWhy::Missing | HeldWhy::Back | HeldWhy::Folder => Ok(true),
+        }
+    }
+
+    /// Refuse a named held-file path when a restricted view hides the path or a
+    /// held file at that path.
+    ///
+    /// # Errors
+    ///
+    /// [`FilesError::Private`] when the named path or its held file is hidden,
+    /// or [`FilesError::Storage`] when local state cannot be read.
+    pub fn check_held_path_visible(&self, drive: &str, target: &str) -> Result<(), FilesError> {
+        if !self.lesser {
+            return Ok(());
+        }
+        if !self
+            .source
+            .replica
+            .lets_out(&json!({ "drive": drive, "path": target }))
+        {
+            return Err(FilesError::Private);
+        }
+        let folded = fold_path(target);
+        for hold in self.local.holds(drive)? {
+            if (hold.file.path == target || fold_path(&hold.file.path) == folded)
+                && !self.hold_is_visible(&hold)?
+            {
+                return Err(FilesError::Private);
+            }
+        }
+        Ok(())
+    }
+
     /// What is held of `drive`, for its card; `None` where nothing is.
     pub fn held_files(&self, drive: &str) -> Result<Option<HeldVm>, FilesError> {
         let (mut holds, looking) = (self.local.holds(drive)?, self.looking(drive)?);
@@ -1962,6 +2079,15 @@ impl Files {
             if hold.why == HeldWhy::Copy && !self.lies_there(hold)? {
                 hold.why = HeldWhy::Missing;
             }
+        }
+        if self.lesser {
+            let mut visible = Vec::with_capacity(holds.len());
+            for hold in holds {
+                if self.hold_is_visible(&hold)? {
+                    visible.push(hold);
+                }
+            }
+            holds = visible;
         }
         if holds.is_empty() && looking.is_none() {
             return Ok(None);
@@ -2026,7 +2152,16 @@ impl Files {
         let Some(folder) = folder.filter(|_| self.local.is_unwalked(drive).unwrap_or(true)) else {
             return Ok(None);
         };
-        let left = match self.local.unsure(drive)?.len() {
+        let unsure = self.local.unsure(drive)?;
+        let left_count = if self.lesser {
+            unsure
+                .iter()
+                .filter(|seen| self.seen_is_visible(seen, true))
+                .count()
+        } else {
+            unsure.len()
+        };
+        let left = match left_count {
             0 => String::new(),
             1 => " 1 file is left.".to_owned(),
             left => format!(" {left} files are left."),
@@ -2059,12 +2194,38 @@ impl Files {
         token: Option<&str>,
     ) -> Result<u32, FilesError> {
         self.guard_left()?;
+        let mut holds = self.local.holds(drive)?;
+        if self.lesser {
+            if let Some(target) = path {
+                if !self
+                    .source
+                    .replica
+                    .lets_out(&json!({ "drive": drive, "path": target }))
+                {
+                    return Err(FilesError::Private);
+                }
+                let folded = fold_path(target);
+                for hold in &holds {
+                    if (hold.file.path == target || fold_path(&hold.file.path) == folded)
+                        && !self.hold_is_visible(hold)?
+                    {
+                        return Err(FilesError::Private);
+                    }
+                }
+            }
+            let mut visible = Vec::with_capacity(holds.len());
+            for hold in holds {
+                if self.hold_is_visible(&hold)? {
+                    visible.push(hold);
+                }
+            }
+            holds = visible;
+        }
         // There may be more to choose about, and nothing can be sent yet.
         if choice != HeldChoice::Read && self.is_looked_at(drive)? {
             return Ok(0);
         }
         let mut done = 0;
-        let holds = self.local.holds(drive)?;
         if path.is_none()
             && choice != HeldChoice::Read
             && token.is_some_and(|expected| expected != choice_token(&holds))

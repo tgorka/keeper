@@ -2081,6 +2081,10 @@ impl Replica for Lesser {
         self.inner.remote_command(operation_id, request_id, params)
     }
 
+    fn is_behind(&self) -> bool {
+        self.inner.is_behind()
+    }
+
     fn sync_now(&self) {
         self.inner.sync_now();
     }

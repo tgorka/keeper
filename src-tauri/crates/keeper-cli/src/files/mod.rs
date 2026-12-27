@@ -979,7 +979,14 @@ pub(crate) fn arrived(
 }
 
 /// Run one verb against an already-opened [`Files`] handle.
+#[cfg(test)]
 pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
+    answer_with(files, files, command)
+}
+
+/// Run one verb using `files` for full-store maintenance and `view` for
+/// caller-scoped reads and held-file choices.
+fn answer_with(files: &Files, view: &Files, command: &Command) -> Result<Value, Value> {
     match command {
         Command::Folder { drive, folder } => {
             files
@@ -1058,7 +1065,7 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
                     .map_err(|e| files_failure(&e))?;
             }
             Ok(
-                json!({ "drive": drive, "card": files.drive_card(drive).map_err(|e| files_failure(&e))? }),
+                json!({ "drive": drive, "card": view.drive_card(drive).map_err(|e| files_failure(&e))? }),
             )
         }
         Command::Check {
@@ -1073,12 +1080,15 @@ pub(crate) fn answer(files: &Files, command: &Command) -> Result<Value, Value> {
             });
             let mut chosen = 0;
             if let Some(choice) = choice {
-                chosen = files
+                chosen = view
                     .choose_held(drive, path.as_deref(), choice, None)
                     .map_err(|e| files_failure(&e))?;
                 files.on_round().map_err(|e| files_failure(&e))?;
+            } else if let Some(path) = path.as_deref() {
+                view.check_held_path_visible(drive, path)
+                    .map_err(|e| files_failure(&e))?;
             }
-            let held = files.held_files(drive).map_err(|e| files_failure(&e))?;
+            let held = view.held_files(drive).map_err(|e| files_failure(&e))?;
             Ok(json!({ "drive": drive, "chosen": chosen, "held": held }))
         }
         Command::Releases { after, limit } => {
@@ -1129,11 +1139,12 @@ fn through(
     url: &str,
     source: &Source,
     transfer: Option<Arc<dyn ScopedFileTransfer>>,
+    files: &Files,
     command: &Command,
-    answer: impl FnOnce() -> Result<Value, Value>,
+    answer: impl FnOnce(&Files) -> Result<Value, Value>,
 ) -> Result<Value, Value> {
     let binding = FilesBinding {
-        server: args.url.clone(),
+        server: url.to_owned(),
         domain: args.database.clone(),
         open: opener(
             url.to_owned(),
@@ -1147,22 +1158,26 @@ fn through(
     let door = shut::door(&args.state, vec![binding]);
     let refused = |error: OpError| failure(&error.reason, &error.detail);
     let unknown = |error: ReplicaError| failure("replica", &error.to_string());
-    let place = match command {
+    let (place, changes) = match command {
         Command::Pin { at, .. }
         | Command::Unpin { at }
         | Command::Materialize { at }
-        | Command::Dehydrate { at } => {
-            json!({"drive": at.drive, "entry": at.entry, "path": at.path})
-        }
-        _ => Value::Null,
+        | Command::Dehydrate { at } => (
+            json!({"drive": at.drive, "entry": at.entry, "path": at.path}),
+            false,
+        ),
+        Command::Check {
+            drive,
+            path: Some(path),
+            choose,
+        } => (json!({"drive": drive, "path": path}), choose.is_some()),
+        _ => (Value::Null, false),
     };
-    if door
-        .names(&args.url, source, &place, false)
-        .map_err(unknown)?
-    {
+    if door.names(url, source, &place, changes).map_err(unknown)? {
         return Err(refused(shut::refused()));
     }
-    door.without(&args.url, source, answer()?)
+    let view = files.view_behind(&door);
+    door.without(url, source, answer(&view)?)
         .map_err(unknown)?
         .ok_or_else(|| refused(shut::refused()))
 }
@@ -1216,9 +1231,15 @@ fn run(args: &Args, command: &Command) -> Value {
             | Command::Releases { .. } => None,
             _ => Some(files.on_round().map_err(|e| files_failure(&e))),
         };
-        let mut answer = through(args, url, &source, transfer.clone(), command, || {
-            answer(&files, command)
-        })?;
+        let mut answer = through(
+            args,
+            url,
+            &source,
+            transfer.clone(),
+            &files,
+            command,
+            |view| answer_with(&files, view, command),
+        )?;
         answer["ok"] = json!(true);
         answer["at"] = at;
         answer["flushed"] = json!(flushed);

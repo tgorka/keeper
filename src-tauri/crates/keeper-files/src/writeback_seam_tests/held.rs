@@ -1453,7 +1453,7 @@ fn every_way_out_is_known() {
         ("live_editor.rs", 4),
         ("mirror.rs", 1),
         // Test-only Replica wrappers inside #[cfg(test)].
-        ("module.rs", 4),
+        ("module.rs", 5),
         // Of the memory and the views, no drive's.
         ("module/live_view.rs", 1),
         ("module/memory.rs", 2),

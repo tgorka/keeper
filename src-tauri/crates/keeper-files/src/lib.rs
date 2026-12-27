@@ -260,6 +260,9 @@ pub enum FilesError {
     /// drive, so paths and entries cannot be resolved from the local replica.
     #[error("{0}")]
     NoFileList(String),
+    /// The file is marked private, or could not be read to tell.
+    #[error("{}", keeper_private::SENTENCE)]
+    Private,
 }
 
 impl FilesError {
@@ -613,6 +616,35 @@ impl Files {
         self.source = door.source(&self.at.server, &self.source);
         self.lesser = true;
         self
+    }
+
+    /// A view of this same opened store through `door`, sharing its local store
+    /// and layout locks so maintenance can run on the full store while reads
+    /// and choices see only what `door` lets out.
+    #[must_use]
+    pub fn view_behind(&self, door: &keeper_private::Door) -> Self {
+        Self {
+            at: self.at.clone(),
+            source: door.source(&self.at.server, &self.source),
+            transfer: self.transfer.clone(),
+            cache: self.cache.clone(),
+            queue: self.queue.clone(),
+            receipt_wait: self.receipt_wait,
+            layout: self.layout.clone(),
+            local: Arc::clone(&self.local),
+            membership: self.membership.clone(),
+            probes: self.probes.clone(),
+            locks: Arc::clone(&self.locks),
+            fetch_budget: self.fetch_budget,
+            cache_ceiling: self.cache_ceiling,
+            marks: self.marks.clone(),
+            facts: self.facts.clone(),
+            logs_hidden: self.logs_hidden,
+            passless: self.passless,
+            lesser: true,
+            #[cfg(test)]
+            seam: writeback::Seam::default(),
+        }
     }
     /// How long a commit waits for its receipt to reach the replica before
     /// it is left in the queue as sent (default 10 s).

@@ -3732,3 +3732,297 @@ fn proposal_sentence_resolves_proposer_display_name_with_id_fallback() {
         "expected bare id fallback, got:\n{rendered}"
     );
 }
+
+#[test]
+fn cli_check_and_release_mode_gate_private_holds_and_filter_summaries() {
+    use sha2::{Digest as _, Sha256};
+
+    let state = TempDir::new().expect("state");
+    let folder = TempDir::new().expect("folder");
+    let server_url = "http://127.0.0.1:1";
+    let layout = Layout::under(state.path());
+    let token_dir = TempDir::new().expect("token dir");
+    let token_path = write_token_file(token_dir.path(), "unused-offline-token");
+    let args = test_args(state.path(), server_url, DOMAIN, token_path);
+
+    // Seed real SyncularReplica schema (`files_head`, `files_entries`) and populate 205 private
+    // files (exceeding the 200-line card page), 1 unread file, and 3 visible files.
+    seed_replica(state.path(), DOMAIN, "a.c");
+    let drive_root = "01J0000000000000000000R00T";
+    let drive_key = format!("{DOMAIN}/main");
+    let priv_count = 205usize;
+    let vis_count = 3usize;
+
+    let cid = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
+    let mut all_entries: Vec<(String, String, String, Vec<u8>, bool)> = Vec::new();
+    for i in 0..priv_count {
+        let name = format!("p-{i:03}.md");
+        let id = format!("01J00000000000000000P{i:05}");
+        let bytes = format!("---\ntags: [private]\n---\nsecret {i}\n").into_bytes();
+        all_entries.push((id, name, cid(&bytes), bytes, true));
+    }
+    let unread_bytes = b"unread manifest text not on disk or in private db\n".to_vec();
+    all_entries.push((
+        "01J0000000000000000000000U".to_owned(),
+        "p-unread.md".to_owned(),
+        cid(&unread_bytes),
+        unread_bytes,
+        false,
+    ));
+    for i in 0..vis_count {
+        let name = format!("z-vis-{i}.md");
+        let id = format!("01J00000000000000000V{i:05}");
+        let bytes = format!("visible file {i}\n").into_bytes();
+        all_entries.push((id, name, cid(&bytes), bytes, true));
+    }
+
+    {
+        let conn = rusqlite::Connection::open(state.path().join(format!("{DOMAIN}.sqlite")))
+            .expect("open replica sqlite");
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?1, '1', '01J000000000000000000000E1', 'sha256:0', ?2, 'a', 'a.c', 1)",
+            rusqlite::params![
+                DOMAIN,
+                json!([{"name": "main", "root_id": drive_root}]).to_string()
+            ],
+        )
+        .expect("seed files_head");
+        conn.execute(
+            "INSERT INTO files_entries
+             (id, domain, drive_key, parent_id, name, name_fold, kind, content_id, size, media_type, mtime_ms, mode, revision, lifecycle, created_event_id, updated_event_id, updated_seq, author_actor, author_client, _syncular_version)
+             VALUES (?1, ?2, ?3, ?1, 'main', 'main', 'dir', NULL, NULL, NULL, NULL, 'normal', '1', 'live', '01J000000000000000000000E1', '01J000000000000000000000E1', '1', 'a', 'a.c', 1)",
+            rusqlite::params![drive_root, DOMAIN, drive_key],
+        )
+        .expect("seed root");
+        for (id, name, content_id, bytes, _) in &all_entries {
+            conn.execute(
+                "INSERT INTO files_entries
+                 (id, domain, drive_key, parent_id, name, name_fold, kind, content_id, size, media_type, mtime_ms, mode, revision, lifecycle, created_event_id, updated_event_id, updated_seq, author_actor, author_client, _syncular_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'file', ?7, ?8, 'text/markdown', 1000, 'normal', '1', 'live', '01J000000000000000000000E1', '01J000000000000000000000E1', '1', 'a', 'a.c', 1)",
+                rusqlite::params![
+                    id,
+                    DOMAIN,
+                    drive_key,
+                    drive_root,
+                    name,
+                    name.to_ascii_lowercase(),
+                    content_id,
+                    bytes.len() as i64
+                ],
+            )
+            .expect("seed entry");
+        }
+    }
+
+    // Write intact original files and stage them into the content cache for private + visible
+    // entries (skipping p-unread.md so it stays unread), then bind the folder via CLI so
+    // files.sqlite + private.db judge all 208 intact files.
+    let cache = keeper_files::cache::Cache::open(&layout.cache_dir).expect("cache");
+    for (_, name, content_id, bytes, write_original) in &all_entries {
+        if *write_original {
+            fs::write(folder.path().join(name), bytes).expect("write original");
+            let cached = cache.path(content_id).expect("cache path");
+            fs::write(cached, bytes).expect("stage cache");
+        }
+    }
+    let bound = super::run(
+        &args,
+        &Command::Folder {
+            drive: "main".to_owned(),
+            folder: folder.path().to_path_buf(),
+        },
+    );
+    assert_eq!(bound["ok"], json!(true), "{bound}");
+    // Second command lets keeper-private judge every intact file in the now-bound folder into
+    // `private.db` before we damage them for the post-stop hold state.
+    let pinned = super::run(
+        &args,
+        &Command::Pin {
+            at: Where {
+                drive: Some("main".to_owned()),
+                path: None,
+                entry: None,
+            },
+            rule: vec!["**".to_owned()],
+        },
+    );
+    assert_eq!(pinned["ok"], json!(true), "{pinned}");
+
+    // Now seed held rows directly into `files.sqlite` (as after an unclean stop that finished
+    // walking the folder): 205 private Differs, 1 unread Differs, 3 visible Differs, and 1
+    // local-only stray file carrying `#private`.
+    fs::write(
+        folder.path().join("z-stray-private.md"),
+        b"local #private stray\n",
+    )
+    .expect("write stray private");
+    let sample_file = |path: &Path| -> (u64, i128, u64) {
+        let md = fs::symlink_metadata(path).expect("metadata");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let mtime_ns = i128::from(md.mtime()) * 1_000_000_000 + i128::from(md.mtime_nsec());
+            (md.len(), mtime_ns, md.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            let mtime_ns = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| i128::try_from(d.as_nanos()).unwrap_or(i128::MAX));
+            (md.len(), mtime_ns, 0)
+        }
+    };
+    {
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("open files.sqlite");
+        let insert_hold = |entry_id: Option<&str>, path: &str, why: &str, content: &str| {
+            let full = folder.path().join(path);
+            let (size, mtime_ns, inode) = sample_file(&full);
+            conn.execute(
+                "INSERT OR REPLACE INTO held
+                 (server, domain, drive, path, entry_id, why, content_id, size_bytes, mtime_ns, inode, failed)
+                 VALUES (?1, ?2, 'main', ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+                rusqlite::params![
+                    server_url,
+                    DOMAIN,
+                    path,
+                    entry_id,
+                    why,
+                    content,
+                    size as i64,
+                    mtime_ns.to_string(),
+                    inode.to_string(),
+                ],
+            )
+            .expect("insert hold");
+        };
+        for (id, name, _, _, write_original) in &all_entries {
+            if !*write_original {
+                fs::write(folder.path().join(name), b"local unread copy\n").expect("write unread");
+            } else if name.starts_with("p-") {
+                fs::write(
+                    folder.path().join(name),
+                    format!("---\ntags: [private]\n---\nmodified {name}\n"),
+                )
+                .expect("modify private");
+            } else {
+                fs::write(folder.path().join(name), format!("modified {name}\n"))
+                    .expect("modify visible");
+            }
+            let disk = fs::read(folder.path().join(name)).expect("read disk");
+            insert_hold(Some(id.as_str()), name, "\"differs\"", &cid(&disk));
+        }
+        let stray_bytes = fs::read(folder.path().join("z-stray-private.md")).expect("stray");
+        insert_hold(None, "z-stray-private.md", "\"stray\"", &cid(&stray_bytes));
+    }
+
+    // 1. ReleaseMode (`card.held`) and Check (`held`) both filter hidden holds BEFORE counts,
+    // choiceToken, and 200-line truncation.
+    let rm = super::run(
+        &args,
+        &Command::ReleaseMode {
+            drive: "main".to_owned(),
+            mode: None,
+            slot: None,
+            ttl_ms: None,
+        },
+    );
+    assert_eq!(rm["ok"], json!(true), "{rm}");
+    let chk = super::run(
+        &args,
+        &Command::Check {
+            drive: "main".to_owned(),
+            path: None,
+            choose: None,
+        },
+    );
+    assert_eq!(chk["ok"], json!(true), "{chk}");
+    let rm_held = &rm["card"]["held"];
+    let chk_held = &chk["held"];
+    assert_eq!(
+        rm_held, chk_held,
+        "ReleaseMode card.held and Check held must match"
+    );
+    assert_eq!(
+        chk_held["toCheck"],
+        json!(vis_count),
+        "private/unread/stray-private holds must not be counted in toCheck: {chk_held}"
+    );
+    let shown: Vec<&str> = chk_held["lines"]
+        .as_array()
+        .expect("lines")
+        .iter()
+        .filter_map(|line| line["path"].as_str())
+        .collect();
+    assert_eq!(
+        shown,
+        vec!["z-vis-0.md", "z-vis-1.md", "z-vis-2.md"],
+        "visible holds past >200 private holds must appear and hidden holds must be omitted"
+    );
+
+    // 2. Named Check --choose on private, unread, and stray-private files is refused with
+    // `private` and mutates nothing.
+    for hidden_path in ["p-000.md", "p-unread.md", "z-stray-private.md"] {
+        let refused = super::run(
+            &args,
+            &Command::Check {
+                drive: "main".to_owned(),
+                path: Some(hidden_path.to_owned()),
+                choose: Some(CheckArg::Theirs),
+            },
+        );
+        assert_eq!(refused["ok"], json!(false), "{hidden_path}: {refused}");
+        assert_eq!(
+            refused["code"],
+            json!(keeper_private::CODE),
+            "{hidden_path}: {refused}"
+        );
+    }
+    assert!(
+        folder.path().join("z-stray-private.md").exists(),
+        "refused stray-private file must stay on disk"
+    );
+
+    // 3. Bulk Check --choose mutates ONLY visible holds, reports chosen == vis_count, and leaves
+    // all private/unread/stray-private holds untouched in SQLite and on disk.
+    let bulk = super::run(
+        &args,
+        &Command::Check {
+            drive: "main".to_owned(),
+            path: None,
+            choose: Some(CheckArg::Theirs),
+        },
+    );
+    assert_eq!(bulk["ok"], json!(true), "{bulk}");
+    assert_eq!(
+        bulk["chosen"],
+        json!(vis_count),
+        "bulk choose must count ONLY visible holds: {bulk}"
+    );
+    assert_eq!(bulk["held"]["toCheck"], json!(0));
+    assert_eq!(bulk["held"]["coming"], json!(vis_count));
+    assert!(folder.path().join("z-stray-private.md").exists());
+    let conn = rusqlite::Connection::open(&layout.local_db).expect("check db");
+    let untouched_private: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM held WHERE path LIKE 'p-%' AND why = '\"differs\"'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count untouched private");
+    assert_eq!(
+        untouched_private as usize,
+        priv_count + 1,
+        "all private and unread holds must stay untouched"
+    );
+    let stray_still: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM held WHERE path = 'z-stray-private.md' AND why = '\"stray\"'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count stray");
+    assert_eq!(stray_still, 1, "stray-private hold must stay untouched");
+}

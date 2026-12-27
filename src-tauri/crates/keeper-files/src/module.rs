@@ -492,6 +492,7 @@ pub fn code_of(error: &FilesError) -> String {
         FilesError::Changed { .. } => "files.changed".to_owned(),
         FilesError::Exists(_) => "files.exists".to_owned(),
         FilesError::NoFileList(_) => "no_file_list".to_owned(),
+        FilesError::Private => keeper_private::CODE.to_owned(),
     }
 }
 
@@ -551,6 +552,7 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Labelled(_)
         | FilesError::Marked(_)
         | FilesError::NoFileList(_)
+        | FilesError::Private
         | FilesError::Replica(ReplicaError::Remote { .. } | ReplicaError::Rejected { .. }) => {
             ErrorCode::Refused
         }
@@ -1114,40 +1116,58 @@ pub fn call_read(
 
 /// Synchronous-flush variant of [`call_read`] for one-shot standalone CLI
 /// processes ([`FilesModule::flush_on_read`]): flushes pending puts and/or
-/// pending mark-cleanup obligations when either is present (filtering log puts
-/// per D-94) and still skips `files.on_round()`.
+/// pending mark-cleanup obligations on the full `maintenance` handle while
+/// reading and filtering reported flushes through `view`, still skipping
+/// `on_round()`.
 fn call_read_flushing(
-    files: &Files,
+    maintenance: &Files,
+    view: &Files,
     verb: impl FnOnce(&Files) -> Result<Value, OpError>,
 ) -> Result<Value, OpError> {
-    let (flushed, flush_error) = match (files.pending(), files.has_mark_cleanups()) {
+    let (flushed, flush_error) = match (maintenance.pending(), maintenance.has_mark_cleanups()) {
         (Ok(pending), Ok(false)) if pending.is_empty() => (Vec::new(), None),
         (Ok(pending), _) => {
-            // A log that goes with them is told to nobody (D-94).
-            let logs: HashSet<String> = pending
-                .into_iter()
-                .filter(|put| is_for_logs(&put.drive))
-                .map(|put| put.request_id)
-                .collect();
-            match files.flush() {
+            // A log that goes with them is told to nobody (D-94), and a
+            // restricted view sees only puts its replica lets out.
+            let visible_ids: HashSet<String> = if view.lesser {
+                view.pending()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|put| !is_for_logs(&put.drive))
+                    .map(|put| put.request_id)
+                    .collect()
+            } else {
+                pending
+                    .into_iter()
+                    .filter(|put| !is_for_logs(&put.drive))
+                    .map(|put| put.request_id)
+                    .collect()
+            };
+            match maintenance.flush() {
                 Ok(reports) => {
                     let told = reports
                         .iter()
-                        .filter(|report| !logs.contains(&report.request_id));
+                        .filter(|report| visible_ids.contains(&report.request_id));
                     (told.map(put_answer).collect::<Vec<_>>(), None)
                 }
-                Err(e) => (Vec::new(), Some(failure_answer(&e))),
+                Err(e) => {
+                    let error = failure_answer(&e);
+                    let visible = !view.lesser || view.source.replica.lets_out(&error);
+                    (Vec::new(), visible.then_some(error))
+                }
             }
         }
         (Err(e), has_cleanups) => {
             if !matches!(has_cleanups, Ok(false)) {
-                let _ = files.flush();
+                let _ = maintenance.flush();
             }
-            (Vec::new(), Some(failure_answer(&e)))
+            let error = failure_answer(&e);
+            let visible = !view.lesser || view.source.replica.lets_out(&error);
+            (Vec::new(), visible.then_some(error))
         }
     };
-    let at = json!(files.at());
-    let mut answer = verb(files)?;
+    let at = json!(view.at());
+    let mut answer = verb(view)?;
     answer["at"] = at;
     answer["flushed"] = json!(flushed);
     if let Some(flush_error) = flush_error {
@@ -1178,13 +1198,17 @@ impl For {
         Self((!caller.is_local()).then(|| door.clone()))
     }
 
-    /// `files`, read first where `asked` is about one of its folders or files that
-    /// nobody has read yet, and how many of the folder stay unread. Refuses with
-    /// the uniform `private` error when an explicitly requested historical
-    /// revision exists and is private or unreadable.
-    fn open(&self, files: Files, asked: &Asked) -> Result<(Files, Option<u32>), OpError> {
+    /// Prepare `asked` against the full `files`, returning a restricted view
+    /// through the door (when the caller is not local) plus any unread folder
+    /// count while keeping `files` intact for maintenance work such as flushing
+    /// queued puts.
+    fn prepare(
+        &self,
+        files: &Files,
+        asked: &Asked,
+    ) -> Result<(Option<Files>, Option<u32>), OpError> {
         let Some(door) = &self.0 else {
-            return Ok((files, None));
+            return Ok((None, None));
         };
         let mut unread = None;
         match asked {
@@ -1204,11 +1228,20 @@ impl For {
             }
             Asked::Versions(pairs) => {
                 for (at, first) in pairs {
-                    admit_historical_revisions(&files, door, at, first)?;
+                    admit_historical_revisions(files, door, at, first)?;
                 }
             }
         }
-        Ok((files.behind(door), unread))
+        Ok((Some(files.view_behind(door)), unread))
+    }
+
+    /// `files`, read first where `asked` is about one of its folders or files that
+    /// nobody has read yet, and how many of the folder stay unread. Refuses with
+    /// the uniform `private` error when an explicitly requested historical
+    /// revision exists and is private or unreadable.
+    fn open(&self, files: Files, asked: &Asked) -> Result<(Files, Option<u32>), OpError> {
+        let (view, unread) = self.prepare(&files, asked)?;
+        Ok((view.unwrap_or(files), unread))
     }
 }
 
@@ -1411,10 +1444,11 @@ where
     let bindings = Arc::clone(bindings);
     let (answer, bg_flush) = tokio::task::spawn_blocking(move || {
         let binding = chosen(&bindings, &target)?;
-        let files = (binding.open)()
+        let raw = (binding.open)()
             .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
             .without_logs();
-        let (files, unread) = whom.open(files, &asked)?;
+        let (view, unread) = whom.prepare(&raw, &asked)?;
+        let reader = view.as_ref().unwrap_or(&raw);
         let verb = move |files: &Files| {
             let mut answer = verb(files)?;
             if let Some(unread) = unread {
@@ -1423,13 +1457,13 @@ where
             Ok::<Value, OpError>(answer)
         };
         if run_round && flush_on_read {
-            return Ok::<_, OpError>((call_read_flushing(&files, verb)?, None));
+            return Ok::<_, OpError>((call_read_flushing(&raw, reader, verb)?, None));
         }
-        let answer = call_read(&files, verb)?;
+        let answer = call_read(reader, verb)?;
         let bg = run_round
-            .then(|| files.claim_background_flush())
+            .then(|| raw.claim_background_flush())
             .flatten()
-            .map(|guard| (files, guard));
+            .map(|guard| (raw, guard));
         Ok::<_, OpError>((answer, bg))
     })
     .await
@@ -6113,5 +6147,384 @@ mod tests {
                 "subscribe_drives must not update window after cancel"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn read_flushing_behind_door_preserves_hidden_unsure_and_respects_is_behind() {
+        use keeper_ports::{
+            BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+            ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase, WindowState,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use keeper_accounts_api::Role;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::Door as WireDoor;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use tempfile::TempDir;
+
+        use crate::Layout;
+
+        struct BehindReplica {
+            inner: Arc<dyn Replica>,
+            behind: Arc<AtomicBool>,
+        }
+
+        impl Replica for BehindReplica {
+            fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+                self.inner.query(sql, params)
+            }
+            fn query_at(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<(Vec<serde_json::Map<String, Value>>, Option<String>), ReplicaError>
+            {
+                self.inner.query_at(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &WindowBase,
+                units: &[String],
+            ) -> Result<Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn commit_with_blobs_superseding(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner
+                    .commit_with_blobs_superseding(blobs, ops, earlier)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.row_unheard(table, row_id)
+            }
+            fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn is_behind(&self) -> bool {
+                self.behind.load(Ordering::SeqCst)
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<serde_json::Map<String, Value>>, ReplicaError> {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<CommandResult, ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now();
+            }
+            fn state(&self) -> ReplicaState {
+                self.inner.state()
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+
+        let domain = "alpha";
+        let server_url = "https://hq.example";
+        let server = FilesServer::new(domain);
+        let root = server.create_drive("owner", "main");
+        let secret_bytes = b"---\ntags: [private]\n---\nprivate body\n";
+        let pub_bytes = b"visible body\n";
+        let secret_cid = format!("sha256:{:x}", Sha256::digest(secret_bytes));
+        let pub_cid = format!("sha256:{:x}", Sha256::digest(pub_bytes));
+        let secret_id = server.create_file(
+            "owner",
+            &root,
+            "secret.md",
+            &secret_cid,
+            secret_bytes.len() as u64,
+        );
+        let pub_id = server.create_file("owner", &root, "pub.md", &pub_cid, pub_bytes.len() as u64);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.dev", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.dev") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+        let state = TempDir::new().expect("state");
+        let folder = TempDir::new().expect("folder");
+        let layout = Layout::under(state.path());
+        let behind_flag = Arc::new(AtomicBool::new(false));
+        let wrapped_source = {
+            let base = replica.source(domain);
+            Source {
+                database: base.database,
+                replica: Arc::new(BehindReplica {
+                    inner: base.replica,
+                    behind: Arc::clone(&behind_flag),
+                }),
+                actor: base.actor,
+                client: base.client,
+            }
+        };
+
+        // Bind folder, materialize both files into it (via local cache), and queue a visible put.
+        {
+            let files = Files::new(server_url, wrapped_source.clone(), None, &layout)
+                .expect("files")
+                .without_passes();
+            replica.pull();
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+            files.stage_bytes(secret_bytes).expect("stage secret");
+            files.stage_bytes(pub_bytes).expect("stage pub");
+            files.set_folder("main", folder.path()).expect("set folder");
+            files
+                .materialize(
+                    &Target::Path {
+                        drive: "main".to_owned(),
+                        path: "secret.md".to_owned(),
+                    },
+                    &mut |_| {},
+                )
+                .expect("materialize secret");
+            files
+                .materialize(
+                    &Target::Path {
+                        drive: "main".to_owned(),
+                        path: "pub.md".to_owned(),
+                    },
+                    &mut |_| {},
+                )
+                .expect("materialize pub");
+
+            let staged_new = state.path().join("queued.md");
+            std::fs::write(&staged_new, b"new visible edit\n").expect("write queued");
+            files
+                .put(
+                    &staged_new,
+                    &Target::Path {
+                        drive: "main".to_owned(),
+                        path: "queued.md".to_owned(),
+                    },
+                    &mut |_| {},
+                )
+                .expect("queue visible put");
+            assert!(
+                files.local.seen(&secret_id).expect("seen").is_some(),
+                "secret.md must have seen row before stop"
+            );
+            assert!(
+                files.local.row(&secret_id).expect("mat").is_some(),
+                "secret.md must have materialized row before stop"
+            );
+        }
+
+        // Simulate an unclean stop so the next LocalStore::open populates `unsure` + `unwalked`.
+        {
+            let conn = rusqlite::Connection::open(&layout.local_db).expect("db");
+            conn.execute_batch(
+                "DELETE FROM meta WHERE key IN ('ended_whole', 'ending');
+                 INSERT OR REPLACE INTO meta (key, value) VALUES ('run', 'prior-boot-id');",
+            )
+            .expect("simulate unclean stop");
+        }
+
+        let open_source = wrapped_source.clone();
+        let open_layout = layout.clone();
+        let open_files = move || {
+            Files::new(server_url, open_source.clone(), None, &open_layout)
+                .map(Files::without_passes)
+                .map_err(|e| e.to_string())
+        };
+        let module = FilesModule::new(vec![FilesBinding {
+            server: server_url.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new(open_files),
+        }]);
+        let door = module.door(Some(&state.path().join("private.db")));
+        let module = module.behind(door.clone()).flush_on_read();
+
+        let info = AppInfo {
+            version: "test".to_owned(),
+            build: "test".to_owned(),
+            snapshot_digest: String::new(),
+            module_digests: BTreeMap::new(),
+            domains: Vec::new(),
+            reserved_actions: Vec::new(),
+        };
+        let (_runtime, local) =
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>]).expect("runtime");
+
+        // Trigger an indirect CLI read (`files.ls`) with a visible queued put pending.
+        let reply = local
+            .relayed(
+                Relayed::Wire(WireDoor::Cli),
+                "files.ls",
+                json!({
+                    "target": {"server": server_url, "domain": domain},
+                    "drive": "main"
+                }),
+            )
+            .await
+            .expect("files.ls");
+        let listed_names: Vec<&str> = reply["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(listed_names.contains(&"pub.md"), "{listed_names:?}");
+        assert!(
+            !listed_names.contains(&"secret.md"),
+            "private file must stay hidden from files.ls: {listed_names:?}"
+        );
+
+        // Verify hidden `secret.md`'s local recovery rows (`seen` and `materialized`) were NOT
+        // dropped as unknown/lost during the read-triggered flush!
+        let store =
+            crate::local::LocalStore::open(&layout.local_db, server_url, domain).expect("store");
+        assert!(
+            store.seen(&secret_id).expect("seen").is_some(),
+            "hidden secret.md seen row was dropped during read-triggered flush behind door"
+        );
+        assert!(
+            store.row(&secret_id).expect("mat").is_some(),
+            "hidden secret.md materialized row was dropped during read-triggered flush behind door"
+        );
+        assert!(
+            store.seen(&pub_id).expect("pub seen").is_some(),
+            "pub.md seen row must remain intact"
+        );
+
+        // Also verify connected replica with `is_behind() == true`: Lesser forwards `is_behind()`,
+        // and calling `flush()` directly on a behind-wrapped `Files` never deletes hidden rows.
+        behind_flag.store(true, Ordering::SeqCst);
+        let direct_behind = Files::new(server_url, wrapped_source, None, &layout)
+            .expect("direct")
+            .without_passes()
+            .behind(&door);
+        assert!(
+            direct_behind.source.replica.is_behind(),
+            "behind-wrapped Files must forward is_behind() == true"
+        );
+        {
+            let conn = rusqlite::Connection::open(&layout.local_db).expect("db");
+            conn.execute_batch(
+                "DELETE FROM meta WHERE key IN ('ended_whole', 'ending');
+                 INSERT OR REPLACE INTO meta (key, value) VALUES ('run', 'prior-boot-id-2');",
+            )
+            .expect("simulate second stop");
+        }
+        let direct_behind2 = Files::new(
+            server_url,
+            Source {
+                database: domain.to_owned(),
+                replica: Arc::new(BehindReplica {
+                    inner: replica.source(domain).replica,
+                    behind: Arc::clone(&behind_flag),
+                }),
+                actor: "ana".to_owned(),
+                client: "ana.dev".to_owned(),
+            },
+            None,
+            &layout,
+        )
+        .expect("direct2")
+        .without_passes()
+        .behind(&door);
+        let _ = direct_behind2.flush();
+        let store2 =
+            crate::local::LocalStore::open(&layout.local_db, server_url, domain).expect("store2");
+        assert!(
+            store2.seen(&secret_id).expect("seen2").is_some(),
+            "direct behind-wrapped flush must not drop hidden seen row"
+        );
+        assert!(
+            store2.row(&secret_id).expect("mat2").is_some(),
+            "direct behind-wrapped flush must not drop hidden materialized row"
+        );
     }
 }

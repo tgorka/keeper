@@ -4060,3 +4060,210 @@ fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_clo
         "PermissionDenied from post-upload_proposal symlink_metadata must fail closed: {op_res:?}"
     );
 }
+
+#[test]
+fn private_holds_filtered_before_counts_token_truncation_and_choose() {
+    use std::collections::HashMap;
+
+    struct MapTexts(HashMap<String, Vec<u8>>);
+    impl keeper_private::Texts for MapTexts {
+        fn here(&self, _: keeper_private::At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            self.0.get(content).cloned()
+        }
+        fn fetch(
+            &self,
+            _: keeper_private::At<'_>,
+            content: &str,
+            _: u64,
+            _: u64,
+        ) -> Option<Vec<u8>> {
+            self.0.get(content).cloned()
+        }
+    }
+
+    let mut h = Here::pinned(false);
+    let mut texts: HashMap<String, Vec<u8>> = HashMap::new();
+
+    // Seed 205 private files sorting alphabetically before visible files (exceeding the 200-line
+    // display cap), 1 unread file (absent from `texts`), 5 visible files, and 1 visible missing.
+    let priv_count = 205usize;
+    let vis_count = 5usize;
+    let mut priv_names = Vec::with_capacity(priv_count);
+    for i in 0..priv_count {
+        let name = format!("p-{i:03}.md");
+        let bytes = format!("---\ntags: [private]\n---\nsecret {i}\n").into_bytes();
+        let id_str = cid(&bytes);
+        texts.insert(id_str, bytes.clone());
+        h.world.file(&name, &bytes);
+        priv_names.push(name);
+    }
+    let unread_bytes = b"not cached anywhere for private door\n".to_vec();
+    h.world.file("p-unread.md", &unread_bytes);
+
+    let mut vis_names = Vec::with_capacity(vis_count);
+    for i in 0..vis_count {
+        let name = format!("z-vis-{i}.md");
+        let bytes = format!("public original {i}\n").into_bytes();
+        texts.insert(cid(&bytes), bytes.clone());
+        h.world.file(&name, &bytes);
+        vis_names.push(name);
+    }
+    let missing_bytes = b"public missing original\n".to_vec();
+    texts.insert(cid(&missing_bytes), missing_bytes.clone());
+    h.world.file("z-vis-missing.md", &missing_bytes);
+    let former_bytes = b"former public deleted before stop\n".to_vec();
+    texts.insert(cid(&former_bytes), former_bytes.clone());
+    let former_id = h.world.file("z-loose-private.md", &former_bytes);
+
+    // Pull and materialize all files, then delete `z-loose-private.md` on the drive so a local
+    // file written at that path before the stop is held as `Loose` with private-only local bytes.
+    h.passes(2);
+    h.world.server.delete_entry("owner", &former_id);
+    h.passes(2);
+
+    // Damage files on disk BEFORE the simulated unclean stop so their ctimes precede the next
+    // boot and post-stop look holds every one of them.
+    let first_priv_bytes = b"---\ntags: [private]\n---\nsecret 0\n";
+    for (i, name) in priv_names.iter().enumerate() {
+        fs::write(
+            h.path(name),
+            format!("---\ntags: [private]\n---\nchanged {i}\n"),
+        )
+        .unwrap();
+    }
+    fs::write(h.path("p-unread.md"), b"changed unread local copy\n").unwrap();
+    for (i, name) in vis_names.iter().enumerate() {
+        fs::write(h.path(name), format!("public changed {i}\n")).unwrap();
+    }
+    // Truncate visible missing file so post-stop look removes and re-fetches it as Back.
+    fs::write(h.path("z-vis-missing.md"), b"").unwrap();
+    // Stray file carrying private manifest bytes (`Known::InDrive` -> HeldWhy::Stray).
+    fs::write(h.path("z-stray-private.md"), first_priv_bytes).unwrap();
+    // Local-only Loose file carrying `#private` bytes unknown to the manifest or `private.db`.
+    fs::write(h.path("z-loose-private.md"), b"local #private loose note\n").unwrap();
+
+    h.stop();
+
+    // Wait for look and recovery to finish across all files.
+    h.passes(4);
+
+    // Unfiltered view sees all 213 to-check holds (205 private + 1 unread + 5 visible + 1 stray +
+    // 1 loose) plus 1 visible Back.
+    let raw_held = h.dev.files.held_files(DRIVE).unwrap().expect("raw held");
+    assert_eq!(
+        raw_held.to_check as usize,
+        priv_count + 1 + vis_count + 2,
+        "unfiltered view must still hold all to-check files: {raw_held:?}"
+    );
+    assert_eq!(raw_held.back, 1);
+
+    let door = keeper_private::Door::new(None, Arc::new(MapTexts(texts)));
+    let limited = h.opened().without_passes().behind(&door);
+
+    // 1. Both held_files() and drive_card().held filter hidden holds BEFORE counts,
+    // choice_token, and LINES (200) truncation.
+    let held = limited.held_files(DRIVE).unwrap().expect("visible held");
+    let card_held = limited
+        .drive_card(DRIVE)
+        .unwrap()
+        .held
+        .expect("card visible held");
+    assert_eq!(held, card_held);
+    assert_eq!(
+        held.to_check as usize, vis_count,
+        "private/unread/stray-private/loose-private holds must not be counted in to_check: {held:?}"
+    );
+    assert_eq!(held.missing, 0);
+    assert_eq!(held.back, 1);
+    assert_eq!(held.unread, 0);
+    assert_eq!(held.coming, 0);
+    let shown_paths: Vec<&str> = held.lines.iter().map(|l| l.path.as_str()).collect();
+    for name in &vis_names {
+        assert!(
+            shown_paths.contains(&name.as_str()),
+            "visible hold {name} past >200 private holds must appear on first page: {shown_paths:?}"
+        );
+    }
+    assert!(shown_paths.contains(&"z-vis-missing.md"));
+    assert!(
+        !shown_paths.iter().any(|p| p.starts_with("p-")
+            || *p == "z-stray-private.md"
+            || *p == "z-loose-private.md"),
+        "hidden paths leaked into held.lines: {shown_paths:?}"
+    );
+    assert_ne!(
+        held.choice_token, raw_held.choice_token,
+        "filtered choice_token must exclude private holds"
+    );
+
+    // 2. Named choose_held refuses private, unread, stray-private, and loose-private targets
+    // without mutating.
+    for hidden_path in [
+        "p-000.md",
+        "p-unread.md",
+        "z-stray-private.md",
+        "z-loose-private.md",
+    ] {
+        let res = limited.choose_held(DRIVE, Some(hidden_path), HeldChoice::Theirs, None);
+        assert!(
+            matches!(res, Err(crate::FilesError::Private)),
+            "named choose_held on hidden {hidden_path} must be refused with Private, got {res:?}"
+        );
+    }
+    assert!(
+        h.path("z-stray-private.md").exists(),
+        "refused stray-private file must remain on disk"
+    );
+    assert!(
+        h.path("z-loose-private.md").exists(),
+        "refused loose-private file must remain on disk"
+    );
+
+    // 3. Bulk choose_held with filtered choice_token updates ONLY visible holds and leaves all
+    // hidden holds untouched.
+    let chosen = limited
+        .choose_held(DRIVE, None, HeldChoice::Theirs, Some(&held.choice_token))
+        .expect("bulk choose on visible holds");
+    assert_eq!(
+        chosen as usize, vis_count,
+        "bulk choose must count and mutate ONLY the visible holds"
+    );
+    let raw_after = h.dev.files.local.holds(DRIVE).unwrap();
+    for hold in &raw_after {
+        if hold.file.path.starts_with("p-") {
+            assert_eq!(
+                hold.why,
+                HeldWhy::Differs,
+                "private/unread hold {} must stay Differs",
+                hold.file.path
+            );
+        } else if hold.file.path == "z-stray-private.md" {
+            assert_eq!(
+                hold.why,
+                HeldWhy::Stray,
+                "stray-private hold must stay Stray"
+            );
+        } else if hold.file.path == "z-loose-private.md" {
+            assert_eq!(
+                hold.why,
+                HeldWhy::Loose,
+                "loose-private hold must stay Loose"
+            );
+        } else if hold.file.path.starts_with("z-vis-") && hold.file.path != "z-vis-missing.md" {
+            assert_eq!(
+                hold.why,
+                HeldWhy::Copy,
+                "visible hold {} must advance to Copy",
+                hold.file.path
+            );
+        }
+    }
+    assert!(
+        h.path("z-stray-private.md").exists(),
+        "bulk choose must not remove stray-private file"
+    );
+    assert!(
+        h.path("z-loose-private.md").exists(),
+        "bulk choose must not remove loose-private file"
+    );
+}
