@@ -2393,4 +2393,500 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
     expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "new" });
     mirror.dispose();
   });
+
+  it("drops overlapping and delayed initial-read edits when the authoritative owner changes", async () => {
+    const deferred = () => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { release, gate };
+    };
+    const delayedGet = (
+      fake: ReturnType<typeof createMemoryA2uiTransport>,
+      targetCall: number,
+      before = false,
+    ) => {
+      const gate = deferred();
+      let count = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const stall = op === "a2ui.typed_get" && ++count === targetCall;
+            if (stall && before) {
+              await gate.gate;
+            }
+            const answer = await fake.transport.call(op, input);
+            if (stall && !before) {
+              await gate.gate;
+            }
+            return answer;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      return { mirror, gate };
+    };
+
+    // 1. Superseding initial read via incremental definition does not copy A's typing to empty B.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      const { mirror, gate } = delayedGet(fake, 1);
+      await flush();
+
+      mirror.rememberDraft(ID, { note: "alpha only" });
+      fake.setOwner("beta");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      await flush();
+      gate.release();
+      await flush();
+      await mirror.flushTyped(ID);
+      expect(fake.peekTyped(ID)).toBeNull();
+      mirror.dispose();
+    }
+
+    // 2. Initial typing before a delayed authoritative read does not overwrite B's saved field.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "beta saved" }, "beta");
+      const { mirror, gate } = delayedGet(fake, 1, true);
+      await flush();
+
+      mirror.rememberDraft(ID, { note: "alpha only" });
+      fake.setOwner("beta");
+      gate.release();
+      await flush();
+      await mirror.flushTyped(ID);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "beta saved" });
+      mirror.dispose();
+    }
+
+    // 3. Two overlapping incremental updates after a locked initial read do not copy A's unscoped field onto B.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.setLocked(true);
+      fake.seedTyped(ID, { "/draft/other": "beta saved" }, "beta");
+      const { mirror, gate } = delayedGet(fake, 2);
+      await flush();
+
+      mirror.rememberDraft(ID, { note: "alpha only" });
+      expect(await mirror.flushTyped(ID)).toBe(false);
+
+      fake.setOwner("beta");
+      fake.setLocked(false);
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      await flush();
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      mirror.rememberDraft(ID, { note: "alpha only", other: "beta fresh" });
+      await flush();
+      gate.release();
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "beta fresh" });
+      mirror.dispose();
+    }
+  });
+
+  it("blocks draft actions before first confirmed turn, on owner mismatch, and on definition reclassification during preflight", async () => {
+    const request = {
+      sourceComponentId: "send_btn",
+      event: "send",
+      context: { note: "alpha only" },
+    };
+
+    // 1. Action preflight refuses synchronously before the first confirmed turn.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let first = true;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const answer = await fake.transport.call(op, input);
+            if (op === "a2ui.typed_get" && first) {
+              first = false;
+              await gate;
+            }
+            return answer;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { note: "alpha only" });
+      expect(mirror.emitAction(ID, request)).toBe(false);
+      release();
+      await flush();
+      expect(fake.actions).toHaveLength(0);
+      mirror.dispose();
+    }
+
+    // 2. Normal mismatch at click without any definition update refuses and refreshes to B.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "alpha only" }, "alpha");
+      fake.seedTyped(ID, { "/draft/note": "beta saved" }, "beta");
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      fake.setOwner("beta");
+      mirror.emitAction(ID, request);
+      await flush();
+      expect(fake.actions).toHaveLength(0);
+      expect(mirror.draft(ID)).toEqual({ note: "beta saved" });
+      mirror.dispose();
+    }
+
+    // 3. Definition reclassification while action preflight is pending cancels the obsolete context.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "alpha only" }, "alpha");
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let count = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const answer = await fake.transport.call(op, input);
+            if (op === "a2ui.typed_get" && ++count === 2) {
+              await gate;
+            }
+            return answer;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      expect(mirror.emitAction(ID, request)).toBe(true);
+      await flush();
+      const reclassified = FORM_COMPONENTS.map((c) =>
+        c.id === "note_in"
+          ? { ...c, secret: true }
+          : c.id === "send_btn"
+            ? {
+                ...c,
+                action: {
+                  event: { name: "send", context: { other: { "@path": "/draft/other" } } },
+                },
+              }
+            : c,
+      );
+      fake.agent.upsert(ID, { components: reclassified });
+      await flush();
+      release();
+      await flush();
+      expect(fake.actions).toHaveLength(0);
+      mirror.dispose();
+    }
+  });
+
+  it("reports false when a pending flush is discarded by an owner-switch hydration", async () => {
+    const fake = createMemoryA2uiTransport();
+    fake.setOwner("alpha");
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let count = 0;
+    const mirror = createA2uiMirror(
+      {
+        subscribe: fake.transport.subscribe,
+        call: async (op, input) => {
+          const answer = await fake.transport.call(op, input);
+          if (op === "a2ui.typed_get" && ++count === 2) {
+            await gate;
+          }
+          return answer;
+        },
+      },
+      { report: vi.fn(), onPaint: vi.fn() },
+    );
+    mirror.start();
+    await flush();
+    mirror.rememberDraft(ID, { note: "alpha unsaved" });
+    fake.setOwner("beta");
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    await flush();
+    const pending = mirror.flushTyped();
+    await flush();
+    release();
+    expect(await pending).toBe(false);
+    expect(fake.peekTyped(ID, "alpha")).toBeNull();
+    expect(fake.peekTyped(ID, "beta")).toBeNull();
+    mirror.dispose();
+  });
+
+  it("keeps scoped pending edits flushable and intact across temporary draft unbinding", async () => {
+    const noBindings = [{ id: "root", component: "Text", text: "no form" }];
+
+    // 1. Same-owner edit before temporary unbinding survives when bindings return.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "old" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { note: "fresh" });
+      fake.agent.upsert(ID, { components: noBindings });
+      await flush();
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "fresh" });
+      mirror.dispose();
+    }
+
+    // 2. Flushing while draft bindings are temporarily absent still persists the scoped edit.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { note: "fresh" });
+      fake.agent.upsert(ID, { components: noBindings });
+      await flush();
+      const ok = await mirror.flushTyped(ID);
+      expect({ ok, stored: fake.peekTyped(ID) }).toEqual({
+        ok: true,
+        stored: { "/draft/note": "fresh" },
+      });
+      mirror.dispose();
+    }
+  });
+
+  it("preserves revert to baseline after lost reply, in-flight clears, failed retirements, and same-owner edits across redraws", async () => {
+    const request = {
+      sourceComponentId: "send_btn",
+      event: "send",
+      context: { note: "alpha only" },
+    };
+
+    // 1. Revert to baseline after lost write acknowledgement survives full redraw.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "original" });
+      let loseOnce = true;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const answer = await fake.transport.call(op, input);
+            if (loseOnce && op === "a2ui.typed_keep") {
+              loseOnce = false;
+              throw new Error("reply lost");
+            }
+            return answer;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { note: "intermediate" });
+      expect(await mirror.flushTyped(ID)).toBe(false);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "intermediate" });
+
+      mirror.rememberDraft(ID, { note: "original" });
+      fake.deliver(formBatch(ID, 2, FORM_COMPONENTS));
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "original" });
+      mirror.dispose();
+    }
+
+    // 2. Accepted action plus failed retirement write and same-turn redraw does not resurrect sent text.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "alpha only", "/draft/other": "keep" });
+      let failOnce = true;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (failOnce && op === "a2ui.typed_keep") {
+              failOnce = false;
+              throw new Error("temporarily unavailable");
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.emitAction(ID, request);
+      await flush();
+      expect(fake.actions).toHaveLength(1);
+      fake.deliver(formBatch(ID, 2, FORM_COMPONENTS));
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "keep" });
+      mirror.dispose();
+    }
+
+    // 3. Same-turn clear while a write is in flight survives a full redraw.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let once = true;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (once && op === "a2ui.typed_keep") {
+              once = false;
+              await gate;
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { note: "intermediate" });
+      const pending = mirror.flushTyped(ID);
+      await flush();
+      mirror.rememberDraft(ID, { note: "" });
+      fake.deliver(formBatch(ID, 2, FORM_COMPONENTS));
+      await flush();
+      release();
+      await pending;
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toBeNull();
+      mirror.dispose();
+    }
+
+    // 4. Editing a second field after committed retirement does not re-persist the sent field after redraw.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "alpha only", "/draft/other": "keep" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      mirror.emitAction(ID, request);
+      await flush();
+      expect(fake.actions).toHaveLength(1);
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "keep" });
+
+      mirror.rememberDraft(ID, { note: "alpha only", other: "changed" });
+      fake.deliver(formBatch(ID, 2, FORM_COMPONENTS));
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "changed" });
+      mirror.dispose();
+    }
+
+    // 5. Same-owner edit while an incremental read is pending preserves untouched fields.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "original", "/draft/other": "keep" });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let count = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const answer = await fake.transport.call(op, input);
+            if (op === "a2ui.typed_get" && ++count === 2) {
+              await gate;
+            }
+            return answer;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { note: "fresh", other: "keep" });
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      await flush();
+      mirror.rememberDraft(ID, { note: "fresh!", other: "keep" });
+      release();
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "fresh!", "/draft/other": "keep" });
+      mirror.dispose();
+    }
+
+    // 6. Committed retirement followed by a new edit whose write fails still preserves the new edit across redraw.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "alpha only", "/draft/other": "keep" });
+      let attempts = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (op === "a2ui.typed_keep" && ++attempts === 2) {
+              throw new Error("temporarily unavailable");
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.emitAction(ID, request);
+      await flush();
+      expect(fake.actions).toHaveLength(1);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "keep" });
+
+      mirror.rememberDraft(ID, { note: "second", other: "keep" });
+      expect(await mirror.flushTyped(ID)).toBe(false);
+      fake.deliver(formBatch(ID, 2, FORM_COMPONENTS));
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "second", "/draft/other": "keep" });
+      mirror.dispose();
+    }
+  });
 });

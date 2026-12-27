@@ -1263,7 +1263,8 @@ impl Store {
         live.doc = drawn.doc;
         live.deltas_held = 0;
         live.actions = actions;
-        let batch = full_batch(live, drawn.state, self.catalogs);
+        let turn = self.batch_turn(id, live.row.epoch);
+        let batch = full_batch(live, drawn.state, self.catalogs, turn);
         let revision = live.row.revision;
         self.emit(&batch, false);
         drop(inner);
@@ -1362,7 +1363,8 @@ impl Store {
             told: AtomicU64::new(0),
         };
         let revision = live.row.revision;
-        let batch = full_batch(&live, drawn.state, self.catalogs);
+        let turn = self.batch_turn(id, live.row.epoch);
+        let batch = full_batch(&live, drawn.state, self.catalogs, turn);
         inner.surfaces.insert(id.to_owned(), live);
         self.emit(&batch, false);
         Ok(revision)

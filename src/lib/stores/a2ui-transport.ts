@@ -51,6 +51,11 @@ export interface A2uiActionEmitInput {
   event: string;
   /** The action's explicitly bound context, and nothing else. */
   context: Record<string, unknown>;
+  /**
+   * Optional Rust-issued account and panel document turn token from `a2ui.typed_get`, required
+   * when the action reads from `/draft` and verified atomically before appending.
+   */
+  turn?: number;
 }
 
 /** `a2ui.action_emit`'s answer, identical on a replay. */

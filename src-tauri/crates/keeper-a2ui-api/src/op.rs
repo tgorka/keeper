@@ -223,6 +223,13 @@ pub struct ActionEmitInput {
     pub event: String,
     /// The action's explicitly bound context, and nothing else.
     pub context: Map<String, Value>,
+    /// Optional account and panel document turn token from `a2ui.typed_get`.
+    /// Required when the component's event context reads from `/draft`; when
+    /// present, verified against the current signed-in account and live panel
+    /// document before appending, refusing mismatches with `CONFLICT`
+    /// (`a2ui_typed_owner_changed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
 }
 
 /// `a2ui.action_emit`'s answer, identical on a replay.

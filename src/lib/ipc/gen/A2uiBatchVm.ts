@@ -43,4 +43,12 @@ slot?: string,
  * on a `/state`-only batch a renderer keeps what it last saw. Left out of
  * the operation's schema, as `newer_catalog` is.
  */
-restored?: boolean, };
+restored?: boolean, 
+/**
+ * The active signed-in account and panel document turn token for this
+ * live surface, delivered to the person's local watch stream only so the
+ * renderer can invalidate stale drafts immediately on account or document
+ * changes. Omitted on deletion batches and never delivered to agents. Left
+ * out of the operation's schema, as `newer_catalog` is.
+ */
+turn?: number, };

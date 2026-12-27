@@ -28,6 +28,8 @@ import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import {
   type A2uiListenMeta,
   type A2uiMirror,
+  mixedDraftContainersOf,
+  prepareSurfaceDraft,
   useA2uiSurfaceEntry,
 } from "@/lib/stores/a2ui-mirror";
 import { A2UI_GRAPH_CATALOG_ID } from "@/lib/stores/a2ui-transport";
@@ -170,13 +172,21 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
         process([{ version: "1.0", deleteSurface: { surfaceId } }]);
       }
       const errors = process(mirror.replay(surfaceId));
-      const draft = mirror.draft(surfaceId);
+      const entry = mirror.store.getState().surfaces[surfaceId];
+      const mixed =
+        entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
+      const draft = prepareSurfaceDraft(mirror.draft(surfaceId), mixed);
       if (draft !== undefined && processor.getSurface(surfaceId) !== undefined) {
-        errors.push(
-          ...process([
-            { version: "1.0", updateDataModel: { surfaceId, path: "/draft", value: draft } },
-          ]),
-        );
+        applyingHydratedDraft = true;
+        try {
+          errors.push(
+            ...process([
+              { version: "1.0", updateDataModel: { surfaceId, path: "/draft", value: draft } },
+            ]),
+          );
+        } finally {
+          applyingHydratedDraft = false;
+        }
       }
       attachDraft();
       return errors;
@@ -244,12 +254,16 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       if (disposed || stale() || processor.getSurface(surfaceId) === undefined) {
         return;
       }
+      const entry = mirror.store.getState().surfaces[surfaceId];
+      const mixed =
+        entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
+      const nextDraft = prepareSurfaceDraft(hydrated, mixed) ?? {};
       applyingHydratedDraft = true;
       try {
         process([
           {
             version: "1.0",
-            updateDataModel: { surfaceId, path: "/draft", value: hydrated ?? {} },
+            updateDataModel: { surfaceId, path: "/draft", value: nextDraft },
           },
         ]);
       } finally {

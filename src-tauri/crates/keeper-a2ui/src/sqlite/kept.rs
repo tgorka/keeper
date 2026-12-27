@@ -752,29 +752,55 @@ pub(super) fn strip_surface_typed_secrets(
     Ok(stripped_any)
 }
 
+/// Constant non-JSON sentinel replacing an unreadable or corrupt `typed` /
+/// `kept_typed` payload when a surface definition reclassifies fields as
+/// secret. Contains zero original plaintext so physical disk erasure removes
+/// all reclassified bytes while `parse_kept_typed` continues to report damaged
+/// typed state (`SavedPart::Typed`) and refuse destructive restore.
+const DAMAGED_TYPED_SENTINEL: &str = "[damaged]";
+
 fn strip_live_typed_secrets(
     tx: &Transaction<'_>,
     surface_id: &str,
     secrets: &BTreeSet<String>,
 ) -> Result<bool, PortError> {
-    let existing: Vec<(String, String, String)> = {
+    let existing: Vec<(String, String, TextColumn)> = {
         let mut stmt = tx
             .prepare("SELECT owner_server, owner_person, typed FROM typed WHERE surface_id = ?1")
             .map_err(storage)?;
         let mut rows = stmt.query([surface_id]).map_err(storage)?;
         let mut list = Vec::new();
         while let Some(row) = rows.next().map_err(storage)? {
-            if let (Some(server), Some(person), TextColumn::Text(raw)) =
-                (readable(row, 0), readable(row, 1), text_column(row, 2))
-            {
-                list.push((server, person, raw));
+            if let (Some(server), Some(person)) = (readable(row, 0), readable(row, 1)) {
+                list.push((server, person, text_column(row, 2)));
             }
         }
         list
     };
     let mut stripped_any = false;
-    for (owner_server, owner_person, raw) in existing {
-        let Some(mut map) = crate::store::parse_kept_typed(&raw) else {
+    for (owner_server, owner_person, col) in existing {
+        let raw = match col {
+            TextColumn::Text(raw) => Some(raw),
+            TextColumn::Null | TextColumn::Unreadable => None,
+        };
+        let Some(mut map) = raw.as_deref().and_then(crate::store::parse_kept_typed) else {
+            if raw.as_deref() == Some(DAMAGED_TYPED_SENTINEL) {
+                continue;
+            }
+            stripped_any = true;
+            let bytes = u64::try_from(DAMAGED_TYPED_SENTINEL.len()).unwrap_or(u64::MAX);
+            tx.execute(
+                "UPDATE typed SET typed = ?4, bytes = ?5 \
+                 WHERE surface_id = ?1 AND owner_server = ?2 AND owner_person = ?3",
+                params![
+                    surface_id,
+                    owner_server,
+                    owner_person,
+                    DAMAGED_TYPED_SENTINEL,
+                    to_sql(bytes),
+                ],
+            )
+            .map_err(storage)?;
             continue;
         };
         let original = map.clone();
@@ -817,22 +843,23 @@ fn strip_kept_typed_secrets(
         )
         .optional()
         .map_err(storage)?
-        .flatten();
-    let kept_rows: Vec<(i64, String, String, String, u64)> = {
+        .flatten()
+        .filter(|pid| !pid.is_empty());
+    let kept_rows: Vec<(i64, String, String, TextColumn, u64)> = {
         let mut stmt = match &panel_id {
             Some(_) => tx.prepare(
                 "SELECT kt.kept_seq, kt.owner_server, kt.owner_person, kt.typed, \
-                 length(CAST(kt.typed AS BLOB)) \
+                 COALESCE(length(CAST(kt.typed AS BLOB)), 0) \
                  FROM kept_typed kt \
                  JOIN kept k ON k.seq = kt.kept_seq \
-                 WHERE k.panel_id = ?1 OR k.surface_id = ?2",
+                 WHERE k.panel_id = ?1 OR (COALESCE(k.panel_id, '') = '' AND k.surface_id = ?2)",
             ),
             None => tx.prepare(
                 "SELECT kt.kept_seq, kt.owner_server, kt.owner_person, kt.typed, \
-                 length(CAST(kt.typed AS BLOB)) \
+                 COALESCE(length(CAST(kt.typed AS BLOB)), 0) \
                  FROM kept_typed kt \
                  JOIN kept k ON k.seq = kt.kept_seq \
-                 WHERE k.surface_id = ?1",
+                 WHERE COALESCE(k.panel_id, '') = '' AND k.surface_id = ?1",
             ),
         }
         .map_err(storage)?;
@@ -843,48 +870,72 @@ fn strip_kept_typed_secrets(
         .map_err(storage)?;
         let mut list = Vec::new();
         while let Some(row) = rows.next().map_err(storage)? {
-            if let (Some(seq), Some(server), Some(person), TextColumn::Text(raw), Some(old_len)) = (
+            if let (Some(seq), Some(server), Some(person), Some(old_len)) = (
                 opt_int(row, 0),
                 readable(row, 1),
                 readable(row, 2),
-                text_column(row, 3),
                 opt_int(row, 4).and_then(|n| u64::try_from(n).ok()),
             ) {
-                list.push((seq, server, person, raw, old_len));
+                list.push((seq, server, person, text_column(row, 3), old_len));
             }
         }
         list
     };
     let mut stripped_any = false;
-    for (kept_seq, owner_server, owner_person, raw, old_bytes) in kept_rows {
-        let Some(mut map) = crate::store::parse_kept_typed(&raw) else {
-            continue;
+    for (kept_seq, owner_server, owner_person, col, old_bytes) in kept_rows {
+        let raw = match col {
+            TextColumn::Text(raw) => Some(raw),
+            TextColumn::Null | TextColumn::Unreadable => None,
         };
-        let original = map.clone();
-        crate::validate::strip_secret_typed(&mut map, secrets);
-        if map == original {
-            continue;
-        }
-        stripped_any = true;
-        let new_bytes = if map.is_empty() {
-            tx.execute(
-                "DELETE FROM kept_typed \
-                 WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
-                params![kept_seq, owner_server, owner_person],
-            )
-            .map_err(storage)?;
-            0_u64
-        } else {
-            let ordered = crate::store::keys_in_order(map);
-            let json = serde_json::to_string(&ordered).map_err(storage)?;
-            let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
-            tx.execute(
-                "UPDATE kept_typed SET typed = ?4, bytes = ?5 \
-                 WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
-                params![kept_seq, owner_server, owner_person, json, to_sql(bytes)],
-            )
-            .map_err(storage)?;
-            bytes
+        let new_bytes = match raw.as_deref().and_then(crate::store::parse_kept_typed) {
+            Some(mut map) => {
+                let original = map.clone();
+                crate::validate::strip_secret_typed(&mut map, secrets);
+                if map == original {
+                    continue;
+                }
+                stripped_any = true;
+                if map.is_empty() {
+                    tx.execute(
+                        "DELETE FROM kept_typed \
+                         WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+                        params![kept_seq, owner_server, owner_person],
+                    )
+                    .map_err(storage)?;
+                    0_u64
+                } else {
+                    let ordered = crate::store::keys_in_order(map);
+                    let json = serde_json::to_string(&ordered).map_err(storage)?;
+                    let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+                    tx.execute(
+                        "UPDATE kept_typed SET typed = ?4, bytes = ?5 \
+                         WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+                        params![kept_seq, owner_server, owner_person, json, to_sql(bytes)],
+                    )
+                    .map_err(storage)?;
+                    bytes
+                }
+            }
+            None => {
+                if raw.as_deref() == Some(DAMAGED_TYPED_SENTINEL) {
+                    continue;
+                }
+                stripped_any = true;
+                let bytes = u64::try_from(DAMAGED_TYPED_SENTINEL.len()).unwrap_or(u64::MAX);
+                tx.execute(
+                    "UPDATE kept_typed SET typed = ?4, bytes = ?5 \
+                     WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+                    params![
+                        kept_seq,
+                        owner_server,
+                        owner_person,
+                        DAMAGED_TYPED_SENTINEL,
+                        to_sql(bytes),
+                    ],
+                )
+                .map_err(storage)?;
+                bytes
+            }
         };
         let current_bytes: Option<i64> = tx
             .query_row("SELECT bytes FROM kept WHERE seq = ?1", [kept_seq], |r| {

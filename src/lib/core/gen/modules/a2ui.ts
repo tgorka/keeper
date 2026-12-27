@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "4333bbdcffba512816097e0d134376190d55f149cadeea933c1f59ff16f2612a";
+export const MODULE_DIGEST = "df778f58216ff38192e0648ef9ef320f062e4f7513d3fde8525e8ab22508f4e8";
 
 export type { A2uiBatchVm };
 
@@ -42,6 +42,14 @@ export type ActionEmitInput = {
   event: string;
   source_component_id: string;
   surface_id: string;
+  /**
+   * Optional account and panel document turn token from `a2ui.typed_get`.
+   * Required when the component's event context reads from `/draft`; when
+   * present, verified against the current signed-in account and live panel
+   * document before appending, refusing mismatches with `CONFLICT`
+   * (`a2ui_typed_owner_changed`).
+   */
+  turn?: number | null;
 };
 
 /**

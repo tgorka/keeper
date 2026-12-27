@@ -247,3 +247,53 @@ it("does not acknowledge window_end when a queued retirement follows a conflicti
   expect(refused).toBe(true);
   expect(windowEndSaid).not.toHaveBeenCalled();
 });
+
+it("withholds windowEndSaid when an in-flight owner-switch hydration discards unsaved A2UI typing", async () => {
+  const form = [
+    { id: "root", component: "Column", children: ["first", "second", "send"] },
+    { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+    { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+    {
+      id: "send",
+      component: "Button",
+      label: "Send",
+      action: { event: { name: "send", context: { a: { "@path": "/draft/a" } } } },
+    },
+  ];
+  const base = createMemoryA2uiTransport();
+  base.setOwner("alpha");
+  base.agent.upsert("window_end_owner_read", { components: form });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  resetA2uiAppForTest({
+    subscribe: base.transport.subscribe,
+    call: async (op, input) => {
+      const answer = await base.transport.call(op, input);
+      if (op === "a2ui.typed_get" && ++reads === 2) {
+        await gate;
+      }
+      return answer;
+    },
+  });
+  startA2uiSurfaces();
+  await settle();
+  const app = a2uiApp();
+  app.rememberDraft("window_end_owner_read", { a: "alpha unsaved" });
+  base.setOwner("beta");
+  base.agent.upsert("window_end_owner_read", { components: form });
+  await settle();
+  expect(app.hasPendingTyped("window_end_owner_read")).toBe(true);
+  expect(reads).toBe(2);
+
+  const stop = followEnd();
+  say({ page: 7, token: 22, keep: false });
+  await settle();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+  release();
+  await settle();
+  stop();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+});

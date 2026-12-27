@@ -37,6 +37,15 @@
           },
           "surface_id": {
             "type": "string"
+          },
+          "turn": {
+            "description": "Optional account and panel document turn token from `a2ui.typed_get`.\nRequired when the component's event context reads from `/draft`; when\npresent, verified against the current signed-in account and live panel\ndocument before appending, refusing mismatches with `CONFLICT`\n(`a2ui_typed_owner_changed`).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [

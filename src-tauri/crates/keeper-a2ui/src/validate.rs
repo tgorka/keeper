@@ -563,6 +563,31 @@ pub(crate) fn secret_draft_paths(components: &[Map<String, Value>]) -> BTreeSet<
     paths
 }
 
+/// Whether `component`'s action definition for `event_name` references any
+/// `/draft` or `/draft/...` pointer in its event context.
+pub(crate) fn component_action_references_draft(
+    component: &Map<String, Value>,
+    event_name: &str,
+) -> bool {
+    let Some(event) = component
+        .get("action")
+        .and_then(Value::as_object)
+        .and_then(|action| action.get("event"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    if event.get("name").and_then(Value::as_str) != Some(event_name) {
+        return false;
+    }
+    let Some(context) = event.get("context") else {
+        return false;
+    };
+    let mut paths = BTreeSet::new();
+    collect_secret_paths(context, &mut paths);
+    !paths.is_empty()
+}
+
 /// Parse a canonical RFC 6901 array index (`"0"` or ASCII digits without a
 /// leading zero).
 fn parse_array_index(segment: &str) -> Option<usize> {

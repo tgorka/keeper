@@ -125,6 +125,47 @@ function ownerChangedError(): Error {
   });
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function valueContainsDraftPath(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const item = stack.pop();
+    if (Array.isArray(item)) {
+      for (let i = 0; i < item.length; i += 1) {
+        stack.push(item[i]);
+      }
+    } else if (isPlainObject(item)) {
+      const ptr = item["@path"];
+      if (typeof ptr === "string" && (ptr === "/draft" || ptr.startsWith("/draft/"))) {
+        return true;
+      }
+      for (const child of Object.values(item)) {
+        stack.push(child);
+      }
+    }
+  }
+  return false;
+}
+
+function componentActionReferencesDraft(
+  components: readonly Record<string, unknown>[],
+  sourceComponentId: string,
+  eventName: string,
+): boolean {
+  const component = components.find((item) => item.id === sourceComponentId);
+  if (component === undefined || !isPlainObject(component.action)) {
+    return false;
+  }
+  const event = component.action.event;
+  if (!isPlainObject(event) || event.name !== eventName) {
+    return false;
+  }
+  return valueContainsDraftPath(event.context);
+}
+
 interface Held {
   answer: A2uiActionEmitOutput;
   resolve: (output: A2uiActionEmitOutput) => void;
@@ -160,6 +201,20 @@ export function createMemoryA2uiTransport(
   const turnKey = (surfaceId: string, epoch: number): string =>
     `${currentOwner}\0${surfaceId}\0${epoch}`;
 
+  const currentTurn = (surfaceId: string, epoch: number): number | undefined => {
+    if (locked) {
+      return undefined;
+    }
+    const key = turnKey(surfaceId, epoch);
+    let turn = issuedTurns.get(key);
+    if (turn === undefined) {
+      turn = nextTurn;
+      nextTurn += 1;
+      issuedTurns.set(key, turn);
+    }
+    return turn;
+  };
+
   const ownerTyped = (ownerKey: string): Map<string, Record<string, unknown>> => {
     let map = typedByOwner.get(ownerKey);
     if (map === undefined) {
@@ -183,17 +238,21 @@ export function createMemoryA2uiTransport(
     deliver(batch);
   };
 
-  const fullBatch = (surfaceId: string, surface: MemorySurface): A2uiBatchVm => ({
-    surfaceId,
-    revision: surface.revision,
-    ...(surface.title === undefined ? {} : { title: surface.title }),
-    ...(surface.slot === undefined ? {} : { slot: surface.slot }),
-    messages: [
-      { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
-      { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
-      { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: surface.state } },
-    ],
-  });
+  const fullBatch = (surfaceId: string, surface: MemorySurface): A2uiBatchVm => {
+    const turn = currentTurn(surfaceId, surface.epoch);
+    return {
+      surfaceId,
+      revision: surface.revision,
+      ...(surface.title === undefined ? {} : { title: surface.title }),
+      ...(surface.slot === undefined ? {} : { slot: surface.slot }),
+      ...(turn === undefined ? {} : { turn }),
+      messages: [
+        { version: "1.0", createSurface: { surfaceId, catalogId: surface.catalogId } },
+        { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
+        { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: surface.state } },
+      ],
+    };
+  };
 
   const statePointer = (path: string): string[] => {
     const segments = parsePointer(path);
@@ -227,11 +286,13 @@ export function createMemoryA2uiTransport(
         { version: "1.0", updateComponents: { surfaceId, components: surface.components } },
         { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: surface.state } },
       );
+      const turn = currentTurn(surfaceId, surface.epoch);
       produce({
         surfaceId,
         revision: surface.revision,
         ...(definition.title === undefined ? {} : { title: definition.title }),
         ...(definition.slot === undefined ? {} : { slot: definition.slot }),
+        ...(turn === undefined ? {} : { turn }),
         messages,
       });
     },
@@ -244,9 +305,11 @@ export function createMemoryA2uiTransport(
         surface.state = setAt(surface.state, statePointer(path), value);
       }
       surface.revision += 1;
+      const turn = currentTurn(surfaceId, surface.epoch);
       produce({
         surfaceId,
         revision: surface.revision,
+        ...(turn === undefined ? {} : { turn }),
         messages: patches.map(({ path, value }) => ({
           version: "1.0",
           updateDataModel: { surfaceId, path, value },
@@ -287,12 +350,30 @@ export function createMemoryA2uiTransport(
       return { surface_id: input.surface_id, revision: surface.revision, value: value ?? null };
     },
     "a2ui.action_emit": (input) => {
+      const surface = surfaces.get(input.surface_id);
+      if (surface === undefined) {
+        return Promise.reject(notFound());
+      }
+      if (input.turn !== undefined && input.turn !== null) {
+        if (locked) {
+          return Promise.reject(lockedError());
+        }
+        const expectedTurn = issuedTurns.get(turnKey(input.surface_id, surface.epoch));
+        if (
+          typeof input.turn !== "number" ||
+          expectedTurn === undefined ||
+          input.turn !== expectedTurn
+        ) {
+          return Promise.reject(ownerChangedError());
+        }
+      } else if (
+        componentActionReferencesDraft(surface.components, input.source_component_id, input.event)
+      ) {
+        return Promise.reject(ownerChangedError());
+      }
       const replay = answered.get(input.action_id);
       if (replay !== undefined) {
         return Promise.resolve(replay);
-      }
-      if (!surfaces.has(input.surface_id)) {
-        return Promise.reject(notFound());
       }
       const at_ms = Date.now();
       const answer = { action_id: input.action_id, at_ms };
@@ -356,12 +437,9 @@ export function createMemoryA2uiTransport(
       if (surface === undefined) {
         throw notFound();
       }
-      const key = turnKey(input.surface_id, surface.epoch);
-      let turn = issuedTurns.get(key);
+      const turn = currentTurn(input.surface_id, surface.epoch);
       if (turn === undefined) {
-        turn = nextTurn;
-        nextTurn += 1;
-        issuedTurns.set(key, turn);
+        throw lockedError();
       }
       const heldTyped = ownerTyped(currentOwner).get(input.surface_id);
       return {

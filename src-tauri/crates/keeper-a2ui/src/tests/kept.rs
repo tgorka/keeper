@@ -179,6 +179,7 @@ fn click(store: &Store, id: &str, n: u32) {
             source_component_id: "send".to_owned(),
             event: "send".to_owned(),
             context: Map::new(),
+            turn: None,
         })
         .expect("clicked");
 }

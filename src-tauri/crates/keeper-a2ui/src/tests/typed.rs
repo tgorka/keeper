@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use keeper_a2ui_api::op::{
-    KeptListInput, KeptRemoveInput, SavedPart, StateCheckInput, StateExportInput, SurfaceInput,
+    ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, SavedPart, StateCheckInput,
+    StateExportInput, StatePatch, StatePatchInput, StateWatchInput, SurfaceInput,
     SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
 use keeper_a2ui_api::saved::KeptWhy;
@@ -2990,4 +2991,442 @@ fn event_key_call_and_mixed_numeric_draft_paths_are_accepted() {
             .typed,
         typed
     );
+}
+
+fn arrive_name_surface(store: &Store, id: &str, epoch: u64, rev: u64, secret: bool) {
+    let def = json!({
+        "catalog_id": "keeper:a2ui/v2",
+        "components": [
+            {"id": "root", "component": "TextField", "secret": secret, "value": {"@path": "/draft/name"}}
+        ]
+    })
+    .to_string();
+    assert_eq!(
+        store.arrive(Arrival {
+            surface_id: id.to_owned(),
+            remote: Remote::Surface {
+                epoch,
+                definition_rev: rev,
+                title: Some(format!("rev_{rev}")),
+                definition: Some(def),
+            },
+        }),
+        Receipt::Applied
+    );
+}
+
+fn count_marker_in_db_files(dir: &Path, marker: &str) -> [usize; 3] {
+    ["", "-wal", "-shm"].map(
+        |ext| match std::fs::read(dir.join(format!("a2ui/a2ui.db{ext}"))) {
+            Ok(bytes) => bytes
+                .windows(marker.len())
+                .filter(|window| *window == marker.as_bytes())
+                .count(),
+            Err(err) if !ext.is_empty() && err.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(err) => panic!("reading synthetic db: {err}"),
+        },
+    )
+}
+
+/// Reusing a `surface_id` for a distinct new panel (`panel_id` differs) and
+/// marking a field secret on the new panel must never strip kept history that
+/// belongs to the prior panel.
+#[test]
+fn distinct_panels_reusing_surface_id_preserve_prior_account_history() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let alpha = TypedOwner::paired("https://example.test", "alpha");
+    let beta = TypedOwner::paired("https://example.test", "beta");
+    let owner = SwitchableOwner::new(alpha.clone());
+    let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+        .expect("open");
+
+    let token = store
+        .surface_upsert(Caller::Agent, form_upsert("reused_panel"))
+        .expect("create")
+        .owner_token;
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "reused_panel".to_owned(),
+            typed: object(json!({"/draft/name": "first-panel-text"})),
+            turn: turn_for(&store, "reused_panel"),
+        })
+        .expect("save alpha");
+    store
+        .surface_delete(
+            Caller::Agent,
+            SurfaceInput {
+                surface_id: "reused_panel".to_owned(),
+                owner_token: token,
+            },
+        )
+        .expect("delete");
+    let old = store
+        .kept_list(&KeptListInput::default())
+        .expect("list")
+        .kept[0]
+        .clone();
+    assert!(old.has_typed);
+
+    owner.set(beta);
+    store
+        .surface_upsert(Caller::Person, form_upsert("reused_panel"))
+        .expect("recreate");
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    let new_pid: String = conn
+        .query_row(
+            "SELECT panel_id FROM surface WHERE surface_id = 'reused_panel'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("new panel_id");
+    assert_ne!(new_pid, old.panel_id);
+    let live_epoch: u64 = conn
+        .query_row(
+            "SELECT epoch FROM surface WHERE surface_id = 'reused_panel'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("live epoch");
+    arrive_name_surface(&store, "reused_panel", live_epoch, 4, true);
+    let rev: u64 = conn
+        .query_row(
+            "SELECT definition_rev FROM surface WHERE surface_id = 'reused_panel'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("new rev");
+    assert_eq!(rev, 4);
+
+    owner.set(alpha);
+    let prior = store
+        .state_check(&StateCheckInput {
+            text: None,
+            kept_id: Some(old.kept_id),
+        })
+        .expect("prior check")
+        .saved
+        .expect("drawable")
+        .typed;
+    assert_eq!(
+        prior,
+        Some(object(json!({"/draft/name": "first-panel-text"})))
+    );
+}
+
+/// Secret reclassification while another reader holds `a2ui.db` defers physical
+/// disk erasure until the reader releases, then retries cleanly across every
+/// account while preserving non-secret sibling fields and shrinking kept bytes.
+#[test]
+fn held_reader_secret_reclassification_retries_and_preserves_other_fields() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let alpha = TypedOwner::paired("https://example.test", "alpha");
+    let beta = TypedOwner::paired("https://example.test", "beta");
+    let owner = SwitchableOwner::new(alpha.clone());
+    let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+        .expect("open");
+    arrive_name_surface(&store, "held_panel", 1, 1, false);
+    let marker_a = "SYNTHETIC-HELD-MARKER-AA-4612";
+    let marker_b = "SYNTHETIC-HELD-MARKER-BB-7091";
+    for (account, marker) in [(&alpha, marker_a), (&beta, marker_b)] {
+        owner.set(account.clone());
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "held_panel".to_owned(),
+                typed: object(json!({"/draft/name": marker, "/draft/note": "retained café"})),
+                turn: turn_for(&store, "held_panel"),
+            })
+            .expect("seed");
+    }
+    arrive_name_surface(&store, "held_panel", 1, 2, false);
+    let old = store
+        .kept_list(&KeptListInput::default())
+        .expect("before")
+        .kept[0]
+        .clone();
+    assert!(old.has_typed);
+
+    let reader = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("reader");
+    reader
+        .execute_batch("BEGIN; SELECT typed FROM kept_typed;")
+        .expect("hold");
+    for marker in [marker_a, marker_b] {
+        assert!(
+            count_marker_in_db_files(dir.path(), marker)
+                .iter()
+                .sum::<usize>()
+                >= 2
+        );
+    }
+    arrive_name_surface(&store, "held_panel", 1, 3, true);
+    assert!(store.has_erasure_pending());
+    reader.execute_batch("COMMIT").expect("release");
+
+    for (account, marker) in [(&alpha, marker_a), (&beta, marker_b)] {
+        owner.set(account.clone());
+        let expected = object(json!({"/draft/note": "retained café"}));
+        assert_eq!(
+            store
+                .typed_get(TypedGetInput {
+                    surface_id: "held_panel".to_owned(),
+                })
+                .expect("live")
+                .typed,
+            expected
+        );
+        assert!(!store.has_erasure_pending());
+        assert_eq!(
+            store
+                .state_check(&StateCheckInput {
+                    text: None,
+                    kept_id: Some(old.kept_id.clone()),
+                })
+                .expect("check")
+                .saved
+                .expect("drawn")
+                .typed,
+            Some(expected)
+        );
+        assert_eq!(count_marker_in_db_files(dir.path(), marker), [0, 0, 0]);
+        assert!(
+            store
+                .kept_list(&KeptListInput::default())
+                .expect("after")
+                .kept[0]
+                .bytes
+                < old.bytes
+        );
+    }
+}
+
+/// Reclassifying a field as secret must physically erase reclassified bytes
+/// even from a damaged `kept_typed` row while retaining a damage sentinel so
+/// `state_check` still reports `SavedPart::Typed` lost and `surface_restore`
+/// refuses destructive restore.
+#[test]
+fn damaged_history_secret_reclassification_erases_bytes_and_preserves_damage_report() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+    arrive_name_surface(&store, "damaged_panel", 1, 1, false);
+    let marker = "SYNTHETIC-DAMAGED-MARKER-91405";
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "damaged_panel".to_owned(),
+            typed: object(json!({"/draft/name": marker})),
+            turn: turn_for(&store, "damaged_panel"),
+        })
+        .expect("seed");
+    arrive_name_surface(&store, "damaged_panel", 1, 2, false);
+    let kept_id = store
+        .kept_list(&KeptListInput::default())
+        .expect("list")
+        .kept[0]
+        .kept_id
+        .clone();
+
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("conn");
+    assert_eq!(
+        conn.execute("UPDATE kept_typed SET typed = typed || '}'", [])
+            .expect("corrupt"),
+        1
+    );
+    arrive_name_surface(&store, "damaged_panel", 1, 3, true);
+    assert!(store
+        .typed_get(TypedGetInput {
+            surface_id: "damaged_panel".to_owned(),
+        })
+        .expect("live")
+        .typed
+        .is_empty());
+    let copies: u64 = conn
+        .query_row(
+            "SELECT count(*) FROM kept_typed WHERE instr(typed, ?1) > 0",
+            [marker],
+            |row| row.get(0),
+        )
+        .expect("count");
+    assert_eq!(copies, 0);
+    assert_eq!(count_marker_in_db_files(dir.path(), marker), [0, 0, 0]);
+
+    let checked = store
+        .state_check(&StateCheckInput {
+            text: None,
+            kept_id: Some(kept_id.clone()),
+        })
+        .expect("check");
+    assert!(!checked.drawable);
+    assert_eq!(checked.reason.as_deref(), Some(reason::SAVED_DAMAGED));
+    assert!(checked
+        .parts
+        .expect("parts")
+        .lost
+        .contains(&SavedPart::Typed));
+    let refused = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(kept_id),
+            here: None,
+        })
+        .expect_err("refuse damaged restore");
+    assert_eq!(refused.reason(), Some(reason::SAVED_DAMAGED));
+}
+
+/// `a2ui.action_emit` verifies `turn` atomically inside the store write lock:
+/// switching accounts after `typed_get` rejects the stale turn (and missing
+/// turn on draft-bearing buttons) with `CONFLICT` `a2ui_typed_owner_changed`
+/// and appends zero actions, while valid same-owner turns and non-draft buttons
+/// without a turn continue to succeed.
+#[test]
+fn action_emit_validates_turn_atomically_across_owner_change() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let alpha = TypedOwner::paired("https://example.test", "alpha");
+    let beta = TypedOwner::paired("https://example.test", "beta");
+    let owner = SwitchableOwner::new(alpha);
+    let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+        .expect("open");
+    let token = store
+        .surface_upsert(Caller::Agent, form_upsert("action_panel"))
+        .expect("form")
+        .owner_token;
+    let turn = turn_for(&store, "action_panel");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "action_panel".to_owned(),
+            typed: object(json!({"/draft/name": "synthetic old field"})),
+            turn,
+        })
+        .expect("seed");
+    let verified = store
+        .typed_get(TypedGetInput {
+            surface_id: "action_panel".to_owned(),
+        })
+        .expect("verify");
+    assert_eq!(verified.turn, turn);
+
+    // Owner changes between preflight verification and action commit.
+    owner.set(beta);
+    let stale_err = store
+        .action_emit(ActionEmitInput {
+            surface_id: "action_panel".to_owned(),
+            action_id: "01J00000000000000000000001".to_owned(),
+            source_component_id: "send".to_owned(),
+            event: "send".to_owned(),
+            context: object(json!({"name": verified.typed["/draft/name"]})),
+            turn: Some(verified.turn),
+        })
+        .expect_err("stale turn refused");
+    assert_eq!(stale_err.code(), Code::Conflict);
+    assert_eq!(stale_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    let missing_err = store
+        .action_emit(ActionEmitInput {
+            surface_id: "action_panel".to_owned(),
+            action_id: "01J00000000000000000000002".to_owned(),
+            source_component_id: "send".to_owned(),
+            event: "send".to_owned(),
+            context: object(json!({"name": verified.typed["/draft/name"]})),
+            turn: None,
+        })
+        .expect_err("missing turn on draft action refused");
+    assert_eq!(missing_err.code(), Code::Conflict);
+    assert_eq!(missing_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    let polled = store
+        .action_poll(
+            Caller::Agent,
+            ActionPollInput {
+                surface_id: "action_panel".to_owned(),
+                owner_token: token.clone(),
+                cursor: None,
+                limit: None,
+            },
+        )
+        .expect("poll")
+        .actions;
+    assert!(polled.is_empty());
+
+    // Valid turn for current owner B commits cleanly.
+    let turn_b = turn_for(&store, "action_panel");
+    store
+        .action_emit(ActionEmitInput {
+            surface_id: "action_panel".to_owned(),
+            action_id: "01J00000000000000000000003".to_owned(),
+            source_component_id: "send".to_owned(),
+            event: "send".to_owned(),
+            context: object(json!({"name": "beta value"})),
+            turn: Some(turn_b),
+        })
+        .expect("valid beta turn commits");
+
+    // Non-draft action without `turn` stays backward-compatible.
+    store
+        .surface_upsert(Caller::Agent, upsert("plain_panel"))
+        .expect("plain");
+    store
+        .action_emit(ActionEmitInput {
+            surface_id: "plain_panel".to_owned(),
+            action_id: "01J00000000000000000000004".to_owned(),
+            source_component_id: "send".to_owned(),
+            event: "send".to_owned(),
+            context: Map::new(),
+            turn: None,
+        })
+        .expect("non-draft without turn commits");
+}
+
+/// `a2ui.state_watch` stamps the authoritative `(owner, document)` turn on
+/// opening, definition, and `/state`-only batches for `Caller::Person`,
+/// advances it immediately after an owner switch, and omits it for agents.
+#[test]
+fn state_watch_stamps_authoritative_turn_for_person_and_omits_for_agent() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let alpha = TypedOwner::paired("https://example.test", "alpha");
+    let beta = TypedOwner::paired("https://example.test", "beta");
+    let owner = SwitchableOwner::new(alpha);
+    let store = Store::open_local_with_owner(dir.path(), ManualClock::at(T0), owner.provider())
+        .expect("open");
+    let token = store
+        .surface_upsert(Caller::Agent, form_upsert("watch_panel"))
+        .expect("create")
+        .owner_token;
+    let turn_a = turn_for(&store, "watch_panel");
+
+    let mut person_rx = store
+        .watch(Caller::Person, StateWatchInput::default())
+        .expect("person watch");
+    let mut agent_rx = store
+        .watch(
+            Caller::Agent,
+            StateWatchInput {
+                surface_id: Some("watch_panel".to_owned()),
+                owner_token: token.clone(),
+            },
+        )
+        .expect("agent watch");
+
+    let person_open = person_rx.try_recv().expect("person opening");
+    let agent_open = agent_rx.try_recv().expect("agent opening");
+    assert_eq!(person_open.turn, Some(turn_a));
+    assert_eq!(agent_open.turn, None);
+
+    owner.set(beta);
+    store
+        .state_patch(
+            Caller::Agent,
+            StatePatchInput {
+                surface_id: "watch_panel".to_owned(),
+                owner_token: token,
+                patches: vec![StatePatch {
+                    path: "/state/count".to_owned(),
+                    value: json!(42),
+                }],
+            },
+        )
+        .expect("patch");
+
+    let turn_b = turn_for(&store, "watch_panel");
+    assert_ne!(turn_b, turn_a);
+    let person_patch = person_rx.try_recv().expect("person patch");
+    let agent_patch = agent_rx.try_recv().expect("agent patch");
+    assert_eq!(person_patch.turn, Some(turn_b));
+    assert_eq!(agent_patch.turn, None);
 }

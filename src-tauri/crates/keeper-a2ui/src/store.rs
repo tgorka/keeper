@@ -800,7 +800,12 @@ fn components_of(live: &Live) -> &[Map<String, Value>] {
 /// A surface drawn from a catalog this keeper does not know gets
 /// `createSurface` and its `/state` but no `updateComponents`, and the batch
 /// carries `newerCatalog` (E03-REQ-34).
-fn full_batch(live: &Live, state: Map<String, Value>, catalogs: &Validators) -> A2uiBatchVm {
+fn full_batch(
+    live: &Live,
+    state: Map<String, Value>,
+    catalogs: &Validators,
+    turn: Option<u64>,
+) -> A2uiBatchVm {
     let id = live.row.surface_id.as_str();
     let mut messages = Vec::with_capacity(3);
     let newer = live.is_live() && !live.drawn(catalogs);
@@ -826,6 +831,7 @@ fn full_batch(live: &Live, state: Map<String, Value>, catalogs: &Validators) -> 
         newer_catalog: newer.then_some(true),
         slot: live.slot(),
         restored: live.restored(),
+        turn,
     }
 }
 
@@ -838,6 +844,7 @@ fn delete_batch(surface_id: &str, revision: u64) -> A2uiBatchVm {
         newer_catalog: None,
         slot: None,
         restored: None,
+        turn: None,
     }
 }
 
@@ -1074,6 +1081,14 @@ impl Store {
         tracker.issue_turn(surface_id, surface_epoch)
     }
 
+    /// Best-effort current account and panel document turn token for stamping
+    /// onto local watch batches (`Caller::Person` only).
+    pub(super) fn batch_turn(&self, surface_id: &str, surface_epoch: u64) -> Option<u64> {
+        self.issue_typed_turn(surface_id, surface_epoch)
+            .ok()
+            .map(|(_, turn)| turn)
+    }
+
     /// Verify that `presented` is the active Rust-issued turn token for the
     /// current owner snapshot and `(surface_id, surface_epoch)`.
     pub(super) fn verify_typed_turn(
@@ -1226,7 +1241,15 @@ impl Store {
             {
                 return true;
             }
-            let sent = match subscriber.tx.try_send(batch.clone()) {
+            let outgoing = if subscriber.caller == Caller::Agent && batch.turn.is_some() {
+                A2uiBatchVm {
+                    turn: None,
+                    ..batch.clone()
+                }
+            } else {
+                batch.clone()
+            };
+            let sent = match subscriber.tx.try_send(outgoing) {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     subscriber.lagged.store(true, Ordering::SeqCst);
@@ -1629,8 +1652,9 @@ impl Store {
             actions,
             told: AtomicU64::new(told),
         };
+        let batch_turn = self.batch_turn(id, live.row.epoch);
         let batch = if redraw || was_undrawn {
-            full_batch(&live, state, self.catalogs)
+            full_batch(&live, state, self.catalogs, batch_turn)
         } else {
             let mut messages = vec![A2uiMessage::update_components(id, input.components.clone())];
             if input.state.is_some() {
@@ -1648,6 +1672,7 @@ impl Store {
                 newer_catalog: None,
                 slot: live.slot(),
                 restored: live.restored(),
+                turn: batch_turn,
             }
         };
         let output = SurfaceUpsertOutput {
@@ -1776,6 +1801,7 @@ impl Store {
                 })
                 .collect()
         };
+        let batch_turn = self.batch_turn(id, row.epoch);
         let batch = A2uiBatchVm {
             surface_id: id.to_owned(),
             revision: row.revision,
@@ -1784,6 +1810,7 @@ impl Store {
             newer_catalog: None,
             slot: None,
             restored: None,
+            turn: batch_turn,
         };
         let revision = row.revision;
         if let Some(live) = inner.surfaces.get_mut(id) {
@@ -2006,6 +2033,9 @@ impl Store {
             ));
         }
         validate::action_id(&input.action_id)?;
+        if let Some(expected_turn) = input.turn {
+            self.verify_typed_turn(id, live.row.epoch, expected_turn)?;
+        }
         if let Some(seen) = live
             .actions
             .iter()
@@ -2027,19 +2057,26 @@ impl Store {
                 "a surface of a newer catalog is not drawn and takes no action",
             ));
         }
-        let known_source = components_of(live).iter().any(|component| {
+        let Some(source_component) = components_of(live).iter().find(|component| {
             component.get("id").and_then(Value::as_str) == Some(input.source_component_id.as_str())
-        });
-        if !known_source {
+        }) else {
             return Err(A2uiError::refuse(
                 reason::ACTION,
                 "an action's source is a component of the surface",
             ));
-        }
+        };
         if input.event.is_empty() {
             return Err(A2uiError::refuse(
                 reason::ACTION,
                 "an action names an event",
+            ));
+        }
+        if input.turn.is_none()
+            && validate::component_action_references_draft(source_component, &input.event)
+        {
+            return Err(A2uiError::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "a draft-bearing action requires the active account turn token",
             ));
         }
         validate::scan(&Value::String(input.event.clone()), false)?;
@@ -2258,8 +2295,16 @@ impl Store {
         for live in visible {
             // The queue holds at least `a2uiMaxSurfaces` batches and the
             // receiver is held here: the opening always fits.
-            tx.try_send(full_batch(live, LoroCodec::state(&live.doc), self.catalogs))
-                .map_err(|_| A2uiError::internal("a state_watch opening did not fit its queue"))?;
+            let turn = (caller == Caller::Person)
+                .then(|| self.batch_turn(&live.row.surface_id, live.row.epoch))
+                .flatten();
+            tx.try_send(full_batch(
+                live,
+                LoroCodec::state(&live.doc),
+                self.catalogs,
+                turn,
+            ))
+            .map_err(|_| A2uiError::internal("a state_watch opening did not fit its queue"))?;
         }
         let lagged = Arc::new(AtomicBool::new(false));
         let mut subscribers = self.subscribers.lock().map_err(|_| poisoned())?;
@@ -2396,6 +2441,7 @@ impl Store {
         inner.note_changed(kept, now);
 
         let revision = row.revision;
+        let batch_turn = self.batch_turn(surface_id, row.epoch);
         if let Some(live) = inner.surfaces.get_mut(surface_id) {
             live.row = row;
             live.doc = doc;
@@ -2414,6 +2460,7 @@ impl Store {
                 newer_catalog: None,
                 slot: None,
                 restored: None,
+                turn: batch_turn,
             },
             false,
         );
@@ -2672,6 +2719,7 @@ impl Store {
                 told: AtomicU64::new(0),
             },
         };
+        let batch_turn = self.batch_turn(id, live.row.epoch);
         let batch = if was_live && same_doc && drawn_both {
             A2uiBatchVm {
                 surface_id: id.to_owned(),
@@ -2684,9 +2732,10 @@ impl Store {
                 newer_catalog: None,
                 slot: live.slot(),
                 restored: live.restored(),
+                turn: batch_turn,
             }
         } else {
-            full_batch(&live, state, self.catalogs)
+            full_batch(&live, state, self.catalogs, batch_turn)
         };
         inner.surfaces.insert(id.to_owned(), live);
         self.emit(&batch, false);

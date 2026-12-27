@@ -178,6 +178,7 @@ describe("a rendered A2UI surface over the mirror", () => {
       source_component_id: "submit_btn",
       event: "submit_triage_note",
       context: { itemId: "triage_402", note: "Tag for Q1" },
+      turn: expect.any(Number),
     });
     expect(submit).toBeDisabled();
     expect(defer).toBeDisabled();
@@ -902,5 +903,240 @@ describe("a rendered A2UI surface over the mirror", () => {
     expect(fake.actions[0]?.context).toEqual({ call: "sent" });
     expect(fake.peekTyped(surfaceId)).toBeNull();
     mirror.dispose();
+  });
+
+  it("clears previous account text on state-only updates, delayed refreshes, locked refreshes, and atomic action commits", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const form = [
+      { id: "root", component: "Column", children: ["first", "second", "send"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+      { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "send", context: { a: { "@path": "/draft/a" } } } },
+      },
+    ];
+    const delayedGet = (
+      fake: ReturnType<typeof createMemoryA2uiTransport>,
+      targetCall: number,
+      before = false,
+    ) => {
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let count = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const stall = op === "a2ui.typed_get" && ++count === targetCall;
+            if (stall && before) {
+              await gate;
+            }
+            const answer = await fake.transport.call(op, input);
+            if (stall && !before) {
+              await gate;
+            }
+            return answer;
+          },
+        },
+        { report: vi.fn() },
+      );
+      mirror.start();
+      return { mirror, release };
+    };
+
+    // 1. State-only patch after account switch does not leave A's field displayed for B.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "state_switch";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "alpha only" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      expect(screen.getByLabelText("First")).toHaveValue("alpha only");
+      fake.setOwner("beta");
+      await act(async () => {
+        fake.agent.patch(surfaceId, [{ path: "/state/value", value: 42 }]);
+        await flushTick();
+      });
+      expect((screen.getByLabelText("First") as HTMLInputElement).value).not.toBe("alpha only");
+      unmount();
+      mirror.dispose();
+    }
+
+    // 2. Editing while the live owner check is delayed does not blend A's text into B.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "delayed_check";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "alpha only" }, "alpha");
+      fake.seedTyped(surfaceId, { "/draft/a": "beta saved" }, "beta");
+      const { mirror, release } = delayedGet(fake, 2);
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      fake.setOwner("beta");
+      await act(async () => {
+        fake.agent.upsert(surfaceId, { components: form });
+        await flushTick();
+      });
+      const visible = (screen.getByLabelText("First") as HTMLInputElement).value;
+      await type("First", `${visible}!`);
+      await act(async () => {
+        release();
+        await flushTick();
+      });
+      await mirror.flushTyped(surfaceId);
+      expect(JSON.stringify(fake.peekTyped(surfaceId))).not.toContain("alpha only");
+      unmount();
+      mirror.dispose();
+    }
+
+    // 3. Switching accounts after typed_get preflight snapshot and before action_emit blocks A's text.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "atomic_action";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "alpha only" }, "alpha");
+      const { mirror, release } = delayedGet(fake, 2);
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        await flushTick();
+      });
+      expect(fake.actions).toHaveLength(0);
+      fake.setOwner("beta");
+      await act(async () => {
+        release();
+        await flushTick();
+      });
+      expect(fake.actions).toHaveLength(0);
+      unmount();
+      mirror.dispose();
+    }
+
+    // 4. Locked authoritative read on owner change does not keep showing A's text to B.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "locked_switch";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "alpha only" }, "alpha");
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      fake.setOwner("beta");
+      fake.setLocked(true);
+      await act(async () => {
+        fake.agent.upsert(surfaceId, { components: form });
+        await flushTick();
+      });
+      expect((screen.getByLabelText("First") as HTMLInputElement).value).not.toBe("alpha only");
+      unmount();
+      mirror.dispose();
+    }
+
+    // 5. Keystroke during delayed initial read is not bound to a later owner.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "initial_keystroke";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "beta saved" }, "beta");
+      const { mirror, release } = delayedGet(fake, 1, true);
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("First", "alpha only");
+      expect(mirror.draft(surfaceId)).toEqual({ a: "alpha only" });
+      fake.setOwner("beta");
+      await act(async () => {
+        release();
+        await flushTick();
+      });
+      await mirror.flushTyped(surfaceId);
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/a": "beta saved" });
+      unmount();
+      mirror.dispose();
+    }
+
+    // 6. Confirmed A keystroke while an incremental check starts does not overwrite B's saved text.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "incremental_keystroke";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: form });
+      fake.seedTyped(surfaceId, { "/draft/a": "alpha only" }, "alpha");
+      fake.seedTyped(surfaceId, { "/draft/a": "beta saved" }, "beta");
+      const { mirror, release } = delayedGet(fake, 2, true);
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await act(async () => {
+        fake.agent.upsert(surfaceId, { components: form });
+        await flushTick();
+      });
+      await type("First", "alpha only!");
+      fake.setOwner("beta");
+      await act(async () => {
+        release();
+        await flushTick();
+      });
+      await mirror.flushTyped(surfaceId);
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/a": "beta saved" });
+      unmount();
+      mirror.dispose();
+    }
+  });
+
+  it("handles numeric-first edits and numeric-only reopens in mixed numeric/named draft containers without renderer errors", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const mixed = [
+      { id: "root", component: "Column", children: ["first", "second"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/0" } },
+      { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+    ];
+
+    // 1. Numeric-first rendered edit followed by named edit keeps both.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "numeric_first";
+      fake.agent.upsert(surfaceId, { components: mixed });
+      const mirror = createA2uiMirror(fake.transport);
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("First", "zero");
+      await type("Second", "named");
+      await mirror.flushTyped(surfaceId);
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/0": "zero", "/draft/b": "named" });
+      unmount();
+      mirror.dispose();
+    }
+
+    // 2. Numeric-only stored field permits editing its named sibling on reopen.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "numeric_reopen";
+      fake.agent.upsert(surfaceId, { components: mixed });
+      fake.seedTyped(surfaceId, { "/draft/0": "zero" });
+      const mirror = createA2uiMirror(fake.transport);
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("Second", "named");
+      await mirror.flushTyped(surfaceId);
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/0": "zero", "/draft/b": "named" });
+      unmount();
+      mirror.dispose();
+    }
   });
 });

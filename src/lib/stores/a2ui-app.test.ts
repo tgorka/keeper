@@ -538,5 +538,58 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    // 4. Owner mismatch detected during an in-flight hydration before dismissal blocks surface_delete.
+    vi.useFakeTimers();
+    try {
+      const form = [
+        { id: "root", component: "Column", children: ["first", "second", "send"] },
+        { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+        { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+        {
+          id: "send",
+          component: "Button",
+          label: "Send",
+          action: { event: { name: "send", context: { a: { "@path": "/draft/a" } } } },
+        },
+      ];
+      const base = createMemoryA2uiTransport();
+      base.setOwner("alpha");
+      base.agent.upsert("dismiss_owner_read", { components: form });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reads = 0;
+      resetA2uiAppForTest({
+        subscribe: base.transport.subscribe,
+        call: async (op, input) => {
+          const answer = await base.transport.call(op, input);
+          if (op === "a2ui.typed_get" && ++reads === 2) {
+            await gate;
+          }
+          return answer;
+        },
+      });
+      startA2uiSurfaces();
+      await vi.advanceTimersByTimeAsync(0);
+      const app = a2uiApp();
+      app.rememberDraft("dismiss_owner_read", { a: "alpha unsaved" });
+      base.setOwner("beta");
+      base.agent.upsert("dismiss_owner_read", { components: form });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(app.hasPendingTyped("dismiss_owner_read")).toBe(true);
+      expect(reads).toBe(2);
+
+      const pending = dismissA2uiSurface("dismiss_owner_read");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
+      release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(await pending).toBe(false);
+      expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
