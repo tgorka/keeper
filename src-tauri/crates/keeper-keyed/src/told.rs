@@ -440,7 +440,8 @@ mod tests {
     /// Deterministic contention test: a real `Connection::open` suspended inside
     /// `open_file` right before native `xOpen` holds `HELD.read()`, so `lock()`
     /// contends on `HELD.write()` rather than returning before OS file creation
-    /// can run (observed deterministically via `HELD.try_read()`, no sleep).
+    /// and registration finish (observed via policy-independent `HELD.try_write()`
+    /// and pre-release `on_open_registered` ordering, no sleep).
     #[test]
     fn a_lock_never_lets_a_paused_open_create_a_file_after_lock_returns() {
         let dir = tempfile::tempdir().expect("a directory");
@@ -472,7 +473,7 @@ mod tests {
                     events_before.lock().expect("log").push("open_resuming");
                 }
             })),
-            after_native_open: Some(Arc::new(move |path| {
+            on_open_registered: Some(Arc::new(move |path| {
                 if path == target_after {
                     events_after.lock().expect("log").push("open_registered");
                 }

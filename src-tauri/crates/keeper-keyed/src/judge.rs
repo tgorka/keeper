@@ -425,6 +425,10 @@ pub(crate) fn open_file(
         };
         on_watch(file_id, ticket);
         watched_new = ticket.is_some();
+        #[cfg(test)]
+        if watched_new {
+            test_hooks::on_open_registered(file);
+        }
     } else {
         drop(creating_guard);
     }
@@ -520,6 +524,7 @@ pub(crate) mod test_hooks {
         pub before_native_open: Option<PathHook>,
         pub before_publish_create: Option<PathHook>,
         pub on_creating_wait: Option<PathHook>,
+        pub on_open_registered: Option<PathHook>,
         pub after_native_open: Option<PathHook>,
         pub on_lock_begin: Option<SignalHook>,
         pub on_lock_acquired: Option<SignalHook>,
@@ -571,6 +576,17 @@ pub(crate) mod test_hooks {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .on_creating_wait
+            .clone();
+        if let Some(hook) = hook {
+            hook(path);
+        }
+    }
+
+    pub(crate) fn on_open_registered(path: &Path) {
+        let hook = slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_open_registered
             .clone();
         if let Some(hook) = hook {
             hook(path);
