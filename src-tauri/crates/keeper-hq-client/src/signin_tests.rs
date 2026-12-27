@@ -2168,3 +2168,281 @@ async fn locked_enrollment_retries_across_ticks_and_preserves_mid_flight_credent
     );
     hq.shutdown().await;
 }
+
+/// Round 12 (#1, #2, #3, #4, #5, #6):
+/// 1. Overlapping committed enrollments arriving while locked are queued in
+///    FIFO order so unlocking persists one and revokes the other (zero lost
+///    server devices).
+/// 2. `settle()` reconciles deferred rotated credentials inline when unlocked,
+///    and finishes cleanly without touching the keychain when still locked.
+/// 3. Uncertain new-device enrollment (`Outcome::Unsure`) is never
+///    automatically retried even when the store locks concurrently.
+/// 4. Transient persistence failure during deferred reconciliation retains the
+///    issued credential and retries reconciliation without re-enrolling.
+/// 5. Locked enrollment completion performs memory-only status updates (zero
+///    `domains.json` writes).
+/// 6. `hq.attest.not_enrolled` locking before `forget_bound` returns
+///    `Attest::Later`, not `Attest::Stop`, so unlocking retries and adopts.
+#[tokio::test]
+async fn round12_deferred_queue_settle_unsure_retry_publish_and_forget_bound() {
+    // 1. Overlapping committed enrollments arriving while locked (#1).
+    let world = World::new(true);
+    let release1 = world.hold("after", "/devices/enroll");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    hq.set_server(&world.fake.base).await.expect("sets");
+    world.until_asked("/devices/enroll", 1).await;
+    // Install a second hold before triggering a second committed enrollment.
+    let release2 = world.hold("after", "/devices/enroll");
+    hq.set_server("").await.expect("clears");
+    hq.set_server(&world.fake.base).await.expect("sets again");
+    world.until_asked("/devices/enroll", 2).await;
+    // Lock BEFORE either response reaches `keep_enrolled`, then release BOTH.
+    unlocked.store(false, Ordering::SeqCst);
+    drop(release1);
+    drop(release2);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        world.kept().is_none(),
+        "neither overlapping deferred credential may write keychain while locked"
+    );
+    assert!(
+        lock(&world.state).revoked.is_empty(),
+        "no revocation occurs while locked"
+    );
+    // Unlock and advance one backoff tick -> one kept, the other revoked!
+    unlocked.store(true, Ordering::SeqCst);
+    pass(&hq, Duration::from_secs(31), Duration::from_secs(31)).await;
+    for _ in 0..100 {
+        if world.kept().is_some() && !lock(&world.state).revoked.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let kept = world.kept().expect("one overlapping credential kept");
+    let revoked = lock(&world.state).revoked.clone();
+    assert_eq!(
+        revoked.len(),
+        1,
+        "second overlapping deferred credential must be revoked rather than overwritten: {revoked:?}"
+    );
+    assert_ne!(
+        kept.client_id, revoked[0].0,
+        "kept and revoked devices must be distinct"
+    );
+    hq.shutdown().await;
+
+    // 2a. `settle()` reconciles deferred rotated credential inline when unlocked (#2).
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    let release = world.hold("after", "/devices/enroll");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    world.until_asked("/devices/enroll", 1).await;
+    unlocked.store(false, Ordering::SeqCst);
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(world.kept().map(|k| k.token), Some(PAIRED_TOKEN.to_owned()));
+    // Unlock and immediately quit via `settle()` BEFORE any retry timer fires.
+    unlocked.store(true, Ordering::SeqCst);
+    hq.settle().await;
+    let settled = world.kept().expect("kept after settle");
+    assert_ne!(
+        settled.token, PAIRED_TOKEN,
+        "settle() must reconcile deferred rotated credential when unlocked"
+    );
+    assert!(settled.bound.is_some());
+    assert_eq!(world.asked("/devices/enroll").len(), 1);
+    hq.shutdown().await;
+
+    // 2b. `settle()` while still locked completes promptly with zero keychain writes (#2).
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    let release = world.hold("after", "/devices/enroll");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    world.until_asked("/devices/enroll", 1).await;
+    unlocked.store(false, Ordering::SeqCst);
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    hq.settle().await;
+    assert_eq!(
+        world.kept().map(|k| k.token),
+        Some(PAIRED_TOKEN.to_owned()),
+        "locked settle() must not write the keychain"
+    );
+    hq.shutdown().await;
+
+    // 3. Uncertain new-device enrollment (`Outcome::Unsure`) is never auto-retried
+    //    even if the store locks while its response is lost (#3).
+    let world = World::new(true);
+    lock(&world.state).enroll_refusals = vec![(200, "not an answer".to_owned())];
+    let release = world.hold("after", "/devices/enroll");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    hq.set_server(&world.fake.base).await.expect("sets");
+    world.until_asked("/devices/enroll", 1).await;
+    unlocked.store(false, Ordering::SeqCst);
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Locked completion updates in-memory sign_in view without writing domains.json (#5).
+    assert!(
+        sentence(&hq).contains(". Whether "),
+        "locked Outcome::Unsure must be reflected in memory, got: {}",
+        sentence(&hq)
+    );
+    let hour = Duration::from_secs(3600);
+    pass(&hq, hour, hour).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    unlocked.store(true, Ordering::SeqCst);
+    pass(&hq, hour, hour).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        world.asked("/devices/enroll").len(),
+        1,
+        "Outcome::Unsure must NEVER be automatically retried across lock/unlock"
+    );
+    hq.reconcile().await.expect("explicit reconcile");
+    status_until(&hq, "enrolled after explicit reconcile", enrolled).await;
+    hq.shutdown().await;
+
+    // 4. Transient persistence failure during deferred reconciliation retains
+    //    the credential and retries reconciliation without re-enrolling (#4),
+    //    and locked completion performs zero `domains.json` writes (#5).
+    let world = World::new(true);
+    world.holds(PAIRED_TOKEN, "ana.1", None, false);
+    let release = world.hold("after", "/devices/enroll");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    world.until_asked("/devices/enroll", 1).await;
+    let domains_file =
+        databases::domains_file(&world.platform.data_dir().expect("dir"), &world.server());
+    let _ = std::fs::remove_file(&domains_file);
+    unlocked.store(false, Ordering::SeqCst);
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !domains_file.exists(),
+        "locked enrollment completion must not write domains.json via publish() (#5)"
+    );
+    // Unlock with simulated keychain write failure -> reconciliation fails
+    // transiently, MUST retain the deferred credential without re-enrolling!
+    world
+        .platform
+        .fail_keychain_set
+        .store(true, Ordering::SeqCst);
+    unlocked.store(true, Ordering::SeqCst);
+    pass(&hq, Duration::from_secs(31), Duration::from_secs(31)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        world.kept().map(|k| k.token),
+        Some(PAIRED_TOKEN.to_owned()),
+        "failed keychain write must leave old token until retry succeeds"
+    );
+    assert_eq!(world.asked("/devices/enroll").len(), 1);
+    // Clear the transient keychain failure -> next backoff tick persists the
+    // retained credential with ZERO second `/devices/enroll`!
+    world
+        .platform
+        .fail_keychain_set
+        .store(false, Ordering::SeqCst);
+    pass(&hq, Duration::from_secs(61), Duration::from_secs(61)).await;
+    for _ in 0..100 {
+        if world
+            .kept()
+            .is_some_and(|k| k.token != PAIRED_TOKEN && k.bound.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_ne!(
+        world
+            .kept()
+            .expect("reconciled after transient error")
+            .token,
+        PAIRED_TOKEN,
+        "retained deferred credential must persist once transient keychain error clears"
+    );
+    assert_eq!(
+        world.asked("/devices/enroll").len(),
+        1,
+        "transient persistence retry must reconcile the retained credential without re-enrolling"
+    );
+    hq.shutdown().await;
+
+    // 6. `hq.attest.not_enrolled` locking before `forget_bound` returns
+    //    `Attest::Later` (not `Attest::Stop`) so unlock retries and adopts (#6).
+    let world = World::new(true);
+    world.holds("device-token-not-enrolled", "ana.1", Some(due()), false);
+    // Server says this credential was never enrolled (`bound = false` -> 409 hq.attest.not_enrolled).
+    lock(&world.state).devices[0].bound = false;
+    let release = world.hold("after", "/clients/self/attest");
+    let hq = world.hq();
+    let unlocked = Arc::new(AtomicBool::new(true));
+    hq.set_may_work_now({
+        let unlocked = Arc::clone(&unlocked);
+        Arc::new(move || unlocked.load(Ordering::SeqCst))
+    });
+    hq.start().await.expect("starts");
+    world.until_asked("/clients/self/attest", 1).await;
+    // Hold `lifecycle` while unlocked so `attest()` passes its outer check and
+    // enters `forget_bound()` where it awaits `lifecycle`; THEN lock before
+    // releasing `lifecycle` so `forget_bound()` hits its inner lock guard and
+    // returns `ForgetBound::DeferredLocked` -> `Attest::Later` (#6)!
+    let hold_lifecycle = hq.lifecycle.lock().await;
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    unlocked.store(false, Ordering::SeqCst);
+    drop(hold_lifecycle);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        world.kept().and_then(|k| k.bound).is_some(),
+        "locked forget_bound must not modify keychain"
+    );
+    assert!(world.asked("/devices/enroll").is_empty());
+    // Unlock and advance past attestation retry -> attestation MUST run again,
+    // clear `bound`, and adopt the credential!
+    unlocked.store(true, Ordering::SeqCst);
+    past_the_retry(&hq).await;
+    world.until_asked("/clients/self/attest", 2).await;
+    world.until_asked("/devices/enroll", 1).await;
+    for _ in 0..100 {
+        if world
+            .kept()
+            .is_some_and(|k| k.token != "device-token-not-enrolled" && k.bound.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let adopted = world.kept().expect("adopted after retry");
+    assert_ne!(adopted.token, "device-token-not-enrolled");
+    assert!(adopted.bound.is_some());
+    hq.shutdown().await;
+}

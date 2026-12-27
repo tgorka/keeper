@@ -1493,26 +1493,41 @@ mod tests {
             );
         }
 
-        // (c) Round 11 (Finding #4): arrival cleanup (`clear_checked`) MUST
-        //     refuse BOTH transcript deletion and away-file fetch once
-        //     authorization/lock turns false.
+        // (c) Round 11/12 (Finding #4): arrival cleanup (`clear_checked`) MUST
+        //     refuse BOTH transcript deletion and away-file fetch when
+        //     authorization turns false AFTER passing the initial entry guard.
         let (clean_root, clean_folder, wrote) = left();
         let rows = in_drive(&wrote);
+        let delete_checks = std::sync::atomic::AtomicUsize::new(0);
+        let flip_before_delete = || delete_checks.fetch_add(1, Ordering::SeqCst) == 0;
         assert_eq!(
-            clear_checked(clean_root.path(), &wrote, &rows, &|| false),
+            clear_checked(clean_root.path(), &wrote, &rows, &flip_before_delete),
             Ok(false),
-            "unauthorized/locked clear_checked must refuse transcript deletion"
+            "clear_checked must refuse transcript deletion when authorization flips false after entry"
+        );
+        assert_eq!(
+            delete_checks.load(Ordering::SeqCst),
+            2,
+            "callback must pass entry guard (#1) and stop at the pre-delete check (#2)"
         );
         assert!(
             clean_folder.join("transcript.md").exists(),
-            "transcript file MUST remain untouched when authorization turns false"
+            "transcript file MUST remain untouched when authorization turns false before deletion"
         );
-        // Away file not on disk: must return Ok(false) before calling fetch_target.
+        // Away file not on disk: pass entry guard (#1), then flip false right
+        // before calling fetch_target (#2).
         std::fs::remove_file(clean_folder.join("transcript.md")).expect("remove local copy");
+        let fetch_checks = std::sync::atomic::AtomicUsize::new(0);
+        let flip_before_fetch = || fetch_checks.fetch_add(1, Ordering::SeqCst) == 0;
         assert_eq!(
-            clear_checked(clean_root.path(), &wrote, &rows, &|| false),
+            clear_checked(clean_root.path(), &wrote, &rows, &flip_before_fetch),
             Ok(false),
-            "unauthorized/locked clear_checked must refuse remote fetch_target"
+            "clear_checked must refuse remote fetch_target when authorization flips false after entry"
+        );
+        assert_eq!(
+            fetch_checks.load(Ordering::SeqCst),
+            2,
+            "callback must pass entry guard (#1) and stop at the pre-fetch check (#2)"
         );
     }
 }

@@ -494,13 +494,6 @@ struct Inner {
     push_told: Option<(String, String, Option<push::PushTarget>)>,
     /// Sign-in enrolment on this configuration ([`signin`]).
     sign_in: signin::SignInMemo,
-    /// Enrollment response that arrived after this device's protected store
-    /// locked; preserved across `SignInMemo` resets until `may_work_now()`
-    /// returns `true` so a rotated server credential is never discarded
-    /// (Round 11, Finding #3).
-    pending_enrolled: Option<signin::PendingEnrolled>,
-    /// True while a background task is reconciling `pending_enrolled`.
-    flushing_pending_enrolled: bool,
     /// This device's name as of the last restart or rename ([`Hq::device_renamed`]):
     /// a credential bound to another host is signed in again under it.
     /// `None` while the name is not known yet (iOS before setup ran).
@@ -576,6 +569,14 @@ pub struct Hq {
     /// attestation and before persisting updated pairing credentials
     /// (Round 10, P1 #3). Defaults to `true` when unset.
     may_work: std::sync::OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// FIFO queue of enrollment responses deferred by a mid-flight lock or a
+    /// recoverable persistence error; kept outside [`Hq::inner`] so
+    /// [`Hq::settle`] never waits on `inner` (Round 12, #1, #2, #4).
+    pending_enrolled: Mutex<std::collections::VecDeque<signin::PendingEnrolled>>,
+    /// Fast lock-free mirror of `pending_enrolled.len()`.
+    pending_enrolled_count: std::sync::atomic::AtomicUsize,
+    /// True while a background task is reconciling `pending_enrolled`.
+    flushing_pending_enrolled: std::sync::atomic::AtomicBool,
     contacts: Arc<Contacts>,
     status: watch::Sender<HqStatusVm>,
     /// Ticks on every change a view of the Agents window reads again on.
@@ -795,6 +796,9 @@ impl Hq {
             pairing_ownership: Mutex::new(PairingOwnership::Unpaired),
             pairing_subject_gen: AtomicU64::new(0),
             may_work: std::sync::OnceLock::new(),
+            pending_enrolled: Mutex::default(),
+            pending_enrolled_count: std::sync::atomic::AtomicUsize::new(0),
+            flushing_pending_enrolled: std::sync::atomic::AtomicBool::new(false),
             contacts: Arc::default(),
             status,
             changes,
@@ -1253,6 +1257,9 @@ impl Hq {
         // ([`Hq::commit`]), and one that came before holds `sending`.
         self.stopped.store(true, Ordering::SeqCst);
         drop(self.sending.write().await);
+        // Reconcile any deferred enrollment credentials while unlocked (or log
+        // explicitly if the store remains locked during shutdown; Round 12 #2).
+        self.flush_pending_enrolled_for_settle().await;
         keeper_core::org_account::session::settle().await;
     }
 
@@ -3152,6 +3159,24 @@ impl Hq {
     /// Recompute the status from the replicas' states and their directory.
     /// Reads replica files only.
     fn publish(&self) {
+        // While the protected store is locked, update only the in-memory
+        // sign-in status view — never query held replicas (`devices`,
+        // `members`) and never write `domains.json` to disk (Round 12, #5).
+        if !self.may_work_now() {
+            let sign_in = {
+                let inner = lock(&self.inner);
+                Self::sign_in_vm_with(
+                    &inner,
+                    self.has_pending_enrolled() || self.is_flushing_pending_enrolled(),
+                )
+            };
+            self.status.send_if_modified(|current| {
+                let changed = current.sign_in != sign_in;
+                current.sign_in = sign_in;
+                changed
+            });
+            return;
+        }
         // Serialize publishes and take both `status` and `domains` from one
         // `self.inner` snapshot after the SQLite reads, so `domains` can never
         // report a left domain ahead of `status.databases` removing it.
@@ -3229,7 +3254,10 @@ impl Hq {
             // even with the last server's replicas held.
             let paired = inner.server.as_ref().and(inner.pairing.as_ref());
             let linkable = inner.server.is_some();
-            let sign_in = Self::sign_in_vm(&inner);
+            let sign_in = Self::sign_in_vm_with(
+                &inner,
+                self.has_pending_enrolled() || self.is_flushing_pending_enrolled(),
+            );
             let sentence = match (phase, sign_in.state, host) {
                 // No code to type: signing in connects it.
                 (
@@ -3317,6 +3345,9 @@ impl Hq {
         server: &ServerUrl,
         expected_generation: Option<u64>,
     ) -> std::io::Result<bool> {
+        if !self.may_work_now() {
+            return Ok(false);
+        }
         let mut kept = lock(&self.domains_kept);
         let (snapshot, domains_unreadable, stale_unreadable) = {
             let inner = lock(&self.inner);
