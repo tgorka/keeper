@@ -41,6 +41,39 @@ use crate::{Files, FilesError};
 /// The `keeper:module` of the node recordings are kept under.
 pub const MODULE: &str = "recordings";
 
+/// What the tags begin with that say what kind of recording one is, on the node of its folder or of
+/// its sound: a person's, or keeper-hq's `recording.classify`.
+const KIND: &str = "recording/";
+
+/// Which recordings are asked for, where not all of them: by the kind their node says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum RecordingsOf {
+    Conversation,
+    Monologue,
+    /// The owner to themselves.
+    #[serde(rename = "self")]
+    #[ts(rename = "self")]
+    Own,
+    /// All but those in which nobody says a word.
+    Spoken,
+}
+
+impl RecordingsOf {
+    /// Whether a recording whose nodes say `kinds` is one of these. One nobody has sorted yet is of no
+    /// kind, and is not said to be silent either.
+    fn holds(self, kinds: &HashSet<&str>) -> bool {
+        let is = |kind: &str| kinds.contains(kind);
+        match self {
+            Self::Conversation => is("conversation"),
+            Self::Monologue => is("monologue"),
+            Self::Own => is("self"),
+            Self::Spoken => !is("silence"),
+        }
+    }
+}
+
 /// How many of a drive's recordings one read answers: the newest.
 pub const PAGE: usize = 50;
 
@@ -99,8 +132,17 @@ pub struct RecordingsInDriveVm {
     pub profile_id: Option<String>,
     /// The newest of them, newest first.
     pub recordings: Vec<DriveRecordingVm>,
-    /// All there are.
+    /// All there are, of those asked for.
     pub total: u32,
+    /// Some node of the domain says what kind of recording it is, so asking for one kind makes sense.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional, as = "Option<bool>")]
+    pub sorted: bool,
+    /// Where some were left out: the folders of those as new as this page. The index on this disk may
+    /// list them, and nothing there says of what kind they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub left_out: Option<Vec<String>>,
     /// They could not be read, or the drive's rows have not all arrived: what is
     /// here may not be all.
     pub unread: bool,
@@ -117,6 +159,8 @@ impl RecordingsInDriveVm {
             profile_id: None,
             recordings: Vec::new(),
             total: 0,
+            sorted: false,
+            left_out: None,
             unread: true,
         }
     }
@@ -150,16 +194,17 @@ pub struct Holding {
 
 /// The recordings of each of `domains`, opened by `open` and read by itself, so
 /// what is said of one holds nothing of another. One that cannot be opened or
-/// read is answered as unread, and the others are listed.
+/// read is answered as unread, and the others are listed. `only` those of a kind.
 pub fn in_domains(
     domains: &[String],
+    only: Option<RecordingsOf>,
     open: impl Fn(&str) -> Result<Files, String>,
 ) -> Vec<RecordingsInDriveVm> {
     let mut drives = Vec::new();
     for domain in domains {
         let read = open(domain).and_then(|files| {
             files
-                .recordings_in_drives(PAGE)
+                .recordings_of(only, PAGE)
                 .map_err(|error| error.to_string())
         });
         match read {
@@ -211,6 +256,14 @@ fn time_of(name: &str) -> Option<(String, &str)> {
         && number(minute, 2)? < 60
         && (rest.is_empty() || rest.starts_with(' '));
     real.then(|| (format!("{date}T{hour}:{minute}"), rest))
+}
+
+/// What is answered of one drive.
+#[derive(Default)]
+struct Page {
+    recordings: Vec<DriveRecordingVm>,
+    total: usize,
+    left_out: Option<Vec<String>>,
 }
 
 /// A recording found, before it is known to be on the page.
@@ -384,6 +437,19 @@ impl Files {
         &self,
         limit: usize,
     ) -> Result<Vec<RecordingsInDriveVm>, FilesError> {
+        self.recordings_of(None, limit)
+    }
+
+    /// The same, `only` those of a kind: the newest of that kind, however many others are newer.
+    ///
+    /// # Errors
+    ///
+    /// Any [`FilesError`] reading which drives the domain has, or what kinds there are.
+    pub fn recordings_of(
+        &self,
+        only: Option<RecordingsOf>,
+        limit: usize,
+    ) -> Result<Vec<RecordingsInDriveVm>, FilesError> {
         let drives = self.drives()?;
         // No drive, or its head has not arrived: which it has is not known yet.
         if drives.is_empty() {
@@ -400,27 +466,32 @@ impl Files {
         }
         let arriving = self.drives_pending(&drives)?;
         let nodes = self.folders_of_module(MODULE)?;
+        let kinds = self.recording_kinds()?;
         let mut out = Vec::with_capacity(drives.len());
         for drive in drives {
             // The devices' logs: no person's drive.
             if name_fold(&drive.name) == name_fold(RESERVED_DRIVE) {
                 continue;
             }
-            let (recordings, total, read) = match self.recordings_in(&drive.name, &nodes, limit) {
-                Ok((recordings, total)) => (recordings, total, true),
+            let asked = only.map(|only| (only, &kinds));
+            let page = self.recordings_in(&drive.name, &nodes, asked, limit);
+            let (page, read) = match page {
+                Ok(page) => (page, true),
                 Err(error) => {
                     tracing::info!(
                         domain = %self.at().domain, drive = %drive.name, %error,
                         "files: a drive's recordings are not read"
                     );
-                    (Vec::new(), 0, false)
+                    (Page::default(), false)
                 }
             };
             out.push(RecordingsInDriveVm {
                 domain: self.at().domain.clone(),
                 profile_id: Some(self.reference(&drive.name).drive_id()),
-                recordings,
-                total: u32::try_from(total).unwrap_or(u32::MAX),
+                recordings: page.recordings,
+                total: u32::try_from(page.total).unwrap_or(u32::MAX),
+                sorted: !kinds.is_empty(),
+                left_out: page.left_out,
                 unread: !read || arriving.contains(&drive.name),
                 drive: Some(drive.name),
             });
@@ -497,11 +568,38 @@ impl Files {
         &self,
         drive: &str,
         nodes: &[String],
+        asked: Option<(RecordingsOf, &HashMap<String, HashSet<String>>)>,
         limit: usize,
-    ) -> Result<(Vec<DriveRecordingVm>, usize), FilesError> {
+    ) -> Result<Page, FilesError> {
         let mut found = self.found_in(drive, nodes)?;
-        let total = found.len();
         found.sort_by(|a, b| (&b.order, &b.vm.folder).cmp(&(&a.order, &a.vm.folder)));
+        let mut left_out = None;
+        if let Some((only, kinds)) = asked {
+            let is_asked = |one: &Found| {
+                // A kind somebody gave the sound is the recording's.
+                let entries = one.vm.media_ids.iter().chain([&one.vm.folder_id]);
+                let said = entries.filter_map(|id| kinds.get(id)).flatten();
+                only.holds(&said.map(String::as_str).collect())
+            };
+            let (kept, others): (Vec<Found>, Vec<Found>) = found.into_iter().partition(is_asked);
+            // Past the page the index is not asked about either.
+            let last = (kept.len() > limit)
+                .then(|| {
+                    kept.get(limit.saturating_sub(1))
+                        .map(|one| one.order.clone())
+                })
+                .flatten();
+            let is_near = |one: &Found| last.as_ref().is_none_or(|last| one.order >= *last);
+            left_out = Some(
+                others
+                    .into_iter()
+                    .filter(is_near)
+                    .map(|one| one.vm.folder)
+                    .collect(),
+            );
+            found = kept;
+        }
+        let total = found.len();
         found.truncate(limit);
         let root = self.local.drive(drive)?.and_then(|row| row.folder);
         let page = found
@@ -516,7 +614,11 @@ impl Files {
                 }
             })
             .collect();
-        Ok((page, total))
+        Ok(Page {
+            recordings: page,
+            total,
+            left_out,
+        })
     }
 
     /// Every recording of `drive`, in no order.
@@ -643,6 +745,33 @@ impl Files {
         }
         said.insert(content.to_owned(), one.clone());
         Some(one)
+    }
+
+    /// What kind each recording is that somebody or something has sorted, by the entry of its folder or
+    /// of its sound. A replica without graph rows has none.
+    fn recording_kinds(&self) -> Result<HashMap<String, HashSet<String>>, FilesError> {
+        let rows = match self.source.replica.query(
+            "SELECT r.entry_id AS entry_id, t.text AS text FROM kg_tags t \
+             JOIN kg_node_tags nt ON nt.tag_id = t.id AND nt.graph = t.graph \
+             JOIN kg_file_refs r ON r.node_id = nt.node_id AND r.graph = nt.graph \
+             WHERE t.graph = ? AND substr(t.text, 1, ?) = ?",
+            &[json!(self.at().domain), json!(KIND.len()), json!(KIND)],
+        ) {
+            Ok(rows) => rows,
+            Err(error) if crate::graph::absent_table(&error) => return Ok(HashMap::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut kinds: HashMap<String, HashSet<String>> = HashMap::new();
+        for row in rows {
+            let said = |key: &str| row.get(key).and_then(Value::as_str);
+            if let (Some(entry), Some(text)) = (said("entry_id"), said("text")) {
+                kinds
+                    .entry(entry.to_owned())
+                    .or_default()
+                    .insert(text[KIND.len()..].to_owned());
+            }
+        }
+        Ok(kinds)
     }
 
     /// The entries of the folders that `module`'s nodes are, in every drive of
@@ -1150,7 +1279,7 @@ mod tests {
         }
         let domains = ["alpha", "gone", "beta"].map(str::to_owned);
         let state = TempDir::new().expect("state");
-        let read = in_domains(&domains, |domain| {
+        let read = in_domains(&domains, None, |domain| {
             let world = match domain {
                 "alpha" => &alpha,
                 "beta" => &beta,
@@ -1285,6 +1414,71 @@ mod tests {
             .filter_map(|one| one.drive.as_deref())
             .collect();
         assert_eq!(unread, ["late"]);
+    }
+
+    /// Asked for one kind it answers the newest of that kind, though many others are newer.
+    #[test]
+    fn asked_for_one_kind_it_looks_past_the_others() {
+        let world = World::new("alpha");
+        world.node(&world.kept, MODULE);
+        let sorted = |day: u32, kinds: &[&str]| {
+            let folder = world.record(&world.kept, &format!("2026/2026-12-{day} 0905 one"));
+            let node = world.server.bind_node(&folder, "Collection", "One");
+            for kind in kinds {
+                world.server.tag_node(&node, kind);
+            }
+            folder
+        };
+        let plain = device(&world, "alpha");
+        assert!(!plain.read().sorted);
+        sorted(10, &["recording/conversation"]);
+        sorted(11, &["recording/conversation", "recording/uncertain"]);
+        sorted(12, &["recording/silence"]);
+        sorted(13, &["recording/self", "work"]);
+        // Nobody has sorted this one, and of that one somebody tagged the sound.
+        sorted(14, &[]);
+        let by_sound = world.record(&world.kept, "2026/2026-12-15 0905 one");
+        let entries = world.server.entries();
+        let sound = entries
+            .iter()
+            .find(|entry| entry.parent_id == by_sound && entry.name.starts_with("audio"))
+            .expect("a sound");
+        let node = world.server.bind_node(&sound.id, "Resource", "Sound");
+        world.server.tag_node(&node, "recording/silence");
+        sorted(16, &["recording/silence"]);
+
+        let files = device(&world, "alpha").files;
+        let days = |only, limit| {
+            let mut read = files.recordings_of(only, limit).expect("read");
+            let one = read.remove(0);
+            assert!(one.sorted);
+            let day = |folder: &str| folder[folder.len() - 11..folder.len() - 9].to_owned();
+            let listed: Vec<String> = folders(&one).iter().map(|f| day(f)).collect();
+            let left: Option<Vec<String>> = one
+                .left_out
+                .map(|left| left.iter().map(|folder| day(folder)).collect());
+            (listed.join(" "), one.total, left.map(|left| left.join(" ")))
+        };
+        let left = |days: &str| Some(days.to_owned());
+        assert_eq!(days(None, 2), ("16 15".to_owned(), 7, None));
+        assert_eq!(
+            days(Some(RecordingsOf::Conversation), PAGE),
+            ("11 10".to_owned(), 2, left("16 15 14 13 12"))
+        );
+        // Of a page that is cut, only what is as new as it.
+        assert_eq!(
+            days(Some(RecordingsOf::Conversation), 1),
+            ("11".to_owned(), 2, left("16 15 14 13 12"))
+        );
+        assert_eq!(
+            days(Some(RecordingsOf::Spoken), 2),
+            ("14 13".to_owned(), 4, left("16 15"))
+        );
+        assert_eq!(
+            days(Some(RecordingsOf::Own), PAGE),
+            ("13".to_owned(), 1, left("16 15 14 12 11 10"))
+        );
+        assert_eq!(days(Some(RecordingsOf::Monologue), PAGE).1, 0);
     }
 
     #[test]

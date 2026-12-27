@@ -145,6 +145,7 @@ const deeds = () => ({
   dismiss: vi.fn(async () => null),
   reveal: vi.fn(async () => null),
   openAll: vi.fn(() => null),
+  only: vi.fn(),
 });
 
 /** A state of the stone: `ask` is the other fill's, which says `create` from the same device. */
@@ -717,6 +718,43 @@ describe("what Recordings says", () => {
     expect(none.face.lead).toContain(said);
     expect(none.face.empty).toBe("What was recorded could not be read.");
     expect(none.reading.text).toBe("Not read yet");
+  });
+
+  it("offers the kinds only where something is sorted, and says of all how many are saved", () => {
+    const one = { rows: [hit("a", { domain: "alpha" })], total: 1 };
+    expect(here({ saved: one }).face.choices).toBeUndefined();
+    const all = here({ saved: { ...one, total: 60, sorted: true } });
+    const [choice] = all.face.choices ?? [];
+    expect(choice).toMatchObject({ label: "Show", value: "all" });
+    expect(choice?.options.map(({ label }) => label)).toEqual([
+      "All",
+      "Conversations",
+      "Monologues",
+      "Self",
+      "Hide silence",
+    ]);
+
+    const talks = here({
+      only: "conversation",
+      saved: { ...one, total: 3, only: "conversation", all: 60, sorted: true },
+    });
+    expect(talks.face.choices?.[0]?.value).toBe("conversation");
+    expect(talks.reading.text).toBe("60 saved");
+    expect([talks.face.rows.length, talks.face.total]).toEqual([1, 3]);
+    expect(talks.face.note).toBe("The 1 newest of 3.");
+
+    // Asked for and not read yet: what is there is of another kind, so none of it stands under this one.
+    const turning = here({ only: "self", saved: { ...one, total: 60, sorted: true } });
+    expect([turning.face.rows, turning.face.empty]).toEqual([[], "Reading what was recorded."]);
+    expect(turning.reading.text).toBe("60 saved");
+    // None of that kind: the place stays, with the way back.
+    const none = here({
+      only: "monologue",
+      setup: NOTHING,
+      saved: { rows: [], total: 0, only: "monologue", all: 60, sorted: true },
+    });
+    expect(none.face.empty).toBe("No recording here is of this kind.");
+    expect(none.face.choices?.[0]?.options[0]?.id).toBe("all");
   });
 
   it.each([

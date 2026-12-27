@@ -388,6 +388,85 @@ describe("where the two do not agree", () => {
     follow.stop();
   });
 
+  it("lists one kind as the drives say it, and what the index alone has only where silence is hidden", () => {
+    const talk = "2026-12-22 1403 talk";
+    const quiet = "2026-12-22 1503 quiet";
+    const unsent = "2026-12-22 1603 unsent";
+    const index = {
+      rows: [unsent, quiet, talk].map((name) => ({
+        ...hit("alpha", name),
+        profileId: "files-alpha",
+      })),
+      total: 3,
+      inDrive: new Map([["files-alpha", 3]]),
+    };
+    const elsewhere = { ...hit("gamma", "2026-12-22 1703 plain"), profileId: null };
+    const asked = (only: "conversation" | "spoken", names: string[]) =>
+      joined(
+        { ...index, rows: [elsewhere, ...index.rows], total: 4 },
+        [
+          drive(
+            "alpha",
+            names.map((name) => row(name, { here: true })),
+            { sorted: true, leftOut: [`${KEPT}/2026/${quiet}`] },
+          ),
+        ],
+        PROFILES,
+        only,
+      );
+    const named = ({ saved }: ReturnType<typeof joined>) =>
+      saved.rows.map(({ relativePath }) => relativePath.slice(5));
+
+    const talks = asked("conversation", [talk]);
+    expect(named(talks)).toEqual([talk]);
+    expect(talks.saved).toMatchObject({ total: 1, sorted: true });
+    // What plays it is still the index's to say.
+    expect(talks.saved.rows[0]).toMatchObject({ durationMs: 2_880_000, elsewhere: false });
+    expect(talks.doubtful).toEqual([]);
+
+    const spoken = asked("spoken", [talk]);
+    expect(named(spoken)).toEqual(["2026-12-22 1703 plain", unsent, talk]);
+    expect(spoken.saved.total).toBe(3);
+
+    // The drives alone know kinds: without them there is no such list, and that is said.
+    const none = joined(index, null, PROFILES, "conversation");
+    expect(none.saved).toMatchObject({ rows: [], total: 0 });
+    expect(none.saved.unread).toContain("could not be read");
+  });
+
+  it("asks for a kind at once, and goes on saying how many there are of all", async () => {
+    device.recordingDestinationProfiles.mockResolvedValue(PROFILES);
+    const [talk, quiet] = ["2026-12-22 1403 talk", "2026-12-22 1503 quiet"];
+    device.recordingsInDrives.mockImplementation(async (only?: string) => [
+      drive(
+        "alpha",
+        (only === undefined ? [quiet, talk] : [talk]).map((name) => row(name)),
+        {
+          sorted: true,
+        },
+      ),
+    ]);
+    calendar.readMeetings.mockResolvedValue([]);
+    let latest: unknown = null;
+    const follow = followSaved(
+      () => {},
+      (next) => {
+        latest = next(latest as never);
+      },
+    );
+    await vi.waitFor(() => expect(latest).toMatchObject({ total: 2 }));
+    expect(latest).not.toHaveProperty("only");
+    follow.only("conversation");
+    await vi.waitFor(() =>
+      expect(latest).toMatchObject({ total: 1, only: "conversation", all: 2, sorted: true }),
+    );
+    expect(device.recordingsInDrives).toHaveBeenLastCalledWith("conversation");
+    follow.only(undefined);
+    await vi.waitFor(() => expect(latest).toMatchObject({ total: 2 }));
+    expect(latest).not.toHaveProperty("only");
+    follow.stop();
+  });
+
   it("does not mark the drive's trailing page row doubtful when an unsent local row shifts a truncated index page", async () => {
     // 95 rows in beta's index (1 newest unsent + 49 synced on page 1, plus 45 older);
     // 94 synced rows on beta's drive (page 1 has the 49 synced + 1 older trailing row).

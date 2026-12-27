@@ -19,7 +19,7 @@ use keeper_core::vm::{IpcError, IpcErrorCode};
 use keeper_files::readonly::{
     CachedFile, ReadOnlyListingVm, ReadOnlyRootVm, Writes, DEFAULT_READ_ONLY_PAGE_LIMIT,
 };
-use keeper_files::recordings::{self, RecordingsInDriveVm};
+use keeper_files::recordings::{self, RecordingsInDriveVm, RecordingsOf};
 use keeper_files::{Files, FilesError, Layout, Target};
 use keeper_hq_client::{DomainLink, Hq};
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -405,10 +405,17 @@ pub async fn files_readonly_list(
 /// The recordings of every drive this device holds, from the drives' rows
 /// (graph-modules E03 S2): one made elsewhere is there before its files are.
 /// Nothing is fetched; a `recording.json` that is here is read (D-66). Each domain is read by itself; one that cannot be is answered as unread,
-/// so the window names it and lists the others.
+/// so the window names it and lists the others. `only` those of a kind, the newest of them.
 #[tauri::command]
-pub async fn recordings_in_drives() -> Result<Relayed<Vec<RecordingsInDriveVm>>, IpcError> {
-    relayed!("recordings_in_drives", serde_json::json!({}));
+pub async fn recordings_in_drives(
+    only: Option<RecordingsOf>,
+) -> Result<Relayed<Vec<RecordingsInDriveVm>>, IpcError> {
+    // A keeper that serves the window and knows no kinds yet is asked for all, as before.
+    let asked = only.map_or_else(
+        || serde_json::json!({}),
+        |only| serde_json::json!({ "only": only }),
+    );
+    relayed!("recordings_in_drives", asked);
     let hq = hq()?;
     tauri::async_runtime::spawn_blocking(move || {
         // A domain without `files_writes` has no manifest, so no drive to name.
@@ -420,7 +427,7 @@ pub async fn recordings_in_drives() -> Result<Relayed<Vec<RecordingsInDriveVm>>,
             .filter(|entry| entry.files_writes.is_some())
             .map(|entry| entry.name.clone())
             .collect();
-        Relayed::Here(recordings::in_domains(&domains, |domain| {
+        Relayed::Here(recordings::in_domains(&domains, only, |domain| {
             read_here(&hq, domain)
         }))
     })

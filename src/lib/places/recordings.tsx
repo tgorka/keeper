@@ -40,6 +40,7 @@ import {
 } from "@/lib/ipc/client";
 import type { RecordingAudioSetupVm } from "@/lib/ipc/gen/RecordingAudioSetupVm";
 import type { RecordingClockVm } from "@/lib/ipc/gen/RecordingClockVm";
+import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
 import { formatSize, outsideSaid, TIME_UNCERTAIN } from "@/lib/recording-format";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
@@ -101,6 +102,11 @@ export interface SavedRecordings {
   rows: readonly SavedRecording[];
   /** All there are, which may be more than `rows`. */
   total: number;
+  /** The one kind these are of, where not every one was asked for; and how many there are of all. */
+  only?: RecordingsOf;
+  all?: number;
+  /** Something has said of a recording here what kind it is. */
+  sorted?: boolean;
   /** Whose could not be read, as one sentence; nothing when all were. */
   unread?: string;
 }
@@ -113,7 +119,18 @@ export interface RecordingsDo {
   dismiss(): Promise<string | null>;
   reveal(path: string): Promise<string | null>;
   openAll(): null;
+  /** Lists only those of a kind, or all of them again. */
+  only(kind: RecordingsOf | undefined): void;
 }
+
+/** What can be listed, by Rust's words. */
+const KINDS: { id: string; label: string; of?: RecordingsOf }[] = [
+  { id: "all", label: "All" },
+  { id: "conversation", label: "Conversations", of: "conversation" },
+  { id: "monologue", label: "Monologues", of: "monologue" },
+  { id: "self", label: "Self", of: "self" },
+  { id: "spoken", label: "Hide silence", of: "spoken" },
+];
 
 export interface RecordingsState {
   status: RecordingStatusVm;
@@ -140,6 +157,8 @@ export interface RecordingsState {
   setup: RecordingAudioSetupVm | null;
   /** `null` until it was read; `failed` when it could not be. */
   saved: SavedRecordings | "failed" | null;
+  /** The one kind the person asked for: `saved` may still be of another. */
+  only?: RecordingsOf;
   /** What can be started here, and what that asks; `null` while no fill says it. */
   create: NodeCreate | null;
   /** The settings of recordings, which an act opens here; none while no fill has them. */
@@ -324,6 +343,11 @@ function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
 /** The archive as rows, the session that just ended first and marked, one that runs left out. */
 function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   const { status, saved } = state;
+  // Of one kind: the drives say of which each is, and the session that just ended is of none yet.
+  if (saved !== null && saved !== "failed" && saved.only !== undefined) {
+    const rows = saved.rows.flatMap((hit) => [savedRow(state, hit), ...(hit.under ?? [])]);
+    return { rows, total: saved.total };
+  }
   const { rows: hits, total } =
     saved === null || saved === "failed" ? { rows: [], total: 0 } : saved;
   // The same folder in another drive is not this session's: the index says where it is, a row its drive.
@@ -370,8 +394,26 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const live = isLiveRecording(status);
   const unread = saved === "failed" ? undefined : saved?.unread;
   const failed = status.state === "failed";
-  const { rows, total } = rowsOf(state);
+  const { rows, total: found } = rowsOf(state);
   const listed = rows.filter(({ inset }) => !inset).length;
+  const read = saved === "failed" ? null : saved;
+  // How many are saved is said of all, whatever is listed of them.
+  const total = read?.only === undefined ? found : (read.all ?? found);
+  const { only } = state;
+  // What was read last is of another kind than the person asks for now.
+  const isTurning = read !== null && read.only !== only;
+  const choices =
+    read !== null && (read.sorted === true || only !== undefined || read.only !== undefined)
+      ? [
+          {
+            id: "kind",
+            label: "Show",
+            value: only ?? "all",
+            options: KINDS.map(({ id, label }) => ({ id, label })),
+            choose: (id: string) => state.do.only(KINDS.find((kind) => kind.id === id)?.of),
+          },
+        ]
+      : [];
   const stones = stonesOf(state.at ?? [], state.folders);
   // Nothing to record with, and nothing recorded: Recordings is not on this device.
   if (!live && !failed && total === 0) {
@@ -401,9 +443,11 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
   const empty =
     saved === "failed" || unread
       ? "What was recorded could not be read."
-      : saved === null
+      : saved === null || isTurning
         ? "Reading what was recorded."
-        : "Nothing recorded yet.";
+        : only !== undefined
+          ? "No recording here is of this kind."
+          : "Nothing recorded yet.";
 
   if (live) {
     const { reading, ...says } = session(state, into);
@@ -463,13 +507,16 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
     reading: resting,
     face: {
       lead,
+      ...(choices.length === 0 ? {} : { choices }),
       acts,
-      rows,
-      total,
+      rows: isTurning ? [] : rows,
+      total: isTurning ? 0 : found,
       empty,
       links,
       note:
-        total > listed && listed > 0 ? `The ${listed} newest of ${total.toLocaleString()}.` : null,
+        !isTurning && found > listed && listed > 0
+          ? `The ${listed} newest of ${found.toLocaleString()}.`
+          : null,
     },
     ties: [],
   };
@@ -701,6 +748,8 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   // The list comes once the map has drawn, which waits for none of it.
   const drawn = useStore(drawnStore, (s) => s.drawn);
   const [list, setList] = useState<Following | null>(null);
+  const [only, setOnly] = useState<RecordingsOf | undefined>(undefined);
+  useEffect(() => list?.only(only), [list, only]);
   useEffect(() => {
     if (!drawn) return;
     let here = true;
@@ -732,6 +781,8 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     outputPath !== null &&
     saved !== null &&
     saved !== "failed" &&
+    // Of one kind it is not listed, saved or not.
+    saved.only === undefined &&
     // Its drive's rows may know it first: what plays it is the archive's to say.
     !saved.rows.some((hit) => hit.absolutePath !== "" && isSession(hit, status));
   useEffect(() => list?.expect(missing ? outputPath : null), [list, missing, outputPath]);
@@ -824,6 +875,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         goToView("recordings");
         return null;
       },
+      only: setOnly,
     };
   }, [settle, pausing]);
 
@@ -848,6 +900,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
         drives,
         setup,
         saved,
+        only,
         create,
         settings,
         archive,
@@ -868,6 +921,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
       drives,
       setup,
       saved,
+      only,
       create,
       settings,
       archive,

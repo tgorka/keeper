@@ -19,9 +19,18 @@ profileId: string | null,
  */
 recordings: Array<DriveRecordingVm>, 
 /**
- * All there are.
+ * All there are, of those asked for.
  */
 total: number, 
+/**
+ * Some node of the domain says what kind of recording it is, so asking for one kind makes sense.
+ */
+sorted?: boolean, 
+/**
+ * Where some were left out: the folders of those as new as this page. The index on this disk may
+ * list them, and nothing there says of what kind they are.
+ */
+leftOut?: Array<string>, 
 /**
  * They could not be read, or the drive's rows have not all arrived: what is
  * here may not be all.

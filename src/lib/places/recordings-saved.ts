@@ -21,6 +21,7 @@ import {
   searchRecordings,
 } from "@/lib/ipc/client";
 import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
+import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
 import { onTied, type RecordingOf, readMeetings, tieTo, untie } from "@/lib/meetings";
 import { AGAIN_MS } from "./drive-folders";
 import { driveName } from "./drive-name";
@@ -141,13 +142,20 @@ function unreadSaid(drives: readonly RecordingsInDriveVm[]): string | undefined 
  *
  * `doubtful` are the recordings of a drive that was read which only one side has though both should: not
  * sent yet, or the index is behind, since a folder renamed, removed or fetched there moves it only later.
+ *
+ * `only` is the kind `drives` were asked for, and the drives alone know kinds. What only the index has is of
+ * none, so it stands in the list of what is not silent and in no other.
  */
 export function joined(
   index: Indexed,
   drives: readonly RecordingsInDriveVm[] | null,
   profiles: readonly RecordingProfileVm[],
+  only?: RecordingsOf,
 ): { saved: SavedRecordings; doubtful: string[] } {
+  const kindless = only === undefined || only === "spoken";
   if (drives === null) {
+    if (only !== undefined)
+      return { saved: { rows: [], total: 0, unread: missing(["your drives"]) }, doubtful: [] };
     const { rows, total } = index;
     return { saved: { rows, total, unread: missing(["your drives"]) }, doubtful: [] };
   }
@@ -155,7 +163,7 @@ export function joined(
   const list: { hit: SavedRecording; ms: number }[] = [];
   const add = (hit: SavedRecording, ms: number | null) =>
     list.push({ hit, ms: ms ?? Number.NEGATIVE_INFINITY });
-  let { total } = index;
+  let total = only === undefined ? index.total : 0;
   const taken = new Set<string>();
 
   for (const at of drives) {
@@ -185,6 +193,13 @@ export function joined(
           (profile === undefined || hit.absolutePath.startsWith(`${profile.recordingsRoot}/`)) &&
           `/${spelled(hit.absolutePath)}`.endsWith(`/${folder}`),
       );
+    // Of another kind than was asked for, as this drive says.
+    for (const folder of at.leftOut ?? []) {
+      const [key, hit] = [spelled(folder), known.get(spelled(folder)) ?? lies(spelled(folder))];
+      if (hit !== undefined) taken.add(hit.sessionId);
+      known.delete(key);
+    }
+    if (!kindless) for (const { sessionId } of ofDrive) taken.add(sessionId);
     let found = 0;
     let oldest = Number.POSITIVE_INFINITY;
     for (const row of at.recordings) {
@@ -230,7 +245,7 @@ export function joined(
     const cut = at.recordings.length < at.total;
     let unsent = 0;
     let nowhere = 0;
-    for (const [folder, hit] of known) {
+    for (const [folder, hit] of kindless ? known : []) {
       // Its document is here and its audio is in no folder of the drive: that is no recording.
       if (hit.outside?.here === false && !cut && !at.unread) {
         nowhere += 1;
@@ -244,11 +259,19 @@ export function joined(
       add({ ...hit, domain: at.domain }, hit.startedTs);
       taken.add(hit.sessionId);
     }
+    if (only !== undefined) {
+      total += at.total + unsent;
+      continue;
+    }
     const inIndex = index.inDrive.get(at.profileId) ?? found + nowhere;
     // The index lists a page: it may hold more of the drive than was compared here.
     total += Math.max(at.total + unsent, inIndex - nowhere) - inIndex;
   }
-  for (const hit of index.rows) if (!taken.has(hit.sessionId)) add(hit, hit.startedTs);
+  for (const hit of kindless ? index.rows : []) {
+    if (taken.has(hit.sessionId)) continue;
+    add(hit, hit.startedTs);
+    if (only !== undefined) total += 1;
+  }
 
   list.sort((a, b) => (a.ms === b.ms ? 0 : b.ms - a.ms));
   return {
@@ -256,8 +279,10 @@ export function joined(
       rows: list.slice(0, ROWS_READ).map(({ hit }) => hit),
       total: Math.max(total, Math.min(list.length, ROWS_READ)),
       unread: unreadSaid(drives),
+      sorted: drives.some(({ sorted }) => sorted === true),
     },
-    doubtful,
+    // The whole list doubts; a part of it lacks things for another reason.
+    doubtful: only === undefined ? doubtful : [],
   };
 }
 
@@ -300,6 +325,8 @@ export function withMeetings(
 export interface Following {
   /** Whether somebody can see the list now: only then it is kept fresh. */
   look(seen: boolean): void;
+  /** Lists only those of a kind from here on, or all of them again: asked for at once. */
+  only(kind: RecordingsOf | undefined): void;
   /** The folder of a session that has ended and is not listed yet, or `null`: it is asked for soon. */
   expect(folder: string | null): void;
   stop(): void;
@@ -321,6 +348,9 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
   let readAtMs: number | null = null;
   /** What the index said last, and the drives that keep recordings then: it says itself when it moved. */
   let held: { index: Indexed; profiles: readonly RecordingProfileVm[] } | null = null;
+  let kind: RecordingsOf | undefined;
+  /** How many there are of every kind, as it was read last. */
+  let all: number | undefined;
   let turn = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   /** The list as it was read, and what the calendars say of it. */
@@ -402,18 +432,20 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
     const mine = turn;
     // What an earlier read brings is out of date.
     const current = () => live && mine === turn;
+    const only = kind;
     let whole = false;
     try {
       const [{ index, profiles }, drives] = await Promise.all([
         held ?? readHeld(current),
-        recordingsInDrives().catch((raw: unknown) => {
+        recordingsInDrives(only).catch((raw: unknown) => {
           logFailure("places.recordings.drives")(raw);
           return null;
         }),
       ]);
       if (!current()) return;
-      const { saved, doubtful } = joined(index, drives, profiles);
-      listed = saved;
+      const { saved, doubtful } = joined(index, drives, profiles, only);
+      if (only === undefined) all = saved.total;
+      listed = only === undefined ? saved : { ...saved, only, all: all ?? saved.total };
       say();
       // A recording that is new here is asked about at once, the others now and then.
       const of = saved.rows.map(({ entry }) => entry ?? "").join();
@@ -458,6 +490,11 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
       // What could not be read may be there by now.
       if (came && tries > 0) void again();
       else next();
+    },
+    only(next) {
+      if (next === kind) return;
+      kind = next;
+      void again();
     },
     expect(folder) {
       if (folder === expected) return;
