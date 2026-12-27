@@ -1,7 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { logFailure } from "@/lib/failure";
 import { driveUsedLast, placeKey, rememberDrive } from "@/lib/keeperbook/last-drive";
 import {
+  onPrincipal,
+  onPrincipalMirrorStatus,
+  type PrincipalMirrorStatus,
+  principalNow,
+} from "@/lib/keeperbook/session/principal";
+import {
+  type LegacyWork,
   type Notebook,
   type OrdinaryNote,
   type PageEntry,
@@ -19,21 +26,35 @@ interface Contents {
   readonly notes: readonly OrdinaryNote[];
 }
 
-/** What the shelf looked like when it was left, so that it is there at once on return. */
+/** What the shelf looked like when it was left, so that it is there at once on return for the same principal. */
 interface Remembered {
+  principal: string | null;
   drives: readonly ShelfPlace[] | null;
   place: ShelfPlace | null;
   notebookId: string | null;
   contents: Contents | null;
+  legacy: readonly LegacyWork[];
   scrollTop: number;
 }
 
 const remembered = new WeakMap<Shelf, Remembered>();
 
-function memoryOf(shelf: Shelf): Remembered {
+function emptyMemory(principal: string | null): Remembered {
+  return {
+    principal,
+    drives: null,
+    place: null,
+    notebookId: null,
+    contents: null,
+    legacy: [],
+    scrollTop: 0,
+  };
+}
+
+function memoryOf(shelf: Shelf, principal: string | null): Remembered {
   let memory = remembered.get(shelf);
-  if (memory === undefined) {
-    memory = { drives: null, place: null, notebookId: null, contents: null, scrollTop: 0 };
+  if (memory === undefined || memory.principal !== principal) {
+    memory = emptyMemory(principal);
     remembered.set(shelf, memory);
   }
   return memory;
@@ -58,8 +79,12 @@ export interface ShelfView {
   readonly drives: readonly ShelfPlace[] | null;
   readonly place: ShelfPlace | null;
   readonly contents: Contents | null;
+  /** Preserved pre-upgrade unsent pages/pictures awaiting an explicit keep/discard decision. */
+  readonly legacy: readonly LegacyWork[];
   /** Why the last reading failed. What was read before stays. */
   readonly problem: ShelfProblem | null;
+  /** Live Rust identity mirror state (`"ready"` for shelves without live mirrors). */
+  readonly mirrorStatus: PrincipalMirrorStatus;
   /** `null` is Recent. */
   readonly notebook: Notebook | null;
   /** Counts the readings: something may have reached this device since the last. */
@@ -71,23 +96,52 @@ export interface ShelfView {
   refresh(): Promise<void>;
 }
 
+interface ShownState {
+  readonly principal: string | null;
+  readonly drives: readonly ShelfPlace[] | null;
+  readonly place: ShelfPlace | null;
+  readonly contents: Contents | null;
+  readonly legacy: readonly LegacyWork[];
+  readonly notebookId: string | null;
+  readonly problem: ShelfProblem | null;
+}
+
 export function useShelf(shelf: Shelf): ShelfView {
-  const memory = memoryOf(shelf);
-  const [drives, setDrives] = useState(memory.drives);
-  const [place, setPlace] = useState(memory.place);
-  const [contents, setContents] = useState(memory.contents);
-  const [notebookId, setNotebookId] = useState(memory.notebookId);
-  const [problem, setProblem] = useState<ShelfProblem | null>(null);
+  const principal = useSyncExternalStore(onPrincipal, principalNow);
+  const mirrorStatus = useSyncExternalStore(
+    onPrincipalMirrorStatus,
+    () => shelf.mirrorStatus?.() ?? "ready",
+  );
+  const memory = memoryOf(shelf, principal);
+  const [shown, setShown] = useState<ShownState>(() => ({
+    principal,
+    drives: memory.drives,
+    place: memory.place,
+    contents: memory.contents,
+    legacy: memory.legacy,
+    notebookId: memory.notebookId,
+    problem: null,
+  }));
   const [epoch, setEpoch] = useState(0);
   /** The reading that counts; an older one that answers late changes nothing. */
   const reading = useRef(0);
 
+  // Never render cached drives, pages, or legacy titles from another principal — even on the
+  // synchronous first render after an account switch or remount.
+  const matched = shown.principal === principal;
+  const drives = matched ? shown.drives : null;
+  const place = matched ? shown.place : null;
+  const contents = matched ? shown.contents : null;
+  const legacy = matched ? shown.legacy : [];
+  const notebookId = matched ? shown.notebookId : null;
+  const problem = matched ? shown.problem : null;
+
   const show = useCallback(
     (next: Contents | null) => {
       memory.contents = next;
-      setContents(next);
+      setShown((prev) => ({ ...prev, principal, contents: next }));
     },
-    [memory],
+    [memory, principal],
   );
 
   /** Notes that were found before the pages they stand below. */
@@ -104,7 +158,7 @@ export function useShelf(shelf: Shelf): ShelfView {
       notesOnTheWay.current = key;
       try {
         const notes = latestFirst(await shelf.notes(from));
-        if (notesOnTheWay.current !== key) {
+        if (notesOnTheWay.current !== key || principalNow() !== principal) {
           return;
         }
         foundNotes.current = notes;
@@ -119,36 +173,54 @@ export function useShelf(shelf: Shelf): ShelfView {
         }
       }
     },
-    [shelf, memory, show],
+    [shelf, memory, principal, show],
   );
 
   const read = useCallback(
     async (wanted: ShelfPlace | null) => {
       reading.current += 1;
       const own = reading.current;
+      const readPrincipal = principal;
+      if ((shelf.mirrorStatus?.() ?? "ready") !== "ready") {
+        return;
+      }
       try {
-        const all = await shelf.drives();
+        const [all, legacyFound] = await Promise.all([
+          shelf.drives(),
+          shelf.legacyWork ? shelf.legacyWork() : Promise.resolve<readonly LegacyWork[]>([]),
+        ]);
         const key = wanted === null ? driveUsedLast() : placeKey(wanted);
         const next = all.find((one) => placeKey(one) === key) ?? all[0] ?? null;
-        if (own !== reading.current) {
+        if (own !== reading.current || principalNow() !== readPrincipal) {
           return;
         }
         // A new page can be made from here on, whatever becomes of the lists.
+        let clearedContents = false;
         if (memory.place !== null && (next === null || placeKey(next) !== placeKey(memory.place))) {
           // Nothing of one drive is ever shown under the name of another.
           foundNotes.current = [];
-          show(null);
+          memory.contents = null;
+          clearedContents = true;
         }
-        Object.assign(memory, { drives: all, place: next });
-        setDrives(all);
-        setPlace(next);
+        Object.assign(memory, { drives: all, place: next, legacy: legacyFound });
+        setShown((prev) => ({
+          ...prev,
+          principal: readPrincipal,
+          drives: all,
+          place: next,
+          legacy: legacyFound,
+          contents:
+            prev.principal !== readPrincipal || clearedContents ? memory.contents : prev.contents,
+          notebookId: prev.principal !== readPrincipal ? memory.notebookId : prev.notebookId,
+          problem: null,
+        }));
         if (next !== null) {
           void readNotes(next);
           const [notebooks, pages] = await Promise.all([
             shelf.notebooks(next),
             shelf.pages(next, null),
           ]);
-          if (own !== reading.current) {
+          if (own !== reading.current || principalNow() !== readPrincipal) {
             return;
           }
           show({
@@ -157,54 +229,70 @@ export function useShelf(shelf: Shelf): ShelfView {
             notes: memory.contents?.notes ?? foundNotes.current,
           });
         }
-        setProblem(null);
+        setShown((prev) => (prev.principal === readPrincipal ? { ...prev, problem: null } : prev));
         setEpoch((count) => count + 1);
       } catch (error) {
-        if (own !== reading.current) {
+        if (own !== reading.current || principalNow() !== readPrincipal) {
           return;
         }
         const offline = error instanceof ShelfFailure && error.reason === "offline";
         if (!offline) {
           logFailure("keeperbook.shelf")(error);
         }
-        setProblem(offline ? "offline" : "failed");
+        setShown((prev) => ({
+          ...prev,
+          principal: readPrincipal,
+          problem: offline ? "offline" : "failed",
+        }));
       }
     },
-    [shelf, memory, show, readNotes],
+    [shelf, memory, principal, show, readNotes],
   );
 
   const refresh = useCallback(() => read(memory.place), [read, memory]);
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `principal` and `mirrorStatus` clear any in-flight notes walk and refresh once identity mirrors settle.
   useEffect(() => {
-    void refresh();
+    foundNotes.current = [];
+    notesOnTheWay.current = null;
+    if (mirrorStatus === "ready") {
+      void refresh();
+    }
     const stop = shelf.subscribe(() => void refresh());
     return () => {
       reading.current += 1;
       notesOnTheWay.current = null;
       stop();
     };
-  }, [shelf, refresh]);
+  }, [shelf, refresh, principal, mirrorStatus]);
 
   const chooseNotebook = useCallback(
     (id: string | null) => {
       memory.notebookId = id;
       memory.scrollTop = 0;
-      setNotebookId(id);
+      setShown((prev) => ({ ...prev, principal, notebookId: id }));
     },
-    [memory],
+    [memory, principal],
   );
 
   const choosePlace = useCallback(
     (next: ShelfPlace) => {
       rememberDrive(next);
       memory.place = next;
-      setPlace(next);
+      memory.contents = null;
+      memory.notebookId = null;
+      memory.scrollTop = 0;
       foundNotes.current = [];
-      show(null);
-      chooseNotebook(null);
+      setShown((prev) => ({
+        ...prev,
+        principal,
+        place: next,
+        contents: null,
+        notebookId: null,
+      }));
       void read(next);
     },
-    [memory, read, show, chooseNotebook],
+    [memory, principal, read],
   );
 
   const notebook = useMemo(
@@ -216,7 +304,9 @@ export function useShelf(shelf: Shelf): ShelfView {
     drives,
     place,
     contents,
+    legacy,
     problem,
+    mirrorStatus,
     notebook,
     epoch,
     memory,

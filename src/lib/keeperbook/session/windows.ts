@@ -74,9 +74,11 @@ export class Window {
     return {
       write: (change) => disk.write(change, () => this.alive),
       heads: (principal) => (this.alive ? disk.heads(principal) : never()),
+      allHeads: () => (this.alive ? disk.allHeads() : never()),
       read: (id) => (this.alive ? disk.read(id) : never()),
       pictures: (owner) => (this.alive ? disk.pictures(owner) : never()),
       pictureOwners: (principal) => (this.alive ? disk.pictureOwners(principal) : never()),
+      allPictureOwners: () => (this.alive ? disk.allPictureOwners() : never()),
     };
   }
 
