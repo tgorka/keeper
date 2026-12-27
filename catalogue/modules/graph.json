@@ -1761,6 +1761,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -3942,7 +3945,7 @@
             "x-cli-flag": "property"
           },
           "sort": {
-            "description": "`title`, `order` (the drive's own order), `date` (newest first) or a\nproperty key (ascending), always after priority: lower first, and what\nhas none last. When absent, `title` in a search; a collection's own\nmembers stand as `graph.river` lists them: by the sort saved on it,\nelse `title`, but `order` while none of them has a priority.",
+            "description": "`updated` (most recently updated first), `date` (newest first), `title`,\n`order` (the drive's own order) or a property key (ascending), always\nafter priority: lower first, and what has none last. When absent,\n`updated` in a search; a collection's own members stand as `graph.river`\nlists them: by the sort saved on it, else `updated` (D-126).",
             "type": [
               "string",
               "null"
@@ -4103,6 +4106,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -6611,7 +6617,7 @@
             ]
           },
           "sort": {
-            "description": "A sort for every stone, after priority: `title`, `order`, `date` or a\nproperty key.",
+            "description": "A sort for every stone, after priority: `updated`, `date`, `title`,\n`order` or a property key.",
             "type": [
               "string",
               "null"
@@ -6804,6 +6810,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -7482,6 +7491,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [
@@ -8369,6 +8381,9 @@
               },
               "title": {
                 "type": "string"
+              },
+              "updated_ms": {
+                "type": "integer"
               }
             },
             "required": [

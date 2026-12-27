@@ -254,8 +254,8 @@ pub struct River {
     /// Rows per stone: 1 to `graphRiverMaxRows`.
     #[serde(default)]
     pub rows_per_stone: Option<u32>,
-    /// A sort for every stone, after priority: `title`, `order`, `date` or a
-    /// property key.
+    /// A sort for every stone, after priority: `updated`, `date`, `title`,
+    /// `order` or a property key.
     #[serde(default)]
     pub sort: Option<String>,
     /// A display mode for every stone, over its stored view.
@@ -326,11 +326,11 @@ pub struct Find {
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "property"))]
     pub properties: Vec<String>,
-    /// `title`, `order` (the drive's own order), `date` (newest first) or a
-    /// property key (ascending), always after priority: lower first, and what
-    /// has none last. When absent, `title` in a search; a collection's own
-    /// members stand as `graph.river` lists them: by the sort saved on it,
-    /// else `title`, but `order` while none of them has a priority.
+    /// `updated` (most recently updated first), `date` (newest first), `title`,
+    /// `order` (the drive's own order) or a property key (ascending), always
+    /// after priority: lower first, and what has none last. When absent,
+    /// `updated` in a search; a collection's own members stand as `graph.river`
+    /// lists them: by the sort saved on it, else `updated` (D-126).
     #[serde(default)]
     pub sort: Option<String>,
     /// 1 to `graphFindPage`.

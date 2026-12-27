@@ -184,6 +184,12 @@ pub struct GraphRiverNodeVm {
     #[schemars(with = "GraphStandsFor")]
     #[ts(optional)]
     pub stands_for: Option<GraphStandsFor>,
+    /// Last update time in ms since 1970 (later of the node and its drive
+    /// entry), when known from their event ids (D-126).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "i64")]
+    #[ts(optional, type = "number")]
+    pub updated_ms: Option<i64>,
 }
 
 /// A stone's view (RJ/AD-5): its `okf:extra.keeper.view`, each field that
@@ -194,9 +200,9 @@ pub struct GraphStoneViewVm {
     pub mode: GraphStoneMode,
     /// 1 to [`RiverLimits::max_rows`].
     pub rows: u32,
-    /// `title`, `order` (the drive's own order), `date` (newest first) or a
-    /// property key (ascending), always after the members' priority. Where
-    /// nobody chose, `title`; `order` while no member has a priority.
+    /// `updated` (most recently updated first), `date` (newest first), `title`,
+    /// `order` (the drive's own order) or a property key (ascending), always
+    /// after the members' priority. Where nobody chose, `updated` (D-126).
     pub sort: String,
     /// Whether `sort` was chosen: stored on the node, or asked for.
     #[serde(default)]

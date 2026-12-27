@@ -117,13 +117,13 @@ export function useFinder(
   const [text, setTextState] = useState("");
   const [picked, setScope] = useState<SearchScope | null>(null);
   const [filters, setFilters] = useState<Filters>(NO_FILTERS);
-  const [searchSort, setSearchSort] = useState("title");
+  const [searchSort, setSearchSort] = useState("updated");
   /** The sort picked for a stone's entries, by {@link orderKey}: another stone's is forgotten. */
   const [order, setOrder] = useState<Record<string, string | undefined>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const latest = useRef(filters.properties);
   latest.current = filters.properties;
-  // A sort saved on the stone replaces the one picked; one nobody chose may change under it.
+  // A sort saved on the stone replaces the one picked; an unchosen stone stays `updated`.
   const orderKey = JSON.stringify([stone?.node.id, stone?.view.sort_chosen && stone.view.sort]);
   // Until one is picked here, the stone's: its drives list their members by it.
   const chosen = order[orderKey];

@@ -40,4 +40,9 @@ source?: string,
  * What it stands for in its drive (D-109). Absent for what `source` says,
  * and where that cannot be told here.
  */
-stands_for?: GraphStandsFor, };
+stands_for?: GraphStandsFor, 
+/**
+ * Last update time in ms since 1970 (later of the node and its drive
+ * entry), when known from their event ids (D-126).
+ */
+updated_ms?: number, };

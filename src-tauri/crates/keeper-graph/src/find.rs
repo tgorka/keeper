@@ -24,8 +24,8 @@
 //! many it has. Whatever is searched or filtered is found as itself.
 //!
 //! **Order and pages.** Priority (lower first, none last), then the sort,
-//! then title, then id. Without a sort a search is by `title`, and a
-//! collection's own members stand as its stone lists them
+//! then title, then id. Without a sort a search is by `updated` (most recently
+//! updated first), and a collection's own members stand as its stone lists them
 //! ([`Reader::sort_of`]), whichever page is asked for; a page is at most `graphFindPage` hits, and `next` is the offset of the
 //! following one. Hits are grouped by the collection holding them, in the
 //! order of each group's first hit, each with its path from the root.
@@ -46,7 +46,7 @@ use serde_json::{json, Value};
 
 use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
-use crate::river::{self, Item, Reader, RiverError, Sort, ACTIVE, BY_NUMBER, NODE};
+use crate::river::{self, Item, Reader, RiverError, Sort, ACTIVE, BY_NUMBER};
 use crate::ui::{self, Graph};
 
 /// The longest text searched for, in characters, once trimmed.
@@ -148,7 +148,7 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
     let sort = match input.sort.as_deref() {
         None => None,
         Some(sort) => Some(Sort::parse(sort).ok_or_else(|| {
-            OpError::invalid_argument("/sort", "order, title, date or a property key")
+            OpError::invalid_argument("/sort", "updated, order, title, date or a property key")
         })?),
     };
     let offset = match input.after.as_deref() {
@@ -407,27 +407,45 @@ pub fn find(source: &Source, parsed: &Parsed) -> Result<GraphFindVm, RiverError>
     let sort = match (&parsed.sort, &scope) {
         (Some(sort), _) => sort.clone(),
         (None, Some(scope)) if parsed.direct && parsed.text.is_none() => {
-            reader.sort_of(&scope.collection)?
+            reader.sort_of(&scope.collection)
         }
-        (None, _) => Sort::Title,
+        (None, _) => Sort::Updated,
     };
-    let (key, direction, path) = sort.sql();
+    let node_sql = reader.node_sql()?;
     let mut page = Sql::default();
-    page.push(
-        &format!("SELECT {NODE}, MIN({key}) AS sort_key"),
-        path.map(Value::String),
-    );
-    page.push(&from.text, from.params.iter().cloned());
-    page.push(
-        &format!(
-            " GROUP BY n.id ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, \
-             n.title, n.id LIMIT ? OFFSET ?"
-        ),
-        [
-            river::limit(parsed.limit.saturating_add(1)),
-            river::limit(parsed.offset),
-        ],
-    );
+    match sort.sql() {
+        None => {
+            page.push(&format!("SELECT {node_sql}"), []);
+            page.push(&from.text, from.params.iter().cloned());
+            page.push(
+                &format!(
+                    " GROUP BY n.id ORDER BY {BY_NUMBER}, updated_ts DESC NULLS LAST, \
+                     n.title, n.id LIMIT ? OFFSET ?"
+                ),
+                [
+                    river::limit(parsed.limit.saturating_add(1)),
+                    river::limit(parsed.offset),
+                ],
+            );
+        }
+        Some((key, direction, path)) => {
+            page.push(
+                &format!("SELECT {node_sql}, MIN({key}) AS sort_key"),
+                path.map(Value::String),
+            );
+            page.push(&from.text, from.params.iter().cloned());
+            page.push(
+                &format!(
+                    " GROUP BY n.id ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, \
+                     n.title, n.id LIMIT ? OFFSET ?"
+                ),
+                [
+                    river::limit(parsed.limit.saturating_add(1)),
+                    river::limit(parsed.offset),
+                ],
+            );
+        }
+    }
     let mut hits = reader.items(&reader.query(&page.text, &page.params)?);
     let more = hits.len() > parsed.limit;
     hits.truncate(parsed.limit);
@@ -581,8 +599,9 @@ pub(crate) fn placed(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
+    let node_sql = reader.node_sql()?;
     let sql = format!(
-        "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ? AND {ACTIVE} AND n.id IN ({})",
+        "SELECT {node_sql} FROM kg_nodes n WHERE n.graph = ? AND {ACTIVE} AND n.id IN ({})",
         river::placeholders(ids.len())
     );
     let params: Vec<Value> = std::iter::once(json!(reader.domain))
@@ -682,8 +701,9 @@ fn holders_in(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
+    let node_sql = reader.node_sql()?;
     let sql = format!(
-        "SELECT e.to_id AS child, {NODE}, \
+        "SELECT e.to_id AS child, {node_sql}, \
            MIN(json_extract(e.properties, '$.order_key')) AS order_key \
          FROM kg_edges e JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.from_id \
          WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \

@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "9efb4a3750c6d953308a3207592b44a5edb403e335f01d7a4b87b3abac124a11";
+export const MODULE_DIGEST = "881288666b266abe56c2454a48ab9a7330eb0506821f015a3e213dc6463ae92f";
 
 /**
  * `graph.acknowledge`.
@@ -645,11 +645,11 @@ export type GraphFindInput = {
    */
   properties?: Array<string>;
   /**
-   * `title`, `order` (the drive's own order), `date` (newest first) or a
-   * property key (ascending), always after priority: lower first, and what
-   * has none last. When absent, `title` in a search; a collection's own
-   * members stand as `graph.river` lists them: by the sort saved on it,
-   * else `title`, but `order` while none of them has a priority.
+   * `updated` (most recently updated first), `date` (newest first), `title`,
+   * `order` (the drive's own order) or a property key (ascending), always
+   * after priority: lower first, and what has none last. When absent,
+   * `updated` in a search; a collection's own members stand as `graph.river`
+   * lists them: by the sort saved on it, else `updated` (D-126).
    */
   sort?: string | null;
   /**
@@ -1079,8 +1079,8 @@ export type GraphRiverInput = {
    */
   selected?: string | null;
   /**
-   * A sort for every stone, after priority: `title`, `order`, `date` or a
-   * property key.
+   * A sort for every stone, after priority: `updated`, `date`, `title`,
+   * `order` or a property key.
    */
   sort?: string | null;
   target: GraphEditTarget;
@@ -1112,6 +1112,7 @@ export type GraphRiverNodeVm = {
   stands_for?: GraphStandsFor;
   tag?: string | null;
   title: string;
+  updated_ms?: number;
 };
 
 export type GraphRiverOutput = {

@@ -452,7 +452,7 @@ pub enum GraphEditVm {
         #[serde(default)]
         #[ts(optional)]
         rows: Option<u32>,
-        /// `order`, `title`, `date` or a property key.
+        /// `updated`, `date`, `title`, `order` or a property key.
         #[serde(default)]
         #[ts(optional)]
         sort: Option<String>,
