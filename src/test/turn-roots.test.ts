@@ -26,6 +26,7 @@ const HOLDS_WORDS = [
   "components/graph/node-panel.tsx",
   "components/notes/note-editor.tsx",
   "components/recording/recording-note-stub.tsx",
+  "components/viewers/comments/comments-panel.tsx",
   "components/viewers/use-text-file.ts",
 ];
 const HOLDS =
