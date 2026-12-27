@@ -67,6 +67,10 @@ pub(crate) struct CompanionHost {
     #[cfg(test)]
     watch_cancelled: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
+    watch_switch_resubscribed: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    watch_permit_waiting: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
     watch_pass_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
@@ -95,6 +99,10 @@ impl CompanionHost {
             watch_synced: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             watch_cancelled: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_switch_resubscribed: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_permit_waiting: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             watch_pass_gate: std::sync::Mutex::new(None),
         }
@@ -147,6 +155,16 @@ impl CompanionHost {
     #[cfg(test)]
     pub(crate) fn watch_cancelled(&self) -> tokio::sync::watch::Receiver<u64> {
         self.watch_cancelled.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_switch_resubscribed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_switch_resubscribed.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_permit_waiting(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_permit_waiting.subscribe()
     }
 
     #[cfg(test)]
@@ -256,6 +274,9 @@ impl CompanionHost {
                 // Single-worker permit: never spawn an overlapping blocking pass
                 // if a previously cancelled pass is still finishing on a slow
                 // volume or SQLite read.
+                #[cfg(test)]
+                self.watch_permit_waiting
+                    .send_modify(|n| *n = n.wrapping_add(1));
                 let permit = tokio::select! {
                     biased;
                     _ = quit.wait_for(|done| *done) => return,
@@ -332,6 +353,11 @@ impl CompanionHost {
                     };
                     if let Some(outcome) = step {
                         break outcome;
+                    }
+                    #[cfg(test)]
+                    if self.companion.switched_on() {
+                        self.watch_switch_resubscribed
+                            .send_modify(|n| *n = n.wrapping_add(1));
                     }
                 };
                 let next_fp = match outcome {
@@ -808,6 +834,11 @@ struct MountObservationState {
     hq: Weak<Hq>,
     last_digest: Option<[u8; 32]>,
     change_seq: u64,
+    /// Monotonic counter advanced whenever the watcher commits a changed or
+    /// newly scoped mount observation, so a foreground snapshot that began
+    /// before that commit cannot overwrite it even before cancellation flags
+    /// propagate.
+    watcher_commit_seq: u64,
     pending_foreground_change: bool,
 }
 
@@ -820,6 +851,10 @@ struct HqDrives {
     mount_obs: std::sync::Mutex<MountObservationState>,
     #[cfg(test)]
     after_marker_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
+    #[cfg(test)]
+    before_record_mount_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
+    #[cfg(test)]
+    mount_record_attempts: tokio::sync::watch::Sender<u64>,
 }
 
 impl Default for HqDrives {
@@ -831,6 +866,10 @@ impl Default for HqDrives {
             mount_obs: std::sync::Mutex::new(MountObservationState::default()),
             #[cfg(test)]
             after_marker_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_record_mount_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            mount_record_attempts: tokio::sync::watch::Sender::new(0),
         }
     }
 }
@@ -842,21 +881,67 @@ impl HqDrives {
         self.binding_gen.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn record_foreground_mount(&self, expected_gen: u64, hq: &Arc<Hq>, digest: [u8; 32]) {
+    fn current_watcher_commit_seq(&self) -> u64 {
+        self.mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watcher_commit_seq
+    }
+
+    #[cfg(test)]
+    fn mount_observation_snapshot(&self) -> (Option<[u8; 32]>, u64, bool) {
+        let state = self
+            .mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (
+            state.last_digest,
+            state.change_seq,
+            state.pending_foreground_change,
+        )
+    }
+
+    #[cfg(test)]
+    fn set_before_record_mount_hook(&self, hook: Option<AfterMarkerHook>) {
+        *self
+            .before_record_mount_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    fn mount_record_attempts(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.mount_record_attempts.subscribe()
+    }
+
+    fn record_foreground_mount(
+        &self,
+        expected_gen: u64,
+        hq: &Arc<Hq>,
+        digest: [u8; 32],
+        watcher_seq_before: u64,
+        cancelled: &AtomicBool,
+    ) -> bool {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
         let (current_gen, current_bound) = self.shell_state();
         if current_gen != expected_gen
             || !current_bound
                 .as_ref()
                 .is_some_and(|(_, cur_hq)| Arc::ptr_eq(cur_hq, hq))
         {
-            return;
+            return false;
         }
         let mut state = self
             .mount_obs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if self.binding_gen.load(Ordering::SeqCst) != expected_gen {
-            return;
+        if cancelled.load(Ordering::Acquire)
+            || self.binding_gen.load(Ordering::SeqCst) != expected_gen
+            || state.watcher_commit_seq != watcher_seq_before
+        {
+            return false;
         }
         let same_scope = state.binding_gen == expected_gen
             && state
@@ -882,6 +967,7 @@ impl HqDrives {
             state.change_seq = state.change_seq.wrapping_add(1);
             state.pending_foreground_change = false;
         }
+        true
     }
 
     fn record_watcher_mount(
@@ -920,12 +1006,16 @@ impl HqDrives {
             }
             let pending = std::mem::take(&mut state.pending_foreground_change);
             let changed_since_prior = diverged || pending;
+            if changed_since_prior {
+                state.watcher_commit_seq = state.watcher_commit_seq.wrapping_add(1);
+            }
             Some((state.change_seq, changed_since_prior))
         } else {
             state.binding_gen = expected_gen;
             state.hq = Arc::downgrade(hq);
             state.last_digest = Some(digest);
             state.change_seq = state.change_seq.wrapping_add(1);
+            state.watcher_commit_seq = state.watcher_commit_seq.wrapping_add(1);
             state.pending_foreground_change = false;
             Some((state.change_seq, false))
         }
@@ -988,6 +1078,7 @@ impl HqDrives {
 
         let keyed_gen_before = self.sync_keyed_generation();
         let files_rev_before = keeper_files::read_only::bindings_revision();
+        let watcher_seq_before = self.current_watcher_commit_seq();
         let mut hasher = Sha256::new();
         let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
             hasher.update(tag);
@@ -1136,13 +1227,15 @@ impl HqDrives {
         }
 
         #[cfg(test)]
-        if let Some(hook) = self
-            .after_marker_hook
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
         {
-            hook();
+            let hook = self
+                .after_marker_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
 
         // Post-check after all slow marker/volume I/O: cancellation, keyed lock
@@ -1204,7 +1297,32 @@ impl HqDrives {
         }
 
         let mount_digest: [u8; 32] = mount_hasher.finalize().into();
-        self.record_foreground_mount(gen_before, &hq_before, mount_digest);
+
+        #[cfg(test)]
+        {
+            let hook = self
+                .before_record_mount_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        let recorded = self.record_foreground_mount(
+            gen_before,
+            &hq_before,
+            mount_digest,
+            watcher_seq_before,
+            cancelled,
+        );
+        #[cfg(test)]
+        self.mount_record_attempts
+            .send_modify(|n| *n = n.wrapping_add(1));
+        if !recorded {
+            return None;
+        }
 
         let stamp = format!("bound:{:x}", hasher.finalize());
         Some(SnapshotOutcome::Bound(NeighbourStateSnapshot {

@@ -4778,18 +4778,44 @@ esac
     // `TEST_SERVER`: its periodic offline backoff round emits an empty status
     // batch (`tables: []`) that bumps `replica.state().rows`, legitimately
     // returning `neighbours_busy` if that tick collides with the WS round-trip.
+    // Retry ONLY when `replica.state().rows` actually advanced during the call,
+    // and assert exact per-attempt wire subscription deltas.
+    let work_replica = hq.replica("work").expect("work replica");
     let call_neighbours = |label: &'static str| {
         let dispatcher = &dispatcher;
         let clock = clock.clone();
         let input = neighbours_input();
+        let t3_state = Arc::clone(&t3_state);
+        let work_replica = Arc::clone(&work_replica);
         async move {
             for attempt in 0..3 {
+                let rows_before = work_replica.state().rows;
+                let calls_before = t3_state.subscribe_thread_calls.load(Ordering::SeqCst);
                 match dispatcher
                     .call(keeper_companion_api::NEIGHBOURS, input.clone())
                     .await
                 {
-                    Ok(reply) => return reply,
+                    Ok(reply) => {
+                        let calls_delta =
+                            t3_state.subscribe_thread_calls.load(Ordering::SeqCst) - calls_before;
+                        assert_eq!(
+                            calls_delta, 1,
+                            "{label}: a successful cold lookup must issue exactly one subscribeThread read"
+                        );
+                        return reply;
+                    }
                     Err(err) if err.reason == "neighbours_busy" && attempt < 2 => {
+                        let calls_delta =
+                            t3_state.subscribe_thread_calls.load(Ordering::SeqCst) - calls_before;
+                        assert!(
+                            calls_delta <= 1,
+                            "{label}: a busy attempt must issue at most one subscribeThread read"
+                        );
+                        let rows_after = work_replica.state().rows;
+                        assert!(
+                            rows_after > rows_before,
+                            "{label}: unexpected neighbours_busy without a replica status tick (rows stayed {rows_before})"
+                        );
                         clock.advance(35_000);
                     }
                     Err(err) => panic!("{label}: {err:?}"),
@@ -6822,8 +6848,9 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         "stable restored polls must keep drives_revision unchanged"
     );
 
-    // Transition 3: corrupting ONLY the on-disk `.keeper-sync` marker with a
-    // foreign generation must also advance `drives_revision` and reject the link.
+    // Transition 3: overwriting ONLY the content of the existing `.keeper-sync`
+    // marker file in place (preserving the file inode/identity) with a foreign
+    // generation must advance `drives_revision` and reject the link.
     let marker_dir = drive_dir.join(".keeper-sync");
     let marker_path = std::fs::read_dir(&marker_dir)
         .expect("read marker dir")
@@ -6832,9 +6859,22 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         .expect("expected marker json file");
     let saved_marker_path = dir.path().join("saved-marker-original.json");
     let original_marker_bytes = std::fs::read(&marker_path).expect("read original marker");
-    std::fs::rename(&marker_path, &saved_marker_path).expect("preserve original marker inode");
+    #[cfg(unix)]
+    let original_marker_ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(&marker_path).expect("marker meta").ino()
+    };
     std::fs::write(&marker_path, r#"{"generation":"foreign-wrong-generation"}"#)
-        .expect("write foreign marker");
+        .expect("overwrite foreign marker in place");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(
+            std::fs::metadata(&marker_path).expect("marker meta").ino(),
+            original_marker_ino,
+            "in-place overwrite must isolate content validation from file identity"
+        );
+    }
 
     tokio::time::timeout(Duration::from_secs(5), async {
         while host.companion().notices().drives_revision() <= rev_after_restore {
@@ -6858,24 +6898,32 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         "foreign marker must reject Changed link"
     );
 
-    // Restore original marker inode so subsequent negative transitions start from
-    // a verified mount.
+    // Restore original marker bytes in place (same inode) so Transition 4 starts
+    // from a verified mount.
     let rev_before_malformed_restore = host.companion().notices().drives_revision();
-    std::fs::remove_file(&marker_path).expect("remove foreign marker");
-    std::fs::rename(&saved_marker_path, &marker_path).expect("restore original marker inode");
+    std::fs::write(&marker_path, &original_marker_bytes)
+        .expect("restore original marker bytes in place");
     tokio::time::timeout(Duration::from_secs(5), async {
         while host.companion().notices().drives_revision() <= rev_before_malformed_restore {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
     })
     .await
-    .expect("restoring original marker inode must advance drives_revision");
+    .expect("restoring original marker bytes in place must advance drives_revision");
 
-    // Transition 4: malformed non-JSON marker bytes must advance drives_revision
-    // and reject the Changed link.
+    // Transition 4: overwriting the existing marker file in place with malformed
+    // non-JSON bytes (same inode) must advance drives_revision and reject.
     let rev_before_malformed = host.companion().notices().drives_revision();
-    std::fs::rename(&marker_path, &saved_marker_path).expect("preserve marker before malformed");
-    std::fs::write(&marker_path, b"{not valid json").expect("write malformed marker");
+    std::fs::write(&marker_path, b"{not valid json").expect("write malformed marker in place");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(
+            std::fs::metadata(&marker_path).expect("marker meta").ino(),
+            original_marker_ino,
+            "malformed overwrite must keep inode unchanged"
+        );
+    }
     tokio::time::timeout(Duration::from_secs(5), async {
         while host.companion().notices().drives_revision() <= rev_before_malformed {
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -6893,12 +6941,12 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
     assert!(!malformed_reply.stale && malformed_reply.partial);
     assert_eq!(malformed_reply.files, [None]);
 
-    // Restore original marker inode again, then test Transition 5: replacing the
-    // marker with a brand-new file holding the EXACT same generation JSON (a
-    // distinct file identity while the original inode remains held aside).
+    // Restore original marker bytes in place again, then test Transition 5:
+    // replacing the marker with a brand-new file holding the EXACT same
+    // generation JSON (distinct file identity while original inode stays held).
     let rev_before_identity_restore = host.companion().notices().drives_revision();
-    std::fs::remove_file(&marker_path).expect("remove malformed marker");
-    std::fs::rename(&saved_marker_path, &marker_path).expect("restore original marker inode");
+    std::fs::write(&marker_path, &original_marker_bytes)
+        .expect("restore original marker bytes before identity swap");
     tokio::time::timeout(Duration::from_secs(5), async {
         while host.companion().notices().drives_revision() <= rev_before_identity_restore {
             tokio::time::sleep(Duration::from_millis(15)).await;
@@ -7486,6 +7534,8 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
 
     let rev_before = host.companion().notices().drives_revision();
     let mut cancelled_rx = host.watch_cancelled();
+    let mut resubscribed_rx = host.watch_switch_resubscribed();
+    let mut permit_wait_rx = host.watch_permit_waiting();
     let (quit, quit_rx) = tokio::sync::watch::channel(false);
     let watch_task = tokio::spawn({
         let host = Arc::clone(&host);
@@ -7505,9 +7555,17 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
         "single-worker permit must be held while scan is in progress"
     );
 
-    // An unrelated settings write must NOT cancel the in-progress scan.
+    // An unrelated settings write must wake the switch select, re-subscribe,
+    // and NOT cancel the in-progress scan.
+    let resub_before = *resubscribed_rx.borrow();
     store.set("unrelated.test.setting", "1").unwrap();
-    tokio::task::yield_now().await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        resubscribed_rx.wait_for(|&n| n > resub_before),
+    )
+    .await
+    .expect("watch_drives must process unrelated settings write and re-subscribe")
+    .expect("watch_switch_resubscribed alive");
     assert_eq!(
         *cancelled_rx.borrow(),
         0,
@@ -7522,10 +7580,17 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
         .expect("watch_drives must explicitly acknowledge OFF cancellation")
         .expect("watch_cancelled alive");
 
-    // Toggling Companion back ON while worker #1 is still paused must NOT
-    // spawn a second overlapping worker (permit stays 0, queries_run stays 1).
+    // Toggling Companion back ON while worker #1 is still paused must re-enter
+    // permit acquisition and block without spawning a second overlapping worker.
+    let permit_wait_before = *permit_wait_rx.borrow();
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        permit_wait_rx.wait_for(|&n| n > permit_wait_before),
+    )
+    .await
+    .expect("watch_drives must reach permit wait after ON toggle")
+    .expect("watch_permit_waiting alive");
     assert_eq!(
         host.watch_worker_permit.available_permits(),
         0,
@@ -7569,4 +7634,309 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
         .await
         .expect("watch_task timed out")
         .expect("watch_task join");
+}
+
+/// Story 3.3 · Round-6 Cancelled Foreground Stamp Regression Proof:
+/// A cold foreground stamp paused AFTER all `snapshot_state` post-checks and
+/// immediately BEFORE `record_foreground_mount` — then cancelled by a newer
+/// watcher observation that restores the marker — MUST fail, MUST NOT overwrite
+/// the watcher's settled mount observation or set `pending_foreground_change`,
+/// and MUST leave a subsequent fresh lookup's warm cache and `drives_revision`
+/// completely intact across later unchanged watcher passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_mount() {
+    use keeper_files::local::LocalStore;
+    use keeper_ports::companion::{
+        NeighbourCheckpointFile, NeighbourFacts, ProjectRecord, ThreadRecord, WorktreeBase,
+    };
+    use keeper_runtime::Runtime;
+    use keeper_runtime_api::ErrorCode;
+    use keeper_testkit::companion::{FakeCompanionServer, Script, ENVIRONMENT as FAKE_ENV};
+
+    struct ReleaseGateOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cvar.notify_all();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+
+    let drive_dir = dir.path().join("drive-files");
+    std::fs::create_dir_all(&drive_dir).expect("drive_dir");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open files");
+        files.set_folder("files", &drive_dir).expect("bind files");
+    }
+    let _held_store = LocalStore::open(&layout.local_db, &server, "work").expect("keep store open");
+
+    let marker_dir = drive_dir.join(".keeper-sync");
+    let marker_path = std::fs::read_dir(&marker_dir)
+        .expect("read marker dir")
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .expect("expected marker json file");
+    let marker_aside = dir.path().join("marker-aside-cancel-race.json");
+
+    let canonical_repo = drive_dir
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let thread_id = "t_cancelled_stamp_race";
+    let row = ThreadRecord {
+        id: thread_id.to_owned(),
+        project_id: "p1".to_owned(),
+        title: "Cancelled Stamp Race".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let facts = NeighbourFacts {
+        worktree: WorktreeBase::Absent,
+        checkpoint_files: vec![NeighbourCheckpointFile {
+            scope_cwd: canonical_repo.clone(),
+            path: "CaseFile.rs".to_owned(),
+            at_ms: 1_766_400_100_000,
+        }],
+        pulls: Vec::new(),
+        note_tokens: Vec::new(),
+        partial: false,
+    };
+    let fake_server = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Work".to_owned(),
+            workspace_root: Some(canonical_repo),
+            pinned_at_ms: None,
+            archived: false,
+        }],
+        threads: vec![row.clone()],
+        neighbour_facts: std::collections::BTreeMap::from([(row.id.clone(), facts)]),
+        ..Script::connected()
+    });
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(fake_server))));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host.module()],
+    )
+    .expect("runtime builds");
+
+    // 1. Baseline watcher with marker ABSENT and deterministic pass gate.
+    std::fs::rename(&marker_path, &marker_aside).expect("remove marker for absent baseline");
+    let pass_gate = host.enable_watch_pass_gate();
+    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let follow_task = tokio::spawn({
+        let companion = Arc::clone(host.companion());
+        let mut stop = quit_rx.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            host.watch_drives_with_poll(quit_rx, Duration::from_secs(300))
+                .await;
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("absent baseline pass")
+        .expect("watch_synced alive");
+    wait_until_live_indexed(host.companion(), thread_id).await;
+
+    // 2. Arm `before_record_mount_hook` (runs AFTER all `snapshot_state` post-checks,
+    //    immediately BEFORE `record_foreground_mount`) with bounded wait and drop guard.
+    let hook_entered_tx = Arc::new(std::sync::Mutex::new(
+        None::<tokio::sync::oneshot::Sender<()>>,
+    ));
+    let (tx, hook_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    *hook_entered_tx.lock().unwrap() = Some(tx);
+    let hook_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let _release_on_drop = ReleaseGateOnDrop(Arc::clone(&hook_gate));
+
+    struct ResetBeforeRecordHook(Arc<HqDrives>);
+    impl Drop for ResetBeforeRecordHook {
+        fn drop(&mut self) {
+            self.0.set_before_record_mount_hook(None);
+        }
+    }
+    let _reset_hook = ResetBeforeRecordHook(Arc::clone(&host.drives));
+    {
+        let entered_tx = Arc::clone(&hook_entered_tx);
+        let gate = Arc::clone(&hook_gate);
+        host.drives
+            .set_before_record_mount_hook(Some(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                    let (lock, cvar) = &*gate;
+                    let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !*released {
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let (next, _) = cvar
+                            .wait_timeout(released, remaining)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        released = next;
+                    }
+                }
+            })));
+    }
+
+    let mut record_attempts = host.drives.mount_record_attempts();
+    let attempts_before = *record_attempts.borrow();
+    let input = json!({"environmentId": FAKE_ENV, "threadId": thread_id});
+
+    // 3. Start cold foreground lookup, wait until its stamp worker pauses right
+    //    before `record_foreground_mount`, then restore the marker and let the
+    //    watcher settle PRESENT and cancel the cold stamp.
+    let cold_fut = dispatcher.call(keeper_companion_api::NEIGHBOURS, input.clone());
+    let drive_watcher = async {
+        tokio::time::timeout(Duration::from_secs(5), hook_entered_rx)
+            .await
+            .expect("cold stamp reached before_record_mount_hook")
+            .expect("hook_entered channel open");
+        host.drives.set_before_record_mount_hook(None);
+
+        std::fs::rename(&marker_aside, &marker_path).expect("restore marker verbatim");
+        let synced_before = *synced.borrow();
+        let rev_before = host.companion().notices().drives_revision();
+        pass_gate.notify_one();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            synced.wait_for(|&n| n > synced_before),
+        )
+        .await
+        .expect("watcher pass 2 settled PRESENT")
+        .expect("watch_synced alive");
+        let rev_after_restore = host.companion().notices().drives_revision();
+        assert!(
+            rev_after_restore > rev_before,
+            "restoring marker must advance drives_revision"
+        );
+        let settled_obs = host.drives.mount_observation_snapshot();
+        assert!(settled_obs.0.is_some());
+        assert!(
+            !settled_obs.2,
+            "watcher pass must leave pending_foreground_change false"
+        );
+        (rev_after_restore, settled_obs)
+    };
+    let (cold_res, (rev_after_restore, settled_obs)) = tokio::join!(cold_fut, drive_watcher);
+    let cold_err = cold_res.expect_err("cancelled cold stamp call must fail");
+    assert_eq!(cold_err.code, ErrorCode::Refused);
+    assert_eq!(cold_err.reason, "neighbours_busy");
+
+    // 4. Release the cancelled stamp worker and wait until it completes its
+    //    `record_foreground_mount` call: tracker MUST remain unchanged.
+    {
+        let (lock, cvar) = &*hook_gate;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        record_attempts.wait_for(|&n| n > attempts_before),
+    )
+    .await
+    .expect("cancelled stamp worker finished record_foreground_mount attempt")
+    .expect("mount_record_attempts alive");
+
+    assert_eq!(
+        host.drives.mount_observation_snapshot(),
+        settled_obs,
+        "cancelled foreground stamp must not overwrite watcher's settled digest, sequence, or pending flag"
+    );
+
+    // 5. Once the cancelled worker finishes releasing its permit, a fresh lookup
+    //    resolves and caches `n_case` cleanly.
+    let fresh = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match dispatcher
+                .call(keeper_companion_api::NEIGHBOURS, input.clone())
+                .await
+            {
+                Ok(reply) => break reply,
+                Err(err) if err.reason == "neighbours_busy" => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(err) => panic!("fresh lookup after cancelled stamp failed: {err:?}"),
+            }
+        }
+    })
+    .await
+    .expect("fresh lookup resolved after cancelled worker released permit");
+    assert!(
+        fresh["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["nodeId"] == "n_case"),
+        "fresh lookup must resolve restored n_case: {fresh}"
+    );
+    assert_eq!(
+        host.drives.mount_observation_snapshot(),
+        settled_obs,
+        "fresh lookup matching settled PRESENT digest must keep tracker unchanged"
+    );
+
+    // 6. Next two unchanged watcher passes MUST leave `drives_revision` flat
+    //    and keep the warm cache hit intact.
+    for _ in 0..2 {
+        let before = *synced.borrow();
+        pass_gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n > before))
+            .await
+            .expect("stable pass after fresh lookup")
+            .expect("watch_synced alive");
+        assert_eq!(
+            host.companion().notices().drives_revision(),
+            rev_after_restore,
+            "unchanged watcher passes must not emit a second drives_revision"
+        );
+    }
+    let warm_hit = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input)
+        .await
+        .expect("warm cache hit must remain intact across stable passes");
+    assert_eq!(warm_hit, fresh);
+
+    quit.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), watch_task)
+        .await
+        .expect("watch_task timed out")
+        .expect("watch_task join");
+    tokio::time::timeout(Duration::from_secs(5), follow_task)
+        .await
+        .expect("follow_task timed out")
+        .expect("follow_task join");
 }
