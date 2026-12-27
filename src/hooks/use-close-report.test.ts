@@ -13,6 +13,8 @@ import {
   markChatDraftQueued,
   resetDraftWritesForTest,
   saveDraft,
+  workBegan,
+  workLost,
   writesWhenAsked,
 } from "@/lib/draft-writes";
 import * as core from "@/lib/ipc/client";
@@ -976,6 +978,32 @@ it("keeps the words of a note that takes none as keeper ends, until it has them"
   unmount();
 });
 
+it.each([
+  "quitting",
+  "locking",
+] as const)("%s: does not say that all is written where one that was asked says no", async (kind) => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let answer: unknown = false;
+  const forget = writesWhenAsked(async () => {
+    if (answer instanceof Error) throw answer;
+    return answer;
+  });
+  say({ kind, page: 7, token: 31 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 31, false);
+  answer = new Error("the disk is full");
+  say({ kind, page: 7, token: 32 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 32, false);
+  answer = true;
+  say({ kind, page: 7, token: 33 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 33, true);
+  forget();
+  unmount();
+});
+
 it("flushes with reason 'lock' on EditsWordVm::Locking and confirms or names failed drafts (E01-REQ-23, E01-REQ-24)", async () => {
   const { unmount } = renderHook(useCloseReport);
   await settle();
@@ -1325,6 +1353,72 @@ it("re-flushes debounced chat edits queued mid-IPC before confirming all = true 
   // Flush MUST detect the mid-IPC queued chat edit, run `writeAllNow` again, and save it before ACK!
   expect(vi.mocked(core.saveDraft)).toHaveBeenCalledWith("a", "r-live", "typed in chat mid-ipc");
   expect(windowEditsTold).toHaveBeenLastCalledWith(7, 33, true, [expect.any(String)], undefined);
+  forget();
+  unmount();
+});
+
+it.each([
+  true,
+  false,
+])("asks a writer again whose work began while a note was on its way: %s", async (kept) => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let answer = true;
+  const writer = vi.fn(async () => answer);
+  const forget = writesWhenAsked(writer);
+  // Told by now, so that the next words are on their way when keeper asks.
+  await act(async () => write("initial note"));
+  await settle();
+  await act(async () => write("note words"));
+  let resolveNote = () => {};
+  send.mockImplementationOnce(
+    (report) =>
+      new Promise<ReportEditsVm>((done) => {
+        resolveNote = () => done(okReport(report));
+      }),
+  );
+  say({ kind: "quitting", page: 7, token: 41 });
+  await settle();
+  expect(writer).toHaveBeenCalledTimes(1);
+  expect(windowEditsTold).not.toHaveBeenCalled();
+  // Somebody writes on a page meanwhile.
+  answer = kept;
+  workBegan();
+  resolveNote();
+  await settle();
+  expect(writer).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(windowEditsTold).mock.lastCall?.slice(0, 3)).toEqual([7, 41, kept]);
+  forget();
+  unmount();
+});
+
+it("does not say that all is written where something came to nothing meanwhile, and does the next time", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  // It failed before anybody asked: the person was told then.
+  workLost();
+  await act(async () => write("initial note"));
+  await settle();
+  await act(async () => write("note words"));
+  let resolveNote = () => {};
+  send.mockImplementationOnce(
+    (report) =>
+      new Promise<ReportEditsVm>((done) => {
+        resolveNote = () => done(okReport(report));
+      }),
+  );
+  const forget = writesWhenAsked(async () => true);
+  say({ kind: "locking", page: 7, token: 51 });
+  await settle();
+  // Begun and lost between two questions: whoever is asked again has nothing left to tell of it.
+  workBegan();
+  workLost();
+  resolveNote();
+  await settle();
+  expect(vi.mocked(windowEditsTold).mock.lastCall?.slice(0, 3)).toEqual([7, 51, false]);
+  say({ kind: "locking", page: 7, token: 52 });
+  await settle();
+  expect(vi.mocked(windowEditsTold).mock.lastCall?.slice(0, 3)).toEqual([7, 52, true]);
   forget();
   unmount();
 });
