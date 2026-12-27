@@ -1058,7 +1058,22 @@ class KeeperbookWalkTest : KeeperOnDevice() {
 
   private fun openFromTheShelf(title: String) {
     until("$title on the shelf", 10_000) { js("!!${tile(title)}") == "true" }
-    touch(of(tile(title)))
+    // Wait for the offline subtitle and initial shelf ordering to settle before tapping.
+    var box = of(tile(title))
+    var stillSince = SystemClock.uptimeMillis()
+    until("$title holds still on the shelf", 5_000) {
+      if (js("!!${tile(title)}") != "true") {
+        stillSince = SystemClock.uptimeMillis()
+        return@until false
+      }
+      val now = of(tile(title))
+      if (now != box) {
+        box = now
+        stillSince = SystemClock.uptimeMillis()
+      }
+      SystemClock.uptimeMillis() - stillSince >= 500
+    }
+    touch(box)
     until("the page $title", 60_000) { has("Pen only") }
     SystemClock.sleep(1_500)
     touch("Pen 3, ")
