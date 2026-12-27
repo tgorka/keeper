@@ -1,29 +1,53 @@
-// shell_e2e/stop.rs: a page that holds the text of a file nobody saved (`src/lib/last-words.ts`), records a
-// tone, and says what Rust answered. `E2E.steps` are carried out one after the other.
+// shell_e2e/stop.rs: stand in for the page that keeps unsaved text (`src/lib/close-report.ts`), record a
+// tone, and say what Rust answered. `E2E.steps` are carried out one after the other.
 (async () => {
   await e2e.settled(60000);
   // keeper's own page has opened itself by now; from here on this one speaks for the window.
   await e2e.wait(1500);
   const answer = (name, args) =>
     e2e.invoke(name, args).catch((error) => `error ${JSON.stringify(error)}`);
-  const file = { domain: "alpha", entryId: "e-1", nodeId: "n-1", name: "plan.md", baseText: "" };
-  let texts = [];
   let asked = null;
+  let opened = null;
+  let seq = 100;
+  let version = 0;
+  // Everything this page writes is of the turn it began in.
+  let began = 0;
+  const report = ({ seq, turn = began, texts = [], ended = [] }) =>
+    answer("window_report_edits", {
+      report: {
+        page: opened.page,
+        seq,
+        turn,
+        files: texts.length,
+        drafts: 0,
+        kinds: [],
+        texts,
+        ended,
+      },
+    });
+  // Another turn: this page has nothing of it, and says so.
+  const look = async () => {
+    const before = opened.turn;
+    opened = await answer("window_edits_look", { page: opened.page });
+    if (opened.turn === before) return;
+    seq += 1;
+    await e2e.say(`now=${JSON.stringify(opened)}`);
+    await report({ seq, turn: opened.turn });
+    await e2e.say("told=anew");
+  };
   const channel = window.__TAURI_INTERNALS__.transformCallback(async (raw) => {
-    const { page, token, keep } = raw.message ?? raw;
+    const word = raw.message ?? raw;
+    if (word.kind === "look") return look();
     if (E2E.silent) return;
-    if (keep) await answer("window_end_keep", { page, token, texts });
-    await answer("window_end_said", { page, token });
+    await answer("window_edits_told", { page: word.page, token: word.token, all: true });
   });
-  await answer("window_end_follow", { channel: `__CHANNEL__:${channel}` });
   const steps = {
-    type: async ({ words }) => {
-      texts = [{ ...file, text: words }];
-      await answer("window_unsaved_files_set", { names: [file.name] });
-    },
-    // As another window does: keeper's question before a quit names only the main one's files.
-    hold: async ({ words }) => {
-      texts = [{ ...file, text: words }];
+    report,
+    type: ({ words }) => {
+      version += 1;
+      seq += 1;
+      const file = { domain: "alpha", entryId: "e-1", nodeId: "n-1", name: "plan.md" };
+      return report({ seq, texts: [{ id: "t-1", version, ...file, text: words, baseText: "" }] });
     },
     // The window that comes instead stays: it finds the mark of this one.
     relaunch: async () => {
@@ -59,6 +83,10 @@
     stop: () => answer("recording_stop"),
     wait: ({ ms }) => e2e.wait(ms),
   };
+  opened = await answer("window_edits_open", { channel: `__CHANNEL__:${channel}` });
+  began = opened.turn;
+  await report({ seq: 1 });
+  await e2e.say(`kept=${JSON.stringify(opened)}`);
   for (const step of E2E.steps ?? []) {
     await e2e.say(`${step.do}=${JSON.stringify((await steps[step.do](step)) ?? null)}`);
   }

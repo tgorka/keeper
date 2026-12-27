@@ -6,6 +6,7 @@
  * something newer. While none is under way, a write leaves the page as it is asked for.
  */
 import { createContext } from "react";
+import { logFailure } from "@/lib/failure";
 import * as core from "@/lib/ipc/client";
 
 /**
@@ -25,9 +26,17 @@ export function writesWhenAsked(write: () => unknown): () => void {
   };
 }
 
-/** Hand everything over that still waits: keeper quits. Settles once each that answers with a promise is over. */
+/**
+ * Hand everything over that still waits, and once more what was refused before: keeper quits. Settles once
+ * each that answers with a promise is over.
+ */
 export async function writeAllNow(): Promise<void> {
+  const refused = [...failed];
   await Promise.allSettled([...waiting].map((write) => write()));
+  for (const [key, write] of refused) {
+    // What was asked for since is newer.
+    if (failed.get(key) === write) ask(key, write).catch(logFailure("drafts.again"));
+  }
 }
 
 type Write = () => Promise<void>;
@@ -43,6 +52,8 @@ interface Chat {
 }
 
 const chats = new Map<string, Chat>();
+/** The last write of a chat, where it did not succeed. */
+const failed = new Map<string, Write>();
 const keyOf = (accountId: string, roomId: string) => `${accountId}\u0000${roomId}`;
 
 /** Settles as `written` ends, however it does. A failure is whose the write is: they have `written`. */
@@ -54,6 +65,10 @@ const ended = (written: Promise<void>) =>
 function begin(key: string, write: Write): Promise<void> {
   // Begun in this very moment; one that cannot be begun has failed as any other.
   const written = (async () => await write())();
+  failed.delete(key);
+  written.catch(() => {
+    if (chats.get(key)?.next == null) failed.set(key, write);
+  });
   const chat: Chat = { over: ended(written), next: null };
   chats.set(key, chat);
   void chat.over.then(() => {
@@ -111,10 +126,11 @@ export async function loadDraft(accountId: string, roomId: string): Promise<stri
   return await core.loadDraft(accountId, roomId);
 }
 
-/** Settles once Rust has answered every write that was asked for. */
-export async function draftsWritten(): Promise<void> {
+/** Settles once Rust has answered every write that was asked for: whether it has them all. */
+export async function draftsWritten(): Promise<boolean> {
   const last = [...chats.values()].map(({ over, next }) =>
     next === null ? over : ended(next.written),
   );
   await Promise.all(last);
+  return failed.size === 0;
 }

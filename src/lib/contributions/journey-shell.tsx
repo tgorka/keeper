@@ -23,6 +23,7 @@ import type {
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
+import { closeThisWindow } from "@/lib/close-report";
 import {
   type JourneyRecovery,
   JourneyView,
@@ -44,7 +45,6 @@ import {
   filesUploadPlan,
   filesUploadRun,
   graphNodeOfEntry,
-  journeyClose,
   journeyOpenWindow,
   searchLeaveOut,
   searchLeftOut,
@@ -363,7 +363,7 @@ const detachedJourneyShell: JourneyShell = {
   // No shelf stands in a node's window, and nothing in it leads to Keeperbook's own view.
   keeperbook: undefined,
   playsMedia: undefined,
-  closeWindow: journeyClose,
+  closeWindow: closeThisWindow,
   pictures: { read: readFile },
   nodeOpen: undefined,
   promote: undefined,
