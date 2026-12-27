@@ -1383,6 +1383,96 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
     }
 }
 
+/// Decision-15 contract-faithful file `create` op helper for history tests.
+fn op_create_file(eid: &str, parent: &str, name: &str, cid: &str, size: usize) -> Value {
+    json!({
+        "entity_type": "entry",
+        "entity_id": eid,
+        "operation": "create",
+        "before_revision": null,
+        "after_revision": "1",
+        "before_value": null,
+        "after_value": {
+            "kind": "file",
+            "drive_key": "mine/notes",
+            "parent_id": parent,
+            "name": name,
+            "name_fold": name.to_ascii_lowercase(),
+            "content_id": cid,
+            "size": size,
+            "media_type": "application/octet-stream",
+            "mtime_ms": null,
+            "mode": "normal",
+            "lifecycle": "live",
+        },
+        "before_content_id": null,
+        "after_content_id": cid,
+    })
+}
+
+/// Decision-15 contract-faithful ordinary file `move` op helper for history tests.
+fn op_move_file(
+    eid: &str,
+    parent: &str,
+    before_rev: u128,
+    after_rev: u128,
+    before_name: &str,
+    after_name: &str,
+    cid: &str,
+) -> Value {
+    json!({
+        "entity_type": "entry",
+        "entity_id": eid,
+        "operation": "move",
+        "before_revision": before_rev.to_string(),
+        "after_revision": after_rev.to_string(),
+        "before_value": {
+            "parent_id": parent,
+            "name": before_name,
+            "name_fold": before_name.to_ascii_lowercase(),
+        },
+        "after_value": {
+            "parent_id": parent,
+            "name": after_name,
+            "name_fold": after_name.to_ascii_lowercase(),
+        },
+        "before_content_id": cid,
+        "after_content_id": cid,
+    })
+}
+
+/// Decision-15 contract-faithful file `replace` op helper for history tests.
+#[allow(clippy::too_many_arguments)]
+fn op_replace_file(
+    eid: &str,
+    before_rev: u128,
+    after_rev: u128,
+    before_cid: &str,
+    before_size: usize,
+    after_cid: &str,
+    after_size: usize,
+) -> Value {
+    json!({
+        "entity_type": "entry",
+        "entity_id": eid,
+        "operation": "replace",
+        "before_revision": before_rev.to_string(),
+        "after_revision": after_rev.to_string(),
+        "before_value": {
+            "content_id": before_cid,
+            "size": before_size,
+            "mtime_ms": null,
+        },
+        "after_value": {
+            "content_id": after_cid,
+            "size": after_size,
+            "mtime_ms": null,
+        },
+        "before_content_id": before_cid,
+        "after_content_id": after_cid,
+    })
+}
+
 #[test]
 fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh() {
     let tables = Arc::new(Tables::new());
@@ -1432,18 +1522,26 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
             ev(
                 10,
                 "01EV0000000000000000000010",
-                json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
-                    "after_revision": "1", "after_content_id": priv_cid,
-                    "after_value": {"name": "a.bin", "size": priv_bytes.len()}}]),
+                json!([op_create_file(
+                    &eid,
+                    &root,
+                    "a.bin",
+                    &priv_cid,
+                    priv_bytes.len()
+                )]),
             ),
             ev(
                 99,
                 "01EV0000000000000000000099",
-                json!([{"entity_type": "entry", "entity_id": eid, "operation": "replace",
-                    "before_revision": "1", "after_revision": "2",
-                    "before_content_id": priv_cid, "after_content_id": open_cid,
-                    "before_value": {"size": priv_bytes.len()},
-                    "after_value": {"size": open_bin.len()}}]),
+                json!([op_replace_file(
+                    &eid,
+                    1,
+                    2,
+                    &priv_cid,
+                    priv_bytes.len(),
+                    &open_cid,
+                    open_bin.len(),
+                )]),
             ),
         ]),
         head_seq: Mutex::new(99),
@@ -1483,32 +1581,36 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
         ev(
             1,
             "01RS0000000000000000000001",
-            json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
-                "after_revision": "1", "after_content_id": priv_cid,
-                "after_value": {"name": "a.bin", "size": priv_bytes.len()}}]),
+            json!([op_create_file(
+                &eid,
+                &root,
+                "a.bin",
+                &priv_cid,
+                priv_bytes.len()
+            )]),
         ),
         ev(
             2,
             "01RS0000000000000000000002",
-            json!([{"entity_type": "entry", "entity_id": eid, "operation": "move",
-                "before_revision": "1", "after_revision": "2",
-                "before_value": {"name": "a.bin"}, "after_value": {"name": "a.md"}}]),
+            json!([op_move_file(&eid, &root, 1, 2, "a.bin", "a.md", &priv_cid)]),
         ),
         ev(
             3,
             "01RS0000000000000000000003",
-            json!([{"entity_type": "entry", "entity_id": eid, "operation": "move",
-                "before_revision": "2", "after_revision": "3",
-                "before_value": {"name": "a.md"}, "after_value": {"name": "a.bin"}}]),
+            json!([op_move_file(&eid, &root, 2, 3, "a.md", "a.bin", &priv_cid)]),
         ),
         ev(
             4,
             "01RS0000000000000000000004",
-            json!([{"entity_type": "entry", "entity_id": eid, "operation": "replace",
-                "before_revision": "3", "after_revision": "4",
-                "before_content_id": priv_cid, "after_content_id": open_cid,
-                "before_value": {"size": priv_bytes.len()},
-                "after_value": {"size": open_bin.len()}}]),
+            json!([op_replace_file(
+                &eid,
+                3,
+                4,
+                &priv_cid,
+                priv_bytes.len(),
+                &open_cid,
+                open_bin.len(),
+            )]),
         ),
     ];
     *replica.head_seq.lock().expect("head") = 4;
@@ -1546,25 +1648,39 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
         ev(
             1,
             "01DV0000000000000000000001",
-            json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
-                "after_revision": "1", "after_content_id": fresh_priv_cid,
-                "after_value": {"name": "a.md", "size": fresh_priv.len()}}]),
+            json!([op_create_file(
+                &eid,
+                &root,
+                "a.md",
+                &fresh_priv_cid,
+                fresh_priv.len()
+            )]),
         ),
         ev(
             2,
             "01DV0000000000000000000002",
-            json!([{"entity_type": "entry", "entity_id": eid, "operation": "move",
-                "before_revision": "1", "after_revision": "2",
-                "before_value": {"name": "a.md"}, "after_value": {"name": "a.bin"}}]),
+            json!([op_move_file(
+                &eid,
+                &root,
+                1,
+                2,
+                "a.md",
+                "a.bin",
+                &fresh_priv_cid
+            )]),
         ),
         ev(
             4,
             "01DV0000000000000000000004",
-            json!([{"entity_type": "entry", "entity_id": eid, "operation": "replace",
-                "before_revision": "2", "after_revision": "3",
-                "before_content_id": fresh_priv_cid, "after_content_id": open_cid,
-                "before_value": {"size": fresh_priv.len()},
-                "after_value": {"size": open_bin.len()}}]),
+            json!([op_replace_file(
+                &eid,
+                2,
+                3,
+                &fresh_priv_cid,
+                fresh_priv.len(),
+                &open_cid,
+                open_bin.len(),
+            )]),
         ),
     ];
     let after_diverge = lesser
@@ -1600,18 +1716,26 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
         ev(
             1,
             "01OP0000000000000000000001",
-            json!([{"entity_type": "entry", "entity_id": open_only, "operation": "create",
-                "after_revision": "1", "after_content_id": open_only_cid,
-                "after_value": {"name": "b.bin", "size": open_only_bin.len()}}]),
+            json!([op_create_file(
+                &open_only,
+                &root,
+                "b.bin",
+                &open_only_cid,
+                open_only_bin.len()
+            )]),
         ),
         ev(
             2,
             "01OP0000000000000000000002",
-            json!([{"entity_type": "entry", "entity_id": open_only, "operation": "replace",
-                "before_revision": "1", "after_revision": "2",
-                "before_content_id": open_only_cid, "after_content_id": open_only_cid,
-                "before_value": {"size": open_only_bin.len()},
-                "after_value": {"size": open_only_bin.len()}}]),
+            json!([op_replace_file(
+                &open_only,
+                1,
+                2,
+                &open_only_cid,
+                open_only_bin.len(),
+                &open_only_cid,
+                open_only_bin.len(),
+            )]),
         ),
     ];
     *replica.head_seq.lock().expect("head") = 2;
@@ -1701,9 +1825,13 @@ fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_page
         let initial_ev = ev(
             10,
             "01MP0000000000000000000010",
-            json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
-                "after_revision": "1", "after_content_id": priv_cid,
-                "after_value": {"name": "a.bin", "size": priv_bytes.len()}}]),
+            json!([op_create_file(
+                &eid,
+                &root,
+                "a.bin",
+                &priv_cid,
+                priv_bytes.len()
+            )]),
         );
 
         let make_branch = |moves: u128, tag: &str| {
@@ -1720,27 +1848,22 @@ fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_page
                 events.push(ev(
                     10 + i,
                     &id(&format!("{tag}{i}")),
-                    json!([{
-                        "entity_type": "entry", "entity_id": eid, "operation": "move",
-                        "before_revision": i.to_string(),
-                        "after_revision": (i + 1).to_string(),
-                        "before_value": {"name": name},
-                        "after_value": {"name": next}
-                    }]),
+                    json!([op_move_file(&eid, &root, i, i + 1, &name, &next, &priv_cid)]),
                 ));
                 name = next;
             }
             events.push(ev(
                 11 + moves,
                 &id(&format!("{tag}END")),
-                json!([{
-                    "entity_type": "entry", "entity_id": eid, "operation": "replace",
-                    "before_revision": (moves + 1).to_string(),
-                    "after_revision": (moves + 2).to_string(),
-                    "before_content_id": priv_cid, "after_content_id": open_cid,
-                    "before_value": {"size": priv_bytes.len()},
-                    "after_value": {"size": open_bin.len()}
-                }]),
+                json!([op_replace_file(
+                    &eid,
+                    moves + 1,
+                    moves + 2,
+                    &priv_cid,
+                    priv_bytes.len(),
+                    &open_cid,
+                    open_bin.len(),
+                )]),
             ));
             (11 + moves, events)
         };
@@ -2032,39 +2155,47 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let create_bin = ev(
         10,
         "01ST0000000000000000000010",
-        json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
-            "after_revision": "1", "after_content_id": priv_cid,
-            "after_value": {"name": "a.bin", "size": priv_bytes.len()}}]),
+        json!([op_create_file(
+            &eid,
+            &root,
+            "a.bin",
+            &priv_cid,
+            priv_bytes.len()
+        )]),
     );
     let create_md = ev(
         10,
         "01MD0000000000000000000010",
-        json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
-            "after_revision": "1", "after_content_id": priv_cid,
-            "after_value": {"name": "a.md", "size": priv_bytes.len()}}]),
+        json!([op_create_file(
+            &eid,
+            &root,
+            "a.md",
+            &priv_cid,
+            priv_bytes.len()
+        )]),
     );
     let move_md = ev(
         11,
         "01ST0000000000000000000011",
-        json!([{"entity_type": "entry", "entity_id": eid, "operation": "move",
-            "before_revision": "1", "after_revision": "2",
-            "before_value": {"name": "a.bin"}, "after_value": {"name": "a.md"}}]),
+        json!([op_move_file(&eid, &root, 1, 2, "a.bin", "a.md", &priv_cid)]),
     );
     let move_bin = ev(
         12,
         "01ST0000000000000000000012",
-        json!([{"entity_type": "entry", "entity_id": eid, "operation": "move",
-            "before_revision": "2", "after_revision": "3",
-            "before_value": {"name": "a.md"}, "after_value": {"name": "a.bin"}}]),
+        json!([op_move_file(&eid, &root, 2, 3, "a.md", "a.bin", &priv_cid)]),
     );
     let replace_open = ev(
         13,
         "01ST0000000000000000000013",
-        json!([{"entity_type": "entry", "entity_id": eid, "operation": "replace",
-            "before_revision": "3", "after_revision": "4",
-            "before_content_id": priv_cid, "after_content_id": open_cid,
-            "before_value": {"size": priv_bytes.len()},
-            "after_value": {"size": open_bin.len()}}]),
+        json!([op_replace_file(
+            &eid,
+            3,
+            4,
+            &priv_cid,
+            priv_bytes.len(),
+            &open_cid,
+            open_bin.len(),
+        )]),
     );
 
     let replica = Arc::new(QueueReplica {
@@ -2083,8 +2214,8 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     // to before `eid` existed (replay returns empty events). Must withhold the stale event.
     {
         let mut q = replica.pages.lock().expect("pages");
-        q.push_back(page_of(vec![create_md.clone()], "10")); // caller response (full limit=1)
-        q.push_back(page_of(vec![], "0")); // replay after restore to empty history
+        q.push_back(page_of(vec![create_md.clone()], "10"));
+        q.push_back(page_of(vec![], "0"));
     }
     let res1 = lesser
         .replica
@@ -2102,8 +2233,8 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     // earlier nonempty history [create_bin] only. Must withhold because move_md is absent from replay.
     {
         let mut q = replica.pages.lock().expect("pages");
-        q.push_back(page_of(vec![create_bin.clone(), move_md.clone()], "11")); // caller response
-        q.push_back(page_of(vec![create_bin.clone()], "10")); // replay after restore to seq 10
+        q.push_back(page_of(vec![create_bin.clone(), move_md.clone()], "11"));
+        q.push_back(page_of(vec![create_bin.clone()], "10"));
     }
     let res2 = lesser
         .replica
@@ -2123,7 +2254,6 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let empty_ops_12 = ev(12, "01ST0000000000000000000012", json!([]));
     {
         let mut q = replica.pages.lock().expect("pages");
-        // Caller's short page with stripped ops on events 11 & 12: rejected by validate_history_page
         q.push_back(page_of(
             vec![
                 create_bin.clone(),
@@ -2133,7 +2263,6 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
             ],
             "13",
         ));
-        // Refresh also returns stripped ops: must fail closed and NOT poison cache
         q.push_back(page_of(
             vec![
                 create_bin.clone(),
@@ -2160,7 +2289,7 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     // it replays cleanly from 0, sees move_md, and hides rev 1.
     {
         let mut q = replica.pages.lock().expect("pages");
-        q.push_back(page_of(vec![create_bin.clone()], "10")); // caller response (limit=1)
+        q.push_back(page_of(vec![create_bin.clone()], "10"));
         q.push_back(page_of(
             vec![
                 create_bin.clone(),
@@ -2169,7 +2298,7 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
                 replace_open.clone(),
             ],
             "13",
-        )); // live valid replay from 0
+        ));
     }
     let res4 = lesser
         .replica
@@ -2202,43 +2331,63 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let m_create = ev(
         20,
         "01MV0000000000000000000020",
-        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "create",
-            "after_revision": "1", "after_content_id": priv_move_cid,
-            "after_value": {"name": "m.bin", "size": priv_move_bytes.len()}}]),
+        json!([op_create_file(
+            &eid_move,
+            &root,
+            "m.bin",
+            &priv_move_cid,
+            priv_move_bytes.len()
+        )]),
     );
     let m_stripped_move = ev(
         21,
         "01MV0000000000000000000021",
         json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "move",
             "before_revision": "1", "after_revision": "2",
+            "before_content_id": priv_move_cid, "after_content_id": priv_move_cid,
             "before_value": {"parent_id": root}, "after_value": {"parent_id": root}}]),
     );
     let m_real_move_md = ev(
         21,
         "01MV0000000000000000000021",
-        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "move",
-            "before_revision": "1", "after_revision": "2",
-            "before_value": {"name": "m.bin"}, "after_value": {"name": "m.md"}}]),
+        json!([op_move_file(
+            &eid_move,
+            &root,
+            1,
+            2,
+            "m.bin",
+            "m.md",
+            &priv_move_cid
+        )]),
     );
     let m_real_move_bin = ev(
         22,
         "01MV0000000000000000000022",
-        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "move",
-            "before_revision": "2", "after_revision": "3",
-            "before_value": {"name": "m.md"}, "after_value": {"name": "m.bin"}}]),
+        json!([op_move_file(
+            &eid_move,
+            &root,
+            2,
+            3,
+            "m.md",
+            "m.bin",
+            &priv_move_cid
+        )]),
     );
     let m_replace = ev(
         23,
         "01MV0000000000000000000023",
-        json!([{"entity_type": "entry", "entity_id": eid_move, "operation": "replace",
-            "before_revision": "3", "after_revision": "4",
-            "before_content_id": priv_move_cid, "after_content_id": open_cid,
-            "before_value": {"size": priv_move_bytes.len()},
-            "after_value": {"size": open_bin.len()}}]),
+        json!([op_replace_file(
+            &eid_move,
+            3,
+            4,
+            &priv_move_cid,
+            priv_move_bytes.len(),
+            &open_cid,
+            open_bin.len(),
+        )]),
     );
     {
         let mut q = replica.pages.lock().expect("pages");
-        // Initial short page with stripped move name -> rejected -> refresh also has stripped move
         q.push_back(page_of(
             vec![m_create.clone(), m_stripped_move.clone(), m_replace.clone()],
             "23",
@@ -2259,7 +2408,6 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         res5[0]["events"].as_array().expect("events").is_empty(),
         "stripped move without name must fail closed: {res5:?}"
     );
-    // Subsequent valid query must NOT hit poisoned cache; replays cleanly and hides rev 1.
     {
         let mut q = replica.pages.lock().expect("pages");
         q.push_back(page_of(vec![m_create.clone()], "20"));
@@ -2298,14 +2446,18 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         .lock()
         .expect("here")
         .insert(priv_nocid.clone(), priv_nocid_bytes.to_vec());
-    let bad_create = ev(
-        30,
-        "01NC0000000000000000000030",
-        json!([{"entity_type": "entry", "entity_id": eid_nocid, "operation": "create",
-            "after_revision": "1",
-            "after_value": {"kind": "file", "name": "secret.md", "content_id": priv_nocid,
-                "size": priv_nocid_bytes.len()}}]),
+    let mut bad_create_op = op_create_file(
+        &eid_nocid,
+        &root,
+        "secret.md",
+        &priv_nocid,
+        priv_nocid_bytes.len(),
     );
+    bad_create_op
+        .as_object_mut()
+        .expect("obj")
+        .remove("after_content_id");
+    let bad_create = ev(30, "01NC0000000000000000000030", json!([bad_create_op]));
     {
         let mut q = replica.pages.lock().expect("pages");
         q.push_back(page_of(vec![bad_create.clone()], "30"));
@@ -2346,8 +2498,7 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         "events with missing or null ops must be dropped: {res7:?}"
     );
 
-    // Case 8 (P1): unexpected `after_value.content_id` on a `move` must be rejected and
-    // must never displace the active content in HistoryReplay.
+    // Case 8 (P1): unexpected `after_value.content_id` on a `move` must be rejected.
     let eid_movecid = id("movecid");
     let priv_mc_bytes = b"Secret move embedded cid #private\n";
     let priv_mc_cid = content_id(priv_mc_bytes);
@@ -2365,18 +2516,17 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let mc_create = ev(
         50,
         "01MC0000000000000000000050",
-        json!([{"entity_type": "entry", "entity_id": eid_movecid, "operation": "create",
-            "after_revision": "1", "after_content_id": priv_mc_cid,
-            "after_value": {"name": "x.bin", "size": priv_mc_bytes.len()}}]),
+        json!([op_create_file(
+            &eid_movecid,
+            &root,
+            "x.bin",
+            &priv_mc_cid,
+            priv_mc_bytes.len()
+        )]),
     );
-    let mc_bad_move = ev(
-        51,
-        "01MC0000000000000000000051",
-        json!([{"entity_type": "entry", "entity_id": eid_movecid, "operation": "move",
-            "before_revision": "1", "after_revision": "2",
-            "before_value": {"name": "x.bin"},
-            "after_value": {"name": "x.md", "content_id": open_cid}}]),
-    );
+    let mut mc_bad_move_op = op_move_file(&eid_movecid, &root, 1, 2, "x.bin", "x.md", &priv_mc_cid);
+    mc_bad_move_op["after_value"]["content_id"] = json!(open_cid);
+    let mc_bad_move = ev(51, "01MC0000000000000000000051", json!([mc_bad_move_op]));
     {
         let mut q = replica.pages.lock().expect("pages");
         q.push_back(page_of(vec![mc_create.clone(), mc_bad_move.clone()], "51"));
@@ -2394,9 +2544,8 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         "move with embedded content_id must be rejected and fail closed: {res8:?}"
     );
 
-    // Case 9 (P1): discontinuous revision chain (rev 1 -> rev 3..4, skipping rev 2) AND a move
-    // whose equal top-level content_ids disagree with the active content must both fail closed
-    // and never populate the cache.
+    // Case 9 (P1): discontinuous revision chain (rev 1 -> 3..4) AND move whose equal content_ids
+    // disagree with active content must both fail closed.
     let eid_gap = id("revgap");
     let priv_gap_bytes = b"Secret across skipped revision #private\n";
     let priv_gap_cid = content_id(priv_gap_bytes);
@@ -2414,18 +2563,26 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let gap_create = ev(
         60,
         "01GP0000000000000000000060",
-        json!([{"entity_type": "entry", "entity_id": eid_gap, "operation": "create",
-            "after_revision": "1", "after_content_id": priv_gap_cid,
-            "after_value": {"name": "g.bin", "size": priv_gap_bytes.len()}}]),
+        json!([op_create_file(
+            &eid_gap,
+            &root,
+            "g.bin",
+            &priv_gap_cid,
+            priv_gap_bytes.len()
+        )]),
     );
     let gap_replace = ev(
         63,
         "01GP0000000000000000000063",
-        json!([{"entity_type": "entry", "entity_id": eid_gap, "operation": "replace",
-            "before_revision": "3", "after_revision": "4",
-            "before_content_id": priv_gap_cid, "after_content_id": open_cid,
-            "before_value": {"size": priv_gap_bytes.len()},
-            "after_value": {"size": open_bin.len()}}]),
+        json!([op_replace_file(
+            &eid_gap,
+            3,
+            4,
+            &priv_gap_cid,
+            priv_gap_bytes.len(),
+            &open_cid,
+            open_bin.len(),
+        )]),
     );
     {
         let mut q = replica.pages.lock().expect("pages");
@@ -2445,10 +2602,9 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let bad_cid_move = ev(
         61,
         "01GP0000000000000000000061",
-        json!([{"entity_type": "entry", "entity_id": eid_gap, "operation": "move",
-            "before_revision": "1", "after_revision": "2",
-            "before_content_id": open_cid, "after_content_id": open_cid,
-            "before_value": {"name": "g.bin"}, "after_value": {"name": "g.md"}}]),
+        json!([op_move_file(
+            &eid_gap, &root, 1, 2, "g.bin", "g.md", &open_cid
+        )]),
     );
     {
         let mut q = replica.pages.lock().expect("pages");
@@ -2469,8 +2625,7 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         "move whose equal content_ids disagree with active content must fail closed: {res9b:?}"
     );
 
-    // Case 10 (P1): `replace` with an unexpected `after_value.name` must be rejected so it
-    // cannot downgrade a Markdown entry to binary and expose private replacement bytes.
+    // Case 10 (P1): `replace` with an unexpected `after_value.name` must be rejected.
     let eid_repname = id("repname");
     let open_md_bytes = b"Open initial note.\n";
     let open_md_cid = content_id(open_md_bytes);
@@ -2489,19 +2644,25 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
     let rn_create = ev(
         70,
         "01RN0000000000000000000070",
-        json!([{"entity_type": "entry", "entity_id": eid_repname, "operation": "create",
-            "after_revision": "1", "after_content_id": open_md_cid,
-            "after_value": {"name": "note.md", "size": open_md_bytes.len()}}]),
+        json!([op_create_file(
+            &eid_repname,
+            &root,
+            "note.md",
+            &open_md_cid,
+            open_md_bytes.len()
+        )]),
     );
-    let rn_bad_replace = ev(
-        71,
-        "01RN0000000000000000000071",
-        json!([{"entity_type": "entry", "entity_id": eid_repname, "operation": "replace",
-            "before_revision": "1", "after_revision": "2",
-            "before_content_id": open_md_cid, "after_content_id": priv_rep_cid,
-            "before_value": {"size": open_md_bytes.len()},
-            "after_value": {"name": "note.bin", "size": priv_rep_bytes.len()}}]),
+    let mut rn_bad_replace_op = op_replace_file(
+        &eid_repname,
+        1,
+        2,
+        &open_md_cid,
+        open_md_bytes.len(),
+        &priv_rep_cid,
+        priv_rep_bytes.len(),
     );
+    rn_bad_replace_op["after_value"]["name"] = json!("note.bin");
+    let rn_bad_replace = ev(71, "01RN0000000000000000000071", json!([rn_bad_replace_op]));
     {
         let mut q = replica.pages.lock().expect("pages");
         q.push_back(page_of(
@@ -2527,8 +2688,8 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         "replace carrying unexpected after_value.name must not downgrade role or expose private content"
     );
 
-    // Case 11 (P1): a file-shaped creation disguised as `entity_type: "review"` must be
-    // dropped by both validation and `filter_files_history`.
+    // Case 11 (P1): file-shaped creation disguised as review, malformed review digest,
+    // object-valued ordinal, AND valid 3-field legacy + 6-field current review ops.
     let fake_review = ev(
         80,
         "01RV0000000000000000000080",
@@ -2536,9 +2697,48 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
             "after_revision": "1", "after_content_id": priv_rep_cid,
             "after_value": {"kind": "file", "name": "secret.md", "content_id": priv_rep_cid}}]),
     );
+    let legacy_ack = ev(
+        81,
+        "01RV0000000000000000000081",
+        json!([{"id": "01RV0000000000000000000081/0", "domain": DOMAIN,
+            "event_id": "01RV0000000000000000000081", "ordinal": 0, "page_key": "mine/2025-11",
+            "entity_type": "review", "entity_id": "01K0000000000000000000S073",
+            "operation": "create", "before_revision": null, "after_revision": "1",
+            "before_value": null, "before_content_id": null, "after_content_id": null,
+            "after_value": {"target_event_id": "01K0000000000000000000S031",
+                "kind": "acknowledgement", "reviewer_actor": "person:reviewer"}}]),
+    );
+    let full_review = ev(
+        82,
+        "01RV0000000000000000000082",
+        json!([{"id": "01RV0000000000000000000082/0", "domain": DOMAIN,
+            "event_id": "01RV0000000000000000000082", "ordinal": 0, "page_key": "mine/2025-11",
+            "entity_type": "review", "entity_id": "01K0000000000000000000S074",
+            "operation": "create", "before_revision": null, "after_revision": "1",
+            "before_value": null, "before_content_id": null, "after_content_id": null,
+            "after_value": {"id": "01K0000000000000000000S074",
+                "target_event_id": "01K0000000000000000000S031",
+                "target_delta_digest": "2".repeat(64),
+                "kind": "reversal", "reviewer_actor": "person:reviewer", "revision": "1"}}]),
+    );
+    let mut bad_digest_review = full_review.clone();
+    bad_digest_review["event"]["seq"] = json!("83");
+    bad_digest_review["ops"][0]["after_value"]["target_delta_digest"] = json!(priv_rep_cid);
+    let mut bad_ordinal_review = full_review.clone();
+    bad_ordinal_review["event"]["seq"] = json!("84");
+    bad_ordinal_review["ops"][0]["ordinal"] = json!({"content_id": priv_rep_cid});
     {
         let mut q = replica.pages.lock().expect("pages");
-        q.push_back(page_of(vec![fake_review], "80"));
+        q.push_back(page_of(
+            vec![
+                fake_review,
+                legacy_ack,
+                full_review,
+                bad_digest_review,
+                bad_ordinal_review,
+            ],
+            "84",
+        ));
     }
     let res11 = lesser
         .replica
@@ -2547,8 +2747,104 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
             json!({"version": 1, "after": "0", "limit": 50}),
         )
         .expect("res11");
-    assert!(
-        res11[0]["events"].as_array().expect("events").is_empty(),
-        "file-shaped creation labelled review must be dropped: {res11:?}"
+    let rev_seqs: Vec<&str> = res11[0]["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .filter_map(|e| e["event"]["seq"].as_str())
+        .collect();
+    assert_eq!(
+        rev_seqs,
+        vec!["81", "82"],
+        "only valid 3-field legacy and 6-field current review ops may survive: {res11:?}"
     );
+
+    // Case 12: malformed directory extra field, null content_ids on file move, missing name_fold,
+    // object media_type, restore of live file, and two explicit moves in one event must all fail closed.
+    let bad_dir = ev(
+        90,
+        "01DR0000000000000000000090",
+        json!([{"entity_type": "entry", "entity_id": root, "operation": "create",
+            "before_revision": null, "after_revision": "1",
+            "before_value": null, "before_content_id": null, "after_content_id": null,
+            "after_value": {"kind": "dir", "drive_key": "mine/notes", "parent_id": root,
+                "name": "notes", "name_fold": "notes", "content_id": null, "size": null,
+                "media_type": null, "mtime_ms": null, "mode": "normal", "lifecycle": "live",
+                "extra": {"name": "unread.md", "content_id": priv_rep_cid}}}]),
+    );
+    {
+        let mut q = replica.pages.lock().expect("pages");
+        q.push_back(page_of(vec![bad_dir], "90"));
+    }
+    let res_dir = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": root}}),
+        )
+        .expect("res_dir");
+    assert!(
+        res_dir[0]["events"].as_array().expect("events").is_empty(),
+        "directory op with unexpected extra field must be dropped: {res_dir:?}"
+    );
+
+    let eid_bad = id("badm10");
+    let bad_create_base = ev(
+        100,
+        "01BM0000000000000000000100",
+        json!([op_create_file(
+            &eid_bad,
+            &root,
+            "o.bin",
+            &open_cid,
+            open_bin.len()
+        )]),
+    );
+    let mut null_cids_op = op_move_file(&eid_bad, &root, 1, 2, "o.bin", "n.bin", &open_cid);
+    null_cids_op["before_content_id"] = Value::Null;
+    null_cids_op["after_content_id"] = Value::Null;
+    let mut no_fold_op = op_move_file(&eid_bad, &root, 1, 2, "o.bin", "n.bin", &open_cid);
+    no_fold_op["after_value"]
+        .as_object_mut()
+        .expect("obj")
+        .remove("name_fold");
+    let mut obj_media_op = op_move_file(&eid_bad, &root, 1, 2, "o.bin", "n.bin", &open_cid);
+    obj_media_op["after_value"]["media_type"] = json!({"content_id": priv_rep_cid});
+    let restore_live_op = json!({
+        "entity_type": "entry", "entity_id": eid_bad, "operation": "restore",
+        "before_revision": "1", "after_revision": "2",
+        "before_value": {"lifecycle": "deleted"}, "after_value": {"lifecycle": "live"},
+        "before_content_id": open_cid, "after_content_id": open_cid,
+    });
+    let two_moves_ops = json!([
+        op_move_file(&eid_bad, &root, 1, 2, "o.bin", "n.bin", &open_cid),
+        op_move_file(&eid_bad, &root, 1, 2, "n.bin", "o.bin", &open_cid),
+    ]);
+
+    for (label, bad_ops) in [
+        ("null cids on file move", json!([null_cids_op])),
+        ("missing name_fold", json!([no_fold_op])),
+        ("object media_type", json!([obj_media_op])),
+        ("restore of live", json!([restore_live_op])),
+        ("two explicit moves", two_moves_ops),
+    ] {
+        let bad_ev = ev(101, "01BM0000000000000000000101", bad_ops);
+        let page = page_of(vec![bad_create_base.clone(), bad_ev], "101");
+        {
+            let mut q = replica.pages.lock().expect("pages");
+            q.push_back(page.clone());
+            q.push_back(page);
+        }
+        let res = lesser
+            .replica
+            .remote_query(
+                "files.history",
+                json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid_bad}}),
+            )
+            .expect(label);
+        assert!(
+            res[0]["events"].as_array().expect("events").is_empty(),
+            "{label} must fail closed: {res:?}"
+        );
+    }
 }

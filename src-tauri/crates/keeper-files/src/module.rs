@@ -3744,4 +3744,145 @@ mod tests {
         assert_eq!(events[0]["event"]["change_set_id"].as_str(), Some(cs_id));
         assert!(!cs_page.to_string().contains(&priv_cid));
     }
+
+    #[test]
+    fn cross_drive_carried_move_histories_remain_visible_through_private_door() {
+        use keeper_files_api::rules::{evaluate, history, Manifest, Server};
+        use keeper_ports::Source;
+        use keeper_private::{At, Door, Texts};
+        use keeper_testkit::tables::Tables;
+        use sha2::{Digest as _, Sha256};
+
+        struct EmptyTexts;
+        impl Texts for EmptyTexts {
+            fn here(&self, _: At<'_>, _: &str, _: u64) -> Option<Vec<u8>> {
+                None
+            }
+            fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let ulid_of = |tag: &str| {
+            let tag = tag.to_ascii_uppercase().replace(['I', 'L', 'O', 'U'], "0");
+            format!("01J{}{tag}", "0".repeat(23 - tag.len()))
+        };
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let old = cid(b"old");
+        let new = cid(b"new");
+        let domain = "mine";
+        let actor: keeper_files_api::caller::Caller = serde_json::from_value(json!({
+            "kind": "person",
+            "role": "owner",
+            "actor_id": "person:ana"
+        }))
+        .expect("actor");
+
+        for scenario in [
+            "create-carry",
+            "carry",
+            "carry-rename",
+            "carry-back",
+            "replace",
+            "rename",
+            "carry-replace",
+            "replace-carry",
+        ] {
+            let mut m = Manifest {
+                domain: domain.to_owned(),
+                ..Default::default()
+            };
+            m.objects.extend([old.clone(), new.clone()]);
+            let run = |m: &mut Manifest, n: &str, ops: Value| {
+                let srv: Server = serde_json::from_value(json!({
+                    "event_id": ulid_of(&format!("ev{n}")),
+                    "recorded_at_ms": 1_795_478_400_000_i64,
+                    "client_id": "device"
+                }))
+                .expect("server");
+                evaluate(
+                    m,
+                    &actor,
+                    "files.change",
+                    &json!({
+                        "version": 1,
+                        "request_id": ulid_of(&format!("req{n}")),
+                        "payload": {"operations": ops}
+                    }),
+                    &srv,
+                )
+                .expect("evaluate");
+            };
+
+            let create = json!({
+                "op": "create", "kind": "file", "id": ulid_of("child"),
+                "parent_id": ulid_of("sub"), "name": "old.bin", "content_id": old, "size": 3
+            });
+            let carry = json!({
+                "op": "move", "id": ulid_of("sub"), "parent_id": ulid_of("dest"),
+                "name": "sub", "expected_revision": "1"
+            });
+            let replace = json!({
+                "op": "replace", "id": ulid_of("child"), "expected_revision": "1",
+                "content_id": new, "size": 3
+            });
+            let rename = json!({
+                "op": "move", "id": ulid_of("child"), "parent_id": ulid_of("sub"),
+                "name": "new.bin", "expected_revision": "1"
+            });
+            let mut first = json!([
+                {"op": "create", "kind": "dir", "id": ulid_of("root"), "name": "notes"},
+                {"op": "create", "kind": "dir", "id": ulid_of("dest"), "name": "dest"},
+                {"op": "create", "kind": "dir", "id": ulid_of("sub"), "parent_id": ulid_of("root"), "name": "sub"}
+            ]);
+            if scenario != "create-carry" {
+                first.as_array_mut().expect("arr").push(create.clone());
+            }
+            run(&mut m, "1", first);
+            let ops = match scenario {
+                "create-carry" => json!([create, carry]),
+                "carry-replace" => json!([carry, replace]),
+                "replace-carry" => json!([replace, carry]),
+                "carry" => json!([carry]),
+                "rename" => json!([rename]),
+                "replace" => json!([replace]),
+                "carry-rename" => json!([carry, rename]),
+                "carry-back" => json!([
+                    carry,
+                    {"op": "move", "id": ulid_of("child"), "parent_id": ulid_of("root"),
+                        "name": "new.bin", "expected_revision": "1"}
+                ]),
+                _ => unreachable!(),
+            };
+            run(&mut m, "2", ops);
+
+            let params = json!({
+                "version": 1,
+                "after": "0",
+                "limit": 50,
+                "filter": {"entity_id": ulid_of("child")}
+            });
+            let page =
+                serde_json::to_value(history(&m, &actor, &params).expect("history")).expect("json");
+            let tables = Arc::new(Tables::new());
+            *tables.remote.lock().expect("remote") =
+                vec![page.as_object().expect("page object").clone()];
+            let door = Door::new(None, Arc::new(EmptyTexts));
+            let source = Source {
+                database: domain.to_owned(),
+                replica: tables,
+                actor: "ana".to_owned(),
+                client: "device".to_owned(),
+            };
+            let lesser = door.source("https://hq.example", &source);
+            let shown = lesser
+                .replica
+                .remote_query("files.history", params)
+                .expect("filtered history");
+            assert_eq!(
+                shown[0]["events"], page["events"],
+                "valid cross-drive scenario `{scenario}` must remain visible"
+            );
+        }
+    }
 }

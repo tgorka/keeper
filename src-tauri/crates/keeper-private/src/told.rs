@@ -452,22 +452,43 @@ pub(crate) fn canonical_seq(raw: &str) -> Option<u128> {
     raw.parse::<u128>().ok()
 }
 
-/// Whether `map` is a carried cross-drive descendant `move` value pair:
+/// Whether `s` is a 64-character lowercase hexadecimal digest.
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `bv` and `av` form a carried cross-drive descendant `move` value pair:
 /// `before_value = {"drive_key": d1}`, `after_value = {"drive_key": d2}`
-/// with distinct non-empty `drive_key` strings (decision 15).
+/// with non-empty `drive_key` strings (decision 15). Note that `d1 == d2` can
+/// legitimately occur when the same event also explicitly moves the entry back
+/// onto its starting drive (`commit.rs:455-456`).
 pub(crate) fn is_carried_move_values(bv: &Map<String, Value>, av: &Map<String, Value>) -> bool {
     bv.len() == 1
         && av.len() == 1
         && bv
             .get("drive_key")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .zip(
-                av.get("drive_key")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty()),
-            )
-            .is_some_and(|(before_dk, after_dk)| before_dk != after_dk)
+            .is_some_and(|s| !s.is_empty())
+        && av
+            .get("drive_key")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+}
+
+fn carried_drive_keys_differ(bv: &Map<String, Value>, av: &Map<String, Value>) -> bool {
+    bv.get("drive_key")
+        .and_then(Value::as_str)
+        .zip(av.get("drive_key").and_then(Value::as_str))
+        .is_some_and(|(b, a)| b != a)
+}
+
+fn is_carried_move_op(op: &Map<String, Value>) -> bool {
+    op.get("operation").and_then(Value::as_str) == Some("move")
+        && op
+            .get("before_value")
+            .and_then(Value::as_object)
+            .zip(op.get("after_value").and_then(Value::as_object))
+            .is_some_and(|(bv, av)| is_carried_move_values(bv, av))
 }
 
 /// Closed top-level key set of `keeper-files-api::rows::Op`.
@@ -488,10 +509,56 @@ pub(crate) const OP_KEYS: [&str; 14] = [
     "after_content_id",
 ];
 
-/// Whether `map` matches the closed `review` operation schema produced by
-/// `keeper-files-api::rules::review_common::review_op_and_row`.
+/// Validates common top-level metadata fields of `keeper-files-api::rows::Op`.
+fn valid_op_envelope(map: &Map<String, Value>) -> bool {
+    if !map.keys().all(|k| OP_KEYS.contains(&k.as_str())) {
+        return false;
+    }
+    for key in ["id", "domain", "event_id", "page_key"] {
+        if let Some(val) = map.get(key) {
+            if val.as_str().is_none_or(str::is_empty) {
+                return false;
+            }
+        }
+    }
+    if let Some(ord) = map.get("ordinal") {
+        if ord.as_u64().is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates field value types inside an entry's `before_value` / `after_value`
+/// against `keeper-files-api::rows::Entry` and decision 15.
+fn valid_entry_value_types(obj: &Map<String, Value>) -> bool {
+    for (key, val) in obj {
+        let ok = match key.as_str() {
+            "kind" => matches!(val.as_str(), Some("file" | "dir")),
+            "drive_key" | "parent_id" | "name" | "name_fold" => {
+                val.as_str().is_some_and(|s| !s.is_empty())
+            }
+            "content_id" | "media_type" => {
+                val.is_null() || val.as_str().is_some_and(|s| !s.is_empty())
+            }
+            "size" => val.is_null() || val.as_u64().is_some(),
+            "mtime_ms" => val.is_null() || val.as_i64().is_some(),
+            "mode" => matches!(val.as_str(), Some("normal" | "executable")),
+            "lifecycle" => matches!(val.as_str(), Some("live" | "deleted")),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `map` matches the closed `review` operation schema:
+/// - current 6-field `review_image` (`review_common.rs:14-31`), or
+/// - legacy 3-field acknowledgement vector (`files.vectors.json:855-864`).
 pub(crate) fn is_valid_review_op(map: &Map<String, Value>) -> bool {
-    if !map.keys().all(|k| OP_KEYS.contains(&k.as_str()))
+    if !valid_op_envelope(map)
         || map.get("entity_type").and_then(Value::as_str) != Some("review")
         || map.get("operation").and_then(Value::as_str) != Some("create")
         || map.get("after_revision").and_then(Value::as_str) != Some("1")
@@ -512,16 +579,10 @@ pub(crate) fn is_valid_review_op(map: &Map<String, Value>) -> bool {
     let Some(av) = map.get("after_value").and_then(Value::as_object) else {
         return false;
     };
-    av.len() == 6
-        && av.get("id").and_then(Value::as_str) == Some(entity_id)
-        && av
-            .get("target_event_id")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-        && av
-            .get("target_delta_digest")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
+    let base_ok = av
+        .get("target_event_id")
+        .and_then(Value::as_str)
+        .is_some_and(is_ulid)
         && matches!(
             av.get("kind").and_then(Value::as_str),
             Some("acknowledgement" | "reversal")
@@ -529,21 +590,273 @@ pub(crate) fn is_valid_review_op(map: &Map<String, Value>) -> bool {
         && av
             .get("reviewer_actor")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-        && av.get("revision").and_then(Value::as_str) == Some("1")
+            .is_some_and(|s| !s.is_empty());
+    if !base_ok {
+        return false;
+    }
+    match av.len() {
+        // Legacy 3-field acknowledgement vector (`files.vectors.json:855-864`).
+        3 => true,
+        // Current 6-field `review_image` (`review_common.rs:14-31`).
+        6 => {
+            av.get("id").and_then(Value::as_str) == Some(entity_id)
+                && av.get("revision").and_then(Value::as_str) == Some("1")
+                && av
+                    .get("target_delta_digest")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_hex64)
+        }
+        _ => false,
+    }
+}
+
+/// Validates one `files.history` operation payload against the closed contract
+/// schemas (decision 15 & `review_common`) so malformed, unexpected, or
+/// stripped fields never enter a cached replay or slip through response
+/// filtering (including for directory entries).
+pub(crate) fn validate_history_op<'a>(
+    op: &'a Value,
+    expected_entity: Option<&str>,
+) -> Option<&'a Map<String, Value>> {
+    const CREATE_KEYS: [&str; 11] = [
+        "kind",
+        "drive_key",
+        "parent_id",
+        "name",
+        "name_fold",
+        "content_id",
+        "size",
+        "media_type",
+        "mtime_ms",
+        "mode",
+        "lifecycle",
+    ];
+    const REPLACE_KEYS: [&str; 4] = ["content_id", "size", "mtime_ms", "mode"];
+    const MOVE_KEYS: [&str; 5] = ["parent_id", "name", "name_fold", "media_type", "drive_key"];
+    const LIFECYCLE_KEYS: [&str; 1] = ["lifecycle"];
+
+    let map = op.as_object()?;
+    if !valid_op_envelope(map) {
+        return None;
+    }
+    let entity_type = map.get("entity_type")?.as_str()?;
+    let entity_id = map.get("entity_id")?.as_str()?;
+    if entity_id.is_empty() {
+        return None;
+    }
+    if let Some(expected) = expected_entity {
+        if entity_id != expected {
+            return None;
+        }
+    }
+    if entity_type == "review" {
+        return is_valid_review_op(map).then_some(map);
+    }
+    if entity_type != "entry" {
+        return None;
+    }
+    let operation = map.get("operation")?.as_str()?;
+    if !matches!(
+        operation,
+        "create" | "replace" | "move" | "delete" | "restore"
+    ) {
+        return None;
+    }
+    for rev_key in ["before_revision", "after_revision"] {
+        if let Some(val) = map.get(rev_key) {
+            if !val.is_null() {
+                let raw = val.as_str()?;
+                if canonical_seq(raw).is_none_or(|n| n == 0) {
+                    return None;
+                }
+            }
+        }
+    }
+    for cid_key in ["before_content_id", "after_content_id"] {
+        if let Some(val) = map.get(cid_key) {
+            if !val.is_null() && val.as_str().is_none_or(str::is_empty) {
+                return None;
+            }
+        }
+    }
+    for val_key in ["before_value", "after_value"] {
+        if let Some(val) = map.get(val_key) {
+            if !val.is_null() {
+                let obj = val.as_object()?;
+                if !valid_entry_value_types(obj) {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let rev_num = |key: &str| {
+        map.get(key)
+            .and_then(Value::as_str)
+            .and_then(canonical_seq)
+            .filter(|n| *n >= 1)
+    };
+    let keys_within = |obj: &Map<String, Value>, allowed: &[&str]| {
+        obj.keys().all(|k| allowed.contains(&k.as_str()))
+    };
+
+    match operation {
+        "create" => {
+            if map.get("before_revision").is_some_and(|v| !v.is_null())
+                || map.get("before_content_id").is_some_and(|v| !v.is_null())
+                || map.get("before_value").is_some_and(|v| !v.is_null())
+                || rev_num("after_revision") != Some(1)
+            {
+                return None;
+            }
+            let av = map.get("after_value").and_then(Value::as_object)?;
+            if !keys_within(av, &CREATE_KEYS) {
+                return None;
+            }
+            for req in ["drive_key", "parent_id", "name", "name_fold", "mode"] {
+                av.get(req).and_then(Value::as_str)?;
+            }
+            if av.get("lifecycle").and_then(Value::as_str) != Some("live") {
+                return None;
+            }
+            match av.get("kind").and_then(Value::as_str)? {
+                "dir" => {
+                    if map.get("after_content_id").is_some_and(|v| !v.is_null())
+                        || av.get("content_id").is_some_and(|v| !v.is_null())
+                        || av.get("size").is_some_and(|v| !v.is_null())
+                        || av.get("media_type").is_some_and(|v| !v.is_null())
+                        || av.get("mtime_ms").is_some_and(|v| !v.is_null())
+                    {
+                        return None;
+                    }
+                }
+                "file" => {
+                    let cid = map
+                        .get("after_content_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())?;
+                    if av.get("content_id").and_then(Value::as_str) != Some(cid)
+                        || av.get("size").and_then(Value::as_u64).is_none()
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        "replace" => {
+            let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
+            if arev != brev.saturating_add(1) {
+                return None;
+            }
+            let before_cid = map
+                .get("before_content_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let after_cid = map
+                .get("after_content_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            let bv = map.get("before_value").and_then(Value::as_object)?;
+            let av = map.get("after_value").and_then(Value::as_object)?;
+            if !keys_within(bv, &REPLACE_KEYS) || !keys_within(av, &REPLACE_KEYS) {
+                return None;
+            }
+            if bv.get("content_id").and_then(Value::as_str) != Some(before_cid)
+                || av.get("content_id").and_then(Value::as_str) != Some(after_cid)
+                || bv.get("size").and_then(Value::as_u64).is_none()
+                || av.get("size").and_then(Value::as_u64).is_none()
+                || !bv.contains_key("mtime_ms")
+                || !av.contains_key("mtime_ms")
+            {
+                return None;
+            }
+        }
+        "move" => {
+            let bv = map.get("before_value").and_then(Value::as_object)?;
+            let av = map.get("after_value").and_then(Value::as_object)?;
+            if !keys_within(bv, &MOVE_KEYS) || !keys_within(av, &MOVE_KEYS) {
+                return None;
+            }
+            let carried = is_carried_move_values(bv, av);
+            if carried {
+                if map.get("before_revision").is_none_or(Value::is_null) {
+                    if rev_num("after_revision") != Some(1) {
+                        return None;
+                    }
+                } else {
+                    let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
+                    if arev != brev.saturating_add(1) {
+                        return None;
+                    }
+                }
+                let has_before_cid = map
+                    .get("before_content_id")
+                    .and_then(Value::as_str)
+                    .is_some();
+                let has_after_cid = map
+                    .get("after_content_id")
+                    .and_then(Value::as_str)
+                    .is_some();
+                if has_before_cid != has_after_cid {
+                    return None;
+                }
+            } else {
+                let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
+                if arev != brev.saturating_add(1) {
+                    return None;
+                }
+                for req in ["parent_id", "name", "name_fold"] {
+                    bv.get(req).and_then(Value::as_str)?;
+                    av.get(req).and_then(Value::as_str)?;
+                }
+                if map.get("before_content_id").and_then(Value::as_str)
+                    != map.get("after_content_id").and_then(Value::as_str)
+                {
+                    return None;
+                }
+            }
+        }
+        "delete" | "restore" => {
+            let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
+            if arev != brev.saturating_add(1) {
+                return None;
+            }
+            let (want_before, want_after) = if operation == "delete" {
+                ("live", "deleted")
+            } else {
+                ("deleted", "live")
+            };
+            let bv = map.get("before_value").and_then(Value::as_object)?;
+            let av = map.get("after_value").and_then(Value::as_object)?;
+            if !keys_within(bv, &LIFECYCLE_KEYS)
+                || !keys_within(av, &LIFECYCLE_KEYS)
+                || bv.get("lifecycle").and_then(Value::as_str) != Some(want_before)
+                || av.get("lifecycle").and_then(Value::as_str) != Some(want_after)
+                || map.get("before_content_id").and_then(Value::as_str)
+                    != map.get("after_content_id").and_then(Value::as_str)
+            {
+                return None;
+            }
+        }
+        _ => return None,
+    }
+    Some(map)
 }
 
 /// Chronological replayer that builds an [`EntryHistory`] from `files.history`
 /// ops without tainting unrelated revisions of the same entry, enforces
-/// continuous revision/name/content transitions, and records the exact
-/// `(seq, event_id) -> ops_digest` map so caller responses from a pre-restore
-/// or divergent timeline cannot be filtered against a rebuilt replay that omits
-/// them.
+/// continuous revision/name/content/lifecycle transitions (including same-event
+/// carried cross-drive moves combined with `create`/`replace`/`move`), and
+/// records the exact `(seq, event_id) -> ops_digest` map so caller responses
+/// from a pre-restore or divergent timeline cannot be filtered against a
+/// rebuilt replay that omits them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryReplay {
     current_revision: Option<u128>,
     current_name: Option<String>,
     current_content: Option<String>,
+    current_deleted: bool,
     event_digests: HashMap<(u128, String), [u8; 32]>,
     history: EntryHistory,
 }
@@ -564,7 +877,11 @@ impl HistoryReplay {
         }
     }
 
-    fn apply_op(&mut self, op: &Map<String, Value>, event_start_rev: Option<u128>) -> Option<u128> {
+    fn apply_explicit_op(
+        &mut self,
+        op: &Map<String, Value>,
+        event_start_rev: Option<u128>,
+    ) -> Option<u128> {
         if self.history.incomplete {
             return None;
         }
@@ -639,6 +956,7 @@ impl HistoryReplay {
                     self.current_content = Some(cid.to_owned());
                 }
                 self.current_name = Some(name.to_owned());
+                self.current_deleted = false;
                 Some(1)
             }
             "replace" => {
@@ -650,6 +968,10 @@ impl HistoryReplay {
                     self.mark_incomplete();
                     return None;
                 };
+                if self.current_deleted {
+                    self.mark_incomplete();
+                    return None;
+                }
                 let (Some(brev), Some(arev)) =
                     (rev_of("before_revision"), rev_of("after_revision"))
                 else {
@@ -707,6 +1029,30 @@ impl HistoryReplay {
                 Some(arev)
             }
             "move" => {
+                let Some(prev_rev) = event_start_rev else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                if self.current_deleted {
+                    self.mark_incomplete();
+                    return None;
+                }
+                let (Some(brev), Some(arev)) =
+                    (rev_of("before_revision"), rev_of("after_revision"))
+                else {
+                    self.mark_incomplete();
+                    return None;
+                };
+                if brev != prev_rev || arev != expected_after {
+                    self.mark_incomplete();
+                    return None;
+                }
+                if of("before_content_id") != self.current_content.as_deref()
+                    || of("after_content_id") != self.current_content.as_deref()
+                {
+                    self.mark_incomplete();
+                    return None;
+                }
                 let (Some(bv), Some(av)) = (
                     op.get("before_value").and_then(Value::as_object),
                     op.get("after_value").and_then(Value::as_object),
@@ -714,73 +1060,27 @@ impl HistoryReplay {
                     self.mark_incomplete();
                     return None;
                 };
-                let carried = is_carried_move_values(bv, av);
-                let arev = match (event_start_rev, carried) {
-                    (None, true) if self.current_name.is_some() => {
-                        if op.get("before_revision").is_some_and(|v| !v.is_null())
-                            || rev_of("after_revision") != Some(1)
-                        {
-                            self.mark_incomplete();
-                            return None;
-                        }
-                        1_u128
-                    }
-                    (Some(prev_rev), _) => {
-                        let (Some(brev), Some(arev)) =
-                            (rev_of("before_revision"), rev_of("after_revision"))
-                        else {
-                            self.mark_incomplete();
-                            return None;
-                        };
-                        if brev != prev_rev || arev != expected_after {
-                            self.mark_incomplete();
-                            return None;
-                        }
-                        arev
-                    }
-                    _ => {
-                        self.mark_incomplete();
-                        return None;
-                    }
+                let (Some(bname), Some(aname)) = (
+                    bv.get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                    av.get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                ) else {
+                    self.mark_incomplete();
+                    return None;
                 };
-                let before_cid = of("before_content_id");
-                let after_cid = of("after_content_id");
-                if before_cid != after_cid {
+                if self.current_name.as_deref() != Some(bname) {
                     self.mark_incomplete();
                     return None;
                 }
-                if let Some(cid) = before_cid {
-                    if self.current_content.as_deref() != Some(cid) {
-                        self.mark_incomplete();
-                        return None;
-                    }
-                }
-                if !carried {
-                    let (Some(bname), Some(aname)) = (
-                        bv.get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty()),
-                        av.get("name")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty()),
-                    ) else {
-                        self.mark_incomplete();
-                        return None;
-                    };
-                    if self.current_name.as_deref() != Some(bname) {
-                        self.mark_incomplete();
-                        return None;
-                    }
-                    self.current_name = Some(aname.to_owned());
-                }
-                if let (Some(cid), Some(active_name)) = (
-                    self.current_content.as_deref(),
-                    self.current_name.as_deref(),
-                ) {
+                self.current_name = Some(aname.to_owned());
+                if let Some(cid) = self.current_content.as_deref() {
                     Self::record_content(
                         &mut self.history.content_roles,
                         cid,
-                        Roles::of_name(active_name),
+                        Roles::of_name(aname),
                         None,
                     );
                     self.history
@@ -794,6 +1094,11 @@ impl HistoryReplay {
                     self.mark_incomplete();
                     return None;
                 };
+                let is_delete = operation == "delete";
+                if is_delete == self.current_deleted {
+                    self.mark_incomplete();
+                    return None;
+                }
                 let (Some(brev), Some(arev)) =
                     (rev_of("before_revision"), rev_of("after_revision"))
                 else {
@@ -804,23 +1109,18 @@ impl HistoryReplay {
                     self.mark_incomplete();
                     return None;
                 }
-                let before_cid = of("before_content_id");
-                let after_cid = of("after_content_id");
-                if before_cid != after_cid {
+                if of("before_content_id") != self.current_content.as_deref()
+                    || of("after_content_id") != self.current_content.as_deref()
+                {
                     self.mark_incomplete();
                     return None;
-                }
-                if let Some(cid) = before_cid {
-                    if self.current_content.as_deref() != Some(cid) {
-                        self.mark_incomplete();
-                        return None;
-                    }
                 }
                 if let Some(cid) = self.current_content.as_deref() {
                     self.history
                         .rev_content
                         .insert(arev.to_string(), cid.to_owned());
                 }
+                self.current_deleted = is_delete;
                 Some(arev)
             }
             _ => {
@@ -831,18 +1131,114 @@ impl HistoryReplay {
     }
 
     pub(crate) fn record_event(&mut self, anchor: (u128, String), ops: &[&Map<String, Value>]) {
+        if self.history.incomplete || ops.is_empty() {
+            self.mark_incomplete();
+            return;
+        }
+        let mut explicit_ops: Vec<&Map<String, Value>> = Vec::new();
+        let mut carried_ops: Vec<&Map<String, Value>> = Vec::new();
+        for &op in ops {
+            if is_carried_move_op(op) {
+                carried_ops.push(op);
+            } else {
+                explicit_ops.push(op);
+            }
+        }
+        // At most one explicit operation per entry per event (`parse.rs:279`).
+        if explicit_ops.len() > 1 {
+            self.mark_incomplete();
+            return;
+        }
+
         let event_start_rev = self.current_revision;
-        let mut next_rev = None;
-        for op in ops {
-            if let Some(arev) = self.apply_op(op, event_start_rev) {
-                next_rev = Some(arev);
+        let event_before_content = self.current_content.clone();
+        let explicit_op_kind = explicit_ops
+            .first()
+            .and_then(|op| op.get("operation"))
+            .and_then(Value::as_str);
+
+        let next_rev = if let Some(&exp) = explicit_ops.first() {
+            let Some(arev) = self.apply_explicit_op(exp, event_start_rev) else {
+                self.mark_incomplete();
+                return;
+            };
+            arev
+        } else {
+            let Some(prev_rev) = event_start_rev else {
+                self.mark_incomplete();
+                return;
+            };
+            prev_rev.saturating_add(1)
+        };
+
+        // Validate every carried cross-drive descendant op against the event's
+        // complete `(before -> after)` transition (`commit.rs:423-460`).
+        let rev_of = |op: &Map<String, Value>, key: &str| {
+            op.get(key)
+                .and_then(Value::as_str)
+                .and_then(canonical_seq)
+                .filter(|n| *n >= 1)
+        };
+        let want_carried_before_cid = if explicit_op_kind == Some("create") {
+            self.current_content.as_deref()
+        } else {
+            event_before_content.as_deref()
+        };
+        let want_carried_after_cid = self.current_content.as_deref();
+
+        for carried in &carried_ops {
+            let rev_ok = match event_start_rev {
+                None => {
+                    explicit_op_kind == Some("create")
+                        && carried.get("before_revision").is_none_or(Value::is_null)
+                        && rev_of(carried, "after_revision") == Some(1)
+                }
+                Some(prev_rev) => {
+                    rev_of(carried, "before_revision") == Some(prev_rev)
+                        && rev_of(carried, "after_revision") == Some(next_rev)
+                }
+            };
+            if !rev_ok {
+                self.mark_incomplete();
+                return;
+            }
+            let (Some(bv), Some(av)) = (
+                carried.get("before_value").and_then(Value::as_object),
+                carried.get("after_value").and_then(Value::as_object),
+            ) else {
+                self.mark_incomplete();
+                return;
+            };
+            if explicit_op_kind != Some("move") && !carried_drive_keys_differ(bv, av) {
+                self.mark_incomplete();
+                return;
+            }
+            if carried.get("before_content_id").and_then(Value::as_str) != want_carried_before_cid
+                || carried.get("after_content_id").and_then(Value::as_str) != want_carried_after_cid
+            {
+                self.mark_incomplete();
+                return;
             }
         }
-        if !self.history.incomplete {
-            if let Some(arev) = next_rev {
-                self.current_revision = Some(arev);
+
+        if explicit_ops.is_empty() {
+            if let (Some(cid), Some(active_name)) = (
+                self.current_content.as_deref(),
+                self.current_name.as_deref(),
+            ) {
+                Self::record_content(
+                    &mut self.history.content_roles,
+                    cid,
+                    Roles::of_name(active_name),
+                    None,
+                );
+                self.history
+                    .rev_content
+                    .insert(next_rev.to_string(), cid.to_owned());
             }
         }
+
+        self.current_revision = Some(next_rev);
         self.event_digests.insert(anchor, ops_digest(ops));
     }
 
@@ -957,11 +1353,14 @@ pub(crate) fn filter_files_history(
         let had = ops.len();
         let mut kept_ops = Vec::with_capacity(had);
         for op_val in ops {
+            if validate_history_op(&op_val, None).is_none() {
+                continue;
+            }
             let Value::Object(mut op) = op_val else {
                 continue;
             };
             if op.get("entity_type").and_then(Value::as_str) == Some("review") {
-                if is_valid_review_op(&op) && !local_sight.tells(&Value::Object(op.clone())) {
+                if !local_sight.tells(&Value::Object(op.clone())) {
                     kept_ops.push(Value::Object(op));
                 }
                 continue;
