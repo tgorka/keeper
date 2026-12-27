@@ -19,10 +19,20 @@ afterEach(() => {
 
 describe("the views that stand in a room", () => {
   it("knows its own by their ids, and nothing an object has by itself", () => {
-    for (const id of ["inbox", "archive", "agents", "files", "notes", "graph", "sync"]) {
+    for (const id of [
+      "inbox",
+      "archive",
+      "agents",
+      "files",
+      "notes",
+      "graph",
+      "sync",
+      "settings",
+    ]) {
       expect(isRoomView(id)).toBe(true);
     }
-    for (const id of ["journey", "companion", "settings", "toString", "constructor"]) {
+    expect(ROOMS.settings).toEqual({ width: 640, prefer: 721, height: 320 });
+    for (const id of ["journey", "companion", "keeperbook", "toString", "constructor"]) {
       expect(isRoomView(id)).toBe(false);
     }
   });

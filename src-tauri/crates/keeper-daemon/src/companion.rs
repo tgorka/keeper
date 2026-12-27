@@ -9,25 +9,38 @@
 //! its one [`Companion`], so a binding never drops a connection or a list;
 //! [`crate::Core::follow_companion`] starts and stops it with the switch.
 
-use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use keeper_companion::module::CompanionModule;
 use keeper_companion::{Companion, Lent, Notice};
+use keeper_files::read_only::{
+    verified_drives_cancellable, DomainBindings, ManifestView, ReadOnlyDrives,
+};
 use keeper_files::readers::HeldDriveRow;
+use keeper_files::{FilesError, Layout};
 use keeper_files_api::roles::{FilesRef, SESSIONS};
+use keeper_files_api::rows::{Entry as FileEntry, Kind as EntryKind, Lifecycle as EntryLifecycle};
 use keeper_hq_client::Hq;
 use keeper_ports::companion::{
     BoxFuture, Clock, CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives,
-    History, Redacted, Redactor, SecretError, Secrets, SessionFile, StoreError, Switch, Written,
+    History, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
+    NeighbourNoteTarget, Redacted, Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode,
+    SecretError, Secrets, SessionFile, StoreError, Switch, Written,
 };
+use keeper_ports::{Replica, ReplicaError, Source};
 use keeper_runtime_api::Module;
 use rusqlite::{params, OptionalExtension as _, Row};
+use serde_json::{json, Map, Value};
+use sha2::{Digest as _, Sha256};
 
 use crate::desktop::Shell;
+use crate::desktop::StateHandle;
 use crate::state::StateStore;
-use crate::StateSlot;
 
 /// The person's companion server as this install finds it, or `None` where
 /// keeper has no provider for it. Reads this process's environment and
@@ -46,23 +59,56 @@ pub fn this_install() -> Option<Arc<dyn CompanionServer>> {
 pub(crate) struct CompanionHost {
     companion: Arc<Companion>,
     drives: Arc<HqDrives>,
+    has_server: bool,
+    bound_notify: tokio::sync::watch::Sender<u64>,
+    watch_worker_permit: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    watch_synced: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    watch_cancelled: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    watch_switch_resubscribed: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    watch_permit_waiting: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    watch_pass_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl CompanionHost {
     /// The module over `server`, its switch and memory in `state`'s store. A
     /// process with no store of its own (keeper's window attached to
     /// `keeperd`) has the switch off for good.
-    pub(crate) fn new(state: Option<StateSlot>, server: Option<Arc<dyn CompanionServer>>) -> Self {
+    pub(crate) fn new(
+        state: Option<StateHandle>,
+        server: Option<Arc<dyn CompanionServer>>,
+    ) -> Self {
+        let has_server = server.is_some();
         let drives = Arc::new(HqDrives::default());
         let companion = Companion::new(Lent {
             server,
-            switch: Arc::new(StateSwitch(state)),
+            switch: Arc::new(StateSwitch(state.clone())),
             redactor: Arc::new(KeeperRedactor),
             clock: Arc::new(SystemClock),
             history: Arc::new(StateHistory(state)),
             drives: Arc::clone(&drives) as Arc<dyn Drives>,
         });
-        Self { companion, drives }
+        Self {
+            companion,
+            drives,
+            has_server,
+            bound_notify: tokio::sync::watch::Sender::new(0),
+            watch_worker_permit: Arc::new(tokio::sync::Semaphore::new(1)),
+            #[cfg(test)]
+            watch_synced: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_cancelled: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_switch_resubscribed: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_permit_waiting: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_pass_gate: std::sync::Mutex::new(None),
+        }
     }
 
     /// The module for one composition.
@@ -71,18 +117,368 @@ impl CompanionHost {
     }
 
     /// The core is bound to what `shell` holds now: history looks at its
-    /// drives again.
+    /// drives again, and cached/in-flight neighbour work is invalidated.
     pub(crate) fn bound(&self, shell: &Arc<dyn Shell>) {
-        *self
-            .drives
-            .0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(shell));
+        self.drives.set_shell(Arc::clone(shell));
+        let _ = self.drives.sync_keyed_generation();
+        self.bound_notify.send_modify(|n| *n = n.wrapping_add(1));
+        self.drives_changed();
+    }
+
+    /// Structural local drive bindings, held domains, or shell binding changed:
+    /// invalidate companion neighbour work, tell history, and raise the
+    /// companion drives revision.
+    pub(crate) fn drives_changed(&self) {
+        self.companion.neighbours_rebound();
         self.companion.notices().say(Notice::DrivesChanged);
+        let _ = self.companion.notices().drives_moved();
+    }
+
+    /// Pure replica file/graph visibility changed: invalidate companion
+    /// neighbour work and raise the companion drives revision without waking
+    /// the companion history sweep.
+    pub(crate) fn visibility_changed(&self) {
+        self.companion.neighbours_rebound();
+        let _ = self.companion.notices().drives_moved();
     }
 
     pub(crate) fn companion(&self) -> &Arc<Companion> {
         &self.companion
+    }
+
+    pub(crate) fn has_server(&self) -> bool {
+        self.has_server
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_synced(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_synced.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_cancelled(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_cancelled.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_switch_resubscribed(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_switch_resubscribed.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_permit_waiting(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_permit_waiting.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_watch_pass_gate(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self
+            .watch_pass_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
+        gate
+    }
+
+    #[cfg(test)]
+    fn test_watch_pass_gate(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.watch_pass_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Watch the bound `Hq` for held-domain additions/removals, local binding
+    /// changes, physical mount/marker/volume availability, external local-store
+    /// metadata changes, and replica-only file/graph visibility changes
+    /// (`files_head`, `files_entries`, `files_entry_sources`, `kg_file_refs`,
+    /// `kg_nodes`) so viewing windows receive a distinct `drives_revision` bump
+    /// even when `held_drives` and `kg_nodes` did not change. Suspends
+    /// completely while Companion is off and cooperatively cancels any
+    /// in-progress scan while preserving single-worker ownership.
+    pub(crate) async fn watch_drives(&self, quit: tokio::sync::watch::Receiver<bool>) {
+        self.watch_drives_with_poll(quit, EXTERNAL_BINDINGS_POLL)
+            .await;
+    }
+
+    async fn watch_drives_with_poll(
+        &self,
+        mut quit: tokio::sync::watch::Receiver<bool>,
+        external_poll: Duration,
+    ) {
+        let mut bound_rx = self.bound_notify.subscribe();
+        let mut last_fp: Option<WatchedFingerprint> = None;
+
+        loop {
+            if *quit.borrow() {
+                return;
+            }
+            // Subscribe before reading `switched_on()` so no toggle falls between.
+            let switch_changed = self.companion.switch_changed();
+            if !self.companion.switched_on() {
+                last_fp = None;
+                tokio::select! {
+                    biased;
+                    _ = quit.wait_for(|done| *done) => return,
+                    () = switch_changed => continue,
+                }
+            }
+
+            bound_rx.mark_unchanged();
+            let (binding_gen, bound) = self.drives.shell_state();
+            let Some((_, hq)) = bound else {
+                if let Some(prev) = last_fp {
+                    if prev.structural != UNBOUND_WATCHED_FP.structural {
+                        self.drives_changed();
+                    } else if prev.replica_visibility != UNBOUND_WATCHED_FP.replica_visibility {
+                        self.visibility_changed();
+                    }
+                }
+                last_fp = Some(UNBOUND_WATCHED_FP);
+                #[cfg(test)]
+                self.watch_synced.send_modify(|n| *n = n.wrapping_add(1));
+                let has_shell = self.drives.has_shell();
+                tokio::select! {
+                    biased;
+                    _ = quit.wait_for(|done| *done) => return,
+                    () = switch_changed => {}
+                    changed = bound_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep(LOOK_AGAIN), if has_shell => {}
+                }
+                continue;
+            };
+            drop(switch_changed);
+
+            let mut hq_domains = hq.domains();
+            let mut hq_changes = hq.changes();
+            let mut hq_status = hq.status();
+            let mut bindings_rx = keeper_files::read_only::subscribe_bindings_revision();
+            let source_cache: Arc<std::sync::Mutex<HashMap<SourceVisibilityKey, CachedSourceSig>>> =
+                Arc::new(std::sync::Mutex::new(HashMap::new()));
+
+            loop {
+                if *quit.borrow() {
+                    return;
+                }
+                let switch_changed = self.companion.switch_changed();
+                if !self.companion.switched_on() {
+                    last_fp = None;
+                    break;
+                }
+                hq_domains.mark_unchanged();
+                hq_changes.mark_unchanged();
+                hq_status.mark_unchanged();
+                bindings_rx.mark_unchanged();
+
+                // Single-worker permit: never spawn an overlapping blocking pass
+                // if a previously cancelled pass is still finishing on a slow
+                // volume or SQLite read.
+                #[cfg(test)]
+                self.watch_permit_waiting
+                    .send_modify(|n| *n = n.wrapping_add(1));
+                let permit = tokio::select! {
+                    biased;
+                    _ = quit.wait_for(|done| *done) => return,
+                    () = switch_changed => {
+                        if !self.companion.switched_on() {
+                            last_fp = None;
+                            break;
+                        }
+                        continue;
+                    }
+                    changed = bound_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    acquired = Arc::clone(&self.watch_worker_permit).acquire_owned() => {
+                        match acquired {
+                            Ok(permit) => permit,
+                            Err(_) => return,
+                        }
+                    }
+                };
+
+                if !self.companion.switched_on() {
+                    drop(permit);
+                    last_fp = None;
+                    break;
+                }
+
+                let hq_for_fp = Arc::clone(&hq);
+                let drives_for_fp = Arc::clone(&self.drives);
+                let cache_for_fp = Arc::clone(&source_cache);
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancel_flag = Arc::clone(&cancelled);
+                let mut handle = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let mut cache = cache_for_fp.lock().unwrap_or_else(PoisonError::into_inner);
+                    let fp = compute_visibility_fingerprint(
+                        binding_gen,
+                        &drives_for_fp,
+                        &hq_for_fp,
+                        &mut cache,
+                        &cancel_flag,
+                    );
+                    drop(cache);
+                    drop(_permit);
+                    fp
+                });
+
+                enum ScanOutcome {
+                    Done(Option<VisibilityFingerprint>),
+                    CancelledOff,
+                    Rebind(bool),
+                    Quit,
+                }
+                let outcome = loop {
+                    // Subscribe before reading `switched_on()` on every turn so
+                    // an OFF transition during the blocking pass always wakes
+                    // and cancels it.
+                    let scan_switch_changed = self.companion.switch_changed();
+                    if !self.companion.switched_on() {
+                        break ScanOutcome::CancelledOff;
+                    }
+                    #[cfg(test)]
+                    self.watch_switch_resubscribed
+                        .send_modify(|n| *n = n.wrapping_add(1));
+                    let step = tokio::select! {
+                        biased;
+                        _ = quit.wait_for(|done| *done) => Some(ScanOutcome::Quit),
+                        () = scan_switch_changed => None,
+                        changed = bound_rx.changed() => Some(ScanOutcome::Rebind(changed.is_err())),
+                        joined = &mut handle => match joined {
+                            Ok(fp) => Some(ScanOutcome::Done(fp)),
+                            Err(_) => Some(ScanOutcome::Quit),
+                        },
+                    };
+                    if let Some(outcome) = step {
+                        break outcome;
+                    }
+                };
+                let next_fp = match outcome {
+                    ScanOutcome::Quit => {
+                        cancelled.store(true, Ordering::Release);
+                        return;
+                    }
+                    ScanOutcome::CancelledOff => {
+                        cancelled.store(true, Ordering::Release);
+                        #[cfg(test)]
+                        self.watch_cancelled.send_modify(|n| *n = n.wrapping_add(1));
+                        last_fp = None;
+                        break;
+                    }
+                    ScanOutcome::Rebind(err) => {
+                        cancelled.store(true, Ordering::Release);
+                        if err {
+                            return;
+                        }
+                        break;
+                    }
+                    ScanOutcome::Done(Some(fp)) => fp,
+                    ScanOutcome::Done(None) => {
+                        if self.drives.binding_gen.load(Ordering::SeqCst) != binding_gen {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                if *quit.borrow() {
+                    return;
+                }
+                let idle_switch_changed = self.companion.switch_changed();
+                if !self.companion.switched_on() {
+                    last_fp = None;
+                    break;
+                }
+                let Some((mount_change_seq, mount_changed_since_prior)) = self
+                    .drives
+                    .record_watcher_mount(binding_gen, &hq, next_fp.mount_digest)
+                else {
+                    break;
+                };
+                let next_watched = WatchedFingerprint {
+                    structural: next_fp.structural,
+                    mount_change_seq,
+                    replica_visibility: next_fp.replica_visibility,
+                };
+                if let Some(prev) = last_fp {
+                    if prev.structural != next_watched.structural
+                        || prev.mount_change_seq != next_watched.mount_change_seq
+                        || mount_changed_since_prior
+                    {
+                        self.drives_changed();
+                    } else if prev.replica_visibility != next_watched.replica_visibility {
+                        self.visibility_changed();
+                    }
+                } else if mount_changed_since_prior {
+                    self.drives_changed();
+                }
+                last_fp = Some(next_watched);
+                #[cfg(test)]
+                self.watch_synced.send_modify(|n| *n = n.wrapping_add(1));
+
+                #[cfg(test)]
+                if let Some(gate) = self.test_watch_pass_gate() {
+                    tokio::select! {
+                        biased;
+                        _ = quit.wait_for(|done| *done) => return,
+                        () = idle_switch_changed => {
+                            if !self.companion.switched_on() {
+                                last_fp = None;
+                                break;
+                            }
+                        }
+                        () = gate.notified() => {}
+                    }
+                    continue;
+                }
+
+                tokio::select! {
+                    biased;
+                    _ = quit.wait_for(|done| *done) => return,
+                    () = idle_switch_changed => {
+                        if !self.companion.switched_on() {
+                            last_fp = None;
+                            break;
+                        }
+                    }
+                    changed = bound_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    changed = hq_domains.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = hq_changes.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = hq_status.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = bindings_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(external_poll) => {}
+                }
+            }
+        }
     }
 }
 
@@ -126,17 +522,21 @@ impl Secrets for KeeperSecrets {
 /// whether it does now.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
+/// How often an active companion drive watcher checks for external-process
+/// local binding store metadata changes and keyed lock generation changes.
+const EXTERNAL_BINDINGS_POLL: Duration = Duration::from_secs(5);
+
 /// `companion.enabled` in `wire/state.db`, read at every call: off while the
 /// slot is empty (the lock is not held) or this process has none (CO/AD-2).
-struct StateSwitch(Option<StateSlot>);
+struct StateSwitch(Option<StateHandle>);
 
 impl Switch for StateSwitch {
     fn on(&self) -> bool {
-        companion_on(self.0)
+        companion_on(self.0.as_ref())
     }
 
     fn changed(&self) -> BoxFuture<'static, ()> {
-        let Some(slot) = self.0 else {
+        let Some(slot) = self.0.clone() else {
             return Box::pin(std::future::pending());
         };
         let Some(store) = slot.get() else {
@@ -156,15 +556,15 @@ impl Switch for StateSwitch {
 }
 
 #[must_use]
-pub(crate) fn companion_on(state: Option<StateSlot>) -> bool {
+pub(crate) fn companion_on(state: Option<&StateHandle>) -> bool {
     state
-        .and_then(StateSlot::get)
+        .and_then(StateHandle::get)
         .is_some_and(|store| store.companion_on())
 }
 
 /// History's memory in `wire/state.db`, beside the switch: what is kept is
 /// this device's, and no file or home document says it (CO/AD-13).
-struct StateHistory(Option<StateSlot>);
+struct StateHistory(Option<StateHandle>);
 
 /// The tables of [`StateHistory`].
 const TABLES: &str = "
@@ -238,7 +638,8 @@ fn project_of(scope: &ConsentScope) -> Result<&str, StoreError> {
 impl StateHistory {
     fn store(&self) -> Result<Arc<StateStore>, StoreError> {
         self.0
-            .and_then(StateSlot::get)
+            .as_ref()
+            .and_then(StateHandle::get)
             .ok_or_else(|| StoreError("keeper does not hold this data directory yet".to_owned()))
     }
 
@@ -418,20 +819,521 @@ impl History for StateHistory {
     }
 }
 
+type BoundHq = (Arc<dyn Shell>, Arc<Hq>);
+
+#[cfg(test)]
+type AfterMarkerHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Shared in-memory tracker of completed verified mount digests across the
+/// foreground neighbour snapshot and the background drive watcher, scoped to
+/// one `(binding_gen, Hq)` pair. Prevents ABA blind spots where a foreground
+/// lookup observes a temporarily restored or missing mount between two watcher
+/// polls (or before the watcher's first baseline) and the mount reverts before
+/// the next poll.
+#[derive(Default)]
+struct MountObservationState {
+    binding_gen: u64,
+    hq: Weak<Hq>,
+    last_digest: Option<[u8; 32]>,
+    change_seq: u64,
+    /// Monotonic counter advanced whenever the watcher commits a changed or
+    /// newly scoped mount observation, so a foreground snapshot that began
+    /// before that commit cannot overwrite it even before cancellation flags
+    /// propagate.
+    watcher_commit_seq: u64,
+    pending_foreground_change: bool,
+}
+
 /// The drives of the `Hq` the core is bound to; none before the first
 /// binding.
-#[derive(Default)]
-struct HqDrives(RwLock<Option<Arc<dyn Shell>>>);
+struct HqDrives {
+    shell: RwLock<Option<Arc<dyn Shell>>>,
+    binding_gen: AtomicU64,
+    last_keyed_gen: AtomicU64,
+    mount_obs: std::sync::Mutex<MountObservationState>,
+    #[cfg(test)]
+    after_marker_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
+    #[cfg(test)]
+    before_record_mount_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
+    #[cfg(test)]
+    mount_record_attempts: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for HqDrives {
+    fn default() -> Self {
+        Self {
+            shell: RwLock::new(None),
+            binding_gen: AtomicU64::new(0),
+            last_keyed_gen: AtomicU64::new(keeper_keyed::generation()),
+            mount_obs: std::sync::Mutex::new(MountObservationState::default()),
+            #[cfg(test)]
+            after_marker_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            before_record_mount_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            mount_record_attempts: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
 
 impl HqDrives {
-    fn bound(&self) -> Option<(Arc<dyn Shell>, Arc<Hq>)> {
-        let shell = self
-            .0
+    fn set_shell(&self, shell: Arc<dyn Shell>) {
+        let mut guard = self.shell.write().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(shell);
+        self.binding_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn current_watcher_commit_seq(&self) -> u64 {
+        self.mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watcher_commit_seq
+    }
+
+    #[cfg(test)]
+    fn mount_observation_snapshot(&self) -> (Option<[u8; 32]>, u64, bool) {
+        let state = self
+            .mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        (
+            state.last_digest,
+            state.change_seq,
+            state.pending_foreground_change,
+        )
+    }
+
+    #[cfg(test)]
+    fn set_before_record_mount_hook(&self, hook: Option<AfterMarkerHook>) {
+        *self
+            .before_record_mount_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    fn mount_record_attempts(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.mount_record_attempts.subscribe()
+    }
+
+    fn record_foreground_mount(
+        &self,
+        expected_gen: u64,
+        hq: &Arc<Hq>,
+        digest: [u8; 32],
+        watcher_seq_before: u64,
+        cancelled: &AtomicBool,
+    ) -> bool {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        let (current_gen, current_bound) = self.shell_state();
+        if current_gen != expected_gen
+            || !current_bound
+                .as_ref()
+                .is_some_and(|(_, cur_hq)| Arc::ptr_eq(cur_hq, hq))
+        {
+            return false;
+        }
+        let mut state = self
+            .mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cancelled.load(Ordering::Acquire)
+            || self.binding_gen.load(Ordering::SeqCst) != expected_gen
+            || state.watcher_commit_seq != watcher_seq_before
+        {
+            return false;
+        }
+        let same_scope = state.binding_gen == expected_gen
+            && state
+                .hq
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, hq));
+        if same_scope {
+            match state.last_digest {
+                None => {
+                    state.last_digest = Some(digest);
+                }
+                Some(prev) if prev == digest => {}
+                Some(_) => {
+                    state.last_digest = Some(digest);
+                    state.change_seq = state.change_seq.wrapping_add(1);
+                    state.pending_foreground_change = true;
+                }
+            }
+        } else {
+            state.binding_gen = expected_gen;
+            state.hq = Arc::downgrade(hq);
+            state.last_digest = Some(digest);
+            state.change_seq = state.change_seq.wrapping_add(1);
+            state.pending_foreground_change = false;
+        }
+        true
+    }
+
+    fn record_watcher_mount(
+        &self,
+        expected_gen: u64,
+        hq: &Arc<Hq>,
+        digest: [u8; 32],
+    ) -> Option<(u64, bool)> {
+        let (current_gen, current_bound) = self.shell_state();
+        if current_gen != expected_gen
+            || !current_bound
+                .as_ref()
+                .is_some_and(|(_, cur_hq)| Arc::ptr_eq(cur_hq, hq))
+        {
+            return None;
+        }
+        let mut state = self
+            .mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.binding_gen.load(Ordering::SeqCst) != expected_gen {
+            return None;
+        }
+        let same_scope = state.binding_gen == expected_gen
+            && state
+                .hq
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, hq));
+        if same_scope {
+            let diverged = state.last_digest.is_some_and(|prev| prev != digest);
+            if diverged {
+                state.last_digest = Some(digest);
+                state.change_seq = state.change_seq.wrapping_add(1);
+            } else if state.last_digest.is_none() {
+                state.last_digest = Some(digest);
+            }
+            let pending = std::mem::take(&mut state.pending_foreground_change);
+            let changed_since_prior = diverged || pending;
+            if changed_since_prior {
+                state.watcher_commit_seq = state.watcher_commit_seq.wrapping_add(1);
+            }
+            Some((state.change_seq, changed_since_prior))
+        } else {
+            state.binding_gen = expected_gen;
+            state.hq = Arc::downgrade(hq);
+            state.last_digest = Some(digest);
+            state.change_seq = state.change_seq.wrapping_add(1);
+            state.watcher_commit_seq = state.watcher_commit_seq.wrapping_add(1);
+            state.pending_foreground_change = false;
+            Some((state.change_seq, false))
+        }
+    }
+
+    fn sync_keyed_generation(&self) -> u64 {
+        let now = keeper_keyed::generation();
+        if self.last_keyed_gen.swap(now, Ordering::SeqCst) != now {
+            keeper_files::read_only::clear_bindings_cache();
+        }
+        now
+    }
+
+    fn has_shell(&self) -> bool {
+        self.shell
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
-        let hq = shell.hq()?;
-        Some((shell, hq))
+            .is_some()
+    }
+
+    #[cfg(test)]
+    fn set_after_marker_hook(&self, hook: Option<AfterMarkerHook>) {
+        *self
+            .after_marker_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    fn shell_state(&self) -> (u64, Option<BoundHq>) {
+        let guard = self.shell.read().unwrap_or_else(PoisonError::into_inner);
+        let binding_gen = self.binding_gen.load(Ordering::SeqCst);
+        let shell = guard.clone();
+        drop(guard);
+        let bound = shell.and_then(|shell| {
+            let hq = shell.hq()?;
+            Some((shell, hq))
+        });
+        (binding_gen, bound)
+    }
+
+    fn bound(&self) -> Option<BoundHq> {
+        self.shell_state().1
+    }
+
+    fn snapshot_state(&self, cancelled: &AtomicBool) -> Option<SnapshotOutcome> {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let (gen_before, bound) = self.shell_state();
+        let Some((_shell_before, hq_before)) = bound else {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            let (gen_after, bound_after) = self.shell_state();
+            if gen_after != gen_before || bound_after.is_some() {
+                return None;
+            }
+            return Some(SnapshotOutcome::Unbound);
+        };
+
+        let keyed_gen_before = self.sync_keyed_generation();
+        let files_rev_before = keeper_files::read_only::bindings_revision();
+        let watcher_seq_before = self.current_watcher_commit_seq();
+        let mut hasher = Sha256::new();
+        let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
+            hasher.update(tag);
+            hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+            hasher.update(bytes);
+        };
+        hasher.update(b"G");
+        hasher.update(gen_before.to_le_bytes());
+        hasher.update(b"K");
+        hasher.update(keyed_gen_before.to_le_bytes());
+        hasher.update(b"P");
+        hasher.update(
+            u64::try_from(Arc::as_ptr(&hq_before) as usize)
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        let server = hq_before
+            .status()
+            .borrow()
+            .server
+            .clone()
+            .unwrap_or_default();
+        feed(&mut hasher, b"S", server.as_bytes());
+        let mut mount_hasher = Sha256::new();
+        mount_hasher.update(b"MOUNT");
+        feed_bytes(&mut mount_hasher, b"S", server.as_bytes());
+        let mut sources = hq_before.sources();
+        sources.sort_by(|a, b| {
+            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+        });
+        let mut domains = Vec::with_capacity(sources.len());
+        let mut captured_states = Vec::with_capacity(sources.len());
+        for source in sources {
+            if keeper_keyed::generation() != keyed_gen_before {
+                let _ = self.sync_keyed_generation();
+                return None;
+            }
+            if cancelled.load(Ordering::Acquire)
+                || self.binding_gen.load(Ordering::SeqCst) != gen_before
+                || keeper_files::read_only::bindings_revision() != files_rev_before
+            {
+                return None;
+            }
+            let state = source.replica.state();
+            captured_states.push((source.clone(), state.rows, state.outbox));
+            feed(&mut hasher, b"D", source.database.as_bytes());
+            feed(&mut hasher, b"A", source.actor.as_bytes());
+            feed(&mut hasher, b"C", source.client.as_bytes());
+            hasher.update(b"R");
+            hasher.update(state.rows.to_le_bytes());
+            hasher.update(
+                u64::try_from(state.outbox)
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            let drives_state = match hq_before.files_state(&source.database) {
+                Some((files_server, state_dir)) => {
+                    let layout = Layout::under(&state_dir);
+                    if keeper_keyed::is_dir_shut(&state_dir) {
+                        keeper_files::read_only::invalidate_bindings(&layout.local_db);
+                        hasher.update(b"E");
+                        feed_mount_domain_state(
+                            &mut mount_hasher,
+                            &source,
+                            ObservedDomainMounts::Shut {
+                                files_server: &files_server,
+                            },
+                        );
+                        DomainDrivesState::ReadError
+                    } else {
+                        match verified_drives_cancellable(
+                            &layout,
+                            &files_server,
+                            &source.database,
+                            cancelled,
+                        ) {
+                            Ok(Some(DomainBindings::Left)) => {
+                                hasher.update(b"L");
+                                feed_mount_domain_state(
+                                    &mut mount_hasher,
+                                    &source,
+                                    ObservedDomainMounts::Left {
+                                        files_server: &files_server,
+                                    },
+                                );
+                                DomainDrivesState::Left
+                            }
+                            Ok(Some(DomainBindings::Active(mut ro))) => {
+                                ro.drives.sort_by(|a, b| {
+                                    (&a.drive, &a.folder, &a.generation).cmp(&(
+                                        &b.drive,
+                                        &b.folder,
+                                        &b.generation,
+                                    ))
+                                });
+                                hasher.update(b"R");
+                                hasher.update([u8::from(ro.incomplete)]);
+                                for drive in &ro.drives {
+                                    feed(&mut hasher, b"V", drive.drive.as_bytes());
+                                    feed(
+                                        &mut hasher,
+                                        b"F",
+                                        drive.folder.as_os_str().as_encoded_bytes(),
+                                    );
+                                    feed(&mut hasher, b"N", drive.generation.as_bytes());
+                                }
+                                feed_mount_domain_state(
+                                    &mut mount_hasher,
+                                    &source,
+                                    ObservedDomainMounts::Active {
+                                        files_server: &files_server,
+                                        drives: &ro,
+                                    },
+                                );
+                                DomainDrivesState::Ready(ro)
+                            }
+                            Ok(None) => return None,
+                            Err(_) => {
+                                hasher.update(b"E");
+                                feed_mount_domain_state(
+                                    &mut mount_hasher,
+                                    &source,
+                                    ObservedDomainMounts::ReadError {
+                                        files_server: &files_server,
+                                    },
+                                );
+                                DomainDrivesState::ReadError
+                            }
+                        }
+                    }
+                }
+                None => {
+                    hasher.update(b"M");
+                    feed_mount_domain_state(
+                        &mut mount_hasher,
+                        &source,
+                        ObservedDomainMounts::MissingState,
+                    );
+                    DomainDrivesState::MissingState
+                }
+            };
+            domains.push(DomainSnapshot {
+                source,
+                drives_state,
+            });
+        }
+
+        #[cfg(test)]
+        {
+            let hook = self
+                .after_marker_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        // Post-check after all slow marker/volume I/O: cancellation, keyed lock
+        // generation, binding generation, Hq pointer identity, local bindings
+        // revision, server, domain list, shut state, and every captured replica
+        // revision must still match.
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        if keeper_keyed::generation() != keyed_gen_before {
+            let _ = self.sync_keyed_generation();
+            return None;
+        }
+        let (gen_after, Some((_shell_after, hq_after))) = self.shell_state() else {
+            return None;
+        };
+        if gen_after != gen_before
+            || !Arc::ptr_eq(&hq_after, &hq_before)
+            || keeper_files::read_only::bindings_revision() != files_rev_before
+        {
+            return None;
+        }
+        let server_after = hq_after
+            .status()
+            .borrow()
+            .server
+            .clone()
+            .unwrap_or_default();
+        if server_after != server {
+            return None;
+        }
+        let mut sources_after = hq_after.sources();
+        sources_after.sort_by(|a, b| {
+            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+        });
+        if sources_after.len() != captured_states.len() {
+            return None;
+        }
+        for (source_after, (source_before, rows_before, outbox_before)) in
+            sources_after.iter().zip(&captured_states)
+        {
+            if source_after.database != source_before.database
+                || source_after.actor != source_before.actor
+                || source_after.client != source_before.client
+            {
+                return None;
+            }
+            if let Some((_, state_dir)) = hq_after
+                .files_state(&source_after.database)
+                .filter(|(_, state_dir)| keeper_keyed::is_dir_shut(state_dir))
+            {
+                keeper_files::read_only::invalidate_bindings(&Layout::under(&state_dir).local_db);
+                return None;
+            }
+            let state_after = source_after.replica.state();
+            if state_after.rows != *rows_before || state_after.outbox != *outbox_before {
+                return None;
+            }
+        }
+
+        let mount_digest: [u8; 32] = mount_hasher.finalize().into();
+
+        #[cfg(test)]
+        {
+            let hook = self
+                .before_record_mount_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        let recorded = self.record_foreground_mount(
+            gen_before,
+            &hq_before,
+            mount_digest,
+            watcher_seq_before,
+            cancelled,
+        );
+        #[cfg(test)]
+        self.mount_record_attempts
+            .send_modify(|n| *n = n.wrapping_add(1));
+        if !recorded {
+            return None;
+        }
+
+        let stamp = format!("bound:{:x}", hasher.finalize());
+        Some(SnapshotOutcome::Bound(NeighbourStateSnapshot {
+            binding_gen: gen_before,
+            hq: hq_before,
+            server,
+            domains,
+            stamp,
+        }))
     }
 }
 
@@ -461,7 +1363,7 @@ impl Drives for HqDrives {
         let Some(drive) = FilesRef::parse(id) else {
             return false;
         };
-        let bound = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let bound = self.shell.read().unwrap_or_else(PoisonError::into_inner);
         let Some(shell) = bound.as_ref().filter(|shell| shell.hq_ready()) else {
             return true;
         };
@@ -525,6 +1427,1553 @@ impl Drives for HqDrives {
         }
         files
     }
+
+    /// Strictly read-only batch resolution of a conversation's changed files
+    /// and named notes or people against currently held, verified drives
+    /// (Story 3.3). Never opens read-write stores, adopts bindings, stats/reads
+    /// supplied paths, creates graph nodes, or mutates any replica or drive.
+    fn resolve_neighbours(
+        &self,
+        query: &NeighbourDriveQuery,
+        expected_stamp: &str,
+        cancelled: &AtomicBool,
+    ) -> NeighbourDriveReply {
+        if cancelled.load(Ordering::Acquire) {
+            return stale_neighbour_reply(query, false, String::new());
+        }
+        let snap_start = match self.snapshot_state(cancelled) {
+            Some(SnapshotOutcome::Bound(snap)) => snap,
+            Some(SnapshotOutcome::Unbound) => {
+                let stamp_after = "unbound".to_owned();
+                let stale = !expected_stamp.is_empty() && expected_stamp != stamp_after;
+                return NeighbourDriveReply {
+                    files: vec![None; query.files.len()],
+                    notes: vec![None; query.notes.len()],
+                    partial: true,
+                    stale,
+                    stamp_after,
+                };
+            }
+            None => return stale_neighbour_reply(query, false, String::new()),
+        };
+        if !expected_stamp.is_empty() && snap_start.stamp != expected_stamp {
+            return stale_neighbour_reply(query, false, snap_start.stamp);
+        }
+        if snap_start.server.is_empty() {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: true,
+                stale: false,
+                stamp_after: snap_start.stamp,
+            };
+        }
+        let mut partial = false;
+        let Some((domains, held_domain_counts)) =
+            open_domains_for_neighbours(snap_start.domains, cancelled, &mut partial)
+        else {
+            return stale_neighbour_reply(query, false, String::new());
+        };
+        let mut files = Vec::with_capacity(query.files.len());
+        for req in &query.files {
+            if cancelled.load(Ordering::Acquire) {
+                return stale_neighbour_reply(query, false, String::new());
+            }
+            files.push(resolve_file_request(
+                &snap_start.server,
+                &domains,
+                req,
+                &mut partial,
+            ));
+        }
+        let mut notes = Vec::with_capacity(query.notes.len());
+        for req in &query.notes {
+            if cancelled.load(Ordering::Acquire) {
+                return stale_neighbour_reply(query, false, String::new());
+            }
+            notes.push(resolve_note_request(
+                &snap_start.server,
+                &domains,
+                &held_domain_counts,
+                req,
+                &mut partial,
+            ));
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return stale_neighbour_reply(query, false, String::new());
+        }
+        let snap_after = match self.snapshot_state(cancelled) {
+            Some(SnapshotOutcome::Bound(snap)) => snap,
+            Some(SnapshotOutcome::Unbound) => {
+                return stale_neighbour_reply(query, true, "unbound".to_owned());
+            }
+            None => return stale_neighbour_reply(query, false, String::new()),
+        };
+        if snap_after.binding_gen != snap_start.binding_gen
+            || !Arc::ptr_eq(&snap_after.hq, &snap_start.hq)
+            || snap_after.stamp != snap_start.stamp
+        {
+            return stale_neighbour_reply(query, false, snap_after.stamp);
+        }
+        NeighbourDriveReply {
+            files,
+            notes,
+            partial,
+            stale: false,
+            stamp_after: snap_after.stamp,
+        }
+    }
+
+    /// Cheap, strictly read-only digest of the binding generation, `Hq`
+    /// instance, server, held domains' replica revisions, and verified local
+    /// drive bindings so any rebind, mount change, departure, or replica update
+    /// invalidates cached neighbour lookups immediately without mutating state.
+    /// Returns `None` when cancelled or when a concurrent rebind/mutation
+    /// invalidates the snapshot mid-walk.
+    fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+        match self.snapshot_state(cancelled)? {
+            SnapshotOutcome::Unbound => Some("unbound".to_owned()),
+            SnapshotOutcome::Bound(snap) => Some(snap.stamp),
+        }
+    }
+
+    /// Cheap, non-blocking monotonic revision of this device's drive bindings
+    /// and keyed lock generation.
+    fn binding_revision(&self) -> u64 {
+        self.binding_gen
+            .load(Ordering::SeqCst)
+            .wrapping_add(keeper_files::read_only::bindings_revision())
+            .wrapping_add(keeper_keyed::generation())
+    }
+}
+
+/// Three-part visibility fingerprint returned by one background scan pass:
+/// `structural` covers bindings/domains/mounts/DB metadata (waking history),
+/// `mount_digest` is the exact replica-independent verified mount digest shared
+/// with foreground neighbour snapshots, and `replica_visibility` covers pure
+/// replica file/graph rows (invalidating neighbours without waking history).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VisibilityFingerprint {
+    structural: [u8; 32],
+    mount_digest: [u8; 32],
+    replica_visibility: [u8; 32],
+}
+
+/// Last settled watcher baseline, combining the pass fingerprint with the
+/// shared monotonic mount-change counter so ABA mount transitions observed by
+/// a foreground lookup between polls still advance `drives_revision`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WatchedFingerprint {
+    structural: [u8; 32],
+    mount_change_seq: u64,
+    replica_visibility: [u8; 32],
+}
+
+/// Sentinel watcher fingerprint when no `Hq` is bound.
+const UNBOUND_WATCHED_FP: WatchedFingerprint = WatchedFingerprint {
+    structural: [0_u8; 32],
+    mount_change_seq: 0,
+    replica_visibility: [0_u8; 32],
+};
+
+enum ObservedDomainMounts<'a> {
+    MissingState,
+    Shut {
+        files_server: &'a str,
+    },
+    Left {
+        files_server: &'a str,
+    },
+    Active {
+        files_server: &'a str,
+        drives: &'a ReadOnlyDrives,
+    },
+    ReadError {
+        files_server: &'a str,
+    },
+}
+
+fn feed_mount_domain_state(hasher: &mut Sha256, source: &Source, mounts: ObservedDomainMounts<'_>) {
+    feed_bytes(hasher, b"D", source.database.as_bytes());
+    feed_bytes(hasher, b"A", source.actor.as_bytes());
+    feed_bytes(hasher, b"C", source.client.as_bytes());
+    match mounts {
+        ObservedDomainMounts::MissingState => {
+            hasher.update(b"M");
+        }
+        ObservedDomainMounts::Shut { files_server } => {
+            hasher.update(b"S");
+            feed_bytes(hasher, b"V", files_server.as_bytes());
+            hasher.update(b"MS");
+        }
+        ObservedDomainMounts::Left { files_server } => {
+            hasher.update(b"S");
+            feed_bytes(hasher, b"V", files_server.as_bytes());
+            hasher.update(b"ML");
+        }
+        ObservedDomainMounts::Active {
+            files_server,
+            drives,
+        } => {
+            hasher.update(b"S");
+            feed_bytes(hasher, b"V", files_server.as_bytes());
+            hasher.update(b"MA");
+            hasher.update([u8::from(drives.incomplete)]);
+            for drive in &drives.drives {
+                feed_bytes(hasher, b"N", drive.drive.as_bytes());
+                feed_bytes(hasher, b"P", drive.folder.as_os_str().as_encoded_bytes());
+                feed_bytes(hasher, b"G", drive.generation.as_bytes());
+            }
+        }
+        ObservedDomainMounts::ReadError { files_server } => {
+            hasher.update(b"S");
+            feed_bytes(hasher, b"V", files_server.as_bytes());
+            hasher.update(b"ME");
+        }
+    }
+}
+
+const VIS_BATCH_LIMIT: usize = 1000;
+const VIS_MAX_ROWS_PER_TABLE: usize = 100_000;
+
+type SourceVisibilityKey = (String, String, String);
+
+struct CachedSourceSig {
+    replica: Weak<dyn Replica>,
+    rows: u64,
+    outbox: usize,
+    conservative: bool,
+    digest: [u8; 32],
+}
+
+enum TableHashOutcome {
+    Hashed,
+    MissingTable,
+    Conservative,
+    Cancelled,
+}
+
+enum SourceVisibilityDigest {
+    Exact([u8; 32]),
+    Conservative {
+        digest: [u8; 32],
+        state: keeper_ports::ReplicaState,
+    },
+    Torn([u8; 32]),
+    Cancelled,
+}
+
+#[cfg(test)]
+type VisQueryHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+fn vis_query_hook_slot() -> &'static std::sync::Mutex<Option<VisQueryHook>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<VisQueryHook>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+fn set_vis_query_hook(hook: Option<VisQueryHook>) {
+    *vis_query_hook_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = hook;
+}
+
+#[cfg(test)]
+fn invoke_vis_query_hook(table: &str) {
+    let hook = vis_query_hook_slot()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if let Some(hook) = hook {
+        hook(table);
+    }
+}
+
+const VIS_SQL_FILES_HEAD_FIRST: &str =
+    "SELECT id, domain, seq, drives FROM files_head WHERE domain = ?1 ORDER BY id LIMIT ?2";
+const VIS_SQL_FILES_HEAD_NEXT: &str =
+    "SELECT id, domain, seq, drives FROM files_head WHERE domain = ?1 AND id > ?2 ORDER BY id LIMIT ?3";
+
+const VIS_SQL_FILES_ENTRIES_FIRST: &str =
+    "SELECT id, parent_id, drive_key, name, name_fold, kind, lifecycle, revision, updated_seq \
+     FROM files_entries WHERE domain = ?1 ORDER BY id LIMIT ?2";
+const VIS_SQL_FILES_ENTRIES_NEXT: &str =
+    "SELECT id, parent_id, drive_key, name, name_fold, kind, lifecycle, revision, updated_seq \
+     FROM files_entries WHERE domain = ?1 AND id > ?2 ORDER BY id LIMIT ?3";
+
+const VIS_SQL_FILES_SOURCES_FIRST: &str =
+    "SELECT id, sources FROM files_entry_sources WHERE domain = ?1 ORDER BY id LIMIT ?2";
+const VIS_SQL_FILES_SOURCES_NEXT: &str =
+    "SELECT id, sources FROM files_entry_sources WHERE domain = ?1 AND id > ?2 ORDER BY id LIMIT ?3";
+
+const VIS_SQL_KG_FILE_REFS_FIRST: &str = "SELECT entry_id, node_id, node_kind FROM kg_file_refs \
+     WHERE graph = ?1 ORDER BY entry_id, node_id LIMIT ?2";
+const VIS_SQL_KG_FILE_REFS_NEXT: &str = "SELECT entry_id, node_id, node_kind FROM kg_file_refs \
+     WHERE graph = ?1 AND (entry_id > ?2 OR (entry_id = ?2 AND node_id > ?3)) \
+     ORDER BY entry_id, node_id LIMIT ?4";
+
+const VIS_SQL_KG_NODES_FIRST: &str =
+    "SELECT id, lifecycle, merged_into_id, title, properties FROM kg_nodes \
+     WHERE graph = ?1 AND kind = 'Resource' ORDER BY id LIMIT ?2";
+const VIS_SQL_KG_NODES_NEXT: &str =
+    "SELECT id, lifecycle, merged_into_id, title, properties FROM kg_nodes \
+     WHERE graph = ?1 AND kind = 'Resource' AND id > ?2 ORDER BY id LIMIT ?3";
+
+fn feed_bytes(hasher: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    hasher.update(tag);
+    hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn feed_value(hasher: &mut Sha256, value: Option<&Value>) {
+    match value {
+        None | Some(Value::Null) => hasher.update(b"0"),
+        Some(Value::String(text)) => feed_bytes(hasher, b"S", text.as_bytes()),
+        Some(other) => {
+            let encoded = other.to_string();
+            feed_bytes(hasher, b"J", encoded.as_bytes());
+        }
+    }
+}
+
+fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+    let mut os = db.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Hash pure `symlink_metadata` for `path` without opening any file descriptor
+/// or touching SQLite.
+fn feed_file_stat(hasher: &mut Sha256, tag: &[u8], path: &Path) {
+    hasher.update(tag);
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"N");
+        }
+        Err(err) => {
+            hasher.update(b"E");
+            let kind = format!("{:?}", err.kind());
+            feed_bytes(hasher, b"K", kind.as_bytes());
+            if let Some(code) = err.raw_os_error() {
+                hasher.update(b"C");
+                hasher.update(code.to_le_bytes());
+            }
+        }
+        Ok(meta) => {
+            hasher.update(b"O");
+            hasher.update([u8::from(meta.is_file()), u8::from(meta.is_dir())]);
+            hasher.update(meta.len().to_le_bytes());
+            match meta.modified() {
+                Ok(mtime) => {
+                    hasher.update(b"T");
+                    match mtime.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(delta) => {
+                            hasher.update(b"+");
+                            hasher.update(delta.as_secs().to_le_bytes());
+                            hasher.update(delta.subsec_nanos().to_le_bytes());
+                        }
+                        Err(err) => {
+                            let delta = err.duration();
+                            hasher.update(b"-");
+                            hasher.update(delta.as_secs().to_le_bytes());
+                            hasher.update(delta.subsec_nanos().to_le_bytes());
+                        }
+                    }
+                }
+                Err(_) => hasher.update(b"U"),
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                hasher.update(meta.ino().to_le_bytes());
+                hasher.update(meta.dev().to_le_bytes());
+                hasher.update(meta.ctime().to_le_bytes());
+                hasher.update(meta.ctime_nsec().to_le_bytes());
+                hasher.update(meta.mode().to_le_bytes());
+            }
+        }
+    }
+}
+
+fn conservative_visibility_digest(state: keeper_ports::ReplicaState) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"CONSERVATIVE");
+    hasher.update(state.rows.to_le_bytes());
+    hasher.update(
+        u64::try_from(state.outbox)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    hasher.finalize().into()
+}
+
+fn hash_keyset_by_id(
+    source: &Source,
+    hasher: &mut Sha256,
+    table_name: &str,
+    first_sql: &str,
+    next_sql: &str,
+    cols: &[&str],
+    cancelled: &AtomicBool,
+) -> TableHashOutcome {
+    let mut cursor: Option<String> = None;
+    let mut total_rows: usize = 0;
+
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return TableHashOutcome::Cancelled;
+        }
+        let remaining_plus_one = VIS_MAX_ROWS_PER_TABLE
+            .saturating_sub(total_rows)
+            .saturating_add(1);
+        let limit = VIS_BATCH_LIMIT.min(remaining_plus_one);
+        let rows = match &cursor {
+            None => source
+                .replica
+                .query(first_sql, &[json!(&source.database), json!(limit)]),
+            Some(last_id) => source.replica.query(
+                next_sql,
+                &[json!(&source.database), json!(last_id), json!(limit)],
+            ),
+        };
+        #[cfg(test)]
+        invoke_vis_query_hook(table_name);
+        let _ = table_name;
+        if cancelled.load(Ordering::Acquire) {
+            return TableHashOutcome::Cancelled;
+        }
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) if absent_graph_table(&error) => return TableHashOutcome::MissingTable,
+            Err(_) => return TableHashOutcome::Conservative,
+        };
+        if rows.is_empty() {
+            break;
+        }
+        if total_rows.saturating_add(rows.len()) > VIS_MAX_ROWS_PER_TABLE {
+            return TableHashOutcome::Conservative;
+        }
+        for row in &rows {
+            hasher.update(b"R");
+            for col in cols {
+                feed_value(hasher, row.get(*col));
+            }
+        }
+        total_rows += rows.len();
+        if rows.len() < limit {
+            break;
+        }
+        let Some(last_id) = rows
+            .last()
+            .and_then(|row| row.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return TableHashOutcome::Conservative;
+        };
+        if cursor.as_deref().is_some_and(|prev| last_id <= prev) {
+            return TableHashOutcome::Conservative;
+        }
+        cursor = Some(last_id.to_owned());
+    }
+    hasher.update(b"N");
+    hasher.update(u64::try_from(total_rows).unwrap_or(u64::MAX).to_le_bytes());
+    TableHashOutcome::Hashed
+}
+
+fn hash_keyset_kg_file_refs(
+    source: &Source,
+    hasher: &mut Sha256,
+    cancelled: &AtomicBool,
+) -> TableHashOutcome {
+    let mut cursor: Option<(String, String)> = None;
+    let mut total_rows: usize = 0;
+
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return TableHashOutcome::Cancelled;
+        }
+        let remaining_plus_one = VIS_MAX_ROWS_PER_TABLE
+            .saturating_sub(total_rows)
+            .saturating_add(1);
+        let limit = VIS_BATCH_LIMIT.min(remaining_plus_one);
+        let rows = match &cursor {
+            None => source.replica.query(
+                VIS_SQL_KG_FILE_REFS_FIRST,
+                &[json!(&source.database), json!(limit)],
+            ),
+            Some((last_entry_id, last_node_id)) => source.replica.query(
+                VIS_SQL_KG_FILE_REFS_NEXT,
+                &[
+                    json!(&source.database),
+                    json!(last_entry_id),
+                    json!(last_node_id),
+                    json!(limit),
+                ],
+            ),
+        };
+        #[cfg(test)]
+        invoke_vis_query_hook("kg_file_refs");
+        if cancelled.load(Ordering::Acquire) {
+            return TableHashOutcome::Cancelled;
+        }
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) if absent_graph_table(&error) => return TableHashOutcome::MissingTable,
+            Err(_) => return TableHashOutcome::Conservative,
+        };
+        if rows.is_empty() {
+            break;
+        }
+        if total_rows.saturating_add(rows.len()) > VIS_MAX_ROWS_PER_TABLE {
+            return TableHashOutcome::Conservative;
+        }
+        for row in &rows {
+            hasher.update(b"R");
+            feed_value(hasher, row.get("entry_id"));
+            feed_value(hasher, row.get("node_id"));
+            feed_value(hasher, row.get("node_kind"));
+        }
+        total_rows += rows.len();
+        if rows.len() < limit {
+            break;
+        }
+        let Some((last_entry_id, last_node_id)) = rows.last().and_then(|row| {
+            Some((
+                row.get("entry_id")?.as_str()?,
+                row.get("node_id")?.as_str()?,
+            ))
+        }) else {
+            return TableHashOutcome::Conservative;
+        };
+        if cursor.as_ref().is_some_and(|(prev_entry, prev_node)| {
+            (last_entry_id, last_node_id) <= (prev_entry.as_str(), prev_node.as_str())
+        }) {
+            return TableHashOutcome::Conservative;
+        }
+        cursor = Some((last_entry_id.to_owned(), last_node_id.to_owned()));
+    }
+    hasher.update(b"N");
+    hasher.update(u64::try_from(total_rows).unwrap_or(u64::MAX).to_le_bytes());
+    TableHashOutcome::Hashed
+}
+
+struct VisTableSpec<'a> {
+    tag: &'a [u8],
+    table_name: &'a str,
+    first_sql: &'a str,
+    next_sql: &'a str,
+    cols: &'a [&'a str],
+}
+
+fn compute_source_visibility_hash(
+    source: &Source,
+    state_before: keeper_ports::ReplicaState,
+    cancelled: &AtomicBool,
+) -> SourceVisibilityDigest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"EXACT");
+
+    let tables_by_id = [
+        VisTableSpec {
+            tag: b"H",
+            table_name: "files_head",
+            first_sql: VIS_SQL_FILES_HEAD_FIRST,
+            next_sql: VIS_SQL_FILES_HEAD_NEXT,
+            cols: &["id", "domain", "seq", "drives"],
+        },
+        VisTableSpec {
+            tag: b"E",
+            table_name: "files_entries",
+            first_sql: VIS_SQL_FILES_ENTRIES_FIRST,
+            next_sql: VIS_SQL_FILES_ENTRIES_NEXT,
+            cols: &[
+                "id",
+                "parent_id",
+                "drive_key",
+                "name",
+                "name_fold",
+                "kind",
+                "lifecycle",
+                "revision",
+                "updated_seq",
+            ],
+        },
+        VisTableSpec {
+            tag: b"S",
+            table_name: "files_entry_sources",
+            first_sql: VIS_SQL_FILES_SOURCES_FIRST,
+            next_sql: VIS_SQL_FILES_SOURCES_NEXT,
+            cols: &["id", "sources"],
+        },
+        VisTableSpec {
+            tag: b"N",
+            table_name: "kg_nodes",
+            first_sql: VIS_SQL_KG_NODES_FIRST,
+            next_sql: VIS_SQL_KG_NODES_NEXT,
+            cols: &["id", "lifecycle", "merged_into_id", "title", "properties"],
+        },
+    ];
+
+    for spec in tables_by_id {
+        if cancelled.load(Ordering::Acquire) {
+            return SourceVisibilityDigest::Cancelled;
+        }
+        hasher.update(spec.tag);
+        match hash_keyset_by_id(
+            source,
+            &mut hasher,
+            spec.table_name,
+            spec.first_sql,
+            spec.next_sql,
+            spec.cols,
+            cancelled,
+        ) {
+            TableHashOutcome::Hashed => hasher.update(b"H"),
+            TableHashOutcome::MissingTable => hasher.update(b"A"),
+            TableHashOutcome::Conservative => {
+                let state = source.replica.state();
+                return SourceVisibilityDigest::Conservative {
+                    digest: conservative_visibility_digest(state),
+                    state,
+                };
+            }
+            TableHashOutcome::Cancelled => return SourceVisibilityDigest::Cancelled,
+        }
+    }
+
+    if cancelled.load(Ordering::Acquire) {
+        return SourceVisibilityDigest::Cancelled;
+    }
+    hasher.update(b"R");
+    match hash_keyset_kg_file_refs(source, &mut hasher, cancelled) {
+        TableHashOutcome::Hashed => hasher.update(b"H"),
+        TableHashOutcome::MissingTable => hasher.update(b"A"),
+        TableHashOutcome::Conservative => {
+            let state = source.replica.state();
+            return SourceVisibilityDigest::Conservative {
+                digest: conservative_visibility_digest(state),
+                state,
+            };
+        }
+        TableHashOutcome::Cancelled => return SourceVisibilityDigest::Cancelled,
+    }
+
+    let state_after = source.replica.state();
+    if state_after.rows != state_before.rows {
+        return SourceVisibilityDigest::Torn(conservative_visibility_digest(state_after));
+    }
+
+    SourceVisibilityDigest::Exact(hasher.finalize().into())
+}
+
+fn compute_visibility_fingerprint(
+    binding_gen: u64,
+    drives: &HqDrives,
+    hq: &Hq,
+    source_cache: &mut HashMap<SourceVisibilityKey, CachedSourceSig>,
+    cancelled: &AtomicBool,
+) -> Option<VisibilityFingerprint> {
+    if cancelled.load(Ordering::Acquire) || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+    {
+        return None;
+    }
+    let keyed_gen = drives.sync_keyed_generation();
+    let bindings_rev = keeper_files::read_only::bindings_revision();
+    let server = hq.status().borrow().server.clone().unwrap_or_default();
+
+    let mut structural_hasher = Sha256::new();
+    structural_hasher.update(b"BOUND");
+    structural_hasher.update(b"K");
+    structural_hasher.update(keyed_gen.to_le_bytes());
+    structural_hasher.update(b"F");
+    structural_hasher.update(bindings_rev.to_le_bytes());
+    feed_bytes(&mut structural_hasher, b"S", server.as_bytes());
+
+    let mut mount_hasher = Sha256::new();
+    mount_hasher.update(b"MOUNT");
+    feed_bytes(&mut mount_hasher, b"S", server.as_bytes());
+
+    let mut replica_hasher = Sha256::new();
+    replica_hasher.update(b"VIS");
+
+    let mut sources = hq.sources();
+    sources.sort_by(|a, b| {
+        (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+    });
+    let mut seen_keys = HashSet::with_capacity(sources.len());
+    for source in sources {
+        if cancelled.load(Ordering::Acquire)
+            || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+        {
+            return None;
+        }
+        let key = (
+            source.database.clone(),
+            source.actor.clone(),
+            source.client.clone(),
+        );
+        seen_keys.insert(key.clone());
+
+        feed_bytes(&mut structural_hasher, b"D", source.database.as_bytes());
+        feed_bytes(&mut structural_hasher, b"A", source.actor.as_bytes());
+        feed_bytes(&mut structural_hasher, b"C", source.client.as_bytes());
+        match hq.files_state(&source.database) {
+            Some((files_server, state_dir)) => {
+                let layout = Layout::under(&state_dir);
+                let shut = keeper_keyed::is_dir_shut(&state_dir);
+                structural_hasher.update(b"S");
+                feed_bytes(&mut structural_hasher, b"V", files_server.as_bytes());
+                structural_hasher.update([u8::from(shut)]);
+                feed_file_stat(&mut structural_hasher, b"B", &layout.local_db);
+                feed_file_stat(
+                    &mut structural_hasher,
+                    b"W",
+                    &sidecar_path(&layout.local_db, "-wal"),
+                );
+                // Strictly read-only, non-adopting mount/volume/marker check so
+                // physical unmount, foreign/removed markers, or mount restoration
+                // advance `drives_revision` even when `local_db` and the replica
+                // stay untouched. Do not mutate `bindings_revision` here when
+                // `shut` is true, or repeated polls while locked would busy-loop.
+                if shut {
+                    structural_hasher.update(b"MS");
+                    feed_mount_domain_state(
+                        &mut mount_hasher,
+                        &source,
+                        ObservedDomainMounts::Shut {
+                            files_server: &files_server,
+                        },
+                    );
+                } else {
+                    match verified_drives_cancellable(
+                        &layout,
+                        &files_server,
+                        &source.database,
+                        cancelled,
+                    ) {
+                        Ok(None) => return None,
+                        Ok(Some(DomainBindings::Left)) => {
+                            structural_hasher.update(b"ML");
+                            feed_mount_domain_state(
+                                &mut mount_hasher,
+                                &source,
+                                ObservedDomainMounts::Left {
+                                    files_server: &files_server,
+                                },
+                            );
+                        }
+                        Ok(Some(DomainBindings::Active(mut ro))) => {
+                            ro.drives.sort_by(|a, b| {
+                                (&a.drive, &a.folder, &a.generation).cmp(&(
+                                    &b.drive,
+                                    &b.folder,
+                                    &b.generation,
+                                ))
+                            });
+                            structural_hasher.update(b"MA");
+                            structural_hasher.update([u8::from(ro.incomplete)]);
+                            for drive in &ro.drives {
+                                feed_bytes(&mut structural_hasher, b"N", drive.drive.as_bytes());
+                                feed_bytes(
+                                    &mut structural_hasher,
+                                    b"P",
+                                    drive.folder.as_os_str().as_encoded_bytes(),
+                                );
+                                feed_bytes(
+                                    &mut structural_hasher,
+                                    b"G",
+                                    drive.generation.as_bytes(),
+                                );
+                            }
+                            feed_mount_domain_state(
+                                &mut mount_hasher,
+                                &source,
+                                ObservedDomainMounts::Active {
+                                    files_server: &files_server,
+                                    drives: &ro,
+                                },
+                            );
+                        }
+                        Err(_) => {
+                            structural_hasher.update(b"ME");
+                            feed_mount_domain_state(
+                                &mut mount_hasher,
+                                &source,
+                                ObservedDomainMounts::ReadError {
+                                    files_server: &files_server,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            None => {
+                structural_hasher.update(b"M");
+                feed_mount_domain_state(
+                    &mut mount_hasher,
+                    &source,
+                    ObservedDomainMounts::MissingState,
+                );
+            }
+        }
+
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = source.replica.state();
+        let cached = source_cache
+            .get(&key)
+            .filter(|entry| {
+                entry.rows == state.rows
+                    && (!entry.conservative || entry.outbox == state.outbox)
+                    && entry
+                        .replica
+                        .upgrade()
+                        .is_some_and(|prev| Arc::ptr_eq(&prev, &source.replica))
+            })
+            .map(|entry| entry.digest);
+        let digest = match cached {
+            Some(digest) => digest,
+            None => match compute_source_visibility_hash(&source, state, cancelled) {
+                SourceVisibilityDigest::Exact(digest) => {
+                    source_cache.insert(
+                        key,
+                        CachedSourceSig {
+                            replica: Arc::downgrade(&source.replica),
+                            rows: state.rows,
+                            outbox: state.outbox,
+                            conservative: false,
+                            digest,
+                        },
+                    );
+                    digest
+                }
+                SourceVisibilityDigest::Conservative { digest, state } => {
+                    source_cache.insert(
+                        key,
+                        CachedSourceSig {
+                            replica: Arc::downgrade(&source.replica),
+                            rows: state.rows,
+                            outbox: state.outbox,
+                            conservative: true,
+                            digest,
+                        },
+                    );
+                    digest
+                }
+                SourceVisibilityDigest::Torn(digest) => {
+                    source_cache.remove(&key);
+                    digest
+                }
+                SourceVisibilityDigest::Cancelled => return None,
+            },
+        };
+        feed_bytes(&mut replica_hasher, b"D", source.database.as_bytes());
+        feed_bytes(&mut replica_hasher, b"A", source.actor.as_bytes());
+        feed_bytes(&mut replica_hasher, b"C", source.client.as_bytes());
+        replica_hasher.update(b"H");
+        replica_hasher.update(digest);
+    }
+    if cancelled.load(Ordering::Acquire) || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+    {
+        return None;
+    }
+    source_cache.retain(|k, _| seen_keys.contains(k));
+    Some(VisibilityFingerprint {
+        structural: structural_hasher.finalize().into(),
+        mount_digest: mount_hasher.finalize().into(),
+        replica_visibility: replica_hasher.finalize().into(),
+    })
+}
+
+enum DomainDrivesState {
+    Ready(ReadOnlyDrives),
+    Left,
+    MissingState,
+    ReadError,
+}
+
+struct DomainSnapshot {
+    source: Source,
+    drives_state: DomainDrivesState,
+}
+
+struct NeighbourStateSnapshot {
+    binding_gen: u64,
+    hq: Arc<Hq>,
+    server: String,
+    domains: Vec<DomainSnapshot>,
+    stamp: String,
+}
+
+enum SnapshotOutcome {
+    Unbound,
+    Bound(NeighbourStateSnapshot),
+}
+
+fn stale_neighbour_reply(
+    query: &NeighbourDriveQuery,
+    partial: bool,
+    stamp_after: String,
+) -> NeighbourDriveReply {
+    NeighbourDriveReply {
+        files: vec![None; query.files.len()],
+        notes: vec![None; query.notes.len()],
+        partial,
+        stale: true,
+        stamp_after,
+    }
+}
+
+/// One held domain opened read-only for a single [`HqDrives::resolve_neighbours`] pass.
+struct OpenDomain {
+    domain: String,
+    source: Source,
+    manifest: ManifestView,
+    labelled: HashSet<String>,
+    /// Live non-reserved drives listed in `files_head`.
+    drives: Vec<String>,
+    /// Currently mounted, verified local drive roots `(drive_name, root_path)`.
+    held_mounts: Vec<(String, PathBuf)>,
+}
+
+/// Active, unmerged `Resource` node read from `kg_nodes`.
+struct ActiveResourceNode {
+    id: String,
+    title: String,
+    properties: Option<Value>,
+}
+
+enum GraphLookup<T> {
+    Found(T),
+    Absent,
+    Error,
+}
+
+fn is_reserved_drive(drive: &str) -> bool {
+    keeper_files_api::names::fold(drive)
+        == keeper_files_api::names::fold(keeper_files_api::RESERVED_DRIVE)
+}
+
+fn absent_graph_table(error: &ReplicaError) -> bool {
+    error.to_string().contains("no such table")
+}
+
+fn row_text(row: &Map<String, Value>, key: &str) -> String {
+    row.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn node_title_or_name(node_title: &str, entry_name: &str) -> String {
+    let trimmed = node_title.trim();
+    if trimmed.is_empty() {
+        entry_name.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn is_markdown_name(name: &str) -> bool {
+    name.len() > 3 && name.to_lowercase().ends_with(".md")
+}
+
+fn is_person_properties(properties: Option<&Value>) -> bool {
+    let map: Cow<'_, Map<String, Value>> = match properties {
+        Some(Value::Object(map)) => Cow::Borrowed(map),
+        Some(Value::String(raw)) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(map)) => Cow::Owned(map),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    map.get("okf:type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("person"))
+}
+
+fn note_kind(properties: Option<&Value>) -> ResolvedNeighbourKind {
+    if is_person_properties(properties) {
+        ResolvedNeighbourKind::Person
+    } else {
+        ResolvedNeighbourKind::Note
+    }
+}
+
+fn contains_encoded_traversal(path: &str) -> bool {
+    path.as_bytes().windows(3).any(|window| {
+        window[0] == b'%'
+            && matches!(
+                [
+                    window[1].to_ascii_lowercase(),
+                    window[2].to_ascii_lowercase(),
+                ],
+                [b'2', b'e'] | [b'2', b'f'] | [b'5', b'c'] | [b'0', b'0']
+            )
+    })
+}
+
+fn clean_relative_path(path: &str, allow_empty: bool) -> Option<String> {
+    if path.is_empty() {
+        return allow_empty.then(String::new);
+    }
+    if path.contains('\\') || path.chars().any(char::is_control) || contains_encoded_traversal(path)
+    {
+        return None;
+    }
+    let segments = keeper_paths::plain_segments(path).ok()?;
+    if segments.is_empty() {
+        return allow_empty.then(String::new);
+    }
+    let mut joined = String::with_capacity(path.len());
+    for (idx, seg) in segments.iter().enumerate() {
+        let piece = seg.to_str()?;
+        if idx > 0 {
+            joined.push('/');
+        }
+        joined.push_str(piece);
+    }
+    Some(joined)
+}
+
+fn clean_base_path(base: &str) -> Option<&Path> {
+    if base.is_empty()
+        || base.contains('\\')
+        || base.contains("//")
+        || base.chars().any(char::is_control)
+        || base.contains('\u{FFFD}')
+        || base.split('/').any(|seg| matches!(seg, "." | ".."))
+    {
+        return None;
+    }
+    let path = Path::new(base);
+    if !path.is_absolute() {
+        return None;
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir => return None,
+        }
+    }
+    Some(path)
+}
+
+fn join_drive_relative(suffix: &Path, relative_path: &str) -> Option<String> {
+    let mut suffix_parts = Vec::new();
+    for component in suffix.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        suffix_parts.push(part.to_str()?);
+    }
+    let suffix_str = suffix_parts.join("/");
+    let clean_suffix = clean_relative_path(&suffix_str, true)?;
+    let clean_rel = clean_relative_path(relative_path, false)?;
+    let base_rel = keeper_paths::lexical_join(Path::new(""), &clean_suffix).ok()?;
+    let joined = keeper_paths::lexical_join(&base_rel, &clean_rel).ok()?;
+    let mut joined_parts = Vec::new();
+    for component in joined.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        joined_parts.push(part.to_str()?);
+    }
+    let rel = joined_parts.join("/");
+    clean_relative_path(&rel, false)
+}
+
+fn open_domains_for_neighbours(
+    snapshots: Vec<DomainSnapshot>,
+    cancelled: &AtomicBool,
+    partial: &mut bool,
+) -> Option<(Vec<OpenDomain>, HashMap<String, usize>)> {
+    let mut held_domain_counts: HashMap<String, usize> = HashMap::with_capacity(snapshots.len());
+    let mut domains = Vec::with_capacity(snapshots.len());
+    for snap in snapshots {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let domain = snap.source.database.clone();
+        let verified = match snap.drives_state {
+            DomainDrivesState::Left => {
+                tracing::debug!(
+                    code = "neighbours_domain_left",
+                    "companion: neighbour read skipped"
+                );
+                continue;
+            }
+            DomainDrivesState::MissingState => {
+                tracing::debug!(
+                    code = "neighbours_state_missing",
+                    "companion: neighbour read skipped"
+                );
+                *partial = true;
+                continue;
+            }
+            DomainDrivesState::ReadError => {
+                tracing::debug!(
+                    code = "neighbours_drive_unread",
+                    "companion: neighbour read skipped"
+                );
+                *partial = true;
+                continue;
+            }
+            DomainDrivesState::Ready(ro) => {
+                if ro.incomplete {
+                    tracing::debug!(
+                        code = "neighbours_drive_incomplete",
+                        "companion: neighbour read skipped"
+                    );
+                    *partial = true;
+                }
+                ro.drives
+            }
+        };
+        *held_domain_counts.entry(domain.clone()).or_insert(0) += 1;
+        let manifest = ManifestView::new(snap.source.clone()).without_logs();
+        let labelled = match manifest.labelled_entries() {
+            Ok(labelled) => labelled,
+            Err(_) => {
+                tracing::debug!(
+                    code = "neighbours_labelled_unread",
+                    "companion: neighbour read skipped"
+                );
+                *partial = true;
+                continue;
+            }
+        };
+        let drives: Vec<String> = match manifest.person_drives() {
+            Ok(drives) => drives
+                .into_iter()
+                .filter(|name| !is_reserved_drive(name))
+                .collect(),
+            Err(_) => {
+                tracing::debug!(
+                    code = "neighbours_drives_unread",
+                    "companion: neighbour read skipped"
+                );
+                *partial = true;
+                continue;
+            }
+        };
+        let held_mounts = verified
+            .into_iter()
+            .filter(|row| {
+                !is_reserved_drive(&row.drive) && drives.iter().any(|drive| drive == &row.drive)
+            })
+            .map(|row| (row.drive, row.folder))
+            .collect();
+        domains.push(OpenDomain {
+            domain,
+            source: snap.source,
+            manifest,
+            labelled,
+            drives,
+            held_mounts,
+        });
+    }
+    Some((domains, held_domain_counts))
+}
+
+fn active_resource_node(source: &Source, node_id: &str) -> GraphLookup<ActiveResourceNode> {
+    if node_id.is_empty() {
+        return GraphLookup::Absent;
+    }
+    let rows = match source.replica.query(
+        "SELECT id, kind, title, lifecycle, merged_into_id, properties \
+         FROM kg_nodes WHERE graph = ?1 AND id = ?2",
+        &[json!(&source.database), json!(node_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_nodes_error",
+                "companion: neighbour read skipped"
+            );
+            return GraphLookup::Error;
+        }
+    };
+    if rows.len() != 1 {
+        return GraphLookup::Absent;
+    }
+    let row = &rows[0];
+    let id = row_text(row, "id");
+    let kind = row_text(row, "kind");
+    let lifecycle = row_text(row, "lifecycle");
+    let merged_into = row_text(row, "merged_into_id");
+    if id != node_id || kind != "Resource" || lifecycle != "active" || !merged_into.is_empty() {
+        return GraphLookup::Absent;
+    }
+    GraphLookup::Found(ActiveResourceNode {
+        id,
+        title: row_text(row, "title"),
+        properties: row.get("properties").cloned(),
+    })
+}
+
+fn unique_resource_for_entry(source: &Source, entry_id: &str) -> GraphLookup<ActiveResourceNode> {
+    if entry_id.is_empty() {
+        return GraphLookup::Absent;
+    }
+    let forward = match source.replica.query(
+        "SELECT node_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND entry_id = ?2",
+        &[json!(&source.database), json!(entry_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_refs_forward_error",
+                "companion: neighbour read skipped"
+            );
+            return GraphLookup::Error;
+        }
+    };
+    if forward.len() != 1 {
+        return GraphLookup::Absent;
+    }
+    let node_id = row_text(&forward[0], "node_id");
+    let node_kind = row_text(&forward[0], "node_kind");
+    if node_id.is_empty() || node_kind != "Resource" {
+        return GraphLookup::Absent;
+    }
+    let reverse = match source.replica.query(
+        "SELECT entry_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND node_id = ?2",
+        &[json!(&source.database), json!(&node_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_refs_reverse_error",
+                "companion: neighbour read skipped"
+            );
+            return GraphLookup::Error;
+        }
+    };
+    if reverse.len() != 1
+        || row_text(&reverse[0], "entry_id") != entry_id
+        || row_text(&reverse[0], "node_kind") != "Resource"
+    {
+        return GraphLookup::Absent;
+    }
+    active_resource_node(source, &node_id)
+}
+
+fn unique_entry_for_resource_node(
+    source: &Source,
+    node_id: &str,
+) -> GraphLookup<(ActiveResourceNode, String)> {
+    let node = match active_resource_node(source, node_id) {
+        GraphLookup::Found(node) => node,
+        GraphLookup::Absent => return GraphLookup::Absent,
+        GraphLookup::Error => return GraphLookup::Error,
+    };
+    let by_node = match source.replica.query(
+        "SELECT entry_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND node_id = ?2",
+        &[json!(&source.database), json!(&node.id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_refs_node_error",
+                "companion: neighbour read skipped"
+            );
+            return GraphLookup::Error;
+        }
+    };
+    if by_node.len() != 1 || row_text(&by_node[0], "node_kind") != "Resource" {
+        return GraphLookup::Absent;
+    }
+    let entry_id = row_text(&by_node[0], "entry_id");
+    if entry_id.is_empty() {
+        return GraphLookup::Absent;
+    }
+    let by_entry = match source.replica.query(
+        "SELECT node_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND entry_id = ?2",
+        &[json!(&source.database), json!(&entry_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_refs_entry_error",
+                "companion: neighbour read skipped"
+            );
+            return GraphLookup::Error;
+        }
+    };
+    if by_entry.len() != 1
+        || row_text(&by_entry[0], "node_id") != node.id
+        || row_text(&by_entry[0], "node_kind") != "Resource"
+    {
+        return GraphLookup::Absent;
+    }
+    GraphLookup::Found((node, entry_id))
+}
+
+fn is_live_visible_file(domain: &OpenDomain, entry: &FileEntry) -> Result<bool, FilesError> {
+    if entry.domain != domain.domain
+        || entry.kind != EntryKind::File
+        || entry.lifecycle != EntryLifecycle::Live
+        || keeper_files_api::rules::is_reserved_drive_key(&entry.drive_key)
+        || domain.labelled.contains(&entry.id)
+    {
+        return Ok(false);
+    }
+    let mut visited = HashSet::new();
+    visited.insert(entry.id.clone());
+    let mut parent_id = entry.parent_id.clone();
+    for _ in 0..=keeper_files_api::MAX_DEPTH {
+        if !visited.insert(parent_id.clone()) {
+            return Ok(false);
+        }
+        let Some(parent) = domain.manifest.entry(&parent_id)? else {
+            return Ok(false);
+        };
+        if parent.domain != domain.domain
+            || parent.kind != EntryKind::Dir
+            || parent.lifecycle != EntryLifecycle::Live
+            || keeper_files_api::rules::is_reserved_drive_key(&parent.drive_key)
+            || parent.drive_key != entry.drive_key
+            || domain.labelled.contains(&parent.id)
+        {
+            return Ok(false);
+        }
+        if parent.is_root() {
+            let expected_key = keeper_files_api::ids::drive_key(&domain.domain, &parent.name);
+            return Ok(!is_reserved_drive(&parent.name)
+                && parent.drive_key == expected_key
+                && domain.drives.iter().any(|drive| drive == &parent.name));
+        }
+        parent_id = parent.parent_id;
+    }
+    Ok(false)
+}
+
+fn resolve_file_request(
+    server: &str,
+    domains: &[OpenDomain],
+    req: &NeighbourFileRequest,
+    partial: &mut bool,
+) -> Option<ResolvedNeighbourNode> {
+    let base_path = clean_base_path(&req.base)?;
+    let mut matched: Option<(&OpenDomain, &str, PathBuf)> = None;
+    for domain in domains {
+        for (drive_name, root_path) in &domain.held_mounts {
+            if let Ok(suffix) = base_path.strip_prefix(root_path) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some((domain, drive_name.as_str(), suffix.to_path_buf()));
+            }
+        }
+    }
+    let (domain, drive_name, suffix) = matched?;
+    let drive_rel_path = join_drive_relative(&suffix, &req.relative_path)?;
+    let entry = match domain.manifest.resolve_path(drive_name, &drive_rel_path) {
+        Ok(entry) => entry,
+        Err(FilesError::NotFound(_) | FilesError::NotAFolder(_) | FilesError::PathRefused(_)) => {
+            return None;
+        }
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_file_resolve_error",
+                "companion: neighbour read skipped"
+            );
+            *partial = true;
+            return None;
+        }
+    };
+    match is_live_visible_file(domain, &entry) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_file_visibility_error",
+                "companion: neighbour read skipped"
+            );
+            *partial = true;
+            return None;
+        }
+    }
+    let (exact_drive, exact_path) = match domain.manifest.path_of(&entry) {
+        Ok(exact) => exact,
+        Err(FilesError::Row(_)) => return None,
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_file_path_error",
+                "companion: neighbour read skipped"
+            );
+            *partial = true;
+            return None;
+        }
+    };
+    if exact_drive != drive_name || exact_path != drive_rel_path {
+        return None;
+    }
+    let node = match unique_resource_for_entry(&domain.source, &entry.id) {
+        GraphLookup::Found(node) => node,
+        GraphLookup::Absent => return None,
+        GraphLookup::Error => {
+            *partial = true;
+            return None;
+        }
+    };
+    Some(ResolvedNeighbourNode {
+        server: server.to_owned(),
+        domain: domain.domain.clone(),
+        node_id: node.id,
+        title: node_title_or_name(&node.title, &entry.name),
+        kind: ResolvedNeighbourKind::Changed,
+    })
+}
+
+fn resolve_note_request(
+    server: &str,
+    domains: &[OpenDomain],
+    held_domain_counts: &HashMap<String, usize>,
+    req: &NeighbourNoteRequest,
+    partial: &mut bool,
+) -> Option<ResolvedNeighbourNode> {
+    if held_domain_counts.get(&req.domain).copied() != Some(1) {
+        return None;
+    }
+    let mut matching_domains = domains.iter().filter(|d| d.domain == req.domain);
+    let domain = matching_domains.next()?;
+    if matching_domains.next().is_some() {
+        return None;
+    }
+    match &req.target {
+        NeighbourNoteTarget::Node { node_id } => {
+            let (node, entry_id) = match unique_entry_for_resource_node(&domain.source, node_id) {
+                GraphLookup::Found(found) => found,
+                GraphLookup::Absent => return None,
+                GraphLookup::Error => {
+                    *partial = true;
+                    return None;
+                }
+            };
+            let entry = match domain.manifest.entry(&entry_id) {
+                Ok(Some(entry)) => entry,
+                Ok(None) => return None,
+                Err(_) => {
+                    tracing::debug!(
+                        code = "neighbours_note_entry_error",
+                        "companion: neighbour read skipped"
+                    );
+                    *partial = true;
+                    return None;
+                }
+            };
+            if !is_markdown_name(&entry.name) {
+                return None;
+            }
+            match is_live_visible_file(domain, &entry) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(_) => {
+                    tracing::debug!(
+                        code = "neighbours_note_visibility_error",
+                        "companion: neighbour read skipped"
+                    );
+                    *partial = true;
+                    return None;
+                }
+            }
+            Some(ResolvedNeighbourNode {
+                server: server.to_owned(),
+                domain: domain.domain.clone(),
+                node_id: node.id,
+                title: node_title_or_name(&node.title, &entry.name),
+                kind: note_kind(node.properties.as_ref()),
+            })
+        }
+        NeighbourNoteTarget::Path { path } => {
+            let clean_path = clean_relative_path(path, false)?;
+            let mut matched_entry: Option<FileEntry> = None;
+            for drive_name in &domain.drives {
+                if is_reserved_drive(drive_name) {
+                    continue;
+                }
+                let entry = match domain.manifest.resolve_path(drive_name, &clean_path) {
+                    Ok(entry) => entry,
+                    Err(
+                        FilesError::NotFound(_)
+                        | FilesError::NotAFolder(_)
+                        | FilesError::PathRefused(_),
+                    ) => continue,
+                    Err(_) => {
+                        tracing::debug!(
+                            code = "neighbours_note_resolve_error",
+                            "companion: neighbour read skipped"
+                        );
+                        *partial = true;
+                        return None;
+                    }
+                };
+                if entry.lifecycle != EntryLifecycle::Live {
+                    continue;
+                }
+                let (exact_drive, exact_path) = match domain.manifest.path_of(&entry) {
+                    Ok(exact) => exact,
+                    Err(FilesError::Row(_)) => continue,
+                    Err(_) => {
+                        tracing::debug!(
+                            code = "neighbours_note_path_error",
+                            "companion: neighbour read skipped"
+                        );
+                        *partial = true;
+                        return None;
+                    }
+                };
+                if exact_drive != *drive_name || exact_path != clean_path {
+                    continue;
+                }
+                if matched_entry.is_some() {
+                    return None;
+                }
+                matched_entry = Some(entry);
+            }
+            let entry = matched_entry?;
+            if !is_markdown_name(&entry.name) {
+                return None;
+            }
+            match is_live_visible_file(domain, &entry) {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(_) => {
+                    tracing::debug!(
+                        code = "neighbours_note_visibility_error",
+                        "companion: neighbour read skipped"
+                    );
+                    *partial = true;
+                    return None;
+                }
+            }
+            let node = match unique_resource_for_entry(&domain.source, &entry.id) {
+                GraphLookup::Found(node) => node,
+                GraphLookup::Absent => return None,
+                GraphLookup::Error => {
+                    *partial = true;
+                    return None;
+                }
+            };
+            Some(ResolvedNeighbourNode {
+                server: server.to_owned(),
+                domain: domain.domain.clone(),
+                node_id: node.id,
+                title: node_title_or_name(&node.title, &entry.name),
+                kind: note_kind(node.properties.as_ref()),
+            })
+        }
+    }
 }
 
 fn of_domain(
@@ -569,16 +3018,17 @@ impl crate::Core {
     /// (E02-REQ-03): history treats drives that are still opening as starting
     /// (`HqDrives::opening`) and re-sweeps once `CompanionHost::bound` signals
     /// `Notice::DrivesChanged`.
-    pub async fn follow_companion(self: Arc<Self>, mut quit: tokio::sync::watch::Receiver<bool>) {
-        if *quit.borrow() {
+    pub async fn follow_companion(self: Arc<Self>, quit: tokio::sync::watch::Receiver<bool>) {
+        if *quit.borrow() || !self.companion.has_server() {
             return;
         }
         let companion = Arc::clone(self.companion.companion());
-        companion
-            .follow(async move {
-                let _ = quit.wait_for(|quit| *quit).await;
-            })
-            .await;
+        let mut follow_quit = quit.clone();
+        let follow = companion.follow(async move {
+            let _ = follow_quit.wait_for(|done| *done).await;
+        });
+        let watch = self.companion.watch_drives(quit);
+        tokio::join!(follow, watch);
     }
 }
 

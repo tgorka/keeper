@@ -197,11 +197,27 @@ pub fn main(args: Args) -> u8 {
     else {
         return EXIT_FAILURE;
     };
+    // I1: when the listener (or offline data dir) stands locked or in recovery,
+    // refuse explicitly with exit 5 / 6 and keeper's fixed sentence on stderr
+    // instead of silently falling back to an empty surface with exit 0.
+    // Both `mcp --context` and `McpDoor` / `ContextDoor` reuse the single
+    // probed connection instead of closing and reconnecting (AC-9).
     if args.context {
-        return kce::serve(&runtime, &data_dir);
+        let client = match runtime.block_on(probe_kce_client(&data_dir)) {
+            Ok(client) => client,
+            Err(refusal) => {
+                eprintln!("keeper-cli mcp: {}", refusal.detail);
+                return refusal.exit;
+            }
+        };
+        return kce::serve(&runtime, &data_dir, client);
     }
     runtime.block_on(async move {
         let door = Door::new(data_dir);
+        if let Some(refusal) = door.probe_closed().await {
+            eprintln!("keeper-cli mcp: {}", refusal.detail);
+            return refusal.exit;
+        }
         if let Some(path) = args.context_binding {
             let Some(server) = context::ContextDoor::load(door, &path) else {
                 return EXIT_CONFIG;
@@ -211,6 +227,34 @@ pub fn main(args: Args) -> u8 {
         let surface = decide(&door).await;
         serve(McpDoor { door, surface }).await
     })
+}
+
+async fn probe_kce_client(
+    data_dir: &std::path::Path,
+) -> Result<Option<keeper_wire_api::client::Client>, crate::modes::Refusal> {
+    match keeper_wire_api::client::Client::connect(data_dir, "keeper-cli mcp --context").await {
+        Ok(client) => {
+            if let Some(refusal) =
+                crate::modes::Refusal::protection_from_hello(client.server_hello().state.as_deref())
+            {
+                client.close().await;
+                return Err(refusal);
+            }
+            Ok(Some(client))
+        }
+        Err(keeper_wire_api::client::ClientError::Refused(error))
+            if matches!(
+                error.reason.as_deref(),
+                Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+            ) =>
+        {
+            Err(crate::modes::Refusal::from_wire(error))
+        }
+        Err(_) => match crate::modes::Refusal::protection(crate::state::closed(data_dir)) {
+            Some(refusal) => Err(refusal),
+            None => Ok(None),
+        },
+    }
 }
 
 async fn serve(server: impl ServerHandler) -> u8 {
@@ -559,26 +603,51 @@ impl McpDoor {
         Ok(result)
     }
 
+    /// Refuse any tool without a privacy declaration BEFORE executing it.
+    async fn run_if_declared<F, Fut>(name: &str, run: F) -> CallToolResult
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Value, ToolError>>,
+    {
+        if let Err(detail) = surface::ensure_declared(name) {
+            return failed(&ToolError::new(Code::Refused, detail));
+        }
+        match run().await {
+            Ok(structured) => answer(structured),
+            Err(error) => failed(&error),
+        }
+    }
+
     async fn tool(&self, request: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         let args = request.arguments.unwrap_or_default();
-        let outcome = match request.name.as_ref() {
-            SEARCH => self.search(&args).await,
-            DESCRIBE => self.describe(&args).await,
-            CALL => self.call(&args).await,
-            atlas::SHOW_ATLAS if self.surface.card => atlas::show_atlas(&self.door, &args).await,
-            atlas::OPEN_IN_ATLAS if self.surface.card => {
-                atlas::open_in_atlas(&self.door, &args).await
-            }
+        let name = request.name.as_ref();
+        let pinned = match name {
+            SEARCH | DESCRIBE | CALL => None,
+            atlas::SHOW_ATLAS | atlas::OPEN_IN_ATLAS if self.surface.card => None,
+            // Only an unknown tool is a protocol error.
             name => match self.surface.pinned_operation(name) {
-                Some(entry) => self.pinned(entry, args).await,
-                // Only an unknown tool is a protocol error.
+                Some(entry) => Some(entry),
                 None => return Err(McpError::invalid_params("unknown tool", None)),
             },
         };
-        Ok(match outcome {
-            Ok(structured) => answer(structured),
-            Err(error) => failed(&error),
+        Ok(Self::run_if_declared(name, || async move {
+            match name {
+                SEARCH => self.search(&args).await,
+                DESCRIBE => self.describe(&args).await,
+                CALL => self.call(&args).await,
+                atlas::SHOW_ATLAS if self.surface.card => {
+                    atlas::show_atlas(&self.door, &args).await
+                }
+                atlas::OPEN_IN_ATLAS if self.surface.card => {
+                    atlas::open_in_atlas(&self.door, &args).await
+                }
+                _ => match pinned {
+                    Some(entry) => self.pinned(entry, args).await,
+                    None => Err(ToolError::new(Code::Refused, keeper_private::SENTENCE)),
+                },
+            }
         })
+        .await)
     }
 }
 
@@ -663,5 +732,27 @@ mod tests {
     #[test]
     fn the_search_note_is_short() {
         assert!(PRESENT_NOTE.len() <= 60, "{}", PRESENT_NOTE.len());
+    }
+
+    #[tokio::test]
+    async fn undeclared_tool_is_refused_before_execution() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let executed = AtomicBool::new(false);
+        let result = super::McpDoor::run_if_declared("undeclared_tool", || async {
+            executed.store(true, Ordering::SeqCst);
+            Ok(serde_json::json!({"ok": true}))
+        })
+        .await;
+        assert!(
+            !executed.load(Ordering::SeqCst),
+            "undeclared tool handler must never execute"
+        );
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_string(&result.content).expect("content json");
+        assert!(
+            text.contains(keeper_private::SENTENCE),
+            "refusal message missing: {text}"
+        );
     }
 }

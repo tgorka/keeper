@@ -36,6 +36,7 @@ keeper ships no server URL).
 | `files-facts.json` | the extractors' data file (*What a file says about itself*, story 122.6): per extractor and version its media types by signature, budget family and closed keys with type and bound, the marker, and the bounds (sniff bytes, budgets, time, concurrency, rows a call, text and facts sizes); hand-written, never generated; a version is never edited, only added |
 | `files-facts.vectors.json` | the facts contract's shared vectors: selections, overlays, facts accepted and refused, cut text values, untrusted paths, listing order and `files.record_facts` cases with every refusal code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `outside-content.vectors.json` | whose text a file in `inbox` is (*Whose text in `inbox` an agent may read*): the facts of a file that is its person's own text (`base`), what each case changes of them and its answer, `own` or `outside` (`cases[]`), a saved panel `outside` by its name, what a download grant answers an agent for a file anywhere in a drive (`outside_content[]`) and how that answer is read (`grants[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
+| `private.vectors.json` | whether a note is marked `private` (*Marked private*): which tags are the mark (`tags[]`), and what a text says of itself, `private`, `open` or `unknown` (`texts[]`); hand-written, never generated, and reproduced by every implementation |
 | `files-retention.vectors.json` | which old versions of a file may go (*Which old versions may go*): the facts of a content that is due (`base`), what each case changes of them, the setting or the time, and its answer, `kept`, `due` or `removed`, with the line of the keep list that keeps it (`cases[]`); what a file's operations tell of its versions (`histories[]`); what is left of an owner's start as the setting changes (`starts[]`); `files.start_removal` taken or refused (`start_removal[]`), the params and answers of `files.old_versions`, and what a refusal says of a removed content (`refusals[]`); hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-files-api`) |
 | `files-facts.test-overlay.json` | a test-only overlay of `files-facts.json` adding the fixture extractor `test_text` (122.6-AC13); loaded by tests on both sides, never by a release build |
 | `settings.vectors.json` | the settings contract's shared vectors (*Settings*): record ids and keys, who may write a record, a device record and shared configuration, the setting for old versions that a domain's documents make (`versionsLayers[]`), adoption, the `settings_owner` scope, credential-shaped values, the domain-name check and the blob rule, each accepted or refused with a stable code; hand-written, never generated, and reproduced by every implementation (keeper's in `keeper-settings-api`) |
@@ -2553,6 +2554,25 @@ there again. What a backup holds lives as long as the backup does.
 - A reversal is whole or not at all, so an event of many files cannot be reversed once the content of one of them is
   removed. The others are brought back one by one.
 - A server whose clock runs ahead calls versions due too early.
+
+### Marked private
+
+A note is marked by the tag `private`, or one below it (`private/client`), after a tag's normal form: in its
+properties, in its text, or on its node. `keeper-graph-protocol::private` is the one rule, and
+`private.vectors.json` pins it.
+
+- **In the properties:** `tags` and `tag`, a list or one line; a line is taken apart at commas and spaces. The
+  whole block may stand further in. A comment (`# so`) says nothing; a tag written with its sign (`#private`)
+  counts also where YAML would take it for one.
+- **In the text:** `#private` where a tag may begin, also after a bracket, a quote or a sign of markup. Not in a
+  code span, nor in a block of code that is closed; not in an address (`page#private`, `[x](#private)`), and not
+  escaped (`\#private`).
+- **`unknown`** is the answer when the properties cannot be read as far as the tags go: a block, a list or a
+  quote that never ends, a line that stands less far in than the first, a reference, a merged key, a block of
+  text, an escape in a quoted tag or key. A text that is no UTF-8 or was not read whole is
+  `unknown` as well; that is for the reader to say, not for the rule.
+
+A window shows the mark for `private`. Whoever hands a text on does so for `open` alone.
 
 ### Whose text in `inbox` an agent may read
 

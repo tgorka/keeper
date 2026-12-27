@@ -453,6 +453,7 @@ async fn companion_operations_other_than_keep_do_not_wait_for_binding() {
         "companion.settings",
         "companion.transcript",
         "companion.workflows",
+        "companion.neighbours",
     ] {
         assert!(super::binding_free(free), "{free} should be binding-free");
     }
@@ -1203,6 +1204,7 @@ mod daemon_mode {
                 .collect(),
             domains: Vec::new(),
             vaults: Vec::new(),
+            vault_default_templates: Default::default(),
             server_url: None,
         };
         let digest = keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;
@@ -1286,6 +1288,7 @@ mod daemon_mode {
             ("companion.keep", false),
             ("companion.settings", false),
             ("companion.other_machines", false),
+            ("companion.neighbours", false),
             ("companion.window", false),
             ("companion.window_sign_in", false),
             ("companion.needs", false),
@@ -1337,6 +1340,7 @@ mod daemon_mode {
         assert_eq!(effect_of("companion.workflow_answer"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.workflow_cancel"), Some(Effect::Decide));
         assert_eq!(effect_of("companion.workflow_start"), Some(Effect::Decide));
+        assert_eq!(effect_of("companion.neighbours"), Some(Effect::Secret));
         assert_eq!(effect_of("companion.window"), Some(Effect::Secret));
         // keeper's window refuses `companion.window` at `person_call`,
         // before it travels.

@@ -263,14 +263,15 @@ pub(crate) fn raise(act: impl FnOnce() + Send + 'static) {
     });
 }
 
-/// Let the view's page write down what it holds; `written` is called once it
-/// did, or had its time, or when there is none. The page goes on.
-pub(crate) fn write_down(written: impl FnOnce() + Send + 'static) {
+/// Let the view's page write down what it holds; `written` is called with `true` once the
+/// page confirmed (or when no companion view is open), or `false` if the page timed out or
+/// failed to evaluate. The page goes on.
+pub(crate) fn write_down(written: impl FnOnce(bool) + Send + 'static) {
     on_ground(move |ground| match &*ground.laid.borrow() {
         Some(Laid {
             view: Some(view), ..
-        }) => view.leave(written),
-        _ => written(),
+        }) => view.leave_reporting(written),
+        _ => written(true),
     });
 }
 
@@ -385,6 +386,12 @@ fn taken(pressed: gdk::keys::Key, state: ModifierType) -> Option<Taken> {
         key::F11 => Some(Taken::FullScreen),
         _ => None,
     }
+}
+
+/// Whether the overlay child should be allocated inside keeper's visible page
+/// rectangle rather than parked beyond the right edge (`x = size.0`).
+const fn placed_on_screen(shown: bool, ready: bool, drawn: bool) -> bool {
+    shown && ready && drawn
 }
 
 impl Ground {
@@ -661,8 +668,9 @@ impl Ground {
         let size = (page.width(), page.height());
         let (x, y, width, height) = placement::within(self.rect.get(), self.scale.get(), size)
             .unwrap_or((0, 0, size.0.max(1), size.1.max(1)));
-        // Not to be seen yet: as large as it will be, beyond the edge.
-        let there = self.ready.get() && self.is_drawn();
+        // Not to be seen (hidden or not yet drawn): park beyond the right edge
+        // at its true size so WebKitGTK keeps layout width without covering keeper.
+        let there = placed_on_screen(self.shown.get(), self.ready.get(), self.is_drawn());
         let x = if there { x } else { size.0 };
         gdk::Rectangle::new(x, y, width, height)
     }
@@ -687,7 +695,11 @@ impl Ground {
             clone!(@weak self as ground => move |answer| {
                 let own = f64::from(ground.main.scale_factor());
                 let scale = answer.map_or(1.0, |value| value.to_double() / own);
-                if scale.is_finite() && scale > 0.0 && scale != ground.scale.replace(scale) {
+                if scale.is_finite()
+                    && scale > 0.0
+                    && scale != ground.scale.replace(scale)
+                    && ground.shown.get()
+                {
                     ground.overlay.queue_resize();
                 }
             }),
@@ -760,7 +772,16 @@ impl Ground {
         }
         let Some(view) = self.view() else { return };
         if !self.inside.get() {
-            self.holder.hide();
+            if !self.at_home() {
+                // Old view still in the overlay while renewing to its own window:
+                // hide both the WebView and its holder so Wayland unmaps it at once.
+                view.hide();
+                self.holder.hide();
+                self.overlay.queue_draw();
+            } else {
+                self.holder.hide();
+                view.show();
+            }
             // The one thing in its own window: keys go there without a press.
             if self.at_home() && !view.has_focus() && !view.is_focus() {
                 view.grab_focus();
@@ -777,10 +798,16 @@ impl Ground {
             self.main.grab_focus();
         }
         if self.shown.get() {
+            view.show();
             self.holder.show();
         } else {
+            // Under Wayland, hiding only the parent `gtk::Box` can leave WebKitGTK's
+            // subsurface mapped at its last allocation; hide the WebView itself and
+            // redraw the overlay so keeper's page repaints underneath.
+            view.hide();
             self.holder.hide();
             self.wanted.set(false);
+            self.overlay.queue_draw();
         }
         let seen = self.on_screen();
         if seen && !self.seen.replace(seen) {
@@ -1102,7 +1129,11 @@ impl Ground {
         if self.has_focus() {
             self.main.grab_focus();
         }
+        if let Some(view) = self.view() {
+            view.hide();
+        }
         self.holder.hide();
+        self.overlay.queue_draw();
         if let Some(own) = &*self.own.borrow() {
             own.window.hide();
         }
@@ -1163,6 +1194,16 @@ mod tests {
         let (first, second) = (Name::next(), Name::next());
         assert!(first.is(Some(first)) && second.is(Some(second)));
         assert!(!first.is(Some(second)) && !first.is(None));
+    }
+
+    /// Hidden views are never allocated on screen even when ready and drawn.
+    #[test]
+    fn hidden_view_is_never_allocated_on_screen() {
+        assert!(placed_on_screen(true, true, true));
+        assert!(!placed_on_screen(false, true, true));
+        assert!(!placed_on_screen(true, false, true));
+        assert!(!placed_on_screen(true, true, false));
+        assert!(!placed_on_screen(false, false, false));
     }
 
     /// Four keys are taken before the page, with the locks on or off, and no

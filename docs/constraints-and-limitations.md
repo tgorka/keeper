@@ -796,20 +796,23 @@ What the design does not cover, and what is done about it:
 
 ### Existing platform exceptions
 
-- keeper's window adopts the person's authority (story E02 S3, KD/AD-7 as amended by the E02 S1
-  spike): `KEEPER_SHELL_FD`'s socket-pair end via `libc::fcntl(F_GETFD)`,
-  `BorrowedFd::borrow_raw` and `OwnedFd::from_raw_fd` — the single function-level
-  `#[allow(unsafe_code)]` in `shell_fd::adopt`, `crates/keeper/src/shell_fd.rs`, three
-  `// SAFETY:` comments. A raw `F_GETFD` proves the number open before any borrow; the borrow only
-  reads (`fstat` a socket, `getsockname` `AF_UNIX`, `SO_TYPE` `SOCK_STREAM`) and ends before
-  ownership is taken; then close-on-exec is set again, `std::env::remove_var` forgets the variable,
-  and on Linux `PR_SET_DUMPABLE 0` (rustix). Precondition: it is the first statement of `main`
-  (`crates/keeper/src/main.rs`), before any thread exists — `remove_var` is not thread-safe — and
-  before the process opens a descriptor of its own, so the number names nothing else in the
+- keeper's window adopts descriptors inherited from `keeperd` (story E02 S3, KD/AD-7 as amended by
+  the E02 S1 spike; extended by Story 2.5 for `KEEPER_SHELL_KEY_FD`, `KEEPER_UNLOCK_CTRL_FD`, and
+  `KEEPER_UNLOCK_KEY_FD`): via `libc::fcntl(F_GETFD)`, `BorrowedFd::borrow_raw` and
+  `OwnedFd::from_raw_fd` — the single function-level `#[allow(unsafe_code)]` in
+  `shell_fd::adopt_var`, `crates/keeper/src/shell_fd.rs`, three `// SAFETY:` comments. A raw
+  `F_GETFD` proves the number open (> 2) before any borrow; the borrow only reads (`fstat` matching
+  the expected kind — `S_IFSOCK` + `getsockname` `AF_UNIX` + `SO_TYPE` `SOCK_STREAM` for sockets,
+  or `S_IFIFO` for the one-shot key pipe — rejecting regular files and mismatched types) and ends
+  before ownership is taken; then close-on-exec is set again, `std::env::remove_var` forgets the
+  variable, and `shell_fd::harden_process` sets `RLIMIT_CORE = 0` and (on Linux)
+  `PR_SET_DUMPABLE 0` (rustix). Precondition: `shell_fd::adopt_mode` is the first statement of
+  `main` (`crates/keeper/src/main.rs`), before any thread exists — `remove_var` is not thread-safe —
+  and before the process opens a descriptor of its own, so the number names nothing else in the
   process. A debug build's seam, `KEEPER_TEST_DUMPABLE=1` (`#[cfg(debug_assertions)]`, as
-  `KEEPER_TEST_LOCK_UNSUPPORTED`), skips `PR_SET_DUMPABLE 0` so the end-to-end test can read the
-  window's descriptor table; a release build has no such seam. Linux and macOS compile and test
-  it; `keeperd` starts a window with one on both.
+  `KEEPER_TEST_LOCK_UNSUPPORTED`), leaves `PR_SET_DUMPABLE` unset (while still keeping
+  `RLIMIT_CORE = 0`) so the end-to-end test can read the window's descriptor table; a release build
+  has no such seam. Linux and macOS compile and test it; `keeperd` starts a window with one on both.
 - keeper's window detects a closed `keeperd` pair behind unread bytes on macOS via
   `rustix::event::kqueue::kevent` (`EVFILT_READ` + `EV_ADD | EV_ONESHOT`, zero timeout, reading
   `EV_EOF` or a non-transient `EV_ERROR`; transient `kqueue`/`kevent` errors return `false`): one

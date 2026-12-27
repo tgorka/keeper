@@ -125,6 +125,7 @@ impl Follow {
             Connection::Unsaid => true,
             Connection::Connected => self.doubted,
         };
+        let refusal_seq_before = companion.neighbours().refusal_seq();
         if asks {
             let held = match self.unless_told(server.check()).await {
                 Ok(held) => held,
@@ -167,10 +168,25 @@ impl Follow {
             Err(then) => return then,
         };
         let now_ms = companion.now_ms();
-        companion.listing(|listing| {
+        let switched_env = companion.listing(|listing| {
+            let switched = !listing.environment().is_empty()
+                && listing.environment() != snapshot.environment_id;
             listing.replace(snapshot, now_ms);
             companion.index().renew();
+            switched
         });
+        if switched_env {
+            companion.bump_connection_generation();
+        }
+        if !self.stop.told() && companion.switched_on() {
+            if asks {
+                companion
+                    .neighbours()
+                    .unfence_if_unchanged(refusal_seq_before);
+            } else {
+                companion.neighbours().unfence_transient();
+            }
+        }
         self.snoozes_ms = now_ms;
         companion.notices().say(Notice::Listed);
         companion.notices().moved();
@@ -201,6 +217,9 @@ impl Follow {
                             companion.index().set_reason(None);
                             let now_ms = companion.now_ms();
                             companion.listing(|listing| listing.set_live(true, now_ms));
+                            if !self.stop.told() && companion.switched_on() {
+                                companion.neighbours().unfence_transient();
+                            }
                             companion.notices().moved();
                         }
                         WatchEvent::Lost(error) => {
@@ -211,7 +230,9 @@ impl Follow {
                             lost = Some(error);
                         }
                         // The stream ends next.
-                        WatchEvent::Resync => {}
+                        WatchEvent::Resync => {
+                            not_live(companion, None);
+                        }
                         // What a change reads of the archive waits on them too.
                         WatchEvent::Changed { sequence, change } => {
                             let applied = changed(companion, sequence, change);
@@ -330,6 +351,25 @@ fn not_live(companion: &Companion, reason: Option<CompanionReason>) {
         was
     });
     let news = reason.is_some() && companion.index().set_reason(reason);
+    let terminal = reason.filter(|r| {
+        matches!(
+            r,
+            CompanionReason::NotConnected
+                | CompanionReason::Revoked
+                | CompanionReason::NotYours
+                | CompanionReason::WrongVersion
+                | CompanionReason::NoCli
+                | CompanionReason::Off
+                | CompanionReason::Unavailable
+        )
+    });
+    if let Some(reason) = terminal {
+        companion.neighbours().fence_and_clear(reason);
+        companion.bump_connection_generation();
+    } else if was || news || reason.is_some() {
+        companion.bump_connection_generation();
+        companion.neighbours().invalidate_and_clear();
+    }
     if was || news {
         companion.notices().moved();
     }
@@ -386,7 +426,7 @@ async fn changed(companion: &Companion, sequence: u64, change: Change) {
         let old = id.as_deref().and_then(|id| listing.thread(id).cloned());
         let past = match &change {
             Change::Row(row) => slot.listed(&row.id),
-            Change::RowGone(id) => slot.gone(id),
+            Change::RowGone(id) => slot.gone(id, sequence),
             Change::Project(_) | Change::ProjectGone(_) => None,
         };
         let applied = listing.apply(sequence, change.clone(), now_ms);
@@ -398,12 +438,25 @@ async fn changed(companion: &Companion, sequence: u64, change: Change) {
     let root = |row: &ThreadRecord| row.subagent_of.is_none();
     match change {
         Change::Row(row) => {
+            let snapshot_changed = old.as_ref().is_none_or(|prev| {
+                prev.project_id != row.project_id
+                    || prev.updated_at_ms != row.updated_at_ms
+                    || prev.active != row.active
+                    || prev.finished.as_ref().map(|run| run.id.as_str())
+                        != row.finished.as_ref().map(|run| run.id.as_str())
+            });
+            if snapshot_changed {
+                companion
+                    .neighbours()
+                    .invalidate_thread_changed(&row, now_ms);
+            }
             companion.notices().moved();
             if root(&row) {
                 said(companion, old.as_ref(), row);
             }
         }
         Change::RowGone(id) => {
+            companion.neighbours().invalidate_thread(&id, now_ms);
             // Archived or deleted, or gone from the archive itself: only the
             // archive tells. It may be of no row known here, one settled long
             // ago and not read yet.
@@ -419,10 +472,14 @@ async fn changed(companion: &Companion, sequence: u64, change: Change) {
             }
         }
         Change::Project(_) => {
+            companion.neighbours().prune_starts(now_ms);
+            companion.neighbours().invalidate_and_clear();
             companion.notices().moved();
             companion.notices().say(Notice::ProjectChanged);
         }
         Change::ProjectGone(_) => {
+            companion.neighbours().prune_starts(now_ms);
+            companion.neighbours().invalidate_and_clear();
             companion.notices().moved();
         }
     }

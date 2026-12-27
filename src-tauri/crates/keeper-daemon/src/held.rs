@@ -7,6 +7,8 @@
 //! needs no restart. The live files a page has open belong to the core and not to a binding:
 //! each binding only tells them which replicas there are now ([`LiveRegistry::hold`]).
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,6 +17,8 @@ use keeper_files::module::{FilesBinding, FilesModule, LiveRegistry, Opener};
 use keeper_files::{Files, Layout};
 use keeper_hq_client::Hq;
 use keeper_ports::{LinkState, Source};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use keeper_private::Door;
 use tokio::sync::watch;
 
 use crate::Core;
@@ -47,6 +51,81 @@ pub fn server_and_state(data_dir: &Path) -> (String, PathBuf) {
     (server, state)
 }
 
+/// The domain and the drive whose folder the notes vault `vault` is, among the held
+/// `sources` of `server`: a vault has the drive's own id.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn drive_of_vault<'a>(
+    server: &str,
+    sources: &'a [Source],
+    vault: &str,
+) -> Option<(&'a Source, String)> {
+    let roots = "SELECT DISTINCT drive_key AS drive FROM files_entries WHERE id = parent_id";
+    sources.iter().find_map(|source| {
+        let rows = source.replica.query(roots, &[]).ok()?;
+        let drives = rows.iter().filter_map(|row| {
+            let (_, drive) = row.get("drive")?.as_str()?.split_once('/')?;
+            Some(drive.to_owned())
+        });
+        let of = |drive: &String| {
+            keeper_files_api::roles::FilesRef::new(server, &source.database, drive).drive_id()
+                == vault
+        };
+        Some((source, drives.into_iter().find(of)?))
+    })
+}
+
+/// Optional lookup for a drive's configured `notes` role subfolder.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) type RoleSubfolder = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
+/// Tells the notes module which notes are marked private: each text by itself, and
+/// the rest by the rows of the drive whose folder the vault is.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) struct NotesDoor {
+    pub(crate) door: Door,
+    pub(crate) server: String,
+    pub(crate) sources: Vec<Source>,
+    /// Optional lookup for a drive's configured `notes` role subfolder when the
+    /// vault port does not supply one.
+    pub(crate) role_subfolder: Option<RoleSubfolder>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl keeper_core_adapter::notes::Shut for NotesDoor {
+    fn open_text(&self, text: &str) -> bool {
+        self.door.open_text(text)
+    }
+
+    fn left_out(
+        &self,
+        vault: &str,
+        subfolder: Option<&str>,
+        notes: &[&str],
+    ) -> Result<HashSet<String>, String> {
+        // The window `keeperd` serves holds no domain. Every caller comes through
+        // `keeperd` then, whose host looks the answer through by these rows.
+        if self.sources.is_empty() || !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+            return Ok(HashSet::new());
+        }
+        let (source, drive) = drive_of_vault(&self.server, &self.sources, vault)
+            .ok_or("no drive of this device is this vault")?;
+        let resolved = match subfolder.filter(|s| !s.is_empty()) {
+            Some(sub) => sub.to_owned(),
+            None => match &self.role_subfolder {
+                Some(lookup) => lookup(&source.database, &drive)?,
+                None => String::new(),
+            },
+        };
+        self.door
+            .notes_left_out(&self.server, source, &drive, &resolved, notes)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// What each text of a drive says about being marked private, by its content id
+/// (`keeper_private`): no text and no name, and made anew where it is gone.
+pub(crate) const PRIVATE_DB: &str = "private.db";
+
 /// The files module over the held `sources` of `server`, with keeper's own
 /// window in front of it: each domain opened with its transfer at every call,
 /// as the Files view opens it.
@@ -74,7 +153,10 @@ pub(crate) fn files_module<H: Holder + ?Sized>(
         })
         .collect();
     let kept = data_dir.to_path_buf();
-    FilesModule::new(bindings)
+    let files = FilesModule::new(bindings);
+    let door = files.door(Some(&data_dir.join(PRIVATE_DB)));
+    files
+        .behind(door)
         .over_live(Arc::clone(live))
         .owned_by(Arc::new(move |server, source| {
             keeper_accounts::own_now(&kept, server, source)

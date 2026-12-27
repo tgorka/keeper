@@ -40,6 +40,7 @@
 
 mod capture;
 mod journey;
+mod lock;
 mod messages;
 mod print;
 mod voice_pill;
@@ -53,6 +54,7 @@ pub(crate) use capture::CAPTURE_COMMANDS;
 pub(crate) use journey::{
     DETACHED_LIVE, DETACHED_READS, DETACHED_READ_MODULES, DETACHED_WRITES, JOURNEY_COMMANDS,
 };
+pub(crate) use lock::{LOCKED_COMMANDS, WINDOW_LOCKED};
 pub(crate) use messages::MESSAGES_COMMANDS;
 #[cfg(test)]
 pub(crate) use messages::{MESSAGES_OPERATIONS, MESSAGES_SENDS};
@@ -129,6 +131,31 @@ pub(crate) const REFUSED: WindowRefused = WindowRefused {
     retryable: false,
 };
 
+/// Whether webview `label` may invoke `command` while the window lock gate is
+/// closed (`E02-REQ-26`): ONLY [`LOCKED_COMMANDS`] on `main`, nothing on any
+/// other window.
+#[must_use]
+pub(crate) fn admits_when_locked(label: &str, command: &str) -> bool {
+    crate::core_ipc::is_main_window(label) && LOCKED_COMMANDS.contains(&command)
+}
+
+/// Decide whether webview `label` may invoke `command` right now, checking the
+/// process-global window lock gate (`E02-REQ-26`) before the per-window allowlist.
+pub(crate) fn check_gate(label: &str, command: &str) -> Result<(), &'static WindowRefused> {
+    if crate::window_lock::is_locked() {
+        return if admits_when_locked(label, command) {
+            Ok(())
+        } else {
+            Err(&WINDOW_LOCKED)
+        };
+    }
+    if admits(label, command) {
+        Ok(())
+    } else {
+        Err(&REFUSED)
+    }
+}
+
 /// Run `handler` for `invoke` when its window may invoke its command, else
 /// reject it unrun. Answers what Tauri's handler contract answers: whether
 /// the command was handled.
@@ -138,12 +165,22 @@ pub(crate) fn gate<R: tauri::Runtime>(
 ) -> bool {
     let command = invoke.message.command();
     let label = invoke.message.webview_ref().label();
-    if admits(label, command) {
-        return handler(invoke);
+    match check_gate(label, command) {
+        Ok(()) => handler(invoke),
+        Err(err) => {
+            if err.reason == WINDOW_LOCKED.reason {
+                tracing::warn!(
+                    command,
+                    window = label,
+                    "ipc: invoke refused while window is locked"
+                );
+            } else {
+                tracing::warn!(command, window = label, "ipc: a window's invoke refused");
+            }
+            invoke.resolver.reject(err.clone());
+            true
+        }
     }
-    tracing::warn!(command, window = label, "ipc: a window's invoke refused");
-    invoke.resolver.reject(REFUSED);
-    true
 }
 
 /// The companion module's operations as the gate names them (CO/AD-4): its

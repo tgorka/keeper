@@ -102,6 +102,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "the target a keeper:// link addresses, under the caller's reach",

@@ -29,7 +29,7 @@ use tokio::sync::{watch, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
-use crate::{CheckedPeer, Counter, Dispatch, Mode, Shared, STANDING};
+use crate::{CheckedPeer, Counter, Dispatch, LockState, Mode, Shared, STANDING};
 
 /// A call's place: one on its connection and one on the listener, given back
 /// when the last holder drops it (the written terminal frame and, for a
@@ -120,8 +120,11 @@ struct Conn {
     shared: Arc<Shared>,
     places: Arc<Counter>,
     /// What this connection serves, as the listener's mode was when it
-    /// began: `None` is the launcher alone (KD/AD-17).
+    /// began: `None` is the launcher alone (KD/AD-17) or closed (`locked` /
+    /// `recovery`, D-118).
     dispatch: Option<Arc<dyn Dispatch>>,
+    /// Present when this connection began in a closed protection state.
+    closed_state: Option<LockState>,
     /// The listener's mode, seen as this connection began: it has changed
     /// once the connection is to end, before anything here ended it.
     mode: watch::Receiver<Mode>,
@@ -135,6 +138,7 @@ struct Conn {
 fn moved(mode: &Mode) -> &'static str {
     match mode {
         Mode::Launcher => "switched_off",
+        Mode::Closed(state) => state.as_str(),
         Mode::Catalogue(_) => "switched_on",
     }
 }
@@ -547,12 +551,16 @@ pub(crate) async fn serve_halves(
     let _connection = ConnectionPlace(Arc::clone(&shared.connections));
     // The mode this connection serves for its whole life: a change closes it.
     let mut mode = shared.mode.subscribe();
-    let dispatch = match &*mode.borrow_and_update() {
-        Mode::Launcher => None,
-        Mode::Catalogue(dispatch) => Some(
-            dispatch
-                .connection()
-                .unwrap_or_else(|| Arc::clone(dispatch)),
+    let (dispatch, closed_state) = match &*mode.borrow_and_update() {
+        Mode::Launcher => (None, None),
+        Mode::Closed(state) => (None, Some(*state)),
+        Mode::Catalogue(dispatch) => (
+            Some(
+                dispatch
+                    .connection()
+                    .unwrap_or_else(|| Arc::clone(dispatch)),
+            ),
+            None,
         ),
     };
     let switch = shared.launcher.as_ref().and_then(|own| own.switch());
@@ -566,6 +574,7 @@ pub(crate) async fn serve_halves(
         places: Arc::new(Counter::new(shared.limits.per_connection)),
         shared,
         dispatch,
+        closed_state,
         mode: mode.clone(),
         switch,
         peer,
@@ -590,6 +599,29 @@ pub(crate) async fn serve_halves(
             conn.idle().await;
             conn.end(Some(WireError::fixed(Code::Unavailable, "stopping")));
         })
+    };
+    // If `serve_halves` is aborted externally (for example by `attach_pair`'s
+    // `JoinSet::abort_all` when a spawned window disconnects before attaching),
+    // ensure `drainer` and `writer` are aborted so neither retains `Arc<Conn>`
+    // (and any dispatcher/store handles behind it) across relock.
+    struct ServeCleanup {
+        conn: Arc<Conn>,
+        drainer: AbortHandle,
+        writer: AbortHandle,
+    }
+    impl Drop for ServeCleanup {
+        fn drop(&mut self) {
+            self.drainer.abort();
+            if !self.conn.lock().closed {
+                self.conn.end(None);
+            }
+            self.writer.abort();
+        }
+    }
+    let _cleanup = ServeCleanup {
+        conn: Arc::clone(&conn),
+        drainer: drainer.abort_handle(),
+        writer: writer.abort_handle(),
     };
     tokio::select! {
         () = reader.run() => {}
@@ -848,11 +880,17 @@ impl Reader {
             ));
             return Next::Read;
         };
-        // The launcher alone (KD/AD-17): the wire is off, and no call,
-        // stream or catalogue is served.
+        // The launcher alone (KD/AD-17) or closed protection state (D-118): no
+        // call, stream or catalogue is served.
         let Some(dispatch) = self.conn.dispatch.clone() else {
-            let wire_off = WireError::fixed(Code::Refused, "wire_off");
-            self.answer_now(frame_kind, &call_id, place, wire_off);
+            let error = match self.conn.closed_state {
+                Some(LockState::Locked) => WireError::fixed(Code::Unavailable, "locked"),
+                Some(LockState::Recovery) => {
+                    WireError::fixed(Code::Unavailable, "recovery").retryable(false)
+                }
+                None => WireError::fixed(Code::Refused, "wire_off"),
+            };
+            self.answer_now(frame_kind, &call_id, place, error);
             return Next::Read;
         };
         // 6. The dispatcher.
@@ -1051,7 +1089,7 @@ impl Reader {
             }
         }
         self.hello = true;
-        // The launcher alone names no catalogue and no module (KD/AD-16).
+        // The launcher alone or closed state names no catalogue and no module (KD/AD-16, D-118).
         let (app_version, catalogue_digest, state) = match &self.conn.dispatch {
             Some(dispatch) => (dispatch.app_version(), dispatch.catalogue_digest(), None),
             None => (
@@ -1062,7 +1100,12 @@ impl Reader {
                     .map(|launcher| launcher.app_version())
                     .unwrap_or_default(),
                 String::new(),
-                Some("launcher".to_owned()),
+                Some(
+                    self.conn
+                        .closed_state
+                        .map_or(keeper_wire_api::STATE_LAUNCHER, LockState::as_str)
+                        .to_owned(),
+                ),
             ),
         };
         let limits = self.conn.limits();
@@ -1200,18 +1243,31 @@ impl Reader {
         let Some((generation, place)) = self.enter(&call_id, Kind::Command, place) else {
             return;
         };
-        // The deadline, decided by whoever comes first.
-        let conn = Arc::clone(&self.conn);
+        // The deadline, decided by whoever comes first. Holds only a `Weak`
+        // handle so a completed command or closing connection is never retained
+        // until the 120s deadline elapses, and aborts as soon as the command
+        // task finishes or is dropped.
+        struct AbortOnDrop(AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let timer_conn = Arc::downgrade(&self.conn);
         let id = call_id.clone();
-        tokio::spawn(async move {
+        let timer = tokio::spawn(async move {
             tokio::time::sleep(deadline).await;
-            conn.decide_with(&id, Some(generation), |entry| {
-                reply_frame(&id, Err(deadline_error(&id, entry.started)))
-            });
+            if let Some(conn) = timer_conn.upgrade() {
+                conn.decide_with(&id, Some(generation), |entry| {
+                    reply_frame(&id, Err(deadline_error(&id, entry.started)))
+                });
+            }
         });
+        let timer_guard = AbortOnDrop(timer.abort_handle());
         let conn = Arc::clone(&self.conn);
         let id = call_id.clone();
         let task = tokio::spawn(async move {
+            let _timer = timer_guard;
             // The task's share of the place: a started command keeps it
             // until its handler has returned.
             let _place = place;

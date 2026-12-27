@@ -175,6 +175,7 @@ const fn spec(
         effect,
         summary: "fixture",
         scope: Scope::App,
+        private: keeper_runtime_api::Private::CarriesNone,
         proposal,
         input: schema,
         output: schema,
@@ -301,6 +302,22 @@ impl WireHost for Switch {
     }
     fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(NoFacts)
+    }
+    // Nothing here is marked private.
+    fn names_private(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        _: &serde_json::Value,
+        _: bool,
+    ) -> bool {
+        false
+    }
+    fn without_private(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        Some(answer)
     }
     fn actor(&self, _: &DomainRef) -> Option<String> {
         None

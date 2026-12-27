@@ -36,10 +36,23 @@ const UNCERTAIN: &str =
     "keeper went away before it acknowledged this. It is not known whether the \
      proposal arrived: do not send it again, and tell the person to look at what waits for them.";
 
-pub(super) fn serve(runtime: &Runtime, data_dir: &Path) -> u8 {
+/// Every tool dispatched by `keeper-cli mcp --context` (`kce.read` and `kce.propose`).
+#[cfg(test)]
+pub(super) const TOOLS: [&str; 8] = [
+    "context_map",
+    "context_focus",
+    "context_query",
+    "context_search",
+    "context_read",
+    "context_assemble",
+    "context_expand",
+    "memory_propose",
+];
+
+pub(super) fn serve(runtime: &Runtime, data_dir: &Path, client: Option<Client>) -> u8 {
     let session = Session {
         data_dir,
-        client: None,
+        client,
         anew: false,
     };
     match session.run(runtime, io::stdin().lock(), io::stdout().lock()) {
@@ -59,6 +72,8 @@ struct Session<'a> {
 /// What became of a request.
 enum Outcome {
     Answered(Value),
+    /// keeper's data is locked or needs recovery; carries keeper's fixed sentence.
+    Closed(String),
     /// It was not sent, or keeper refused it.
     Failed,
     /// The connection ended while it was under way.
@@ -116,12 +131,30 @@ impl Session<'_> {
         let Some(client) = self.client.as_ref() else {
             return Outcome::Failed;
         };
+        if let Some(state) = client.server_hello().state.as_deref().filter(|state| {
+            matches!(
+                *state,
+                keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY
+            )
+        }) {
+            return Outcome::Closed(
+                keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, state).to_owned(),
+            );
+        }
         let options = CallOptions {
             door: Some(Door::Mcp),
             ..CallOptions::default()
         };
         match client.call(operation, input, options).await {
             Ok(value) => Outcome::Answered(value),
+            Err(error)
+                if matches!(
+                    error.reason.as_deref(),
+                    Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+                ) =>
+            {
+                Outcome::Closed(error.message)
+            }
             Err(_) if client.is_closed() => Outcome::Lost,
             Err(_) => Outcome::Failed,
         }
@@ -138,6 +171,7 @@ impl Session<'_> {
                 }
                 return value;
             }
+            Outcome::Closed(sentence) => return failed(&sentence),
             Outcome::Lost if operation == "kce.propose" => UNCERTAIN,
             _ if self.anew => ANEW,
             _ => UNAVAILABLE,
@@ -187,6 +221,7 @@ impl Session<'_> {
             "tools/list" => {
                 let tools = match self.call("kce.tools", json!({})).await {
                     Outcome::Answered(tools) if tools.is_array() => tools,
+                    Outcome::Closed(sentence) => return Some(error(id, -32603, &sentence)),
                     _ => return Some(error(id, -32603, UNAVAILABLE)),
                 };
                 let mut list = json!({});
@@ -194,12 +229,16 @@ impl Session<'_> {
                 list
             }
             "tools/call" => {
-                let operation = match fields.get("name").and_then(Value::as_str) {
-                    Some("memory_propose") => "kce.propose",
-                    Some(
-                        "context_map" | "context_focus" | "context_query" | "context_search"
-                        | "context_read" | "context_assemble" | "context_expand",
-                    ) => "kce.read",
+                let Some(tool_name) = fields.get("name").and_then(Value::as_str) else {
+                    return Some(error(id, -32602, "Invalid params"));
+                };
+                if super::surface::ensure_declared(tool_name).is_err() {
+                    return Some(error(id, -32602, "Invalid params"));
+                }
+                let operation = match tool_name {
+                    "memory_propose" => "kce.propose",
+                    "context_map" | "context_focus" | "context_query" | "context_search"
+                    | "context_read" | "context_assemble" | "context_expand" => "kce.read",
                     _ => return Some(error(id, -32602, "Invalid params")),
                 };
                 fields.remove("_meta");
@@ -501,5 +540,176 @@ mod tests {
             json!({"isError":true,"content":[{"type":"text","text":"Context unavailable"}]})
         );
         assert_eq!(replies[5], json!({"jsonrpc":"2.0","id":5,"result":{}}));
+    }
+
+    /// I1: when a connected listener stands locked or in recovery, `mcp --context`
+    /// reports keeper's fixed locked/recovery sentence on both `tools/list` and
+    /// `tools/call` instead of swallowing it into generic `"Context unavailable"`,
+    /// and works cleanly with explicit `0700` wire permissions under any umask.
+    #[tokio::test]
+    async fn reports_locked_and_recovery_instead_of_swallowing_to_unavailable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::UnixListener;
+
+        for state_name in [
+            keeper_wire_api::STATE_LOCKED,
+            keeper_wire_api::STATE_RECOVERY,
+        ] {
+            let dir = tempfile::Builder::new()
+                .prefix("kce-lock")
+                .tempdir_in("/tmp")
+                .expect("dir");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod root 0700");
+            let wire = dir.path().join("wire");
+            std::fs::create_dir_all(&wire).expect("wire");
+            std::fs::set_permissions(&wire, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod wire 0700");
+            let sock = wire.join("wire.sock");
+            let listener = UnixListener::bind(&sock).expect("bind");
+            let expected =
+                keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, state_name);
+
+            let server = async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut buf = String::new();
+                let _ = reader.read_line(&mut buf).await.expect("hello");
+                let hello = json!({
+                    "type": "hello",
+                    "wire": keeper_wire_api::WIRE_V1,
+                    "app_version": "0.14.4",
+                    "catalogue_digest": "",
+                    "max_line_bytes": keeper_wire_api::MAX_LINE_BYTES,
+                    "max_in_flight": 64,
+                    "state": state_name,
+                });
+                write
+                    .write_all(format!("{hello}\n").as_bytes())
+                    .await
+                    .expect("write hello");
+                // Hold the connection open until the client finishes both requests.
+                let _ = reader.read_line(&mut buf).await;
+            };
+            let client = async {
+                let mut session = Session {
+                    data_dir: dir.path(),
+                    client: None,
+                    anew: false,
+                };
+                // 1. `tools/list` must report keeper's locked/recovery sentence.
+                let list_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/list",
+                    "params": {}
+                });
+                let list_reply = session.respond(&line(&list_req)).await.expect("response");
+                assert_eq!(list_reply["error"]["code"], json!(-32603), "{list_reply}");
+                assert_eq!(
+                    list_reply["error"]["message"],
+                    json!(expected),
+                    "{list_reply}"
+                );
+
+                // 2. `tools/call` must also report keeper's locked/recovery sentence.
+                let call_req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "context_map", "arguments": {}}
+                });
+                let call_reply = session.respond(&line(&call_req)).await.expect("response");
+                assert_eq!(call_reply["result"]["isError"], json!(true), "{call_reply}");
+                assert_eq!(
+                    call_reply["result"]["content"][0]["text"],
+                    json!(expected),
+                    "{call_reply}"
+                );
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(server, client);
+            })
+            .await
+            .expect("finished");
+        }
+    }
+
+    /// I1: handing a pre-connected `Client` from startup probing to `kce::Session`
+    /// reuses that single connection instead of closing and reconnecting.
+    #[tokio::test]
+    async fn reuses_probed_client_without_reconnecting() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::Builder::new()
+            .prefix("kce-reuse")
+            .tempdir_in("/tmp")
+            .expect("dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("chmod root 0700");
+        let wire = dir.path().join("wire");
+        std::fs::create_dir_all(&wire).expect("wire");
+        std::fs::set_permissions(&wire, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod wire 0700");
+        let listener = UnixListener::bind(wire.join("wire.sock")).expect("bind");
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut buf = String::new();
+            let _ = reader.read_line(&mut buf).await.expect("hello");
+            let hello = json!({
+                "type": "hello",
+                "wire": keeper_wire_api::WIRE_V1,
+                "app_version": "0.14.4",
+                "catalogue_digest": "d",
+                "max_line_bytes": keeper_wire_api::MAX_LINE_BYTES,
+                "max_in_flight": 64,
+            });
+            write
+                .write_all(format!("{hello}\n").as_bytes())
+                .await
+                .expect("write hello");
+            buf.clear();
+            let _ = reader.read_line(&mut buf).await.expect("call");
+            let frame: Value = serde_json::from_str(&buf).expect("json");
+            let reply = json!({
+                "type": "reply",
+                "call_id": frame["call_id"],
+                "output": [{"name": "context_map"}],
+            });
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .expect("write reply");
+        });
+
+        let probed = Client::connect(dir.path(), "keeper-cli mcp --context")
+            .await
+            .expect("connect");
+        let mut session = Session {
+            data_dir: dir.path(),
+            client: Some(probed),
+            anew: false,
+        };
+        let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}});
+        let reply = session.respond(&line(&list_req)).await.expect("response");
+        assert_eq!(reply["result"]["tools"], json!([{"name": "context_map"}]));
+        server.await.expect("server");
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "must reuse single connection"
+        );
     }
 }

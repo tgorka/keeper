@@ -88,6 +88,8 @@ let decides: symbol | null = null;
 
 function useBoxRoom(boxed: boolean): void {
   const width = usePaneWidth();
+  const room = useContext(RoomContext);
+  const faces = room?.size === "stone" ? room.faces : null;
   const { columns: fold, away, opened, putAway } = useColumnFold((state) => state);
   const openPanels = usePanelsStore((s) => s.panels.filter((panel) => !panel.folded).length);
   const [me] = useState(() => Symbol("notes"));
@@ -99,9 +101,21 @@ function useBoxRoom(boxed: boolean): void {
     if (decides !== me) return;
     const chosen = { ...fold };
     for (const id of away) chosen[id] = false;
-    const next = notesAway(chosen, width, opened, openPanels);
+    let next: SurfaceColumnId[];
+    if (faces !== null) {
+      // Multi-stone layout: 3 stones keep all browser columns open; 2 stones (no `rail` face)
+      // auto-fold `notes-rail` onto the `list` stone unless the person explicitly expanded it
+      // (in which case `notes-list` folds away on that stone instead — never writing the fold
+      // cookie and never oscillating with `need`).
+      next = [];
+      if (!("rail" in faces) && !chosen["notes-rail"] && !chosen["notes-list"]) {
+        next.push(opened === "notes-rail" ? "notes-list" : "notes-rail");
+      }
+    } else {
+      next = notesAway(chosen, width, opened, openPanels);
+    }
     if (next.join() !== away.join()) putAway(next);
-  }, [boxed, width, fold, away, opened, openPanels, putAway, me]);
+  }, [boxed, faces, width, fold, away, opened, openPanels, putAway, me]);
 
   useLayoutEffect(() => {
     if (!boxed) return;
@@ -125,7 +139,7 @@ function useRoomNeed(): void {
   );
   const openPanels = usePanelsStore((s) => s.panels.filter((panel) => !panel.folded).length);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (need === undefined) return;
     need(dockOpen ? DOCK_FOLDS_RAIL_BELOW_PX : openPanels >= 2 ? NOTES_SPLIT_NEED_PX : 0);
   }, [need, dockOpen, openPanels]);
@@ -133,7 +147,9 @@ function useRoomNeed(): void {
 
 /** Draws nothing: a component of its own, so that a resize renders this and not all of Notes. */
 export function NotesRoom() {
-  const boxed = useContext(PaneWidthContext) !== null;
+  const room = useContext(RoomContext);
+  const boxed =
+    useContext(PaneWidthContext) !== null || (room?.size === "stone" && room.faces !== null);
   useWindowRoom(boxed);
   useBoxRoom(boxed);
   useRoomNeed();

@@ -548,7 +548,7 @@ pub async fn journey_open_window(
 
 /// Whether webview `label` is a map window, which alone closes itself or holds its
 /// close: keeper's app window has its own way.
-fn itself(label: &str) -> Result<(), CoreError> {
+pub(crate) fn itself(label: &str) -> Result<(), CoreError> {
     if is_journey_label(label) {
         Ok(())
     } else {

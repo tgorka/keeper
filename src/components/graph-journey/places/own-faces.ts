@@ -90,6 +90,11 @@ export function searchesFace(input: SearchesPlaceInput): PlaceFace {
 export function settingsFace(settings: PlaceVm | null, own: MapSettings): PlaceFace {
   const { light, lights, setLight, motion, toggleMotion, pins } = own;
   const { face } = settings ?? ALONE;
+  // Drilled into a Settings category: show that category's own face without the top-level
+  // map light/motion choices or pinned flag rows.
+  if (face.crumb !== undefined) {
+    return face;
+  }
   const warns = face.rows.filter(({ tone }) => tone === "warn");
   const shows: PlaceLink[] =
     pins === null

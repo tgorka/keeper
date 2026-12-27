@@ -107,6 +107,13 @@ fn settle_drafts(held: Arc<Held>, layout: Layout, open: Opener) {
             let took = from.elapsed().as_millis();
             eprintln!("settling took {took} ms: {settled:?} live pages still owe their server");
         }
+        // And its round sends what waits in the queue, as a copy that is put beside its page.
+        if held.replica().state().link == LinkState::Connected {
+            let sent = open().and_then(|files| files.flush().map_err(|e| e.to_string()));
+            if !matches!(&sent, Ok(reports) if reports.is_empty()) {
+                eprintln!("the queue: {sent:?}");
+            }
+        }
         std::thread::sleep(DRAFTS_EVERY);
     });
 }

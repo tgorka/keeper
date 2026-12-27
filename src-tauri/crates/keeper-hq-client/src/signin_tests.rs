@@ -1849,3 +1849,41 @@ async fn a_known_host_backfill_and_failed_rename_survive_restart() {
     }
     again.shutdown().await;
 }
+
+/// Round-25 Finding #2: sign-in enrollment (`signin::keep_enrolled`) must not
+/// persist a listed domain into `authorization.open` when its database
+/// directory (or files state) is a symbolic link, even with no prior stale
+/// marker on disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn enrollment_excludes_symlinked_listed_domain_from_authorization() {
+    use std::os::unix::fs::symlink;
+
+    let world = World::new(true);
+    let data_dir = world.platform.data_dir().expect("data dir");
+    let server = world.server();
+    let sdir = databases::server_dir(&data_dir, &server);
+    std::fs::create_dir_all(&sdir).expect("mkdir server dir");
+    let outside = tempfile::tempdir().expect("outside target");
+    symlink(outside.path(), sdir.join("alpha")).expect("symlink alpha");
+
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    hq.set_server(&world.fake.base).await.expect("sets");
+    let _ = status_until(&hq, "enrolled", enrolled).await;
+    assert!(
+        !databases::Authorization::load(&data_dir, &server)
+            .open
+            .contains(&"alpha".to_owned()),
+        "enrollment must NOT persist symlinked alpha in authorization.open"
+    );
+    assert!(
+        !hq.status()
+            .borrow()
+            .databases
+            .iter()
+            .any(|db| db.name == "alpha"),
+        "enrollment must NOT open symlinked alpha into inner.dbs"
+    );
+    hq.shutdown().await;
+}

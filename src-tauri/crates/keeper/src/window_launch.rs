@@ -5,15 +5,10 @@
 //! commands (`ui.start_view`, `ui.start_fullscreen`, `ui.open_files_in_window`)
 //! out of `lib.rs` and `ipc.rs`.
 
-use std::sync::Mutex;
-
 use keeper_core::vm::IpcError;
 use tauri::State;
 
 use crate::ipc::{to_ipc_error, AppState};
-
-/// Names of in-app files with unsaved edits in the main window (INV-3).
-static UNSAVED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Apply `ui.start_fullscreen` (default on) to the desktop main window at
 /// startup (C1-REQ-08). A read failure defaults to full screen; a compositor
@@ -142,40 +137,33 @@ pub fn window_fullscreen_set(fullscreen: bool) -> Result<bool, IpcError> {
     Ok(false)
 }
 
-/// Record the names of in-app files that currently hold unsaved edits so quitting
-/// asks before discarding them (epic-open-and-read, story 1.3; INV-3).
-#[tauri::command]
-pub fn window_unsaved_files_set(names: Vec<String>) -> Result<(), IpcError> {
-    let mut guard = UNSAVED_FILES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = names;
-    Ok(())
-}
-
-/// Forget tracked unsaved file names once the main window is destroyed.
+/// The question before a person quits over a live recording, over the files `unsaved`
+/// names, over drafts that failed to save (`failed`), over anything else their windows say
+/// would be lost, or over a window that did not say (`unsure`); `None` when quitting may
+/// proceed without asking.
 #[cfg(desktop)]
-pub(crate) fn clear_unsaved_files() {
-    let mut guard = UNSAVED_FILES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.clear();
-}
-
-/// Confirmation message shown before quitting when a recording is live and/or
-/// in-app file drafts have unsaved changes; `None` when quitting may proceed
-/// without asking. With it the files it names, which the person gives up by a yes; the
-/// ones it only counts are not among them.
-#[cfg(desktop)]
-pub(crate) fn quit_confirm_message(recording_live: bool) -> Option<(String, Vec<String>)> {
-    let (unsaved, named) = {
-        let guard = UNSAVED_FILES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let named = guard.iter().take(NAMED_IN_QUIT).cloned().collect();
-        (format_unsaved_quit(&guard), named)
+pub(crate) fn quit_confirm_message(
+    recording_live: bool,
+    unsaved: &[String],
+    failed: &[String],
+    unsure: bool,
+) -> Option<String> {
+    let failed_msg = format_failed_quit(failed);
+    let files = format_unsaved_quit(unsaved);
+    let risks = crate::close_work::at_risk();
+    let unsaved = if let Some(failed_msg) = failed_msg {
+        let rest = files.unwrap_or_else(|| "Quit without saving?".to_owned());
+        Some(format!("{failed_msg} {rest}"))
+    } else if risks.is_empty() && files.is_none() && unsure {
+        Some("A window did not say whether all you wrote is saved. Quit all the same?".to_owned())
+    } else if risks.is_empty() {
+        files
+    } else {
+        let what = format!("Closing will discard unsaved work ({}).", risks.join(", "));
+        let ask = files.unwrap_or_else(|| "Quit without saving?".to_owned());
+        Some(format!("{what} {ask}"))
     };
-    let message = match (recording_live, unsaved) {
+    match (recording_live, unsaved) {
         (true, Some(files)) => Some(format!(
             "Recording in progress — quit will stop and finalize the current segment. {files}"
         )),
@@ -184,13 +172,27 @@ pub(crate) fn quit_confirm_message(recording_live: bool) -> Option<(String, Vec<
         ),
         (false, Some(files)) => Some(files),
         (false, None) => None,
-    };
-    message.map(|message| (message, named))
+    }
 }
 
-/// How many unsaved files the question before a quit names.
 #[cfg(desktop)]
-const NAMED_IN_QUIT: usize = 3;
+fn format_failed_quit(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!(
+            "keeper could not save your draft of “{one}” to disk."
+        )),
+        many => {
+            let preview: Vec<&str> = many.iter().take(3).map(String::as_str).collect();
+            let suffix = if many.len() > 3 { ", …" } else { "" };
+            Some(format!(
+                "keeper could not save {} drafts to disk ({}{suffix}).",
+                many.len(),
+                preview.join(", ")
+            ))
+        }
+    }
+}
 
 #[cfg(desktop)]
 fn format_unsaved_quit(names: &[String]) -> Option<String> {
@@ -200,21 +202,30 @@ fn format_unsaved_quit(names: &[String]) -> Option<String> {
             "You have unsaved changes in “{one}”. Quit without saving?"
         )),
         many => {
-            let preview: Vec<&str> = many
-                .iter()
-                .take(NAMED_IN_QUIT)
-                .map(String::as_str)
-                .collect();
-            let suffix = if many.len() > NAMED_IN_QUIT {
-                ", …"
-            } else {
-                ""
-            };
+            let preview: Vec<&str> = many.iter().take(3).map(String::as_str).collect();
+            let suffix = if many.len() > 3 { ", …" } else { "" };
             Some(format!(
                 "You have unsaved changes in {} files ({}{suffix}). Quit without saving?",
                 many.len(),
                 preview.join(", ")
             ))
         }
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_confirm_names_failed_drafts_explicitly() {
+        let msg = quit_confirm_message(false, &[], &["Draft Note.md".to_owned()], true)
+            .expect("must ask");
+        assert!(msg.contains("Draft Note.md"));
+        assert!(msg.contains("could not save"));
+
+        let many = quit_confirm_message(false, &[], &["A.md".to_owned(), "B.md".to_owned()], true)
+            .expect("must ask");
+        assert!(many.contains("A.md") && many.contains("B.md"));
     }
 }

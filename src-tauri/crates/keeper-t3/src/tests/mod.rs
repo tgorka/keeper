@@ -18,6 +18,7 @@ mod far_end;
 mod hostile;
 mod inv;
 mod linked;
+mod neighbours;
 mod rooms;
 mod speech;
 mod watching;

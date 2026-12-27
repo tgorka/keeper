@@ -11,20 +11,14 @@ vi.mock("@/lib/ipc/client", async (real) => ({
   ...(await real<typeof import("@/lib/ipc/client")>()),
   hqStatusSubscribe: vi.fn(),
   hqStatusUnsubscribe: vi.fn(async () => {}),
-  windowEndFollow: vi.fn(),
-  windowEndSaid: vi.fn(async () => {}),
+  windowEditsOpen: vi.fn(),
+  windowEditsTold: vi.fn(),
+  windowReportEdits: vi.fn(),
 }));
 
 import { writeAllNow, writesWhenAsked } from "@/lib/draft-writes";
-import {
-  type HqStatusVm,
-  hqStatusSubscribe,
-  type PanelTargetVm,
-  windowEndFollow,
-  windowEndSaid,
-} from "@/lib/ipc/client";
-import type { EndingVm } from "@/lib/ipc/gen/EndingVm";
-import { followEnd } from "@/lib/last-words";
+import { type HqStatusVm, hqStatusSubscribe, type PanelTargetVm } from "@/lib/ipc/client";
+import { pageThatEnds } from "@/test/page-ends";
 import {
   a2uiApp,
   boundedPaintLog,
@@ -807,7 +801,7 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
     expect(a2uiApp().draft("paired_panel")).toBeUndefined();
   });
 
-  it("revalidates hidden scoped intents on unbound dismiss and withholds windowEndSaid when unscoped edits are discarded (R806, R818)", async () => {
+  it("revalidates hidden scoped intents on unbound dismiss and does not say that all is written when unscoped edits are discarded (R806, R818)", async () => {
     vi.useFakeTimers();
     try {
       // 1. R818: temporary unbinding + same-owner invalidateAccount + dismiss persists new text.
@@ -833,14 +827,7 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
         typed: { "/draft/note": "new" },
       });
 
-      // 2. R806: shutdown while an unscoped locked edit is discarded must not call windowEndSaid.
-      let say!: (word: EndingVm) => void;
-      vi.mocked(windowEndFollow).mockImplementation(async (callback) => {
-        say = callback;
-        return 11;
-      });
-      vi.mocked(windowEndSaid).mockClear();
-
+      // 2. R806: shutdown while an unscoped locked edit is discarded must not say that all is written.
       const lockedBase = createMemoryA2uiTransport();
       lockedBase.setOwner("alpha");
       lockedBase.agent.upsert("locked_shutdown", { components: FORM });
@@ -854,9 +841,9 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
         releaseOther = resolve;
       });
       const unregisterOther = writesWhenAsked(() => otherGate);
-      const stopEnd = followEnd();
+      const page = await pageThatEnds();
       try {
-        say({ page: 11, token: 12, keep: false });
+        page.quits(12);
         await vi.advanceTimersByTimeAsync(0);
         a2uiApp().rememberDraft("locked_shutdown", { note: "late-unscoped" });
         expect(a2uiApp().hasPendingTyped("locked_shutdown")).toBe(true);
@@ -865,9 +852,9 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
         releaseOther();
         await vi.advanceTimersByTimeAsync(0);
         expect(lockedBase.peekTyped("locked_shutdown")).toBeNull();
-        expect(windowEndSaid).not.toHaveBeenCalled();
+        expect(page.said(12)).toBe(false);
       } finally {
-        stopEnd();
+        page.stop();
         unregisterOther();
       }
     } finally {
@@ -941,17 +928,10 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
         expect(reads).toBe(2);
       }
 
-      // 2. R901 (dismiss & shutdown): joining an older failed save withholds dismissal /
-      //    windowEndSaid while draining/scheduling the newer edit without stranding it.
+      // 2. R901 (dismiss & shutdown): joining an older failed save withholds dismissal,
+      //    and the word that all is written, while draining/scheduling the newer edit without stranding it.
       for (const join of ["dismiss", "shutdown"] as const) {
         vi.mocked(hqStatusSubscribe).mockImplementation(async () => "hq-r901-sub");
-        let say!: (word: EndingVm) => void;
-        vi.mocked(windowEndFollow).mockImplementation(async (cb) => {
-          say = cb;
-          return 17;
-        });
-        vi.mocked(windowEndSaid).mockClear();
-
         let releaseFail!: () => void;
         const failGate = new Promise<void>((resolve) => {
           releaseFail = resolve;
@@ -981,12 +961,9 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
         expect(base.peekTyped("r901_panel")).toEqual({ "/draft/note": "one" });
         a2uiApp().rememberDraft("r901_panel", { note: "two" });
 
-        const stopEnd = join === "shutdown" ? followEnd() : () => {};
+        const page = await pageThatEnds();
         try {
-          const joined =
-            join === "dismiss"
-              ? dismissA2uiSurface("r901_panel")
-              : say({ page: 17, token: 18, keep: false });
+          const joined = join === "dismiss" ? dismissA2uiSurface("r901_panel") : page.quits(18);
           await vi.advanceTimersByTimeAsync(0);
           releaseFail();
           await vi.advanceTimersByTimeAsync(0);
@@ -994,7 +971,7 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
             expect(await joined).toBe(false);
             expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
           } else {
-            expect(windowEndSaid).not.toHaveBeenCalled();
+            expect(page.said(18)).toBe(false);
           }
           expect(a2uiApp().draft("r901_panel")).toEqual({ note: "two" });
           await vi.advanceTimersByTimeAsync(6_000);
@@ -1002,19 +979,12 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
           expect(writes).toBe(2);
           expect(a2uiApp().hasPendingTyped("r901_panel")).toBe(false);
         } finally {
-          stopEnd();
+          page.stop();
         }
       }
 
       // 3. R916: shutdown writer cannot confirm a late locked edit lost to live deletion.
       {
-        let say!: (word: EndingVm) => void;
-        vi.mocked(windowEndFollow).mockImplementation(async (cb) => {
-          say = cb;
-          return 19;
-        });
-        vi.mocked(windowEndSaid).mockClear();
-
         const base = createMemoryA2uiTransport();
         base.setOwner("A");
         base.agent.upsert("r916_panel", { components: FORM });
@@ -1028,9 +998,9 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
           releaseOther = resolve;
         });
         const unregisterOther = writesWhenAsked(() => otherGate);
-        const stopEnd = followEnd();
+        const page = await pageThatEnds();
         try {
-          say({ page: 19, token: 20, keep: false });
+          page.quits(20);
           await vi.advanceTimersByTimeAsync(0);
           a2uiApp().rememberDraft("r916_panel", { note: "late-before-delete" });
           base.agent.remove("r916_panel");
@@ -1038,9 +1008,9 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
           releaseOther();
           await vi.advanceTimersByTimeAsync(0);
           expect(base.peekTyped("r916_panel")).toBeNull();
-          expect(windowEndSaid).not.toHaveBeenCalled();
+          expect(page.said(20)).toBe(false);
         } finally {
-          stopEnd();
+          page.stop();
           unregisterOther();
         }
       }

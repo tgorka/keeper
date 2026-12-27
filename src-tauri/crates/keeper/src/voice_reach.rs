@@ -63,6 +63,10 @@ pub fn present() -> bool {
 /// nothing at all — the hotkey is not registered and the tray item is not
 /// built there, but a deep link is the OS's to deliver.
 pub fn reach(ask: ReachAsk) {
+    if crate::window_lock::is_locked() {
+        tracing::info!(?ask, "voice reach: suppressed while window is locked");
+        return;
+    }
     if !present() {
         tracing::debug!(?ask, "voice reach: unsupported here; ignored");
         return;
@@ -171,6 +175,10 @@ fn route(url: &url::Url) -> Route {
 /// Send each link of `urls` where [`route`] says. `shown`: keeper's window has
 /// just come forward for them, so a link that arrives does not do it again.
 fn route_links(app: &AppHandle, urls: &[url::Url], oauth: &dyn Fn(&str) -> bool, shown: bool) {
+    if crate::window_lock::is_locked() {
+        tracing::info!("deep-link: suppressed while window is locked");
+        return;
+    }
     if open_voice_link(urls.iter().map(|url| url.as_str())) {
         tracing::debug!("deep-link: received keeper://voice URL");
         return;

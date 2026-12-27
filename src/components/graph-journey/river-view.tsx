@@ -337,7 +337,7 @@ function syntheticChildStone(
     role: "child",
     bank: focusId,
     tagged: hit.tagged,
-    view: { mode: "title", rows: 1, sort: "order", stored: false },
+    view: { mode: "title", rows: 1, sort: "updated", stored: false },
     collections: -1,
     entries: -1,
     rows: [],
@@ -479,6 +479,8 @@ function JourneyMap(
       onFace(face: FileFace | null): void;
       /** A view of keeper's stands on the stone. */
       room: RoomOnRiver | null;
+      /** Hides multi-stone rocks temporarily while an underlying file prompt stands over the river stone. */
+      hideMultiRocks?: boolean;
       /** Reports whether free water beside the room's stone holds the map's Ask bar and conversation. */
       onAskBeside(beside: boolean): void;
     },
@@ -568,7 +570,9 @@ function JourneyMap(
   const own = place && feature ? feature.wide(layout, size, place) : layout;
   const { room: over, onAskBeside } = props;
   const writing =
-    over && feature ? feature.forRoom(own, size, over.width, over.height, over.prefer) : own;
+    over && feature
+      ? feature.forRoom(own, size, over.width, over.height, over.prefer, over.stones)
+      : own;
   const roomOnStone = over !== null && writing !== null && writing !== own;
   const askBeside =
     roomOnStone && !over.covered && props.talk !== null && writing.askBeside === true;
@@ -581,7 +585,14 @@ function JourneyMap(
     document.activeElement?.closest(".journey-ask, .journey-talk") != null;
   useLayoutEffect(() => {
     if (measured)
-      feature?.standRoom(stage.current, over, roomOnStone ? writing.river : null, askBeside);
+      feature?.standRoom(
+        stage.current,
+        over,
+        roomOnStone ? writing.river : null,
+        askBeside,
+        roomOnStone ? writing.stones : null,
+        props.hideMultiRocks,
+      );
   });
   useLayoutEffect(() => {
     onAskBeside(askBeside);
@@ -1323,6 +1334,9 @@ function JourneyMap(
         onTransitionEnd={measure}
       >
         {ambience.motion && riverBounds && <LaterRiverRipples bounds={riverBounds} />}
+        {roomOnStone && writing.stones && !props.hideMultiRocks && feature && (
+          <feature.RoomStones stones={writing.stones} cutout={landscape.recordsCutout} />
+        )}
         <WritingStone
           replace={
             connected && writing && atlas && subjectNode && Connections
@@ -1848,12 +1862,11 @@ export default function RiverView({
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
   });
-  const modalOpen =
-    room?.covered === true ||
-    (file.covers && OpenFile !== null) ||
+  const mapModal =
     (opened !== null && NodeOpen !== null) ||
     (actionDialog !== null && ActionDialog !== null) ||
     (topics !== null && topics.act !== "done" && TopicDialog !== null);
+  const modalOpen = room?.covered === true || (file.covers && OpenFile !== null) || mapModal;
   const [contextMenu, setContextMenu] = useState<MapMenuState | null>(null);
   const RiverMenu = usePressed(RIVER_MENU, contextMenu !== null, {
     close: () => setContextMenu(null),
@@ -1926,7 +1939,8 @@ export default function RiverView({
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
-  const covered = shell?.useCovered?.() === true || room?.covered === true;
+  const shellCovered = shell?.useCovered?.() === true;
+  const covered = shellCovered || room?.covered === true;
   const ambience = useAmbience(
     frame === null ? null : landscapeFor(depth),
     frame?.focus ?? null,
@@ -2260,6 +2274,10 @@ export default function RiverView({
   useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses, () => {
     askedHere.current = !standingRef.current;
   });
+  const [fileWay, setFileWay] = useState(0);
+  useEffect(() => {
+    if (room === null) setFileWay(0);
+  }, [room]);
   const walked = useWalk(
     {
       ...walkFile(rawFile, filed),
@@ -2341,7 +2359,10 @@ export default function RiverView({
         else if (room !== null) room.door.leave(commit, stays);
         else commit();
       },
-      makeRoomWay: (unfolded) => room?.door.makeWay(unfolded),
+      makeRoomWay: (unfolded) => {
+        setFileWay((n) => (unfolded ? n + 1 : Math.max(0, n - 1)));
+        room?.door.makeWay(unfolded);
+      },
       showRoom: (target) => {
         if (rooms !== null) rooms.show(target ?? RIVER_VIEW);
         else if (target !== null) room?.door.open?.(target);
@@ -4007,17 +4028,24 @@ export default function RiverView({
   // while River is on screen, before keeper's own views hear them (Alt 1 to 5 are theirs on Linux).
   const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
   fromNowhere.current = (event) => {
+    if (shellCovered) return;
+    if (
+      document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !== null
+    )
+      return;
+    const key = placeKey(event);
+    if (key === null) return;
     const { target } = event;
-    // The flags are the flags in a view too, on the stone and in full screen.
+    // The flags are the flags everywhere while River stands (map, room, sidebar/banners, and
+    // non-editing open files in stone or full screen); every other place key keeps its own bounds.
     const inRoom = room !== null && (room.covered || file.owns(event));
-    if (!inRoom) {
-      if (covered || modalOpen) return;
+    if (key.type === "flag") {
+      if (mapModal) return;
+    } else {
+      if (inRoom || covered || modalOpen) return;
       if (target !== document.body && target !== document.documentElement) return;
       if (file.owns(event)) return;
     }
-    if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
-    const key = placeKey(event);
-    if (key === null || (inRoom && key.type !== "flag")) return;
     event.preventDefault();
     event.stopPropagation();
     onPlacesKey(key);
@@ -4694,7 +4722,7 @@ export default function RiverView({
                   found={found}
                   search={search}
                   mapDrives={mapDrives}
-                  sunk={search.unfolded && (found === null || cypher)}
+                  sunk={search.unfolded && (found === null || cypher || room !== null)}
                   picked={picked?.id ?? null}
                   canOpenFound={canOpenFound}
                   onPickFound={(hit) => {
@@ -4808,6 +4836,7 @@ export default function RiverView({
                   filed={filed}
                   onFace={file.setFace}
                   room={room}
+                  hideMultiRocks={fileWay > 0}
                   onAskBeside={setAskBeside}
                   edgeTitle={edgeTitle}
                   onActivate={activate}

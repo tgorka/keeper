@@ -21,18 +21,32 @@
 
 mod clock;
 mod dumps;
+pub(crate) mod durability;
+mod folder;
 mod holder;
 mod keep;
 mod line;
 mod other_end;
 mod renewal;
 mod system;
+mod unlock_ctrl;
 mod watched;
+mod window_keys;
 
 #[cfg(test)]
 mod tests;
 
 pub use dumps::leave_no_dumps;
+pub use durability::{DurabilityError, OrphanScan, ALL_DRIVES};
+pub use folder::{
+    clean_closed_folder, find_busy_holders, mount_status, prepare_bare_folder, BusyHolder,
+    BusyScan, FolderConfig, FolderError, HolderKind, MountStatus,
+};
 pub use holder::{Holder, Reason, Refusal, State};
 pub use keep::{keep, Ended, KeepError, Place};
 pub use other_end::{lend, Handing, Line, LineError, Lost, Seen, AT_WORK_EVERY};
+pub use unlock_ctrl::{
+    recv_ctrl, send_ctrl, send_ctrl_timeout, CtrlReader, CtrlToUnlock, UnlockDiag, UnlockToCtrl,
+    DEFAULT_CTRL_WRITE_TIMEOUT,
+};
+pub use window_keys::{WindowKeysBundle, WindowKeysError, FRAME_LEN, SEALED_PURPOSES};

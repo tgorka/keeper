@@ -330,4 +330,19 @@ describe("Settings with the map's own", () => {
     expect(vm.face.rows).toEqual([]);
     expect(vm.face.links).toEqual([]);
   });
+
+  it("hides Light, Motion and pinned rows while Settings is drilled into a category", () => {
+    const drilled: PlaceVm = {
+      ...settings,
+      face: {
+        ...settings.face,
+        crumb: "Notifications & dock",
+        rows: [{ id: "open:sync", title: "Open Drives" }],
+      },
+    };
+    const vm = stands(drilled, own());
+    expect(vm.face.choices).toBeUndefined();
+    expect(vm.face.rows.map(({ id }) => id)).toEqual(["open:sync"]);
+    expect(vm.face.links).toEqual([]);
+  });
 });

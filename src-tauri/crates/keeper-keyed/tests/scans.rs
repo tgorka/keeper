@@ -18,7 +18,12 @@ fn rust(dir: &Path, at: &Path, found: &mut Vec<(String, String)>) {
                 rust(&path, at, found);
             }
         } else if path.extension().is_some_and(|ending| ending == "rs") {
-            let name = path.strip_prefix(at).expect("below").display().to_string();
+            let name = path
+                .strip_prefix(at)
+                .expect("below")
+                .display()
+                .to_string()
+                .replace('\\', "/");
             found.push((name, std::fs::read_to_string(&path).expect("reads")));
         }
     }
@@ -73,11 +78,17 @@ fn naming(words: &[&str], allowed: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `code` runs `VACUUM INTO`, which attaches a second file inside SQLite.
+fn vacuums_into(code: &str) -> bool {
+    let words: Vec<_> = code.split_whitespace().collect();
+    words.join(" ").to_ascii_uppercase().contains("VACUUM INTO")
+}
+
 /// Whether `code` attaches a database, however it is laid out.
 fn attaches(code: &str) -> bool {
     let words: Vec<_> = code.split_whitespace().collect();
     let line = words.join(" ").to_ascii_uppercase();
-    if says(code, "ATTACH") || line.contains("ATTACH DATABASE") || line.contains("VACUUM INTO") {
+    if says(code, "ATTACH") || line.contains("ATTACH DATABASE") {
         return true;
     }
     // Any-case `attach <expr> as <name>` without the optional `DATABASE` keyword.
@@ -136,15 +147,31 @@ fn attaches(code: &str) -> bool {
 }
 
 /// `ATTACH` calls no hook: from a connection without a key it makes a plain
-/// file. `VACUUM INTO` attaches, and so does nobody here.
+/// file. The sole permitted site in shipped code is the migration exporter
+/// (`keeper-migrate/src/db_copy.rs`, AD-2, Story 3.2). `VACUUM INTO` attaches
+/// internally and remains forbidden everywhere, including there.
 #[test]
 fn nobody_attaches_a_database() {
-    let found: Vec<_> = shipped()
-        .into_iter()
-        .filter(|(_, code)| attaches(code))
-        .map(|(name, _)| name)
+    const ATTACH_ALLOWED: &[&str] = &["keeper-migrate/src/db_copy.rs"];
+    let files = shipped();
+    assert!(
+        files
+            .iter()
+            .any(|(name, _)| name == "keeper-migrate/src/db_copy.rs"),
+        "expected keeper-migrate/src/db_copy.rs in shipped sources"
+    );
+    let found_attach: Vec<_> = files
+        .iter()
+        .filter(|(name, code)| !ATTACH_ALLOWED.contains(&name.as_str()) && attaches(code))
+        .map(|(name, _)| name.clone())
         .collect();
-    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(found_attach, Vec::<String>::new());
+    let found_vacuum_into: Vec<_> = files
+        .iter()
+        .filter(|(_, code)| vacuums_into(code))
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert_eq!(found_vacuum_into, Vec::<String>::new());
     for code in [
         "ATTACH ?1 AS x",
         "attach ?1 as x",
@@ -156,10 +183,11 @@ fn nobody_attaches_a_database() {
         "attach\n  'a.db'\n  as other",
         "attach('a.db') as other",
         "attach  database 'x'",
-        "vacuum\n    into 'x'",
     ] {
         assert!(attaches(code), "{code}");
     }
+    assert!(vacuums_into("vacuum\n    into 'x'"));
+    assert!(!vacuums_into("VACUUM; into()"));
     for code in [
         "ATTACHMENTS_DIR; let attach = 1; VACUUM; into()",
         "let attach = value as u8;",
@@ -224,15 +252,23 @@ const PROGRAMS: [&[&str]; 3] = [
     &["keeper-cli/src/state.rs"],
 ];
 
-/// Every program tells, and none can yet say that the data is open: there is no
-/// vault to give a key.
+/// Every program tells; only the two hosts (`keeper` and `keeperd`) may hold a
+/// vault key and unlock encrypted stores, and no program may bypass protection
+/// with `never_protected`.
 #[test]
 fn every_program_tells_and_none_opens() {
     let mut all: Vec<&str> = PROGRAMS.concat();
-    // They ask whether the data is protected, or say that they made a file.
+    // They ask whether the data is protected, hold the protection handle for
+    // shell mode, isolate the unlock window, or say that they made a file.
     all.extend([
+        "keeper/src/launch.rs",
         "keeper/src/notes_vault.rs",
+        "keeper/src/shell_mode.rs",
+        "keeper/src/unlock_mode.rs",
         "keeper-cli/src/search.rs",
+        "keeper-daemon/src/companion.rs",
+        "keeper-daemon/src/daemon_hq.rs",
+        "keeper-daemon/src/headless.rs",
         "keeper-daemon/src/search.rs",
         "keeper-daemon/src/state.rs",
     ]);
@@ -241,6 +277,17 @@ fn every_program_tells_and_none_opens() {
         .filter(|name| !name.starts_with("keeper-keyed/"))
         .collect();
     assert_eq!(elsewhere, Vec::<String>::new());
+
+    // Only `keeper/src/lib.rs` and `keeperd/src/main.rs` may construct a
+    // `keeper_keyed::Key` or choose `never_protected` (after inspecting).
+    let privileged = ["keeper/src/lib.rs", "keeperd/src/main.rs"];
+    let privileged_elsewhere: Vec<_> =
+        naming(&["keeper_keyed::Key", "never_protected"], &privileged)
+            .into_iter()
+            .filter(|name| !name.starts_with("keeper-keyed/"))
+            .collect();
+    assert_eq!(privileged_elsewhere, Vec::<String>::new());
+
     let code = shipped();
     for files in PROGRAMS {
         let text: String = code
@@ -249,14 +296,52 @@ fn every_program_tells_and_none_opens() {
             .map(|(_, code)| code.as_str())
             .collect();
         assert!(text.contains("keeper_keyed::begin()"), "{files:?}");
-        assert!(text.contains(".without_a_key("), "{files:?}");
+        assert!(
+            text.contains(".without_a_key(") || text.contains("keeper_keyed::inspect"),
+            "{files:?}"
+        );
+    }
+
+    // Both hosts that can unlock or call `never_protected` must inspect first.
+    for file in privileged {
+        let text: String = code
+            .iter()
+            .filter(|(name, _)| name == file)
+            .map(|(_, code)| code.as_str())
+            .collect();
+        assert!(text.contains("keeper_keyed::inspect"), "{file}");
+    }
+
+    // `keeper-cli` and the isolated unlock window stay keyless (`without_a_key`).
+    for file in ["keeper-cli/src/state.rs", "keeper/src/unlock_mode.rs"] {
+        let text: String = code
+            .iter()
+            .filter(|(name, _)| name == file)
+            .map(|(_, code)| code.as_str())
+            .collect();
+        assert!(text.contains(".without_a_key("), "{file}");
         for word in [
-            "locked(",
+            ".locked(",
             "unlock(",
             "never_protected(",
             "keeper_keyed::Key",
         ] {
-            assert!(!text.contains(word), "{files:?} says {word}");
+            assert!(!text.contains(word), "{file} says {word}");
+        }
+    }
+    for file in ["keeper/src/ipc/state.rs"] {
+        let text: String = code
+            .iter()
+            .filter(|(name, _)| name == file)
+            .map(|(_, code)| code.as_str())
+            .collect();
+        for word in [
+            ".locked(",
+            "unlock(",
+            "never_protected(",
+            "keeper_keyed::Key",
+        ] {
+            assert!(!text.contains(word), "{file} says {word}");
         }
     }
 }

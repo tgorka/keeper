@@ -4,7 +4,7 @@
 import type { DomainInput } from "./agents";
 
 /** The SHA-256 of `catalogue/modules/hq.json` these types were generated from. */
-export const MODULE_DIGEST = "04dc434ca1b8b949f1787871eff3621387714f62e7c91c3d686ee4dbc14c9fd5";
+export const MODULE_DIGEST = "210236e4b68d6091bb90ab1400d13bde3c20718b53dce0e67b402d0602bfc440";
 
 /**
  * One database's state on this device.

@@ -18,8 +18,46 @@ use keeper_ports::companion::{BoxStream, CompanionError, ThreadWatchEvent};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
-use crate::socket::{exit, exits, Socket};
+use crate::socket::{chunks, exit, exits, Socket};
 use crate::{decode, discover, T3Server};
+
+/// Send one `orchestration.subscribeThread` request on `socket`, returning its
+/// wire request id. Shared by [`stream`] and one-shot neighbour snapshot reads.
+pub(crate) fn subscribe_thread_request(
+    socket: &mut Socket,
+    thread_id: &str,
+    after_sequence: Option<u64>,
+    accept_text_deltas: bool,
+) -> Result<String, CompanionError> {
+    let mut payload = json!({
+        "threadId": thread_id,
+        "requestCompletionMarker": true,
+    });
+    if accept_text_deltas {
+        payload["acceptTextDeltas"] = json!(true);
+    }
+    if let Some(after_sequence) = after_sequence {
+        payload["afterSequence"] = json!(after_sequence);
+    }
+    socket.request("orchestration.subscribeThread", payload)
+}
+
+/// Map an `Exit` frame of `orchestration.subscribeThread` to its port error,
+/// translating a `"not found"` refusal to [`CompanionError::ThreadNotFound`].
+pub(crate) fn subscribe_thread_exit(frame: &Value) -> CompanionError {
+    match exit(frame) {
+        Err(CompanionError::Refused(refusal))
+            if refusal
+                .sentence()
+                .to_ascii_lowercase()
+                .contains("not found") =>
+        {
+            CompanionError::ThreadNotFound
+        }
+        Err(error) => error,
+        Ok(_) => CompanionError::Unreachable,
+    }
+}
 
 struct ThreadWatcher {
     server: T3Server,
@@ -93,15 +131,8 @@ impl ThreadWatcher {
 
     async fn subscribe(&self) -> Result<(Socket, String), CompanionError> {
         let mut socket = self.server.open().await?;
-        let mut payload = json!({
-            "threadId": self.thread_id,
-            "requestCompletionMarker": true,
-            "acceptTextDeltas": true,
-        });
-        if self.cursor > 0 {
-            payload["afterSequence"] = json!(self.cursor);
-        }
-        let id = socket.request("orchestration.subscribeThread", payload)?;
+        let after = (self.cursor > 0).then_some(self.cursor);
+        let id = subscribe_thread_request(&mut socket, &self.thread_id, after, true)?;
         Ok((socket, id))
     }
 
@@ -129,23 +160,9 @@ impl ThreadWatcher {
             return;
         };
         if exits(frame, &id) {
-            let why = match exit(frame) {
-                Err(CompanionError::Refused(refusal))
-                    if refusal
-                        .sentence()
-                        .to_ascii_lowercase()
-                        .contains("not found") =>
-                {
-                    CompanionError::ThreadNotFound
-                }
-                Err(error) => error,
-                Ok(_) => CompanionError::Unreachable,
-            };
-            return self.lose(why);
+            return self.lose(subscribe_thread_exit(frame));
         }
-        let ours = frame.get("_tag").and_then(Value::as_str) == Some("Chunk")
-            && frame.get("requestId").and_then(Value::as_str) == Some(id.as_str());
-        if !ours {
+        if !chunks(frame, &id) {
             return;
         }
         let items = frame.get("values").and_then(Value::as_array);

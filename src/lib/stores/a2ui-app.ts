@@ -123,7 +123,7 @@ export function startA2uiSurfaces(): void {
     (target) => panelsStore.getState().presentPanel(target),
     (target) => panelsStore.getState().closeTarget(target),
   );
-  // Flush pending debounced A2UI typing immediately before window close / lock (`last-words.ts`).
+  // Flush pending debounced A2UI typing as keeper quits or locks (`close-report.ts`).
   unregisterFlush = writesWhenAsked(() => app.flushTyped(), {
     hasPending: () => app.hasAnyPendingTyped(),
     beginDrain: () => app.beginFlushWindow(),

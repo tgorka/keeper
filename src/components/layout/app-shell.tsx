@@ -26,17 +26,18 @@ import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
 import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
 import { usePinnedCompanionSync } from "@/hooks/use-pinned-companion";
 import { useQuickSwitcher } from "@/hooks/use-quick-switcher";
-import { useQuitting } from "@/hooks/use-quitting";
 import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
 import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import { useSearchShortcuts } from "@/hooks/use-search-shortcuts";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useEditorsKey } from "@/hooks/use-turn";
 import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { LazyCompanionView } from "@/lib/contributions/companion-view";
 import { Ground } from "@/lib/contributions/ground";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
+import { riverFailureStore, useRiverState } from "@/lib/room/river-state";
 import { isRoomView } from "@/lib/room/rooms";
 import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
@@ -153,8 +154,6 @@ export function AppShell() {
   useNotesShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
-  // A quit asks about the files with unsaved text.
-  useQuitting();
   // What leads to Approvals from a chat may do so here, where they are (D-53).
   useHasApprovals();
   // Keep main-window full-screen state synced and bind F11 / Ctrl+Cmd+F on desktops (C1-REQ-09).
@@ -276,8 +275,11 @@ export function AppShell() {
   const activeView = present.find((entry) => entry.id === primaryView);
   const view = activeView?.component !== null ? activeView : undefined;
   // The River is the ground of the views in `ROOMS` where this device has it (D-123): they stand over it, in the same place of the
-  // page, so that it is one mount through all of them.
-  const riverHere = present.some((entry) => entry.id === RIVER_VIEW);
+  // page, so that it is one mount through all of them. When the River is not ready yet or not here (absent, hidden by home, or failed),
+  // views open directly without `<Ground>` and the side menu stays visible (E01-REQ-11).
+  const riverState = useRiverState();
+  useEffect(() => () => riverFailureStore.getState().setFailed(false), []);
+  const riverHere = riverState === "there";
   const inGround =
     activeView !== undefined &&
     (activeView.id === RIVER_VIEW || (riverHere && isRoomView(activeView.id)));
@@ -360,6 +362,9 @@ export function AppShell() {
     void beginTitleBarDrag();
   }, []);
 
+  // Settings stand there too, and are where somebody signs in.
+  const editors = useEditorsKey(primaryView === "settings");
+
   return (
     <TooltipProvider>
       {/* `h-dvh`, not `h-screen` (Epic 65, AD-189): on a phone `100vh` is the
@@ -394,7 +399,10 @@ export function AppShell() {
           `focus()` all walk up and scroll it — and it is the whole app. The owner
           saw exactly that on 2026-09-30: every pane shifted ~200px up with an
           empty band below it. A `clip` box has no scroll position at all. */}
-      <div className="flex h-dvh flex-col overflow-clip bg-background text-foreground">
+      <div
+        data-river-state={riverState}
+        className="flex h-dvh flex-col overflow-clip bg-background text-foreground"
+      >
         {/* One drag band, painted per column (AD-34-2, AD-34-3). It is the single
             element that both makes the window movable and clears the floating
             window controls, which is why no pane reserves an inset of its own. The
@@ -435,7 +443,7 @@ export function AppShell() {
         {capabilityState.capabilities.recording && hidden.includes("recording") && (
           <HiddenRecordingBanner />
         )}
-        <div className="flex min-h-0 min-w-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1" key={editors}>
           {phoneLayout ? (
             // The single-pane stack replaces the sidebar + panes row (Story
             // 13.1) — on a reduced-capability platform at every width, and

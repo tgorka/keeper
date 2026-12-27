@@ -13,6 +13,7 @@ use keeper_paths::protection::{latch_folder, real};
 pub struct Device {
     pub(crate) dir: PathBuf,
     pub(crate) core: &'static [&'static str],
+    pub(crate) scan_stores: bool,
 }
 
 impl Device {
@@ -22,7 +23,18 @@ impl Device {
         Self {
             dir: dir.into(),
             core,
+            scan_stores: false,
         }
+    }
+
+    /// Also inspect known non-core encrypted stores (other SQLite stores and
+    /// `.kseal` sealed files) when neither envelope nor latch stands, so a
+    /// partial restore without `CORE` databases still enters recovery instead
+    /// of silently starting plain (AD-9, vault format §48 row 2, INV-6).
+    #[must_use]
+    pub fn with_store_scan(mut self) -> Self {
+        self.scan_stores = true;
+        self
     }
 }
 
@@ -76,7 +88,7 @@ fn strip_windows_prefix(text: &str) -> Cow<'_, str> {
 
 /// `path` as SQLite spells it: Windows' own form of a resolved path has a
 /// prefix SQLite does not give.
-fn spelled(path: PathBuf) -> PathBuf {
+pub(crate) fn spelled(path: PathBuf) -> PathBuf {
     if cfg!(windows) {
         if let Some(text) = path.to_str() {
             return match strip_windows_prefix(text) {
@@ -88,7 +100,7 @@ fn spelled(path: PathBuf) -> PathBuf {
     path
 }
 
-fn same_path_folded(one: &Path, other: &Path) -> bool {
+pub(crate) fn same_path_folded(one: &Path, other: &Path) -> bool {
     let (mut one, mut other) = (one.components(), other.components());
     loop {
         match (one.next(), other.next()) {
@@ -168,6 +180,11 @@ impl Root {
                 .ancestors()
                 .skip(1)
                 .any(|folder| same_path_folded(folder, &self.dir))
+    }
+
+    /// Canonical/spelled root directory path.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub fn core(&self) -> impl Iterator<Item = (&'static str, PathBuf)> + '_ {

@@ -18,6 +18,7 @@ import type { ArrivalsVm } from "./gen/ArrivalsVm";
 import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
+import type { ClaimedTextVm } from "./gen/ClaimedTextVm";
 import type { Collide } from "./gen/Collide";
 import type { ConnectionChange } from "./gen/ConnectionChange";
 import type { ConnectionOriginVm } from "./gen/ConnectionOriginVm";
@@ -39,7 +40,6 @@ import type { DomainsVm } from "./gen/DomainsVm";
 import type { DriveOfVm } from "./gen/DriveOfVm";
 import type { DrivesSyncVm } from "./gen/DrivesSyncVm";
 import type { EgressEndpointVm } from "./gen/EgressEndpointVm";
-import type { EndingVm } from "./gen/EndingVm";
 import type { ExportReceiptVm } from "./gen/ExportReceiptVm";
 import type { FailureStateVm } from "./gen/FailureStateVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
@@ -941,11 +941,13 @@ import type { ConnectionStatusBatch } from "./gen/ConnectionStatusBatch";
 import type { CouplingCaveatVm } from "./gen/CouplingCaveatVm";
 import type { DeviceNameVm } from "./gen/DeviceNameVm";
 import type { DraftMirrorBatch } from "./gen/DraftMirrorBatch";
+import type { EditsWordVm } from "./gen/EditsWordVm";
 import type { EditVersionVm } from "./gen/EditVersionVm";
 import type { EmbeddingModelVm } from "./gen/EmbeddingModelVm";
 import type { EncryptionStatusBatch } from "./gen/EncryptionStatusBatch";
 import type { ExportProgressVm } from "./gen/ExportProgressVm";
 import type { ExportRequestVm } from "./gen/ExportRequestVm";
+import type { FailedDraftVm } from "./gen/FailedDraftVm";
 import type { HeldRestoreVm } from "./gen/HeldRestoreVm";
 import type { HomeChoice } from "./gen/HomeChoice";
 import type { HomeChoiceOutcomeVm } from "./gen/HomeChoiceOutcomeVm";
@@ -956,6 +958,7 @@ import type { HqPairCodeVm } from "./gen/HqPairCodeVm";
 import type { HqStatusVm } from "./gen/HqStatusVm";
 import type { InboxBatch } from "./gen/InboxBatch";
 import type { IncognitoVm } from "./gen/IncognitoVm";
+import type { KeptTextVm } from "./gen/KeptTextVm";
 import type { MenuSectionVm } from "./gen/MenuSectionVm";
 import type { ModelProviderSaveReq } from "./gen/ModelProviderSaveReq";
 import type { ModelProviderVm } from "./gen/ModelProviderVm";
@@ -1005,6 +1008,7 @@ import type { NoteTemplateVm } from "./gen/NoteTemplateVm";
 import type { NoteTextVm } from "./gen/NoteTextVm";
 import type { NoteVaultVm } from "./gen/NoteVaultVm";
 import type { NoteWriteVm } from "./gen/NoteWriteVm";
+import type { OpenedEditsVm } from "./gen/OpenedEditsVm";
 import type { OrgAccountVm } from "./gen/OrgAccountVm";
 import type { OutboxVm } from "./gen/OutboxVm";
 import type { PaletteMode } from "./gen/PaletteMode";
@@ -1029,6 +1033,7 @@ import type { RecordingStatusVm } from "./gen/RecordingStatusVm";
 import type { RecordingsInDriveVm } from "./gen/RecordingsInDriveVm";
 import type { RecordingTargetVm } from "./gen/RecordingTargetVm";
 import type { RemoteDraftVm } from "./gen/RemoteDraftVm";
+import type { ReportEditsVm } from "./gen/ReportEditsVm";
 import type { ResolveSupportVm } from "./gen/ResolveSupportVm";
 import type { RoomListBatch } from "./gen/RoomListBatch";
 import type { SearchFilterVm } from "./gen/SearchFilterVm";
@@ -1040,12 +1045,12 @@ import type { ShownApprovalVm } from "./gen/ShownApprovalVm";
 import type { SourceAgreedVm } from "./gen/SourceAgreedVm";
 import type { SourceOpenedVm } from "./gen/SourceOpenedVm";
 import type { SpacesSnapshot } from "./gen/SpacesSnapshot";
-
 import type { TagVocabularyVm } from "./gen/TagVocabularyVm";
 import type { TccPermission } from "./gen/TccPermission";
 import type { TemplateUpdateApplyReq } from "./gen/TemplateUpdateApplyReq";
 import type { TemplateUpdateOfferVm } from "./gen/TemplateUpdateOfferVm";
 import type { TemplateUpdateResultVm } from "./gen/TemplateUpdateResultVm";
+import type { TextEndVm } from "./gen/TextEndVm";
 import type { TimelineBatch } from "./gen/TimelineBatch";
 import type { TypingBatch } from "./gen/TypingBatch";
 import type { VerificationFlowVm } from "./gen/VerificationFlowVm";
@@ -1058,6 +1063,9 @@ import type { WetInkStateVm } from "./gen/WetInkStateVm";
 import type { WetInkStepVm } from "./gen/WetInkStepVm";
 import type { WidgetKind } from "./gen/WidgetKind";
 import type { WidgetRow } from "./gen/WidgetRow";
+import type { WindowLockReason } from "./gen/WindowLockReason";
+import type { WindowLockStateVm } from "./gen/WindowLockStateVm";
+import type { WindowUnlockAnswerVm } from "./gen/WindowUnlockAnswerVm";
 import type { WireDecisionVm } from "./gen/WireDecisionVm";
 import type { WireProposalsVm } from "./gen/WireProposalsVm";
 import type { WireSettingsVm } from "./gen/WireSettingsVm";
@@ -3876,45 +3884,86 @@ export async function windowFullscreenSet(fullscreen: boolean): Promise<boolean>
   return await invoke<boolean>("window_fullscreen_set", { fullscreen });
 }
 
-/** Hear, for as long as this page is there, that keeper ends. The answer is the page's number. */
-export async function windowEndFollow(onEnding: (word: EndingVm) => void): Promise<number> {
-  const channel = new Channel<EndingVm>();
-  channel.onmessage = onEnding;
-  return await invoke<number>("window_end_follow", { channel });
+/** One report of what this page holds unsaved (`close-report.ts`). */
+export interface EditReport {
+  page: number;
+  seq: number;
+  /** The turn all of it began in. */
+  turn: number;
+  files: number;
+  drafts: number;
+  kinds: readonly string[];
+  texts: readonly KeptTextVm[];
+  ended: readonly TextEndVm[];
+  /** Offered texts that the person needs no more. */
+  refused: readonly TextEndVm[];
+  /** Texts of this page that no editor holds any more, by their ids. */
+  loose: readonly string[];
 }
 
-/** Hand over the texts of files nobody saved: keeper ends, and asks nobody. */
-export async function windowEndKeep(
+/** This page begins: what happens to keeper it hears on `onWord`. Answers with its number, and what waits for the person here. */
+export async function windowEditsOpen(onWord: (word: EditsWordVm) => void): Promise<OpenedEditsVm> {
+  const channel = new Channel<EditsWordVm>();
+  channel.onmessage = onWord;
+  return await invoke<OpenedEditsVm>("window_edits_open", { channel });
+}
+
+/** {@link windowEditsOpen}'s answer as it is now. */
+export async function windowEditsLook(page: number): Promise<OpenedEditsVm> {
+  return await invoke<OpenedEditsVm>("window_edits_look", { page });
+}
+
+/** Settles with per-text confirmation once the disk has answered. */
+export async function windowReportEdits(report: EditReport): Promise<ReportEditsVm> {
+  return await invoke<ReportEditsVm>("window_report_edits", { report });
+}
+
+/** Put an offered text into an editor of this window: nobody else goes on with it then. `null` where another window has it. */
+export async function windowClaimText(
+  page: number,
+  turn: number,
+  id: string,
+  version: number,
+): Promise<ClaimedTextVm | null> {
+  return await invoke<ClaimedTextVm | null>("window_claim_text", { page, turn, id, version });
+}
+
+/** A claimed text is of no use here after all, and is offered again if `claimToken` still owns the claim. */
+export async function windowUnclaimText(
+  page: number,
+  turn: number,
+  id: string,
+  claimToken: number,
+): Promise<void> {
+  await invoke<void>("window_unclaim_text", { page, turn, id, claimToken });
+}
+
+/** This page wrote what it had when it heard `token`; `all` where every write succeeded. */
+export async function windowEditsTold(
   page: number,
   token: number,
-  texts: readonly UnsavedText[],
+  all: boolean,
+  confirmedIds?: readonly string[],
+  failed?: readonly FailedDraftVm[],
+  turn?: number,
 ): Promise<void> {
-  await invoke<void>("window_end_keep", { page, token, texts });
+  const payload: {
+    page: number;
+    token: number;
+    all: boolean;
+    confirmedIds?: readonly string[];
+    failed?: readonly FailedDraftVm[];
+    turn?: number;
+  } = { page, token, all };
+  if (confirmedIds !== undefined) payload.confirmedIds = confirmedIds;
+  if (failed !== undefined) payload.failed = failed;
+  if (turn !== undefined) payload.turn = turn;
+  await invoke<void>("window_edits_told", payload);
 }
 
-/** The text of a file nobody saved, as its editor has it. */
-export interface UnsavedText {
-  domain: string;
-  entryId: string;
-  nodeId: string;
-  name: string;
-  text: string;
-  baseText: string;
-}
-
-/** This page has written all it had when it heard of the end `token`. */
-export async function windowEndSaid(page: number, token: number): Promise<void> {
-  await invoke<void>("window_end_said", { page, token });
-}
-
-/** Start keeper anew for an update that is installed, as at any end and without a question. */
+/** Start keeper anew, for an update that is installed: everything is written and put away first. */
 export async function windowRelaunch(): Promise<void> {
   await invoke<void>("window_relaunch");
-}
-
-/** Report open/kept unsaved file names so quitting keeper asks before discarding them (INV-3). */
-export async function windowUnsavedFilesSet(names: string[]): Promise<void> {
-  await invoke<void>("window_unsaved_files_set", { names });
 }
 
 /**
@@ -5266,6 +5315,7 @@ export async function filesDriveOf(profileId: string): Promise<DriveOfVm | null>
 /** Choose an absolute folder on this device for a drive (119.1). */
 export async function filesSetFolder(domain: string, drive: string, folder: string): Promise<void> {
   await invoke<null>("files_set_folder", { domain, drive, folder });
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("keeper:drives-changed"));
 }
 
 /** A drive's roles on this device: role (`notes`, `recordings`, `voices`, `sessions`) → its folder in the drive, `""` for the root (119.4). */
@@ -8353,10 +8403,50 @@ export async function wetInk(step: WetInkStepVm): Promise<WetInkStateVm> {
   return await invoke<WetInkStateVm>("wet_ink", { step });
 }
 
+/**
+ * Writes what the page keeps in cookies to the disk now; does nothing but on Android. Ask it through `keepNow` in
+ * `@/lib/keep-now`.
+ */
+export async function choicesKeep(): Promise<void> {
+  await invoke<void>("choices_keep");
+}
+
+/**
+ * Says whether the ground is dark under Android's clock (`top`) and under its bar at the foot (`bottom`), so that what it draws
+ * there can be read; does nothing but on Android. `@/lib/system-bars` asks it.
+ */
+export async function systemBars(top: boolean, bottom: boolean): Promise<void> {
+  await invoke<void>("system_bars", { top, bottom });
+}
+
 /** The event the shell sends when the wet ink layer went or came back. Must match `STATE_EVENT` in `wet_ink_ipc.rs`. */
 export const WET_INK_STATE_EVENT = "wet-ink://state";
 
 /** Subscribe to {@link WET_INK_STATE_EVENT}; resolves with an unlisten function. */
 export async function listenWetInk(onState: (state: WetInkStateVm) => void): Promise<() => void> {
   return await listen<WetInkStateVm>(WET_INK_STATE_EVENT, (event) => onState(event.payload));
+}
+
+export type { WindowLockReason, WindowLockStateVm, WindowUnlockAnswerVm };
+
+/** Event emitted when the main window's lock gate changes (`window_lock.rs`). */
+export const WINDOW_LOCK_CHANGED_EVENT = "keeper://window-lock-changed";
+
+/** Read the main window's current lock state. Admitted even while locked. */
+export async function lockStateGet(): Promise<WindowLockStateVm> {
+  return await invoke<WindowLockStateVm>("lock_state_get");
+}
+
+/** Request system unlock for a locked window (Story 2.6 polkit seam; honest refusal in 2.5). */
+export async function lockWindowUnlock(): Promise<WindowUnlockAnswerVm> {
+  return await invoke<WindowUnlockAnswerVm>("lock_window_unlock");
+}
+
+/** Subscribe to {@link WINDOW_LOCK_CHANGED_EVENT}; resolves with an unlisten function. */
+export async function listenWindowLockChanged(
+  onState: (state: WindowLockStateVm) => void,
+): Promise<() => void> {
+  return await listen<WindowLockStateVm>(WINDOW_LOCK_CHANGED_EVENT, (event) =>
+    onState(event.payload),
+  );
 }

@@ -42,7 +42,8 @@ import {
   hqStatusSubscribe,
   hqStatusUnsubscribe,
 } from "@/lib/ipc/client";
-import { takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import { HeldWords } from "@/lib/kept-texts";
 import { runAgentCommand } from "@/lib/stores/agent-commands";
 import { agentSessionsStore, useAgentSessionsStore } from "@/lib/stores/agent-sessions";
 import { attachmentId, type PendingAttachment } from "@/lib/stores/attachments";
@@ -128,13 +129,51 @@ export function SessionView({
       sending.current -= 1;
     }
   };
-  useKeptDraft(() =>
-    sending.current > 0 || written.current === "" ? null : { key: draftKey, text: written.current },
+  const openingToken = useRef({});
+  const vmNameRef = useRef<string | undefined>(undefined);
+  vmNameRef.current = vm?.displayName || vm?.title || undefined;
+  const draftWords = useRef<HeldWords | null>(null);
+  const draftVersion = useRef(0);
+  const submittedVersion = useRef<number | null>(null);
+  const sendingVersion = useRef(0);
+  const ensureDraftWords = () => {
+    draftWords.current ??= new HeldWords("session", draftKey, () =>
+      vmNameRef.current ? `Agent session: ${vmNameRef.current}` : "Agent session draft",
+    );
+    return draftWords.current;
+  };
+  const settleSessionDraft = (version = draftVersion.current) => {
+    if (draftWords.current !== null && version > 0) {
+      settleDraft(draftWords.current, version);
+    }
+  };
+  const bindDraft = useKeptDraft(() =>
+    (sending.current > 0 && draftVersion.current <= sendingVersion.current) ||
+    written.current === ""
+      ? null
+      : {
+          key: draftKey,
+          kind: "session",
+          text: written.current,
+          name: vmNameRef.current ? `Agent session: ${vmNameRef.current}` : "Agent session draft",
+          words: ensureDraftWords(),
+          version: draftVersion.current || 1,
+        },
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: once, into the composer just mounted
   useEffect(() => {
-    const kept = takeDraft(draftKey);
-    if (kept !== null) stores.composer.getState().restore(database, sessionId, kept.text);
+    const kept = takeDraft(draftKey, openingToken.current);
+    if (kept !== null) {
+      draftWords.current = kept.words;
+      draftVersion.current = kept.version;
+      written.current = kept.text;
+      stores.composer.getState().restore(database, sessionId, kept.text);
+    }
+    return () => {
+      if (draftWords.current !== null && !isHeldInDrafts(draftWords.current)) {
+        draftWords.current.loosen();
+      }
+    };
   }, []);
   // Drives… in the list's right-click menu asks for this view's menu. Rust's first view of this
   // session answers it: with drives the menu opens; without (the role or the agent's profile
@@ -789,16 +828,38 @@ export function SessionView({
                 accountId={database}
                 roomId={sessionId}
                 disabled={!vm?.complete}
+                onSubmitStart={() => {
+                  submittedVersion.current = draftVersion.current;
+                }}
                 onDraftChange={(body) => {
+                  if (body === written.current) return;
                   written.current = body;
+                  if (body !== "") {
+                    const holder = ensureDraftWords();
+                    draftVersion.current += 1;
+                    void holder.turn;
+                    bindDraft();
+                  } else if (sending.current === 0) {
+                    settleSessionDraft();
+                  }
                 }}
                 // A session's files carry the words as their caption, so none ever follow.
-                onSendAttachments={(files, caption) => whileSending(attach(files, caption))}
+                onSendAttachments={async (files, caption) => {
+                  const sentVersion = submittedVersion.current ?? draftVersion.current;
+                  submittedVersion.current = null;
+                  sendingVersion.current = sentVersion;
+                  await whileSending(attach(files, caption));
+                  settleSessionDraft(sentVersion);
+                }}
                 resolveCommand={(draft) => agentCommandPreview(target, draft)}
                 onCommand={async ({ name, args }) => {
+                  const sentVersion = submittedVersion.current ?? draftVersion.current;
+                  submittedVersion.current = null;
+                  sendingVersion.current = sentVersion;
                   try {
                     const line = `/${name}${args === null ? "" : ` ${args}`}`;
                     const result = await whileSending(runCommand(name, line));
+                    settleSessionDraft(sentVersion);
                     return result.message ? { tone: "done", message: result.message } : null;
                   } catch (raw) {
                     // A refused `/stop` from under the banner is said there, once.
@@ -811,9 +872,13 @@ export function SessionView({
                 }}
                 resolveMention={resolveMention}
                 onSend={async (body) => {
+                  const sentVersion = submittedVersion.current ?? draftVersion.current;
+                  submittedVersion.current = null;
+                  sendingVersion.current = sentVersion;
                   await whileSending(
                     fromUnderBanner(() => agentSendLine(target, body, declines, ...noted())),
                   );
+                  settleSessionDraft(sentVersion);
                 }}
                 attachmentPreview={attachmentDraft.preview}
                 sendAccessory={vm && <SessionContextTrigger context={vm.context} />}

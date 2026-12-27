@@ -17,6 +17,7 @@ use keeper_graph_api::live::{Live, LivePart, LiveReads, LiveSaid};
 use keeper_graph_api::SearchIndex;
 use keeper_jobs::module::{JobsBinding, JobsModule};
 use keeper_ports::Source;
+use keeper_private::Door;
 use keeper_runtime::{AppInfo, HomeProvider, LocalDispatcher, Runtime, StartError, WireDispatcher};
 use keeper_runtime_api::{Module, WireHost};
 use keeper_settings::live::parts;
@@ -119,7 +120,8 @@ fn modules(
     let mut beside = sources.clone();
     beside.extend(followed.organisation);
     let organisation = crate::home::organisation(&config.state, server, beside);
-    let jobs = JobsModule::new(jobs);
+    let door = files.its_door().clone();
+    let jobs = JobsModule::new(jobs).behind(&door);
     let not_followed = |module, title, why, own| LivePart {
         module,
         title,
@@ -129,15 +131,32 @@ fn modules(
             own,
         }),
     };
-    let live = Live {
+    let url = server.unwrap_or_default();
+    // What each part says is read from the domains, for anybody else than the
+    // person from the domains without what is marked private.
+    let live = |sync, running, sources| Live {
         activity: vec![
-            keeper_files::live::part(followed.sync),
+            keeper_files::live::part(sync),
             not_followed("tokens", "Tokens", NO_TOKENS, is_personal),
-            jobs.live(),
+            running,
             not_followed("logs", "Logs", NO_LOGS, KeptDomain::is_own),
         ],
-        settings: parts(server.unwrap_or_default(), sources, organisation),
+        settings: parts(url, sources, Arc::clone(&organisation)),
     };
+    let lesser = sources
+        .iter()
+        .map(|source| door.source(url, source))
+        .collect();
+    let sync_for_others = followed.sync.iter().map(|binding| {
+        let (open, door) = (Arc::clone(&binding.open), door.clone());
+        FilesBinding {
+            server: binding.server.clone(),
+            domain: binding.domain.clone(),
+            open: Arc::new(move || open().map(|files| files.behind(&door))),
+        }
+    });
+    let live_for_others = live(sync_for_others.collect(), jobs.live_for_others(), lesser);
+    let live = live(followed.sync, jobs.live(), sources);
     let accounts = AccountsConfig {
         data_dir: config.state.clone(),
         server: server.map(str::to_owned),
@@ -154,7 +173,9 @@ fn modules(
         Arc::new(
             GraphModule::composed(config, domains, None, search, Some(files.texts()))
                 .taking_programs(programs)
-                .telling(live),
+                .telling(live)
+                .telling_others(live_for_others)
+                .behind(door),
         ),
         Arc::new(AccountsModule::new(accounts)),
         Arc::new(jobs),
@@ -164,11 +185,24 @@ fn modules(
 
 /// The files module over `files`, told which domains are the person's own by the
 /// view kept under `state` (D-98).
-fn files_module(state: &std::path::Path, files: Vec<FilesBinding>) -> FilesModule {
-    let state = state.to_path_buf();
-    FilesModule::new(files).owned_by(Arc::new(move |server, source| {
-        keeper_accounts::own_now(&state, server, source)
-    }))
+fn files_module(
+    state: &std::path::Path,
+    files: Vec<FilesBinding>,
+    door: Option<&Door>,
+) -> FilesModule {
+    let kept = state.to_path_buf();
+    let files = FilesModule::new(files).owned_by(Arc::new(move |server, source| {
+        keeper_accounts::own_now(&kept, server, source)
+    }));
+    behind(state, files, door)
+}
+
+/// `files` behind `door`, or behind one of its own that keeps what each text said
+/// in `state`.
+fn behind(state: &std::path::Path, files: FilesModule, door: Option<&Door>) -> FilesModule {
+    let door = door.cloned();
+    let door = door.unwrap_or_else(|| files.door(Some(&state.join(crate::shut::PRIVATE_DB))));
+    files.behind(door)
 }
 
 /// The files module for `keeper-cli serve` (D-98, D-103): the person's own
@@ -179,24 +213,26 @@ fn files_module_for_serve(
     serve_server: &str,
     files: Vec<FilesBinding>,
     group_inbox_text: BTreeSet<String>,
+    door: Option<&Door>,
 ) -> FilesModule {
     if group_inbox_text.is_empty() {
-        return files_module(state, files);
+        return files_module(state, files, door);
     }
-    let state = state.to_path_buf();
+    let kept = state.to_path_buf();
     let serve_server = serve_server.trim_end_matches('/').to_owned();
-    FilesModule::new(files).text_access(Arc::new(move |server, source| {
-        if keeper_accounts::own_now(&state, server, source) {
+    let files = FilesModule::new(files).text_access(Arc::new(move |server, source| {
+        if keeper_accounts::own_now(&kept, server, source) {
             return TextAccess::Own;
         }
         if server.trim_end_matches('/') == serve_server
             && group_inbox_text.contains(&source.database)
-            && keeper_accounts::group_listable_now(&state, server, &source.database).is_ok()
+            && keeper_accounts::group_listable_now(&kept, server, &source.database).is_ok()
         {
             return TextAccess::GroupInboxOnly;
         }
         TextAccess::Refused
-    }))
+    }));
+    behind(state, files, door)
 }
 
 /// What `app.version` and `app.domains` answer for this binary: `domains`
@@ -225,6 +261,7 @@ fn info(domains: &[DomainBinding]) -> AppInfo {
 /// those contributions as `&'static` data and builds no view model of them.
 /// `server`: the agents server the command line names (`--url`); `jobs` and
 /// `files`: the domains opened for the jobs and files modules.
+#[cfg(test)]
 pub fn build(
     config: GraphConfig,
     server: Option<&str>,
@@ -232,7 +269,7 @@ pub fn build(
     jobs: Vec<JobsBinding>,
     files: Vec<FilesBinding>,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
-    build_searching(config, server, domains, jobs, files, None)
+    build_searching(config, server, domains, jobs, files, None, None)
 }
 
 /// [`build`], opting standalone one-shot CLI read verbs into synchronous queue
@@ -243,9 +280,10 @@ pub fn build_files_cli(
     domains: Vec<DomainBinding>,
     jobs: Vec<JobsBinding>,
     files: Vec<FilesBinding>,
+    door: &Door,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
     let home = crate::home::provider(&config.state, server, opened(&domains));
-    let files = files_module(&config.state, files).flush_on_read();
+    let files = files_module(&config.state, files, Some(door)).flush_on_read();
     Runtime::build(
         info(&domains),
         modules(
@@ -261,7 +299,8 @@ pub fn build_files_cli(
     )
 }
 
-/// [`build`], its graph module ranking with `search`.
+/// [`build`], its graph module ranking with `search`, and its domains behind `door`
+/// for whoever is not the person.
 pub fn build_searching(
     config: GraphConfig,
     server: Option<&str>,
@@ -269,9 +308,10 @@ pub fn build_searching(
     jobs: Vec<JobsBinding>,
     files: Vec<FilesBinding>,
     search: Option<Arc<dyn SearchIndex>>,
+    door: Option<&Door>,
 ) -> Result<(Runtime, LocalDispatcher), StartError> {
     let home = crate::home::provider(&config.state, server, opened(&domains));
-    let files = files_module(&config.state, files);
+    let files = files_module(&config.state, files, door);
     Runtime::build(
         info(&domains),
         modules(
@@ -312,8 +352,9 @@ pub fn serve(
     search: Option<Arc<dyn SearchIndex>>,
     organisation: Option<Source>,
     group_inbox_text: BTreeSet<String>,
+    door: &Door,
 ) -> Result<WireDispatcher, StartError> {
-    let files = files_module_for_serve(&config.state, server, files, group_inbox_text);
+    let files = files_module_for_serve(&config.state, server, files, group_inbox_text, Some(door));
     let files = if node_context {
         files.with_node_context(keeper_notes::evidence::assemble)
     } else {
@@ -1099,6 +1140,23 @@ mod tests {
             let slot = registry.slots.iter().find(|slot| slot.id == id);
             assert_eq!(slot.map(|slot| slot.module.as_str()), Some("app"), "{id}");
         }
+        // all-in-river E01-REQ-10: app and graph contribute navigation actions for
+        // every view not already in `keeper_core::palette`.
+        let action_ids: Vec<&str> = runtime.actions().iter().map(|a| a.id).collect();
+        assert_eq!(
+            action_ids,
+            [
+                "open-home",
+                "open-agents",
+                "open-sync",
+                "open-files",
+                "open-notes",
+                "open-keeperbook",
+                "open-graph",
+                "open-settings",
+                "open-river",
+            ]
+        );
     }
 
     /// A module that fills a slot its required host does not declare.

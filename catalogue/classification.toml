@@ -1016,3 +1016,17 @@ change = "vectors"
 reviewer = "keeperbook 1.2 (review 2, finding 5), Opus 5.6 implementer; the review lane's check against the built code is owed (R-HQ-18)"
 reason = "vectors: catalogue/vectors/files.delete.to_proposal.json gains one case, none changed: a delete with expected_revision becomes no proposal and is refused INVALID_ARGUMENT. The field is optional and only narrows what a delete does; its effect and wire rules are unchanged"
 sha256 = "0749c1bc9cf7c4c1f4f8cb524144a130366fa1e1168aa906bed763faec0c6331"
+
+[[classified]]
+id = "notes.list"
+change = "wire_rules"
+reviewer = "private-notes socket gate, Opus 5.6 + Gemini Neon implementer; independent review owed"
+reason = "wire_rules: adds wire_refuse rejecting include_private: true from wire callers so notes marked private stay out of socket answers; read-only, strictly narrower"
+sha256 = "ade5d91f16bf270d41b9db83412c5b647bf39bac0d34d6faf607e4bfb9e6d366"
+
+[[classified]]
+id = "notes.query"
+change = "wire_rules"
+reviewer = "private-notes socket gate, Opus 5.6 + Gemini Neon implementer; independent review owed"
+reason = "wire_rules: adds wire_refuse rejecting include_private: true from wire callers so notes marked private stay out of socket answers; read-only, strictly narrower"
+sha256 = "ade5d91f16bf270d41b9db83412c5b647bf39bac0d34d6faf607e4bfb9e6d366"

@@ -144,7 +144,8 @@ impl Index {
     ) -> Result<Self, Error> {
         let scope = Self::scope(domain, partition)?;
         let kind = if accepted { "accepted" } else { "draft" };
-        let db = SearchIndex::open(&root.join(format!("{kind}-{scope}.db")), &scope)?;
+        let db =
+            SearchIndex::open_for_derivation(&root.join(format!("{kind}-{scope}.db")), &scope)?;
         Self::initialize(db, scope, accepted)
     }
 

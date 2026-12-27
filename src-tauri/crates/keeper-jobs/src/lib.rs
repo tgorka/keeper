@@ -256,6 +256,22 @@ impl Jobs {
         }
     }
 
+    #[cfg(feature = "module")]
+    pub(crate) fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// The same queue over `source`, the domain's rows as somebody else may read
+    /// them.
+    #[cfg(feature = "module")]
+    pub(crate) fn over(&self, source: Source) -> Self {
+        Self {
+            source,
+            locks: Arc::clone(&self.locks),
+            queue: self.queue.clone(),
+        }
+    }
+
     #[must_use]
     pub fn domain(&self) -> &str {
         &self.source.database

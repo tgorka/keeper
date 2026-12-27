@@ -146,6 +146,9 @@ describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
   });
 
   it("still lands on the river when keeper itself left a hidden Chats while pending", async () => {
+    // Before domains bind, journey is not yet in the registry so hiding Chats falls back to Home.
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.getState().applyRegistry(registryWithoutJourney());
     let resolve: (value: StartView) => void = () => {};
     startViewGet.mockReturnValue(
       new Promise<StartView>((done) => {
@@ -155,8 +158,23 @@ describe("launch view rule (C1-REQ-08, C1-REQ-10)", () => {
     renderHook(() => useLaunchIntoAgents());
     act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
     expect(primaryViewStore.getState().view).toBe("home");
+    act(() => shellRegistryStore.getState().applyRegistry(full));
     await act(async () => resolve("journey"));
     await waitFor(() => expect(primaryViewStore.getState().view).toBe(RIVER_VIEW));
+  });
+
+  it("still respects start_view = home after keeper closed a hidden Chats back to the River", async () => {
+    let resolve: (value: StartView) => void = () => {};
+    startViewGet.mockReturnValue(
+      new Promise<StartView>((done) => {
+        resolve = done;
+      }),
+    );
+    renderHook(() => useLaunchIntoAgents());
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox", "archive"] })));
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    await act(async () => resolve("home"));
+    await waitFor(() => expect(primaryViewStore.getState().view).toBe("home"));
   });
 
   it("respects ui.start_view = inbox and never opens river or agents", async () => {

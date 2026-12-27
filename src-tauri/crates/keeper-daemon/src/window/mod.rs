@@ -34,7 +34,7 @@ use keeper_daemon_api::window::{
     WindowUnsubscribe, WINDOW_MODULE, WINDOW_OPERATIONS, WINDOW_SHOW,
 };
 use keeper_hq_client::{Hq, HqError};
-use keeper_runtime::LocalDispatcher;
+use keeper_runtime::WeakLocalDispatcher;
 use keeper_runtime_api::{Bindings, Contributions, ErrorCode, Manifest, Module, OpError};
 use serde::{Deserialize, Serialize};
 
@@ -235,9 +235,10 @@ impl WindowHost {
     }
 
     /// A held drive's folder or roles changed: the `files_held` stream
-    /// reads the list again.
+    /// reads the list again and companion neighbour state is invalidated.
     pub(crate) fn held_moved(&self) {
         self.held_moved.send_modify(|at| *at = at.wrapping_add(1));
+        self.inner.notify_drives_changed();
     }
 
     /// keeperd's agents server, or why there is none.
@@ -409,7 +410,7 @@ impl From<DeviceDirectory> for keeper_core::device_name::DirectoryRead {
 pub struct WindowModule {
     host: Option<Arc<WindowHost>>,
     subscriptions: Option<Arc<Subscriptions>>,
-    local: Option<Arc<OnceLock<LocalDispatcher>>>,
+    local: Option<Arc<OnceLock<WeakLocalDispatcher>>>,
     show: Arc<ShowHost>,
 }
 
@@ -432,7 +433,7 @@ impl WindowModule {
     /// dispatcher (`local`), while the daemon-only `window.call`/`subscribe`/
     /// `next`/`unsubscribe` answer `no_agents_server`.
     #[must_use]
-    pub fn show_only(local: Arc<OnceLock<LocalDispatcher>>, show: Arc<ShowHost>) -> Self {
+    pub fn show_only(local: Arc<OnceLock<WeakLocalDispatcher>>, show: Arc<ShowHost>) -> Self {
         Self {
             host: None,
             subscriptions: None,
@@ -516,7 +517,9 @@ impl Module for WindowModule {
             async move {
                 let local = if let Some(host) = host {
                     host.inner.local()
-                } else if let Some(local) = local_slot.and_then(|slot| slot.get().cloned()) {
+                } else if let Some(local) =
+                    local_slot.and_then(|slot| slot.get().and_then(WeakLocalDispatcher::upgrade))
+                {
                     local
                 } else {
                     return Err(crate::shell::window_closed());

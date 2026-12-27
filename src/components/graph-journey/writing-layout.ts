@@ -3,6 +3,12 @@ import type { FlagBox } from "./places/slots";
 
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(n, max));
 
+/** One rock of a multi-stone room (`stone-room.ts`, D-123), positioned in map CSS px. */
+export interface PlacedRoomStone {
+  readonly id: string;
+  readonly rect: Rect;
+}
+
 export interface WritingLayout {
   river: Rect;
   parent: Rect;
@@ -14,6 +20,8 @@ export interface WritingLayout {
   house: { left: number; top: number };
   /** Whether a room's rock leaves enough free water to its right for the Ask bar and conversation. */
   askBeside?: boolean;
+  /** Several rocks for a multi-stone room, left to right; absent for single-stone layouts. */
+  stones?: readonly PlacedRoomStone[];
 }
 
 /** All positions are CSS pixels of the measured map, excluding the application menu. */
@@ -25,7 +33,7 @@ export function writingLayout(
   showPins = false,
 ): WritingLayout | null {
   const { width, height } = size;
-  if (width < 940 || height < 700) return null;
+  if (width < 940 || height < 600) return null;
 
   // A flag keeps its shortcut, even when its neighbours are taken down. Only occupied
   // slots take up room. Keep the same foot with fewer flags so a pin cannot shrink the list.

@@ -1,9 +1,18 @@
 import { Ellipsis, LibraryBig, Plus } from "lucide-react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { Lamp } from "@/components/ui/lamp";
 import { pageTitle } from "@/lib/keeperbook/page-name";
 import type { PaperTheme } from "@/lib/keeperbook/page-style";
+import { onOwnerChange, principalEpoch } from "@/lib/keeperbook/session/principal";
 import {
   type Notebook,
   type OrdinaryNote,
@@ -24,11 +33,14 @@ import { TrashDialog } from "./trash-dialog";
 import { useOffline } from "./use-offline";
 import { useShelf } from "./use-shelf";
 import {
+  LEGACY_PRE_PAIRING,
+  LEGACY_UNATTRIBUTED,
   NO_DRIVE,
   NO_PAGES,
   NO_SERVER,
   refusal,
   SET_SERVER,
+  SHELF_IDENTITY_FAILED,
   SHELF_NOT_HERE,
   SHELF_OFFLINE,
   SHELF_UNREAD,
@@ -73,7 +85,15 @@ type Asking =
   | { readonly kind: "trash"; readonly page: PageEntry; readonly returnFocus: () => void };
 
 /** The shelf: notebooks, their pages with a small picture of each, and the drive's other notes. */
-export function KeeperbookShelf({
+export function KeeperbookShelf(props: KeeperbookShelfProps) {
+  const ownerEpoch = useSyncExternalStore(onOwnerChange, principalEpoch);
+  // Remounting stateful shelf contents on ownership change synchronously tears down open note
+  // readers, rename/trash dialogs, discard confirmations, and errors so nothing leaks across actors.
+  return <KeeperbookShelfInner key={ownerEpoch} ownerEpoch={ownerEpoch} {...props} />;
+}
+
+function KeeperbookShelfInner({
+  ownerEpoch,
   shelf,
   onOpenPage,
   onLeave,
@@ -83,15 +103,17 @@ export function KeeperbookShelf({
   onChooseDrive,
   onSetServer = null,
   draw = drawThumbnail,
-}: KeeperbookShelfProps) {
+}: KeeperbookShelfProps & { readonly ownerEpoch: number }) {
   const themeOfWindow = useWindowTheme();
   const theme = givenTheme ?? themeOfWindow;
   const view = useShelf(shelf);
-  const { drives, place, contents, notebook, memory, epoch, refresh } = view;
+  const { drives, place, contents, notebook, memory, epoch, refresh, mirrorStatus } = view;
   const offline = useOffline(shelf, place);
   const [asking, setAsking] = useState<Asking | null>(null);
   const [reading, setReading] = useState<OrdinaryNote | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState<string | null>(null);
+  const [legacyBusy, setLegacyBusy] = useState<string | null>(null);
   /** The tile Tab leads to. */
   const [tabStop, setTabStop] = useState<string | null>(null);
   const making = useRef(false);
@@ -99,6 +121,7 @@ export function KeeperbookShelf({
   const renameNotebookButton = useRef<HTMLButtonElement>(null);
   const newNotebookButton = useRef<HTMLButtonElement>(null);
   const readBefore = useRef<string | null>(null);
+  const stillMine = useCallback(() => principalEpoch() === ownerEpoch, [ownerEpoch]);
 
   const pages = useMemo(
     () =>
@@ -113,7 +136,9 @@ export function KeeperbookShelf({
     return [shown.map(({ file }) => file), lying.length - shown.length];
   }, [contents, notebook]);
   const stop = pages?.some((page) => page.id === tabStop) ? tabStop : pages?.[0]?.id;
-  const noDrive = drives !== null && drives.length === 0;
+  const mirrorFailed = mirrorStatus === "failed";
+  const mirrorPending = mirrorStatus === "pending";
+  const noDrive = !mirrorFailed && !mirrorPending && drives !== null && drives.length === 0;
 
   // Back where the person was, when a page or a note is closed.
   const shown = contents !== null && reading === null;
@@ -136,15 +161,18 @@ export function KeeperbookShelf({
 
   const newPage = async () => {
     // A second press while the first is on its way makes no second page.
-    if (making.current || place === null) {
+    if (making.current || place === null || !stillMine()) {
       return;
     }
     making.current = true;
     setError(null);
     try {
-      onOpenPage(await shelf.createPage(place, notebook?.writable ? notebook : null));
+      const made = await shelf.createPage(place, notebook?.writable ? notebook : null);
+      if (stillMine()) onOpenPage(made);
     } catch (raw) {
-      setError(refusal("keeperbook.newPage", "Couldn’t make a new page.", raw));
+      if (stillMine()) {
+        setError(refusal("keeperbook.newPage", "Couldn’t make a new page.", raw));
+      }
     } finally {
       making.current = false;
     }
@@ -163,7 +191,9 @@ export function KeeperbookShelf({
         initial: "",
         fallback: "Couldn’t make the notebook.",
         submit: async (name) => {
+          if (!stillMine()) throw new ShelfFailure("failed", "Somebody else is at work.");
           const made = await shelf.createNotebook(place, name);
+          if (!stillMine()) return;
           view.chooseNotebook(made.id);
           await refresh();
         },
@@ -179,8 +209,9 @@ export function KeeperbookShelf({
         initial: item.name,
         fallback: "Couldn’t rename the notebook.",
         submit: async (name) => {
+          if (!stillMine()) throw new ShelfFailure("failed", "Somebody else is at work.");
           await shelf.rename(item, name);
-          await refresh();
+          if (stillMine()) await refresh();
         },
       },
       () => renameNotebookButton.current?.focus(),
@@ -197,7 +228,9 @@ export function KeeperbookShelf({
           initial: page.title,
           fallback: "Couldn’t rename the page.",
           submit: async (name) => {
+            if (!stillMine()) throw new ShelfFailure("failed", "Somebody else is at work.");
             const now = await shelf.rename(page, name, seen);
+            if (!stillMine()) return;
             await refresh();
             if (now === null) return;
             const theirs = now.title ?? pageTitle(now.file ?? "");
@@ -211,7 +244,7 @@ export function KeeperbookShelf({
         returnFocus: () => focusTile(main.current, page.id),
       });
     },
-    [shelf, refresh],
+    [shelf, refresh, stillMine],
   );
 
   const trashPage = useCallback(
@@ -230,6 +263,48 @@ export function KeeperbookShelf({
   const openPage = useCallback((page: PageEntry) => opening.current(page), []);
 
   const focusPage = useCallback((page: PageEntry) => setTabStop(page.id), []);
+
+  const adoptLegacy = async (owner: string) => {
+    if (!shelf.adoptLegacy || legacyBusy !== null || !stillMine()) return;
+    setLegacyBusy(owner);
+    setError(null);
+    try {
+      const ok = await shelf.adoptLegacy(owner);
+      if (!stillMine()) return;
+      setConfirmDiscard((prev) => (prev === owner ? null : prev));
+      if (!ok) {
+        setError("Couldn’t recover these changes right now. They may be open in another window.");
+      }
+      await refresh();
+    } catch (raw) {
+      if (stillMine()) {
+        setError(refusal("keeperbook.adoptLegacy", "Couldn’t recover these changes.", raw));
+      }
+    } finally {
+      if (stillMine()) setLegacyBusy(null);
+    }
+  };
+
+  const discardLegacy = async (owner: string) => {
+    if (!shelf.discardLegacy || legacyBusy !== null || !stillMine()) return;
+    setLegacyBusy(owner);
+    setError(null);
+    try {
+      const ok = await shelf.discardLegacy(owner);
+      if (!stillMine()) return;
+      setConfirmDiscard((prev) => (prev === owner ? null : prev));
+      if (!ok) {
+        setError("Couldn’t discard these changes right now. They may be open in another window.");
+      }
+      await refresh();
+    } catch (raw) {
+      if (stillMine()) {
+        setError(refusal("keeperbook.discardLegacy", "Couldn’t discard these changes.", raw));
+      }
+    } finally {
+      if (stillMine()) setLegacyBusy(null);
+    }
+  };
 
   if (reading !== null) {
     return (
@@ -268,7 +343,7 @@ export function KeeperbookShelf({
         </Button>
       </ShelfBar>
       <div className="flex min-h-0 flex-1 flex-col @min-[700px]:flex-row">
-        {!noDrive && (
+        {!noDrive && !mirrorFailed && (
           <ShelfNav
             drives={drives ?? []}
             place={place}
@@ -282,13 +357,123 @@ export function KeeperbookShelf({
         )}
         <main
           ref={main}
-          aria-busy={contents === null && view.problem === null && !noDrive}
+          aria-busy={
+            mirrorPending ||
+            (!mirrorFailed && contents === null && view.problem === null && !noDrive)
+          }
           className="min-h-0 min-w-0 flex-1 overflow-y-auto p-5 pr-[calc(20px+var(--safe-right))] pb-[calc(20px+var(--safe-bottom))] @min-[960px]:px-8 @min-[960px]:py-6 @min-[960px]:pb-[calc(24px+var(--safe-bottom))]"
           onScroll={(event) => {
             memory.scrollTop = event.currentTarget.scrollTop;
           }}
         >
-          {noDrive ? (
+          {view.legacy.length > 0 && (
+            <section
+              aria-label="Unsent pages from an earlier version"
+              className="mb-5 rounded-sm border bg-muted/40 p-4 text-sm"
+            >
+              <p className="text-muted-foreground">
+                {view.legacy.some((item) => item.unattributed)
+                  ? LEGACY_UNATTRIBUTED
+                  : LEGACY_PRE_PAIRING}
+              </p>
+              <ul className="mt-3 flex flex-col gap-2">
+                {view.legacy.map((item) => {
+                  const busy = legacyBusy === item.owner;
+                  const confirming = confirmDiscard === item.owner;
+                  const label = item.title || "Untitled page";
+                  const pics =
+                    item.pictureCount > 0
+                      ? ` · ${item.pictureCount} unsent ${item.pictureCount === 1 ? "picture" : "pictures"}`
+                      : "";
+                  return (
+                    <li
+                      key={item.owner}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-sm bg-background/80 px-3 py-2"
+                    >
+                      <span className="min-w-0 truncate font-medium">
+                        {label}
+                        <span className="font-normal text-muted-foreground">
+                          {" "}
+                          ({item.domain}
+                          {pics})
+                        </span>
+                      </span>
+                      <span className="flex flex-wrap items-center gap-2">
+                        {shelf.adoptLegacy !== undefined && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            className="h-11 rounded-sm border-0"
+                            disabled={legacyBusy !== null}
+                            onClick={() => void adoptLegacy(item.owner)}
+                          >
+                            Keep in my account
+                          </Button>
+                        )}
+                        {shelf.discardLegacy !== undefined &&
+                          (confirming ? (
+                            <>
+                              <Button
+                                type="button"
+                                variant="destructive"
+                                className="h-11 rounded-sm border-0"
+                                disabled={busy}
+                                onClick={() => void discardLegacy(item.owner)}
+                              >
+                                Discard for good
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                className="h-11 rounded-sm border-0"
+                                disabled={busy}
+                                onClick={() => setConfirmDiscard(null)}
+                              >
+                                Keep it
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              className="h-11 rounded-sm border-0"
+                              disabled={legacyBusy !== null}
+                              onClick={() => setConfirmDiscard(item.owner)}
+                            >
+                              Discard
+                            </Button>
+                          ))}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
+          <div role="alert" className="mb-3 text-destructive text-sm empty:hidden">
+            {error}
+          </div>
+          {mirrorFailed ? (
+            <div className="flex flex-col items-start gap-3 text-sm">
+              <h1 className="text-display">Keeperbook</h1>
+              <div role="status" className="flex flex-wrap items-center gap-3 text-sm">
+                <span className="flex items-center gap-2 text-muted-foreground">
+                  <Lamp state="fault" label={null} />
+                  {SHELF_IDENTITY_FAILED}
+                </span>
+                <Button
+                  variant="secondary"
+                  className="h-11 rounded-sm border-0"
+                  onClick={() => {
+                    shelf.retryMirrors?.();
+                    void refresh();
+                  }}
+                >
+                  Try again
+                </Button>
+              </div>
+            </div>
+          ) : noDrive ? (
             <div className="flex flex-col items-start gap-3 text-sm">
               <h1 className="text-display">Keeperbook</h1>
               <p>{onSetServer === null ? NO_DRIVE : NO_SERVER}</p>
@@ -319,9 +504,6 @@ export function KeeperbookShelf({
                     <Ellipsis aria-hidden="true" />
                   </Button>
                 )}
-              </div>
-              <div role="alert" className="text-destructive text-sm empty:hidden">
-                {error}
               </div>
               {view.problem !== null && (
                 <div role="status" className="mt-2 flex flex-wrap items-center gap-3 text-sm">
@@ -402,8 +584,9 @@ export function KeeperbookShelf({
           page={asking.page}
           returnFocus={asking.returnFocus}
           remove={async (page) => {
+            if (!stillMine()) throw new ShelfFailure("failed", "Somebody else is at work.");
             await shelf.remove(page);
-            await refresh();
+            if (stillMine()) await refresh();
           }}
           onClose={() => setAsking(null)}
         />

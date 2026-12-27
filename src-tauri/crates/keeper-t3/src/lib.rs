@@ -33,9 +33,10 @@ use std::time::Duration;
 
 use keeper_ports::companion::{
     Archived, BoxFuture, BoxStream, Clock, CompanionError, CompanionServer, Cursor, Grant,
-    GrantState, LinkedThreads, ListAccess, Organize, Page, Refusal, Secrets, ServerFacts,
-    ServerLink, Snapshot, SpeechFault, SpeechRequest, SpeechStatus, ThreadWatchEvent, Transcript,
-    WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget, WorkflowsWatchEvent,
+    GrantState, LinkedThreads, ListAccess, NeighbourFacts, Organize, Page, Refusal, Secrets,
+    ServerFacts, ServerLink, Snapshot, SpeechFault, SpeechRequest, SpeechStatus, ThreadWatchEvent,
+    Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
+    WorkflowsWatchEvent,
 };
 use serde_json::{json, Value};
 
@@ -47,6 +48,7 @@ mod http;
 mod limits;
 mod list_credential;
 mod mcp;
+mod neighbours;
 mod peer;
 pub mod rooms;
 mod socket;
@@ -1204,6 +1206,30 @@ impl CompanionServer for T3Server {
         request: SpeechRequest,
     ) -> BoxFuture<'_, Result<String, SpeechFault>> {
         Box::pin(self.local_transcribe(request))
+    }
+
+    fn neighbour_facts(
+        &self,
+        expected_environment_id: &str,
+        thread_id: &str,
+        expected_project_id: &str,
+        deadline: Duration,
+        still_eligible: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
+        let expected_environment_id = expected_environment_id.to_owned();
+        let thread_id = thread_id.to_owned();
+        let expected_project_id = expected_project_id.to_owned();
+        Box::pin(async move {
+            neighbours::read(
+                self,
+                &expected_environment_id,
+                &thread_id,
+                &expected_project_id,
+                deadline,
+                still_eligible,
+            )
+            .await
+        })
     }
 }
 

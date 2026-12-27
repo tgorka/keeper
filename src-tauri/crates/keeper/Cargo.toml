@@ -233,6 +233,9 @@ gtk = { version = "0.18", features = ["v3_24"] }
 # (`src/activation.rs`'s audited function). In the tree through Tauri; only the
 # edge is new.
 gdkwayland-sys = "0.18"
+# Linux key holder client (`Handing`, `WindowKeysBundle`, unlock control) for
+# Story 2.5 (`unlock_mode.rs` and `Mode::Shell` key adoption). Linux only.
+keeper-key = { path = "../keeper-key" }
 
 # Agent surfaces (A2UI/AD-1, AD-12; E02, E03): the store and its module,
 # opened once per process by the holder of the data directory's lock and
@@ -268,6 +271,11 @@ keeper-graph = { path = "../keeper-graph", features = ["module"] }
 keeper-companion-api = { path = "../keeper-companion-api" }
 # The messages operations' names (D-53): the window gate's rules. Never on a phone.
 keeper-messages-api = { path = "../keeper-messages-api" }
+# Local data protection: envelope read-only unwrap (`unlock_mode.rs`) and
+# sealed small-file port (`SealedPort::unlock_keys`). Desktop macOS/Linux only.
+keeper-vault = { path = "../keeper-vault" }
+keeper-sealed = { path = "../keeper-sealed" }
+zeroize = "1.8"
 
 # iOS-only keychain fallback (Story 12.3, AD-29). Spike verdict: keyring's `apple-native`
 # iOS backend calls `set_generic_password` with no options and exposes no accessibility
@@ -395,9 +403,11 @@ dispatch2 = { workspace = true }
 
 # Android encrypted secret file (`src/secret_file/`): XChaCha20-Poly1305 AEAD
 # keyed by the Android Keystore plugin.
-[target.'cfg(target_os = "android")'.dependencies]
-# The process's last act (`android::end_process`). Already in the tree.
+# Unix-wide safe filesystem flags (`O_NOFOLLOW | O_DIRECTORY` in `kept_texts.rs` and `authors.rs`).
+[target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
 # The start of `reqwest`'s certificate verifier, which asks Android over JNI
 # (`src/tls_android.rs`). Both are in the tree through it, at these versions;
 # MIT OR Apache-2.0.

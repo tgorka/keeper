@@ -20,7 +20,9 @@ X-SwitchMethod=keep-old
 [Service]
 Type=notify
 NotifyAccess=main
+Environment=GOTRACEBACK=none
 ExecStart=/usr/bin/keeperd --keep-key
+ExecStopPost=/usr/bin/keeperd --keep-key --clean
 # After a death it stays away: only a person's key opens keeper again.
 Restart=no
 # After a full lock it ends with 75, and what is installed now is started.

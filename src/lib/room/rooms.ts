@@ -4,6 +4,7 @@
  */
 import { createStore } from "zustand/vanilla";
 import { readCookies } from "@/components/ui/cookie-writer";
+import type { MultiStoneSpec } from "@/lib/places/stone-room";
 import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-cookie";
 
 export interface RoomAsked {
@@ -13,6 +14,8 @@ export interface RoomAsked {
   readonly prefer?: number;
   /** How high the pane under the bar has to be, in CSS px (320 for one column, 420 for two). */
   readonly height?: number;
+  /** Multi-stone tiers (widest first) when the view can stand across several rocks in one room. */
+  readonly stones?: MultiStoneSpec;
 }
 
 /** What a view of one column asks: its rows with their buttons, as they are in a window of 800 px. */
@@ -21,12 +24,29 @@ const ONE_COLUMN: RoomAsked = { width: 640 };
 /** What a two-column view asks: prefers 900 px where it fits, falls back to 768 px, with a 420 px pane floor under the bar. */
 const TWO_COLUMNS: RoomAsked = { width: 768, prefer: 900, height: 420 };
 
+/** Notes across several stones: 3 stones (rail, list, editor) when wide enough, else 2 stones (list with folded rail strip, editor). */
+export const NOTES_STONES: MultiStoneSpec = {
+  tiers: [
+    [
+      { id: "rail", min: 180, prefer: 220 },
+      { id: "list", min: 240, prefer: 280 },
+      { id: "editor", min: 440, prefer: 620 },
+    ],
+    [
+      { id: "list", min: 288, prefer: 320 },
+      { id: "editor", min: 440, prefer: 580 },
+    ],
+  ],
+  height: 420,
+  map: 700,
+};
+
 export const ROOMS = {
   inbox: TWO_COLUMNS,
   archive: TWO_COLUMNS,
   agents: { width: 720, height: 420 },
   files: { width: 648, height: 320 },
-  notes: { width: 648, height: 320 },
+  notes: { width: 648, height: 320, stones: NOTES_STONES },
   graph: TWO_COLUMNS,
   sync: ONE_COLUMN,
   home: ONE_COLUMN,
@@ -34,6 +54,7 @@ export const ROOMS = {
   bridges: ONE_COLUMN,
   recording: ONE_COLUMN,
   recordings: ONE_COLUMN,
+  settings: { width: 640, prefer: 721, height: 320 },
 } as const satisfies Record<string, RoomAsked>;
 
 export type RoomView = keyof typeof ROOMS;

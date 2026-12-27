@@ -3,8 +3,12 @@ import { beforeEach, expect, it, vi } from "vitest";
 import {
   clearDraft,
   draftsWritten,
+  failedChatDrafts,
+  failedDraftNames,
+  followFailedChatDrafts,
   keepDraft,
   loadDraft,
+  resetDraftWritesForTest,
   saveDraft,
   writeAllNow,
   writesWhenAsked,
@@ -36,6 +40,7 @@ async function ends(n: number, fails?: Error) {
 beforeEach(async () => {
   for (const { ends } of core.asked) ends();
   await draftsWritten();
+  resetDraftWritesForTest();
   core.asked.length = 0;
 });
 
@@ -106,6 +111,45 @@ it("has every composer write what it waits with, until that one goes", () => {
   writesWhenAsked(other);
   writeAllNow();
   gone();
-  writeAllNow();
+  writeAllNow("lock");
   expect([one.mock.calls.length, other.mock.calls.length]).toEqual([1, 2]);
+  expect(one).toHaveBeenCalledWith("quit");
+  expect(other).toHaveBeenLastCalledWith("lock");
+});
+
+it("tracks failed chat draft names, distinguishable room defaults, and change listeners until recovery", async () => {
+  const onChange = vi.fn();
+  const stop = followFailedChatDrafts(onChange);
+  const failedNamed = saveDraft("a", "r-fail", "unsaved reply", "Chat: General");
+  await Promise.all([expect(failedNamed).rejects.toThrow("full"), ends(0, new Error("full"))]);
+  const failedDefault = saveDraft("a", "r-other", "second room");
+  await Promise.all([expect(failedDefault).rejects.toThrow("rofs"), ends(1, new Error("rofs"))]);
+
+  expect(failedDraftNames()).toEqual(["Chat: General", "Chat draft (r-other)"]);
+  expect(failedChatDrafts()).toEqual([
+    { id: "chat:a\u0000r-fail", name: "Chat: General", reason: "full" },
+    { id: "chat:a\u0000r-other", name: "Chat draft (r-other)", reason: "rofs" },
+  ]);
+  expect(onChange).toHaveBeenCalledTimes(2);
+
+  const retriedNamed = saveDraft("a", "r-fail", "unsaved reply", "Chat: General");
+  // Persistent failure stays visible while retry is still in flight (cleared only on success).
+  expect(failedChatDrafts()).toEqual([
+    { id: "chat:a\u0000r-fail", name: "Chat: General", reason: "full" },
+    { id: "chat:a\u0000r-other", name: "Chat draft (r-other)", reason: "rofs" },
+  ]);
+  expect(onChange).toHaveBeenCalledTimes(2);
+  await ends(2);
+  await retriedNamed;
+  expect(failedChatDrafts()).toEqual([
+    { id: "chat:a\u0000r-other", name: "Chat draft (r-other)", reason: "rofs" },
+  ]);
+  expect(onChange).toHaveBeenCalledTimes(3);
+  const retriedDefault = saveDraft("a", "r-other", "second room");
+  await ends(3);
+  await retriedDefault;
+  expect(failedDraftNames()).toEqual([]);
+  expect(failedChatDrafts()).toEqual([]);
+  expect(onChange).toHaveBeenCalledTimes(4);
+  stop();
 });

@@ -22,6 +22,11 @@ keeper-daemon = { path = "../keeper-daemon" }
 keeper-wire-api = { path = "../keeper-wire-api" }
 # SQLCipher in place of plain SQLite, and how this device's data stands (D-118).
 keeper-keyed = { path = "../keeper-keyed" }
+# Pre-unlock read-only inspection of envelope and latch (D-118, vault format 48).
+keeper-paths = { path = "../keeper-paths" }
+keeper-ports = { path = "../keeper-ports" }
+keeper-sealed = { path = "../keeper-sealed" }
+keeper-vault = { path = "../keeper-vault" }
 dirs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net"] }
 
@@ -29,7 +34,11 @@ tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net"] }
 # listens on. Linux alone.
 [target.'cfg(target_os = "linux")'.dependencies]
 keeper-key = { path = "../keeper-key" }
+keeper-runtime-api = { path = "../keeper-runtime-api" }
 keeper-wire = { path = "../keeper-wire" }
+rustix = { workspace = true }
+serde_json = { workspace = true }
+zeroize = "1.8"
 
 [dependencies]
 tracing = { workspace = true }
@@ -84,7 +93,7 @@ keeper-logfile = { path = "../keeper-logfile" }
 # epic-daemon-pure-client S5: the real-server run's host, parsed before a token is sent.
 url = { workspace = true }
 
-# `tests/shell_e2e/stop.rs`: a person's click on the window's close button, and whether the
-# question it leads to is on the screen.
+# `tests/shell_e2e/stop.rs` and `tests/unlock_e2e.rs` (private D-Bus systemd1/login1 mock).
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = "0.13"
+zbus = { workspace = true }

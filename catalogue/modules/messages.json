@@ -79,6 +79,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "itself",
       "scope": "app",
       "summary": "leave a draft of a message for the person to read, change and send themselves; keeper sends nothing and answers nothing about the room or what became of the draft",
@@ -219,6 +220,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "the drafts other programs left, waiting for the person",
@@ -370,6 +372,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "the waiting drafts once their revision passes the one given",
@@ -477,6 +480,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "record what the person did with a draft: sending, sent, failed or discarded",

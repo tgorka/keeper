@@ -1,15 +1,12 @@
 //! How keeper ends on a desktop. Every end but a kill comes through here, once:
 //!
-//! 1. **The pages write what waits** ([`last_words::all_written`]): the composers' drafts
-//!    and the notes younger than their autosave's pause; the last time, when keeper ends
-//!    for certain, the texts of files nobody saved too.
+//! 1. **The pages write what waits** ([`close_work::all_written`]): the composers' drafts,
+//!    the notes younger than their autosave's pause, the texts of files nobody saved.
 //!    T3 Code's page inside keeper's window (AA/AD-2) writes late as well, and has its
 //!    time beside them.
 //! 2. **A person who quits is asked** about a recording under way and about what is
-//!    unsaved in the main window, and may stay. Nobody else is asked. Only a text that
-//!    the question named, and that the person gave up by the answer, is dropped: every
-//!    other one is put on the disk ([`last_words::give_up`]).
-//! 3. **What runs is put away** ([`put_away`]): the recording, the agent
+//!    unsaved, and may stay. Nobody else is asked.
+//! 3. **What runs is put away** ([`put_away`]): the recording, the kept texts, the agent
 //!    panels, the search, the device program, the accounts, the sign-in's last answer.
 //! 4. The event loop is told to go.
 //!
@@ -23,7 +20,7 @@
 //! of its own time, and it has a deadline that nothing in keeper can hold up
 //! ([`STOPPED_WITHIN`]): a thread of its own ends the process then, with what is on the
 //! disk by that time. A kill costs little there: a recording is finished by the rule for a
-//! crash.
+//! crash, and the texts are on the disk since they were typed.
 //!
 //! A restart for an update ([`window_relaunch`]) takes the same steps and asks nobody. A
 //! Mac's own Quit and the end of its session ask keeper nothing and come to the last
@@ -38,7 +35,8 @@ use tauri::{AppHandle, Manager as _};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons};
 
 use crate::ipc::{self, AppState};
-use crate::{last_words, tray, window_launch};
+use crate::kept_texts::{self, Asked};
+use crate::{close_work, tray, window_launch};
 
 /// How long a stop by the system takes at most, inside what keeperd waits for its window
 /// (`keeper_daemon::headless::WINDOW_EXIT_WITHIN`).
@@ -50,12 +48,15 @@ const WAY_OUT: Duration = Duration::from_secs(1);
 /// How long the pages have to write what waits.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(3);
 
+/// How long the disk may take over the kept texts.
+const TEXTS_WITHIN: Duration = Duration::from_secs(3);
+
 /// How long each of what runs beside may take to end.
 const SEARCH_WITHIN: Duration = Duration::from_secs(3);
 const ACCOUNTS_WITHIN: Duration = Duration::from_secs(3);
 const SERVICE_WITHIN: Duration = Duration::from_secs(5);
 
-/// How long the answer may take whether something records.
+/// How long the answer may take whether something records or is unsaved.
 const LOOKED_WITHIN: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,13 +124,12 @@ fn left_until(bound: Duration, stops_by: Option<Instant>) -> Duration {
     })
 }
 
-/// Whether keeper ends for certain, or a person may still stay.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Round {
-    /// They may: what a page has unsaved stays in it.
-    First,
-    /// The texts nobody saved are handed over ([`last_words`]).
-    Last,
+/// What becomes of the texts nobody saved.
+enum Texts {
+    /// They stay on the disk and are offered at the next start.
+    Stay,
+    /// The person was asked about these and quits without them.
+    Go(Vec<Asked>),
 }
 
 /// The event loop is asked to go with `code`.
@@ -158,16 +158,23 @@ pub(crate) fn exit_requested(app: &AppHandle, code: Option<i32>, api: &tauri::Ex
 /// whoever came last would pay for the others. **All of them are waited for**, each for
 /// its own time: what is first done cuts nobody off, and a slow one delays nobody's work.
 /// Only then is put away what they write with ([`put_the_rest_away`]).
-async fn all_write(round: Round, also: impl std::future::Future<Output = ()>) {
+///
+/// Answers the token the pages were told, for [`close_work::unsure`].
+async fn all_write(also: impl std::future::Future<Output = ()>) -> u32 {
     let token = TOKENS.fetch_add(1, Ordering::Relaxed) + 1;
     let within = left(WRITTEN_WITHIN);
-    let pages = last_words::all_written(token, round == Round::Last, within);
+    let pages = close_work::all_written(token, within);
     // It has a shorter bound of its own (2 s), and this one where less is left.
     #[cfg(target_os = "linux")]
-    let t3 = keeper_companion_host::companion_window::write_down();
+    let t3 = async {
+        if !keeper_companion_host::companion_window::write_down().await {
+            tracing::warn!("companion page did not confirm draft flush in time");
+        }
+    };
     #[cfg(not(target_os = "linux"))]
     let t3 = async {};
     each_in_its_time(within, pages, t3, also).await;
+    token
 }
 
 /// Wait for all three: the first two for `within` at most, the last one as long as it
@@ -208,24 +215,100 @@ async fn off<T: Send + 'static>(
     }
 }
 
+/// Flush every open window's unsaved drafts into `unsaved-files/` (rescue-only;
+/// never writes to drive files) and settle the draft store before locking (E01-REQ-23,
+/// E01-REQ-24). Uses one shared deadline across all open windows (including any opened
+/// mid-flush), companion flush, and disk settle, and fails closed on missing `data_dir`
+/// or companion timeout. Does not enter the quit phase or stop recordings.
+#[allow(dead_code)] // Reused by Story 2.6 before hiding windows on lock.
+pub(crate) async fn flush_for_lock(app: &AppHandle, within: Duration) -> close_work::FlushReport {
+    let token = TOKENS.fetch_add(1, Ordering::Relaxed) + 1;
+    let flush_turn = kept_texts::turn();
+    let deadline = tokio::time::Instant::now() + within;
+    let initial_labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+    let labels_app = app.clone();
+    let data_dir = app
+        .state::<AppState>()
+        .platform
+        .data_dir()
+        .map_err(|error| error.to_string());
+    let pages = close_work::flush_all(
+        close_work::FlushPurpose::Lock,
+        initial_labels,
+        move || labels_app.webview_windows().keys().cloned().collect(),
+        token,
+        deadline,
+        data_dir,
+    );
+    #[cfg(target_os = "linux")]
+    let t3 = keeper_companion_host::companion_window::write_down();
+    #[cfg(not(target_os = "linux"))]
+    let t3 = async { true };
+    let (mut report, t3_done) = tokio::join!(pages, tokio::time::timeout_at(deadline, t3));
+    if !matches!(t3_done, Ok(true)) {
+        tracing::warn!("companion page did not confirm draft flush in time before lock");
+        report.confirmed = false;
+        if !report
+            .unanswered_windows
+            .iter()
+            .any(|label| label == "companion")
+        {
+            report.unanswered_windows.push("companion".to_owned());
+        }
+    }
+    // Final re-scan of open windows and active turn after both `settle` and companion wait finish
+    // so a window opened or a turn switch during companion/settle never slips past confirmation.
+    let final_labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+    close_work::recheck_open_windows(&mut report, token, flush_turn, &final_labels);
+    report
+}
+
 async fn person_quits(app: AppHandle, code: i32) {
-    all_write(Round::First, async {}).await;
+    let token = all_write(async {}).await;
+    let turn_before = kept_texts::turn();
     let looks = app.clone();
     let found = off("look", LOOKED_WITHIN, move || {
-        ipc::is_recording(&looks.state::<AppState>())
+        let state = looks.state::<AppState>();
+        let unsaved = state
+            .platform
+            .data_dir()
+            .map(|dir| kept_texts::unsaved(&dir));
+        (ipc::is_recording(&state), unsaved.unwrap_or_default())
     })
     .await;
     // One that does not answer is being started: that is a recording too.
-    let recording = found.unwrap_or(true);
-    let Some((message, named)) = window_launch::quit_confirm_message(recording) else {
+    let (recording, unsaved) = found.unwrap_or((true, Vec::new()));
+    let turn_now = kept_texts::turn();
+    let same_turn = turn_now == turn_before;
+    let names: Vec<_> = if same_turn {
+        unsaved.iter().map(|one| one.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+    let failed = if same_turn {
+        close_work::failed_drafts_for(token, turn_now, labels.iter())
+    } else {
+        Vec::new()
+    };
+    let unsure = !same_turn || close_work::unsure(token, labels.iter());
+    let Some(message) = window_launch::quit_confirm_message(recording, &names, &failed, unsure)
+    else {
         if go(&PHASE, &[Phase::Person], Phase::Ending) {
-            end(app, code).await;
+            end(app, Texts::Go(unsaved), code).await;
         }
         return;
     };
     if stopping() {
         return;
     }
+    // Re-validate turn right before showing the native dialog so a turn switch while preparing
+    // the prompt never displays the previous person's unsaved or failed draft titles.
+    let message = if kept_texts::turn() != turn_now {
+        window_launch::quit_confirm_message(recording, &[], &[], true).unwrap_or(message)
+    } else {
+        message
+    };
     // The question stands on the main window, which a quit from the tray finds hidden.
     tray::show_main_window(&app);
     let answered = app.clone();
@@ -239,8 +322,7 @@ async fn person_quits(app: AppHandle, code: i32) {
                 // Nothing to go back to where the system ended keeper meanwhile.
                 go(&PHASE, &[Phase::Person], Phase::Open);
             } else if go(&PHASE, &[Phase::Person], Phase::Ending) {
-                last_words::give_up(named);
-                tauri::async_runtime::spawn(end(answered, code));
+                tauri::async_runtime::spawn(end(answered, Texts::Go(unsaved), code));
             }
         });
 }
@@ -268,7 +350,7 @@ pub(crate) fn by_system(app: &AppHandle, why: &'static str) {
     tauri::async_runtime::spawn(async move {
         // A person's quit that is carried out already goes on, by this deadline.
         if go(&PHASE, &[Phase::Open, Phase::Person], Phase::Ending) {
-            end(app, 0).await;
+            end(app, Texts::Stay, 0).await;
         }
     });
     if let Err(error) = armed {
@@ -301,8 +383,8 @@ fn kill_this_process() {
 }
 
 /// Put everything away and let the event loop go with `code`.
-async fn end(app: AppHandle, code: i32) {
-    put_away(&app).await;
+async fn end(app: AppHandle, texts: Texts, code: i32) {
+    put_away(&app, texts).await;
     if RESTARTS_SERVICE.load(Ordering::SeqCst) {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         off("service", left(SERVICE_WITHIN), || {
@@ -318,12 +400,31 @@ async fn end(app: AppHandle, code: i32) {
     }
 }
 
-async fn put_away(app: &AppHandle) {
-    all_write(Round::Last, ipc::finish_recording(app)).await;
-    put_the_rest_away(app).await;
+async fn put_away(app: &AppHandle, texts: Texts) {
+    all_write(ipc::finish_recording(app)).await;
+    put_the_rest_away(app, texts).await;
 }
 
-async fn put_the_rest_away(app: &AppHandle) {
+async fn put_the_rest_away(app: &AppHandle, texts: Texts) {
+    let held = app.clone();
+    off("texts", left(TEXTS_WITHIN), move || {
+        let dir = match held.state::<AppState>().platform.data_dir() {
+            Ok(dir) => dir,
+            Err(error) => return tracing::error!(%error, "the kept texts have no folder"),
+        };
+        let done = match texts {
+            Texts::Stay => kept_texts::settle(&dir).map(|kept| {
+                if kept > 0 {
+                    tracing::info!(kept, "texts nobody saved stay on this device");
+                }
+            }),
+            Texts::Go(asked) => kept_texts::discard(&dir, asked),
+        };
+        if let Err(error) = done {
+            tracing::error!(%error, "the disk did not take what became of the kept texts");
+        }
+    })
+    .await;
     let accounts = app.clone();
     tokio::join!(
         // The A2UI surfaces' rows still inside a coalescing window reach the sync
@@ -372,7 +473,7 @@ pub(crate) fn exiting(app: &AppHandle) {
         // The pages are not waited for: what they say comes by this very thread.
         let away = async {
             ipc::finish_recording(app).await;
-            put_the_rest_away(app).await;
+            put_the_rest_away(app, Texts::Stay).await;
         };
         if tokio::time::timeout(all, away).await.is_err() {
             tracing::warn!("keeper goes before all was put away");
@@ -384,7 +485,7 @@ pub(crate) fn exiting(app: &AppHandle) {
 #[tauri::command]
 pub fn window_relaunch(app: AppHandle) {
     if go(&PHASE, &[Phase::Open], Phase::Ending) {
-        tauri::async_runtime::spawn(end(app, tauri::RESTART_EXIT_CODE));
+        tauri::async_runtime::spawn(end(app, Texts::Stay, tauri::RESTART_EXIT_CODE));
     }
 }
 

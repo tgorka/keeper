@@ -141,6 +141,7 @@ pub fn snapshot_entry(spec: &OperationSpec, digest: &dyn Fn(&str) -> String) -> 
             Scope::Domain(pointer) => json!({ "domain": pointer }),
             Scope::Vault(pointer) => json!({ "vault": pointer }),
         },
+        "private": spec.private.as_str(),
         "proposal": match spec.proposal {
             ProposalForm::Itself => json!("itself"),
             ProposalForm::Via(id) => json!({ "via": id }),

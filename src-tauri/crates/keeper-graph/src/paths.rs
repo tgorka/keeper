@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use keeper_files_api::rules::is_reserved_drive_key;
 use keeper_files_api::MAX_DEPTH;
+use keeper_graph_api::Until;
 use serde_json::{json, Map, Value};
 
 use crate::river::{self, Reader, RiverError};
@@ -33,6 +34,28 @@ pub(crate) fn rows_of(
     Ok(rows)
 }
 
+/// [`rows_of`], stopping early and returning `Ok(None)` when `until` has passed.
+pub(crate) fn rows_of_until(
+    reader: &Reader<'_>,
+    sql: &str,
+    ids: &[String],
+    until: Option<&Until>,
+) -> Result<Option<Vec<Map<String, Value>>>, RiverError> {
+    let mut rows = Vec::new();
+    for part in ids.chunks(BATCH) {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
+        let ids = json!(part).to_string();
+        match reader.query(sql, &[json!(reader.domain), json!(ids)]) {
+            Ok(found) => rows.extend(found),
+            Err(ReadError::NotHere) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(rows))
+}
+
 /// The folders above each of `entries`, from its drive's root (which has no
 /// name in a path), joined by `/`. An entry whose folders are not all here is
 /// left out: no path leads to it.
@@ -40,6 +63,18 @@ pub(crate) fn folders(
     reader: &Reader<'_>,
     entries: &[String],
 ) -> Result<HashMap<String, String>, RiverError> {
+    Ok(folders_until(reader, entries, None)?.unwrap_or_default())
+}
+
+/// [`folders`], stopping early and returning `Ok(None)` when `until` has passed.
+pub(crate) fn folders_until(
+    reader: &Reader<'_>,
+    entries: &[String],
+    until: Option<&Until>,
+) -> Result<Option<HashMap<String, String>>, RiverError> {
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     // A drive's root is its own parent.
     let sql = format!(
         "WITH RECURSIVE above (entry, id, parent, name, depth) AS ( \
@@ -52,8 +87,11 @@ pub(crate) fn folders(
              WHERE a.id <> a.parent AND a.depth < {MAX_DEPTH}) \
          SELECT entry, name, id = parent AS root FROM above ORDER BY entry, depth DESC"
     );
+    let Some(rows) = rows_of_until(reader, &sql, entries, until)? else {
+        return Ok(None);
+    };
     let mut paths: HashMap<String, String> = HashMap::new();
-    for row in rows_of(reader, &sql, entries)? {
+    for row in rows {
         let (Some(entry), Some(name)) = (river::text(&row, "entry"), river::text(&row, "name"))
         else {
             continue;
@@ -67,7 +105,7 @@ pub(crate) fn folders(
             path.push_str(&name);
         }
     }
-    Ok(paths)
+    Ok(Some(paths))
 }
 
 /// Where the live `entry` is in its drive, without the drive's root, which is

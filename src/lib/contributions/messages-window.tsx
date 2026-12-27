@@ -27,9 +27,10 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Toaster } from "@/components/ui/sonner";
 import { IconHint, TooltipProvider } from "@/components/ui/tooltip";
+import { useCloseReport } from "@/hooks/use-close-report";
 import { useFollowedRoom } from "@/hooks/use-followed-room";
-import { useLastWords } from "@/hooks/use-last-words";
 import { OnePaneWindow, useShellLayout } from "@/hooks/use-shell-layout";
+import { useEditorsKey } from "@/hooks/use-turn";
 import { accountHueVar } from "@/lib/account-hue";
 import { DraftsAtOnce, draftsWritten } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
@@ -334,14 +335,15 @@ function OneRoom() {
 }
 
 export function MessagesWindow() {
-  useLastWords();
+  useCloseReport();
+  const editors = useEditorsKey();
   return (
     <>
       <AppCrashBoundary>
         <OnePaneWindow value={true}>
           <DraftsAtOnce value={true}>
             <TooltipProvider>
-              <OneRoom />
+              <OneRoom key={editors} />
               <WebLinks />
               <Toaster />
             </TooltipProvider>

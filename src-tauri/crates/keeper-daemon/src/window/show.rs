@@ -291,6 +291,7 @@ mod tests {
             effect: Effect::Read,
             summary: "stand-in",
             scope: Scope::Domain("/target"),
+            private: keeper_runtime_api::Private::CarriesNone,
             proposal: ProposalForm::None,
             input: val_schema,
             output: val_schema,
@@ -504,6 +505,22 @@ mod tests {
         fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
             Box::new(NoFacts)
         }
+        // Nothing here is marked private.
+        fn names_private(
+            &self,
+            _: &keeper_runtime_api::Addressed,
+            input: &serde_json::Value,
+            _: bool,
+        ) -> bool {
+            input["node"] == "n-private" || input["path"] == "docs/private.md"
+        }
+        fn without_private(
+            &self,
+            _: &keeper_runtime_api::Addressed,
+            answer: serde_json::Value,
+        ) -> Option<serde_json::Value> {
+            Some(answer)
+        }
         fn actor(&self, _: &DomainRef) -> Option<String> {
             None
         }
@@ -557,7 +574,7 @@ mod tests {
             ],
         )
         .expect("runtime builds");
-        let _ = local_slot.set(local);
+        let _ = local_slot.set(local.downgrade());
         let host = Arc::new(TestHost::new(surfaces));
         let host_dyn: Arc<dyn WireHost> = host.clone();
         let wire = runtime.wire_dispatcher(host_dyn);
@@ -655,6 +672,28 @@ mod tests {
         assert!(events[1].bring_forward);
         assert!(events[2].bring_forward);
         assert!(!events[3].bring_forward);
+    }
+
+    /// What is marked private is refused in the same words whether the window could
+    /// show it or not, and nothing is handed to the window.
+    #[tokio::test]
+    async fn what_is_private_is_not_shown() {
+        let (wire, _, delivered, _) = setup(true);
+        for (call, target) in [
+            ("p1", json!({ "target": alpha(), "node": "n-private" })),
+            (
+                "p2",
+                json!({ "target": alpha(), "path": "docs/private.md" }),
+            ),
+        ] {
+            let refused = wire
+                .call(Door::Mcp, call, WINDOW_SHOW, target)
+                .await
+                .expect_err("private");
+            assert_eq!(refused.code, ErrorCode::Refused);
+            assert_eq!(refused.reason, reason::PRIVATE);
+        }
+        assert!(delivered.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

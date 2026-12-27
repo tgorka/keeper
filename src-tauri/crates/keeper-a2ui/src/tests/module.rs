@@ -71,6 +71,22 @@ impl WireHost for Host {
     fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(NoFacts)
     }
+    // Nothing here is marked private.
+    fn names_private(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        _: &serde_json::Value,
+        _: bool,
+    ) -> bool {
+        false
+    }
+    fn without_private(
+        &self,
+        _: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        Some(answer)
+    }
     fn actor(&self, _: &DomainRef) -> Option<String> {
         None
     }
@@ -984,4 +1000,71 @@ async fn typed_keep_missing_turn_is_invalid_argument_and_stale_turn_is_conflict(
         .expect_err("unknown turn must fail");
     assert_eq!(stale.code, ErrorCode::Conflict);
     assert_eq!(stale.reason, "a2ui_typed_owner_changed");
+}
+
+/// Wire callers cannot export a panel restored from a saved file carrying the
+/// `private` tag (restored surfaces hold no owner token), and wire callers may
+/// not pass `/tags` to `a2ui.state_export`.
+#[tokio::test]
+async fn wire_state_export_cannot_read_private_restored_panel_or_set_tags() {
+    let dir = tempfile::tempdir().expect("dir");
+    let shared = store(dir.path());
+    let (_, local, wire) = compose(&shared, true);
+
+    // Agent creates its own surface and receives an owner token.
+    let created = wire
+        .call(Door::Mcp, "e1", "a2ui.surface_upsert", upsert("mine"))
+        .await
+        .expect("mine");
+    let token = created["owner_token"]
+        .as_str()
+        .expect("owner_token")
+        .to_owned();
+
+    // Wire caller cannot supply tags on state_export.
+    let tagged_err = wire
+        .call(
+            Door::Mcp,
+            "e2",
+            "a2ui.state_export",
+            json!({
+                "surface_id": "mine",
+                "owner_token": token,
+                "tags": ["private"],
+            }),
+        )
+        .await
+        .expect_err("wire must not pass tags");
+    assert_eq!(tagged_err.code, ErrorCode::InvalidArgument);
+
+    // Person exports the panel with the `private` tag and restores it beside.
+    let exported = local
+        .call(
+            "a2ui.state_export",
+            json!({"surface_id": "mine", "tags": ["private"]}),
+        )
+        .await
+        .expect("person export");
+    let saved_text = exported["text"].as_str().expect("saved text").to_owned();
+    let restored = local
+        .call("a2ui.surface_restore", json!({"text": saved_text}))
+        .await
+        .expect("person restore");
+    let restored_id = restored["surface_id"]
+        .as_str()
+        .expect("restored surface_id")
+        .to_owned();
+
+    // Wire caller cannot reach the restored private panel via state_export,
+    // even when presenting another surface's valid owner token.
+    let err = wire
+        .call(
+            Door::Mcp,
+            "e3",
+            "a2ui.state_export",
+            json!({"surface_id": restored_id, "owner_token": token}),
+        )
+        .await
+        .expect_err("restored panel must not be reachable over wire");
+    assert_eq!(err.code, ErrorCode::NotFound);
 }

@@ -17,7 +17,13 @@ import { describe, expect, it } from "vitest";
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-const WINDOW_ENTRIES = ["capture-main.tsx", "voice-main.tsx", "print-main.tsx", "study-main.tsx"];
+const WINDOW_ENTRIES = [
+  "capture-main.tsx",
+  "voice-main.tsx",
+  "print-main.tsx",
+  "study-main.tsx",
+  "unlock-main.tsx",
+];
 
 /** What a window must never reach, relative to `src/`. */
 function forbidden(rel: string): boolean {

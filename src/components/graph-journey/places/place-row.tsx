@@ -666,9 +666,10 @@ function Row({ row, now, icons, selected, returned, acts, driveOf, onSelect, onT
         <button
           type="button"
           className="journey-face-detach"
-          // Two conversations can be called the same: what they say tells them apart.
-          aria-label={`Open ${row.title}${named === undefined ? "" : `, in ${named}`}${row.detail ? `, ${row.detail}` : ""}`}
-          title={`Open ${row.title}`}
+          // Two conversations can be called the same: what they say tells them apart. Avoid
+          // doubling "Open" when a row's title already begins with it (e.g. "Open Account").
+          aria-label={`${row.title.startsWith("Open ") ? row.title : `Open ${row.title}`}${named === undefined ? "" : `, in ${named}`}${row.detail ? `, ${row.detail}` : ""}`}
+          title={row.title.startsWith("Open ") ? row.title : `Open ${row.title}`}
           onClick={own(row.opens ? press : open)}
           onDoubleClick={own()}
         >
