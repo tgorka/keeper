@@ -104,6 +104,10 @@ describe("what Messages says", () => {
     const none = { chats: null, alerts: null, go: deeds() };
     expect(messagesVm({ ...none, agents: agents([]) })).toBeNull();
     expect(messagesVm({ ...none, agents: agents([], "failed") })).toBeNull();
+    expect(messagesVm({ ...none, agents: agents([], "reading") })?.reading).toMatchObject({
+      text: "Loading",
+      unknown: "yet",
+    });
     expect(
       messagesVm({ ...none, agents: agents([session("old", { archived: true })]) }),
     ).toBeNull();
@@ -362,7 +366,8 @@ describe("the Messages feed", () => {
   it("holds the agents' conversations alone where there is no account, and nothing where hidden", async () => {
     const { unmount } = render(<Window />);
     await waitFor(() => expect(ipc.agentsSessionsSubscribe).toHaveBeenCalled());
-    expect(place()).toBeUndefined();
+    // Whether there is a conversation nobody knows yet.
+    expect(place()?.reading.text).toBe("Loading");
     conversations([session("brief", { attention: "working" })]);
     expect(place()?.reading.text).toBe("Nixi is working");
     expect(place()?.face.acts.map(({ id }) => id)).toEqual(["agents"]);
