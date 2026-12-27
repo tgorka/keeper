@@ -341,7 +341,7 @@ impl GraphFacade {
         {
             return Err(OpError::invalid_argument(
                 "/sort",
-                "order, title, date or a property key",
+                "updated, order, title, date or a property key",
             ));
         }
         if !(1..=limits.max_stones).contains(&input.budget) {

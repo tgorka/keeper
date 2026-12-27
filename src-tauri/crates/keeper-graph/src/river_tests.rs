@@ -619,15 +619,15 @@ async fn a_records_stone_lists_its_newest_rows() {
     assert_eq!((current.entries, current.collections), (32, 0));
     assert_eq!(current.hidden_nodes, 28);
     // Journal's stored view is not valid: Journey's defaults, and no sort
-    // chosen, so its years without a priority keep the drive's own order.
+    // chosen, so it defaults to `updated` (missing timestamps tie-break by title).
     let journal = stone(&frame, JOURNAL);
     assert_eq!(journal.view.mode, GraphStoneMode::Names);
     assert_eq!(
         (journal.view.rows, journal.view.sort.as_str()),
-        (2, "order")
+        (2, "updated")
     );
     assert!(journal.view.stored && !journal.view.sort_chosen);
-    assert_eq!(row_titles(&frame, JOURNAL), ["2026", "2025"]);
+    assert_eq!(row_titles(&frame, JOURNAL), ["2022", "2023"]);
     assert_eq!(journal.rows.len(), 2);
     assert_eq!((journal.collections, journal.entries), (5, 12));
     // An override for every stone, clamped by the contract's bound.
@@ -1768,12 +1768,11 @@ async fn read_heap(w: &World) -> BTreeMap<&'static str, Vec<String>> {
     out
 }
 
-/// D-54's guard: while none of a collection's members has a priority they
-/// stand in the drive's own order wherever they are read, whichever page is
-/// asked for first; one number, on the last page of them, and every read is
-/// by priority and then title.
+/// D-126: where nobody chose a sort, every read defaults to `updated`
+/// (`sort_chosen: false`), with `keeper:priority` always first, then last
+/// updated DESC, then title ASC — whether or not any member has a priority.
 #[tokio::test(flavor = "current_thread")]
-async fn a_collection_keeps_the_drives_order_until_one_member_has_a_number() {
+async fn a_collection_defaults_to_updated_with_priority_first() {
     let title = |i: usize| format!("T{i:03}");
     let of = |order: &[String]| {
         let folder = |t: &&String| {
@@ -1791,12 +1790,12 @@ async fn a_collection_keeps_the_drives_order_until_one_member_has_a_number() {
             ("level, page 2", order[50..100].to_vec()),
         ])
     };
-    let own: Vec<String> = (0..130).rev().map(title).collect();
+    let by_title: Vec<String> = (0..130).map(title).collect();
     let w = heap(json!({}), None);
-    assert_eq!(read_heap(&w).await, of(&own));
+    assert_eq!(read_heap(&w).await, of(&by_title));
     let frame = w.frame(json!({"focus": id(HEAP)})).await;
     let view = &stone(&frame, HEAP).view;
-    assert_eq!((view.sort.as_str(), view.sort_chosen), ("order", false));
+    assert_eq!((view.sort.as_str(), view.sort_chosen), ("updated", false));
 
     // An archived member's priority is none of the collection's.
     let mut gone = raw_node(HEAP + 200, DB, "Resource", "Gone", numbered(1));
@@ -1807,27 +1806,27 @@ async fn a_collection_keeps_the_drives_order_until_one_member_has_a_number() {
             edge(399_998, "contains", HEAP, HEAP + 200, json!({})),
         ])
         .expect("an archived member");
-    assert_eq!(read_heap(&w).await, of(&own));
+    assert_eq!(read_heap(&w).await, of(&by_title));
 
-    // The last but one in the drive's own order: "T001". Hidden as low, it
-    // counts, and it stands first.
+    // A numbered member ("T001") stands first even when low (99), and default
+    // sort remains `updated` (`sort_chosen: false`).
     for number in [99, 5] {
         let rest = (0..130).filter(|i| *i != 1);
-        let by_title: Vec<String> = std::iter::once(1).chain(rest).map(title).collect();
+        let numbered_first: Vec<String> = std::iter::once(1).chain(rest).map(title).collect();
         let w = heap(json!({}), Some(number));
-        assert_eq!(read_heap(&w).await, of(&by_title), "{number}");
+        assert_eq!(read_heap(&w).await, of(&numbered_first), "{number}");
         let frame = w.frame(json!({"focus": id(HEAP)})).await;
         let view = &stone(&frame, HEAP).view;
-        assert_eq!((view.sort.as_str(), view.sort_chosen), ("title", false));
+        assert_eq!((view.sort.as_str(), view.sort_chosen), ("updated", false));
         let vm: GraphViewNodeVm =
             serde_json::from_value(w.view(&id(HEAP)).await.expect("a node")).expect("shape");
         let view = vm.view.expect("a view");
-        assert_eq!((view.sort.as_str(), view.sort_chosen), ("title", false));
+        assert_eq!((view.sort.as_str(), view.sort_chosen), ("updated", false));
     }
 }
 
 /// A sort a person saved, or a caller asks for, stays what it is, numbers or
-/// none; a saved view that names no sort chose none.
+/// none; a saved view that names no sort chose none and defaults to `updated`.
 #[tokio::test(flavor = "current_thread")]
 async fn a_chosen_sort_is_not_the_guards() {
     let saved = |view: Value| json!({"okf:extra": {"keeper": {"view": view}}});
@@ -1865,6 +1864,12 @@ async fn a_chosen_sort_is_not_the_guards() {
             None,
             ("title", true, &by_title),
         ),
+        (
+            json!({"sort": "updated"}),
+            None,
+            None,
+            ("updated", true, &by_title),
+        ),
         (json!({"sort": "order"}), None, None, ("order", true, &own)),
         (
             json!({"sort": "order"}),
@@ -1872,12 +1877,17 @@ async fn a_chosen_sort_is_not_the_guards() {
             None,
             ("order", true, &numbered_first),
         ),
-        (json!({"rows": 2}), None, None, ("order", false, &own)),
+        (
+            json!({"rows": 2}),
+            None,
+            None,
+            ("updated", false, &by_title),
+        ),
         (
             json!({"rows": 2}),
             Some(5),
             None,
-            ("title", false, &numbered_then_title),
+            ("updated", false, &numbered_then_title),
         ),
         (json!({}), None, Some("title"), ("title", true, &by_title)),
         (
@@ -2751,4 +2761,725 @@ async fn a_path_that_is_not_all_here_is_not_said() {
     w._replica.mutate(vec![binned]).expect("binned");
     let named = seen(&w, PLAN).await.locator.expect("a locator");
     assert_eq!(named.path, None);
+}
+
+// ── D-126: priority -> last updated DESC -> title -> id ────────────────
+
+fn ulid_at(ms: u64, rand: u128) -> String {
+    ulid::Ulid::from_parts(ms, rand).to_string()
+}
+
+fn node_at(n: u32, kind: &str, title: &str, properties: Value, updated_event_id: &str) -> RowOp {
+    let mut values = raw_node(n, DB, kind, title, properties);
+    values.insert("updated_event_id".into(), json!(updated_event_id));
+    row("kg_nodes", values)
+}
+
+fn entry_at(entry_n: u32, domain: &str, name: &str, kind: &str, updated_event_id: &str) -> RowOp {
+    upsert(
+        "files_entries",
+        json!({
+            "id": id(entry_n),
+            "domain": domain,
+            "drive_key": format!("{domain}/main"),
+            "parent_id": id(90_000),
+            "name": name,
+            "name_fold": name.to_lowercase(),
+            "kind": kind,
+            "content_id": null,
+            "size": null,
+            "media_type": null,
+            "mtime_ms": 1,
+            "mode": "normal",
+            "revision": "1",
+            "lifecycle": "live",
+            "created_event_id": "e",
+            "updated_event_id": updated_event_id,
+            "updated_seq": "1",
+            "author_actor": "ana",
+            "author_client": "dev1",
+        }),
+    )
+}
+
+/// D-126: default sort is `updated` (`priority -> updated_ms DESC -> title -> id`),
+/// combining `kg_nodes.updated_event_id` and same-domain `files_entries.updated_event_id`,
+/// tying exact millisecond collisions by `title` ASC and placing missing/non-ULID times last.
+#[tokio::test(flavor = "current_thread")]
+async fn updated_sort_orders_by_priority_then_later_of_node_and_file_updated_desc() {
+    const BOX: u32 = 81_000;
+    const T_OLD: u64 = 1_796_000_000_000;
+    const T_MID: u64 = 1_796_100_000_000;
+    const T_TIE: u64 = 1_796_200_000_000;
+    const T_NEW: u64 = 1_796_300_000_000;
+    const T_NEWEST: u64 = 1_796_400_000_000;
+    const T_FOREIGN: u64 = 1_796_900_000_000;
+
+    let locator = |domain: &str, entry_n: u32| {
+        json!({
+            "$locator": {
+                "kind": "internal",
+                "management": "managed",
+                "locator": format!("files:{domain}/{}", id(entry_n)),
+                "selector": null,
+                "version": null,
+                "format": "markdown"
+            }
+        })
+    };
+
+    let w = world_with(|s| {
+        s.member(ROOT, BOX, "Collection", "Updated box", json!({}), None);
+        // Priority 10, oldest timestamp — still first because priority always leads.
+        s.ops.push(node_at(
+            BOX + 1,
+            "Resource",
+            "Zeta pinned",
+            json!({"keeper:priority": 10}),
+            &ulid_at(T_OLD, 1),
+        ));
+        s.edge("contains", BOX, BOX + 1, json!({"order_key": "z"}));
+
+        // Priority 50, no timestamp — still before every unnumbered item.
+        s.ops.push(node_at(
+            BOX + 2,
+            "Resource",
+            "Mid pinned",
+            json!({"keeper:priority": 50}),
+            "e",
+        ));
+        s.edge("contains", BOX, BOX + 2, json!({"order_key": "y"}));
+
+        // Unnumbered file: node is old, file entry in same domain is newest -> file wins!
+        s.ops.push(node_at(
+            BOX + 3,
+            "Resource",
+            "File newer",
+            locator(DB, 91_003),
+            &ulid_at(T_OLD, 2),
+        ));
+        s.ops.push(entry_at(
+            91_003,
+            DB,
+            "file-newer.md",
+            "file",
+            &ulid_at(T_NEWEST, 3),
+        ));
+        s.edge("contains", BOX, BOX + 3, json!({"order_key": "x"}));
+
+        // Unnumbered folder (`okf:directory`): node is newer than its dir entry -> node wins!
+        s.ops.push(node_at(
+            BOX + 4,
+            "Collection",
+            "Folder node newer",
+            json!({"okf:directory": format!("files:{DB}/{}", id(91_004))}),
+            &ulid_at(T_NEW, 4),
+        ));
+        s.ops
+            .push(entry_at(91_004, DB, "folder", "dir", &ulid_at(T_OLD, 5)));
+        s.edge("contains", BOX, BOX + 4, json!({"order_key": "w"}));
+
+        // Exact millisecond tie: "Tie B" has higher random ULID bits than "Tie A",
+        // yet "Tie A" must come before "Tie B" by title ASC!
+        s.ops.push(node_at(
+            BOX + 5,
+            "Resource",
+            "Tie B",
+            json!({}),
+            &ulid_at(T_TIE, 999_999),
+        ));
+        s.edge("contains", BOX, BOX + 5, json!({"order_key": "a"}));
+        s.ops.push(node_at(
+            BOX + 6,
+            "Resource",
+            "Tie A",
+            json!({}),
+            &ulid_at(T_TIE, 1),
+        ));
+        s.edge("contains", BOX, BOX + 6, json!({"order_key": "b"}));
+
+        // Foreign-domain file entry has a far-newer timestamp, which must be ignored;
+        // node's own T_MID stands.
+        s.ops.push(node_at(
+            BOX + 7,
+            "Resource",
+            "Foreign ref",
+            locator("other", 91_007),
+            &ulid_at(T_MID, 6),
+        ));
+        s.ops.push(entry_at(
+            91_007,
+            "other",
+            "foreign.md",
+            "file",
+            &ulid_at(T_FOREIGN, 7),
+        ));
+        s.edge("contains", BOX, BOX + 7, json!({"order_key": "c"}));
+
+        // Non-ULID placeholder `"e"` -> updated_ms is None -> sorted last by title ASC.
+        s.ops
+            .push(node_at(BOX + 8, "Resource", "No time B", json!({}), "e"));
+        s.edge("contains", BOX, BOX + 8, json!({"order_key": "0"}));
+        s.ops
+            .push(node_at(BOX + 9, "Resource", "No time A", json!({}), "e"));
+        s.edge("contains", BOX, BOX + 9, json!({"order_key": "1"}));
+    });
+
+    let expected_titles = [
+        "Zeta pinned",
+        "Mid pinned",
+        "File newer",
+        "Folder node newer",
+        "Tie A",
+        "Tie B",
+        "Foreign ref",
+        "No time A",
+        "No time B",
+    ];
+    let expected_ms = [
+        Some(T_OLD as i64),
+        None,
+        Some(T_NEWEST as i64),
+        Some(T_NEW as i64),
+        Some(T_TIE as i64),
+        Some(T_TIE as i64),
+        Some(T_MID as i64),
+        None,
+        None,
+    ];
+
+    // 1. graph.river (default unchosen sort = updated, rows_per_stone = 8).
+    let frame = w
+        .frame(json!({"focus": id(BOX), "rows_per_stone": 8}))
+        .await;
+    let st = stone(&frame, BOX);
+    assert_eq!(
+        (st.view.sort.as_str(), st.view.sort_chosen),
+        ("updated", false)
+    );
+    assert_eq!(row_titles(&frame, BOX), expected_titles[..8]);
+    let row_ms: Vec<Option<i64>> = st.rows.iter().map(|r| r.node.updated_ms).collect();
+    assert_eq!(row_ms, expected_ms[..8]);
+
+    // 2. graph.find direct listing without explicit sort.
+    let listed: keeper_graph_api::GraphFindVm = serde_json::from_value(
+        w.d.call(
+            "graph.find",
+            json!({"target": target(), "collection": id(BOX)}),
+        )
+        .await
+        .expect("listed"),
+    )
+    .expect("shape");
+    let found_hits: Vec<&keeper_graph_api::GraphFindHitVm> =
+        listed.groups.iter().flat_map(|g| &g.hits).collect();
+    assert_eq!(
+        found_hits
+            .iter()
+            .map(|h| h.node.title.as_str())
+            .collect::<Vec<_>>(),
+        expected_titles
+    );
+    assert_eq!(
+        found_hits
+            .iter()
+            .map(|h| h.node.updated_ms)
+            .collect::<Vec<_>>(),
+        expected_ms
+    );
+
+    // 3. graph.find text search without explicit sort defaults to `updated`.
+    let searched: keeper_graph_api::GraphFindVm = serde_json::from_value(
+        w.d.call(
+            "graph.find",
+            json!({"target": target(), "collection": id(BOX), "text": "Tie"}),
+        )
+        .await
+        .expect("searched"),
+    )
+    .expect("shape");
+    let tie_titles: Vec<&str> = searched
+        .groups
+        .iter()
+        .flat_map(|g| &g.hits)
+        .map(|h| h.node.title.as_str())
+        .collect();
+    assert_eq!(tie_titles, ["Tie A", "Tie B"]);
+
+    // 4. graph.view_node exposes consistent `node.updated_ms`.
+    assert_eq!(
+        seen(&w, BOX + 3).await.node.updated_ms,
+        Some(T_NEWEST as i64)
+    );
+    assert_eq!(seen(&w, BOX + 8).await.node.updated_ms, None);
+
+    // 5. Explicit `sort: "order"` still respects order_key after priority.
+    let ordered: keeper_graph_api::GraphFindVm = serde_json::from_value(
+        w.d.call(
+            "graph.find",
+            json!({"target": target(), "collection": id(BOX), "sort": "order"}),
+        )
+        .await
+        .expect("ordered"),
+    )
+    .expect("shape");
+    let ordered_titles: Vec<&str> = ordered
+        .groups
+        .iter()
+        .flat_map(|g| &g.hits)
+        .map(|h| h.node.title.as_str())
+        .collect();
+    assert_eq!(
+        ordered_titles[..4],
+        ["Zeta pinned", "Mid pinned", "No time B", "No time A"]
+    );
+}
+
+/// D-126 fallback: simplified replicas without `files_entries` or without
+/// `updated_event_id` columns still answer `graph.river` and `graph.find`
+/// cleanly without SQL errors.
+#[tokio::test(flavor = "current_thread")]
+async fn updated_sort_falls_back_when_files_entries_or_updated_event_id_is_missing() {
+    const BOX: u32 = 82_000;
+    const T1: u64 = 1_796_100_000_000;
+    const T2: u64 = 1_796_200_000_000;
+
+    let make_replica = |drop_sql: &[&str]| {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("graph.sqlite");
+        let replica = open(dir.path());
+        let mut s = Seed::new();
+        s.node(
+            ROOT,
+            "Collection",
+            "tgdrive",
+            json!({"okf:profile_version": 3}),
+        );
+        s.member(ROOT, BOX, "Collection", "Box", json!({}), None);
+        s.ops.push(node_at(
+            BOX + 1,
+            "Resource",
+            "Alpha older",
+            json!({"$locator": {"kind": "internal", "management": "managed",
+                "locator": format!("files:{DB}/{}", id(92_001)),
+                "selector": null, "version": null, "format": "markdown"}}),
+            &ulid_at(T1, 1),
+        ));
+        s.edge("contains", BOX, BOX + 1, json!({}));
+        s.ops.push(node_at(
+            BOX + 2,
+            "Resource",
+            "Zebra newer",
+            json!({}),
+            &ulid_at(T2, 2),
+        ));
+        s.edge("contains", BOX, BOX + 2, json!({}));
+        replica.mutate(s.ops).expect("seed");
+
+        // Alter the schema on the live SQLite file AFTER `open()` so reopening
+        // cannot re-create dropped tables or columns.
+        let conn = rusqlite::Connection::open(&db_path).expect("sqlite");
+        for stmt in drop_sql {
+            conn.execute_batch(stmt).expect("alter schema");
+        }
+        drop(conn);
+
+        (dir, replica)
+    };
+
+    // Case A: `files_entries` table absent -> falls back to `kg_nodes.updated_event_id`.
+    {
+        let (_dir, replica) = make_replica(&["DROP TABLE files_entries;"]);
+        assert!(replica
+            .query("SELECT 1 FROM files_entries LIMIT 0", &[])
+            .is_err());
+        let source = Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let input: keeper_graph_api::River = serde_json::from_value(
+            json!({"target": target(), "focus": id(BOX), "rows_per_stone": 4}),
+        )
+        .expect("input");
+        let frame = crate::river::frame(&source, &input).expect("frame without files_entries");
+        let rows: Vec<(&str, Option<i64>)> = stone(&frame, BOX)
+            .rows
+            .iter()
+            .map(|r| (r.node.title.as_str(), r.node.updated_ms))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("Zebra newer", Some(T2 as i64)),
+                ("Alpha older", Some(T1 as i64)),
+            ]
+        );
+    }
+
+    // Case B: `files_entries` exists without `updated_event_id` -> falls back to `kg_nodes`.
+    {
+        let (_dir, replica) = make_replica(&[
+            "DROP TABLE files_entries; CREATE TABLE files_entries (id TEXT PRIMARY KEY, domain TEXT NOT NULL);",
+        ]);
+        assert!(replica
+            .query("SELECT updated_event_id FROM files_entries LIMIT 0", &[])
+            .is_err());
+        let source = Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let input: keeper_graph_api::River = serde_json::from_value(
+            json!({"target": target(), "focus": id(BOX), "rows_per_stone": 4}),
+        )
+        .expect("input");
+        let frame =
+            crate::river::frame(&source, &input).expect("frame without files updated_event_id");
+        let titles: Vec<&str> = stone(&frame, BOX)
+            .rows
+            .iter()
+            .map(|r| r.node.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Zebra newer", "Alpha older"]);
+    }
+
+    // Case C: neither `files_entries` nor `kg_nodes.updated_event_id` exists -> `NULL`, falls back to title ASC.
+    {
+        let (_dir, replica) = make_replica(&[
+            "DROP TABLE files_entries;
+             CREATE TABLE kg_nodes_min (
+               id TEXT PRIMARY KEY, graph TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+               description TEXT, description_source_id TEXT, properties TEXT NOT NULL,
+               lifecycle TEXT NOT NULL, merged_into_id TEXT, revision TEXT NOT NULL,
+               lifecycle_revision TEXT NOT NULL
+             );
+             INSERT INTO kg_nodes_min SELECT id, graph, kind, title, description, description_source_id,
+               properties, lifecycle, merged_into_id, revision, lifecycle_revision FROM kg_nodes;
+             DROP TABLE kg_nodes;
+             ALTER TABLE kg_nodes_min RENAME TO kg_nodes;",
+        ]);
+        assert!(replica
+            .query("SELECT updated_event_id FROM kg_nodes LIMIT 0", &[])
+            .is_err());
+        let source = Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let input: keeper_graph_api::River = serde_json::from_value(
+            json!({"target": target(), "focus": id(BOX), "rows_per_stone": 4}),
+        )
+        .expect("input");
+        let frame =
+            crate::river::frame(&source, &input).expect("frame without any updated_event_id");
+        let rows: Vec<(&str, Option<i64>)> = stone(&frame, BOX)
+            .rows
+            .iter()
+            .map(|r| (r.node.title.as_str(), r.node.updated_ms))
+            .collect();
+        assert_eq!(rows, [("Alpha older", None), ("Zebra newer", None)]);
+    }
+}
+
+/// D-126 performance: a large folder (3 000 entries, like `media/recordings`)
+/// sorts by `updated` in one query using a primary-key lookup on `files_entries`
+/// (no full table scan on `files_entries`, no N+1).
+#[tokio::test(flavor = "current_thread")]
+async fn updated_sort_uses_primary_key_lookup_on_files_entries_for_large_folder() {
+    const REC: u32 = 83_000;
+    const COUNT: u32 = 3_000;
+    const BASE_MS: u64 = 1_796_000_000_000;
+
+    let w = world_with(|s| {
+        s.member(ROOT, REC, "Collection", "recordings", json!({}), None);
+        for i in 0..COUNT {
+            let n = REC + 1 + i;
+            let entry_n = 200_000 + i;
+            let file_ms = BASE_MS + u64::from(i) * 1_000;
+            s.ops.push(node_at(
+                n,
+                "Resource",
+                &format!("Rec {i:04}"),
+                json!({"$locator": {"kind": "internal", "management": "managed",
+                    "locator": format!("files:{DB}/{}", id(entry_n)),
+                    "selector": null, "version": null, "format": "markdown"}}),
+                &ulid_at(BASE_MS, u128::from(i)),
+            ));
+            s.ops.push(entry_at(
+                entry_n,
+                DB,
+                &format!("rec-{i:04}.md"),
+                "file",
+                &ulid_at(file_ms, u128::from(i)),
+            ));
+            s.edge("contains", REC, n, json!({}));
+        }
+    });
+
+    // Verify SQLite EXPLAIN QUERY PLAN uses primary-key index lookup on `files_entries`
+    // and evaluates the correlated subquery at most once per candidate row (`NULLS LAST`).
+    let graph = crate::ui::Graph::new(w._replica.as_ref(), DB);
+    let node_sql = crate::river::node_sql(graph.updated_schema().expect("schema"));
+    let plan_sql = format!(
+        "EXPLAIN QUERY PLAN SELECT {node_sql} \
+         FROM kg_edges e CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+         WHERE e.graph = ?1 AND e.from_id = ?2 AND e.type = 'contains' AND e.lifecycle = 'active' \
+         AND n.lifecycle = 'active' AND n.merged_into_id IS NULL \
+         GROUP BY n.id \
+         ORDER BY number IS NULL, number, updated_ts DESC NULLS LAST, n.title, n.id \
+         LIMIT 100 OFFSET 0"
+    );
+    let plan_rows = w
+        ._replica
+        .query(&plan_sql, &[json!(DB), json!(id(REC))])
+        .expect("explain query plan");
+    let details: Vec<String> = plan_rows
+        .iter()
+        .filter_map(|r| r.get("detail").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let file_index_probes = details
+        .iter()
+        .filter(|d| d.contains("SEARCH f USING") && d.contains("INDEX"))
+        .count();
+    assert_eq!(
+        file_index_probes, 1,
+        "expected exactly one PK index lookup on files_entries, got: {details:?}"
+    );
+    assert!(
+        !details.iter().any(|d| d.contains("SCAN f")),
+        "unexpected full table scan on files_entries: {details:?}"
+    );
+
+    // Verify top hits of the 3 000-entry folder come back newest-first by file update time.
+    let listed: keeper_graph_api::GraphFindVm = serde_json::from_value(
+        w.d.call(
+            "graph.find",
+            json!({"target": target(), "collection": id(REC), "limit": 5}),
+        )
+        .await
+        .expect("listed"),
+    )
+    .expect("shape");
+    assert_eq!(listed.count, COUNT);
+    let top: Vec<(&str, Option<i64>)> = listed
+        .groups
+        .iter()
+        .flat_map(|g| &g.hits)
+        .map(|h| (h.node.title.as_str(), h.node.updated_ms))
+        .collect();
+    assert_eq!(
+        top,
+        [
+            ("Rec 2999", Some((BASE_MS + 2_999_000) as i64)),
+            ("Rec 2998", Some((BASE_MS + 2_998_000) as i64)),
+            ("Rec 2997", Some((BASE_MS + 2_997_000) as i64)),
+            ("Rec 2996", Some((BASE_MS + 2_996_000) as i64)),
+            ("Rec 2995", Some((BASE_MS + 2_995_000) as i64)),
+        ]
+    );
+}
+
+/// D-126 edge cases: folder `okf:directory` entry newer than node, lowercase vs
+/// invalid ULIDs, trailing locator segments & external locators, `graph.level`
+/// order, `graph.find` under missing schema, and `graph.view_node` on an
+/// archived file node whose `files_entries` row is absent.
+#[tokio::test(flavor = "current_thread")]
+async fn updated_sort_handles_folder_entries_ulid_edges_level_and_archived_view_node() {
+    const BOX: u32 = 88_000;
+    const T_OLD: u64 = 1_796_050_000_000;
+    const T_LOWER: u64 = 1_796_150_000_000;
+    const T_DIR_NEWER: u64 = 1_796_350_000_000;
+    const T_HUGE: u64 = 1_796_950_000_000;
+
+    let w = world_with(|s| {
+        s.member(ROOT, BOX, "Collection", "Edges box", json!({}), None);
+        // Collection whose `files_entries` dir row is newer than `kg_nodes` -> dir wins.
+        s.ops.push(node_at(
+            BOX + 1,
+            "Collection",
+            "Dir entry newer",
+            json!({"okf:directory": format!("files:{DB}/{}", id(98_001))}),
+            &ulid_at(T_OLD, 1),
+        ));
+        s.ops.push(entry_at(
+            98_001,
+            DB,
+            "dir-entry-newer",
+            "dir",
+            &ulid_at(T_DIR_NEWER, 2),
+        ));
+        s.edge("contains", BOX, BOX + 1, json!({}));
+
+        // Lowercase canonical ULID is accepted and decoded accurately.
+        s.ops.push(node_at(
+            BOX + 2,
+            "Resource",
+            "Lowercase ulid",
+            json!({}),
+            &ulid_at(T_LOWER, 3).to_ascii_lowercase(),
+        ));
+        s.edge("contains", BOX, BOX + 2, json!({}));
+
+        // Invalid ULIDs (leading '8' and forbidden Crockford letters 'I'/'O') -> None.
+        s.ops.push(node_at(
+            BOX + 3,
+            "Resource",
+            "Bad leading 8",
+            json!({}),
+            "81JF0000000000000000000001",
+        ));
+        s.edge("contains", BOX, BOX + 3, json!({}));
+        s.ops.push(node_at(
+            BOX + 4,
+            "Resource",
+            "Bad letter I",
+            json!({}),
+            "01IF0000000000000000000001",
+        ));
+        s.edge("contains", BOX, BOX + 4, json!({}));
+
+        // Trailing segment on internal locator + external locator ignore `files_entries`.
+        s.ops.push(node_at(
+            BOX + 5,
+            "Resource",
+            "Trailing locator",
+            json!({"$locator": {"kind": "internal", "management": "managed",
+                "locator": format!("files:{DB}/{}/extra", id(98_005)),
+                "selector": null, "version": null, "format": "markdown"}}),
+            &ulid_at(T_OLD, 4),
+        ));
+        s.ops
+            .push(entry_at(98_005, DB, "t.md", "file", &ulid_at(T_HUGE, 5)));
+        s.edge("contains", BOX, BOX + 5, json!({}));
+        s.ops.push(node_at(
+            BOX + 6,
+            "Resource",
+            "External url",
+            json!({"$locator": {"kind": "https", "management": "external",
+                "locator": format!("files:{DB}/{}", id(98_006)),
+                "selector": null, "version": null, "format": null}}),
+            &ulid_at(T_OLD, 6),
+        ));
+        s.ops
+            .push(entry_at(98_006, DB, "x.md", "file", &ulid_at(T_HUGE, 7)));
+        s.edge("contains", BOX, BOX + 6, json!({}));
+
+        // Archived file node whose `files_entries` row is missing -> `view_node` still
+        // reports `kg_nodes.updated_event_id` consistently (`T_LOWER`).
+        let mut archived = raw_node(
+            BOX + 7,
+            DB,
+            "Resource",
+            "Archived file",
+            json!({"$locator": {"kind": "internal", "management": "managed",
+                "locator": format!("files:{DB}/{}", id(98_007)),
+                "selector": null, "version": null, "format": "markdown"}}),
+        );
+        archived.insert("lifecycle".into(), json!("archived"));
+        archived.insert("updated_event_id".into(), json!(ulid_at(T_LOWER, 8)));
+        s.ops.push(row("kg_nodes", archived));
+    });
+
+    let frame = w
+        .frame(json!({"focus": id(BOX), "rows_per_stone": 8}))
+        .await;
+    let rows: Vec<(&str, Option<i64>)> = stone(&frame, BOX)
+        .rows
+        .iter()
+        .map(|r| (r.node.title.as_str(), r.node.updated_ms))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("Dir entry newer", Some(T_DIR_NEWER as i64)),
+            ("Lowercase ulid", Some(T_LOWER as i64)),
+            ("External url", Some(T_OLD as i64)),
+            ("Trailing locator", Some(T_OLD as i64)),
+            ("Bad leading 8", None),
+            ("Bad letter I", None),
+        ]
+    );
+
+    // `graph.level` members follow the same default `updated` order.
+    let level: keeper_graph_api::GraphLevelVm = serde_json::from_value(
+        w.d.call(
+            "graph.level",
+            json!({"target": target(), "node": id(BOX), "level": 0}),
+        )
+        .await
+        .expect("level"),
+    )
+    .expect("shape");
+    let level_titles: Vec<&str> = level.members.iter().map(|m| m.title.as_str()).collect();
+    assert_eq!(
+        level_titles,
+        [
+            "Dir entry newer",
+            "Lowercase ulid",
+            "External url",
+            "Trailing locator",
+            "Bad leading 8",
+            "Bad letter I",
+        ]
+    );
+
+    // `graph.view_node` on archived file node (without `files_entries` row) matches `updated_ts_sql`.
+    let archived_vm = seen(&w, BOX + 7).await;
+    assert_eq!(archived_vm.lifecycle, "archived");
+    assert_eq!(archived_vm.node.updated_ms, Some(T_LOWER as i64));
+
+    // `graph.find` also falls back safely when `files_entries` is dropped.
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("graph.sqlite");
+    let replica = open(dir.path());
+    let mut s = Seed::new();
+    s.node(
+        ROOT,
+        "Collection",
+        "tgdrive",
+        json!({"okf:profile_version": 3}),
+    );
+    s.ops.push(node_at(
+        BOX + 10,
+        "Resource",
+        "Older",
+        json!({}),
+        &ulid_at(T_OLD, 1),
+    ));
+    s.edge("contains", ROOT, BOX + 10, json!({}));
+    s.ops.push(node_at(
+        BOX + 11,
+        "Resource",
+        "Newer",
+        json!({}),
+        &ulid_at(T_LOWER, 2),
+    ));
+    s.edge("contains", ROOT, BOX + 11, json!({}));
+    replica.mutate(s.ops).expect("seed");
+    let conn = rusqlite::Connection::open(&db_path).expect("sqlite");
+    conn.execute_batch("DROP TABLE files_entries;")
+        .expect("drop");
+    drop(conn);
+    let source = Source {
+        database: DB.to_owned(),
+        replica: Arc::clone(&replica) as Arc<dyn Replica>,
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let find_input: keeper_graph_api::Find =
+        serde_json::from_value(json!({"target": target(), "collection": id(ROOT)}))
+            .expect("find input");
+    let parsed = crate::find::parse(&find_input).expect("parsed");
+    let found = crate::find::find(&source, &parsed).expect("find without files_entries");
+    let found_titles: Vec<&str> = found
+        .groups
+        .iter()
+        .flat_map(|g| &g.hits)
+        .map(|h| h.node.title.as_str())
+        .collect();
+    assert_eq!(found_titles, ["Newer", "Older"]);
 }

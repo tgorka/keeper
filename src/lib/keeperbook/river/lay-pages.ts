@@ -8,7 +8,7 @@ export interface RiverHit {
 }
 
 /** The orders of the river's list. */
-export type RiverSort = "order" | "date" | "title" | (string & {});
+export type RiverSort = "updated" | "order" | "date" | "title" | (string & {});
 
 export interface TilePage<H extends RiverHit = RiverHit> {
   readonly page: PageEntry;

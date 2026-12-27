@@ -105,9 +105,10 @@ const MODES: { id: GraphStoneMode; label: string }[] = [
   { id: "records", label: "Ordered records" },
 ];
 const SORTS = [
-  { id: "order", label: "Drive order" },
+  { id: "updated", label: "Updated" },
   { id: "date", label: "Date" },
   { id: "title", label: "Title" },
+  { id: "order", label: "Order" },
 ];
 
 const INTEGRITY_KEY = "okf:integrity";
