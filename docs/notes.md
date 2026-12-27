@@ -419,11 +419,12 @@ last word you typed matches as a prefix, so the list narrows as you type.
 **Words only — meaning search is off.** Notes currently runs lexical (word) search only and
 sends no note text and no search queries to any embedding provider, even if a provider or
 embedding model was previously saved in Settings (saved settings are kept inactive). When
-`.keeper/search.db` is opened, keeper enables `PRAGMA secure_delete = ON` and scrubs any
-previously stored vectors, SQLite free pages (`VACUUM`), and pre-scrub WAL frames
-(`PRAGMA wal_checkpoint(TRUNCATE)`, persisted and retried on subsequent opens and writes if a
-concurrent reader holds a snapshot) while keeping FTS5 word search intact. keeper ships no model
-and downloads none (D-4, D-21).
+`.keeper/search.db` is opened for writing, keeper enables `PRAGMA secure_delete = ON` and
+attempts to scrub any previously stored vectors, SQLite free pages (`VACUUM`), and pre-scrub WAL
+frames (`PRAGMA wal_checkpoint(TRUNCATE)`), while keeping FTS5 word search intact; if `VACUUM`
+or WAL truncation fails or encounters a busy concurrent reader, the pending scrub state is
+persisted and retried on subsequent writable opens and writes. keeper ships no model and
+downloads none (D-4, D-21).
 
 **What a drive leaves out of the search is left out here too** (D-60,
 [search.md](search.md#what-is-left-out)): a note in such a folder, or with such a tag, is found by

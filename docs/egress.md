@@ -22,7 +22,7 @@ and it is enforced in two ways:
 | --- | --- | --- |
 | Each account's **Matrix homeserver** (e.g. `https://matrix.example.org`) | One entry per distinct homeserver you are signed into (duplicates collapse to one) | All Matrix protocol traffic — sync, sending, media, key backup, verification. |
 | **`api.beeper.com`** | Only when at least one account is a Beeper account (by provider tag **or** by homeserver host `matrix.beeper.com`) | Beeper's unofficial email-code login and account service. Appears exactly once. |
-| Each configured **model provider's host** (e.g. `localhost`, `127.0.0.1`, `gw.example.org`) | One entry per distinct provider *host* across Settings › Notes › *Model providers* (duplicates collapse to one), labelled *Notes search provider*; absent entirely when no provider is configured, which is how keeper ships | *Test* and the model list read in Settings › Notes › *Model providers* against the Hermes, Ollama or OpenAI-compatible (`openai`) endpoint you typed. Notes currently runs lexical search only and sends no note text or search queries to any embedding provider. Only the **host** is shown — never the `/v1` path, a profile prefix, or a credential. See the provider chapter below, and `egress::remote_host`. |
+| Each configured **model provider's host** (e.g. `localhost`, `127.0.0.1`, `gw.example.org`) | One entry per distinct provider *host* across Settings › Notes › *Model providers* (duplicates collapse to one), labelled *Notes search provider*; absent entirely when no provider is configured, which is how keeper ships | *Test* in Settings › Notes › *Model providers* against the Hermes, Ollama or OpenAI-compatible (`openai`) endpoint you typed. Notes currently runs lexical search only and sends no note text or search queries to any embedding provider. Only the **host** is shown — never the `/v1` path, a profile prefix, or a credential. See the provider chapter below, and `egress::remote_host`. |
 | Each **organisation account destination** (e.g. `id.acme.dev`, `git.acme.dev`) | Only while an account is set up in Settings › Account (`~/.keeper/account.toml`); absent entirely without one, which is how keeper ships. One entry per distinct host the account's descriptor names: its identity provider and any endpoint it overrides, the address the setup link was read from (while keeper still knows it), the settings repository and its `api_base`, and in `oauth` mode the forge's own sign-in | Sign-in, token refresh and sign-out against the identity provider (the refresh also by keeper's background service, while it runs); fetch and push of your own directory in the settings repository; reading the descriptor once when you paste or open a setup link (HTTPS only, no redirects, 64 KiB cap). **This device's log** goes to no repository any more but to your agents server: the newest 512 KB of `keeper.log`, cut at a line, replacing `<device id>.log` in the drive `.keeper-logs` of your own domain, which you and whoever runs the server can read. Before it leaves, every line is scrubbed: your home folder is written as `~`, and URL user names and passwords, credential-named query and fragment parameters (`access_token`, `code`, `client_secret`, …) and `Authorization`, `Bearer` and `Basic` values as `***`. The rest of the log goes as it is — account and Matrix ids, device and microphone names, paths outside your home folder, error text. It goes once a day while **Send this device's log to your account daily** in Settings › About (`diagnostics.log_upload`) is on, which it is unless switched off, and whenever you press **Send log now** there. See `docs/account.md` § *This device's log*. Only the **host** is shown. The identity provider's discovery document may name further hosts (for example a `jwks_uri` on a CDN); those are the provider's choice and are reached only as it names them. See `egress::org_account_egress`. |
 | **`github.com/tgorka/keeper/releases/...`** (the signed-update `latest.json` endpoint) | On a cadence while the app runs (about every 6 hours, starting 2 minutes after launch) while **Update automatically** is on, and on every "Check for updates" click. Off — the switch in Settings → About, or `update.auto = false` in a config file — leaves the click as the only time it is contacted | Signed auto-updates (NFR-12). Downloads are cryptographically verified against keeper's minisign public key before installing. |
 | **`*.githubusercontent.com`** (GitHub's release-asset CDN) | While an update is downloading: either one the user chose to install, or one the background updater found while **Update automatically** is on | GitHub serves release files (the update binary) from its content-delivery network, which the `github.com` release URL redirects to. Disclosed so the egress list is exhaustive, not just the check endpoint. |
@@ -121,19 +121,21 @@ token), so no row is added.
 
 **Notes embeddings are off.** Notes currently runs lexical search only and never calls
 `POST /v1/embeddings` — neither for background note indexing nor for search queries — even when
-a model provider or embedding model setting is saved. On opening `.keeper/search.db`, keeper
-enables `PRAGMA secure_delete = ON` and scrubs any previously stored vectors, SQLite free pages
-(`VACUUM`), and pre-scrub WAL frames (`PRAGMA wal_checkpoint(TRUNCATE)`, persisted and retried on
-subsequent opens and writes whenever a concurrent reader holds a snapshot). keeper ships no
-model, downloads no weights, and adds no destination (huggingface.co and its kin are refused by
-D-4 and recorded as rejected in `research-notes-search-2026-09-19.md` §5). A configured provider
-is contacted only when you use *Test* or list models in Settings › Notes › *Model providers*.
+a model provider or embedding model setting is saved. On opening `.keeper/search.db` for
+writing, keeper enables `PRAGMA secure_delete = ON` and attempts to scrub any previously stored
+vectors, SQLite free pages (`VACUUM`), and pre-scrub WAL frames
+(`PRAGMA wal_checkpoint(TRUNCATE)`), persisting pending state and retrying on subsequent
+writable opens and writes whenever `VACUUM` or truncation fails or a concurrent reader holds a
+snapshot. keeper ships no model, downloads no weights, and adds no destination (huggingface.co
+and its kin are refused by D-4 and recorded as rejected in `research-notes-search-2026-09-19.md`
+§5). A configured provider is contacted only when you press *Test* in Settings › Notes › *Model
+providers*.
 
 Since Epic 89 (AD-369, NFR-121) a provider may be of a third kind, `openai`: any
 OpenAI-compatible endpoint, such as a CLIProxyAPI on your own tailnet. It adds **no row of its
 own**. It is a provider row like the other two — the host of the base URL you typed, through the
 same `egress::remote_host`, port and path dropped — and currently makes only `GET /v1/models`
-requests for *Test* and listing models in Settings › Notes › *Model providers* (the dialect has no
+requests when you press *Test* in Settings › Notes › *Model providers* (the dialect has no
 health or version route, and `/v1/models` is the one route it cannot lack); Notes sends no
 `POST /v1/embeddings` requests. No path
 gains a profile prefix. keeper ships no default for it either (D-4): the endpoint is yours. What

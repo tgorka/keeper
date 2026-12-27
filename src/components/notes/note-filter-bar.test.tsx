@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { createRef } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { NoteFilterBar } from "@/components/notes/note-filter-bar";
+import { NOTES_WORDS_ONLY_STATUS, NoteFilterBar } from "@/components/notes/note-filter-bar";
 import { useNotesChanges } from "@/hooks/use-notes-changes";
 import type { NoteVaultVm } from "@/lib/ipc/client";
 import { notesCreate, notesList, notesSubscribeChanges, tagsVocabulary } from "@/lib/ipc/client";
@@ -21,6 +21,7 @@ import {
 import { notesListStore, resetNotesListStoreForTest } from "@/lib/stores/notes-list";
 import { notesSearchStateStore } from "@/lib/stores/notes-search-state";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 vi.mock("@/lib/ipc/client", () => ({
   tagsVocabulary: vi.fn(),
@@ -36,6 +37,7 @@ beforeEach(() => {
   resetNotesFiltersStoreForTest();
   resetNotesListStoreForTest();
   notesSearchStateStore.setState({ byVault: {} });
+  settingsUiStore.setState({ settingsOpen: false, reveal: null });
   notesVaultsStore.setState({
     activeVaultId: "v1",
     vaults: [
@@ -431,6 +433,47 @@ describe("one field retains its controls", () => {
     expect(screen.getByRole("status")).toHaveTextContent("model timed out");
     act(() => notesListStore.getState().failSearch("Search failed."));
     expect(screen.getByRole("status")).toHaveTextContent("Search failed.");
+  });
+
+  it("shows a plain non-clickable words-only status with no prompt to enable embeddings", () => {
+    notesSearchStateStore.getState().apply({
+      vaultId: "v1",
+      phase: "words",
+      indexed: 10,
+      total: 10,
+      embedded: 0,
+      embeddable: 0,
+      model: "",
+      sentence: "",
+    });
+    mount();
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(NOTES_WORDS_ONLY_STATUS);
+    expect(status).not.toHaveTextContent(/choose an embedding model/i);
+    expect(status.querySelector("button")).toBeNull();
+  });
+
+  it("reveals the Notes search section without focusing the disabled embedding control on refusal", () => {
+    notesSearchStateStore.getState().apply({
+      vaultId: "v1",
+      phase: "refused",
+      indexed: 0,
+      total: 0,
+      embedded: 0,
+      embeddable: 0,
+      model: "",
+      sentence: "Search index unavailable — rebuild the index.",
+    });
+    mount();
+    const button = screen.getByRole("button", {
+      name: "Search index unavailable — rebuild the index. Settings",
+    });
+    fireEvent.click(button);
+    expect(settingsUiStore.getState().settingsOpen).toBe(true);
+    expect(settingsUiStore.getState().reveal).toEqual({
+      section: "notes-search",
+      focusId: null,
+    });
   });
 
   // AD-268's promise survived the two-zone rewrite: the icon run has ONE order and

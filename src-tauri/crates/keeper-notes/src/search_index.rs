@@ -281,8 +281,18 @@ CREATE TABLE IF NOT EXISTS chunks(rowid INTEGER PRIMARY KEY, note_id TEXT REFERE
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(title, text, tokenize='unicode61');
 CREATE TABLE IF NOT EXISTS silent(note_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS vectors(chunk_rowid INTEGER PRIMARY KEY REFERENCES chunks(rowid) ON DELETE CASCADE, model TEXT, dim INTEGER, vec BLOB);
+CREATE TABLE IF NOT EXISTS scrub_meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TRIGGER IF NOT EXISTS chunks_delete_fts AFTER DELETE ON chunks BEGIN
- DELETE FROM chunks_fts WHERE rowid=old.rowid; END;";
+ DELETE FROM chunks_fts WHERE rowid=old.rowid; END;
+CREATE TRIGGER IF NOT EXISTS vectors_dirty_insert AFTER INSERT ON vectors BEGIN
+ DELETE FROM scrub_meta WHERE key='vectors_dirty';
+ INSERT INTO scrub_meta(key, value) VALUES('vectors_dirty', 1); END;
+CREATE TRIGGER IF NOT EXISTS vectors_dirty_update AFTER UPDATE ON vectors BEGIN
+ DELETE FROM scrub_meta WHERE key='vectors_dirty';
+ INSERT INTO scrub_meta(key, value) VALUES('vectors_dirty', 1); END;
+CREATE TRIGGER IF NOT EXISTS vectors_dirty_delete AFTER DELETE ON vectors BEGIN
+ DELETE FROM scrub_meta WHERE key='vectors_dirty';
+ INSERT INTO scrub_meta(key, value) VALUES('vectors_dirty', 1); END;";
 
 impl SearchIndex {
     pub fn open(path: &Path, vault_id: &str) -> Result<Self, SearchIndexError> {
@@ -395,6 +405,11 @@ impl SearchIndex {
     /// Scrub previously stored vectors, free pages, and pre-scrub WAL frames
     /// from an existing Notes search index while preserving lexical FTS5 data.
     ///
+    /// SQLite triggers on `vectors` set `scrub_meta.vectors_dirty = 1` whenever
+    /// any build — including an older binary that leaves `user_version` alone
+    /// and deletes with `secure_delete = OFF` — inserts, updates, or deletes a
+    /// vector row, so reopening still runs a full `VACUUM` + WAL truncate.
+    ///
     /// Failures during `VACUUM` (e.g. disk full or busy) log a warning and
     /// allow opening to proceed, leaving `user_version` unset so a later open
     /// or write retries. If `VACUUM` succeeds while a concurrent reader blocks
@@ -412,21 +427,30 @@ impl SearchIndex {
                 r.get::<_, bool>(0)
             })
             .unwrap_or(true);
+        let vectors_dirty = self
+            .conn
+            .query_row(
+                "SELECT value FROM scrub_meta WHERE key='vectors_dirty'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .map_or(true, |value| value.unwrap_or(0) != 0);
 
-        if !has_vectors && version >= VECTORS_SCRUBBED {
+        if !has_vectors && !vectors_dirty && version >= VECTORS_SCRUBBED {
             self.scrub = ScrubState::Clean;
             return;
         }
-        if !has_vectors && version == SCRUB_WAL_PENDING {
+        if !has_vectors && !vectors_dirty && version == SCRUB_WAL_PENDING {
             self.scrub = ScrubState::WalTruncatePending;
             self.try_finish_wal_truncate();
             return;
         }
-        self.run_full_scrub(has_vectors, version);
+        self.run_full_scrub(has_vectors, vectors_dirty, version);
     }
 
-    fn run_full_scrub(&mut self, has_vectors: bool, version: i64) {
-        if has_vectors || version != 0 {
+    fn run_full_scrub(&mut self, has_vectors: bool, vectors_dirty: bool, version: i64) {
+        if has_vectors || vectors_dirty || version != 0 {
             let cleared = self.conn.transaction().and_then(|tx| {
                 if version != 0 {
                     tx.pragma_update(None, "user_version", 0)?;
@@ -434,6 +458,13 @@ impl SearchIndex {
                 if has_vectors {
                     tx.execute("DELETE FROM vectors", [])?;
                 }
+                // Clear `vectors_dirty` AFTER `DELETE FROM vectors` (which fires
+                // `vectors_dirty_delete`). Because `user_version` is now 0, a
+                // failed or interrupted `VACUUM` below still forces a full retry.
+                tx.execute(
+                    "INSERT OR REPLACE INTO scrub_meta(key, value) VALUES('vectors_dirty', 0)",
+                    [],
+                )?;
                 tx.commit()
             });
             if let Err(error) = cleared {
@@ -510,10 +541,8 @@ impl SearchIndex {
     }
 
     fn retry_pending_scrub(&mut self) {
-        match self.scrub {
-            ScrubState::Clean => {}
-            ScrubState::WalTruncatePending => self.try_finish_wal_truncate(),
-            ScrubState::NeedsFullScrub => self.scrub_existing_vectors(),
+        if self.scrub != ScrubState::Clean {
+            self.scrub_existing_vectors();
         }
     }
 
@@ -2171,6 +2200,120 @@ mod tests {
                 assert_eq!(occurrences_on_disk(&scratch, overflow), (0, 0, 0));
                 assert_eq!(reopened.query("anchor", 10).expect("a").len(), 1);
             }
+        }
+    }
+
+    /// Regression for rollback / older writer leaving deleted vector bytes on
+    /// free pages while `user_version` stays at `1` (`SCRUB_WAL_PENDING`) or
+    /// `2` (`VECTORS_SCRUBBED`): the SQLite triggers on `vectors` mark
+    /// `scrub_meta.vectors_dirty = 1`, forcing a full `VACUUM` + WAL truncate
+    /// on the next `SearchIndex::open`.
+    #[test]
+    fn older_writer_vector_insert_and_delete_triggers_rescrub_even_at_scrubbed_version() {
+        for start_version in [VECTORS_SCRUBBED, SCRUB_WAL_PENDING] {
+            let scratch = Scratch::new();
+            let mut index = scratch.index();
+            add(&mut index, "keep", "Harbour lighthouse in Gdansk");
+            add(&mut index, "victim", "Older build embedded then deleted");
+            index
+                .conn
+                .pragma_update(None, "user_version", start_version)
+                .expect("start version");
+            drop(index);
+
+            // Simulate an older build opening the same DB without `secure_delete`
+            // and without touching `user_version`, inserting a vector, deleting
+            // it, and closing (leaving vector bytes on freelist pages).
+            let raw_vec = normalize_vector(&distinctive_vector(42)).expect("norm");
+            let vec_bytes: Vec<u8> = raw_vec.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let frag = &vec_bytes[256..1280];
+            let overflow = &vec_bytes[4200..5224];
+            {
+                let old_writer = Connection::open(scratch.path()).expect("older writer");
+                old_writer
+                    .execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = OFF;")
+                    .expect("older pragmas");
+                let chunk_rowid: i64 = old_writer
+                    .query_row(
+                        "SELECT rowid FROM chunks WHERE note_id = 'victim' LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("victim chunk");
+                old_writer
+                    .execute(
+                        "INSERT INTO vectors(chunk_rowid, model, dim, vec) VALUES(?1, 'old-m', ?2, ?3)",
+                        params![chunk_rowid, raw_vec.len(), &vec_bytes],
+                    )
+                    .expect("older insert");
+                old_writer
+                    .execute("DELETE FROM vectors WHERE chunk_rowid = ?1", [chunk_rowid])
+                    .expect("older delete");
+
+                // Confirm older build left `user_version` unchanged, `vectors`
+                // empty, dirty free pages on disk, and trigger-set `vectors_dirty = 1`.
+                let ver = old_writer
+                    .query_row("PRAGMA user_version", [], whole)
+                    .expect("version");
+                assert_eq!(ver, start_version);
+                let vec_count: i64 = old_writer
+                    .query_row("SELECT count(*) FROM vectors", [], |r| r.get(0))
+                    .expect("count");
+                assert_eq!(vec_count, 0);
+                let freelist = old_writer
+                    .query_row("PRAGMA freelist_count", [], whole)
+                    .expect("freelist");
+                assert!(freelist > 0, "expected dirty freelist pages before scrub");
+                let dirty: i64 = old_writer
+                    .query_row(
+                        "SELECT value FROM scrub_meta WHERE key = 'vectors_dirty'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("vectors_dirty");
+                assert_eq!(dirty, 1);
+            }
+
+            let before_frag = occurrences_on_disk(&scratch, frag);
+            let before_ovf = occurrences_on_disk(&scratch, overflow);
+            assert!(
+                before_frag.0 + before_frag.1 > 0 || before_ovf.0 + before_ovf.1 > 0,
+                "deleted vector bytes should persist on free pages before reopen"
+            );
+
+            // Reopening with the new build sees `vectors_dirty = 1`, runs VACUUM
+            // + WAL truncate, clears free pages, and wipes all vector bytes.
+            let reopened = scratch.index();
+            assert_eq!(reopened.scrub, ScrubState::Clean);
+            let freelist = reopened
+                .conn
+                .query_row("PRAGMA freelist_count", [], whole)
+                .expect("freelist after vacuum");
+            assert_eq!(freelist, 0, "VACUUM must eliminate all free pages");
+            let version = reopened
+                .conn
+                .query_row("PRAGMA user_version", [], whole)
+                .expect("final version");
+            assert_eq!(version, VECTORS_SCRUBBED);
+            let dirty: i64 = reopened
+                .conn
+                .query_row(
+                    "SELECT value FROM scrub_meta WHERE key = 'vectors_dirty'",
+                    [],
+                    |r| r.get(0),
+                )
+                .expect("vectors_dirty cleared");
+            assert_eq!(dirty, 0);
+            assert_eq!(reopened.stats().expect("stats").vectors, 0);
+            assert_eq!(occurrences_on_disk(&scratch, frag), (0, 0, 0));
+            assert_eq!(occurrences_on_disk(&scratch, overflow), (0, 0, 0));
+            let hits = reopened.query("lighthouse", 10).expect("fts intact");
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].note_id, "keep");
+
+            drop(reopened);
+            assert_eq!(occurrences_on_disk(&scratch, frag), (0, 0, 0));
+            assert_eq!(occurrences_on_disk(&scratch, overflow), (0, 0, 0));
         }
     }
 

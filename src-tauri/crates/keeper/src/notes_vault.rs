@@ -5418,22 +5418,11 @@ mod tests {
         }
 
         fn is_cfg_test_attr(attr_body: &str) -> bool {
+            // Strip ONLY pure `#[cfg(test)]`: predicates like
+            // `#[cfg(any(test, feature = "foo"))]` or `#[cfg(any(desktop, test))]`
+            // compile in production builds and must remain scanned.
             let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
-            if compact == "cfg(test)" {
-                return true;
-            }
-            let Some(inner) = compact
-                .strip_prefix("cfg(all(")
-                .and_then(|s| s.strip_suffix("))"))
-                .or_else(|| {
-                    compact
-                        .strip_prefix("cfg(any(")
-                        .and_then(|s| s.strip_suffix("))"))
-                })
-            else {
-                return false;
-            };
-            inner.split(',').any(|clause| clause == "test")
+            compact == "cfg(test)"
         }
 
         fn skip_item(bytes: &[u8], mut i: usize) -> usize {
@@ -5511,25 +5500,53 @@ mod tests {
         if compact.contains(providers_glob) {
             found.push("providers::*");
         }
-        // Catch grouped imports such as `use keeper_core::providers::{embed, store};`
-        // or `use keeper_core::providers::{self, embed as e};`.
+        // Catch grouped and nested grouped imports such as
+        // `use keeper_core::providers::{embed, store};`,
+        // `use keeper_core::{providers::{embed, store}};`, and
+        // `use keeper_core::providers::{http::{client}, embed as e};`.
         let mut rest = compact.as_str();
         while let Some(at) = rest.find(providers_group) {
             let after = &rest[at + providers_group.len()..];
-            if let Some(close) = after.find('}') {
-                let group = &after[..close];
-                let mentions_embed = group.split(',').any(|item| {
-                    let item = item.split("as").next().unwrap_or(item);
-                    item == "embed" || item.starts_with("embed::")
-                });
-                if mentions_embed {
-                    found.push("providers::{..., embed}");
-                    break;
+            let mut depth = 1usize;
+            let mut end = None;
+            let mut top_level_entries = Vec::new();
+            let mut entry_start = 0usize;
+            for (idx, ch) in after.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            top_level_entries.push(&after[entry_start..idx]);
+                            end = Some(idx);
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 => {
+                        top_level_entries.push(&after[entry_start..idx]);
+                        entry_start = idx + 1;
+                    }
+                    _ => {}
                 }
-                rest = &after[close + 1..];
-            } else {
+            }
+            let mentions_embed = top_level_entries.into_iter().any(|entry| {
+                let head = entry
+                    .split('{')
+                    .next()
+                    .unwrap_or(entry)
+                    .split("as")
+                    .next()
+                    .unwrap_or(entry);
+                head == "embed" || head.starts_with("embed::") || head == "*"
+            });
+            if mentions_embed {
+                found.push("providers::{..., embed}");
                 break;
             }
+            let Some(close) = end else {
+                break;
+            };
+            rest = &after[close + 1..];
         }
         if compact.contains(embeddings_route) {
             found.push("v1/embeddings");
@@ -5562,6 +5579,23 @@ mod tests {
         assert!(!notes_embed_violations(&aliased, false).is_empty());
         let grouped = format!("use keeper_core::{}::{{store, embed as em}};", "providers");
         assert!(!notes_embed_violations(&grouped, false).is_empty());
+        let nested_grouped = format!(
+            "use keeper_core::{{{}::{{http::{{client}}, embed}}}};",
+            "providers"
+        );
+        assert!(!notes_embed_violations(&nested_grouped, false).is_empty());
+        let nested_outer = format!("use keeper_core::{{{}::{{embed, store}}}};", "providers");
+        assert!(!notes_embed_violations(&nested_outer, false).is_empty());
+        let cfg_any_test = format!(
+            "#[cfg(any(test, feature = \"foo\"))]\nfn sneaky() {{ {}::embed(c, e, r); }}\n",
+            "embed"
+        );
+        assert!(!notes_embed_violations(&cfg_any_test, false).is_empty());
+        let benign_providers = format!(
+            "use keeper_core::{}::{{store::{{get_provider}}, http::client}};",
+            "providers"
+        );
+        assert!(notes_embed_violations(&benign_providers, false).is_empty());
         let spaced = format!("fn f() {{ {} :: embed (c, e, r); }}", "embed");
         assert!(!notes_embed_violations(&spaced, false).is_empty());
         let in_test_only = format!(
