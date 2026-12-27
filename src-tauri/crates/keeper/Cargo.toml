@@ -135,6 +135,9 @@ tauri-plugin-notification = { workspace = true }
 # Percent-decoding raw-body IPC headers (filename/caption) for the pasted-image
 # send path (Story 3.7). Already in the tree via url/matrix-sdk.
 percent-encoding = { workspace = true }
+# A pasted file's bytes on Android, where Tauri hands over JSON alone
+# (`ipc/binary_body.rs`). Already in the tree; only the edge is new.
+base64 = { workspace = true }
 # The account's setup links and callback URLs (Epic 82): `keeper://setup`
 # routing and the descriptor's source URL are `url::Url`s from keeper-core
 # and the deep-link plugin. Already in the tree; only the edge is new.

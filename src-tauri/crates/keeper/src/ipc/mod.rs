@@ -8,6 +8,7 @@
 //! - [`matrix_auth_crypto`]: login/OIDC/Beeper, encryption, backup, verification, bridges
 //! - [`settings_platform`]: permissions, hotkeys, updates, autostart, menu bar, export, search
 
+pub(crate) mod binary_body;
 pub(crate) mod matrix_auth_crypto;
 pub(crate) mod matrix_chat;
 pub(crate) mod recording;

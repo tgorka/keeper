@@ -1354,9 +1354,10 @@ that is one proposal, and after your approval the file waits in `inbox/review`
 Story 107.1 (FR-857…FR-860; AD-429, AD-433). A file or photo put in an agents session is a
 syncular blob of the session's own database: uploaded once, before anything references it, and
 referenced by `attachments` rows committed with the message whose text is the caption, in one
-commit. Nothing goes into a drive, and no bytes cross IPC as JSON: the paperclip and
-drag-and-drop hand Rust **paths** (`agent_attach_path`), a paste hands it a **raw IPC body** with
-the session, type and name in headers (`agent_attach_bytes`).
+commit. Nothing goes into a drive: the paperclip and drag-and-drop hand Rust **paths**
+(`agent_attach_path`), a paste hands it a **raw IPC body** with the session, type and name in
+headers (`agent_attach_bytes`). On Android, where Tauri passes no raw body, the bytes of a paste
+go as base64 (`ipc/binary_body.rs`).
 
 **One Send, one message** (R1071C-02). Neither call writes anything: each reads and checks its
 files and stages them in the process under handles it returns (`attachments::Staging`), never in

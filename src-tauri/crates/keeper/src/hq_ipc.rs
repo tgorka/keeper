@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use crate::authors::{Person, Who};
+use crate::ipc::binary_body::BinaryBody;
 use keeper_accounts::DomainsVm;
 use keeper_core::vm::{IpcError, IpcErrorCode, VoiceAgentTargetVm};
 use keeper_hq_client::approvals::{AgentApprovalVm, AgentDecisionOutcomeVm, ShownApprovalVm};
@@ -1278,17 +1279,16 @@ fn raw_attachment(
     body: &tauri::ipc::InvokeBody,
     headers: &tauri::http::HeaderMap,
 ) -> Result<RawAttachment, IpcError> {
-    let tauri::ipc::InvokeBody::Raw(borrowed) = body else {
-        return Err(IpcError {
-            code: IpcErrorCode::Internal,
-            message: "a pasted attachment must be sent as a raw binary body".to_owned(),
-            account_id: None,
-            retriable: false,
-        });
+    let no_bytes = || IpcError {
+        code: IpcErrorCode::Internal,
+        message: "the attachment's bytes did not arrive".to_owned(),
+        account_id: None,
+        retriable: false,
     };
+    let body = BinaryBody::of(body).ok_or_else(no_bytes)?;
     let name =
         crate::ipc::decode_header(headers, "x-filename").unwrap_or_else(|| "pasted".to_owned());
-    keeper_hq_client::attachments::within_bound(&name, borrowed.len() as u64)
+    keeper_hq_client::attachments::within_bound(&name, body.len() as u64)
         .map_err(|refused| error(HqError::Sentence(refused.to_string())))?;
     let database = crate::ipc::required_header(headers, "x-database")?;
     let session_id = crate::ipc::required_header(headers, "x-session-id")?;
@@ -1298,12 +1298,12 @@ fn raw_attachment(
         session_id,
         mime,
         name,
-        bytes: borrowed.clone(),
+        bytes: body.read().ok_or_else(no_bytes)?,
     })
 }
 
 /// Stage a pasted file for a message of a session; its handle. Its bytes
-/// ride as a raw IPC body (`InvokeBody::Raw`, never base64 or JSON), as
+/// ride as a raw IPC body, on Android as base64 ([`BinaryBody`]), as
 /// `send_attachment_bytes`'s do; `x-database`, `x-session-id`, `x-mime` and
 /// the percent-encoded `x-filename` ride in headers.
 #[tauri::command]
@@ -2394,9 +2394,28 @@ mod tests {
         assert_eq!(read.bytes, b"tea,3\n");
 
         let json = tauri::ipc::InvokeBody::Json(serde_json::json!({}));
-        assert!(
-            raw_attachment(&json, &headers(&[])).is_err(),
-            "not a raw body"
-        );
+        assert!(raw_attachment(&json, &headers(&[])).is_err(), "no bytes");
+    }
+
+    #[test]
+    fn a_paste_on_android_is_read_whole_and_one_over_the_bound_is_refused_unread() {
+        let of = |text: String| tauri::ipc::InvokeBody::Json(serde_json::json!({ "base64": text }));
+        let read = raw_attachment(
+            &of("dGVhLDMK".to_owned()),
+            &headers(&[
+                ("x-database", "alpha"),
+                ("x-session-id", "dev1.1"),
+                ("x-mime", "text/csv"),
+                ("x-filename", "tea.csv"),
+            ]),
+        )
+        .expect("within the bound");
+        assert_eq!(read.bytes, b"tea,3\n");
+
+        // No base64 at all: the sentence says that nobody tried to read it.
+        let over = usize::try_from(ATTACHMENT_MAX_BYTES).expect("fits") / 3 * 4 + 8;
+        let refused = raw_attachment(&of("?".repeat(over)), &headers(&[("x-filename", "a.zip")]))
+            .expect_err("over the bound");
+        assert_eq!(refused.message, too_large("a.zip", over as u64 / 4 * 3));
     }
 }
