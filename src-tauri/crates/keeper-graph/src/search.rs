@@ -328,7 +328,7 @@ fn search_inner(
         most: MOST + 1,
         // A filter only a node can pass: the files off the map take no place.
         nodes: filters.of_nodes(),
-        nearest: (!filters.of_nodes()).then_some(NEAREST_ASKED),
+        nearest: (!filters.has_filters()).then_some(NEAREST_ASKED),
         until: until.cloned(),
     };
     let bounded = bounded_source(source, until);
@@ -408,6 +408,7 @@ fn narrowed(input: &Search, text: Option<String>) -> Find {
         direct: Some(false),
         kind: input.kind.clone(),
         tags: input.tags.clone(),
+        excluded_tags: input.excluded_tags.clone(),
         priorities: input.priorities.clone(),
         incoming: Vec::new(),
         outgoing: Vec::new(),

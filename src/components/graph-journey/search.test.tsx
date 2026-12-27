@@ -321,7 +321,7 @@ describe("only its own filters narrow it (E05-REQ-02)", () => {
     asked = await settled(() => fireEvent.click(chip("High")), 1);
     expect(asked[0]).toMatchObject({ priorities: ["high"] });
 
-    const tag = screen.getByRole("textbox", { name: "Only with a tag" });
+    const tag = screen.getByRole("combobox", { name: "Only with a tag" });
     fireEvent.change(tag, { target: { value: "#Work" } });
     asked = await settled(() => fireEvent.keyDown(tag, { key: "Enter" }), 1);
     expect(asked[0]).toMatchObject({ tags: ["work"] });
@@ -2084,11 +2084,12 @@ describe("focus is moved only when what had it is gone", () => {
     rig();
     await opened();
     await ask("harbor");
-    const tag = screen.getByRole("textbox", { name: "Only with a tag" });
+    const tag = screen.getByRole("combobox", { name: "Only with a tag" });
     fireEvent.change(tag, { target: { value: "work" } });
     fireEvent.keyDown(tag, { key: "Enter" });
-    chip(/^#work/).focus();
-    fireEvent.click(chip(/^#work/));
+    const remove = screen.getByRole("button", { name: "Remove #work" });
+    remove.focus();
+    fireEvent.click(remove);
     expect(search()).toHaveAttribute("data-state", "open");
     expect(bar()).toHaveFocus();
   });
