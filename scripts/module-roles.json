@@ -34,6 +34,7 @@
   "keeper-jobs-api": "contract",
   "keeper-jobs": "implementation",
   "keeper-kce": "implementation",
+  "keeper-keyed": "provider",
   "keeper-link-api": "contract",
   "keeper-core-adapter": "adapter",
   "keeper-daemon": "composition-root",
@@ -62,6 +63,7 @@
   "keeper-testkit": "provider",
   "keeper-vault": "leaf",
   "keeper-sealed": "provider",
+  "keeper-key": "provider",
   "keeper-wire": "transport",
   "keeper-wire-api": "transport",
   "keeper-transcribe": "composition-root"

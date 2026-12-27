@@ -9,6 +9,7 @@ import {
   isWorkspaceFoldShortcut,
   workspaceFoldShortcutLabel,
 } from "@/components/workspace/workspace-prefs";
+import { underDialog } from "@/lib/chord";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { pressedPart, usePressed } from "../pressed";
 import type { ReadPinnedCompanion, TalkPort, TalkSubject } from "../shell-port";
@@ -20,10 +21,14 @@ import { useTalk } from "./use-talk";
 /** What the map knows of it. */
 export interface TalkState {
   open: boolean;
+  /** Whom the conversation asks: the pinned conversation's name, else the person's agent. */
+  name: string;
   /** For the map's menu: what a press does, its key, and the press. */
   label: string;
-  shortcut: string;
+  shortcut?: string;
   turn(): void;
+  /** Opens and focuses the conversation without toggling it closed. */
+  ask(): void;
   /** Puts text into the draft of the open conversation, never sent; rejects with why it could not. */
   put(text: string): Promise<boolean>;
 }
@@ -35,6 +40,8 @@ export interface TalkHostProps {
   pinned?: ReadPinnedCompanion;
   /** Something stands over the map: the key is not meant for it. */
   covered: boolean;
+  /** Hidden from the map (e.g. a wide or full-screen room leaves no free water for it). */
+  hidden?: boolean;
   onState(state: TalkState): void;
   refuse(sentence: string | null): void;
   writing: WritingLayout | null;
@@ -44,12 +51,29 @@ export interface TalkHostProps {
 }
 
 export function TalkHost(props: TalkHostProps) {
-  const { port, about, pinned, covered, onState, refuse, writing, size, inspector } = props;
+  const {
+    port,
+    about,
+    pinned,
+    covered,
+    hidden = false,
+    onState,
+    refuse,
+    writing,
+    size,
+    inspector,
+  } = props;
   const talk = useTalk(true, about, pinned);
-  const { open, name, ask } = talk;
+  const { open, name, ask, quiet } = talk;
   const part = useMemo(() => pressedPart("the conversation", () => port.panel()), [port]);
-  const Panel = usePressed(part, open, { close: talk.fold, refuse });
+  const Panel = usePressed(part, open && !hidden, { close: talk.fold, refuse });
   const linux = usePlatformStore((state) => state.desktop?.chord === "linux");
+
+  const [wasHidden, setWasHidden] = useState(hidden);
+  if (wasHidden !== hidden) {
+    setWasHidden(hidden);
+    if (hidden) quiet();
+  }
 
   const fold = useCallback(() => {
     const map = document.activeElement?.closest(".journey-talk")?.closest(".journey-map");
@@ -92,24 +116,32 @@ export function TalkHost(props: TalkHostProps) {
   useEffect(() => {
     onState({
       open,
+      name,
       label: open ? "Fold the conversation" : `Ask ${name}`,
       shortcut: workspaceFoldShortcutLabel(linux),
       turn,
+      ask,
       put,
     });
-  }, [onState, open, name, linux, turn, put]);
+  }, [onState, open, name, linux, turn, ask, put]);
 
+  const keyState = useRef({ covered, turn });
+  keyState.current = { covered, turn };
   useEffect(() => {
-    if (covered) return;
     const onKey = (event: KeyboardEvent) => {
-      if (!isWorkspaceFoldShortcut(event)) return;
+      if (keyState.current.covered) return;
+      if (event.defaultPrevented || underDialog() || !isWorkspaceFoldShortcut(event)) return;
+      if (event.target instanceof Element && event.target.closest("[data-has-aside]") !== null)
+        return;
       event.preventDefault();
       event.stopPropagation();
-      turn();
+      keyState.current.turn();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [covered, turn]);
+  }, []);
+
+  if (hidden) return null;
 
   if (!open) {
     return writing === null ? null : (

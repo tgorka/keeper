@@ -114,5 +114,6 @@ it("has no way to write or clear one in the store that everybody reads", () => {
     "renameOpenLeaf",
     "restorableOpenLeaf",
     "setOpenLeaf",
+    "setOpenLeafEntryId",
   ]);
 });

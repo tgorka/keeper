@@ -10,6 +10,7 @@ import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { Button } from "@/components/ui/button";
 import { IconHint } from "@/components/ui/tooltip";
 import { useListFolded } from "@/hooks/use-companion-inside";
+import { isFresh } from "@/lib/conversation-key";
 import { lookAtCompanion, useCompanion, watchCompanion } from "@/lib/stores/companion";
 import {
   askForNeeds,
@@ -41,7 +42,7 @@ export function CompanionEntry({ collapsed }: { collapsed: boolean }) {
   const on = useCompanion((s) => s.on);
   const connected = useCompanion((s) => s.status?.connected === true);
   const needs = useCompanion(
-    (s) => s.active?.rows.filter(({ state }) => state === "needs_you").length ?? 0,
+    (s) => s.active?.rows.filter((row) => row.state === "needs_you" && isFresh(row)).length ?? 0,
   );
   const current = usePrimaryView() === COMPANION_VIEW;
   const { folded, narrow } = useListFolded();

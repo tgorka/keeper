@@ -44,6 +44,22 @@ way off it, a stone, a flag, the path, a link, Back, or another file: save it, l
 who wrote nothing, not even when others wrote in the file meanwhile. An answer in the search only covers the file, which
 stands there again when the answer goes. While the focus or the pointer is in the file, the map's keys mean nothing.
 
+**Chats, Archive, Agents, Files, Notes, Graph, Sync, Home, Approvals, Bridges, Recording and Recordings open on the stone too**
+(every desktop view besides Settings, Keeperbook and Companion), which grows for them, whether you came by the menu, a flag, a stone, a
+shortcut or a link. Graph is offered only where its commands are linked (macOS); elsewhere it is absent from the menu, Places and palette
+and `keeper://view/graph` lands on the map. Two-column views (Chats, Archive, Agents, Graph) open in full screen on a map too short for
+420 px under the bar; Chats details float below 960 px of room width and pin at 960 px or wider. Files carries its panel strip beside the
+tree, widens or goes full screen for two or more open panels, and leads back to a file already open on the stone instead of opening a
+second viewer; Notes widens for split panels and opens in full screen while its assistant dock is unfolded. The search, the light and the
+flags stay in use around the stone, and any of them that leads somewhere closes the view first. Where at least 210 px of free water
+remains to the right of the enlarged stone, `Ask` stays beside the view so the conversation unfolds without closing it; where less
+remains, **Options → Ask** leaves the view first and opens the conversation on the map. `Full screen` or **Alt Shift Enter**
+(**Command Shift Enter** on a Mac) gives a view the whole map, and `Back to the stone` or the same keys bring it back, with its scroll and
+what you wrote in it. keeper remembers for each view which you chose, on this device. **Escape** leaves a text field first, then any open
+panel or composer step inside the view, then full screen, then the view; `Back to river` closes it at once, and the map is as you left it,
+with an open file on its stone. **Alt 1** to **Alt 5** are the flags in a view as well. On a map too small for the stone a view has full
+screen from the start.
+
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
 A page opens on the writing stone with its pens on the rock beside it, and its paper keeps the light of keeper, not the map's.
@@ -201,7 +217,12 @@ together on the right bank.
 - **A flag and a pin are two things.** `Take the flag down`, on the stone or by a right click on the flag, keeps the pin;
   `Unpin` ends both. A slot keeps its place when another empties, and the same menu moves a flag.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
-  bring back the filter, the row and the place in the list. Opening Connections is a step, as is following a link.
+  bring back the filter, the row and the place in the list. Opening a view in a room over the River is one step too: walking
+  from the map to Files and then Chats, **Back** returns to Files and **Back** again returns to the map as you left it (with
+  any open file and draft untouched), while **Forward** walks back to Files and Chats. **Back to river** and unused **Escape**
+  on the stone still lead straight to the map; switching between the stone and full screen is never a step; cancelling a view's
+  leave guard changes neither history nor view; and a view that is no longer available on this device is skipped with a notice.
+  Opening Connections is a step, as is following a link.
   Choosing a kind or moving within it stays on the same step. From a related file, go back once to the same
   group, row and scroll position in Connections and again to the original list. **Files** on the connections
   stone also goes back to the list.
@@ -209,7 +230,8 @@ together on the right bank.
 - **The narrow part beside an arrow lists the places that way**, the nearest fifteen, in this window. A long press, a right
   press or `↓` on the arrow does the same. Choosing one leads straight there; the places between lie the other way then.
 - **`Whole history`** at the end of that list is the stone History: the last 500 places you came to and files you opened, also
-  after keeper was closed. A step back or forward is not written there, nor is a search while you still write it. What is gone
+  after keeper was closed. A step back or forward is not written there, nor is a search while you still write it, nor are
+  rooms opened over the River. What is gone
   or not here now says so when you press it.
 - `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.
 - **Marking a notice seen** is about you: what caused it stays until it is settled.
@@ -436,6 +458,32 @@ What data cannot say, a place draws: `PlaceFace.draw` loads a component, and the
 - It has no pin and no line in the kept history, and the map's own conversation gives way to it.
 - Its face is named in `PRESSED_PLACES` of the chunk check, and imports nothing of the map's own: what both use would leave the map's first
   chunk for one of its own. The stone hands it `Glyph` for that reason.
+
+### A view over the map
+
+The River is the ground of the views in `ROOMS` (`src/lib/room/rooms.ts`), and each stands in a room over it
+([D-123](decisions/D-123-a-view-of-keepers-stands-in-a-room-over-the-river.md)). To give another view one, add its id and the width it asks for,
+and look at it on the stone at 1200 x 780 of map. A view lays itself out by its pane (`usePaneWidth`, `pane-md:`), never by the window.
+
+| Who | What it knows |
+| --- | --- |
+| the shell (`src/lib/contributions/ground.tsx`) | which view stands there, the one way out, what the room was opened by |
+| the room (`src/components/room/room.tsx`, loaded with the first one) | the box, the bar, the size, whose a key is |
+| the map (`use-room.ts`, `places/room-stone.ts`) | that a view of some width stands there, and where the face for it is |
+| the view | nothing; what it wants to say goes through `useRoom()` |
+
+`useRoom()` (`src/lib/room/room.ts`) answers everywhere, also without a room:
+
+- `beforeLeave(guard)` when something would be lost that keeper cannot keep. For `"lock"` keep what you can and ask nothing. Text that
+  `useKeptDraft` keeps needs no guard.
+- `within(step)` for a step back inside the view: Escape and Back take it first. An Escape you used yourself needs `preventDefault()` alone.
+- `need(px)` when the view has to be wider than its entry says, and `hold()` while the size must not change, as under a pen.
+- `leadToOpen({ domain, node })` before you open a file: `true` says that it is open under the room and that the person is led there.
+- `bar` and `place` are typed and do nothing yet.
+
+The bar says the view's name, so the `h1` in the pane's own `<header>` is not drawn there. What you add to the map that leads somewhere
+goes through `file.first` or `file.leave`, as for an open file: the room's door stands before the file's. What listens on the window has to
+ask `file.owns(event)`, and nothing is done to a stone while `room` is not `null`: nobody sees it.
 
 ### An open file
 

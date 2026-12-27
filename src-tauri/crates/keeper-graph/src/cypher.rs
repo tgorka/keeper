@@ -303,9 +303,12 @@ fn by_meaning(mode: GraphSearchMode, ranking: &SearchRanking) -> Result<(), Refu
 impl Searches<'_> {
     fn no_index(&self) -> Refusal {
         let domain = &self.source.database;
+        let problem = self
+            .index
+            .and_then(|index| index.problem(self.server, domain));
         refused(
             None,
-            format!("This device keeps no search index of {domain}."),
+            problem.unwrap_or_else(|| format!("This device keeps no search index of {domain}.")),
             None,
         )
     }

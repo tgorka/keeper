@@ -30,6 +30,7 @@ const DESKTOP_CAPABILITIES = {
   overlayTitleBar: false,
   companionInside: false,
   transcription: false,
+  graphView: false,
 };
 
 function setVisibility(state: "hidden" | "visible"): void {

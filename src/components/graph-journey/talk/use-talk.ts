@@ -38,6 +38,8 @@ export interface Talk {
   ask(): void;
   speak(): void;
   fold(): void;
+  /** Clears dictation and hand-opened focus requests without changing whether it stays open. */
+  quiet(): void;
   removeSubject(): void;
 }
 
@@ -74,6 +76,10 @@ export function useTalk(
     setOpen(next);
     keepOpen(next);
   }, []);
+  const quiet = useCallback(() => {
+    setDictate(0);
+    setAsked(0);
+  }, []);
   return {
     open: here && open,
     name: name || "your agent",
@@ -90,10 +96,10 @@ export function useTalk(
     }, [show]),
     fold: useCallback(() => {
       // The panel goes, and with it the microphone; opened again it must not start by itself.
-      setDictate(0);
-      setAsked(0);
+      quiet();
       show(false);
-    }, [show]),
+    }, [quiet, show]),
+    quiet,
     removeSubject: useCallback(() => setRemoved(link), [link]),
   };
 }

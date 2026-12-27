@@ -18,6 +18,8 @@ mod mcp;
 #[path = "../mcp_common/mod.rs"]
 mod mcp_common;
 mod mcp_levels;
+#[path = "../own_home/mod.rs"]
+mod own_home;
 mod packet_wire;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../reaped/mod.rs"]

@@ -24,7 +24,7 @@ import { openCompanionConversations } from "@/lib/places/requested-place";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { type FilesTarget, showEntryInFiles } from "@/lib/stores/files-target";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
-import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 
 export interface OpenedLinkState {
@@ -69,7 +69,13 @@ function show(target: LinkTargetVm): boolean {
   if (target.view === "sessions") {
     return openCompanionConversations();
   }
-  const view = presentView(target.view);
+  // Where Graph's commands are not linked (Linux), keeper://view/graph lands on the River map.
+  // Where Graph IS linked (macOS) but hidden in this device's home, refuse like any hidden view.
+  const view =
+    presentView(target.view) ??
+    (target.view === "graph" && !capabilitiesStore.getState().capabilities.graphView
+      ? presentView(RIVER_VIEW)
+      : undefined);
   if (view === undefined) {
     console.info("keeper: a link opened a view this keeper does not show");
     return false;

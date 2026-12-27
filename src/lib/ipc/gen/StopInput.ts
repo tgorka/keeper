@@ -5,6 +5,11 @@
  */
 export type StopInput = { threadId: string, 
 /**
+ * The environment that holds the conversation: another than this device's
+ * own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+ */
+environmentId?: string, 
+/**
  * Optional idempotency id; keeper chooses one when omitted.
  */
 commandId?: string, };

@@ -86,7 +86,7 @@ fn tree(dir: &Path) -> BTreeMap<PathBuf, u64> {
 }
 
 fn accounts(dir: &Path, url: &str) -> (Option<i32>, String, String) {
-    let out = Command::new(BIN)
+    let out = crate::own_home::alone(Command::new(BIN))
         .args(["accounts", "domains", "--json", "--data-dir"])
         .arg(dir)
         .args(["--url", url])

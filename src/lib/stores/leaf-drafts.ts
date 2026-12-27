@@ -43,6 +43,8 @@ export interface KeptOpenLeaf {
   node: GraphRiverNodeVm;
   place: { drive: DomainVm; id: string };
   path: readonly GraphRiverNodeVm[];
+  /** Resolved drive entry id once `LeafViewer` has read `locator.entry_id`. */
+  entryId?: string;
 }
 
 export function leafDraftKey(domain: string, entryId: string): string {
@@ -57,6 +59,12 @@ export interface LeafDraftsState {
   listDrafts: () => KeptLeafDraft[];
   getComments: (domain: string, entryId: string) => readonly PassageComment[];
   setOpenLeaf: (leaf: KeptOpenLeaf | null) => void;
+  setOpenLeafEntryId: (
+    domain: string,
+    nodeId: string,
+    entryId: string,
+    nextNodeId?: string,
+  ) => void;
   renameOpenLeaf: (domain: string, nodeId: string, name: string) => void;
   /** Returns `openLeaf` while it still has a kept unsaved draft or unsaved comments. */
   restorableOpenLeaf: () => KeptOpenLeaf | null;
@@ -72,7 +80,55 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
   listDrafts: () => Object.values(get().drafts),
   getComments: (domain, entryId) =>
     get().comments[leafDraftKey(domain, entryId)]?.items ?? EMPTY_COMMENTS,
-  setOpenLeaf: (openLeaf) => set({ openLeaf }),
+  setOpenLeaf: (openLeaf) =>
+    set((state) => {
+      if (
+        openLeaf !== null &&
+        state.openLeaf !== null &&
+        state.openLeaf.place.drive.domain === openLeaf.place.drive.domain &&
+        state.openLeaf.place.id === openLeaf.place.id
+      ) {
+        const keptEntryId =
+          openLeaf.entryId === undefined ? state.openLeaf.entryId : openLeaf.entryId;
+        const keptNode =
+          openLeaf.node.id === openLeaf.place.id &&
+          state.openLeaf.node.id !== state.openLeaf.place.id
+            ? { ...openLeaf.node, id: state.openLeaf.node.id }
+            : openLeaf.node;
+        if (keptEntryId !== openLeaf.entryId || keptNode !== openLeaf.node) {
+          return {
+            openLeaf: {
+              ...openLeaf,
+              node: keptNode,
+              ...(keptEntryId === undefined ? {} : { entryId: keptEntryId }),
+            },
+          };
+        }
+      }
+      return { openLeaf };
+    }),
+  setOpenLeafEntryId: (domain, nodeId, entryId, nextNodeId) =>
+    set((state) => {
+      const open = state.openLeaf;
+      if (
+        open === null ||
+        open.place.drive.domain !== domain ||
+        (open.place.id !== nodeId && open.node.id !== nodeId)
+      ) {
+        return state;
+      }
+      const resolvedNodeId = nextNodeId ?? open.node.id;
+      if (open.entryId === entryId && open.node.id === resolvedNodeId) {
+        return state;
+      }
+      return {
+        openLeaf: {
+          ...open,
+          entryId,
+          node: resolvedNodeId === open.node.id ? open.node : { ...open.node, id: resolvedNodeId },
+        },
+      };
+    }),
   renameOpenLeaf: (domain, nodeId, name) =>
     set((state) => {
       const open = state.openLeaf;

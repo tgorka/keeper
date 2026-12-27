@@ -16,7 +16,9 @@ import { FOLD_STRIP } from "@/components/layout/fold-strip";
 import { DOCK_FOLDS_RAIL_BELOW_PX } from "@/components/notes/notes-agent-dock";
 import { columnMinWidth, type SurfaceColumnId } from "@/lib/column-widths";
 import { PaneWidthContext, usePaneWidth } from "@/lib/room/pane-width";
+import { RoomContext } from "@/lib/room/room";
 import { type ColumnFold, columnFoldStore, useColumnFold } from "@/lib/stores/column-fold";
+import { usePanelsStore } from "@/lib/stores/panels";
 
 /** The columns of Notes, first the one that gives way first. */
 const GIVES_WAY = ["notes-rail", "notes-list", "notes-agent"] as const;
@@ -24,11 +26,14 @@ const GIVES_WAY = ["notes-rail", "notes-list", "notes-agent"] as const;
 /** One open panel's floor in a box (`PANEL_BOX_MIN_WIDTH_CLASS`): the note never gives way. */
 export const NOTE_FLOOR_PX = 272;
 
-/** The narrowest box Notes stands in with these columns folded. */
-export function notesFloor(fold: ColumnFold): number {
+/** How wide Notes asks its room to be when two or more panels are open beside it. */
+export const NOTES_SPLIT_NEED_PX = 840;
+
+/** The narrowest box Notes stands in with these columns folded and `openPanels` panels open. */
+export function notesFloor(fold: ColumnFold, openPanels = 1): number {
   return GIVES_WAY.reduce(
     (sum, id) => sum + (fold[id] ? FOLD_STRIP.widthPx : columnMinWidth(id)),
-    NOTE_FLOOR_PX,
+    Math.max(1, openPanels) * NOTE_FLOOR_PX,
   );
 }
 
@@ -36,11 +41,16 @@ export function notesFloor(fold: ColumnFold): number {
  * The columns there is no room for: `fold` is what the person chose, `opened` the one they opened
  * last, which stays.
  */
-export function notesAway(fold: ColumnFold, width: number, opened: SurfaceColumnId | null) {
+export function notesAway(
+  fold: ColumnFold,
+  width: number,
+  opened: SurfaceColumnId | null,
+  openPanels = 1,
+) {
   const away: SurfaceColumnId[] = [];
   let left = fold;
   for (const id of GIVES_WAY) {
-    if (notesFloor(left) <= width) break;
+    if (notesFloor(left, openPanels) <= width) break;
     if (id === opened || left[id]) continue;
     left = { ...left, [id]: true };
     away.push(id);
@@ -79,6 +89,7 @@ let decides: symbol | null = null;
 function useBoxRoom(boxed: boolean): void {
   const width = usePaneWidth();
   const { columns: fold, away, opened, putAway } = useColumnFold((state) => state);
+  const openPanels = usePanelsStore((s) => s.panels.filter((panel) => !panel.folded).length);
   const [me] = useState(() => Symbol("notes"));
 
   // Before the paint, so a narrow box never shows a frame of columns running out of it.
@@ -88,9 +99,9 @@ function useBoxRoom(boxed: boolean): void {
     if (decides !== me) return;
     const chosen = { ...fold };
     for (const id of away) chosen[id] = false;
-    const next = notesAway(chosen, width, opened);
+    const next = notesAway(chosen, width, opened, openPanels);
     if (next.join() !== away.join()) putAway(next);
-  }, [boxed, width, fold, away, opened, putAway, me]);
+  }, [boxed, width, fold, away, opened, openPanels, putAway, me]);
 
   useLayoutEffect(() => {
     if (!boxed) return;
@@ -103,10 +114,28 @@ function useBoxRoom(boxed: boolean): void {
   }, [boxed, me]);
 }
 
+/** Asks the hosting room for wider stone / full screen when the assistant dock or 2+ panels are open. */
+function useRoomNeed(): void {
+  const room = useContext(RoomContext);
+  const need = room?.need;
+  // As the person chose it: an assistant put away temporarily by a narrow box still counts as
+  // unfolded so the room requests 1136 px (full screen) without oscillating back to the stone.
+  const dockOpen = useColumnFold(
+    ({ columns, away }) => !(columns["notes-agent"] && !away.includes("notes-agent")),
+  );
+  const openPanels = usePanelsStore((s) => s.panels.filter((panel) => !panel.folded).length);
+
+  useEffect(() => {
+    if (need === undefined) return;
+    need(dockOpen ? DOCK_FOLDS_RAIL_BELOW_PX : openPanels >= 2 ? NOTES_SPLIT_NEED_PX : 0);
+  }, [need, dockOpen, openPanels]);
+}
+
 /** Draws nothing: a component of its own, so that a resize renders this and not all of Notes. */
 export function NotesRoom() {
   const boxed = useContext(PaneWidthContext) !== null;
   useWindowRoom(boxed);
   useBoxRoom(boxed);
+  useRoomNeed();
   return null;
 }

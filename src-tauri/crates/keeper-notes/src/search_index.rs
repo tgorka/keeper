@@ -10,12 +10,12 @@ use super::{
     chunk::{self, Chunk},
     search,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{config::DbConfig, params, Connection, ErrorCode, OpenFlags, OptionalExtension};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
-    path::Path,
-    time::Duration,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub const SEARCH_DB_FILE: &str = "search.db";
@@ -38,6 +38,15 @@ const NUMBER: usize = 8;
 pub enum SearchIndexError {
     #[error("notes search SQLite: {0}")]
     Sqlite(String),
+    /// The file is no database that can be read here, or a connection may not
+    /// read it. It is as it was.
+    #[error("the notes index cannot be opened: {0}")]
+    Refused(String),
+    #[error("the notes index is damaged: {0}")]
+    Damaged(String),
+    /// Another connection has it for the moment.
+    #[error("the notes index is busy: {0}")]
+    Busy(String),
     #[error("notes search IO: {0}")]
     Io(String),
     #[error("notes search vector: {0}")]
@@ -53,11 +62,47 @@ pub enum SearchIndexError {
 }
 impl From<rusqlite::Error> for SearchIndexError {
     fn from(e: rusqlite::Error) -> Self {
-        // Only a bounded reader's progress handler interrupts a statement.
-        if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
-            return Self::Bounds;
+        match e.sqlite_error_code() {
+            // Only a bounded reader's progress handler interrupts a statement.
+            Some(ErrorCode::OperationInterrupted) => Self::Bounds,
+            Some(ErrorCode::NotADatabase | ErrorCode::AuthorizationForStatementDenied) => {
+                Self::Refused(e.to_string())
+            }
+            Some(ErrorCode::DatabaseCorrupt) => Self::Damaged(e.to_string()),
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Self::Busy(e.to_string()),
+            _ => Self::Sqlite(e.to_string()),
         }
-        Self::Sqlite(e.to_string())
+    }
+}
+
+/// What becomes of an index that is there and cannot be read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unreadable {
+    /// It is made anew: on a device that keeps its data plain nothing but
+    /// damage makes it so.
+    #[default]
+    MadeAnew,
+    /// Nothing deletes it or makes it anew until somebody says so
+    /// ([`SearchIndex::make_anew`]). One that is refused (another key or format,
+    /// a connection that is not let in, no byte in it) stays to the byte, and
+    /// nothing is made beside it. One that opens and is damaged further in is
+    /// told as damaged; until then SQLite may have taken in the log beside it,
+    /// as with any other.
+    ///
+    /// Whether a connection is let in is settled before the file is read at
+    /// all, so none is let in to one part of it and not to another.
+    Stays,
+}
+
+impl Unreadable {
+    /// Whether the index that met `error` is made anew.
+    fn gives_way(self, error: &rusqlite::Error) -> bool {
+        // One that may not be read (`AuthorizationForStatementDenied`) is whole.
+        self == Self::MadeAnew
+            && matches!(
+                error.sqlite_error_code(),
+                Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+            )
     }
 }
 
@@ -227,48 +272,70 @@ CREATE TRIGGER IF NOT EXISTS chunks_delete_fts AFTER DELETE ON chunks BEGIN
 
 impl SearchIndex {
     pub fn open(path: &Path, vault_id: &str) -> Result<Self, SearchIndexError> {
+        Self::open_as(path, vault_id, Unreadable::default())
+    }
+
+    /// The index at `path` for its one writer, made when there is none or it
+    /// is of another schema or vault. What cannot be read becomes what
+    /// `unreadable` says; this alone deletes one by itself.
+    pub fn open_as(
+        path: &Path,
+        vault_id: &str,
+        unreadable: Unreadable,
+    ) -> Result<Self, SearchIndexError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let existed = path.exists();
-        let opened = (|| -> rusqlite::Result<Connection> {
-            let conn = writer(path)?;
-            if existed {
-                let meta: Option<(u32, String)> = conn
-                    .query_row("SELECT schema, vault_id FROM meta LIMIT 1", [], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .optional()?;
-                if meta
-                    .as_ref()
-                    .is_none_or(|(schema, id)| *schema != SEARCH_SCHEMA || id != vault_id)
-                {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
+        if !path.exists() {
+            return Self::fresh(path, vault_id);
+        }
+        if unreadable == Unreadable::Stays {
+            if std::fs::metadata(path)?.len() == 0 {
+                return Err(SearchIndexError::Refused("it is empty".to_owned()));
             }
-            Ok(conn)
-        })();
-        let conn = match opened {
-            Ok(conn) => conn,
-            Err(error) if existed && disposable_error(&error) => {
-                tracing::warn!("discarding corrupt or incompatible notes search index");
-                std::fs::remove_file(path)?;
-                // SQLite normally removes these on last close. Remove leftovers too,
-                // never an adjacent user file or the enclosing .keeper directory.
-                for suffix in ["-wal", "-shm"] {
-                    let mut name = path.as_os_str().to_os_string();
-                    name.push(suffix);
-                    match std::fs::remove_file(std::path::PathBuf::from(name)) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                writer(path)?
+            readable(path, BUSY, &mut || false)?;
+        }
+        match existing(path, vault_id) {
+            Ok(Some(conn)) => Self::initialize(conn, vault_id),
+            Ok(None) => {
+                tracing::warn!("discarding a notes search index of another schema or vault");
+                Self::make_anew(path, vault_id)
             }
-            Err(error) => return Err(error.into()),
-        };
-        Self::initialize(conn, vault_id)
+            Err(error) if unreadable.gives_way(&error) => {
+                tracing::warn!("discarding a notes search index that cannot be read");
+                Self::make_anew(path, vault_id)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The index made anew, whatever is there: for a person who said so.
+    pub fn make_anew(path: &Path, vault_id: &str) -> Result<Self, SearchIndexError> {
+        may_be_made(path)?;
+        // The file goes first: where this breaks off none is there, and SQLite
+        // takes in no log whose file is new.
+        for suffix in SIDES {
+            match std::fs::remove_file(beside(path, suffix)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into())
+                }
+                _ => {}
+            }
+        }
+        Self::fresh(path, vault_id)
+    }
+
+    /// The index at `path`, where none is.
+    fn fresh(path: &Path, vault_id: &str) -> Result<Self, SearchIndexError> {
+        let made = writer(path)
+            .map_err(SearchIndexError::from)
+            .and_then(|conn| Self::initialize(conn, vault_id));
+        // Nothing came into it: an empty file would be taken for one that was
+        // here.
+        if made.is_err() && std::fs::metadata(path).is_ok_and(|file| file.len() == 0) {
+            std::fs::remove_file(path)?;
+        }
+        made
     }
 
     pub(super) fn memory(vault_id: &str) -> Result<Self, SearchIndexError> {
@@ -289,7 +356,7 @@ impl SearchIndex {
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self, SearchIndexError> {
-        Self::reader(path, Duration::from_secs(5), None::<fn() -> bool>)
+        Self::reader(path, BUSY, None::<fn() -> bool>)
     }
 
     /// [`Self::open_read_only`] for a reader with bounds: a lock is waited
@@ -309,8 +376,12 @@ impl SearchIndex {
         wait: Duration,
         expired: Option<impl FnMut() -> bool + Send + 'static>,
     ) -> Result<Self, SearchIndexError> {
-        let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(wait)?;
+        let (began, mut expired) = (Instant::now(), expired);
+        readable(path, wait, &mut || {
+            expired.as_mut().is_some_and(|over| over())
+        })?;
+        let mut conn = connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(wait.saturating_sub(began.elapsed()))?;
         conn.progress_handler(STEPS_PER_CHECK, expired)?;
         // A value is admitted by the length SQLite stores for it, which is
         // the length of the UTF-8 handed over only where the text is stored
@@ -741,20 +812,125 @@ pub(super) fn insert_chunk(
     Ok(rowid)
 }
 
-fn disposable_error(error: &rusqlite::Error) -> bool {
-    matches!(error, rusqlite::Error::InvalidQuery)
-        || matches!(error, rusqlite::Error::SqliteFailure(e, message)
-            if matches!(e.code, rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
-                || message.as_deref() == Some("no such table: meta"))
+/// Every connection to an index's file is opened here, and none has SQLite put
+/// what it sorts into a file.
+fn connect(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags)?;
+    #[cfg(test)]
+    let conn = tests::hooked(conn)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    Ok(conn)
 }
 
 fn writer(path: &Path) -> rusqlite::Result<Connection> {
-    let conn = Connection::open(path)?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    let conn = connect(path, OpenFlags::default())?;
+    // Until it is known to be read, closing it leaves the log beside it alone.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.busy_timeout(BUSY)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
 }
+
+/// The index that is there; `None` for one of another schema or vault, or that
+/// was never finished.
+fn existing(path: &Path, vault_id: &str) -> rusqlite::Result<Option<Connection>> {
+    let conn = writer(path)?;
+    let meta = conn
+        .query_row("SELECT schema, vault_id FROM meta LIMIT 1", [], |r| {
+            Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional();
+    match meta {
+        Ok(Some((SEARCH_SCHEMA, id))) if id == vault_id => Ok(Some(conn)),
+        Ok(_) => Ok(None),
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message == "no such table: meta" =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the file is refused, told by its first page and without a trace: any
+/// other connection may take in the log beside it, or make files of its own.
+/// This one takes no lock and does not see the log, so only a refusal counts;
+/// whatever it lets through is damage, if anything. And only one that lasts: it
+/// may see a page that is being written. It is looked at again within `wait`,
+/// and until `over` says that the time is up.
+fn readable(
+    path: &Path,
+    wait: Duration,
+    over: &mut dyn FnMut() -> bool,
+) -> Result<(), SearchIndexError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    let look = || {
+        let looked = connect(&untouched(path), flags)
+            .and_then(|conn| conn.query_row("PRAGMA schema_version", [], |_| Ok(())));
+        match looked.map_err(SearchIndexError::from) {
+            Err(error @ SearchIndexError::Refused(_)) => Err(error),
+            _ => Ok(()),
+        }
+    };
+    let (began, mut left) = (Instant::now(), LOOKS);
+    loop {
+        if over() {
+            return Err(SearchIndexError::Bounds);
+        }
+        left -= 1;
+        match look() {
+            Err(_) if left > 0 && began.elapsed() + BETWEEN_LOOKS <= wait => {
+                std::thread::sleep(BETWEEN_LOOKS);
+            }
+            looked => return looked,
+        }
+    }
+}
+
+/// How long another process that writes is waited for.
+const BUSY: Duration = Duration::from_secs(5);
+
+/// How often a file that is refused is looked at, and the time between.
+const LOOKS: u32 = 3;
+const BETWEEN_LOOKS: Duration = Duration::from_millis(10);
+
+/// `path` as SQLite opens a file that nobody changes: it neither locks it nor
+/// looks for a log.
+fn untouched(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    let bytes = format!("/{}", path.to_string_lossy().replace('\\', "/")).into_bytes();
+    let path = percent_encoding::percent_encode(&bytes, percent_encoding::NON_ALPHANUMERIC);
+    format!("file:{}?immutable=1", path.to_string().replace("%2F", "/")).into()
+}
+
+/// What SQLite keeps an index in: the file itself and those beside it. Never an
+/// adjacent user file or the enclosing .keeper directory.
+const SIDES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
+
+/// Asks, before anything goes, whether a connection is let in to a new file
+/// here: while keeper's data is locked none is (`keeper-keyed`, D-118), and what
+/// is there has to stay. The name asked for is never made.
+fn may_be_made(path: &Path) -> Result<(), SearchIndexError> {
+    match connect(&beside(path, "-new"), OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Err(error)
+            if error.sqlite_error_code() == Some(ErrorCode::AuthorizationForStatementDenied) =>
+        {
+            Err(error.into())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
 pub(super) fn hash_parts(parts: &[&str]) -> String {
     let mut hash = blake3::Hasher::new();
     for part in parts {
@@ -1014,9 +1190,10 @@ pub fn excerpt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        path::PathBuf,
-        sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
+    use rusqlite::hooks::{AuthContext, Authorization};
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        Arc, Mutex,
     };
 
     struct Scratch(PathBuf);
@@ -1087,6 +1264,400 @@ mod tests {
         assert_eq!(index.stats().expect("empty").notes, 0);
         add(&mut index, "new", "needle");
         assert_eq!(index.query("needle", 10).expect("usable")[0].note_id, "new");
+    }
+
+    /// The files whose connections may read nothing, while that is so.
+    static SHUT: Mutex<Vec<(PathBuf, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+    pub(super) fn hooked(mut conn: Connection) -> rusqlite::Result<Connection> {
+        let path = conn.path().map(PathBuf::from).unwrap_or_default();
+        let shut = SHUT.lock().expect("shut");
+        if let Some((_, shut)) = shut.iter().find(|(of, _)| *of == path) {
+            let shut = Arc::clone(shut);
+            conn.authorizer(Some(move |_: AuthContext<'_>| {
+                match shut.load(AtomicOrdering::SeqCst) {
+                    true => Authorization::Deny,
+                    false => Authorization::Allow,
+                }
+            }))?;
+        }
+        Ok(conn)
+    }
+
+    /// Every file of the index, by its name.
+    fn files(scratch: &Scratch) -> BTreeMap<String, String> {
+        std::fs::read_dir(&scratch.0)
+            .expect("directory")
+            .map(|file| {
+                let file = file.expect("file");
+                let bytes = std::fs::read(file.path()).expect("bytes");
+                let name = file.file_name().to_string_lossy().into_owned();
+                (name, blake3::hash(&bytes).to_hex().to_string())
+            })
+            .collect()
+    }
+
+    /// Leaves the index as a process that was killed does: what it wrote last
+    /// is in the log alone.
+    fn killed(scratch: &Scratch) {
+        let mut index = scratch.index();
+        add(&mut index, "a", "needle");
+        let sides = ["", "-wal", "-shm"].map(|suffix| beside(&scratch.path(), suffix));
+        let bytes = sides
+            .each_ref()
+            .map(|side| std::fs::read(side).expect("a file"));
+        let has = |bytes: &[u8]| bytes.windows(6).any(|part| part == b"needle");
+        assert!(!has(&bytes[0]) && has(&bytes[1]), "in the log alone");
+        drop(index);
+        for (side, bytes) in sides.iter().zip(bytes) {
+            std::fs::write(side, bytes).expect("as it was");
+        }
+    }
+
+    fn strictly(scratch: &Scratch) -> Result<SearchIndex, SearchIndexError> {
+        SearchIndex::open_as(&scratch.path(), "vault", Unreadable::Stays)
+    }
+
+    /// What SQLite takes for the journal of a write that broke off, and would
+    /// put back into the file beside it: one page of zeros.
+    fn journal() -> Vec<u8> {
+        let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        // One page, no salt, a file of five, sectors of 512 bytes, pages of 4096.
+        for number in [1_u32, 0, 5, 512, 4096] {
+            journal.extend(number.to_be_bytes());
+        }
+        journal.resize(512, 0);
+        journal.extend(1_u32.to_be_bytes());
+        journal.resize(journal.len() + 4096 + 4, 0);
+        journal
+    }
+
+    /// Whatever is there that is no index stays to the byte, with the log
+    /// beside it, and nothing is made beside it, until somebody says that it
+    /// goes. On a device that keeps its data plain it is made anew.
+    #[test]
+    fn what_cannot_be_opened_stays_where_it_is_to() {
+        let noise = blake3::Hasher::new().update(b"noise").finalize_xof();
+        let noise = |length: usize| {
+            let mut bytes = vec![0; length];
+            noise.clone().fill(&mut bytes);
+            bytes
+        };
+        let foreign = [&b"Some other format 1\0"[..], &noise(20_000)].concat();
+        let cut = [&b"SQLite format 3\0"[..], &noise(20_000)].concat();
+        for bytes in [noise(20_000), foreign, cut] {
+            for left in [0, 1, 2] {
+                let scratch = Scratch::new();
+                match left {
+                    1 => std::fs::write(beside(&scratch.path(), "-journal"), journal())
+                        .expect("a journal"),
+                    2 => killed(&scratch),
+                    _ => {}
+                }
+                std::fs::write(scratch.path(), &bytes).expect("the file");
+                let before = files(&scratch);
+                assert_eq!(before.len(), 1 + left);
+                assert!(matches!(
+                    strictly(&scratch),
+                    Err(SearchIndexError::Refused(_))
+                ));
+                assert!(matches!(
+                    SearchIndex::open_read_only(&scratch.path()),
+                    Err(SearchIndexError::Refused(_))
+                ));
+                assert_eq!(files(&scratch), before);
+                if left == 2 {
+                    let index = SearchIndex::make_anew(&scratch.path(), "vault").expect("anew");
+                    assert_eq!(index.stats().expect("stats").notes, 0);
+                    let names = ["", "-shm", "-wal"].map(|side| format!("{SEARCH_DB_FILE}{side}"));
+                    assert!(files(&scratch).into_keys().eq(names), "and nothing else");
+                } else {
+                    assert_eq!(scratch.index().stats().expect("stats").notes, 0);
+                }
+            }
+        }
+        let scratch = Scratch::new();
+        std::fs::write(scratch.path(), b"").expect("empty");
+        assert!(matches!(
+            strictly(&scratch),
+            Err(SearchIndexError::Refused(_))
+        ));
+        assert_eq!(std::fs::read(scratch.path()).expect("bytes"), b"");
+        assert_eq!(files(&scratch).len(), 1);
+    }
+
+    /// Damage past the first page is told as that, and stays too.
+    #[test]
+    fn a_damaged_index_stays_where_it_is_to() {
+        let scratch = Scratch::new();
+        let mut index = scratch.index();
+        add(&mut index, "a", &"needle ".repeat(10_000));
+        drop(index);
+        let mut bytes = std::fs::read(scratch.path()).expect("bytes");
+        bytes[4096..].fill(0xA5);
+        std::fs::write(scratch.path(), &bytes).expect("damage");
+        assert!(matches!(
+            strictly(&scratch),
+            Err(SearchIndexError::Damaged(_))
+        ));
+        assert!(std::fs::read(scratch.path()).expect("bytes") == bytes);
+        assert_eq!(scratch.index().stats().expect("stats").notes, 0);
+    }
+
+    /// The first page is an index's, and what it says of the tables is not,
+    /// with a log beside it: that is damage. Nothing is deleted.
+    #[test]
+    fn a_damaged_list_of_tables_beside_a_log_is_told_and_stays() {
+        let scratch = Scratch::new();
+        let mut index = scratch.index();
+        add(&mut index, "a", "needle");
+        drop(index);
+        let mut main = std::fs::read(scratch.path()).expect("bytes");
+        let index = scratch.index();
+        index
+            .conn
+            .execute("INSERT INTO silent(note_id) VALUES('a')", [])
+            .expect("into the log");
+        let log = std::fs::read(beside(&scratch.path(), "-wal")).expect("a log");
+        assert!(!log.is_empty());
+        drop(index);
+        main[100..4096].fill(0xA5);
+        std::fs::write(scratch.path(), &main).expect("the damage");
+        std::fs::write(beside(&scratch.path(), "-wal"), log).expect("as it was");
+        assert!(matches!(
+            strictly(&scratch),
+            Err(SearchIndexError::Damaged(_))
+        ));
+        let left = std::fs::read(scratch.path()).expect("it is here");
+        assert!(left[100..4096] == main[100..4096], "it is the one that was");
+    }
+
+    /// Where making one anew broke off after the file went, what is left beside
+    /// it is nothing to the one that is made next.
+    #[test]
+    fn a_log_whose_file_went_is_not_taken_in() {
+        for unreadable in [Unreadable::MadeAnew, Unreadable::Stays] {
+            let scratch = Scratch::new();
+            killed(&scratch);
+            std::fs::write(beside(&scratch.path(), "-journal"), journal()).expect("a journal");
+            std::fs::remove_file(scratch.path()).expect("the first step");
+            let index = SearchIndex::open_as(&scratch.path(), "vault", unreadable).expect("new");
+            assert_eq!(index.stats().expect("stats").notes, 0);
+            let check = index
+                .conn
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0));
+            assert_eq!(check, Ok("ok".to_owned()));
+            for side in ["", "-wal"] {
+                let bytes = std::fs::read(beside(&scratch.path(), side)).expect("a file");
+                assert!(!bytes.windows(6).any(|part| part == b"needle"));
+            }
+        }
+    }
+
+    /// One that another has for itself is busy, and neither damaged nor refused.
+    #[test]
+    fn an_index_another_has_for_itself_is_busy() {
+        let scratch = Scratch::new();
+        drop(scratch.index());
+        let other = Connection::open(scratch.path()).expect("the file");
+        other
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; DELETE FROM silent;")
+            .expect("held");
+        let asked = SearchIndex::open_bounded(&scratch.path(), Duration::ZERO, || false)
+            .and_then(|index| index.query("needle", 10));
+        assert!(matches!(asked, Err(SearchIndexError::Busy(_))), "{asked:?}");
+        drop(other);
+        SearchIndex::open_read_only(&scratch.path()).expect("free again");
+    }
+
+    /// The looks before the opening count in the reader's time.
+    #[test]
+    fn a_file_that_is_refused_is_looked_at_no_longer_than_the_reader_has() {
+        let scratch = Scratch::new();
+        std::fs::write(scratch.path(), [7; 9_000]).expect("no index");
+        let asked = |wait, most: u32| {
+            let asks = Arc::new(AtomicU64::new(0));
+            let counted = Arc::clone(&asks);
+            let over = move || counted.fetch_add(1, AtomicOrdering::SeqCst) + 1 >= u64::from(most);
+            let refused = SearchIndex::open_bounded(&scratch.path(), wait, over).err();
+            (refused, asks.load(AtomicOrdering::SeqCst))
+        };
+        let (long, never) = (Duration::from_secs(5), 1_000);
+        assert!(matches!(
+            asked(long, never),
+            (Some(SearchIndexError::Refused(_)), 3)
+        ));
+        assert!(matches!(
+            asked(Duration::ZERO, never),
+            (Some(SearchIndexError::Refused(_)), 1)
+        ));
+        assert!(matches!(
+            asked(long, 2),
+            (Some(SearchIndexError::Bounds), 2)
+        ));
+    }
+
+    /// The look before the opening does not see the log; the opening does.
+    #[test]
+    fn what_is_in_the_log_alone_is_found() {
+        let scratch = Scratch::new();
+        killed(&scratch);
+        std::fs::remove_file(beside(&scratch.path(), "-shm")).expect("as after a restart");
+        let index = strictly(&scratch).expect("index");
+        assert_eq!(index.query("needle", 10).expect("words").len(), 1);
+    }
+
+    /// Of another schema or vault is no failure: it is made anew all the same.
+    #[test]
+    fn an_index_of_another_vault_is_made_anew_all_the_same() {
+        let scratch = Scratch::new();
+        killed(&scratch);
+        let index = SearchIndex::open_as(&scratch.path(), "other", Unreadable::Stays);
+        assert_eq!(index.expect("index").stats().expect("stats").notes, 0);
+    }
+
+    /// A connection that is not let in says nothing of the file, whoever holds
+    /// it; and one that cannot be made leaves no empty file behind.
+    #[test]
+    fn one_that_may_not_be_read_is_never_made_anew() {
+        for unreadable in [Unreadable::MadeAnew, Unreadable::Stays] {
+            let scratch = Scratch::new();
+            killed(&scratch);
+            let before = files(&scratch);
+            let path = scratch.0.canonicalize().expect("directory");
+            let shut = Arc::new(AtomicBool::new(true));
+            let hook = (path.join(SEARCH_DB_FILE), Arc::clone(&shut));
+            SHUT.lock().expect("shut").push(hook);
+            let open = || SearchIndex::open_as(&scratch.path(), "vault", unreadable);
+            assert!(matches!(open(), Err(SearchIndexError::Refused(_))));
+            assert_eq!(files(&scratch), before);
+            shut.store(false, AtomicOrdering::SeqCst);
+            let index = open().expect("let in");
+            assert_eq!(index.query("needle", 10).expect("words").len(), 1);
+            drop(index);
+            shut.store(true, AtomicOrdering::SeqCst);
+            let anew = SearchIndex::make_anew(&scratch.path(), "vault");
+            assert!(matches!(anew, Err(SearchIndexError::Refused(_))));
+            assert!(files(&scratch).is_empty());
+            shut.store(false, AtomicOrdering::SeqCst);
+            open().expect("a new one");
+        }
+    }
+
+    /// The files SQLite makes for itself while `work` goes on, as this process
+    /// has them open: they have no name in any directory. On Linux alone, where
+    /// a process can see its own.
+    #[cfg(target_os = "linux")]
+    fn files_of_its_own(work: impl FnOnce()) -> HashSet<PathBuf> {
+        let done = Arc::new(AtomicBool::new(false));
+        let watching = Arc::clone(&done);
+        let watch = std::thread::spawn(move || {
+            let (mut looks, mut seen) = (0, HashSet::new());
+            while !watching.load(AtomicOrdering::SeqCst) {
+                let open = std::fs::read_dir("/proc/self/fd").expect("the open files");
+                let files = open.flatten().filter_map(|fd| fd.path().read_link().ok());
+                seen.extend(files.filter(|file| {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    // `#` and a number where the system makes one without a name.
+                    name.starts_with("etilqs_")
+                        || name.starts_with('#') && name.ends_with(" (deleted)")
+                }));
+                looks += 1;
+                std::thread::yield_now();
+            }
+            (looks, seen)
+        });
+        work();
+        done.store(true, AtomicOrdering::SeqCst);
+        let (looks, seen) = watch.join().expect("the watch");
+        assert!(looks > 100, "{looks}");
+        seen
+    }
+
+    /// No connection has SQLite put anything into a file of its own, though it
+    /// would sort more than it keeps in memory otherwise. Elsewhere than on Linux
+    /// `every_connection_keeps_what_it_sorts_in_memory` is all there is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_is_put_into_other_files() {
+        let scratch = Scratch::new();
+        let mut index = scratch.index();
+        let seen = files_of_its_own(|| add(&mut index, "a", &"# One\nneedle\n".repeat(500)));
+        assert_eq!(seen, HashSet::new());
+        index
+            .conn
+            .execute_batch(
+                "CREATE TEMP TABLE n AS WITH RECURSIVE n (n) AS
+                   (SELECT 1000 UNION ALL SELECT n + 1 FROM n WHERE n < 60000) SELECT n FROM n;
+                 INSERT INTO notes SELECT printf('%0200d', n), 'p', 't', 'h', 's' FROM n;
+                 INSERT INTO chunks SELECT n, printf('%0200d', n), 1, '', 0, 6, 'needle', 'x' FROM n;
+                 INSERT INTO chunks_fts (rowid, title, text) SELECT n, '', 'needle' FROM n;",
+            )
+            .expect("many notes");
+        let reader = SearchIndex::open_read_only(&scratch.path()).expect("reader");
+        for index in [&index, &reader] {
+            let ask = || {
+                let hits = index.query("needle", LEXICAL_POOL).expect("words");
+                assert_eq!(hits.len(), LEXICAL_POOL);
+            };
+            assert_eq!(files_of_its_own(ask), HashSet::new());
+        }
+        // The watch itself: it sees one where there is one.
+        let file = "PRAGMA temp_store = FILE; VACUUM";
+        let seen = files_of_its_own(|| index.conn.execute_batch(file).expect("written anew"));
+        assert_ne!(seen, HashSet::new());
+    }
+
+    /// Every connection to a file is opened in one place, whose temporary tables
+    /// are in memory; and whatever a connection is for, they are there still.
+    #[test]
+    fn every_connection_keeps_what_it_sorts_in_memory() {
+        let of = |index: Result<SearchIndex, SearchIndexError>| {
+            let conn = index.expect("index").conn;
+            let of = conn.query_row("PRAGMA temp_store", [], |row| row.get::<_, i64>(0));
+            assert_eq!(of, Ok(2));
+        };
+        let scratch = Scratch::new();
+        let path = scratch.path();
+        of(SearchIndex::open(&path, "vault"));
+        of(strictly(&scratch));
+        of(SearchIndex::make_anew(&path, "vault"));
+        of(SearchIndex::open_read_only(&path));
+        of(SearchIndex::open_bounded(&path, Duration::ZERO, || false));
+        of(SearchIndex::memory("vault"));
+        let ours = ours();
+        assert_eq!(ours.matches("Connection::open").count(), 2);
+        assert_eq!(ours.matches("Connection::open_in_memory").count(), 1);
+    }
+
+    /// This file without its tests.
+    fn ours() -> &'static str {
+        let (ours, _) = include_str!("search_index.rs")
+            .split_once("\n#[cfg(test)]\nmod tests {")
+            .expect("the tests");
+        ours
+    }
+
+    /// The one pragma whose answer is read is told in words by every build of
+    /// SQLite. One that tells a number may not be: it is read as either then.
+    #[test]
+    fn no_pragma_that_tells_a_number_is_read_as_one() {
+        let read = ours()
+            .split("\n}")
+            .flat_map(|item| item.split(';'))
+            .filter(|statement| {
+                ["PRAGMA ", "pragma_query", ".pragma("]
+                    .iter()
+                    .any(|by| statement.contains(by))
+                    && [".get(", ".get::<", ".get_ref("]
+                        .iter()
+                        .any(|by| statement.contains(by))
+            });
+        let read: Vec<_> = read.collect();
+        assert!(
+            matches!(read[..], [one] if one.contains("let encoding: String")),
+            "{read:?}"
+        );
     }
 
     #[test]

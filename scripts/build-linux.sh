@@ -10,6 +10,7 @@
 #     keeper-<version>/bin/keeperd         keeper's background service (no window)
 #     keeper-<version>/bin/keeper-web-host the browser's native-messaging host
 #     keeper-<version>/lib/systemd/user/keeperd.service   its systemd user unit
+#     keeper-<version>/lib/systemd/user/keeper-key.service   the unit of the keeper of the key
 #     keeper-<version>/share/applications/dev.tgorka.keeper.desktop
 #     keeper-<version>/share/applications/dev.tgorka.keeper.companion.desktop
 #     keeper-<version>/share/icons/hicolor/{32x32,128x128,256x256}/apps/dev.tgorka.keeper.png
@@ -94,6 +95,8 @@ install -Dm755 "$WEB_HOST" "$ROOT/bin/keeper-web-host"
 # The unit names /usr/bin/keeperd; the Nix package and keeper's Settings switch
 # point it at their own keeperd (docs/linux.md § keeper's background service).
 install -Dm644 deploy/linux/keeperd.service "$ROOT/lib/systemd/user/keeperd.service"
+# The keeper of the key, the same program in a unit of its own. Nothing starts it yet.
+install -Dm644 deploy/linux/keeper-key.service "$ROOT/lib/systemd/user/keeper-key.service"
 install -Dm644 deploy/linux/dev.tgorka.keeper.desktop "$ROOT/share/applications/dev.tgorka.keeper.desktop"
 install -Dm644 deploy/linux/dev.tgorka.keeper.companion.desktop "$ROOT/share/applications/dev.tgorka.keeper.companion.desktop"
 ICONS="src-tauri/crates/keeper/icons"

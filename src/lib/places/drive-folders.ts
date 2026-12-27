@@ -14,6 +14,7 @@ import { filesReadonlyListAll } from "@/lib/files-list-all";
 import { filesReadonlyRoots, filesRoles, type ReadOnlyRootVm } from "@/lib/ipc/client";
 import type { WriteVerdict } from "@/lib/ipc/gen/WriteVerdict";
 import { nodeLink } from "@/lib/links/keeper-link";
+import { afterQuiet } from "@/lib/quiet";
 import type { DriveHere } from "./drive-name";
 
 /** One feature's folder in one drive. */
@@ -181,10 +182,14 @@ export function useDriveFolders(
     const watches: CoreWatch[] = [];
     let live = true;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let held = () => {};
     const onEvent = () => {
       timer ??= setTimeout(() => {
-        timer = null;
-        ask((n) => n + 1);
+        // While it is quiet it is only known that something changed: one read, after it.
+        held = afterQuiet(() => {
+          timer = null;
+          ask((n) => n + 1);
+        });
       }, CHANGED_WAIT_MS);
     };
     // Without a watch the folders stand as they were read; the map itself says a drive is not here.
@@ -200,6 +205,7 @@ export function useDriveFolders(
     return () => {
       live = false;
       if (timer !== null) clearTimeout(timer);
+      held();
       for (const watch of watches) watch.stop();
     };
   }, [domains]);

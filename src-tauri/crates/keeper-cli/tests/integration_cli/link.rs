@@ -57,7 +57,7 @@ fn seeded_state(name: &str) -> PathBuf {
 /// One `keeper-cli --json link resolve <link>` over `state`, `DB` opened:
 /// its answer and exit code.
 fn resolve(state: &Path, link: &str) -> (Value, Option<i32>) {
-    let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+    let out = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
         .args(["--json", "link", "resolve", link, "--state"])
         .arg(state)
         .args([

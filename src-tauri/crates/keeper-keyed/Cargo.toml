@@ -1,0 +1,32 @@
+[package]
+name = "keeper-keyed"
+description = "The one place that gives SQLite its keys: SQLCipher, one process-wide hook over every database below the data directory, and the three states a program tells it once (D-118)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# When two names are one entry on a disk that tells no case apart.
+keeper-paths = { path = "../keeper-paths" }
+thiserror = { workspace = true }
+zeroize = "1.8"
+
+# The one place SQLCipher is asked for. A program that links this crate has it
+# for all its databases, plain ones too; keeper-hq and the notification
+# extension, which do not, keep plain SQLite. Apple's own library does the
+# cryptography on Apple's systems, a vendored OpenSSL everywhere else.
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher"] }
+
+[dev-dependencies]
+# `tests/vault.rs` alone: the files and the key of the real vault. No program links
+# it through this crate.
+keeper-vault = { path = "../keeper-vault" }
+tempfile = { workspace = true }

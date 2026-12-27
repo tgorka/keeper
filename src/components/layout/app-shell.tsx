@@ -1,15 +1,12 @@
-import { lazy, type MouseEvent, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, type MouseEvent, Suspense, useCallback, useEffect, useState } from "react";
 import { AgentShowBanner } from "@/components/layout/agent-show-banner";
-import { ChatListPane } from "@/components/layout/chat-list-pane";
-import { ConversationPane } from "@/components/layout/conversation-pane";
-import { DetailPanel } from "@/components/layout/detail-panel";
+import { ChatsRoom } from "@/components/layout/chats-room";
 import { PanelStrip } from "@/components/layout/panel-strip";
 import { PhoneShell } from "@/components/layout/phone-shell";
 import { HiddenRecordingBanner } from "@/components/layout/recording-pane";
 import { SIDEBAR_WIDTH_CLASS, SidebarPane } from "@/components/layout/sidebar-pane";
 import { VerifyBanner } from "@/components/layout/verify-banner";
 import { readCookies } from "@/components/ui/cookie-writer";
-import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SystemHints, TooltipProvider } from "@/components/ui/tooltip";
 import { useAccountStatuses } from "@/hooks/use-account-statuses";
 import { useAgentNeed } from "@/hooks/use-agent-need";
@@ -38,20 +35,21 @@ import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
 import { LazyCompanionView } from "@/lib/contributions/companion-view";
+import { Ground } from "@/lib/contributions/ground";
 import { UnboundView, VIEW_PANEL_EMPTY_SENTENCES, VIEWS } from "@/lib/contributions/views";
+import { isRoomView } from "@/lib/room/rooms";
 import { isReducedCapabilityPlatform, useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { hydrateColumnFold } from "@/lib/stores/column-fold";
 import { useCommandPaletteStore } from "@/lib/stores/command-palette";
 import { COMPANION_VIEW, useOpensHere } from "@/lib/stores/companion-inside";
-import { useDetailStore } from "@/lib/stores/detail-ui";
 import { useExportStore } from "@/lib/stores/export";
 import { hydrateFilesTree } from "@/lib/stores/files-tree";
 import { useHiddenViews } from "@/lib/stores/home";
 import { useKeyBackupModalOpen } from "@/lib/stores/key-backup";
 import { useNewChatStore } from "@/lib/stores/new-chat";
 import { hydratePanels, usePanelsStore } from "@/lib/stores/panels";
-import { usePrimaryView } from "@/lib/stores/primary-view";
+import { RIVER_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import { useHasApprovals } from "@/lib/stores/proposed-drafts";
 import { useSearchStore } from "@/lib/stores/search";
 import { presentViews, useShellRegistry } from "@/lib/stores/shell-registry";
@@ -119,7 +117,7 @@ export function AppShell() {
   // `narrow` is the VIEWPORT's answer, not the user's. Kept under its own name
   // because the two are combined a few lines down and reading one as the other
   // is how a user's fold would silently win over "there is no room".
-  const { phone, sidebarCollapsed: narrow, detailFloating } = useShellLayout();
+  const { phone, sidebarCollapsed: narrow } = useShellLayout();
   // Stream every account's connectivity into the per-account status store: the
   // switcher glyphs, the shell offline pill, and the "Queued" send caption are
   // all pure projections of that single map.
@@ -272,9 +270,15 @@ export function AppShell() {
   const capabilityState = useCapabilitiesStore((s) => s);
   const shellRegistry = useShellRegistry((s) => s.registry);
   const hidden = useHiddenViews();
-  const view = presentViews(shellRegistry, capabilityState, hidden).find(
-    (entry) => entry.id === primaryView && entry.component !== null,
-  );
+  const present = presentViews(shellRegistry, capabilityState, hidden);
+  const activeView = present.find((entry) => entry.id === primaryView);
+  const view = activeView?.component !== null ? activeView : undefined;
+  // The River is the ground of the views in `ROOMS` where this device has it (D-123): they stand over it, in the same place of the
+  // page, so that it is one mount through all of them.
+  const riverHere = present.some((entry) => entry.id === RIVER_VIEW);
+  const inGround =
+    activeView !== undefined &&
+    (activeView.id === RIVER_VIEW || (riverHere && isRoomView(activeView.id)));
   // The River view and its file workspace have no PhoneShell surface, so narrowing a desktop
   // window below 768px keeps River mounted (allowing FileWorkspace's narrow switcher, C1-REQ-19)
   // rather than dropping the person into PhoneShell's Inbox. Reduced-capability mobile builds
@@ -296,14 +300,6 @@ export function AppShell() {
   // measured. A target of any kind counts: a file left open in the Files
   // surface is still a document somebody asked to keep.
   const anyPanelHolds = usePanelsStore((s) => s.panels.some((panel) => panel.target !== null));
-  // Detail-open lives in the lifted `detailStore` (Story 13.1) so the desktop
-  // frame and the phone stack project one shared signal; the toggle-focus-return
-  // on close stays here, wrapping the store's `closeDetail`.
-  const detailOpen = useDetailStore((s) => s.open);
-  const openDetail = useDetailStore((s) => s.openDetail);
-  const storeCloseDetail = useDetailStore((s) => s.closeDetail);
-  const toggleDetail = useDetailStore((s) => s.toggleDetail);
-  const toggleRef = useRef<HTMLButtonElement>(null);
   // The ⌘? cheat sheet is the registry's reference on every desktop (Story 9.3):
   // beside the native menu bar on a Mac, in place of one on Linux, which has none.
   // The phone tier has neither, so there the overlay is unmounted. The
@@ -335,23 +331,6 @@ export function AppShell() {
   // its own drag region; under a real title bar the same band would be empty space
   // under chrome the OS already draws, so it is absent there (AD-34-2).
   const overlayTitleBar = useCapabilitiesStore((s) => s.capabilities.overlayTitleBar);
-
-  const closeDetail = useCallback(() => {
-    storeCloseDetail();
-    // Return focus to the toggle control on close.
-    toggleRef.current?.focus();
-  }, [storeCloseDetail]);
-
-  const handleSheetOpenChange = useCallback(
-    (open: boolean) => {
-      if (open) {
-        openDetail();
-      } else {
-        closeDetail();
-      }
-    },
-    [openDetail, closeDetail],
-  );
 
   // The band starts the window drag itself rather than relying only on Tauri's
   // `data-tauri-drag-region` shim, which invokes the same `start_dragging` command
@@ -479,16 +458,30 @@ export function AppShell() {
               </SystemHints.Provider>
               {companionHere ? (
                 <LazyCompanionView />
+              ) : inGround ? (
+                <Ground
+                  view={
+                    isRoomView(activeView.id)
+                      ? { id: activeView.id, title: activeView.title }
+                      : null
+                  }
+                  pane={
+                    activeView.id === RIVER_VIEW ? null : activeView.component === null ? (
+                      <ChatsRoom />
+                    ) : (
+                      <>
+                        {viewPane(activeView.component)}
+                        {(activeView.documentArea === "beside" ||
+                          (activeView.documentArea === "beside-while-holding" &&
+                            anyPanelHolds)) && (
+                          <PanelStrip emptySentence={VIEW_PANEL_EMPTY_SENTENCES[activeView.id]} />
+                        )}
+                      </>
+                    )
+                  }
+                />
               ) : view === undefined ? (
-                <>
-                  <ChatListPane />
-                  <ConversationPane
-                    detailOpen={detailOpen}
-                    onToggleDetail={toggleDetail}
-                    toggleRef={toggleRef}
-                  />
-                  {detailOpen && !detailFloating && <DetailPanel />}
-                </>
+                <ChatsRoom />
               ) : (
                 // Always `[view, strip?]`, siblings in one fragment: React
                 // keeps the one `PanelStrip` at the same position, so a note
@@ -547,17 +540,6 @@ export function AppShell() {
         <Suspense fallback={null}>
           <LazyCheatSheetOverlay />
         </Suspense>
-      )}
-
-      {detailFloating && !phone && (
-        <Sheet open={detailOpen} onOpenChange={handleSheetOpenChange}>
-          <SheetContent side="right" className="w-[320px] p-0 sm:max-w-[320px]">
-            <SheetHeader className="sr-only">
-              <SheetTitle>Details</SheetTitle>
-            </SheetHeader>
-            <DetailPanel floating key={editors} />
-          </SheetContent>
-        </Sheet>
       )}
     </TooltipProvider>
   );

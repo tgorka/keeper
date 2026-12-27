@@ -136,15 +136,19 @@ pub(crate) fn open_recording_sync(
 /// counted its own array would say "200 sessions" to somebody with nine
 /// thousand.
 #[tauri::command]
-pub fn search_recordings(
+pub async fn search_recordings(
     state: State<'_, AppState>,
     filter: RecordingFilterVm,
 ) -> Result<RecordingSearchVm, IpcError> {
-    let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
-    let roots = followed_recordings_roots(&data_dir, &state.platform);
-    let mut found = search_recordings_in(&data_dir, &roots, filter)?;
-    crate::transcribe_arrivals::mark(&data_dir, &roots, &mut found.rows);
-    Ok(found)
+    let platform = Arc::clone(&state.platform);
+    off_async_runtime(move || -> Result<RecordingSearchVm, IpcError> {
+        let data_dir = platform.data_dir().map_err(to_ipc_error)?;
+        let roots = followed_recordings_roots(&data_dir, &platform);
+        let mut found = search_recordings_in(&data_dir, &roots, filter)?;
+        crate::transcribe_arrivals::mark(&data_dir, &roots, &mut found.rows);
+        Ok(found)
+    })
+    .await?
 }
 
 /// Every recordings root keeper follows right now, the effective destination's first:

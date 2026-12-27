@@ -383,6 +383,7 @@ async function read(
   domain: DomainVm,
   node: GraphRiverNodeVm,
   onPhase: (phase: LoadingPhase) => void,
+  onEntryId?: (entryId: string) => void,
 ): Promise<Shown> {
   onPhase("resolving");
   const answer = await client.call("graph.view_node", {
@@ -391,6 +392,7 @@ async function read(
   });
   const entryId = answer.locator?.entry_id ?? null;
   if (entryId === null || entryId === "") return { kind: "no-file" };
+  onEntryId?.(entryId);
 
   const locatorFormat = answer.locator?.format ?? null;
   // When the drive's locator format itself names a format keeper cannot draw from cache (e.g.
@@ -938,9 +940,21 @@ export function LeafViewer({
     setSaveError(null);
     setDiskConflict(null);
     setPendingNav(null);
-    read(client, { server: domain.server, domain: domain.domain }, nodeRef.current, (phase) => {
-      if (live) setShown({ kind: "loading", phase });
-    }).then(
+    read(
+      client,
+      { server: domain.server, domain: domain.domain },
+      nodeRef.current,
+      (phase) => {
+        if (live) setShown({ kind: "loading", phase });
+      },
+      (resolvedEntryId) => {
+        if (live && !standalone) {
+          leafDraftsStore
+            .getState()
+            .setOpenLeafEntryId(domain.domain, nodeRef.current.id, resolvedEntryId);
+        }
+      },
+    ).then(
       (next) => {
         if (!live) return;
         setShown(
@@ -1074,6 +1088,9 @@ export function LeafViewer({
 
       if (entryId !== current.entryId) {
         heldRef.current?.moved(entryId, nodeId());
+        if (!standalone) {
+          leafDraftsStore.getState().setOpenLeafEntryId(domain.domain, nodeRef.current.id, entryId);
+        }
         setShown((prev) => (prev.kind === "text" ? { ...prev, entryId } : prev));
       }
 
@@ -1101,7 +1118,7 @@ export function LeafViewer({
     } finally {
       refreshingRef.current = false;
     }
-  }, [client, domain.domain, domain.server, nodeId]);
+  }, [client, domain.domain, domain.server, nodeId, standalone]);
 
   useEffect(() => {
     let live = true;
@@ -1564,6 +1581,16 @@ export function LeafViewer({
         if (loadGenRef.current !== gen) return false;
         if (res.recreated && res.entryId !== shown.entryId) {
           if (res.nodeId) recreatedRef.current = { of: nodeRef.current.id, id: res.nodeId };
+          if (!standalone) {
+            leafDraftsStore
+              .getState()
+              .setOpenLeafEntryId(
+                domain.domain,
+                nodeRef.current.id,
+                res.entryId,
+                res.nodeId ?? undefined,
+              );
+          }
           setShown((prev) => (prev.kind === "text" ? { ...prev, entryId: res.entryId } : prev));
         }
         if (res.conflictCopy) {
@@ -1597,7 +1624,7 @@ export function LeafViewer({
         setSaving(false);
       }
     },
-    [client, domain, shown, savable, savedText, edited, saved, nodeId],
+    [client, domain, shown, savable, savedText, edited, saved, nodeId, standalone],
   );
 
   const runNav = useCallback(
