@@ -132,6 +132,7 @@ pub const COMMANDS: &[&str] = &[
     "account_settings_bound_device",
     "account_settings_preview",
     "account_settings_preview_opt_in",
+    "account_settings_preview_forget",
     "files_readonly_get",
     "files_rename",
     "files_delete_plan",
@@ -571,14 +572,25 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
         }
         "hq_server_forget" => {
             read_args::<NoArgs>(args)?;
-            match host.hq() {
+            let forgotten = match host.hq() {
                 Ok(hq) => hq
                     .forget()
                     .await
                     .map_err(|error| hq_refusal(&error))
                     .and_then(output),
                 Err(error) => Err(error),
+            };
+            if forgotten.is_ok() {
+                let _guard = host.opt_in_gate.lock().await;
+                if let Err(error) = host.store.clear_account_settings_preview_state() {
+                    tracing::warn!(
+                        target: "keeper::daemon",
+                        %error,
+                        "settings preview: could not clear preview state on hq_server_forget"
+                    );
+                }
             }
+            forgotten
         }
         "hq_pair_start" => {
             read_args::<NoArgs>(args)?;
@@ -1315,6 +1327,21 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
                 settings_preview::set_opt_in(&hq, &store, &data_dir, ask, now)
                     .map_err(|detail| refusal("settings_preview_opt_in", detail, false))
+            })
+            .await
+        }
+        "account_settings_preview_forget" => {
+            read_args::<NoArgs>(args)?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
+            let gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
+            blocking_with(host, move |hq| {
+                let _held = gate;
+                if !crate::state::may_work_now(&data_dir) {
+                    return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                settings_preview::forget_preview_state(&hq, &store, &data_dir)
+                    .map_err(|detail| refusal("settings_preview_forget", detail, false))
             })
             .await
         }

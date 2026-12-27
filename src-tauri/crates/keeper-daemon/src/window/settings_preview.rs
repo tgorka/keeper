@@ -240,8 +240,15 @@ pub fn bound_device_id(
             return Ok(live);
         }
     }
-    if store.account_settings_preview_opted_in() {
-        Ok(store.account_settings_bound_device_id())
+    let opted_in = store
+        .try_account_settings_preview_opt_in_raw()
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        == Some("1");
+    if opted_in {
+        store
+            .try_account_settings_bound_device_id()
+            .map_err(|error| error.to_string())
     } else {
         Ok(None)
     }
@@ -263,7 +270,12 @@ pub fn try_opt_in_bind(
     if !may_work_now(data_dir) {
         return Err(locked_sentence().to_owned());
     }
-    if !store.account_settings_preview_opted_in() {
+    let opted_in = store
+        .try_account_settings_preview_opt_in_raw()
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        == Some("1");
+    if !opted_in {
         return Ok(OptInBindStatus::NotOptedIn);
     }
     let Some(domain) = personal_domain(hq) else {
@@ -290,7 +302,9 @@ pub fn try_opt_in_bind(
         return Ok(OptInBindStatus::WaitingForGrant { domain });
     }
     let install_id = identity::device_id(data_dir).map_err(|error| error.to_string())?;
-    let machine = store.account_settings_preview_machine();
+    let machine = store
+        .try_account_settings_preview_machine()
+        .map_err(|error| error.to_string())?;
     let host_name = crate::daemon_hq::device_hosts(data_dir).name;
     let name = if host_name.trim().is_empty() {
         "keeper".to_owned()
@@ -362,22 +376,43 @@ pub fn set_opt_in(
         .map_err(|error| error.to_string())?;
     if !ask.enabled {
         unsubscribe_settings_owner(hq)?;
+        let bound_device_id = store
+            .try_account_settings_bound_device_id()
+            .map_err(|error| error.to_string())?;
         return Ok(OptInAnswer {
             opted_in: false,
-            bound_device_id: store.account_settings_bound_device_id(),
+            bound_device_id,
             status: OptInBindStatus::NotOptedIn,
         });
     }
     let status = try_opt_in_bind(hq, store, data_dir, now_ms, true)?;
     let bound_device_id = match &status {
         OptInBindStatus::Bound { device_id, .. } => Some(device_id.clone()),
-        _ => store.account_settings_bound_device_id(),
+        _ => store
+            .try_account_settings_bound_device_id()
+            .map_err(|error| error.to_string())?,
     };
     Ok(OptInAnswer {
         opted_in: true,
         bound_device_id,
         status,
     })
+}
+
+/// Clears per-account Story S2 preview state (`opt_in`, `machine`, and
+/// `bound_device_id`) in `wire/state.db` and releases `settings_owner` when an
+/// account is forgotten or replaced so the next person starts unopted with no
+/// stale binding or subject-derived fingerprint.
+///
+/// Callers must hold `WindowHost::opt_in_gate`.
+pub fn forget_preview_state(hq: &Hq, store: &StateStore, data_dir: &Path) -> Result<(), String> {
+    if !may_work_now(data_dir) {
+        return Err(locked_sentence().to_owned());
+    }
+    store
+        .clear_account_settings_preview_state()
+        .map_err(|error| error.to_string())?;
+    unsubscribe_settings_owner(hq)
 }
 
 /// Handles `window.call("account_settings_preview")`: reads strictly from
@@ -394,8 +429,14 @@ pub fn preview_live(
         return Err(locked_sentence().to_owned());
     }
 
-    let opted_in = store.account_settings_preview_opted_in();
-    let cached_bound_id = store.account_settings_bound_device_id();
+    let opted_in = store
+        .try_account_settings_preview_opt_in_raw()
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        == Some("1");
+    let cached_bound_id = store
+        .try_account_settings_bound_device_id()
+        .map_err(|error| error.to_string())?;
 
     let daemon_agents_migrated = store.migrated_agents().map_err(|error| error.to_string())?
         || store.daemon_mode() == DaemonMode::Daemon;
@@ -575,12 +616,27 @@ pub async fn follow_opt_in(
         }
 
         let guard = Arc::clone(&opt_in_gate).lock_owned().await;
-        if !may_work_now(&data_dir) {
+        let opt_in_decision = if !may_work_now(&data_dir) {
+            None
+        } else {
+            match store.try_account_settings_preview_opt_in_raw() {
+                Ok(raw) => Some(raw.as_deref() == Some("1")),
+                Err(error) => {
+                    tracing::warn!(
+                        target: "keeper::daemon",
+                        %error,
+                        "settings preview: wire/state.db read failed in follower; staying idle"
+                    );
+                    None
+                }
+            }
+        };
+        if opt_in_decision.is_none() {
             nudged = None;
             bound_ok = None;
             unsubscribed_when_off = None;
             drop(guard);
-        } else if !store.account_settings_preview_opted_in() {
+        } else if opt_in_decision == Some(false) {
             nudged = None;
             bound_ok = None;
             // Ensure any personal domain that opened after opt-out (or whose

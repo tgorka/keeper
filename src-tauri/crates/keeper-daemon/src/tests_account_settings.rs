@@ -1428,3 +1428,152 @@ async fn s2_preview_live_never_creates_device_id_and_refuses_symlinked_identity(
 
     hq.shutdown().await;
 }
+
+/// Finding #4 regression for `wire/state.db`: reading a checkpointed WAL
+/// `wire/state.db` in a writable directory creates ZERO `-wal` or `-shm`
+/// sidecars and leaves bytes and mtime untouched.
+#[test]
+fn s2_state_read_setting_readonly_creates_zero_wal_sidecars() {
+    let dir = private_dir();
+    {
+        let lock = DataLock::acquire(dir.path(), "seed state.db").expect("lock");
+        let store = StateStore::open(&lock).expect("open state.db");
+        store
+            .set_account_settings_preview_opt_in(false, None)
+            .expect("write opt-out");
+    }
+    let wire_dir = dir.path().join("wire");
+    let list_dir = |p: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(p)
+            .expect("read_dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let entries_before = list_dir(&wire_dir);
+    assert!(
+        entries_before
+            .iter()
+            .all(|name| !name.ends_with("-wal") && !name.ends_with("-shm")),
+        "expected cleanly checkpointed wire/state.db without sidecars, got {entries_before:?}"
+    );
+    let db_path = dir.path().join(crate::state::STATE_DB);
+    let bytes_before = std::fs::read(&db_path).expect("bytes before");
+
+    let val = crate::state::read_setting_readonly(
+        dir.path(),
+        crate::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
+    )
+    .expect("readonly read");
+    assert_eq!(val.as_deref(), Some("0"));
+    assert_eq!(
+        list_dir(&wire_dir),
+        entries_before,
+        "state::read_setting_readonly must create ZERO -wal/-shm sidecars"
+    );
+    assert_eq!(
+        std::fs::read(&db_path).expect("bytes after"),
+        bytes_before,
+        "wire/state.db bytes must remain untouched"
+    );
+}
+
+/// Finding #6 regression: forgetting preview state clears opt-in, machine
+/// fingerprint, and bound device ID in `wire/state.db` and releases the
+/// `settings_owner` subscription.
+#[tokio::test]
+async fn s2_forget_preview_state_clears_authoritative_opt_in_binding_and_fingerprint() {
+    let hub = Hub::checking_settings();
+    let dir = private_dir();
+    let (opener, opened) = FaithfulHubOpener::new(hub, "dev1");
+    let hq = holding_opened(
+        (TEST_SERVER, "keeper-test"),
+        dir.path(),
+        DOMAIN,
+        |_| (),
+        Discovers::opening(ACTOR, "dev1", DOMAIN),
+        Arc::new(opener),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while hq.domain_link(DOMAIN).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Hq did not link personal domain {DOMAIN}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lock = DataLock::acquire(dir.path(), "forget preview test").expect("lock");
+    let store = StateStore::open(&lock).expect("state store");
+    let fp = "c".repeat(64);
+    crate::window::settings_preview::set_opt_in(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: Some(fp),
+        },
+        100,
+    )
+    .expect("opt-in");
+    for rep in opened
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        rep.sync_now();
+    }
+    let bound =
+        crate::window::settings_preview::try_opt_in_bind(&hq, &store, dir.path(), 101, true)
+            .expect("bind");
+    assert!(matches!(
+        bound,
+        keeper_settings::live_preview::OptInBindStatus::Bound { .. }
+    ));
+    assert!(store.account_settings_preview_opted_in());
+    assert!(store
+        .try_account_settings_preview_machine()
+        .expect("read machine")
+        .is_some());
+    assert!(store
+        .try_account_settings_bound_device_id()
+        .expect("read bound")
+        .is_some());
+
+    crate::window::settings_preview::forget_preview_state(&hq, &store, dir.path())
+        .expect("forget clears state");
+    assert_eq!(
+        store
+            .try_account_settings_preview_opt_in_raw()
+            .expect("read opt_in after forget")
+            .as_deref(),
+        Some("unset")
+    );
+    assert_eq!(
+        store
+            .try_account_settings_preview_machine()
+            .expect("read machine after forget"),
+        None
+    );
+    assert_eq!(
+        store
+            .try_account_settings_bound_device_id()
+            .expect("read bound after forget"),
+        None
+    );
+    assert!(!store.account_settings_preview_opted_in());
+    let link = hq.domain_link(DOMAIN).expect("link");
+    assert!(
+        link.source
+            .replica
+            .granted(keeper_settings::records::VALUES, "settings_owner")
+            .expect("granted")
+            .is_empty(),
+        "forget_preview_state must release settings_owner subscription"
+    );
+
+    hq.shutdown().await;
+}

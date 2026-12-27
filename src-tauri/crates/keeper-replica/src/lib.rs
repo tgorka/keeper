@@ -2151,27 +2151,86 @@ const MAX_IDLE_READERS: usize = 4;
 
 struct ReaderPool {
     path: String,
+    #[cfg(unix)]
+    expected_inode: Option<(u64, u64)>,
     idle: Mutex<Vec<FileQuerySnapshotReader>>,
+}
+
+#[cfg(unix)]
+fn file_inode(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    Some((meta.dev(), meta.ino()))
 }
 
 impl ReaderPool {
     fn new(path: impl Into<String>) -> Self {
+        let path = path.into();
+        #[cfg(unix)]
+        let expected_inode = file_inode(Path::new(&path));
         Self {
-            path: path.into(),
+            path,
+            #[cfg(unix)]
+            expected_inode,
             idle: Mutex::new(Vec::new()),
         }
+    }
+
+    fn verify_path(&self) -> Result<(), ReplicaError> {
+        let path = Path::new(&self.path);
+        let meta = std::fs::symlink_metadata(path).map_err(|error| {
+            ReplicaError::Client(format!("replica path unavailable ({}): {error}", self.path))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(ReplicaError::Client(format!(
+                "refusing symbolic link or non-regular replica file: {}",
+                self.path
+            )));
+        }
+        #[cfg(unix)]
+        if let Some(expected) = self.expected_inode {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let current = (meta.dev(), meta.ino());
+            if current != expected {
+                return Err(ReplicaError::Client(format!(
+                    "replica path was replaced after open: {}",
+                    self.path
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn with_reader<T, E>(
         &self,
         f: impl FnOnce(&mut FileQuerySnapshotReader) -> Result<T, E>,
     ) -> Result<Result<T, E>, ReplicaError> {
-        let mut reader = {
+        let popped = {
             let mut idle = self.idle.lock().map_err(|_| ReplicaError::Closed)?;
             idle.pop()
-                .unwrap_or_else(|| FileQuerySnapshotReader::new(self.path.clone()))
+        };
+        let is_new = popped.is_none();
+        let mut reader = match popped {
+            Some(existing) => existing,
+            None => {
+                // Verify the pathname has not been replaced with a symbolic
+                // link or another file before opening a fresh SQLite reader;
+                // `FileQuerySnapshotReader` also passes `SQLITE_OPEN_NOFOLLOW`.
+                self.verify_path()?;
+                FileQuerySnapshotReader::new(self.path.clone())
+            }
         };
         let out = f(&mut reader);
+        if is_new && out.is_ok() {
+            // Re-verify after lazy open so a parent directory swap racing the
+            // open cannot hand back rows from a decoy database.
+            self.verify_path()?;
+        }
         // Never return a reader to the pool after an error: a failed SAVEPOINT
         // rollback/release would leave an open read transaction blocking WAL checkpoints.
         let overflow = if out.is_ok() {
@@ -4876,6 +4935,52 @@ pub(crate) mod tests {
         .expect("reused with_reader")
         .expect("ok");
         assert_eq!(pool.idle.lock().expect("idle").len(), MAX_IDLE_READERS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pooled_reader_refuses_replacement_symlink_after_open() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_spec = local(dir.path().join("real.sqlite"));
+        let decoy_spec = local(dir.path().join("decoy.sqlite"));
+
+        let decoy = SyncularReplica::open(decoy_spec.clone()).expect("decoy opens");
+        decoy
+            .mutate(vec![message("decoy-1")])
+            .expect("decoy writes");
+        decoy.close();
+        decoy.join();
+
+        let replica = SyncularReplica::open(real_spec.clone()).expect("real opens");
+        replica
+            .mutate(vec![message("real-1")])
+            .expect("real writes");
+
+        // Replace the pathname with a symlink to `decoy.sqlite` before any
+        // pooled reader connection has been opened.
+        std::fs::remove_file(&real_spec.path).expect("unlink real path");
+        std::os::unix::fs::symlink(&decoy_spec.path, &real_spec.path).expect("symlink decoy");
+
+        let err = replica
+            .query("SELECT id FROM messages", &[])
+            .expect_err("pooled reader must refuse replacement symlink");
+        let text = err.to_string();
+        assert!(
+            text.contains("symbolic link") || text.contains("replaced"),
+            "unexpected error: {text}"
+        );
+
+        // Also prove `FileQuerySnapshotReader` itself refuses a symlink via
+        // `SQLITE_OPEN_NOFOLLOW` even without `ReaderPool`'s inode guard.
+        let mut raw = FileQuerySnapshotReader::new(real_spec.path.to_str().expect("utf8"));
+        assert!(
+            raw.query_snapshot("SELECT id FROM messages", &[], &[])
+                .is_err(),
+            "FileQuerySnapshotReader must open with SQLITE_OPEN_NOFOLLOW"
+        );
+
+        replica.close();
+        replica.join();
     }
 
     #[test]

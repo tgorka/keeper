@@ -1063,31 +1063,32 @@ fn watch_hq(app: &AppHandle) {
         };
         if let Ok(data_dir) = app.state::<AppState>().platform.data_dir() {
             // Serialize boot opt-in/opt-out reconciliation against concurrent
-            // `account_settings_preview_opt_in` transitions so an opt-in call
-            // arriving right after launch can never be undone by a stale boot
-            // read of `"0"`.
+            // `account_settings_preview_opt_in` transitions. Unopted (`None`),
+            // explicitly opted-out (`"0"`), and unreadable states NEVER keep a
+            // stray `settings_owner` subscription in Story S2.
             let _sync_gate = RUNTIME.gate.lock().await;
             let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
             let dir_boot = data_dir.clone();
             let hq_boot = Arc::clone(&hq);
-            let opt_in_state = tokio::task::spawn_blocking(move || {
+            let opted_in = tokio::task::spawn_blocking(move || {
                 if !crate::ipc::state::may_work_now(&dir_boot) {
-                    return None;
+                    return false;
                 }
-                let decision = crate::account_move::preview_opt_in_decision(&dir_boot)
+                let is_opted_in = crate::account_move::preview_opt_in_decision(&dir_boot)
                     .ok()
-                    .flatten();
-                if decision.as_deref().map(str::trim) == Some("0") {
+                    .flatten()
+                    .as_deref()
+                    == Some("1");
+                if !is_opted_in {
                     with_embedded_subscribe_lock(|| {
                         let _ = embedded_unsubscribe_settings_owner(&hq_boot);
                     });
                 }
-                decision
+                is_opted_in
             })
             .await
-            .ok()
-            .flatten();
-            if opt_in_state.as_deref().map(str::trim) == Some("1") {
+            .unwrap_or(false);
+            if opted_in {
                 ensure_embedded_opt_in_follower(data_dir);
             }
         }
@@ -1101,24 +1102,59 @@ fn watch_hq(app: &AppHandle) {
                 let Some((data_dir, account_id)) = signed_in_account(&app) else {
                     return;
                 };
-                // Serialize legacy watcher decisions against embedded preview
+                // Serialize watcher checks against embedded preview
                 // opt-in/opt-out transitions under `RUNTIME.gate`.
                 let sync_gate = RUNTIME.gate.lock().await;
-                let hq_unsub = Arc::clone(&hq);
-                let dir_unsub = data_dir.clone();
-                let opted_out = tokio::task::spawn_blocking(move || {
-                    if !crate::ipc::state::may_work_now(&dir_unsub) {
-                        return false;
+                let dir_check = data_dir.clone();
+                let state = tokio::task::spawn_blocking(move || {
+                    if !crate::ipc::state::may_work_now(&dir_check) {
+                        return None;
                     }
-                    crate::account_move::preview_opted_out(&dir_unsub)
+                    let opted_in = crate::account_move::preview_opt_in_decision(&dir_check)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some("1");
+                    Some(opted_in)
                 })
                 .await
-                .unwrap_or(false);
-                if opted_out {
+                .ok()
+                .flatten();
+                let Some(opted_in) = state else {
+                    // Protected store is locked: touch nothing.
+                    return;
+                };
+                if !opted_in {
+                    // Unopted or opted-out devices in Story S2 never hold
+                    // `settings_owner` and never trigger legacy seeding.
                     let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
+                    let hq_unsub = Arc::clone(&hq);
                     let _ = tokio::task::spawn_blocking(move || {
                         with_embedded_subscribe_lock(|| {
-                            let _ = embedded_unsubscribe_settings_owner(&hq_unsub);
+                            let still_granted = hq_unsub
+                                .domains()
+                                .borrow()
+                                .domains
+                                .iter()
+                                .find(|entry| {
+                                    entry.kind == keeper_accounts_api::DomainKind::Personal
+                                })
+                                .and_then(|entry| {
+                                    hq_unsub
+                                        .domain_link(&entry.name)
+                                        .or_else(|| hq_unsub.domain_here(&entry.name))
+                                })
+                                .is_some_and(|link| {
+                                    link.source
+                                        .replica
+                                        .granted(keeper_settings::records::VALUES, "settings_owner")
+                                        .is_ok_and(|owners| {
+                                            owners.iter().any(|owner| owner == &link.source.actor)
+                                        })
+                                });
+                            if still_granted {
+                                let _ = embedded_unsubscribe_settings_owner(&hq_unsub);
+                            }
                         });
                     })
                     .await;
@@ -1443,6 +1479,7 @@ async fn converge(
                             tracing::warn!(%error, "account: the previous person's state stayed");
                         }
                         crate::account_move::forget(&data_dir, &d.id);
+                        forget_daemon_preview_state().await;
                     }
                     // Mark a new sign-in pending before step 7 writes
                     // `last_synced_ms` or `move_once` writes `moved`, so a
@@ -2476,6 +2513,7 @@ pub async fn account_setup_confirm(
             }
         }
         forget_local_state(&data_dir, &previous.id)?;
+        forget_daemon_preview_state().await;
     }
     let path = descriptor_path(&data_dir);
     if let Some(parent) = path.parent() {
@@ -3019,6 +3057,7 @@ pub async fn account_forget(state: State<'_, AppState>) -> Result<AccountVm, Ipc
             }
         }
         forget_local_state(&data_dir, &d.id)?;
+        forget_daemon_preview_state().await;
         // The repository connections this account's descriptor named go
         // with it; the built-in GitHub one stays until Disconnect.
         forges::tokens::forget_descriptor_sessions(state.platform.as_ref(), &d);
@@ -3248,18 +3287,36 @@ pub(crate) async fn lock_runtime_gate_for_test() -> tokio::sync::MutexGuard<'sta
     RUNTIME.gate.lock().await
 }
 
-#[cfg(test)]
-pub(crate) async fn embedded_opt_in_serialized_for_test(
-    data_dir: PathBuf,
-    enabled: bool,
-) -> Result<(), IpcError> {
-    let _sync_gate = RUNTIME.gate.lock().await;
-    let _opt_gate = EMBEDDED_OPT_IN_GATE.lock().await;
-    tokio::task::spawn_blocking(move || {
-        with_embedded_subscribe_lock(|| persist_embedded_preview_opt_in(&data_dir, enabled, None))
-    })
-    .await
-    .map_err(|error| refusal(error.to_string()))?
+/// Clears `keeperd`'s authoritative Story S2 preview state (`opt_in`,
+/// `machine`, `bound_device_id`) and releases `settings_owner` when an account
+/// is forgotten or replaced in daemon mode.
+async fn forget_daemon_preview_state() {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        if let Err(error) = crate::relay::call_as::<serde_json::Value>(
+            "account_settings_preview_forget",
+            serde_json::json!({}),
+        )
+        .await
+        {
+            tracing::warn!(
+                ?error,
+                "account: could not clear daemon preview state on account forget"
+            );
+        }
+    }
+}
+
+pub(crate) fn stop_embedded_opt_in_follower_for_forget() {
+    stop_embedded_opt_in_follower();
+}
+
+pub(crate) fn embedded_unsubscribe_if_open() {
+    if let Some(hq) = crate::hq_ipc::service() {
+        with_embedded_subscribe_lock(|| {
+            let _ = embedded_unsubscribe_settings_owner(&hq);
+        });
+    }
 }
 
 /// Cancellation handle `(generation, quit_tx)` for the single deduplicated
@@ -3412,19 +3469,8 @@ fn try_embedded_opt_in_bind(
     } else {
         name
     };
-    let cached_machine = {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        let from_wire = crate::wire::preview_machine_raw(data_dir).map_err(refusal)?;
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let from_wire: Option<String> = None;
-        match from_wire {
-            Some(fp) => Some(fp),
-            None => settings_sync::read_setting_readonly(data_dir, PREVIEW_MACHINE_KEY)
-                .map_err(to_ipc_error)?
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty()),
-        }
-    };
+    let cached_machine =
+        crate::account_move::preview_machine_decision(data_dir).map_err(refusal)?;
     let live_machine = explicit_machine.map(str::to_owned).or(cached_machine);
     let this = keeper_settings::device::ThisDevice {
         device_id: install_id,
@@ -3671,6 +3717,18 @@ pub async fn account_settings_preview_opt_in(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _ = crate::wire::state_opened(Duration::from_secs(2)).await;
 
+    run_embedded_preview_opt_in(data_dir, enabled, machine).await
+}
+
+/// Production embedded/mobile Story S2 preview opt-in/opt-out transition
+/// serialized under `RUNTIME.gate` -> `EMBEDDED_OPT_IN_GATE` (fixed lock
+/// order) and `EMBEDDED_SUBSCRIBE_LOCK`. Factored so concurrency regressions
+/// exercise the real production lock path directly.
+pub(crate) async fn run_embedded_preview_opt_in(
+    data_dir: PathBuf,
+    enabled: bool,
+    machine: Option<String>,
+) -> Result<keeper_settings::live_preview::OptInAnswer, IpcError> {
     // B1: serialize embedded preview transitions against legacy `sync()` /
     // `converge()` / `account_move::{records, step, seed_work_ready}` via
     // `RUNTIME.gate`, then acquire `EMBEDDED_OPT_IN_GATE` (fixed lock order).

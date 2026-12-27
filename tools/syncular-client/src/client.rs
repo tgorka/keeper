@@ -1662,7 +1662,9 @@ impl FileQuerySnapshotReader {
         if self.conn.is_none() {
             let conn = Connection::open_with_flags(
                 &self.path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )
             .map_err(QueryReadFailure::from)?;
             conn.busy_timeout(std::time::Duration::from_millis(250))

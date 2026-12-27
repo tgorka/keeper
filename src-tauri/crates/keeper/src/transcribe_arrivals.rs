@@ -163,6 +163,9 @@ fn content_id(bytes: &[u8]) -> String {
 /// prefers the live `settings_devices` binding on the open personal domain
 /// replica before falling back to `keeper.db`'s cached binding.
 fn this_device(dir: &Path) -> Option<String> {
+    if !crate::ipc::state::may_work_now(dir) {
+        return None;
+    }
     let account = crate::account_ipc::descriptor()?.id;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
@@ -265,42 +268,15 @@ mod drives {
         Ok(read.collect())
     }
 
-    /// Subscribes `settings_owner` on the embedded personal domain ONLY when
-    /// Story S2 preview/opt-out control is NOT active, serialized under
-    /// `EMBEDDED_SUBSCRIBE_LOCK` against concurrent opt-out. When S2 preview
-    /// control is active (`"1"` or `"0"`), the S2 binder is the sole owner of
-    /// `settings_owner` subscriptions and arrivals never subscribes.
-    fn subscribe_if_legacy_embedded(dir: Option<&std::path::Path>, service: &keeper_hq_client::Hq) {
-        let Some(dir) = dir else {
-            return;
-        };
-        crate::account_ipc::with_embedded_subscribe_lock(|| {
-            if crate::account_move::preview_gate_active(dir) {
-                return;
-            }
-            let domain = service
-                .domains()
-                .borrow()
-                .domains
-                .iter()
-                .find(|entry| {
-                    entry.kind == keeper_accounts_api::DomainKind::Personal
-                        && entry.files_writes.is_some()
-                })
-                .map(|entry| entry.name.clone());
-            if let Some(link) = domain.and_then(|d| service.domain_link(&d)) {
-                let _ = link
-                    .source
-                    .replica
-                    .subscribe(keeper_ports::Unit::of("settings_owner", &link.source.actor));
-            }
-        });
-    }
-
     fn asked(
         dir: Option<&std::path::Path>,
         ask: &ArrivalsAsk,
     ) -> Result<Vec<ArrivalsDrive>, String> {
+        if let Some(dir) = dir {
+            if !crate::ipc::state::may_work_now(dir) {
+                return Err(crate::ipc::state::locked_sentence().to_owned());
+            }
+        }
         if crate::hq_ipc::in_daemon_mode() {
             let args = serde_json::to_value(ask).map_err(|error| error.to_string())?;
             return crate::relay::call_blocking_as("arrivals_read", args)
@@ -308,8 +284,9 @@ mod drives {
         }
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
-        subscribe_if_legacy_embedded(dir, &service);
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
+        // Story S2: `settings_preview` / `try_embedded_opt_in_bind` is the sole
+        // owner of `settings_owner` subscriptions; arrivals never subscribes.
         arrivals::read_with_subscribe(&service, open, ask, false)
     }
 
@@ -320,6 +297,9 @@ mod drives {
         transcribes: bool,
         now_ms: i64,
     ) -> Result<(), String> {
+        if !crate::ipc::state::may_work_now(dir) {
+            return Err(crate::ipc::state::locked_sentence().to_owned());
+        }
         if crate::hq_ipc::in_daemon_mode() {
             let args = serde_json::json!({
                 "device": device, "drive": drive, "transcribes": transcribes,
@@ -330,7 +310,6 @@ mod drives {
         }
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
-        subscribe_if_legacy_embedded(Some(dir), &service);
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
         arrivals::say_with_subscribe(&service, open, device, drive, transcribes, now_ms, false)
     }
@@ -436,7 +415,13 @@ fn power() -> Option<bool> {
 
 /// Whether the drive is still named for this Mac.
 pub(crate) fn is_still_ours(of: &Arriving) -> bool {
-    match drives::read(None, &of.device, false, Vec::new()) {
+    let dir = jobs::app().and_then(|app| app.state::<AppState>().platform.data_dir().ok());
+    if let Some(dir) = dir.as_deref() {
+        if !crate::ipc::state::may_work_now(dir) {
+            return false;
+        }
+    }
+    match drives::read(dir.as_deref(), &of.device, false, Vec::new()) {
         Ok(drives) => drives.iter().any(|drive| {
             drive.id == of.drive && transcriber::named(&drive.words) == Some(of.device.as_str())
         }),
@@ -457,6 +442,9 @@ fn round(app: &AppHandle) -> Result<(), String> {
         .platform
         .data_dir()
         .map_err(|error| error.to_string())?;
+    if !crate::ipc::state::may_work_now(&dir) {
+        return Ok(());
+    }
     let Some(device) = this_device(&dir) else {
         return Ok(());
     };
@@ -700,6 +688,9 @@ fn settings_vm(dir: &Path) -> ArrivalsVm {
         drives: Vec::new(),
         refusal: Some(refusal.to_owned()),
     };
+    if !crate::ipc::state::may_work_now(dir) {
+        return refused(crate::ipc::state::locked_sentence());
+    }
     if !jobs::transcription_supported() || crate::account_ipc::descriptor().is_none() {
         return ArrivalsVm::default();
     }
@@ -744,6 +735,9 @@ pub async fn transcription_arrivals_set(
     let platform = std::sync::Arc::clone(&state.platform);
     jobs::off_main(move || {
         let dir = jobs::data_dir(platform.as_ref())?;
+        if !crate::ipc::state::may_work_now(&dir) {
+            return Err(jobs::refused(crate::ipc::state::locked_sentence()));
+        }
         let device = this_device(&dir).ok_or_else(|| jobs::refused(NOT_BOUND))?;
         drives::say(&dir, &device, &profile_id, here, now_ms()).map_err(jobs::refused)?;
         if here {

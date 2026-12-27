@@ -956,74 +956,264 @@ pub fn listening_off(device_file: &Values, stored_wake: Option<&str>) -> bool {
         && stored_wake != Some("1")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DbFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn db_file_stamp(path: &Path) -> Result<Option<DbFileStamp>, CoreError> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(CoreError::Internal(format!(
+            "could not inspect {}: {error}",
+            path.display()
+        ))),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            Err(CoreError::Internal(format!(
+                "{}: symbolic link or non-regular file refused",
+                path.display()
+            )))
+        }
+        Ok(meta) => {
+            #[cfg(unix)]
+            let (dev, ino, ctime, ctime_nsec) = {
+                use std::os::unix::fs::MetadataExt as _;
+                (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+            };
+            Ok(Some(DbFileStamp {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+                #[cfg(unix)]
+                ctime,
+                #[cfg(unix)]
+                ctime_nsec,
+            }))
+        }
+    }
+}
+
+fn sidecar_path(db_path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(suffix);
+    std::path::PathBuf::from(name)
+}
+
+fn sqlite_readonly_uri(path: &Path, query: &str) -> Result<String, CoreError> {
+    let raw = path.to_str().ok_or_else(|| {
+        CoreError::Internal(format!(
+            "database path is not valid UTF-8: {}",
+            path.display()
+        ))
+    })?;
+    #[cfg(windows)]
+    let normalized = {
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw).replace('\\', "/");
+        if stripped.starts_with('/') {
+            stripped
+        } else {
+            format!("/{stripped}")
+        }
+    };
+    #[cfg(not(windows))]
+    let normalized = raw.to_owned();
+
+    let mut encoded = String::with_capacity(normalized.len() + 16);
+    for ch in normalized.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            other => encoded.push(other),
+        }
+    }
+    Ok(format!("file:{encoded}?{query}"))
+}
+
+fn is_readonly_cantinit(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.extended_code == rusqlite::ffi::SQLITE_READONLY_CANTINIT
+    )
+}
+
+/// Runs `query` against `data_dir/keeper.db` strictly read-only with **zero**
+/// filesystem mutations (never creates `-wal` or `-shm` sidecar files on a
+/// checkpointed WAL database, never opens symlinks, and never ignores a
+/// non-empty uncheckpointed `-wal`).
+fn with_readonly_keeper_db<T>(
+    data_dir: &Path,
+    mut query: impl FnMut(&rusqlite::Connection) -> Result<T, rusqlite::Error>,
+) -> Result<Option<T>, CoreError> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let raw_db = data_dir.join("keeper.db");
+    if db_file_stamp(&raw_db)?.is_none() {
+        return Ok(None);
+    }
+    let dir = std::fs::canonicalize(data_dir).map_err(|error| {
+        CoreError::Internal(format!(
+            "could not canonicalize {}: {error}",
+            data_dir.display()
+        ))
+    })?;
+    let db_path = dir.join("keeper.db");
+    let wal_path = sidecar_path(&db_path, "-wal");
+    let shm_path = sidecar_path(&db_path, "-shm");
+    let flags = OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+
+    for attempt in 0..3 {
+        let Some(stamp_before) = db_file_stamp(&db_path)? else {
+            return Ok(None);
+        };
+        let wal_before = db_file_stamp(&wal_path)?;
+        let shm_before = db_file_stamp(&shm_path)?;
+        let wal_len_before = wal_before.as_ref().map_or(0, |s| s.len);
+
+        if wal_len_before == 0 && shm_before.is_none() {
+            // Checkpointed / clean WAL DB with no active writer: `immutable=1`
+            // skips WAL/SHM creation completely (zero sidecars written). Verify
+            // the file stamp and sidecar absence afterward so a concurrent
+            // writer starting mid-read forces a retry under WAL locks.
+            let uri = sqlite_readonly_uri(&db_path, "mode=ro&immutable=1")?;
+            let conn = Connection::open_with_flags(&uri, flags).map_err(|error| {
+                CoreError::Internal(format!("could not open keeper.db read-only: {error}"))
+            })?;
+            let result = query(&conn);
+            drop(conn);
+            let stamp_after = db_file_stamp(&db_path)?;
+            let wal_after = db_file_stamp(&wal_path)?;
+            let shm_after = db_file_stamp(&shm_path)?;
+            if stamp_after.as_ref() == Some(&stamp_before)
+                && wal_after.as_ref().map_or(0, |s| s.len) == 0
+                && shm_after.is_none()
+            {
+                return result.map(Some).map_err(|error| {
+                    CoreError::Internal(format!("could not read keeper.db: {error}"))
+                });
+            }
+            continue;
+        }
+
+        if wal_len_before > 0 && shm_before.is_none() {
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            return Err(CoreError::Internal(
+                "keeper.db has an uncheckpointed WAL without a shared-memory index; \
+                 refusing to create sidecar files during read-only inspection"
+                    .to_owned(),
+            ));
+        }
+
+        // `-shm` already exists (live writer or leftover empty WAL): open with
+        // `readonly_shm=1` so SQLite opens `-shm` O_RDONLY and creates nothing.
+        let uri = sqlite_readonly_uri(&db_path, "mode=ro&readonly_shm=1")?;
+        let conn = Connection::open_with_flags(&uri, flags).map_err(|error| {
+            CoreError::Internal(format!("could not open keeper.db read-only: {error}"))
+        })?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| {
+                CoreError::Internal(format!("could not set keeper.db busy timeout: {error}"))
+            })?;
+        let _ = conn.pragma_update(None, "query_only", "ON");
+        match query(&conn) {
+            Ok(value) => return Ok(Some(value)),
+            Err(error) if is_readonly_cantinit(&error) => {
+                drop(conn);
+                // No live process holds the shared-memory DMS lock. If the WAL
+                // is confirmed empty (0 bytes), read cleanly via `immutable=1`
+                // with pre/post stamp verification; otherwise fail closed.
+                let wal_now = db_file_stamp(&wal_path)?;
+                if wal_now.as_ref().map_or(0, |s| s.len) > 0 {
+                    return Err(CoreError::Internal(format!(
+                        "keeper.db has uncheckpointed WAL frames and no active writer; \
+                         refusing sidecar write: {error}"
+                    )));
+                }
+                let Some(immutable_before) = db_file_stamp(&db_path)? else {
+                    return Ok(None);
+                };
+                let imm_uri = sqlite_readonly_uri(&db_path, "mode=ro&immutable=1")?;
+                let imm_conn = Connection::open_with_flags(&imm_uri, flags).map_err(|err| {
+                    CoreError::Internal(format!("could not open keeper.db read-only: {err}"))
+                })?;
+                let result = query(&imm_conn);
+                drop(imm_conn);
+                let immutable_after = db_file_stamp(&db_path)?;
+                let wal_after = db_file_stamp(&wal_path)?;
+                if immutable_after.as_ref() == Some(&immutable_before)
+                    && wal_after.as_ref().map_or(0, |s| s.len) == 0
+                {
+                    return result.map(Some).map_err(|err| {
+                        CoreError::Internal(format!("could not read keeper.db: {err}"))
+                    });
+                }
+            }
+            Err(error) => {
+                return Err(CoreError::Internal(format!(
+                    "could not read keeper.db: {error}"
+                )));
+            }
+        }
+    }
+
+    Err(CoreError::Internal(
+        "keeper.db changed concurrently during read-only inspection".to_owned(),
+    ))
+}
+
 /// Strictly read-only single-key lookup against `data_dir/keeper.db`'s
 /// `settings` table (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NO_MUTEX |
-/// SQLITE_OPEN_NOFOLLOW`). Performs zero directory creation, zero WAL/DDL
-/// writes, and zero unrelated settings/provider scans.
+/// SQLITE_OPEN_NOFOLLOW`). Performs zero directory creation, zero WAL/SHM
+/// sidecar creation, zero DDL writes, and zero unrelated settings/provider
+/// scans.
 ///
 /// Returns `Ok(None)` when `keeper.db` or its `settings` table or `key` does
 /// not exist yet.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Internal`] if `keeper.db` is a symbolic link or
-/// non-regular file, or if opening/querying it read-only fails.
+/// Returns [`CoreError::Internal`] if `keeper.db` (or its sidecars) is a
+/// symbolic link or non-regular file, or if opening/querying it read-only fails.
 pub fn read_setting_readonly(data_dir: &Path, key: &str) -> Result<Option<String>, CoreError> {
-    use rusqlite::{Connection, OpenFlags};
-
-    let db_path = data_dir.join("keeper.db");
-    match std::fs::symlink_metadata(&db_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(CoreError::Internal(format!(
-                "could not inspect {}: {error}",
-                db_path.display()
-            )));
-        }
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-            return Err(CoreError::Internal(format!(
-                "{}: symbolic link or non-regular file refused",
-                db_path.display()
-            )));
-        }
-        Ok(_) => {}
-    }
-
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|error| CoreError::Internal(format!("could not open keeper.db read-only: {error}")))?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|error| {
-            CoreError::Internal(format!("could not set keeper.db busy timeout: {error}"))
-        })?;
-    let has_table: bool = conn
-        .query_row(
+    let result = with_readonly_keeper_db(data_dir, |conn| {
+        let has_table: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings')",
             [],
             |row| row.get(0),
-        )
-        .map_err(|error| {
-            CoreError::Internal(format!("could not read keeper.db schema: {error}"))
-        })?;
-    if !has_table {
-        return Ok(None);
-    }
-    conn.query_row(
-        "SELECT value FROM settings WHERE key = ?1",
-        rusqlite::params![key],
-        |row| row.get::<_, String>(0),
-    )
-    .map(Some)
-    .or_else(|error| match error {
-        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-        other => Err(CoreError::Internal(format!(
-            "could not read setting: {other}"
-        ))),
-    })
+        )?;
+        if !has_table {
+            return Ok(None);
+        }
+        match conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            rusqlite::params![key],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(value) => Ok(Some(value)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(other) => Err(other),
+        }
+    })?;
+    Ok(result.flatten())
 }
 
 /// Strictly read-only snapshot of `keeper.db`'s `settings` and `bot_providers`
@@ -1039,138 +1229,88 @@ pub struct ReadOnlyKeeperDb {
 }
 
 /// Reads synced settings, requested `extra_keys`, and `bot_providers` directly
-/// from `data_dir/keeper.db` using `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NOFOLLOW`
-/// with **zero** directory creation, **zero** WAL pragmas, and **zero** DDL or
-/// schema migrations.
+/// from `data_dir/keeper.db` strictly read-only with **zero** directory
+/// creation, **zero** WAL/SHM sidecar creation, and **zero** DDL or schema
+/// migrations.
 ///
 /// Returns an empty [`ReadOnlyKeeperDb`] when `keeper.db` does not exist yet
 /// or when a table has not been created yet.
 ///
 /// # Errors
 ///
-/// Returns [`CoreError::Internal`] if `keeper.db` is a symbolic link or
-/// non-regular file, or if opening/querying it read-only fails.
+/// Returns [`CoreError::Internal`] if `keeper.db` (or its sidecars) is a
+/// symbolic link or non-regular file, or if opening/querying it read-only fails.
 pub fn read_keeper_db_readonly(
     data_dir: &Path,
     extra_keys: &[&str],
 ) -> Result<ReadOnlyKeeperDb, CoreError> {
-    use rusqlite::{Connection, OpenFlags};
+    let result = with_readonly_keeper_db(data_dir, |conn| {
+        let table_exists = |name: &str| -> rusqlite::Result<bool> {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+                rusqlite::params![name],
+                |row| row.get(0),
+            )
+        };
 
-    let db_path = data_dir.join("keeper.db");
-    match std::fs::symlink_metadata(&db_path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ReadOnlyKeeperDb::default());
-        }
-        Err(error) => {
-            return Err(CoreError::Internal(format!(
-                "could not inspect {}: {error}",
-                db_path.display()
-            )));
-        }
-        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-            return Err(CoreError::Internal(format!(
-                "{}: symbolic link or non-regular file refused",
-                db_path.display()
-            )));
-        }
-        Ok(_) => {}
-    }
+        let mut out = ReadOnlyKeeperDb::default();
 
-    let conn = Connection::open_with_flags(
-        &db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .map_err(|error| CoreError::Internal(format!("could not open keeper.db read-only: {error}")))?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|error| {
-            CoreError::Internal(format!("could not set keeper.db busy timeout: {error}"))
-        })?;
-
-    let table_exists = |name: &str| -> Result<bool, CoreError> {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-            rusqlite::params![name],
-            |row| row.get(0),
-        )
-        .map_err(|error| CoreError::Internal(format!("could not read keeper.db schema: {error}")))
-    };
-
-    let mut out = ReadOnlyKeeperDb::default();
-
-    if table_exists("settings")? {
-        let mut stmt = conn
-            .prepare("SELECT value FROM settings WHERE key = ?1")
-            .map_err(|error| {
-                CoreError::Internal(format!("could not prepare settings read: {error}"))
-            })?;
-        let mut keys: Vec<&str> = synced_keys(SyncedFile::Shared)
-            .chain(synced_keys(SyncedFile::Device))
-            .collect();
-        keys.extend_from_slice(extra_keys);
-        for key in keys {
-            if out.settings.contains_key(key) {
-                continue;
+        if table_exists("settings")? {
+            let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?1")?;
+            let mut keys: Vec<&str> = synced_keys(SyncedFile::Shared)
+                .chain(synced_keys(SyncedFile::Device))
+                .collect();
+            keys.extend_from_slice(extra_keys);
+            for key in keys {
+                if out.settings.contains_key(key) {
+                    continue;
+                }
+                let value =
+                    match stmt.query_row(rusqlite::params![key], |row| row.get::<_, String>(0)) {
+                        Ok(v) => Some(v),
+                        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                        Err(other) => return Err(other),
+                    };
+                if let Some(value) = value {
+                    out.settings.insert(key.to_owned(), value);
+                }
             }
-            let value = stmt
-                .query_row(rusqlite::params![key], |row| row.get::<_, String>(0))
-                .map(Some)
-                .or_else(|error| match error {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    other => Err(CoreError::Internal(format!(
-                        "could not read setting: {other}"
-                    ))),
-                })?;
-            if let Some(value) = value {
-                out.settings.insert(key.to_owned(), value);
+            let mut prefix_stmt = conn
+                .prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1")?;
+            for prefix in [SYNC_CREDENTIAL_PREFIX, BOTS_CREDENTIAL_PREFIX] {
+                let rows: Vec<(String, String)> = prefix_stmt
+                    .query_map(rusqlite::params![prefix], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .and_then(Iterator::collect)?;
+                out.settings.extend(rows);
             }
         }
-        let mut prefix_stmt = conn
-            .prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1")
-            .map_err(|error| {
-                CoreError::Internal(format!("could not prepare prefix settings read: {error}"))
-            })?;
-        for prefix in [SYNC_CREDENTIAL_PREFIX, BOTS_CREDENTIAL_PREFIX] {
-            let rows: Vec<(String, String)> = prefix_stmt
-                .query_map(rusqlite::params![prefix], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+
+        if table_exists("bot_providers")? {
+            let mut stmt = conn.prepare(
+                "SELECT id, kind, base_url FROM bot_providers ORDER BY created_ms ASC, id ASC",
+            )?;
+            let rows: Vec<(String, String, String)> = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
                 })
-                .and_then(Iterator::collect)
-                .map_err(|error| {
-                    CoreError::Internal(format!("could not read prefix settings: {error}"))
-                })?;
-            out.settings.extend(rows);
-        }
-    }
-
-    if table_exists("bot_providers")? {
-        let mut stmt = conn
-            .prepare("SELECT id, kind, base_url FROM bot_providers ORDER BY created_ms ASC, id ASC")
-            .map_err(|error| {
-                CoreError::Internal(format!("could not prepare provider read: {error}"))
-            })?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .and_then(Iterator::collect)
-            .map_err(|error| {
-                CoreError::Internal(format!("could not read bot_providers: {error}"))
-            })?;
-        for (id, kind_text, base_url) in rows {
-            if let Some(kind) = providers::ProviderKind::from_registry_str(&kind_text) {
-                out.providers
-                    .push((id, ProviderRef::new(kind.as_registry_str(), &base_url)));
+                .and_then(Iterator::collect)?;
+            for (id, kind_text, base_url) in rows {
+                if let Some(kind) = providers::ProviderKind::from_registry_str(&kind_text) {
+                    out.providers
+                        .push((id, ProviderRef::new(kind.as_registry_str(), &base_url)));
+                }
             }
         }
-    }
 
-    Ok(out)
+        Ok(out)
+    })?;
+    Ok(result.unwrap_or_default())
 }
 
 /// The `settings` table's own rows for every synced key, both files, the
@@ -2750,7 +2890,32 @@ mod move_sides_tests {
         .expect("insert provider");
 
         let db_path = dir.path().join("keeper.db");
+        let list_dir = |p: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(p)
+                .expect("read_dir")
+                .map(|entry| {
+                    entry
+                        .expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        // Checkpoint and verify sidecars are absent before read-only inspection.
+        let entries_before = list_dir(dir.path());
+        assert_eq!(
+            entries_before,
+            vec!["keeper.db".to_owned()],
+            "checkpointed WAL keeper.db should have no -wal/-shm sidecars before read"
+        );
         let bytes_before = std::fs::read(&db_path).expect("bytes before");
+        let mtime_before = std::fs::metadata(&db_path)
+            .expect("meta before")
+            .modified()
+            .expect("mtime before");
         let snap = read_keeper_db_readonly(dir.path(), &["account.settings_preview_opt_in"])
             .expect("readonly snapshot");
         assert_eq!(
@@ -2776,9 +2941,22 @@ mod move_sides_tests {
             "provider:openai:https://api.example.test/v1"
         );
         assert_eq!(
+            list_dir(dir.path()),
+            entries_before,
+            "read_keeper_db_readonly must create ZERO -wal/-shm sidecars in a writable dir"
+        );
+        assert_eq!(
             std::fs::read(&db_path).expect("bytes after"),
             bytes_before,
             "keeper.db bytes must remain untouched"
+        );
+        assert_eq!(
+            std::fs::metadata(&db_path)
+                .expect("meta after")
+                .modified()
+                .expect("mtime after"),
+            mtime_before,
+            "keeper.db mtime must remain untouched"
         );
     }
 
@@ -2816,6 +2994,12 @@ mod move_sides_tests {
 
         let dir = tempfile::tempdir().expect("dir");
         registry::set_setting(dir.path(), "account.settings_preview_opt_in", "0").expect("set");
+        let mut before: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .map(|e| e.expect("e").file_name().to_string_lossy().into_owned())
+            .collect();
+        before.sort();
+        assert_eq!(before, vec!["keeper.db".to_owned()]);
         assert_eq!(
             read_setting_readonly(dir.path(), "account.settings_preview_opt_in")
                 .expect("read opt-out")
@@ -2825,6 +3009,15 @@ mod move_sides_tests {
         assert_eq!(
             read_setting_readonly(dir.path(), "nonexistent.key").expect("missing key"),
             None
+        );
+        let mut after: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read_dir")
+            .map(|e| e.expect("e").file_name().to_string_lossy().into_owned())
+            .collect();
+        after.sort();
+        assert_eq!(
+            after, before,
+            "read_setting_readonly must create ZERO -wal/-shm sidecars"
         );
     }
 }

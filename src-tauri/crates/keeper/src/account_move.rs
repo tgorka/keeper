@@ -99,32 +99,65 @@ pub(crate) fn clear_seeded(data_dir: &Path, account_id: &str) {
 
 /// Canonical read-only lookup of this installation's Story S2 preview opt-in
 /// decision (`Some("1")` = opted in, `Some("0")` = explicitly opted out,
-/// `None` = unset).
+/// `None` = confirmed unset or explicitly cleared via `"unset"` tombstone).
 ///
-/// On desktop (`macos`/`linux`) `wire/state.db` is checked FIRST so decisions
-/// written in daemon mode (`keeperd`) are always honored after switching to
-/// embedded mode, falling back to `keeper.db` only when `wire/state.db` has no
-/// decision yet. Single-key read-only SQLite lookup; never scans unrelated
-/// settings or providers and fails closed on unreadable/symlinked stores.
+/// On desktop (`macos`/`linux`) `wire/state.db` is checked FIRST via a
+/// fallible getter; fallback to `keeper.db` happens ONLY after a confirmed
+/// missing row (`Ok(None)`), NEVER after a read error or an `"unset"`
+/// tombstone written by daemon-side forget, so neither transient failures nor
+/// daemon-only `hq_server_forget` can resurrect stale `keeper.db` consent.
 pub(crate) fn preview_opt_in_decision(data_dir: &Path) -> Result<Option<String>, String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(raw) = crate::wire::preview_opt_in_raw(data_dir)? {
+        if raw == "unset" {
+            return Ok(None);
+        }
         return Ok(Some(raw));
     }
     keeper_core::org_account::settings_sync::read_setting_readonly(
         data_dir,
         "account.settings_preview_opt_in",
     )
+    .map(|opt| {
+        opt.map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && v != "unset")
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// Canonical read-only lookup of this installation's cached Story S2 machine
+/// fingerprint. On desktop, once `wire/state.db` holds ANY authoritative
+/// opt-in row (`"1"`, `"0"`, or `"unset"`), `wire/state.db` is the sole
+/// authority (preventing a deleted daemon fingerprint from falling back to a
+/// stale `keeper.db` mirror).
+pub(crate) fn preview_machine_decision(data_dir: &Path) -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let wire_has_decision = crate::wire::preview_opt_in_raw(data_dir)?.is_some();
+        let wire_machine = crate::wire::preview_machine_raw(data_dir)?;
+        if wire_machine.is_some() || wire_has_decision {
+            return Ok(wire_machine);
+        }
+    }
+    keeper_core::org_account::settings_sync::read_setting_readonly(
+        data_dir,
+        "account.settings_preview_machine",
+    )
     .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
     .map_err(|error| error.to_string())
 }
 
 /// Canonical read-only lookup of this installation's cached Story S2 bound
-/// device ID (desktop prefers `wire/state.db` over `keeper.db`).
+/// device ID (desktop treats `wire/state.db` as sole authority once it holds
+/// any authoritative opt-in row including `"unset"`).
 pub(crate) fn preview_bound_device_decision(data_dir: &Path) -> Result<Option<String>, String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Some(raw) = crate::wire::preview_bound_device_raw(data_dir)? {
-        return Ok(Some(raw));
+    {
+        let wire_has_decision = crate::wire::preview_opt_in_raw(data_dir)?.is_some();
+        let wire_bound = crate::wire::preview_bound_device_raw(data_dir)?;
+        if wire_bound.is_some() || wire_has_decision {
+            return Ok(wire_bound);
+        }
     }
     keeper_core::org_account::settings_sync::read_setting_readonly(
         data_dir,
@@ -134,35 +167,21 @@ pub(crate) fn preview_bound_device_decision(data_dir: &Path) -> Result<Option<St
     .map_err(|error| error.to_string())
 }
 
-/// Whether Story S2 preview/opt-out control (`account.settings_preview_opt_in`
-/// set to `"1"` or `"0"`) is active on this device. While active, the legacy
-/// embedded `account_move` watcher and converge paths MUST neither subscribe
-/// `settings_owner` nor apply `settings_values` behind the S2 gate.
-pub(crate) fn preview_gate_active(data_dir: &Path) -> bool {
-    match preview_opt_in_decision(data_dir) {
-        Ok(Some(v)) => matches!(v.as_str(), "0" | "1"),
-        Ok(None) => false,
-        Err(_) => true,
-    }
+/// Story S2 zero-application & strict opt-in gate: while Story S2 is active
+/// (before S3–S6 owner approval), legacy embedded `account_move` paths MUST
+/// NEVER subscribe `settings_owner`, bind `settings_devices`, or apply
+/// `settings_values` — regardless of whether `account.settings_preview_opt_in`
+/// is unset (`None`), opted out (`"0"`), or opted in (`"1"`).
+#[must_use]
+pub(crate) fn legacy_apply_blocked_in_s2(_data_dir: &Path) -> bool {
+    true
 }
 
-/// Whether the user explicitly opted out of `settings_owner` pull on this
-/// device (`account.settings_preview_opt_in == "0"`).
-pub(crate) fn preview_opted_out(data_dir: &Path) -> bool {
-    match preview_opt_in_decision(data_dir) {
-        Ok(Some(v)) => v == "0",
-        Ok(None) => false,
-        Err(_) => true,
-    }
-}
-
-/// Cheap readiness check for the `Hq::changes()` watcher: returns `true` only
-/// when `account_id` still needs either its initial move or its one-time
-/// template seeding AND the required replica grants have arrived. When no
-/// general domain exists yet, returns `false` once moved so unrelated replica
-/// ticks never trigger redundant syncs.
+/// Cheap readiness check for the `Hq::changes()` watcher: disabled in Story S2
+/// (`legacy_apply_blocked_in_s2`) so unopted embedded devices never subscribe
+/// `settings_owner` or trigger legacy settings application.
 pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> bool {
-    if preview_gate_active(data_dir) {
+    if legacy_apply_blocked_in_s2(data_dir) {
         return false;
     }
     if has_seeded(data_dir, account_id) {
@@ -175,10 +194,9 @@ pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> boo
         return false;
     };
     let source = &link.source;
-    // Serialize gate check + subscribe atomically against embedded opt-out.
     let subscribed = crate::account_ipc::with_embedded_subscribe_lock(|| {
-        if preview_gate_active(data_dir) {
-            return Err("preview gate active".to_owned());
+        if legacy_apply_blocked_in_s2(data_dir) {
+            return Err("legacy apply blocked in s2".to_owned());
         }
         source
             .replica
@@ -186,7 +204,7 @@ pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> boo
             .map_err(|error| error.to_string())
     });
     if let Err(error) = subscribed {
-        if error != "preview gate active" {
+        if error != "legacy apply blocked in s2" {
             tracing::warn!(%error, "seed: could not subscribe personal settings unit");
         }
         return false;
@@ -434,7 +452,7 @@ pub(crate) fn records(
     sub: &str,
     slug: &str,
 ) {
-    if preview_gate_active(data_dir) {
+    if legacy_apply_blocked_in_s2(data_dir) {
         return;
     }
     let Some(hq) = crate::hq_ipc::service() else {
@@ -694,15 +712,23 @@ fn keep_device_restore(
     }
 }
 
-/// Forget this device's move and seed state for `account_id` when another
-/// person signs in on it or the account is forgotten.
+/// Forget this device's move, seed, and Story S2 preview state (`opt_in`,
+/// `bound_device_id`, `preview_machine`) for `account_id` when another person
+/// signs in on it or the account is forgotten.
+///
+/// Clears both `keeper.db` and (in embedded desktop mode) authoritative
+/// `wire/state.db` plus releases any open embedded `settings_owner`
+/// subscription. Daemon-mode callers also clear `keeperd`'s `wire/state.db`
+/// asynchronously via `account_settings_preview_forget`.
 pub(crate) fn forget(data_dir: &Path, account_id: &str) {
+    crate::account_ipc::stop_embedded_opt_in_follower_for_forget();
     for key in [
         move_once::marker(account_id),
         moved::changed_key(account_id),
         bridge::base_key(account_id),
         bound_key(account_id),
         seed::marker(account_id),
+        "account.settings_preview_opt_in".to_owned(),
         "account.settings_bound_device_id".to_owned(),
         "account.settings_preview_machine".to_owned(),
     ] {
@@ -710,6 +736,18 @@ pub(crate) fn forget(data_dir: &Path, account_id: &str) {
             tracing::warn!(%error, %key, "account: the previous person's move state stayed");
         }
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if !crate::hq_ipc::in_daemon_mode() {
+        if let Err(error) = crate::wire::clear_preview_state(data_dir) {
+            tracing::warn!(
+                %error,
+                "account: could not clear previous person's preview state in wire/state.db"
+            );
+        }
+        crate::account_ipc::embedded_unsubscribe_if_open();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    crate::account_ipc::embedded_unsubscribe_if_open();
 }
 
 /// Converge's step 5b (blocking): move this device's part into the person's
@@ -729,7 +767,7 @@ pub(crate) fn step(
     account_id: &str,
     sub: &str,
 ) -> Option<MovedFacts> {
-    if preview_gate_active(data_dir) {
+    if legacy_apply_blocked_in_s2(data_dir) {
         return None;
     }
     let hq = crate::hq_ipc::service()?;
@@ -1063,19 +1101,19 @@ mod tests {
         assert!(has_seeded(dir.path(), "acct"));
     }
 
-    /// B2 regression: switching between daemon and embedded desktop execution
-    /// modes preserves BOTH explicit opt-in ("1") and explicit opt-out ("0")
-    /// in every direction, and `daemon -> embedded` keeps `preview_gate_active`
-    /// armed so legacy `account_move` cannot apply pulled settings.
+    /// B2 + Finding #1 + Finding #2 + Finding #6 regressions:
+    /// - Fresh unset install blocks legacy embedded application (`legacy_apply_blocked_in_s2`),
+    /// - Switching between daemon and embedded desktop modes preserves `"1"` and `"0"` in all directions,
+    /// - Authoritative `wire/state.db` read errors NEVER fall back to stale `keeper.db` `"1"`,
+    /// - `forget` clears `opt_in`, `bound_device_id`, and `preview_machine` in BOTH stores.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn preview_opt_in_decision_survives_all_desktop_mode_transitions() {
         let dir = tempfile::tempdir().expect("tempdir");
 
-        // Fresh install: unset, gate inactive.
+        // Fresh install: unset, AND legacy embedded subscribe/bind/apply stays blocked in S2.
         assert_eq!(preview_opt_in_decision(dir.path()).expect("unset"), None);
-        assert!(!preview_gate_active(dir.path()));
-        assert!(!preview_opted_out(dir.path()));
+        assert!(legacy_apply_blocked_in_s2(dir.path()));
 
         // 1. Daemon opt-in ("1" written only to wire/state.db) -> embedded sees "1".
         {
@@ -1094,13 +1132,17 @@ mod tests {
                 .as_deref(),
             Some("1")
         );
-        assert!(preview_gate_active(dir.path()));
-        assert!(!preview_opted_out(dir.path()));
         assert_eq!(
             preview_bound_device_decision(dir.path())
                 .expect("bound id")
                 .as_deref(),
             Some("01JDAEMONDEV00000000000000")
+        );
+        assert_eq!(
+            preview_machine_decision(dir.path())
+                .expect("machine")
+                .as_deref(),
+            Some("a".repeat(64).as_str())
         );
 
         // 2. Embedded overrides to opt-out ("0") -> daemon sees "0" (not opted in).
@@ -1112,20 +1154,25 @@ mod tests {
                 .as_deref(),
             Some("0")
         );
-        assert!(preview_gate_active(dir.path()));
-        assert!(preview_opted_out(dir.path()));
+        assert_eq!(
+            preview_machine_decision(dir.path()).expect("machine cleared on opt-out"),
+            None
+        );
         {
             let lock =
                 keeper_wire_api::DataLock::acquire(dir.path(), "daemon-test-2").expect("lock");
             let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
             assert_eq!(
-                store.account_settings_preview_opt_in_raw().as_deref(),
+                store
+                    .try_account_settings_preview_opt_in_raw()
+                    .expect("try opt_in")
+                    .as_deref(),
                 Some("0")
             );
             assert!(!store.account_settings_preview_opted_in());
         }
 
-        // 3. Embedded opts back in ("1") -> daemon sees "1".
+        // 3. Embedded opts back in ("1") with machine "b" -> daemon sees "1".
         crate::account_ipc::persist_embedded_preview_opt_in_for_test(
             dir.path(),
             true,
@@ -1137,10 +1184,22 @@ mod tests {
                 keeper_wire_api::DataLock::acquire(dir.path(), "daemon-test-3").expect("lock");
             let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
             assert!(store.account_settings_preview_opted_in());
-            // 4. Daemon opts out ("0") -> embedded sees "0" even though keeper.db still held "1".
+            // 4. Daemon opts out ("0", deletes machine) -> embedded sees "0" AND
+            //    `machine == None` even though keeper.db still held "1" and "b".
             store
                 .set_account_settings_preview_opt_in(false, None)
                 .expect("daemon opt-out");
+            // Non-destructive startup seed MUST NOT overwrite authoritative "0".
+            store
+                .seed_account_settings_preview_opt_in_if_absent(true, Some(&"b".repeat(64)))
+                .expect("seed if absent is no-op");
+            assert_eq!(
+                store
+                    .try_account_settings_preview_opt_in_raw()
+                    .expect("still 0")
+                    .as_deref(),
+                Some("0")
+            );
         }
         assert_eq!(
             preview_opt_in_decision(dir.path())
@@ -1148,50 +1207,110 @@ mod tests {
                 .as_deref(),
             Some("0")
         );
-        assert!(preview_gate_active(dir.path()));
-        assert!(preview_opted_out(dir.path()));
+        assert_eq!(
+            preview_machine_decision(dir.path())
+                .expect("daemon opt-out machine deletion overrides stale keeper.db"),
+            None
+        );
+
+        // 5. Finding #6: daemon-only forget writes `"unset"` tombstone in
+        //    `wire/state.db`, so even if `keeper.db` still holds stale `"1"`,
+        //    machine, and bound_device_id, embedded mode sees None for all three!
+        registry::set_setting(
+            dir.path(),
+            "account.settings_bound_device_id",
+            "01JSTALEKEEPERDB0000000000",
+        )
+        .expect("stale keeper.db bound");
+        {
+            let lock =
+                keeper_wire_api::DataLock::acquire(dir.path(), "daemon-forget-test").expect("lock");
+            let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
+            store
+                .clear_account_settings_preview_state()
+                .expect("daemon forget");
+        }
+        assert_eq!(
+            preview_opt_in_decision(dir.path()).expect("opt_in tombstoned"),
+            None
+        );
+        assert_eq!(
+            preview_bound_device_decision(dir.path()).expect("bound_device_id tombstoned"),
+            None
+        );
+        assert_eq!(
+            preview_machine_decision(dir.path()).expect("machine tombstoned"),
+            None
+        );
+
+        // Full `forget` also removes the `keeper.db` mirror keys.
+        forget(dir.path(), "acct");
+        assert_eq!(
+            keeper_core::org_account::settings_sync::read_setting_readonly(
+                dir.path(),
+                "account.settings_bound_device_id"
+            )
+            .expect("keeper.db cleared"),
+            None
+        );
+
+        // 6. Finding #2: unreadable authoritative `wire/state.db` MUST fail
+        //    closed (Err) and NEVER fall back to stale `"1"` in `keeper.db`.
+        registry::set_setting(dir.path(), "account.settings_preview_opt_in", "1")
+            .expect("stale keeper.db opt-in");
+        let state_db = dir.path().join(keeper_daemon::state::STATE_DB);
+        std::fs::write(&state_db, b"not a valid sqlite database").expect("corrupt wire/state.db");
+        assert!(
+            preview_opt_in_decision(dir.path()).is_err(),
+            "authoritative wire/state.db read error must NOT fall back to stale keeper.db '1'"
+        );
     }
 
-    /// B1 deterministic concurrency regression: while a legacy sync holds
-    /// `RUNTIME.gate`, an embedded preview opt-in transition MUST wait until
-    /// the legacy sync finishes; once opt-in completes and persists `"1"`,
-    /// any subsequent legacy sync/watcher sees `preview_gate_active == true`
-    /// and cannot apply `settings_values`.
+    /// B1 deterministic concurrency regression exercising the PRODUCTION
+    /// `run_embedded_preview_opt_in` function: while a legacy sync holds
+    /// `RUNTIME.gate`, `run_embedded_preview_opt_in` MUST wait until the gate
+    /// is released before persisting `"1"`.
     #[tokio::test]
     async fn embedded_preview_opt_in_serializes_against_runtime_sync_gate() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dir_path = dir.path().to_path_buf();
 
-        // Simulate an in-flight legacy sync holding RUNTIME.gate.
+        // Simulate an in-flight sync holding RUNTIME.gate.
         let legacy_guard = crate::account_ipc::lock_runtime_gate_for_test().await;
 
         let dir_for_opt_in = dir_path.clone();
         let opt_in_task = tokio::spawn(async move {
-            crate::account_ipc::embedded_opt_in_serialized_for_test(dir_for_opt_in, true).await
+            crate::account_ipc::run_embedded_preview_opt_in(dir_for_opt_in, true, None).await
         });
 
-        // Yield briefly: opt-in MUST still be waiting on RUNTIME.gate and must
-        // NOT have persisted `"1"` while legacy sync holds the gate.
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        // Yield briefly: production `run_embedded_preview_opt_in` MUST still be
+        // waiting on RUNTIME.gate and must NOT have persisted `"1"` yet.
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
         assert!(
             !opt_in_task.is_finished(),
-            "opt-in must wait for in-flight legacy sync holding RUNTIME.gate"
+            "production opt-in must wait for in-flight sync holding RUNTIME.gate"
         );
-        assert!(!preview_gate_active(&dir_path));
+        assert_eq!(
+            preview_opt_in_decision(&dir_path).expect("still unset"),
+            None
+        );
 
-        // Legacy sync finishes and releases RUNTIME.gate.
+        // Sync finishes and releases RUNTIME.gate.
         drop(legacy_guard);
 
-        opt_in_task
+        let answer = opt_in_task
             .await
             .expect("join opt-in")
-            .expect("opt-in succeeds once gate releases");
+            .expect("production opt-in succeeds once gate releases");
+        assert!(answer.opted_in);
+        assert_eq!(
+            preview_opt_in_decision(&dir_path)
+                .expect("persisted")
+                .as_deref(),
+            Some("1")
+        );
 
-        // Any subsequent legacy sync acquires RUNTIME.gate and sees the active
-        // S2 gate, so `account_move::{records, step, seed_work_ready}` refuse
-        // to subscribe or apply `settings_values`.
-        let _next_sync = crate::account_ipc::lock_runtime_gate_for_test().await;
-        assert!(preview_gate_active(&dir_path));
-        assert!(!preview_opted_out(&dir_path));
+        // Clean up background follower spawned by production opt-in.
+        crate::account_ipc::stop_embedded_opt_in_follower_for_forget();
     }
 }
