@@ -174,7 +174,7 @@ export async function openKeeperLink(link: string): Promise<boolean> {
     if (place === null || primaryViewStore.getState().view !== from) {
       return false;
     }
-    showEntryInFiles({ ...place, open: true });
+    leaveKeepingDrafts(() => showEntryInFiles({ ...place, open: true }));
     return true;
   } catch (raw: unknown) {
     logFailure("link.open")(raw);

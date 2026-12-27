@@ -14,6 +14,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { useEffect } from "react";
 import { logFailure } from "@/lib/failure";
+import { currentRiverState } from "@/lib/room/river-state";
 import { chatListFocusStore } from "@/lib/stores/chat-list-focus";
 import { hiddenViews } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
@@ -27,10 +28,14 @@ export function useGlobalHotkey(): void {
     let cancelled = false;
     try {
       void listen(GLOBAL_HOTKEY_EVENT, () => {
-        // Switch to the Unified Inbox, then ask the chat list to move keyboard focus
-        // to its first visible row (Story 9.2 roving focus via the nonce store).
-        // Where the Inbox is hidden the press has still done its work, raising keeper,
-        // so it leaves the person where they were.
+        // When the River is the ground (E01-REQ-08), raising keeper leaves the window on
+        // the exact view or room it was left on instead of pulling the person to Inbox.
+        if (currentRiverState() === "there") {
+          return;
+        }
+        // Without a River, retain legacy summon: switch to the Unified Inbox and ask the
+        // chat list to focus its first visible row. Where the Inbox is hidden the press has
+        // still raised keeper, so leave the person where they were.
         if (hiddenViews().includes("inbox")) {
           return;
         }

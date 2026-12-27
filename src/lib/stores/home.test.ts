@@ -4,10 +4,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { hiddenViews, homeSettled, homeStore } from "@/lib/stores/home";
-import { COMPANION_VIEW, primaryViewStore } from "@/lib/stores/primary-view";
+import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm, noOrganisation } from "@/test/home-vm";
 
@@ -148,5 +149,65 @@ describe("the companion's own view, which no module contributes (D-120)", () => 
     expect(view()).not.toBe(COMPANION_VIEW);
     setView(COMPANION_VIEW);
     expect(view()).not.toBe(COMPANION_VIEW);
+  });
+});
+
+describe("desktop hidden view returns to the River when present (E01-REQ-08)", () => {
+  beforeEach(() => {
+    riverFailureStore.getState().setFailed(false);
+    capabilitiesStore.getState().applySnapshot({
+      ...DEFAULT_CAPABILITIES,
+      trayIcon: true,
+      notes: true,
+    });
+    setView("inbox");
+  });
+
+  afterEach(() => {
+    riverFailureStore.getState().setFailed(false);
+  });
+
+  it("closes a hidden room back to the River map when River is present and healthy", () => {
+    setView("notes");
+    hide("notes");
+    expect(view()).toBe(RIVER_VIEW);
+
+    setView("files");
+    hide("files");
+    expect(view()).toBe(RIVER_VIEW);
+  });
+
+  it("keeps the person on a non-hidden view when a hidden view is requested", () => {
+    hide("graph");
+    setView("settings");
+    setView("graph");
+    expect(view()).toBe("settings");
+
+    // Once the current view itself is hidden, returns to the River.
+    hide("graph", "settings");
+    expect(view()).toBe(RIVER_VIEW);
+  });
+
+  it("falls back to the first present view when River is hidden, absent, or failed", () => {
+    setView("notes");
+    hide("notes", RIVER_VIEW);
+    expect(view()).toBe("home");
+
+    hide();
+    setView("notes");
+    riverFailureStore.getState().setFailed(true);
+    hide("notes");
+    expect(view()).toBe("home");
+
+    riverFailureStore.getState().setFailed(false);
+    hide();
+    const full = shellRegistryStore.getState().registry as ShellRegistryVm;
+    shellRegistryStore.setState({
+      registry: { ...full, views: full.views.filter((v) => v.id !== RIVER_VIEW) },
+      failed: false,
+    });
+    setView("notes");
+    hide("notes");
+    expect(view()).toBe("home");
   });
 });

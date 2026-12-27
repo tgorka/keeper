@@ -21,7 +21,12 @@ import {
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { filesTargetStore } from "@/lib/stores/files-target";
 import { homeStore } from "@/lib/stores/home";
-import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  holdViewDoor,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 import { openedLinkStore, openKeeperLink, openLinkTarget } from "./open-link";
@@ -265,5 +270,88 @@ describe("openKeeperLink", () => {
     capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, graphView: false });
     expect(await openKeeperLink("keeper://view/graph")).toBe(true);
     expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+  });
+
+  it("opens keeper://view/<id> for every room, the River, and Settings through holdViewDoor (E01-REQ-09)", () => {
+    homeStore.getState().applyHome(homeVm());
+    capabilitiesStore.getState().applySnapshot({
+      ...DEFAULT_CAPABILITIES,
+      trayIcon: true,
+      recording: true,
+      notes: true,
+      graphView: true,
+    });
+    const transitions: PrimaryView[] = [];
+    const release = holdViewDoor((go, view) => {
+      transitions.push(view);
+      go();
+    });
+    try {
+      const targets = [
+        "home",
+        "inbox",
+        "archive",
+        "agents",
+        "approval",
+        "bridges",
+        "recording",
+        "recordings",
+        "sync",
+        "files",
+        "notes",
+        "keeperbook",
+        "graph",
+        RIVER_VIEW,
+        "settings",
+      ] as const;
+      primaryViewStore.setState({ view: "settings" });
+      for (const target of targets) {
+        expect(openLinkTarget({ kind: "view", view: target }), target).toBe(true);
+        expect(primaryViewStore.getState().view).toBe(target);
+      }
+      expect(transitions).toEqual([...targets]);
+    } finally {
+      release();
+    }
+  });
+
+  it("routes keeper://d/... path links through holdViewDoor and keeps drafts while a room is open", async () => {
+    const pathLink = "keeper://d/alpha/path/docs/guide.md";
+    ipc.call.mockResolvedValueOnce({
+      kind: "path",
+      server: "https://hq.example",
+      domain: "alpha",
+      path: "docs/guide.md",
+    });
+    ipc.roots.mockResolvedValueOnce([{ domain: "alpha", drive: "notes" }]);
+    ipc.list.mockResolvedValueOnce(listing("docs", [{ id: "E9", path: "docs/guide.md" }]));
+
+    primaryViewStore.setState({ view: "agents" });
+    const doorTargets: PrimaryView[] = [];
+    const release = holdViewDoor((go, view) => {
+      doorTargets.push(view);
+      go();
+    });
+    const field = document.createElement("textarea");
+    const blurredAt: string[] = [];
+    field.addEventListener("blur", () => blurredAt.push(primaryViewStore.getState().view));
+    document.body.append(field);
+    field.focus();
+    try {
+      expect(await openKeeperLink(pathLink)).toBe(true);
+      expect(doorTargets).toEqual(["files"]);
+      expect(blurredAt).toEqual(["agents"]);
+      expect(primaryViewStore.getState().view).toBe("files");
+      expect(filesTargetStore.getState().target).toMatchObject({
+        domain: "alpha",
+        drive: "notes",
+        folder: "docs",
+        entryId: "E9",
+        open: true,
+      });
+    } finally {
+      field.remove();
+      release();
+    }
   });
 });

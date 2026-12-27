@@ -10,7 +10,13 @@ import {
 } from "@/lib/links/agent-show";
 import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { filesTargetStore } from "@/lib/stores/files-target";
-import { COMPANION_VIEW, type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import {
+  COMPANION_VIEW,
+  holdViewDoor,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { registerRiverShowHost } from "./agent-show-river";
 import { findInDrives } from "./open-link";
 
@@ -199,5 +205,64 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     agentShowStore.getState().receive(nodeEvent({ seq: 4, node: "n-4" }));
     agentShowStore.getState().receive(nodeEvent({ seq: 5, node: "n-dup" }));
     expect(agentShowStore.getState().active).toMatchObject({ seq: 5, node: "n-5" });
+  });
+
+  it("closes an open room through holdViewDoor on window.show (node/search/cypher/path) and restores that exact room and River on Back (E01-REQ-09)", () => {
+    const riverSnap = { focus: "folder-alpha", selection: "doc-7" };
+    const restored: unknown[] = [];
+    const doorCalls: PrimaryView[] = [];
+    const unregRiver = registerRiverShowHost({
+      snapshot: () => riverSnap,
+      restore: (snap) => restored.push(snap),
+    });
+    const releaseDoor = holdViewDoor((go, view) => {
+      doorCalls.push(view);
+      go();
+    });
+    try {
+      // Person starts in the Notes room over the mounted River.
+      primaryViewStore.setState({ view: "notes" });
+
+      // Agent shows a node, then a cypher query, then a path — all while returning to Notes on Back.
+      agentShowStore.getState().receive(nodeEvent({ seq: 1, node: "n-1" }));
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(doorCalls).toEqual([RIVER_VIEW]);
+
+      agentShowStore.getState().receive({
+        seq: 2,
+        server: "https://hq.example",
+        domain: "alpha",
+        by: "mcp",
+        bringForward: true,
+        kind: "cypher",
+        query: "MATCH (n) RETURN n",
+      });
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+
+      agentShowStore.getState().receive({
+        seq: 3,
+        server: "https://hq.example",
+        domain: "alpha",
+        by: "cli",
+        bringForward: true,
+        kind: "path",
+        path: "docs/guide.md",
+        drive: "notes",
+        folder: "docs",
+        entryId: "e-9",
+      });
+      expect(primaryViewStore.getState().view).toBe("files");
+      expect(doorCalls).toEqual([RIVER_VIEW, "files"]);
+
+      // One press on Back returns to the exact room that was open (Notes) and restores the River underneath.
+      agentShowStore.getState().goBack();
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(doorCalls).toEqual([RIVER_VIEW, "files", "notes"]);
+      expect(agentShowStore.getState().active).toBeNull();
+      expect(restored).toEqual([riverSnap]);
+    } finally {
+      releaseDoor();
+      unregRiver();
+    }
   });
 });

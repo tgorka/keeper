@@ -36,7 +36,7 @@ import { NOTES_OPEN_NOTE_EVENT } from "@/lib/ipc/client";
 import { resetNotesListStoreForTest } from "@/lib/stores/notes-list";
 import { notesVaultsStore, resetNotesVaultsStoreForTest } from "@/lib/stores/notes-vaults";
 import { activePanel, panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 
 const REF: NoteRefVm = {
   vaultId: "vault-a",
@@ -144,5 +144,42 @@ describe("useNotesOpenNote", () => {
     };
 
     expect(() => renderHook(() => useNotesOpenNote())).not.toThrow();
+  });
+
+  it("routes tray note triggers through holdViewDoor from the River or another standing room (E01-REQ-09)", async () => {
+    notesVaultsStore.getState().setActiveVaultId("vault-a");
+    const doorTargets: string[] = [];
+    const release = holdViewDoor((go, view) => {
+      doorTargets.push(view);
+      go();
+    });
+    try {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      renderHook(() => useNotesOpenNote());
+      await waitFor(() => expect(registered).toBeTypeOf("function"));
+
+      // Today's Journal from the River map -> opens Notes room over the River.
+      fire({ vaultId: "vault-a", id: "journal-today", path: "2026-12-27.md", title: "2026-12-27" });
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(doorTargets).toEqual(["notes"]);
+      expect(activePanel(panelsStore.getState()).target).toEqual({
+        kind: "note",
+        vaultId: "vault-a",
+        noteId: "journal-today",
+      });
+
+      // Recent note while standing in another room -> routes through holdViewDoor into Notes room.
+      primaryViewStore.setState({ view: "agents" });
+      fire({ vaultId: "vault-a", id: "recent-1", path: "recent.md", title: "Recent" });
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(doorTargets).toEqual(["notes", "notes"]);
+      expect(activePanel(panelsStore.getState()).target).toEqual({
+        kind: "note",
+        vaultId: "vault-a",
+        noteId: "recent-1",
+      });
+    } finally {
+      release();
+    }
   });
 });
