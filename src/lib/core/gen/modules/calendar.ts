@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/calendar.json` these types were generated from. */
-export const MODULE_DIGEST = "ded5b895f56615070f253742ff875025a6d3e3a40a86c4c0652e3994dc533041";
+export const MODULE_DIGEST = "850b46e9d218315336e76814bd847ea071b8ec422d329b0c4751d9807790e6bf";
 
 /**
  * `calendar.tie_by_time`'s answer.
