@@ -10,7 +10,7 @@ use keeper_a2ui_api::op::{
 };
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::{
-    reason, Arrival, OwnerProvider, Receipt, Remote, TypedOwner, CATALOG_ID, LIMITS,
+    reason, Arrival, OwnerProvider, OwnerSnapshot, Receipt, Remote, TypedOwner, CATALOG_ID, LIMITS,
 };
 use keeper_ports::Replica;
 use keeper_testkit::hub::Hub;
@@ -21,15 +21,16 @@ use super::{object, upsert, ManualClock, T0};
 use crate::syncular::SyncPolicy;
 use crate::{compose_with_owner, validate, Caller, Code, Store, SyncLink};
 
-/// Test harness with switchable authoritative owner identity.
+/// Test harness with switchable authoritative owner identity and monotonic
+/// transition epoch (matching `keeper-hq-client`'s `owner_epoch`).
 struct SwitchableOwner {
-    current: Arc<Mutex<TypedOwner>>,
+    current: Arc<Mutex<OwnerSnapshot>>,
 }
 
 impl SwitchableOwner {
     fn new(initial: TypedOwner) -> Self {
         Self {
-            current: Arc::new(Mutex::new(initial)),
+            current: Arc::new(Mutex::new(OwnerSnapshot::new(initial, 1))),
         }
     }
 
@@ -39,8 +40,19 @@ impl SwitchableOwner {
     }
 
     fn set(&self, next: TypedOwner) {
-        *self.current.lock().expect("owner lock") = next;
+        let mut guard = self.current.lock().expect("owner lock");
+        let epoch = guard.epoch.wrapping_add(1);
+        *guard = OwnerSnapshot::new(next, epoch);
     }
+}
+
+fn turn_for(store: &Store, surface_id: &str) -> u64 {
+    store
+        .typed_get(TypedGetInput {
+            surface_id: surface_id.to_owned(),
+        })
+        .expect("typed_get for turn")
+        .turn
 }
 
 fn form_upsert(surface_id: &str) -> SurfaceUpsertInput {
@@ -101,7 +113,7 @@ fn raw_disk_contains(dir: &Path, needle: &str) -> bool {
 fn half_typed_form_survives_agent_delete_restart_and_restore_with_undo() {
     let dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
-    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "alice"));
+    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "user_a"));
     let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
         .expect("open store");
 
@@ -116,19 +128,19 @@ fn half_typed_form_survives_agent_delete_restart_and_restore_with_undo() {
         })
         .expect("initial typed_get");
     assert!(initial.typed.is_empty());
-    assert_eq!(initial.turn, 1);
+    assert!(initial.turn > 0);
 
     let kept_res = store
         .typed_keep(TypedKeepInput {
             surface_id: "booking".to_owned(),
             typed: object(json!({
-                "/draft/name": "Ana",
+                "/draft/name": "Person A",
                 "/draft/note": "Window seat please"
             })),
-            turn: Some(initial.turn),
+            turn: initial.turn,
         })
         .expect("typed_keep");
-    assert_eq!(kept_res.turn, 1);
+    assert_eq!(kept_res.turn, initial.turn);
     assert!(!kept_res.erasure_pending);
 
     // Agent deletes the panel while the user has unsent typed text.
@@ -166,7 +178,7 @@ fn half_typed_form_survives_agent_delete_restart_and_restore_with_undo() {
     assert_eq!(
         checked.saved.as_ref().and_then(|s| s.typed.as_ref()),
         Some(&object(json!({
-            "/draft/name": "Ana",
+            "/draft/name": "Person A",
             "/draft/note": "Window seat please"
         })))
     );
@@ -187,7 +199,7 @@ fn half_typed_form_survives_agent_delete_restart_and_restore_with_undo() {
     assert_eq!(
         beside_typed.typed,
         object(json!({
-            "/draft/name": "Ana",
+            "/draft/name": "Person A",
             "/draft/note": "Window seat please"
         }))
     );
@@ -198,7 +210,7 @@ fn half_typed_form_survives_agent_delete_restart_and_restore_with_undo() {
         .typed_keep(TypedKeepInput {
             surface_id: beside.surface_id.clone(),
             typed: object(json!({"/draft/name": "Edited before restore-here"})),
-            turn: Some(beside_typed.turn),
+            turn: beside_typed.turn,
         })
         .expect("edit restored");
     let here = reopened
@@ -217,7 +229,7 @@ fn half_typed_form_survives_agent_delete_restart_and_restore_with_undo() {
     assert_eq!(
         after_here.typed,
         object(json!({
-            "/draft/name": "Ana",
+            "/draft/name": "Person A",
             "/draft/note": "Window seat please"
         }))
     );
@@ -248,10 +260,10 @@ fn half_typed_form_survives_agent_delete_restart_and_restore_with_undo() {
 fn account_switch_isolates_live_and_kept_typed_text_and_refuses_stale_turn() {
     let dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
-    let alice = TypedOwner::paired("https://hq.example", "alice");
-    let bob = TypedOwner::paired("https://hq.example", "bob");
+    let user_a = TypedOwner::paired("https://hq.example", "user_a");
+    let user_b = TypedOwner::paired("https://hq.example", "user_b");
     let unpaired = TypedOwner::local_unpaired();
-    let owner = SwitchableOwner::new(alice.clone());
+    let owner = SwitchableOwner::new(user_a.clone());
     let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
         .expect("open store");
 
@@ -260,60 +272,60 @@ fn account_switch_isolates_live_and_kept_typed_text_and_refuses_stale_turn() {
         .expect("upsert");
     let token = created.owner_token.expect("token");
 
-    // Alice types under turn 1.
-    let alice_get = store
+    // Account A types under its issued turn.
+    let user_a_get = store
         .typed_get(TypedGetInput {
             surface_id: "shared_panel".to_owned(),
         })
-        .expect("alice get");
-    assert_eq!(alice_get.turn, 1);
+        .expect("user_a get");
+    assert!(user_a_get.turn > 0);
     store
         .typed_keep(TypedKeepInput {
             surface_id: "shared_panel".to_owned(),
-            typed: object(json!({"/draft/name": "Alice secret note"})),
-            turn: Some(alice_get.turn),
+            typed: object(json!({"/draft/name": "Account A private note"})),
+            turn: user_a_get.turn,
         })
-        .expect("alice keep");
+        .expect("user_a keep");
 
-    // Switch to Bob.
-    owner.set(bob.clone());
+    // Switch to Account B.
+    owner.set(user_b.clone());
 
-    // Stale debounce from Alice's window (turn 1) MUST be refused with CONFLICT
-    // and write nothing under Bob or Alice!
+    // Stale debounce from Account A's window MUST be refused with CONFLICT
+    // and write nothing under Account B or Account A!
     let stale_err = store
         .typed_keep(TypedKeepInput {
             surface_id: "shared_panel".to_owned(),
-            typed: object(json!({"/draft/name": "Stale Alice debounce"})),
-            turn: Some(alice_get.turn),
+            typed: object(json!({"/draft/name": "Stale Account A debounce"})),
+            turn: user_a_get.turn,
         })
         .expect_err("stale turn refused");
     assert_eq!(stale_err.code(), Code::Conflict);
     assert_eq!(stale_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
 
-    // Bob reads live typed text -> sees none, gets turn 2.
-    let bob_get = store
+    // Account B reads live typed text -> sees none, gets a distinct turn.
+    let user_b_get = store
         .typed_get(TypedGetInput {
             surface_id: "shared_panel".to_owned(),
         })
-        .expect("bob get");
-    assert!(bob_get.typed.is_empty());
-    assert_eq!(bob_get.turn, 2);
+        .expect("user_b get");
+    assert!(user_b_get.typed.is_empty());
+    assert_ne!(user_b_get.turn, user_a_get.turn);
 
-    // Bob writes and then clears his own row: Alice's row MUST remain intact!
+    // Account B writes and then clears its own row: Account A's row MUST remain intact!
     store
         .typed_keep(TypedKeepInput {
             surface_id: "shared_panel".to_owned(),
-            typed: object(json!({"/draft/name": "Bob draft"})),
-            turn: Some(bob_get.turn),
+            typed: object(json!({"/draft/name": "Account B draft"})),
+            turn: user_b_get.turn,
         })
-        .expect("bob keep");
+        .expect("user_b keep");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "shared_panel".to_owned(),
             typed: Map::new(),
-            turn: Some(bob_get.turn),
+            turn: user_b_get.turn,
         })
-        .expect("bob clear");
+        .expect("user_b clear");
 
     // Signed-out / unpaired sees none and writes its own isolated row.
     owner.set(unpaired.clone());
@@ -323,16 +335,16 @@ fn account_switch_isolates_live_and_kept_typed_text_and_refuses_stale_turn() {
         })
         .expect("unpaired get");
     assert!(unpaired_get.typed.is_empty());
-    assert_eq!(unpaired_get.turn, 3);
+    assert_ne!(unpaired_get.turn, user_b_get.turn);
     store
         .typed_keep(TypedKeepInput {
             surface_id: "shared_panel".to_owned(),
             typed: object(json!({"/draft/name": "Offline guest draft"})),
-            turn: Some(unpaired_get.turn),
+            turn: unpaired_get.turn,
         })
         .expect("unpaired keep");
 
-    // Agent deletes the panel -> kept state carries Alice's and Unpaired's rows.
+    // Agent deletes the panel -> kept state carries Account A's and Unpaired's rows.
     store
         .surface_delete(
             Caller::Agent,
@@ -343,37 +355,37 @@ fn account_switch_isolates_live_and_kept_typed_text_and_refuses_stale_turn() {
         )
         .expect("delete");
 
-    // Bob sees has_typed = false and saved.typed = None on the kept state.
-    owner.set(bob);
-    let bob_list = store
+    // Account B sees has_typed = false and saved.typed = None on the kept state.
+    owner.set(user_b);
+    let user_b_list = store
         .kept_list(&KeptListInput::default())
-        .expect("bob list");
-    assert_eq!(bob_list.kept.len(), 1);
-    assert!(!bob_list.kept[0].has_typed);
-    let kept_id = bob_list.kept[0].kept_id.clone();
-    let bob_check = store
+        .expect("user_b list");
+    assert_eq!(user_b_list.kept.len(), 1);
+    assert!(!user_b_list.kept[0].has_typed);
+    let kept_id = user_b_list.kept[0].kept_id.clone();
+    let user_b_check = store
         .state_check(&StateCheckInput {
             text: None,
             kept_id: Some(kept_id.clone()),
         })
-        .expect("bob check");
-    assert!(bob_check.saved.expect("saved").typed.is_none());
+        .expect("user_b check");
+    assert!(user_b_check.saved.expect("saved").typed.is_none());
 
-    // Switch back to Alice -> sees ONLY Alice's kept text (not Unpaired's!).
-    owner.set(alice);
-    let alice_list = store
+    // Switch back to Account A -> sees ONLY Account A's kept text (not Unpaired's!).
+    owner.set(user_a);
+    let user_a_list = store
         .kept_list(&KeptListInput::default())
-        .expect("alice list");
-    assert!(alice_list.kept[0].has_typed);
-    let alice_check = store
+        .expect("user_a list");
+    assert!(user_a_list.kept[0].has_typed);
+    let user_a_check = store
         .state_check(&StateCheckInput {
             text: None,
             kept_id: Some(kept_id.clone()),
         })
-        .expect("alice check");
+        .expect("user_a check");
     assert_eq!(
-        alice_check.saved.expect("saved").typed,
-        Some(object(json!({"/draft/name": "Alice secret note"})))
+        user_a_check.saved.expect("saved").typed,
+        Some(object(json!({"/draft/name": "Account A private note"})))
     );
 
     // Switch back to Unpaired -> sees ONLY Unpaired's kept text.
@@ -397,8 +409,8 @@ fn zero_characters_of_typed_text_reach_the_syncular_replica() {
     const SENTINEL: &str = "TYPED-NEVER-REPLICATES-7741";
     let clock = ManualClock::at(T0);
     let hub = Hub::new();
-    let (source_a, replica_a) = hub.source("personal", "alice", "dev-a");
-    let (source_b, replica_b) = hub.source("personal", "alice", "dev-b");
+    let (source_a, replica_a) = hub.source("personal", "user_a", "dev-a");
+    let (source_b, replica_b) = hub.source("personal", "user_a", "dev-b");
     let dir_a = tempfile::tempdir().expect("dir_a");
     let dir_b = tempfile::tempdir().expect("dir_b");
     let policy = SyncPolicy {
@@ -406,7 +418,7 @@ fn zero_characters_of_typed_text_reach_the_syncular_replica() {
         wire_reach: true,
     }
     .fixed();
-    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "alice"));
+    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "user_a"));
 
     let composed_a = compose_with_owner(
         dir_a.path(),
@@ -437,12 +449,13 @@ fn zero_characters_of_typed_text_reach_the_syncular_replica() {
         .expect("upsert");
     let token = created.owner_token.expect("token");
 
+    let turn = turn_for(&composed_a.store, "synced_form");
     composed_a
         .store
         .typed_keep(TypedKeepInput {
             surface_id: "synced_form".to_owned(),
             typed: object(json!({"/draft/name": SENTINEL})),
-            turn: None,
+            turn,
         })
         .expect("typed_keep");
 
@@ -522,7 +535,7 @@ fn state_export_excludes_typed_by_default_and_includes_only_for_person_choice() 
     const TYPED_TEXT: &str = "UNSENT-EXPORT-TEXT-3319";
     let dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
-    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "alice"));
+    let owner = SwitchableOwner::new(TypedOwner::paired("https://hq.example", "user_a"));
     let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
         .expect("open store");
 
@@ -530,11 +543,12 @@ fn state_export_excludes_typed_by_default_and_includes_only_for_person_choice() 
         .surface_upsert(Caller::Agent, form_upsert("export_form"))
         .expect("upsert");
     let token = created.owner_token.expect("token");
+    let turn = turn_for(&store, "export_form");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "export_form".to_owned(),
             typed: object(json!({"/draft/name": TYPED_TEXT})),
-            turn: None,
+            turn,
         })
         .expect("typed_keep");
 
@@ -678,7 +692,7 @@ fn secret_fields_never_reach_disk_kept_or_export() {
         "/draft/public": PUBLIC,
         "/draft/api_key": SECRET_A,
         "/draft/api_key/nested": SECRET_A,
-        "/draft/auth": {"pin": SECRET_B, "user": "ana"},
+        "/draft/auth": {"pin": SECRET_B, "user": "user_a"},
         "/draft/pw": SECRET_C,
     }));
     validate::strip_secret_typed(&mut mixed, &secrets);
@@ -686,7 +700,7 @@ fn secret_fields_never_reach_disk_kept_or_export() {
         mixed,
         object(json!({
             "/draft/public": PUBLIC,
-            "/draft/auth": {"user": "ana"},
+            "/draft/auth": {"user": "user_a"},
         }))
     );
 
@@ -713,6 +727,7 @@ fn secret_fields_never_reach_disk_kept_or_export() {
         Receipt::Applied
     );
 
+    let secret_turn = turn_for(&store, "secret_form");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "secret_form".to_owned(),
@@ -722,7 +737,7 @@ fn secret_fields_never_reach_disk_kept_or_export() {
                 "/draft/auth/pin": SECRET_B,
                 "/draft/pw": SECRET_C,
             })),
-            turn: None,
+            turn: secret_turn,
         })
         .expect("typed_keep");
 
@@ -764,7 +779,7 @@ fn secret_fields_never_reach_disk_kept_or_export() {
         .typed_keep(TypedKeepInput {
             surface_id: "secret_form".to_owned(),
             typed: object(json!({"/draft/api_key": SECRET_A})),
-            turn: Some(got.turn),
+            turn: got.turn,
         })
         .expect("secret-only typed_keep erases");
     assert!(!raw_disk_contains(dir.path(), SECRET_A));
@@ -791,11 +806,12 @@ fn physical_erasure_on_clear_and_kept_remove_with_concurrent_reader_retry() {
     let token = created.owner_token.expect("token");
 
     // 1. Write and clear live typed text -> zero bytes on disk.
+    let turn = turn_for(&store, "erase_form");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "erase_form".to_owned(),
             typed: object(json!({"/draft/note": LIVE_SENTINEL})),
-            turn: None,
+            turn,
         })
         .expect("keep");
     assert!(raw_disk_contains(dir.path(), LIVE_SENTINEL));
@@ -804,7 +820,7 @@ fn physical_erasure_on_clear_and_kept_remove_with_concurrent_reader_retry() {
         .typed_keep(TypedKeepInput {
             surface_id: "erase_form".to_owned(),
             typed: Map::new(),
-            turn: None,
+            turn,
         })
         .expect("clear");
     assert!(!cleared.erasure_pending);
@@ -819,7 +835,7 @@ fn physical_erasure_on_clear_and_kept_remove_with_concurrent_reader_retry() {
         .typed_keep(TypedKeepInput {
             surface_id: "erase_form".to_owned(),
             typed: object(json!({"/draft/note": BUSY_SENTINEL})),
-            turn: None,
+            turn,
         })
         .expect("keep busy");
     assert!(raw_disk_contains(dir.path(), BUSY_SENTINEL));
@@ -832,7 +848,7 @@ fn physical_erasure_on_clear_and_kept_remove_with_concurrent_reader_retry() {
         .typed_keep(TypedKeepInput {
             surface_id: "erase_form".to_owned(),
             typed: Map::new(),
-            turn: None,
+            turn,
         })
         .expect("clear while reader busy");
     assert!(pending.erasure_pending);
@@ -858,7 +874,7 @@ fn physical_erasure_on_clear_and_kept_remove_with_concurrent_reader_retry() {
         .typed_keep(TypedKeepInput {
             surface_id: "erase_form".to_owned(),
             typed: object(json!({"/draft/note": KEPT_SENTINEL})),
-            turn: None,
+            turn,
         })
         .expect("keep for kept_remove");
     store
@@ -916,11 +932,12 @@ fn typed_bounds_validation_and_zero_leak_errors() {
         serde_json::to_vec(&exact).expect("json").len(),
         usize::try_from(LIMITS.typed_max_bytes).expect("usize")
     );
+    let turn = turn_for(&store, "bounds_form");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "bounds_form".to_owned(),
             typed: exact.clone(),
-            turn: None,
+            turn,
         })
         .expect("exact 65536 bytes fits");
 
@@ -932,7 +949,7 @@ fn typed_bounds_validation_and_zero_leak_errors() {
         .typed_keep(TypedKeepInput {
             surface_id: "bounds_form".to_owned(),
             typed: exact,
-            turn: None,
+            turn,
         })
         .expect_err("65537 bytes refused");
     assert_eq!(over_err.code(), Code::ResourceExhausted);
@@ -981,7 +998,7 @@ fn typed_bounds_validation_and_zero_leak_errors() {
             .typed_keep(TypedKeepInput {
                 surface_id: "bounds_form".to_owned(),
                 typed: bad_typed,
-                turn: None,
+                turn,
             })
             .expect_err("invalid typed refused");
         assert_eq!(err.reason(), Some(expected_reason));
@@ -1001,22 +1018,23 @@ fn typed_bounds_validation_and_zero_leak_errors() {
 fn retention_prioritizes_typed_panels_and_reports_typed_drops_per_owner() {
     let dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
-    let alice = TypedOwner::paired("https://hq.example", "alice");
-    let bob = TypedOwner::paired("https://hq.example", "bob");
-    let owner = SwitchableOwner::new(alice.clone());
+    let user_a = TypedOwner::paired("https://hq.example", "user_a");
+    let user_b = TypedOwner::paired("https://hq.example", "user_b");
+    let owner = SwitchableOwner::new(user_a);
     let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
         .expect("open store");
 
-    // 1. One agent-deleted panel WITH Alice's typed text (weight 1, has_typed = true).
+    // 1. One agent-deleted panel WITH Account A's typed text (weight 1, has_typed = true).
     let created = store
         .surface_upsert(Caller::Agent, form_upsert("typed_first"))
         .expect("upsert");
     let token = created.owner_token.expect("token");
+    let turn = turn_for(&store, "typed_first");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "typed_first".to_owned(),
             typed: object(json!({"/draft/name": "Keep me"})),
-            turn: None,
+            turn,
         })
         .expect("keep");
     store
@@ -1074,19 +1092,20 @@ fn retention_prioritizes_typed_panels_and_reports_typed_drops_per_owner() {
     );
     assert_eq!(list.typed_dropped, 0);
 
-    // 3. Now fill 20 MORE panels WITH Alice's typed text -> oldest typed panel
-    //    ("typed_first") must finally drop and increment `typed_dropped` for Alice ONLY.
+    // 3. Now fill 20 MORE panels WITH Account A's typed text -> oldest typed panel
+    //    ("typed_first") must finally drop and increment `typed_dropped` for Account A ONLY.
     for i in 0..LIMITS.kept_max_panels {
         let id = format!("typed_more_{i}");
         let created = store
             .surface_upsert(Caller::Agent, form_upsert(&id))
             .expect("upsert");
         let tok = created.owner_token.expect("tok");
+        let turn = turn_for(&store, &id);
         store
             .typed_keep(TypedKeepInput {
                 surface_id: id.clone(),
                 typed: object(json!({"/draft/name": format!("Draft {i}")})),
-                turn: None,
+                turn,
             })
             .expect("keep");
         store
@@ -1100,21 +1119,21 @@ fn retention_prioritizes_typed_panels_and_reports_typed_drops_per_owner() {
             .expect("delete");
     }
 
-    let alice_list = store
+    let user_a_list = store
         .kept_list(&KeptListInput::default())
-        .expect("alice list");
-    assert_eq!(alice_list.typed_dropped, 1);
-    assert!(!alice_list
+        .expect("user_a list");
+    assert_eq!(user_a_list.typed_dropped, 1);
+    assert!(!user_a_list
         .kept
         .iter()
         .any(|k| k.surface_id == "typed_first"));
 
-    // Bob's `typed_dropped` stays 0!
-    owner.set(bob);
-    let bob_list = store
+    // Account B's `typed_dropped` stays 0!
+    owner.set(user_b);
+    let user_b_list = store
         .kept_list(&KeptListInput::default())
-        .expect("bob list");
-    assert_eq!(bob_list.typed_dropped, 0);
+        .expect("user_b list");
+    assert_eq!(user_b_list.typed_dropped, 0);
 }
 
 /// Dismissing a token-holding panel carries typed text into `kept_typed` and
@@ -1131,11 +1150,12 @@ fn person_dismiss_carries_typed_to_kept_and_clears_live_typed() {
         .expect("upsert");
     let token = created.owner_token.expect("token");
 
+    let turn = turn_for(&store, "dismiss_me");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "dismiss_me".to_owned(),
             typed: object(json!({"/draft/name": "Before dismiss"})),
-            turn: None,
+            turn,
         })
         .expect("keep");
 
@@ -1217,11 +1237,12 @@ fn schema_v7_migrates_cleanly_to_v8() {
     assert!(!list.kept[0].has_typed);
     assert_eq!(list.typed_dropped, 0);
 
+    let turn = turn_for(&upgraded, "legacy_v7");
     upgraded
         .typed_keep(TypedKeepInput {
             surface_id: "legacy_v7".to_owned(),
             typed: object(json!({"/draft/name": "After v8 upgrade"})),
-            turn: None,
+            turn,
         })
         .expect("typed_keep after upgrade");
     let got = upgraded
@@ -1257,11 +1278,12 @@ fn partial_clear_and_edit_physically_erase_old_bytes_with_concurrent_reader_retr
         "/draft/name": MARKER_ONE,
         "/draft/note": MARKER_TWO,
     }));
+    let turn = turn_for(&store, "partial_erase");
     let kept = store
         .typed_keep(TypedKeepInput {
             surface_id: "partial_erase".to_owned(),
             typed: initial,
-            turn: None,
+            turn,
         })
         .expect("keep two fields");
     assert!(!kept.erasure_pending);
@@ -1278,7 +1300,7 @@ fn partial_clear_and_edit_physically_erase_old_bytes_with_concurrent_reader_retr
         .typed_keep(TypedKeepInput {
             surface_id: "partial_erase".to_owned(),
             typed: object(json!({"/draft/note": MARKER_TWO})),
-            turn: Some(kept.turn),
+            turn: kept.turn,
         })
         .expect("partial clear");
     assert!(
@@ -1325,7 +1347,7 @@ fn partial_clear_and_edit_physically_erase_old_bytes_with_concurrent_reader_retr
         .typed_keep(TypedKeepInput {
             surface_id: "partial_erase".to_owned(),
             typed: object(json!({"/draft/note": REPLACED_TWO})),
-            turn: Some(after_retry.turn),
+            turn: after_retry.turn,
         })
         .expect("replace field");
     assert!(
@@ -1355,6 +1377,7 @@ fn partial_clear_and_edit_physically_erase_old_bytes_with_concurrent_reader_retr
 
     // Purely additive update (adding a new field while existing field stays identical)
     // does not report erasure_pending even while a reader is held.
+    let reopened_turn = turn_for(&reopened, "partial_erase");
     let reader3 = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("reader3");
     reader3
         .execute_batch("BEGIN DEFERRED; SELECT typed FROM typed;")
@@ -1366,7 +1389,7 @@ fn partial_clear_and_edit_physically_erase_old_bytes_with_concurrent_reader_retr
                 "/draft/note": REPLACED_TWO,
                 "/draft/name": "Added sibling"
             })),
-            turn: None,
+            turn: reopened_turn,
         })
         .expect("additive update");
     assert!(!added.erasure_pending);
@@ -1380,20 +1403,21 @@ fn partial_clear_and_edit_physically_erase_old_bytes_with_concurrent_reader_retr
 fn thirty_day_expiry_increments_typed_dropped_per_owner() {
     let dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
-    let alice = TypedOwner::paired("https://hq.example", "alice");
-    let bob = TypedOwner::paired("https://hq.example", "bob");
-    let owner = SwitchableOwner::new(alice.clone());
+    let user_a = TypedOwner::paired("https://hq.example", "user_a");
+    let user_b = TypedOwner::paired("https://hq.example", "user_b");
+    let owner = SwitchableOwner::new(user_a.clone());
     let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
         .expect("open store");
 
     store
         .surface_upsert(Caller::Person, form_upsert("expiring_panel"))
         .expect("upsert");
+    let turn = turn_for(&store, "expiring_panel");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "expiring_panel".to_owned(),
-            typed: object(json!({"/draft/note": "alice unsent note"})),
-            turn: None,
+            typed: object(json!({"/draft/note": "user_a unsent note"})),
+            turn,
         })
         .expect("keep");
     store
@@ -1428,40 +1452,41 @@ fn thirty_day_expiry_increments_typed_dropped_per_owner() {
     assert!(expired_now.kept.is_empty());
     assert_eq!(
         expired_now.typed_dropped, 1,
-        "day-30 expiry must immediately report typed_dropped for Alice"
+        "day-30 expiry must immediately report typed_dropped for Account A"
     );
 
-    // Reopen must keep count at 1 for Alice (persisted, not double-counted) and 0 for Bob.
+    // Reopen must keep count at 1 for Account A (persisted, not double-counted) and 0 for Account B.
     drop(store);
     let reopened =
         Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider()).expect("reopen");
     assert_eq!(
         reopened
             .kept_list(&KeptListInput::default())
-            .expect("alice after reopen")
+            .expect("user_a after reopen")
             .typed_dropped,
         1
     );
-    owner.set(bob.clone());
+    owner.set(user_b.clone());
     assert_eq!(
         reopened
             .kept_list(&KeptListInput::default())
-            .expect("bob after reopen")
+            .expect("user_b after reopen")
             .typed_dropped,
         0
     );
 
-    // Also test startup expiry on reopen (`kept_at_opening`): create a second typed panel for Alice,
+    // Also test startup expiry on reopen (`kept_at_opening`): create a second typed panel for Account A,
     // advance clock to day 29, close store, advance past day 30, and reopen.
-    owner.set(alice);
+    owner.set(user_a);
     reopened
         .surface_upsert(Caller::Person, form_upsert("expiring_on_reopen"))
         .expect("upsert 2");
+    let turn2 = turn_for(&reopened, "expiring_on_reopen");
     reopened
         .typed_keep(TypedKeepInput {
             surface_id: "expiring_on_reopen".to_owned(),
-            typed: object(json!({"/draft/note": "alice second note"})),
-            turn: None,
+            typed: object(json!({"/draft/note": "user_a second note"})),
+            turn: turn2,
         })
         .expect("keep 2");
     reopened
@@ -1482,16 +1507,16 @@ fn thirty_day_expiry_increments_typed_dropped_per_owner() {
 
     let reopened2 =
         Store::open_local_with_owner(dir.path(), clock, owner.provider()).expect("reopen 2");
-    let alice_after = reopened2
+    let user_a_after = reopened2
         .kept_list(&KeptListInput::default())
-        .expect("alice list 2");
-    assert!(alice_after.kept.is_empty());
-    assert_eq!(alice_after.typed_dropped, 2);
-    owner.set(bob);
+        .expect("user_a list 2");
+    assert!(user_a_after.kept.is_empty());
+    assert_eq!(user_a_after.typed_dropped, 2);
+    owner.set(user_b);
     assert_eq!(
         reopened2
             .kept_list(&KeptListInput::default())
-            .expect("bob list 2")
+            .expect("user_b list 2")
             .typed_dropped,
         0
     );
@@ -1507,9 +1532,9 @@ fn thirty_day_expiry_increments_typed_dropped_per_owner() {
 fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
     let dir = tempfile::tempdir().expect("dir");
     let clock = ManualClock::at(T0);
-    let alice = TypedOwner::paired("https://hq.example", "alice");
-    let bob = TypedOwner::paired("https://hq.example", "bob");
-    let owner = SwitchableOwner::new(alice.clone());
+    let user_a = TypedOwner::paired("https://hq.example", "user_a");
+    let user_b = TypedOwner::paired("https://hq.example", "user_b");
+    let owner = SwitchableOwner::new(user_a.clone());
     let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
         .expect("open store");
 
@@ -1517,23 +1542,25 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
         store
             .surface_upsert(Caller::Person, form_upsert(id))
             .expect("upsert");
+        let turn_a = turn_for(&store, id);
         store
             .typed_keep(TypedKeepInput {
                 surface_id: id.to_owned(),
-                typed: object(json!({"/draft/note": "alice sample"})),
-                turn: None,
+                typed: object(json!({"/draft/note": "user_a sample"})),
+                turn: turn_a,
             })
-            .expect("alice keep");
+            .expect("user_a keep");
         if id == "shared" {
-            owner.set(bob.clone());
+            owner.set(user_b.clone());
+            let turn_b = turn_for(&store, id);
             store
                 .typed_keep(TypedKeepInput {
                     surface_id: id.to_owned(),
-                    typed: object(json!({"/draft/note": "bob sample"})),
-                    turn: None,
+                    typed: object(json!({"/draft/note": "user_b sample"})),
+                    turn: turn_b,
                 })
-                .expect("bob keep");
-            owner.set(alice.clone());
+                .expect("user_b keep");
+            owner.set(user_a.clone());
         }
         store
             .surface_delete(
@@ -1546,26 +1573,28 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
             .expect("dismiss");
     }
 
-    // Also create a live panel with corrupt live `typed` for Alice (and intact live `typed` for Bob).
+    // Also create a live panel with corrupt live `typed` for Account A (and intact live `typed` for Account B).
     store
         .surface_upsert(Caller::Person, form_upsert("live_damaged"))
         .expect("upsert live");
+    let live_turn_a = turn_for(&store, "live_damaged");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "live_damaged".to_owned(),
-            typed: object(json!({"/draft/note": "alice live"})),
-            turn: None,
+            typed: object(json!({"/draft/note": "user_a live"})),
+            turn: live_turn_a,
         })
-        .expect("alice live keep");
-    owner.set(bob.clone());
+        .expect("user_a live keep");
+    owner.set(user_b.clone());
+    let live_turn_b = turn_for(&store, "live_damaged");
     store
         .typed_keep(TypedKeepInput {
             surface_id: "live_damaged".to_owned(),
-            typed: object(json!({"/draft/note": "bob live"})),
-            turn: None,
+            typed: object(json!({"/draft/note": "user_b live"})),
+            turn: live_turn_b,
         })
-        .expect("bob live keep");
-    owner.set(alice.clone());
+        .expect("user_b live keep");
+    owner.set(user_a.clone());
     drop(store);
 
     // Corrupt cells directly in SQLite.
@@ -1581,9 +1610,9 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
            WHERE kept_seq = (SELECT seq FROM kept WHERE surface_id = 'intact'); \
          UPDATE kept_typed SET typed = '{' \
            WHERE kept_seq = (SELECT seq FROM kept WHERE surface_id = 'shared') \
-             AND owner_person = 'alice'; \
+             AND owner_person = 'user_a'; \
          UPDATE typed SET typed = '{' \
-           WHERE surface_id = 'live_damaged' AND owner_person = 'alice';",
+           WHERE surface_id = 'live_damaged' AND owner_person = 'user_a';",
     )
     .expect("corrupt cells");
     drop(db);
@@ -1592,7 +1621,7 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
         Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider()).expect("reopen");
     let list = store
         .kept_list(&KeptListInput::default())
-        .expect("alice list");
+        .expect("user_a list");
     assert_eq!(list.kept.len(), 5);
 
     let mut shared_kept_id = String::new();
@@ -1612,7 +1641,7 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
             assert!(checked.parts.is_none());
             assert_eq!(
                 checked.saved.expect("saved").typed,
-                Some(object(json!({"/draft/note": "alice sample"})))
+                Some(object(json!({"/draft/note": "user_a sample"})))
             );
         } else {
             assert!(!checked.drawable, "{} must not be drawable", row.surface_id);
@@ -1643,33 +1672,33 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
         "damaged kept rows must stay preserved after refused restore"
     );
 
-    // Bob is completely unaffected on the shared kept row and on the live panel.
-    owner.set(bob.clone());
-    let bob_check = store
+    // Account B is completely unaffected on the shared kept row and on the live panel.
+    owner.set(user_b);
+    let user_b_check = store
         .state_check(&StateCheckInput {
             text: None,
             kept_id: Some(shared_kept_id),
         })
-        .expect("bob check");
-    assert!(bob_check.drawable);
-    assert!(bob_check.parts.is_none());
+        .expect("user_b check");
+    assert!(user_b_check.drawable);
+    assert!(user_b_check.parts.is_none());
     assert_eq!(
-        bob_check.saved.expect("bob saved").typed,
-        Some(object(json!({"/draft/note": "bob sample"})))
+        user_b_check.saved.expect("user_b saved").typed,
+        Some(object(json!({"/draft/note": "user_b sample"})))
     );
     assert_eq!(
         store
             .typed_get(TypedGetInput {
                 surface_id: "live_damaged".to_owned(),
             })
-            .expect("bob live typed_get")
+            .expect("user_b live typed_get")
             .typed,
-        object(json!({"/draft/note": "bob live"}))
+        object(json!({"/draft/note": "user_b live"}))
     );
 
-    // Alice's damaged live `typed` row returns an error on `typed_get` and
+    // Account A's damaged live `typed` row returns an error on `typed_get` and
     // `state_export(include_typed: true)`, while `include_typed: false` still works.
-    owner.set(alice.clone());
+    owner.set(user_a);
     let live_err = store
         .typed_get(TypedGetInput {
             surface_id: "live_damaged".to_owned(),
@@ -1700,35 +1729,72 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
         )
         .is_ok());
 
-    // Also test invalid UTF-8 in live `typed`.
+    // Also test invalid UTF-8 in live `typed`: unissued turn after reopen is
+    // refused (C2), whereas a live session that already held a valid turn heals it.
     drop(store);
     let db2 = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db2");
     db2.execute(
         "UPDATE typed SET typed = CAST(x'ff' AS TEXT) \
-         WHERE surface_id = 'live_damaged' AND owner_person = 'alice'",
+         WHERE surface_id = 'live_damaged' AND owner_person = 'user_a'",
         [],
     )
     .expect("corrupt utf8 live");
     drop(db2);
-    let store =
-        Store::open_local_with_owner(dir.path(), clock, owner.provider()).expect("reopen 2");
+    let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
+        .expect("reopen 2");
     assert!(store
         .typed_get(TypedGetInput {
             surface_id: "live_damaged".to_owned(),
         })
         .is_err());
-    // Overwriting with valid typed text heals the live row.
+    assert_eq!(
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "live_damaged".to_owned(),
+                typed: object(json!({"/draft/note": "forged"})),
+                turn: live_turn_a,
+            })
+            .expect_err("stale pre-reopen turn must be refused")
+            .code(),
+        Code::Conflict
+    );
+
+    // Live panel with valid turn before disk corruption heals cleanly.
+    store
+        .surface_upsert(Caller::Person, form_upsert("live_heal"))
+        .expect("upsert heal");
+    let heal_turn = turn_for(&store, "live_heal");
     store
         .typed_keep(TypedKeepInput {
-            surface_id: "live_damaged".to_owned(),
-            typed: object(json!({"/draft/note": "healed"})),
-            turn: None,
+            surface_id: "live_heal".to_owned(),
+            typed: object(json!({"/draft/note": "before corrupt"})),
+            turn: heal_turn,
         })
-        .expect("heal live typed");
+        .expect("seed heal");
+    let db3 = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db3");
+    db3.execute(
+        "UPDATE typed SET typed = CAST(x'ff' AS TEXT) \
+         WHERE surface_id = 'live_heal' AND owner_person = 'user_a'",
+        [],
+    )
+    .expect("corrupt utf8 live_heal");
+    drop(db3);
+    assert!(store
+        .typed_get(TypedGetInput {
+            surface_id: "live_heal".to_owned(),
+        })
+        .is_err());
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "live_heal".to_owned(),
+            typed: object(json!({"/draft/note": "healed"})),
+            turn: heal_turn,
+        })
+        .expect("valid turn heals corrupt live typed");
     assert_eq!(
         store
             .typed_get(TypedGetInput {
-                surface_id: "live_damaged".to_owned(),
+                surface_id: "live_heal".to_owned(),
             })
             .expect("healed typed_get")
             .typed,
@@ -1769,4 +1835,848 @@ fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
             "corrupt kept_typed row {corrupt} must be demoted and evicted before valid history"
         );
     }
+}
+
+/// C1: Switching the authoritative owner between reading Account A's kept state
+/// and committing `surface_restore` (both Restore beside and Restore here) MUST
+/// abort with `CONFLICT` (`a2ui_typed_owner_changed`), leaving Account B with
+/// zero typed text from A and keeping A's kept state intact.
+#[test]
+fn c1_restore_beside_and_restore_here_abort_on_mid_call_owner_switch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let user_a = TypedOwner::paired("https://hq.example", "user_a");
+    let user_b = TypedOwner::paired("https://hq.example", "user_b");
+    let owner = SwitchableOwner::new(user_a.clone());
+    let store = Store::open_local_with_owner(dir.path(), clock, owner.provider()).expect("open");
+
+    let created = store
+        .surface_upsert(Caller::Agent, form_upsert("c1_panel"))
+        .expect("upsert");
+    let _token = created.owner_token.expect("token");
+    let turn = turn_for(&store, "c1_panel");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "c1_panel".to_owned(),
+            typed: object(json!({"/draft/name": "Account A draft"})),
+            turn,
+        })
+        .expect("keep A");
+    store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "c1_panel".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss");
+    let kept_id = store
+        .kept_list(&KeptListInput::default())
+        .expect("list")
+        .kept[0]
+        .kept_id
+        .clone();
+
+    // 1. Restore beside: first snapshot returns A (reading kept), second returns B (commit).
+    let calls_beside = AtomicUsize::new(0);
+    let a1 = user_a.clone();
+    let b1 = user_b.clone();
+    store.set_owner_provider(Arc::new(move || {
+        if calls_beside.fetch_add(1, Ordering::SeqCst) == 0 {
+            OwnerSnapshot::new(a1.clone(), 10)
+        } else {
+            OwnerSnapshot::new(b1.clone(), 11)
+        }
+    }));
+    let beside_err = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(kept_id.clone()),
+            here: None,
+        })
+        .expect_err("restore beside must abort on mid-call owner switch");
+    assert_eq!(beside_err.code(), Code::Conflict);
+    assert_eq!(beside_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    // Verify no restored panel was created for B, no typed row written, and A's kept state is intact.
+    owner.set(user_b.clone());
+    store.set_owner_provider(owner.provider());
+    assert_eq!(
+        store
+            .watch(
+                Caller::Person,
+                keeper_a2ui_api::op::StateWatchInput::default()
+            )
+            .expect("watch")
+            .opening(),
+        0
+    );
+    let conn_c1 = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    let live_typed_count: i64 = conn_c1
+        .query_row("SELECT COUNT(*) FROM typed", [], |r| r.get(0))
+        .expect("count");
+    assert_eq!(live_typed_count, 0);
+    drop(conn_c1);
+    owner.set(user_a.clone());
+    assert_eq!(
+        store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(kept_id.clone()),
+            })
+            .expect("check A")
+            .saved
+            .expect("saved")
+            .typed,
+        Some(object(json!({"/draft/name": "Account A draft"})))
+    );
+
+    // 2. Restore here: switch owner between reading kept state and commit.
+    let calls_here = AtomicUsize::new(0);
+    let a2 = user_a.clone();
+    let b2 = user_b.clone();
+    store.set_owner_provider(Arc::new(move || {
+        if calls_here.fetch_add(1, Ordering::SeqCst) == 0 {
+            OwnerSnapshot::new(a2.clone(), 20)
+        } else {
+            OwnerSnapshot::new(b2.clone(), 21)
+        }
+    }));
+    let here_err = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(kept_id.clone()),
+            here: Some("c1_panel".to_owned()),
+        })
+        .expect_err("restore here must abort on mid-call owner switch");
+    assert_eq!(here_err.code(), Code::Conflict);
+    assert_eq!(here_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    // Verify c1_panel stays dismissed (not restored for B), and A's kept row is untouched.
+    owner.set(user_b);
+    store.set_owner_provider(owner.provider());
+    assert!(store
+        .typed_get(TypedGetInput {
+            surface_id: "c1_panel".to_owned(),
+        })
+        .is_err());
+    owner.set(user_a);
+    assert_eq!(
+        store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(kept_id),
+            })
+            .expect("check A after aborted restore here")
+            .saved
+            .expect("saved")
+            .typed,
+        Some(object(json!({"/draft/name": "Account A draft"})))
+    );
+}
+
+/// C2: `TypedKeepInput.turn` is required in the wire contract and `typed_keep`
+/// refuses any unissued or forged turn token with `CONFLICT`.
+#[test]
+fn c2_typed_keep_requires_active_rust_issued_turn() {
+    // Missing `turn` must fail deserialization.
+    let missing_turn: Result<TypedKeepInput, _> = serde_json::from_value(json!({
+        "surface_id": "panel",
+        "typed": {"/draft/name": "unscoped"}
+    }));
+    assert!(
+        missing_turn.is_err(),
+        "turnless TypedKeepInput must fail decode"
+    );
+
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+    store
+        .surface_upsert(Caller::Person, form_upsert("panel"))
+        .expect("upsert");
+
+    for forged in [0_u64, 1, 42, u64::MAX] {
+        let err = store
+            .typed_keep(TypedKeepInput {
+                surface_id: "panel".to_owned(),
+                typed: object(json!({"/draft/name": "forged"})),
+                turn: forged,
+            })
+            .expect_err("unissued turn must be refused");
+        assert_eq!(err.code(), Code::Conflict);
+        assert_eq!(err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+    }
+    assert!(store
+        .typed_get(TypedGetInput {
+            surface_id: "panel".to_owned(),
+        })
+        .expect("typed_get")
+        .typed
+        .is_empty());
+}
+
+/// H1: Unobserved `A -> B -> A` (where epoch advances without calling the store
+/// while on B) and reopening the store (under B or even under A) MUST invalidate
+/// every previously issued turn token.
+#[test]
+fn h1_unobserved_aba_and_reopen_invalidate_prior_turns() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let user_a = TypedOwner::paired("https://hq.example", "user_a");
+    let user_b = TypedOwner::paired("https://hq.example", "user_b");
+    let owner = SwitchableOwner::new(user_a.clone());
+    let store =
+        Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider()).expect("open");
+    store
+        .surface_upsert(Caller::Person, form_upsert("panel"))
+        .expect("upsert");
+
+    let turn_a1 = turn_for(&store, "panel");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "panel".to_owned(),
+            typed: object(json!({"/draft/name": "initial A"})),
+            turn: turn_a1,
+        })
+        .expect("seed A");
+
+    // Unobserved A -> B -> A: no store call happens while B is active.
+    owner.set(user_b.clone());
+    owner.set(user_a.clone());
+    let aba_err = store
+        .typed_keep(TypedKeepInput {
+            surface_id: "panel".to_owned(),
+            typed: object(json!({"/draft/name": "stale ABA"})),
+            turn: turn_a1,
+        })
+        .expect_err("unobserved A -> B -> A must reject stale turn");
+    assert_eq!(aba_err.code(), Code::Conflict);
+    assert_eq!(aba_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    let turn_a2 = turn_for(&store, "panel");
+    assert_ne!(turn_a2, turn_a1);
+    drop(store);
+
+    // Reopen under B: pre-reopen turn must be rejected with CONFLICT.
+    owner.set(user_b);
+    let reopened_b = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
+        .expect("reopen B");
+    let reopen_b_err = reopened_b
+        .typed_keep(TypedKeepInput {
+            surface_id: "panel".to_owned(),
+            typed: object(json!({"/draft/name": "stale across reopen B"})),
+            turn: turn_a2,
+        })
+        .expect_err("reopen under B must reject prior store turn");
+    assert_eq!(reopen_b_err.code(), Code::Conflict);
+    assert_eq!(reopen_b_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+    drop(reopened_b);
+
+    // Reopen even under A: prior store lifetime's turn must still be rejected.
+    owner.set(user_a);
+    let reopened_a =
+        Store::open_local_with_owner(dir.path(), clock, owner.provider()).expect("reopen A");
+    let reopen_a_err = reopened_a
+        .typed_keep(TypedKeepInput {
+            surface_id: "panel".to_owned(),
+            typed: object(json!({"/draft/name": "stale across reopen A"})),
+            turn: turn_a2,
+        })
+        .expect_err("reopen under A must reject prior store turn");
+    assert_eq!(reopen_a_err.code(), Code::Conflict);
+    assert_eq!(reopen_a_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+}
+
+/// H2: Account B cannot destroy Account A's recoverable `kept_typed` via
+/// `kept_remove(kept_id)`, `kept_remove(panel_id)`, or `surface_restore(here)`.
+#[test]
+fn h2_other_owner_cannot_destroy_kept_typed_via_remove_or_restore_here() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let user_a = TypedOwner::paired("https://hq.example", "user_a");
+    let user_b = TypedOwner::paired("https://hq.example", "user_b");
+    let owner = SwitchableOwner::new(user_a.clone());
+    let store = Store::open_local_with_owner(dir.path(), clock, owner.provider()).expect("open");
+
+    let created = store
+        .surface_upsert(Caller::Agent, form_upsert("shared_kept"))
+        .expect("upsert");
+    let tok = created.owner_token.expect("tok");
+    let turn_a = turn_for(&store, "shared_kept");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "shared_kept".to_owned(),
+            typed: object(json!({"/draft/name": "A kept text"})),
+            turn: turn_a,
+        })
+        .expect("keep A");
+    // Dismiss once (creates kept row #1 with A's typed text).
+    store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "shared_kept".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss 1");
+    let list1 = store.kept_list(&KeptListInput::default()).expect("list 1");
+    let kept_id_a = list1.kept[0].kept_id.clone();
+    let panel_id = list1.kept[0].panel_id.clone();
+
+    // Redraw same panel (same panel_id), dismiss untyped (creates kept row #2 without A's typing).
+    let mut redraw = form_upsert("shared_kept");
+    redraw.owner_token = Some(tok);
+    store.surface_upsert(Caller::Agent, redraw).expect("redraw");
+    store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "shared_kept".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss 2 untyped");
+
+    // Switch to B.
+    owner.set(user_b.clone());
+
+    // 1. B calling kept_remove(kept_id) on A's typed kept row MUST refuse with CONFLICT.
+    let rm_one_err = store
+        .kept_remove(&KeptRemoveInput {
+            kept_id: Some(kept_id_a.clone()),
+            ..KeptRemoveInput::default()
+        })
+        .expect_err("B cannot delete A's kept_id");
+    assert_eq!(rm_one_err.code(), Code::Conflict);
+    assert_eq!(rm_one_err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    // 2. B calling kept_remove(panel_id) removes ONLY the untyped row and preserves A's row.
+    let rm_panel = store
+        .kept_remove(&KeptRemoveInput {
+            panel_id: Some(panel_id.clone()),
+            ..KeptRemoveInput::default()
+        })
+        .expect("B removes untyped row of panel");
+    assert_eq!(rm_panel.removed, 1);
+
+    // A second panel-wide remove by B when ONLY A's typed row remains MUST refuse with CONFLICT.
+    let rm_panel_again = store
+        .kept_remove(&KeptRemoveInput {
+            panel_id: Some(panel_id),
+            ..KeptRemoveInput::default()
+        })
+        .expect_err("B cannot delete panel's remaining A-typed row");
+    assert_eq!(rm_panel_again.code(), Code::Conflict);
+    assert_eq!(rm_panel_again.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    // 3. B calling surface_restore(here) on A's kept row MUST preserve A's kept_typed!
+    store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(kept_id_a.clone()),
+            here: Some("shared_kept".to_owned()),
+        })
+        .expect("B restore here succeeds while preserving A's kept row");
+    assert!(store
+        .typed_get(TypedGetInput {
+            surface_id: "shared_kept".to_owned(),
+        })
+        .expect("B live typed empty")
+        .typed
+        .is_empty());
+
+    // Switch back to A -> A STILL recovers its exact kept typed text!
+    owner.set(user_a);
+    let a_check = store
+        .state_check(&StateCheckInput {
+            text: None,
+            kept_id: Some(kept_id_a),
+        })
+        .expect("A still reads kept row");
+    assert!(a_check.drawable);
+    assert_eq!(
+        a_check.saved.expect("saved").typed,
+        Some(object(json!({"/draft/name": "A kept text"})))
+    );
+}
+
+/// H6: A delayed `typed_keep` carrying the pre-restore turn token MUST be
+/// rejected with `CONFLICT` after `surface_restore(here)` bumps the surface
+/// epoch, never overwriting freshly restored text.
+#[test]
+fn h6_delayed_typed_keep_cannot_overwrite_restored_panel() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+    store
+        .surface_upsert(Caller::Person, form_upsert("panel"))
+        .expect("upsert");
+    let t0 = turn_for(&store, "panel");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "panel".to_owned(),
+            typed: object(json!({"/draft/name": "Restored text"})),
+            turn: t0,
+        })
+        .expect("seed");
+    store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "panel".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss");
+    let kept_id = store
+        .kept_list(&KeptListInput::default())
+        .expect("list")
+        .kept[0]
+        .kept_id
+        .clone();
+    let copy_id = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(kept_id.clone()),
+            here: None,
+        })
+        .expect("restore beside")
+        .surface_id;
+    let old_turn = turn_for(&store, &copy_id);
+
+    // Restore here bumps the surface epoch and invalidates `old_turn`.
+    store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(kept_id),
+            here: Some(copy_id.clone()),
+        })
+        .expect("restore here");
+
+    let err = store
+        .typed_keep(TypedKeepInput {
+            surface_id: copy_id.clone(),
+            typed: object(json!({"/draft/name": "Delayed outdated edit"})),
+            turn: old_turn,
+        })
+        .expect_err("delayed pre-restore typed_keep must be refused");
+    assert_eq!(err.code(), Code::Conflict);
+    assert_eq!(err.reason(), Some(reason::TYPED_OWNER_CHANGED));
+
+    assert_eq!(
+        store
+            .typed_get(TypedGetInput {
+                surface_id: copy_id,
+            })
+            .expect("typed_get after delayed write")
+            .typed,
+        object(json!({"/draft/name": "Restored text"}))
+    );
+}
+
+/// H8: Secret-field filtering covers arrays + RFC 6901 escapes
+/// (`/draft/a~1b/0/p~0in`), root `/draft` bindings in saved files, and
+/// definition updates that reclassify an ordinary field as secret.
+#[test]
+fn h8_secret_filtering_covers_arrays_root_draft_and_definition_reclassification() {
+    const ARRAY_SECRET: &str = "SYNTHETIC-ARRAY-SECRET-930154";
+    const RECLASSIFIED_SECRET: &str = "SYNTHETIC-RECLASSIFIED-SECRET-448821";
+    const VISIBLE: &str = "VISIBLE-SIBLING-112233";
+
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+
+    // 1. Secret nested inside array with RFC 6901 escaped segments.
+    let def_array = json!({
+        "catalog_id": "keeper:a2ui/v2",
+        "components": [
+            {"id": "root", "component": "TextField", "secret": true, "value": {"@path": "/draft/a~1b/0/p~0in"}}
+        ]
+    })
+    .to_string();
+    assert_eq!(
+        store.arrive(Arrival {
+            surface_id: "arr_form".to_owned(),
+            remote: Remote::Surface {
+                epoch: 1,
+                definition_rev: 1,
+                title: None,
+                definition: Some(def_array),
+            },
+        }),
+        Receipt::Applied
+    );
+    let arr_turn = turn_for(&store, "arr_form");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "arr_form".to_owned(),
+            typed: object(json!({
+                "/draft/a~1b": [{"p~in": ARRAY_SECRET, "visible": VISIBLE}]
+            })),
+            turn: arr_turn,
+        })
+        .expect("keep array");
+    assert!(
+        !raw_disk_contains(dir.path(), ARRAY_SECRET),
+        "secret inside array must never reach disk"
+    );
+    assert!(raw_disk_contains(dir.path(), VISIBLE));
+    assert_eq!(
+        store
+            .typed_get(TypedGetInput {
+                surface_id: "arr_form".to_owned(),
+            })
+            .expect("get array")
+            .typed,
+        object(json!({"/draft/a~1b": [{"visible": VISIBLE}]}))
+    );
+
+    // 2. Root `/draft` secret in saved file strips all descendants even when refused.
+    store
+        .surface_upsert(Caller::Person, form_upsert("root_sec"))
+        .expect("upsert root_sec");
+    let root_turn = turn_for(&store, "root_sec");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "root_sec".to_owned(),
+            typed: object(json!({"/draft/name": "root descendant"})),
+            turn: root_turn,
+        })
+        .expect("seed root_sec");
+    let file = store
+        .state_export(
+            Caller::Person,
+            StateExportInput {
+                surface_id: "root_sec".to_owned(),
+                owner_token: None,
+                tags: None,
+                include_typed: Some(true),
+            },
+        )
+        .expect("export");
+    let mut val: Value = serde_json::from_str(&file.text).expect("json");
+    val["components"][1]["secret"] = json!(true);
+    val["components"][1]["value"]["@path"] = json!("/draft");
+    let checked = store
+        .state_check(&StateCheckInput {
+            text: Some(val.to_string()),
+            kept_id: None,
+        })
+        .expect("check root secret");
+    assert!(!checked.drawable);
+    assert!(
+        checked.saved.and_then(|s| s.typed).is_none(),
+        "root /draft secret must strip all descendants from state_check output"
+    );
+
+    // 3. Definition update reclassifying an ordinary field as secret strips
+    //    live `typed` and physically erases it off disk (and out of replaced kept rows).
+    let def_pub = json!({
+        "catalog_id": "keeper:a2ui/v2",
+        "components": [
+            {"id": "root", "component": "Column", "children": ["pub", "sec"]},
+            {"id": "pub", "component": "TextField", "value": {"@path": "/draft/public"}},
+            {"id": "sec", "component": "TextField", "value": {"@path": "/draft/reclass"}}
+        ]
+    })
+    .to_string();
+    assert_eq!(
+        store.arrive(Arrival {
+            surface_id: "reclass_form".to_owned(),
+            remote: Remote::Surface {
+                epoch: 1,
+                definition_rev: 1,
+                title: None,
+                definition: Some(def_pub),
+            },
+        }),
+        Receipt::Applied
+    );
+    let reclass_turn = turn_for(&store, "reclass_form");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "reclass_form".to_owned(),
+            typed: object(json!({
+                "/draft/public": VISIBLE,
+                "/draft/reclass": RECLASSIFIED_SECRET
+            })),
+            turn: reclass_turn,
+        })
+        .expect("seed before reclass");
+    assert!(raw_disk_contains(dir.path(), RECLASSIFIED_SECRET));
+
+    // Same-document definition update marks `/draft/reclass` as secret!
+    let def_sec = json!({
+        "catalog_id": "keeper:a2ui/v2",
+        "components": [
+            {"id": "root", "component": "Column", "children": ["pub", "sec"]},
+            {"id": "pub", "component": "TextField", "value": {"@path": "/draft/public"}},
+            {"id": "sec", "component": "TextField", "secret": true, "value": {"@path": "/draft/reclass"}}
+        ]
+    })
+    .to_string();
+    assert_eq!(
+        store.arrive(Arrival {
+            surface_id: "reclass_form".to_owned(),
+            remote: Remote::Surface {
+                epoch: 1,
+                definition_rev: 2,
+                title: None,
+                definition: Some(def_sec),
+            },
+        }),
+        Receipt::Applied
+    );
+    assert!(
+        !raw_disk_contains(dir.path(), RECLASSIFIED_SECRET),
+        "reclassified secret must be physically erased from db/wal/shm"
+    );
+    assert_eq!(
+        store
+            .typed_get(TypedGetInput {
+                surface_id: "reclass_form".to_owned(),
+            })
+            .expect("get after reclass")
+            .typed,
+        object(json!({"/draft/public": VISIBLE}))
+    );
+}
+
+/// H9: Corrupt live `typed` JSON on the destination panel MUST refuse
+/// `surface_restore(here)` cleanly without modifying the live panel, creating an
+/// unusable Undo backup, or consuming the source kept state.
+#[test]
+fn h9_corrupt_live_typed_refuses_restore_here_without_creating_broken_undo() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+    store
+        .surface_upsert(Caller::Person, form_upsert("panel"))
+        .expect("upsert");
+    let t0 = turn_for(&store, "panel");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "panel".to_owned(),
+            typed: object(json!({"/draft/name": "Good kept text"})),
+            turn: t0,
+        })
+        .expect("seed");
+    store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "panel".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss");
+    let kept_id = store
+        .kept_list(&KeptListInput::default())
+        .expect("list")
+        .kept[0]
+        .kept_id
+        .clone();
+    let copy_id = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(kept_id.clone()),
+            here: None,
+        })
+        .expect("restore beside")
+        .surface_id;
+
+    // Corrupt live `typed` JSON directly on disk.
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    conn.execute(
+        "UPDATE typed SET typed = '[' WHERE surface_id = ?1",
+        [&copy_id],
+    )
+    .expect("corrupt");
+    drop(conn);
+
+    // Restore here must refuse with SAVED_DAMAGED and leave kept_id unconsumed.
+    let err = store
+        .surface_restore(&SurfaceRestoreInput {
+            text: None,
+            kept_id: Some(kept_id.clone()),
+            here: Some(copy_id.clone()),
+        })
+        .expect_err("corrupt live typed must refuse restore here");
+    assert_eq!(err.reason(), Some(reason::SAVED_DAMAGED));
+
+    let kept_after = store
+        .kept_list(&KeptListInput::default())
+        .expect("kept after");
+    assert_eq!(kept_after.kept.len(), 1);
+    assert_eq!(kept_after.kept[0].kept_id, kept_id);
+    assert!(store
+        .typed_get(TypedGetInput {
+            surface_id: copy_id,
+        })
+        .is_err());
+}
+
+/// M1: Corrupt drop counters (`i64::MAX` or negative values in
+/// `kept_typed_dropped`) MUST NOT block 30-day expiry or suppress drop
+/// notifications.
+#[test]
+fn m1_corrupt_drop_counter_max_and_negative_do_not_break_expiry() {
+    // Case 1: i64::MAX saturates without SQLite integer overflow and physically expires draft.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let store = Store::open_local(dir.path(), clock.clone()).expect("open");
+        store
+            .surface_upsert(Caller::Person, form_upsert("panel"))
+            .expect("upsert");
+        let turn = turn_for(&store, "panel");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "panel".to_owned(),
+                typed: object(json!({"/draft/name": "EXPIRE-MAX-MARKER"})),
+                turn,
+            })
+            .expect("keep");
+        store
+            .surface_delete(
+                Caller::Person,
+                SurfaceInput {
+                    surface_id: "panel".to_owned(),
+                    owner_token: None,
+                },
+            )
+            .expect("dismiss");
+        let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+        conn.execute(
+            "INSERT INTO kept_typed_dropped VALUES ('', '', 9223372036854775807)",
+            [],
+        )
+        .expect("seed max");
+        for _ in 0..31 {
+            clock.advance(LIMITS.kept_ttl_ms / 30);
+            let _ = store.kept_list(&KeptListInput::default()).expect("list");
+        }
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM kept_typed", [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(
+            remaining, 0,
+            "expired draft must be deleted even at i64::MAX"
+        );
+        let list = store.kept_list(&KeptListInput::default()).expect("list");
+        assert!(list.kept.is_empty());
+        assert_eq!(list.typed_dropped, i64::MAX as u64);
+    }
+
+    // Case 2: negative counter is clamped to 0 so later drops are reported accurately.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let clock = ManualClock::at(T0);
+        let user_a = TypedOwner::paired("https://hq.example", "user_a");
+        let owner = SwitchableOwner::new(user_a);
+        let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
+            .expect("open");
+        store
+            .surface_upsert(Caller::Person, form_upsert("panel"))
+            .expect("upsert");
+        let turn = turn_for(&store, "panel");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: "panel".to_owned(),
+                typed: object(json!({"/draft/name": "EXPIRE-NEG-MARKER"})),
+                turn,
+            })
+            .expect("keep");
+        store
+            .surface_delete(
+                Caller::Person,
+                SurfaceInput {
+                    surface_id: "panel".to_owned(),
+                    owner_token: None,
+                },
+            )
+            .expect("dismiss");
+        let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+        conn.execute(
+            "INSERT INTO kept_typed_dropped VALUES ('https://hq.example', 'user_a', -5)",
+            [],
+        )
+        .expect("seed negative");
+        drop(conn);
+
+        assert_eq!(
+            store
+                .kept_list(&KeptListInput::default())
+                .expect("read negative clamped")
+                .typed_dropped,
+            0
+        );
+        for _ in 0..31 {
+            clock.advance(LIMITS.kept_ttl_ms / 30);
+            let _ = store.kept_list(&KeptListInput::default()).expect("list");
+        }
+        let after = store.kept_list(&KeptListInput::default()).expect("after");
+        assert!(after.kept.is_empty());
+        assert_eq!(
+            after.typed_dropped, 1,
+            "negative metadata must be clamped before recording a drop"
+        );
+    }
+}
+
+/// M2: `kept_list.bytes` reports only owner-visible bytes (base kept bytes plus
+/// ONLY the caller's own `kept_typed` bytes), never leaking another account's
+/// typed byte count.
+#[test]
+fn m2_kept_list_bytes_excludes_other_owners_kept_typed() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let user_a = TypedOwner::paired("https://hq.example", "user_a");
+    let user_b = TypedOwner::paired("https://hq.example", "user_b");
+    let owner = SwitchableOwner::new(user_a.clone());
+    let store = Store::open_local_with_owner(dir.path(), clock, owner.provider()).expect("open");
+
+    store
+        .surface_upsert(Caller::Person, form_upsert("panel"))
+        .expect("upsert");
+    let turn_a = turn_for(&store, "panel");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "panel".to_owned(),
+            typed: object(json!({"/draft/name": "A-private-26-byte-payload"})),
+            turn: turn_a,
+        })
+        .expect("keep A");
+    store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "panel".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss");
+
+    let conn = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    let (total_bytes, a_typed_bytes): (u64, u64) = conn
+        .query_row(
+            "SELECT k.bytes, kt.bytes FROM kept k JOIN kept_typed kt ON k.seq = kt.kept_seq",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("bytes");
+    assert!(a_typed_bytes > 0);
+
+    // Account A sees base + A's typed bytes.
+    let list_a = store.kept_list(&KeptListInput::default()).expect("list A");
+    assert!(list_a.kept[0].has_typed);
+    assert_eq!(list_a.kept[0].bytes, total_bytes);
+
+    // Account B sees base bytes ONLY (zero leakage of A's typed size).
+    owner.set(user_b);
+    let list_b = store.kept_list(&KeptListInput::default()).expect("list B");
+    assert!(!list_b.kept[0].has_typed);
+    assert_eq!(list_b.kept[0].bytes, total_bytes - a_typed_bytes);
 }

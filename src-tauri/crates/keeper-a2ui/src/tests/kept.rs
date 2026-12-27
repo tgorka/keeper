@@ -4001,14 +4001,17 @@ fn erasure_pending_aba_race_never_clears_newer_failure_and_completes_wipe() {
         ) -> Result<Option<String>, PortError> {
             self.inner.typed_get(surface_id, owner)
         }
+        fn surface_typed_raw(&self, surface_id: &str) -> Result<Vec<Option<String>>, PortError> {
+            self.inner.surface_typed_raw(surface_id)
+        }
         fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
             self.inner.typed_dropped(owner)
         }
-        fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
-            self.inner.remove_kept(kept_id)
+        fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+            self.inner.remove_kept(kept_id, owner)
         }
-        fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
-            self.inner.remove_kept_of(panel_id)
+        fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+            self.inner.remove_kept_of(panel_id, owner)
         }
         fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
             let step = {

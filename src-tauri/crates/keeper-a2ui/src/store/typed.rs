@@ -3,14 +3,13 @@
 //!
 //! Typed text lives exclusively in `a2ui.db` on this device (never replicated
 //! by `SyncularBackend`, never read by agents), strictly partitioned by the
-//! daemon's authoritative [`TypedOwner`] `(server, person)`. A monotonic
-//! `turn` counter increments whenever the active owner changes so a stale
-//! frontend debounce after an account switch is refused with `CONFLICT`
-//! (`a2ui_typed_owner_changed`) and writes nothing. Secret-marked fields are
-//! stripped before touching disk, and typed values are never logged or quoted
-//! in errors.
-
-use std::sync::atomic::Ordering;
+//! daemon's authoritative [`TypedOwner`] `(server, person)`. Every `typed_get`
+//! issues a random 53-bit `turn` token bound to `(owner_snapshot, surface_id,
+//! surface_epoch)`, and `typed_keep` requires that exact active token —
+//! refusing missing, unknown, cross-reopen, unobserved `A -> B -> A`, or
+//! pre-restore delayed writes with `CONFLICT` (`a2ui_typed_owner_changed`).
+//! Secret-marked fields are stripped before touching disk, and typed values are
+//! never logged or quoted in errors.
 
 use keeper_a2ui_api::op::{TypedGetInput, TypedGetOutput, TypedKeepInput, TypedKeepOutput};
 use keeper_a2ui_api::{reason, Change, TypedOwner};
@@ -53,9 +52,10 @@ impl Store {
     /// updating an existing row removes, shortens, or replaces previously
     /// persisted bytes.
     ///
-    /// Commits durably to SQLite BEFORE returning `Ok`. Refuses with
-    /// `CONFLICT` (`a2ui_typed_owner_changed`) when `input.turn` does not match
-    /// the current owner's turn, writing nothing.
+    /// Commits durably to SQLite BEFORE returning `Ok`. Requires a valid active
+    /// Rust-issued `input.turn` token matching the current owner snapshot and
+    /// live surface document epoch; otherwise refuses with `CONFLICT`
+    /// (`a2ui_typed_owner_changed`) and writes nothing.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -69,14 +69,9 @@ impl Store {
             let now = self.clock.now_ms();
             let (turn, revision, erased) = {
                 let inner = self.write()?;
-                let (owner, turn) = self.current_owner()?;
-                if input.turn.is_some_and(|expected| expected != turn) {
-                    return Err(A2uiError::refuse(
-                        reason::TYPED_OWNER_CHANGED,
-                        "the signed-in account changed; read typed text again before writing",
-                    ));
-                }
                 let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
+                let owner =
+                    self.verify_typed_turn(&input.surface_id, live.row.epoch, input.turn)?;
                 let secrets = validate::secret_draft_paths(components_of(live));
                 let mut typed = input.typed;
                 validate::strip_secret_typed(&mut typed, &secrets);
@@ -86,7 +81,7 @@ impl Store {
                         surface_id: input.surface_id.clone(),
                         owner,
                     }])?;
-                    (turn, revision, true)
+                    (input.turn, revision, true)
                 } else {
                     let ordered = keys_in_order(typed);
                     let removed_or_replaced =
@@ -108,25 +103,11 @@ impl Store {
                         bytes,
                         updated_at_ms: now,
                     }])?;
-                    (turn, revision, removed_or_replaced)
+                    (input.turn, revision, removed_or_replaced)
                 }
             };
             let erasure_pending = if erased {
-                let seen = self.erasure_pending.load(Ordering::Acquire);
-                match self.backend.wipe(now) {
-                    Ok(()) => {
-                        self.clear_erasure_pending(seen);
-                        false
-                    }
-                    Err(error) => {
-                        self.mark_erasure_pending();
-                        tracing::warn!(
-                            %error,
-                            "a2ui: the file is rewritten later, typed text was cleared"
-                        );
-                        true
-                    }
-                }
+                self.wipe_after_erasure(now)
             } else {
                 false
             };
@@ -142,7 +123,8 @@ impl Store {
     }
 
     /// `a2ui.typed_get`: read the current authoritative owner's unsent typed
-    /// text for a live surface, along with the current monotonic owner turn.
+    /// text for a live surface, along with the active owner + document turn
+    /// token.
     #[cfg_attr(
         not(any(test, feature = "module")),
         allow(dead_code, reason = "bound by module.rs under the `module` feature")
@@ -152,7 +134,7 @@ impl Store {
         validate::surface_id(&input.surface_id)?;
         let inner = self.read()?;
         let live = Self::reach(&inner, Key::Person, &input.surface_id, false)?;
-        let (owner, turn) = self.current_owner()?;
+        let (owner, turn) = self.issue_typed_turn(&input.surface_id, live.row.epoch)?;
         let typed = self.live_typed_for(&input.surface_id, &owner, components_of(live))?;
         Ok(TypedGetOutput {
             surface_id: input.surface_id,

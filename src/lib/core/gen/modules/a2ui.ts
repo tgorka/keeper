@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "a70f5c235c578df23387f8b80c18dbe31c210cf08c0efce14645eed7859ffccb";
+export const MODULE_DIGEST = "ce1a57cb6cfd6f706c5c11f63f7d9557d15b169278c43ca6214b6d2e207ca09d";
 
 export type { A2uiBatchVm };
 
@@ -601,7 +601,8 @@ export type TypedGetInput = {
 export type TypedGetOutput = {
   surface_id: string;
   /**
-   * The current monotonic account turn to pass back to `a2ui.typed_keep`.
+   * The active account and panel document turn token to pass back to
+   * `a2ui.typed_keep`.
    */
   turn: number;
   /**
@@ -620,12 +621,12 @@ export type TypedGetOutput = {
 export type TypedKeepInput = {
   surface_id: string;
   /**
-   * The monotonic account turn returned by `a2ui.typed_get` or an earlier
-   * `a2ui.typed_keep`. When provided and stale after an account change, the
-   * write is refused with `CONFLICT` (`a2ui_typed_owner_changed`) and
-   * nothing is written.
+   * The required token returned by `a2ui.typed_get` for the active account
+   * and panel document generation. Missing, unknown, or stale tokens are
+   * refused with `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is
+   * written.
    */
-  turn?: number | null;
+  turn: number;
   /**
    * Unsent typed values keyed by RFC 6901 `/draft/...` pointers. Secret
    * fields are stripped and never stored.
@@ -647,7 +648,7 @@ export type TypedKeepOutput = {
   erasure_pending?: boolean;
   surface_id: string;
   /**
-   * The current account turn after the commit.
+   * The current account and document turn token after the commit.
    */
   turn: number;
 };

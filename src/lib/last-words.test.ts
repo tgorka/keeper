@@ -156,3 +156,25 @@ it("drains edits typed while window_end flush is in flight before calling window
   expect(windowEndSaid).toHaveBeenCalledWith(7, 11);
   expect(base.peekTyped("test_form")).toEqual({ "/draft/note": "revision two" });
 });
+
+it("does not acknowledge window_end when A2UI typed_keep hits an owner conflict (H3)", async () => {
+  const components = [
+    { id: "root", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+  ];
+  const base = createMemoryA2uiTransport();
+  resetA2uiAppForTest(base.transport);
+  startA2uiSurfaces();
+  base.agent.upsert("account_form", { components });
+  await settle();
+
+  a2uiApp().rememberDraft("account_form", { note: "Account A pending" });
+  base.setOwner("account-b");
+
+  const stop = followEnd();
+  say({ page: 7, token: 20, keep: true });
+  await settle();
+  stop();
+
+  expect(base.peekTyped("account_form")).toBeNull();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+});

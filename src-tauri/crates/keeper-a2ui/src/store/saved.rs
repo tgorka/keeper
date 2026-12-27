@@ -6,8 +6,10 @@
 //!
 //! A file is a text from outside, whoever saved it: it passes the checks a
 //! drawn definition and its `/state` pass, whole or not at all. Its digest
-//! only tells that somebody changed it. No owner token, no action and nothing
-//! typed is ever written into one, and nothing of a file's content is logged.
+//! only tells that somebody changed it. No owner token, no action and no
+//! secret field is ever written into one; unsent typed text is left out by
+//! default and included only when the person opts in via `include_typed: true`,
+//! and nothing of a file's content is logged.
 
 use std::collections::BTreeSet;
 
@@ -18,7 +20,8 @@ use keeper_a2ui_api::op::{
 use keeper_a2ui_api::saved::KeptWhy;
 use keeper_a2ui_api::saved::{SavedPanel, FORMAT, MEMBERS};
 use keeper_a2ui_api::{
-    reason, Change, KeptState, KeptWhole, SnapshotRow, StateCodec, SurfaceRow, UndoTarget, LIMITS,
+    reason, Change, KeptState, KeptWhole, OwnerSnapshot, SnapshotRow, StateCodec, SurfaceRow,
+    TypedOwner, UndoTarget, LIMITS,
 };
 use keeper_graph_protocol::{okf, tag};
 use loro::LoroDoc;
@@ -113,7 +116,7 @@ fn in_order(value: Value) -> Value {
     }
 }
 
-pub(super) fn keys_in_order(map: Map<String, Value>) -> Map<String, Value> {
+pub(crate) fn keys_in_order(map: Map<String, Value>) -> Map<String, Value> {
     let mut entries: Vec<(String, Value)> = map.into_iter().collect();
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     entries
@@ -659,7 +662,9 @@ impl Store {
     /// `a2ui.state_export`: a live surface as the text of one `*.panel.json`
     /// file. It writes no file, and it says to an agent what
     /// `a2ui.state_snapshot` says to it, with the panel's id and slot: no
-    /// owner token, no action, nothing typed.
+    /// owner token, no action, and no unsent typed text unless the person
+    /// explicitly opts in via `include_typed: true` (secret fields are never
+    /// written).
     ///
     /// # Errors
     /// As [`Store::state_get`]; `a2ui_tags`; `a2ui_json_depth` for a state nested deeper
@@ -701,7 +706,7 @@ impl Store {
                 .as_ref()
                 .ok_or_else(A2uiError::unknown_surface)?;
             let typed = if caller == Caller::Person && input.include_typed == Some(true) {
-                let (owner, _) = self.current_owner()?;
+                let owner = self.owner_snapshot()?.owner;
                 let map = self.live_typed_for(&input.surface_id, &owner, &definition.components)?;
                 (!map.is_empty()).then_some(map)
             } else {
@@ -883,7 +888,22 @@ impl Store {
             None
         };
         if let Some(kept) = &kept {
-            self.keepable(kept)?;
+            // Validate every owner's live typed row on the displaced surface
+            // before replacing it so Restore here never produces an unusable
+            // Undo backup (H9).
+            let live_typed_rows = self.backend.surface_typed_raw(&live.row.surface_id)?;
+            let mut live_typed_bytes: u64 = 0;
+            for raw in &live_typed_rows {
+                let Some(text) = raw.as_deref().filter(|t| parse_kept_typed(t).is_some()) else {
+                    return Err(A2uiError::refuse(
+                        reason::SAVED_DAMAGED,
+                        "the present panel's unsent typed text is damaged and cannot be kept",
+                    ));
+                };
+                live_typed_bytes =
+                    live_typed_bytes.saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
+            }
+            self.keepable_with_extra(kept, live_typed_bytes)?;
             // Validate the backup through the exact restore path (including any
             // digest and slot envelope added when restoring back `here`) so we
             // never replace a live panel with an unusable backup (D-125).
@@ -967,7 +987,8 @@ impl Store {
         declared: &[&str],
     ) -> Result<StateCheckOutput, A2uiError> {
         self.retry_erasure();
-        let reading = self.reading(input.text.as_deref(), input.kept_id.as_deref())?;
+        let owner = self.owner_snapshot()?.owner;
+        let reading = self.reading_for(input.text.as_deref(), input.kept_id.as_deref(), &owner)?;
         let (drawn, refused) = match (&reading.refused, &reading.panel) {
             (Some(refused), _) => (None, Some(refused.clone())),
             (None, None) => (None, Some(damaged())),
@@ -1018,11 +1039,17 @@ impl Store {
         })
     }
 
-    /// The saved state a caller names: a file's text or a kept state's id.
-    fn reading(&self, text: Option<&str>, kept_id: Option<&str>) -> Result<Reading, A2uiError> {
+    /// The saved state a caller names: a file's text or a kept state's id,
+    /// exposing kept unsent typing strictly for `owner`.
+    fn reading_for(
+        &self,
+        text: Option<&str>,
+        kept_id: Option<&str>,
+        owner: &TypedOwner,
+    ) -> Result<Reading, A2uiError> {
         match (text, kept_id) {
             (Some(text), None) => Ok(Reading::of(text)),
-            (None, Some(kept_id)) => Ok(Reading::of_kept(self.kept_state(kept_id)?)),
+            (None, Some(kept_id)) => Ok(Reading::of_kept(self.kept_state_for(kept_id, owner)?)),
             _ => Err(A2uiError::refuse(
                 reason::SAVED_SOURCE,
                 "a file's text or a kept state's id, one of the two",
@@ -1060,10 +1087,17 @@ impl Store {
         };
         let bytes = input.text.as_ref().map_or(0, String::len);
         traced(&id, bytes, || {
-            // Every check of the saved state runs before the write lock, as an
-            // upsert's do.
+            // Capture the authoritative owner snapshot ONCE before reading any
+            // kept typing, and revalidate it under the store write lock right
+            // before committing so an account switch mid-restore can never
+            // transfer A's draft to B (C1).
             validate::surface_id(&id)?;
-            let reading = self.reading(input.text.as_deref(), input.kept_id.as_deref())?;
+            let initial_owner = self.owner_snapshot()?;
+            let reading = self.reading_for(
+                input.text.as_deref(),
+                input.kept_id.as_deref(),
+                &initial_owner.owner,
+            )?;
             if let Some(refused) = reading.refused {
                 return Err(refused);
             }
@@ -1071,10 +1105,12 @@ impl Store {
             let drawn = self.draw_saved(&panel)?;
             let (revision, undo) = if input.here.is_some() {
                 // A kept state that is drawn in the place of its panel is live again
-                // and kept no more: undoing to and fro takes two places among the
-                // kept ones and not ten. A look beside takes nothing.
+                // and kept no more for this owner (while preserving the row if
+                // another account holds `kept_typed` on it). A look beside takes
+                // nothing.
                 let taken = input.kept_id.as_ref().map(|kept_id| Change::TakeKept {
                     kept_id: kept_id.clone(),
+                    owner: initial_owner.owner.clone(),
                 });
                 self.restore_here(
                     &id,
@@ -1083,9 +1119,13 @@ impl Store {
                     declared,
                     taken,
                     reading.terminal_undo.as_ref(),
+                    &initial_owner,
                 )?
             } else {
-                (self.restore_beside(&id, panel, drawn)?, None)
+                (
+                    self.restore_beside(&id, panel, drawn, &initial_owner)?,
+                    None,
+                )
             };
             let out = SurfaceRestoreOutput {
                 surface_id: id.clone(),
@@ -1106,6 +1146,10 @@ impl Store {
     /// The surface stays what it is: its token, its marks and its slot. An agent
     /// that has the token finds `surface_restored` in the action log, and changes
     /// nothing until it has read that ([`Live::heard`]).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one cohesive restore-here commit"
+    )]
     fn restore_here(
         &self,
         id: &str,
@@ -1114,6 +1158,7 @@ impl Store {
         declared: &[&str],
         taken: Option<Change>,
         terminal_undo: Option<&(String, UndoTarget)>,
+        initial_owner: &OwnerSnapshot,
     ) -> Result<(u64, Option<String>), A2uiError> {
         let mut inner = self.write()?;
         let live = inner
@@ -1158,7 +1203,7 @@ impl Store {
                 keys_in_order(map)
             })
             .filter(|map| !map.is_empty());
-        let (owner, _) = self.current_owner()?;
+        let had_live_backup = plan.kept.is_some();
         let mut changes: Vec<Change> = taken.into_iter().collect();
         changes.extend(plan.kept.map(Change::KeepState));
         changes.push(Change::PutSurface(row.clone()));
@@ -1167,26 +1212,40 @@ impl Store {
             snapshot: Some(drawn.snapshot),
             covered: live.deltas_held,
         });
+        if had_live_backup {
+            changes.push(Change::ClearSurfaceTyped {
+                surface_id: id.to_owned(),
+            });
+        }
         if let Some(typed) = restored_typed {
             let json =
                 serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
             let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
             changes.push(Change::PutTyped {
                 surface_id: id.to_owned(),
-                owner,
+                owner: initial_owner.owner.clone(),
                 typed: json,
                 bytes,
                 updated_at_ms: now,
             });
-        } else {
+        } else if !had_live_backup {
             changes.push(Change::DeleteTyped {
                 surface_id: id.to_owned(),
-                owner,
+                owner: initial_owner.owner.clone(),
             });
         }
         changes.extend(told);
 
+        // Revalidate owner snapshot inside the write lock right before commit (C1).
+        if self.owner_snapshot()? != *initial_owner {
+            return Err(A2uiError::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "the signed-in account changed during restore; try again",
+            ));
+        }
+
         self.backend.commit(&changes)?;
+        self.prune_typed_turns(id, Some(row.epoch));
 
         let live = inner
             .surfaces
@@ -1209,7 +1268,13 @@ impl Store {
     /// (`wire_authored`), for that is what is drawn: it leaves this device
     /// only to a target the wire reaches. In a full store it takes the place
     /// of a dismissed surface, at once, and never of a live one.
-    fn restore_beside(&self, id: &str, panel: SavedPanel, drawn: Drawn) -> Result<u64, A2uiError> {
+    fn restore_beside(
+        &self,
+        id: &str,
+        panel: SavedPanel,
+        drawn: Drawn,
+        initial_owner: &OwnerSnapshot,
+    ) -> Result<u64, A2uiError> {
         let mut inner = self.write()?;
         if inner.surfaces.contains_key(id) {
             return Err(A2uiError::internal("a random surface id came twice"));
@@ -1252,17 +1317,24 @@ impl Store {
             covered: 0,
         });
         if let Some(typed) = restored_typed {
-            let (owner, _) = self.current_owner()?;
             let json =
                 serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
             let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
             changes.push(Change::PutTyped {
                 surface_id: id.to_owned(),
-                owner,
+                owner: initial_owner.owner.clone(),
                 typed: json,
                 bytes,
                 updated_at_ms: row.last_active_ms,
             });
+        }
+
+        // Revalidate owner snapshot inside the write lock right before commit (C1).
+        if self.owner_snapshot()? != *initial_owner {
+            return Err(A2uiError::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "the signed-in account changed during restore; try again",
+            ));
         }
 
         self.backend.commit(&changes)?;

@@ -547,12 +547,11 @@ pub struct TypedKeepInput {
     /// Unsent typed values keyed by RFC 6901 `/draft/...` pointers. Secret
     /// fields are stripped and never stored.
     pub typed: Map<String, Value>,
-    /// The monotonic account turn returned by `a2ui.typed_get` or an earlier
-    /// `a2ui.typed_keep`. When provided and stale after an account change, the
-    /// write is refused with `CONFLICT` (`a2ui_typed_owner_changed`) and
-    /// nothing is written.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn: Option<u64>,
+    /// The required token returned by `a2ui.typed_get` for the active account
+    /// and panel document generation. Missing, unknown, or stale tokens are
+    /// refused with `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is
+    /// written.
+    pub turn: u64,
 }
 
 /// `a2ui.typed_keep`'s answer, returned only after the write is committed
@@ -562,7 +561,7 @@ pub struct TypedKeepInput {
 #[serde(deny_unknown_fields)]
 pub struct TypedKeepOutput {
     pub surface_id: String,
-    /// The current account turn after the commit.
+    /// The current account and document turn token after the commit.
     pub turn: u64,
     /// True when clearing typed text could not rewrite freed pages off disk
     /// yet because another reader held the database open; the rewrite stays
@@ -590,6 +589,7 @@ pub struct TypedGetOutput {
     /// The current signed-in account's unsent typed values keyed by
     /// `/draft/...` pointers; empty when none is kept.
     pub typed: Map<String, Value>,
-    /// The current monotonic account turn to pass back to `a2ui.typed_keep`.
+    /// The active account and panel document turn token to pass back to
+    /// `a2ui.typed_keep`.
     pub turn: u64,
 }

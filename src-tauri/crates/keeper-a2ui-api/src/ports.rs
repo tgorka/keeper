@@ -72,8 +72,37 @@ impl TypedOwner {
     }
 }
 
-/// Provides the current authoritative [`TypedOwner`] for the local process.
-pub type OwnerProvider = Arc<dyn Fn() -> TypedOwner + Send + Sync>;
+/// A point-in-time snapshot of the daemon's authoritative [`TypedOwner`]
+/// paired with a monotonic transition `epoch`.
+///
+/// `epoch` strictly advances on every sign-in, sign-out, unpair, server
+/// change, removal, or account switch so that even an unobserved `A -> B -> A`
+/// cycle invalidates tokens issued before the transition.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct OwnerSnapshot {
+    pub owner: TypedOwner,
+    pub epoch: u64,
+}
+
+impl OwnerSnapshot {
+    /// Construct a snapshot from `owner` and its monotonic transition `epoch`.
+    #[must_use]
+    pub const fn new(owner: TypedOwner, epoch: u64) -> Self {
+        Self { owner, epoch }
+    }
+
+    /// Snapshot for the distinct local-unpaired identity at `epoch`.
+    #[must_use]
+    pub const fn local_unpaired(epoch: u64) -> Self {
+        Self {
+            owner: TypedOwner::local_unpaired(),
+            epoch,
+        }
+    }
+}
+
+/// Provides the current authoritative [`OwnerSnapshot`] for the local process.
+pub type OwnerProvider = Arc<dyn Fn() -> OwnerSnapshot + Send + Sync>;
 
 /// What a port could not do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +116,9 @@ pub enum PortError {
     Header,
     /// A kept state named by a take or removal is no longer there.
     UnknownKept,
+    /// A kept state holds unsent typed text belonging to another account and
+    /// cannot be removed by the current account.
+    OtherOwnerTyped,
 }
 
 impl fmt::Display for PortError {
@@ -96,6 +128,9 @@ impl fmt::Display for PortError {
             Self::Codec(detail) => write!(f, "a2ui state codec failed: {detail}"),
             Self::Header => f.write_str("a2ui blob has no known codec header"),
             Self::UnknownKept => f.write_str("no such kept state"),
+            Self::OtherOwnerTyped => {
+                f.write_str("kept state holds unsent typed text for another account")
+            }
         }
     }
 }
@@ -359,15 +394,20 @@ pub enum Change {
     /// goes as well. This and those below are this device's alone: a replicating
     /// backend hands nothing of them on.
     KeepState(KeptState),
-    /// A kept state is drawn in the place of its panel, and kept no more.
-    /// Fails with [`PortError::UnknownKept`] unless it removes exactly one row.
-    TakeKept { kept_id: String },
+    /// A kept state is drawn in the place of its panel, and kept no more for
+    /// `owner` (preserving the row intact if another account holds `kept_typed`
+    /// on it). Fails with [`PortError::UnknownKept`] if no matching row exists.
+    TakeKept { kept_id: String, owner: TypedOwner },
     /// The person removes one kept state. Fails with [`PortError::UnknownKept`]
-    /// unless it removes exactly one row.
-    RemoveKept { kept_id: String },
-    /// The person removes every kept state of a panel. Fails with
-    /// [`PortError::UnknownKept`] if none was there.
-    RemoveKeptOf { panel_id: String },
+    /// if absent, or [`PortError::OtherOwnerTyped`] if another account holds
+    /// `kept_typed` on it.
+    RemoveKept { kept_id: String, owner: TypedOwner },
+    /// The person removes every kept state of a panel that does not hold
+    /// another account's `kept_typed` (and clears `owner`'s own `kept_typed`
+    /// from any shared row). Fails with [`PortError::UnknownKept`] if none was
+    /// there, or [`PortError::OtherOwnerTyped`] if all rows belong exclusively
+    /// to another account's typing.
+    RemoveKeptOf { panel_id: String, owner: TypedOwner },
     /// The person removes a surface the store left where it lies
     /// ([`StateBackend::set_aside`]), from this device only.
     RemoveLeft { surface_id: String },
@@ -392,6 +432,14 @@ pub enum Change {
     /// dismissed or replaced (after `KeepState` has carried it into
     /// `kept_typed`). Never replicated.
     ClearSurfaceTyped { surface_id: String },
+    /// Re-filter every owner's live unsent typed row on `surface_id` against
+    /// newly secret-marked `/draft/...` paths after a definition update,
+    /// stripping or deleting matching entries and marking disk erasure when any
+    /// bytes were removed. Never replicated.
+    StripTypedSecrets {
+        surface_id: String,
+        secret_paths: Vec<String>,
+    },
 }
 
 /// What one surface id's removed documents leave behind: the highest epoch
@@ -537,6 +585,14 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::Storage`].
     fn typed_get(&self, surface_id: &str, owner: &TypedOwner) -> Result<Option<String>, PortError>;
 
+    /// Every owner's raw live `typed` JSON text for `surface_id` (`None` where
+    /// a stored row is not valid UTF-8 text), so `restore_here` can validate
+    /// displaced live typing before creating an Undo backup.
+    ///
+    /// # Errors
+    /// [`PortError::Storage`].
+    fn surface_typed_raw(&self, surface_id: &str) -> Result<Vec<Option<String>>, PortError>;
+
     /// How many kept states holding unsent typed text for `owner` have been
     /// dropped under a storage bound on this device.
     ///
@@ -544,21 +600,27 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::Storage`].
     fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError>;
 
-    /// Remove one kept state by `kept_id`, regardless of whether its metadata
-    /// columns are readable. Returns the exact number of rows deleted in the
-    /// transaction, or [`PortError::UnknownKept`] if zero rows matched.
+    /// Remove one kept state by `kept_id` on behalf of `owner`, refusing with
+    /// [`PortError::OtherOwnerTyped`] if another account holds `kept_typed` on
+    /// it. Returns the exact number of rows deleted in the transaction, or
+    /// [`PortError::UnknownKept`] if zero rows matched.
     ///
     /// # Errors
-    /// [`PortError::UnknownKept`] or [`PortError::Storage`].
-    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError>;
+    /// [`PortError::UnknownKept`], [`PortError::OtherOwnerTyped`], or
+    /// [`PortError::Storage`].
+    fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError>;
 
-    /// Remove every kept state of `panel_id`, regardless of whether its
-    /// metadata columns are readable. Returns the exact number of rows deleted
-    /// in the transaction, or [`PortError::UnknownKept`] if zero rows matched.
+    /// Remove every kept state of `panel_id` on behalf of `owner`, preserving
+    /// any kept row carrying another account's `kept_typed` (clearing only
+    /// `owner`'s own `kept_typed` from shared rows). Returns the number of
+    /// `kept` rows deleted, [`PortError::UnknownKept`] if zero rows matched, or
+    /// [`PortError::OtherOwnerTyped`] if every row belonged exclusively to
+    /// another account's typing.
     ///
     /// # Errors
-    /// [`PortError::UnknownKept`] or [`PortError::Storage`].
-    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError>;
+    /// [`PortError::UnknownKept`], [`PortError::OtherOwnerTyped`], or
+    /// [`PortError::Storage`].
+    fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError>;
 
     /// Rewrite what is on the disk without the pieces of kept states that were
     /// removed, if any were since it was done last. It takes as long as the whole
@@ -717,18 +779,23 @@ mod tests {
             fn typed_get(&self, _: &str, _: &TypedOwner) -> Result<Option<String>, PortError> {
                 Ok(None)
             }
+            fn surface_typed_raw(&self, _: &str) -> Result<Vec<Option<String>>, PortError> {
+                Ok(Vec::new())
+            }
             fn typed_dropped(&self, _: &TypedOwner) -> Result<u64, PortError> {
                 Ok(0)
             }
-            fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+            fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
                 self.commit(&[Change::RemoveKept {
                     kept_id: kept_id.to_owned(),
+                    owner: owner.clone(),
                 }])?;
                 Ok(1)
             }
-            fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+            fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
                 self.commit(&[Change::RemoveKeptOf {
                     panel_id: panel_id.to_owned(),
+                    owner: owner.clone(),
                 }])?;
                 Ok(1)
             }

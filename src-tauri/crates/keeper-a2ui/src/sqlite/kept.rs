@@ -417,13 +417,22 @@ fn raw_blobs_intact(integrity: &RawIntegrity, blobs: &[(i64, Vec<u8>)]) -> bool 
 }
 
 /// A kept state's row at `now`; `None` where a column of it is not what it should
-/// be, and for a word of a why this keeper does not know.
-fn kept_row(row: &Row<'_>, seen: Seen, now: u64, has_typed: bool) -> Option<KeptRow> {
+/// be, and for a word of a why this keeper does not know. `other_typed_bytes` is
+/// subtracted so one account's private `kept_typed` byte length never leaks into
+/// another account's `kept_list` output (Story 1.4, M2).
+fn kept_row(
+    row: &Row<'_>,
+    seen: Seen,
+    now: u64,
+    has_typed: bool,
+    other_typed_bytes: u64,
+) -> Option<KeptRow> {
     let number = |column: usize| row.get(column).ok().map(from_sql);
-    let bytes = row
+    let total_bytes = row
         .get::<_, i64>(7)
         .ok()
         .and_then(|n| u64::try_from(n).ok())?;
+    let bytes = total_bytes.saturating_sub(other_typed_bytes);
     let age_ms = seen.told(now).saturating_sub(number(5)?);
     let kept_at_ms = number(4)?;
     Some(KeptRow {
@@ -445,8 +454,8 @@ fn kept_row(row: &Row<'_>, seen: Seen, now: u64, has_typed: bool) -> Option<Kept
     })
 }
 
-/// Every kept state without its content, oldest first, marking `has_typed`
-/// strictly for `owner`.
+/// Every kept state without its content, oldest first, marking `has_typed` and
+/// projecting owner-visible `bytes` strictly for `owner`.
 pub(super) fn all(
     conn: &Connection,
     now: u64,
@@ -459,13 +468,21 @@ pub(super) fn all(
              EXISTS (SELECT 1 FROM kept_typed kt \
                      WHERE kt.kept_seq = kept.seq \
                        AND kt.owner_server = ?1 \
-                       AND kt.owner_person = ?2) \
+                       AND kt.owner_person = ?2), \
+             COALESCE((SELECT SUM(length(CAST(kt2.typed AS BLOB))) FROM kept_typed kt2 \
+                       WHERE kt2.kept_seq = kept.seq \
+                         AND (kt2.owner_server != ?1 OR kt2.owner_person != ?2)), 0) \
              FROM kept ORDER BY seq"
         ))
         .map_err(storage)?
         .query_map(params![owner.server, owner.person], |row| {
             let has_typed = row.get::<_, bool>(10).unwrap_or(false);
-            Ok(kept_row(row, seen, now, has_typed))
+            let other_bytes = row
+                .get::<_, i64>(11)
+                .ok()
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(0);
+            Ok(kept_row(row, seen, now, has_typed, other_bytes))
         })
         .map_err(storage)?
         .collect::<Result<Vec<_>, _>>()
@@ -481,7 +498,8 @@ pub(super) fn all(
     Ok(read)
 }
 
-/// One kept state whole, exposing only `owner`'s unsent typed text.
+/// One kept state whole, exposing only `owner`'s unsent typed text and
+/// owner-visible byte count.
 pub(super) fn whole(
     conn: &Connection,
     kept_id: &str,
@@ -491,12 +509,23 @@ pub(super) fn whole(
     let seen = Seen::of(conn, now)?;
     let found = conn
         .query_row(
-            &format!("SELECT {COLUMNS}, title IS NOT NULL, seq FROM kept WHERE kept_id = ?1"),
-            [kept_id],
+            &format!(
+                "SELECT {COLUMNS}, title IS NOT NULL, seq, \
+                 COALESCE((SELECT SUM(length(CAST(kt2.typed AS BLOB))) FROM kept_typed kt2 \
+                           WHERE kt2.kept_seq = kept.seq \
+                             AND (kt2.owner_server != ?2 OR kt2.owner_person != ?3)), 0) \
+                 FROM kept WHERE kept_id = ?1"
+            ),
+            params![kept_id, owner.server, owner.person],
             |row| {
                 let titled: bool = row.get(10)?;
                 let seq: i64 = row.get(11)?;
-                Ok(kept_row(row, seen, now, false).map(|read| (read, titled, seq)))
+                let other_bytes = row
+                    .get::<_, i64>(12)
+                    .ok()
+                    .and_then(|n| u64::try_from(n).ok())
+                    .unwrap_or(0);
+                Ok(kept_row(row, seen, now, false, other_bytes).map(|read| (read, titled, seq)))
             },
         )
         .optional()
@@ -679,19 +708,105 @@ pub(super) fn put_typed(
     Ok(removed_or_replaced)
 }
 
+/// Every owner's raw live `typed` JSON text for `surface_id` (`None` where a
+/// stored row is NULL or not valid UTF-8 text).
+pub(super) fn surface_typed_raw(
+    conn: &Connection,
+    surface_id: &str,
+) -> Result<Vec<Option<String>>, PortError> {
+    let mut stmt = conn
+        .prepare("SELECT typed FROM typed WHERE surface_id = ?1")
+        .map_err(storage)?;
+    let mut rows = stmt.query([surface_id]).map_err(storage)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(storage)? {
+        match text_column(row, 0) {
+            TextColumn::Text(text) => out.push(Some(text)),
+            TextColumn::Null | TextColumn::Unreadable => out.push(None),
+        }
+    }
+    Ok(out)
+}
+
+/// Re-filter every owner's live `typed` row on `surface_id` against
+/// `secret_paths` when a surface definition reclassifies fields as secret.
+/// Strips matching entries (deleting rows emptied by stripping) and marks a
+/// person-priority disk wipe if any bytes were removed.
+pub(super) fn strip_surface_typed_secrets(
+    tx: &Transaction<'_>,
+    surface_id: &str,
+    secret_paths: &[String],
+) -> Result<bool, PortError> {
+    if secret_paths.is_empty() {
+        return Ok(false);
+    }
+    let secrets: BTreeSet<String> = secret_paths.iter().cloned().collect();
+    let existing: Vec<(String, String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT owner_server, owner_person, typed FROM typed WHERE surface_id = ?1")
+            .map_err(storage)?;
+        let mut rows = stmt.query([surface_id]).map_err(storage)?;
+        let mut list = Vec::new();
+        while let Some(row) = rows.next().map_err(storage)? {
+            if let (Some(server), Some(person), TextColumn::Text(raw)) =
+                (readable(row, 0), readable(row, 1), text_column(row, 2))
+            {
+                list.push((server, person, raw));
+            }
+        }
+        list
+    };
+    let mut stripped_any = false;
+    for (owner_server, owner_person, raw) in existing {
+        let Some(mut map) = crate::store::parse_kept_typed(&raw) else {
+            continue;
+        };
+        let original = map.clone();
+        crate::validate::strip_secret_typed(&mut map, &secrets);
+        if map == original {
+            continue;
+        }
+        stripped_any = true;
+        if map.is_empty() {
+            tx.execute(
+                "DELETE FROM typed WHERE surface_id = ?1 AND owner_server = ?2 AND owner_person = ?3",
+                params![surface_id, owner_server, owner_person],
+            )
+            .map_err(storage)?;
+        } else {
+            let ordered = crate::store::keys_in_order(map);
+            let json = serde_json::to_string(&ordered).map_err(storage)?;
+            let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+            tx.execute(
+                "UPDATE typed SET typed = ?4, bytes = ?5 \
+                 WHERE surface_id = ?1 AND owner_server = ?2 AND owner_person = ?3",
+                params![surface_id, owner_server, owner_person, json, to_sql(bytes)],
+            )
+            .map_err(storage)?;
+        }
+    }
+    if stripped_any {
+        owe_a_wipe(tx, BY_THE_PERSON)?;
+    }
+    Ok(stripped_any)
+}
+
 /// How many kept states holding unsent typed text for `owner` were dropped
-/// under a storage bound.
+/// under a storage bound, clamping corrupt negative or non-integer values to 0.
 pub(super) fn typed_dropped(conn: &Connection, owner: &TypedOwner) -> Result<u64, PortError> {
-    let count: Option<i64> = conn
+    let count: Option<u64> = conn
         .query_row(
             "SELECT count FROM kept_typed_dropped \
              WHERE owner_server = ?1 AND owner_person = ?2",
             params![owner.server, owner.person],
-            |row| row.get(0),
+            |row| match row.get_ref(0)? {
+                ValueRef::Integer(n) if n > 0 => Ok(u64::try_from(n).unwrap_or(0)),
+                _ => Ok(0),
+            },
         )
         .optional()
         .map_err(storage)?;
-    Ok(count.and_then(|n| u64::try_from(n).ok()).unwrap_or(0))
+    Ok(count.unwrap_or(0))
 }
 
 /// Delete `owner`'s live typed row for `surface_id`, marking a person-initiated
@@ -1346,35 +1461,64 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
 /// Record per-owner `kept_typed_dropped` increments for every `kept.seq` in
 /// `seqs` that holds a `kept_typed` row. Shared by capacity trimming ([`trim`])
 /// and 30-day expiration ([`let_go_of_old`]) so no typed text vanishes
-/// silently.
+/// silently. Saturates at `i64::MAX` and clamps corrupt negative values to `0`
+/// in Rust so integer overflow or corruption never blocks expiration (M1).
 fn record_typed_drops(tx: &Transaction<'_>, seqs: &[i64]) -> Result<(), PortError> {
     if seqs.is_empty() {
         return Ok(());
     }
-    let mut find_owners = tx
-        .prepare("SELECT owner_server, owner_person FROM kept_typed WHERE kept_seq = ?1")
-        .map_err(storage)?;
-    let mut record_drop = tx
+    let mut deltas: BTreeMap<(String, String), u64> = BTreeMap::new();
+    {
+        let mut find_owners = tx
+            .prepare("SELECT owner_server, owner_person FROM kept_typed WHERE kept_seq = ?1")
+            .map_err(storage)?;
+        for &seq in seqs {
+            let owners: Vec<(String, String)> = find_owners
+                .query_map([seq], |row| Ok((readable(row, 0), readable(row, 1))))
+                .map_err(storage)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(storage)?
+                .into_iter()
+                .filter_map(|(server, person)| Some((server?, person?)))
+                .collect();
+            for key in owners {
+                let entry = deltas.entry(key).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+    }
+    if deltas.is_empty() {
+        return Ok(());
+    }
+    let mut read_count = tx
         .prepare(
-            "INSERT INTO kept_typed_dropped (owner_server, owner_person, count) \
-             VALUES (?1, ?2, 1) \
-             ON CONFLICT (owner_server, owner_person) DO UPDATE SET count = count + 1",
+            "SELECT count FROM kept_typed_dropped \
+             WHERE owner_server = ?1 AND owner_person = ?2",
         )
         .map_err(storage)?;
-    for &seq in seqs {
-        let owners: Vec<(String, String)> = find_owners
-            .query_map([seq], |row| Ok((readable(row, 0), readable(row, 1))))
+    let mut write_count = tx
+        .prepare(
+            "INSERT INTO kept_typed_dropped (owner_server, owner_person, count) \
+             VALUES (?1, ?2, ?3) \
+             ON CONFLICT (owner_server, owner_person) DO UPDATE SET count = excluded.count",
+        )
+        .map_err(storage)?;
+    for ((owner_server, owner_person), delta) in deltas {
+        let cur: i64 = read_count
+            .query_row(params![owner_server, owner_person], |row| {
+                match row.get_ref(0)? {
+                    ValueRef::Integer(n) => Ok(n.max(0)),
+                    _ => Ok(0),
+                }
+            })
+            .optional()
             .map_err(storage)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(storage)?
-            .into_iter()
-            .filter_map(|(server, person)| Some((server?, person?)))
-            .collect();
-        for (owner_server, owner_person) in owners {
-            record_drop
-                .execute(params![owner_server, owner_person])
-                .map_err(storage)?;
-        }
+            .unwrap_or(0);
+        let add = i64::try_from(delta).unwrap_or(i64::MAX);
+        let next = cur.saturating_add(add);
+        write_count
+            .execute(params![owner_server, owner_person, next])
+            .map_err(storage)?;
     }
     Ok(())
 }
@@ -1422,11 +1566,95 @@ pub(super) fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<(), PortError>
     let_go_of_old(tx, seen)
 }
 
-/// Take out one that is drawn again; requires deleting exactly one row so two
-/// concurrent restores cannot both consume the same kept state.
-pub(super) fn take(tx: &Transaction<'_>, kept_id: &str) -> Result<(), PortError> {
+/// Whether any account other than `owner` holds a `kept_typed` row on `seq`.
+fn has_other_owner_typed(
+    tx: &Transaction<'_>,
+    seq: i64,
+    owner: &TypedOwner,
+) -> Result<bool, PortError> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM kept_typed \
+         WHERE kept_seq = ?1 AND (owner_server != ?2 OR owner_person != ?3))",
+        params![seq, owner.server, owner.person],
+        |r| r.get(0),
+    )
+    .map_err(storage)
+}
+
+/// Delete only `owner`'s own `kept_typed` row from `seq` (when the parent
+/// `kept` row must stay because another account holds `kept_typed` on it),
+/// updating `kept.bytes` safely without integer underflow. Returns `true` if a
+/// row was deleted.
+fn delete_own_kept_typed(
+    tx: &Transaction<'_>,
+    seq: i64,
+    owner: &TypedOwner,
+) -> Result<bool, PortError> {
+    let own_bytes: Option<i64> = tx
+        .query_row(
+            "SELECT length(CAST(typed AS BLOB)) FROM kept_typed \
+             WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+            params![seq, owner.server, owner.person],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(storage)?;
+    let Some(own_bytes) = own_bytes else {
+        return Ok(false);
+    };
+    let deleted = tx
+        .execute(
+            "DELETE FROM kept_typed \
+             WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+            params![seq, owner.server, owner.person],
+        )
+        .map_err(storage)?;
+    if deleted == 0 {
+        return Ok(false);
+    }
+    let current_bytes: Option<i64> = tx
+        .query_row("SELECT bytes FROM kept WHERE seq = ?1", [seq], |r| r.get(0))
+        .optional()
+        .map_err(storage)?;
+    if let Some(cur) = current_bytes {
+        if cur >= 0 && own_bytes > 0 {
+            let next = cur.saturating_sub(own_bytes).max(0);
+            tx.execute(
+                "UPDATE kept SET bytes = ?2 WHERE seq = ?1",
+                params![seq, next],
+            )
+            .map_err(storage)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Take out one that is drawn again; requires matching an existing row so two
+/// concurrent restores for the same owner cannot both consume it. When another
+/// account holds `kept_typed` on the row, preserves the `kept` row and that
+/// account's typing intact while clearing only `owner`'s own `kept_typed` (H2).
+pub(super) fn take(
+    tx: &Transaction<'_>,
+    kept_id: &str,
+    owner: &TypedOwner,
+) -> Result<(), PortError> {
+    let seq: Option<i64> = tx
+        .query_row("SELECT seq FROM kept WHERE kept_id = ?1", [kept_id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(storage)?;
+    let Some(seq) = seq else {
+        return Err(PortError::UnknownKept);
+    };
+    if has_other_owner_typed(tx, seq, owner)? {
+        if delete_own_kept_typed(tx, seq, owner)? {
+            owe_a_wipe(tx, BY_A_BOUND)?;
+        }
+        return Ok(());
+    }
     let changed = tx
-        .execute("DELETE FROM kept WHERE kept_id = ?1", [kept_id])
+        .execute("DELETE FROM kept WHERE seq = ?1", [seq])
         .map_err(storage)?;
     if changed != 1 {
         return Err(PortError::UnknownKept);
@@ -1434,11 +1662,29 @@ pub(super) fn take(tx: &Transaction<'_>, kept_id: &str) -> Result<(), PortError>
     owe_a_wipe(tx, BY_A_BOUND)
 }
 
-/// Remove one by `kept_id`, regardless of metadata readability; returns the
-/// exact row count deleted, or [`PortError::UnknownKept`] if zero rows matched.
-pub(super) fn remove(tx: &Transaction<'_>, kept_id: &str) -> Result<u64, PortError> {
+/// Remove one by `kept_id` on behalf of `owner`, regardless of metadata
+/// readability; refuses with [`PortError::OtherOwnerTyped`] (deleting nothing)
+/// when another account holds `kept_typed` on it (H2), or
+/// [`PortError::UnknownKept`] if zero rows matched.
+pub(super) fn remove(
+    tx: &Transaction<'_>,
+    kept_id: &str,
+    owner: &TypedOwner,
+) -> Result<u64, PortError> {
+    let seq: Option<i64> = tx
+        .query_row("SELECT seq FROM kept WHERE kept_id = ?1", [kept_id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(storage)?;
+    let Some(seq) = seq else {
+        return Err(PortError::UnknownKept);
+    };
+    if has_other_owner_typed(tx, seq, owner)? {
+        return Err(PortError::OtherOwnerTyped);
+    }
     let changed = tx
-        .execute("DELETE FROM kept WHERE kept_id = ?1", [kept_id])
+        .execute("DELETE FROM kept WHERE seq = ?1", [seq])
         .map_err(storage)?;
     if changed == 0 {
         return Err(PortError::UnknownKept);
@@ -1447,17 +1693,50 @@ pub(super) fn remove(tx: &Transaction<'_>, kept_id: &str) -> Result<u64, PortErr
     Ok(u64::try_from(changed).unwrap_or(u64::MAX))
 }
 
-/// Remove every one of a panel, regardless of metadata readability; returns the
-/// exact row count deleted, or [`PortError::UnknownKept`] if zero rows matched.
-pub(super) fn remove_of(tx: &Transaction<'_>, panel_id: &str) -> Result<u64, PortError> {
-    let changed = tx
-        .execute("DELETE FROM kept WHERE panel_id = ?1", [panel_id])
-        .map_err(storage)?;
-    if changed == 0 {
+/// Remove every kept state of `panel_id` on behalf of `owner`, preserving any
+/// row that holds another account's `kept_typed` (deleting only `owner`'s own
+/// `kept_typed` from shared rows) (H2). Returns the number of `kept` rows
+/// deleted, [`PortError::UnknownKept`] if zero rows matched, or
+/// [`PortError::OtherOwnerTyped`] if every row belonged exclusively to another
+/// account's typing.
+pub(super) fn remove_of(
+    tx: &Transaction<'_>,
+    panel_id: &str,
+    owner: &TypedOwner,
+) -> Result<u64, PortError> {
+    let seqs: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT seq FROM kept WHERE panel_id = ?1")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([panel_id], |r| r.get::<_, i64>(0))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        rows
+    };
+    if seqs.is_empty() {
         return Err(PortError::UnknownKept);
     }
+    let mut deleted_kept = 0_u64;
+    let mut deleted_own_typed = 0_u64;
+    for seq in seqs {
+        if has_other_owner_typed(tx, seq, owner)? {
+            if delete_own_kept_typed(tx, seq, owner)? {
+                deleted_own_typed += 1;
+            }
+        } else {
+            let changed = tx
+                .execute("DELETE FROM kept WHERE seq = ?1", [seq])
+                .map_err(storage)?;
+            deleted_kept = deleted_kept.saturating_add(u64::try_from(changed).unwrap_or(u64::MAX));
+        }
+    }
+    if deleted_kept == 0 && deleted_own_typed == 0 {
+        return Err(PortError::OtherOwnerTyped);
+    }
     owe_a_wipe(tx, BY_THE_PERSON)?;
-    Ok(u64::try_from(changed).unwrap_or(u64::MAX))
+    Ok(deleted_kept)
 }
 
 /// A surface that was left where it lay went at the person's word.
@@ -1565,6 +1844,7 @@ mod tests {
         let too_large = [
             Change::RemoveKept {
                 kept_id: "p2-0".to_owned(),
+                owner: TypedOwner::local_unpaired(),
             },
             Change::KeepState(state("p5", 0, 4 * quarter + 1, NOW)),
         ];
@@ -1966,7 +2246,10 @@ mod tests {
                 if kept.len() > 3 && next(2) == 0 {
                     let kept_id = kept[next(kept.len())].to_string();
                     backend
-                        .commit(&[Change::RemoveKept { kept_id }])
+                        .commit(&[Change::RemoveKept {
+                            kept_id,
+                            owner: TypedOwner::local_unpaired(),
+                        }])
                         .expect("removed");
                 } else {
                     let words = [1, 4, 15, 40, 90, 200, 600, 2_000][next(8)];
@@ -2033,6 +2316,7 @@ mod tests {
         assert_eq!(
             backend.commit(&[Change::RemoveKept {
                 kept_id: "nobody".to_owned(),
+                owner: TypedOwner::local_unpaired(),
             }]),
             Err(PortError::UnknownKept),
             "nothing to remove"
@@ -2040,7 +2324,10 @@ mod tests {
         assert!(!owed(&backend));
         let panel_id = "a".to_owned();
         backend
-            .commit(&[Change::RemoveKeptOf { panel_id }])
+            .commit(&[Change::RemoveKeptOf {
+                panel_id,
+                owner: TypedOwner::local_unpaired(),
+            }])
             .expect("removed");
         assert!(owed(&backend) && ids(&backend).is_empty());
     }

@@ -521,8 +521,35 @@ pub(crate) fn is_secret_component(component: &Map<String, Value>) -> bool {
     false
 }
 
-/// Every canonical `/draft/...` pointer bound by a secret-marked component in
-/// `components`.
+/// Collect every canonical `/draft` or `/draft/...` `@path` pointer reachable
+/// inside `value`.
+fn collect_secret_paths(value: &Value, paths: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(pointer) = map.get("@path").and_then(Value::as_str) {
+                if pointer == "/draft" || pointer.starts_with(DRAFT_PREFIX) {
+                    if let Ok(decoded) = segments(pointer) {
+                        if !decoded.is_empty() && decoded[0] == "draft" {
+                            paths.insert(encode_pointer(&decoded));
+                        }
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_secret_paths(child, paths);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_secret_paths(item, paths);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every canonical `/draft` or `/draft/...` pointer bound by a secret-marked
+/// component in `components`.
 pub(crate) fn secret_draft_paths(components: &[Map<String, Value>]) -> BTreeSet<String> {
     let mut paths = BTreeSet::new();
     for component in components {
@@ -530,52 +557,70 @@ pub(crate) fn secret_draft_paths(components: &[Map<String, Value>]) -> BTreeSet<
             continue;
         }
         for value in component.values() {
-            let Some(obj) = value.as_object() else {
-                continue;
-            };
-            let Some(pointer) = obj.get("@path").and_then(Value::as_str) else {
-                continue;
-            };
-            if !pointer.starts_with(DRAFT_PREFIX) {
-                continue;
-            }
-            if let Ok(decoded) = segments(pointer) {
-                if decoded.len() >= 2 && decoded[0] == "draft" {
-                    paths.insert(encode_pointer(&decoded));
-                }
-            }
+            collect_secret_paths(value, &mut paths);
         }
     }
     paths
 }
 
-/// Remove the nested key addressed by `rest` from `value`, returning `true`
-/// when a secret descendant was removed and left an empty object behind.
+/// Parse a canonical RFC 6901 array index (`"0"` or ASCII digits without a
+/// leading zero).
+fn parse_array_index(segment: &str) -> Option<usize> {
+    if segment == "0" {
+        return Some(0);
+    }
+    let bytes = segment.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    segment.parse::<usize>().ok()
+}
+
+/// Remove the nested key or array index addressed by `rest` from `value`,
+/// returning `true` when a secret descendant was removed and left an empty
+/// container behind.
 fn remove_nested_path(value: &mut Value, rest: &[String]) -> bool {
     let Some((head, tail)) = rest.split_first() else {
         return true;
     };
-    let Value::Object(map) = value else {
-        return false;
-    };
-    if tail.is_empty() {
-        let removed = map.remove(head).is_some();
-        return removed && map.is_empty();
-    }
-    let prune = match map.get_mut(head) {
-        Some(child) => remove_nested_path(child, tail),
-        None => false,
-    };
-    if prune {
-        map.remove(head);
-        map.is_empty()
-    } else {
-        false
+    match value {
+        Value::Object(map) => {
+            if tail.is_empty() {
+                let removed = map.remove(head).is_some();
+                return removed && map.is_empty();
+            }
+            let prune = match map.get_mut(head) {
+                Some(child) => remove_nested_path(child, tail),
+                None => false,
+            };
+            if prune {
+                map.remove(head);
+                map.is_empty()
+            } else {
+                false
+            }
+        }
+        Value::Array(items) => {
+            let Some(index) = parse_array_index(head) else {
+                return false;
+            };
+            let Some(item) = items.get_mut(index) else {
+                return false;
+            };
+            if tail.is_empty() || remove_nested_path(item, tail) {
+                *item = Value::Null;
+                items.iter().all(Value::is_null)
+            } else {
+                false
+            }
+        }
+        _ => false,
     }
 }
 
-/// Strip every entry (exact path, descendant path, or nested property under an
-/// ancestor pointer) matching `secret_paths` from `typed`.
+/// Strip every entry (exact path, root `/draft`, descendant path, or nested
+/// object/array descendant under an ancestor pointer) matching `secret_paths`
+/// from `typed`.
 pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &BTreeSet<String>) {
     if secret_paths.is_empty() || typed.is_empty() {
         return;
@@ -583,7 +628,7 @@ pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &
     let secrets: Vec<Vec<String>> = secret_paths
         .iter()
         .filter_map(|p| segments(p).ok())
-        .filter(|s| s.len() >= 2 && s[0] == "draft")
+        .filter(|s| !s.is_empty() && s[0] == "draft")
         .collect();
     if secrets.is_empty() {
         return;

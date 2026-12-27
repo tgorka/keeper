@@ -1001,7 +1001,8 @@ impl SyncularBackend {
                 | Change::ExpireKept { .. }
                 | Change::PutTyped { .. }
                 | Change::DeleteTyped { .. }
-                | Change::ClearSurfaceTyped { .. } => {}
+                | Change::ClearSurfaceTyped { .. }
+                | Change::StripTypedSecrets { .. } => {}
                 Change::RemoveLeft { surface_id } => state.forget(surface_id),
             }
         }
@@ -2112,16 +2113,20 @@ impl StateBackend for SyncularBackend {
         self.inner.local.typed_get(surface_id, owner)
     }
 
+    fn surface_typed_raw(&self, surface_id: &str) -> Result<Vec<Option<String>>, PortError> {
+        self.inner.local.surface_typed_raw(surface_id)
+    }
+
     fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
         self.inner.local.typed_dropped(owner)
     }
 
-    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
-        self.inner.local.remove_kept(kept_id)
+    fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+        self.inner.local.remove_kept(kept_id, owner)
     }
 
-    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
-        self.inner.local.remove_kept_of(panel_id)
+    fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
+        self.inner.local.remove_kept_of(panel_id, owner)
     }
 
     fn wipe(&self, now_ms: u64) -> Result<(), PortError> {

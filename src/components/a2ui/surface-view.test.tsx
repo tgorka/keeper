@@ -575,4 +575,143 @@ describe("a rendered A2UI surface over the mirror", () => {
     expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/other": "unsent" });
     mirror.dispose();
   });
+
+  it("H5 rendered numeric /draft/0, array hydration merge, and array child retirement on send", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    // 1. Numeric first token /draft/0 survives a flush.
+    {
+      const { fake, mirror } = harness();
+      const surfaceId = "numeric_root";
+      fake.agent.upsert(surfaceId, {
+        components: [
+          { id: "root", component: "TextField", label: "Item", value: { "@path": "/draft/0" } },
+        ],
+      });
+      mirror.start();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("Item", "typed");
+      expect(await mirror.flushTyped(surfaceId)).toBe(true);
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/0": "typed" });
+      unmount();
+      mirror.dispose();
+    }
+
+    const indexedComponents = [
+      { id: "root", component: "Column", children: ["first", "second", "send"] },
+      {
+        id: "first",
+        component: "TextField",
+        label: "Row A",
+        value: { "@path": "/draft/rows/0/a" },
+      },
+      {
+        id: "second",
+        component: "TextField",
+        label: "Row B",
+        value: { "@path": "/draft/rows/0/b" },
+      },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send row",
+        action: { event: { name: "send", context: { a: { "@path": "/draft/rows/0/a" } } } },
+      },
+    ];
+
+    // 2. Sibling under array survives hydration when another array child is edited locally.
+    {
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "array_hydrate";
+      fake.agent.upsert(surfaceId, { components: indexedComponents });
+      fake.seedTyped(surfaceId, { "/draft/rows": [{ a: "old", b: "saved" }] });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const mirror = createA2uiMirror({
+        subscribe: fake.transport.subscribe,
+        call: async (op, input) => {
+          if (op === "a2ui.typed_get") {
+            await gate;
+          }
+          return fake.transport.call(op, input);
+        },
+      });
+      mirror.start();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("Row A", "fresh");
+      await act(async () => {
+        release();
+        await flushTick();
+      });
+      expect(await mirror.flushTyped(surfaceId)).toBe(true);
+      expect(screen.getByLabelText("Row B")).toHaveValue("saved");
+      expect(fake.peekTyped(surfaceId)).toEqual({
+        "/draft/rows/0/a": "fresh",
+        "/draft/rows/0/b": "saved",
+      });
+      unmount();
+      mirror.dispose();
+    }
+
+    // 3. Sent child under array is retired while its sibling survives on disk.
+    {
+      const { fake, mirror } = harness();
+      const surfaceId = "array_retire";
+      fake.agent.upsert(surfaceId, { components: indexedComponents });
+      mirror.start();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      await type("Row A", "retire");
+      await type("Row B", "keep");
+      await mirror.flushTyped(surfaceId);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send row" }));
+      });
+      await mirror.flushTyped(surfaceId);
+      expect(fake.actions[0]?.context).toEqual({ a: "retire" });
+      expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/rows/0/b": "keep" });
+      unmount();
+      mirror.dispose();
+    }
+  });
+
+  it("H7 rendered required() validation call in action context preserves the draft", async () => {
+    const { fake, mirror } = harness();
+    const surfaceId = "required_call_form";
+    const components = [
+      { id: "root", component: "Column", children: ["first", "send"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+      {
+        id: "send",
+        component: "Button",
+        label: "Validate",
+        action: {
+          event: {
+            name: "send",
+            context: {
+              valid: { "@call": "required", args: { value: { "@path": "/draft/a" } } },
+            },
+          },
+        },
+      },
+    ];
+    fake.agent.upsert(surfaceId, { components });
+    mirror.start();
+    await act(async () => {
+      render(view(mirror, surfaceId));
+    });
+    await type("First", "unsubmitted text");
+    await mirror.flushTyped(surfaceId);
+    expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/a": "unsubmitted text" });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Validate" }));
+    });
+    await mirror.flushTyped(surfaceId);
+    expect(fake.actions).toHaveLength(1);
+    expect(JSON.stringify(fake.actions[0]?.context)).not.toContain("unsubmitted text");
+    expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/a": "unsubmitted text" });
+    mirror.dispose();
+  });
 });

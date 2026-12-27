@@ -100,10 +100,15 @@ impl A2uiError {
 
 impl From<PortError> for A2uiError {
     /// A port's failure: logged without payloads, answered `INTERNAL`, except
-    /// [`PortError::UnknownKept`], which is a `NOT_FOUND` refusal.
+    /// [`PortError::UnknownKept`] (`NOT_FOUND`) and
+    /// [`PortError::OtherOwnerTyped`] (`CONFLICT`).
     fn from(error: PortError) -> Self {
         match error {
             PortError::UnknownKept => Self::refuse(reason::UNKNOWN_KEPT, "no such kept state"),
+            PortError::OtherOwnerTyped => Self::refuse(
+                reason::TYPED_OWNER_CHANGED,
+                "this kept state holds unsent typed text for another account",
+            ),
             other => {
                 tracing::warn!(error = %other, "a2ui store port failed");
                 Self::internal(other.to_string())

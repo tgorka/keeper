@@ -984,8 +984,9 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   again (`a2ui.surface_restore`), the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
   `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
   and retries until both succeed), and the person's unsent typed text on live panels (`a2ui.typed_keep`, `a2ui.typed_get`,
-  stored locally in `a2ui.db` partitioned by the daemon's authoritative signed-in account, never replicated and never holding
-  secret-marked fields) are the person's alone, in keeper's window: to every door they are unknown operations.
+  stored locally in `a2ui.db` partitioned by the daemon's authoritative signed-in account with a required Rust-issued `turn`
+  token bound to account and panel document epoch, never replicated and never holding secret-marked fields) are the person's
+  alone, in keeper's window: to every door they are unknown operations.
   A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
   (`a2uiKeptTtlMs`), for the person alone.
   A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.

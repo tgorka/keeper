@@ -109,8 +109,9 @@ pub const KEPT_BYTES: &str = "a2ui_kept_bytes";
 /// `CONFLICT`: under this id lies a panel that could neither be read nor kept
 /// elsewhere. It stays until it can be.
 pub const RESERVED: &str = "a2ui_reserved";
-/// `CONFLICT`: the signed-in account changed since the panel's typed text was
-/// last read, so a stale write is refused and nothing is written.
+/// `CONFLICT`: the signed-in account or panel document changed since the
+/// panel's typed text was last read (or a kept state holds another account's
+/// unsent typed text), so the write or removal is refused and nothing changes.
 pub const TYPED_OWNER_CHANGED: &str = "a2ui_typed_owner_changed";
 /// `RESOURCE_EXHAUSTED`: the unsent typed text on a panel is over
 /// `a2uiTypedMaxBytes`.

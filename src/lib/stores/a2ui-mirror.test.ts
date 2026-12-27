@@ -1299,7 +1299,7 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
     mirror.dispose();
   });
 
-  it("stops stale writes on CONFLICT a2ui_typed_owner_changed without overwriting the new account", async () => {
+  it("retires stale draft on CONFLICT a2ui_typed_owner_changed, returns false, and supports B's edits (H3)", async () => {
     const fake = createMemoryA2uiTransport();
     const report = vi.fn();
     const mirror = createA2uiMirror(fake.transport, { report, onPaint: vi.fn() });
@@ -1310,15 +1310,17 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
     // Switch authoritative owner on the daemon side before the stale debounce flushes.
     fake.setOwner("account-b");
     mirror.rememberDraft(ID, { note: "Account A stale text" });
-    await mirror.flushTyped(ID);
+    const confirmed = await mirror.flushTyped(ID);
 
+    expect(confirmed).toBe(false);
+    expect(mirror.draft(ID)).toBeUndefined();
     expect(fake.peekTyped(ID, "account-b")).toBeNull();
     expect(report).not.toHaveBeenCalled();
 
-    // A subsequent flush does not retry under the stale owner turn.
-    const countBefore = fake.calls.filter((c) => c.operation === "a2ui.typed_keep").length;
-    await mirror.flushTyped(ID);
-    expect(fake.calls.filter((c) => c.operation === "a2ui.typed_keep")).toHaveLength(countBefore);
+    // Account B's subsequent edit saves cleanly after fresh re-hydration.
+    mirror.rememberDraft(ID, { note: "Account B fresh edit" });
+    expect(await mirror.flushTyped(ID)).toBe(true);
+    expect(fake.peekTyped(ID, "account-b")).toEqual({ "/draft/note": "Account B fresh edit" });
     mirror.dispose();
   });
 
@@ -1410,7 +1412,7 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
         {
           public: "ok",
           api_key: SECRET_VAL,
-          auth: { pin: SECRET_VAL, user: "ana" },
+          auth: { pin: SECRET_VAL, user: "user_a" },
           pass: SECRET_VAL,
           pw: SECRET_VAL,
         },
@@ -1418,7 +1420,7 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       ),
     ).toEqual({
       "/draft/public": "ok",
-      "/draft/auth/user": "ana",
+      "/draft/auth/user": "user_a",
     });
 
     expect(
@@ -1426,13 +1428,13 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
         {
           "/draft/public": "ok",
           "/draft/api_key": SECRET_VAL,
-          "/draft/auth": { pin: SECRET_VAL, user: "ana" },
+          "/draft/auth": { pin: SECRET_VAL, user: "user_a" },
         },
         secrets,
       ),
     ).toEqual({
       public: "ok",
-      auth: { user: "ana" },
+      auth: { user: "user_a" },
     });
 
     // End-to-end mirror check: secret fields never reach `a2ui.typed_keep`, and failing transport
@@ -1528,10 +1530,7 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       const hydrated = vi.fn();
       mirror.onDraftHydrated(ID, hydrated);
       fake.agent.upsert(ID, { components: FORM_COMPONENTS });
-      await fake.transport.call("a2ui.typed_keep", {
-        surface_id: ID,
-        typed: { "/draft/note": "old", "/draft/other": "unchanged" },
-      });
+      fake.seedTyped(ID, { "/draft/note": "old", "/draft/other": "unchanged" });
       mirror.start();
 
       mirror.rememberDraft(ID, { note: "new" });
@@ -1567,10 +1566,7 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       const hydrated = vi.fn();
       mirror.onDraftHydrated(ID, hydrated);
       fake.agent.upsert(ID, { components: FORM_COMPONENTS });
-      await fake.transport.call("a2ui.typed_keep", {
-        surface_id: ID,
-        typed: { "/draft/note": "old", "/draft/other": "unchanged" },
-      });
+      fake.seedTyped(ID, { "/draft/note": "old", "/draft/other": "unchanged" });
       mirror.start();
 
       mirror.rememberDraft(ID, { note: "" });
@@ -1816,5 +1812,213 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       expect(fake.peekTyped(ID)).toEqual({ "/draft/a/b": "nested-val" });
       mirror.dispose();
     }
+  });
+
+  it("refuses blind turnless writes after failed locked initial hydration so Account B is untouched (C2)", async () => {
+    const fake = createMemoryA2uiTransport();
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    fake.seedTyped(ID, { "/draft/other": "B untouched" }, "account-b");
+    fake.setLocked(true);
+
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    mirror.start();
+    await flush();
+
+    mirror.rememberDraft(ID, { note: "A pending while locked" });
+    fake.setOwner("account-b");
+    fake.setLocked(false);
+
+    const confirmed = await mirror.flushTyped(ID);
+    expect(confirmed).toBe(false);
+    expect(fake.peekTyped(ID, "account-b")).toEqual({ "/draft/other": "B untouched" });
+    expect(fake.calls.some((c) => c.operation === "a2ui.typed_keep")).toBe(false);
+    mirror.dispose();
+  });
+
+  it("sends follow-up {} clear even when the first typed_keep reply is lost after committing (H4)", async () => {
+    const fake = createMemoryA2uiTransport();
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    let rejectFirst!: () => void;
+    const gate = new Promise<void>((_, reject) => {
+      rejectFirst = () => reject(new Error("reply lost"));
+    });
+    let lostOnce = false;
+    const mirror = createA2uiMirror(
+      {
+        subscribe: fake.transport.subscribe,
+        call: async (op, input) => {
+          const answer = await fake.transport.call(op, input);
+          if (op === "a2ui.typed_keep" && !lostOnce) {
+            lostOnce = true;
+            await gate;
+          }
+          return answer;
+        },
+      },
+      { report: vi.fn(), onPaint: vi.fn() },
+    );
+    mirror.start();
+    await flush();
+
+    mirror.rememberDraft(ID, { note: "first" });
+    const writing = mirror.flushTyped(ID);
+    await flush();
+    expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "first" });
+
+    // User clears while the first reply is in flight, and the first reply fails.
+    mirror.rememberDraft(ID, { note: "" });
+    rejectFirst();
+    expect(await writing).toBe(false);
+
+    // Next flush MUST still send `{}` and clear persisted data.
+    expect(await mirror.flushTyped(ID)).toBe(true);
+    expect(fake.peekTyped(ID)).toBeNull();
+    mirror.dispose();
+  });
+
+  it("preserves pending edits on ordinary full redraw and invalidates old hydration on draftless replacement (H6)", async () => {
+    // 1. Ordinary full redraw of the same form keeps pending local edits.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/other": "disk" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+
+      mirror.rememberDraft(ID, { note: "fresh", other: "disk" });
+      fake.deliver(formBatch(ID, 2, FORM_COMPONENTS));
+      await flush();
+
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "fresh", "/draft/other": "disk" });
+      mirror.dispose();
+    }
+
+    // 2. Replacement surface without draft bindings invalidates old pending hydration.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      fake.seedTyped(ID, { "/draft/note": "old" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+
+      fake.deliver(formBatch(ID, 2, [{ id: "root", component: "Text", text: "Other" }]));
+      await flush();
+      expect(mirror.draft(ID)).toBeUndefined();
+      mirror.dispose();
+    }
+  });
+
+  it("ignores delayed action ack after a surface is deleted and recreated with matching text (H7)", async () => {
+    const fake = createMemoryA2uiTransport({ holdActions: true });
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+    mirror.start();
+    await flush();
+
+    mirror.rememberDraft(ID, { note: "same" });
+    await mirror.flushTyped(ID);
+    expect(
+      mirror.emitAction(ID, {
+        sourceComponentId: "send_btn",
+        event: "send",
+        context: { note: "same" },
+      }),
+    ).toBe(true);
+
+    fake.agent.remove(ID);
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    await flush();
+    mirror.rememberDraft(ID, { note: "same" });
+    await mirror.flushTyped(ID);
+
+    fake.releaseActions();
+    await flush();
+    await mirror.flushTyped(ID);
+    expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "same" });
+    mirror.dispose();
+  });
+
+  it("filters secret array descendants, root /draft secrets, and definition reclassifications (H8)", async () => {
+    // 1. Secret descendant inside an array with RFC 6901 escapes never reaches IPC.
+    const arrSecrets = secretDraftPathsOf([
+      { secret: true, value: { "@path": "/draft/a~1b/0/p~0in" } },
+    ]);
+    expect(
+      JSON.stringify(draftToTyped({ "a/b": [{ "p~in": "private", ok: "public" }] }, arrSecrets)),
+    ).not.toContain("private");
+    expect(draftToTyped({ "a/b": [{ "p~in": "private", ok: "public" }] }, arrSecrets)).toEqual({
+      "/draft/a~1b/0/ok": "public",
+    });
+
+    // 2. Root `/draft` secret strips all fields in both draftToTyped and typedToDraft.
+    const rootSecrets = secretDraftPathsOf([{ secret: true, value: { "@path": "/draft" } }]);
+    expect(draftToTyped({ note: "private" }, rootSecrets)).toEqual({});
+    expect(typedToDraft({ "/draft/note": "private" }, rootSecrets)).toBeUndefined();
+
+    // 3. Secret -> public definition replacement cannot exfiltrate previously secret text.
+    {
+      const fake = createMemoryA2uiTransport();
+      const withSecret = FORM_COMPONENTS.map((c) =>
+        c.id === "note_in" ? { ...c, secret: true } : c,
+      );
+      fake.agent.upsert(ID, { components: withSecret });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+
+      mirror.rememberDraft(ID, { note: "private" });
+      expect(fake.peekTyped(ID)).toBeNull();
+
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      mirror.rememberDraft(ID, { note: "private", other: "new" });
+      await mirror.flushTyped(ID);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "new" });
+      mirror.dispose();
+    }
+
+    // 4. Public -> secret definition reclassification strips in-memory draft before replay.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      let draftSeenAtReplay: unknown;
+      mirror.listen(ID, () => {
+        draftSeenAtReplay = mirror.draft(ID);
+      });
+      mirror.start();
+      await flush();
+
+      mirror.rememberDraft(ID, { note: "now-secret", other: "stays-public" });
+      const withSecret = FORM_COMPONENTS.map((c) =>
+        c.id === "note_in" ? { ...c, secret: true } : c,
+      );
+      fake.agent.upsert(ID, { components: withSecret });
+      expect(draftSeenAtReplay).toEqual({ other: "stays-public" });
+      expect(mirror.draft(ID)).toEqual({ other: "stays-public" });
+      mirror.dispose();
+    }
+  });
+
+  it("never forwards draft content from a throwing hydration listener into error reports (M3)", async () => {
+    const MARKER = "SYNTHETIC-DRAFT-LISTENER-MARKER-20559";
+    const fake = createMemoryA2uiTransport();
+    fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+    fake.seedTyped(ID, { "/draft/note": MARKER });
+    const report = vi.fn();
+    const mirror = createA2uiMirror(fake.transport, { report, onPaint: vi.fn() });
+    mirror.onDraftHydrated(ID, (draft) => {
+      throw new Error(`Invalid field value ${JSON.stringify(draft)}`);
+    });
+    mirror.start();
+    await flush();
+    mirror.dispose();
+
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(report.mock.calls[0]?.[0]).toBe("a2ui.listener_failed");
+    const err = report.mock.calls[0]?.[1] as Error;
+    expect(err.message).not.toContain(MARKER);
+    expect(err.stack ?? "").not.toContain(MARKER);
   });
 });

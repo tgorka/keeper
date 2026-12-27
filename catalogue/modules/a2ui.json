@@ -1809,7 +1809,7 @@
             "type": "string"
           },
           "turn": {
-            "description": "The current monotonic account turn to pass back to `a2ui.typed_keep`.",
+            "description": "The active account and panel document turn token to pass back to\n`a2ui.typed_keep`.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1861,13 +1861,10 @@
             "type": "string"
           },
           "turn": {
-            "description": "The monotonic account turn returned by `a2ui.typed_get` or an earlier\n`a2ui.typed_keep`. When provided and stale after an account change, the\nwrite is refused with `CONFLICT` (`a2ui_typed_owner_changed`) and\nnothing is written.",
+            "description": "The required token returned by `a2ui.typed_get` for the active account\nand panel document generation. Missing, unknown, or stale tokens are\nrefused with `CONFLICT` (`a2ui_typed_owner_changed`) and nothing is\nwritten.",
             "format": "uint64",
             "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": "integer"
           },
           "typed": {
             "additionalProperties": true,
@@ -1877,7 +1874,8 @@
         },
         "required": [
           "surface_id",
-          "typed"
+          "typed",
+          "turn"
         ],
         "title": "TypedKeepInput",
         "type": "object"
@@ -1897,7 +1895,7 @@
             "type": "string"
           },
           "turn": {
-            "description": "The current account turn after the commit.",
+            "description": "The current account and document turn token after the commit.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

@@ -449,7 +449,8 @@ fn removes(change: &Change) -> bool {
         | Change::RemoveLeft { .. }
         | Change::ExpireKept { .. }
         | Change::DeleteTyped { .. }
-        | Change::ClearSurfaceTyped { .. } => true,
+        | Change::ClearSurfaceTyped { .. }
+        | Change::StripTypedSecrets { .. } => true,
         Change::PutSurface(_)
         | Change::ReplaceState { .. }
         | Change::AppendDelta { .. }
@@ -891,12 +892,12 @@ fn apply(
             .map_err(storage)?;
         }
         Change::KeepState(state) => kept::keep(tx, state)?,
-        Change::TakeKept { kept_id } => kept::take(tx, kept_id)?,
-        Change::RemoveKept { kept_id } => {
-            let _ = kept::remove(tx, kept_id)?;
+        Change::TakeKept { kept_id, owner } => kept::take(tx, kept_id, owner)?,
+        Change::RemoveKept { kept_id, owner } => {
+            let _ = kept::remove(tx, kept_id, owner)?;
         }
-        Change::RemoveKeptOf { panel_id } => {
-            let _ = kept::remove_of(tx, panel_id)?;
+        Change::RemoveKeptOf { panel_id, owner } => {
+            let _ = kept::remove_of(tx, panel_id, owner)?;
         }
         Change::RemoveLeft { surface_id } => {
             raise_floor(tx, surface_id, false)?;
@@ -916,6 +917,12 @@ fn apply(
         }
         Change::DeleteTyped { surface_id, owner } => kept::delete_typed(tx, surface_id, owner)?,
         Change::ClearSurfaceTyped { surface_id } => kept::clear_surface_typed(tx, surface_id)?,
+        Change::StripTypedSecrets {
+            surface_id,
+            secret_paths,
+        } => {
+            return kept::strip_surface_typed_secrets(tx, surface_id, secret_paths);
+        }
     }
     Ok(removes(change))
 }
@@ -980,28 +987,33 @@ impl StateBackend for LocalSqliteBackend {
         kept::typed_get(&conn, surface_id, owner)
     }
 
+    fn surface_typed_raw(&self, surface_id: &str) -> Result<Vec<Option<String>>, PortError> {
+        let conn = self.conn()?;
+        kept::surface_typed_raw(&conn, surface_id)
+    }
+
     fn typed_dropped(&self, owner: &TypedOwner) -> Result<u64, PortError> {
         let conn = self.conn()?;
         kept::typed_dropped(&conn, owner)
     }
 
-    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+    fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
         let mut conn = self.conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let removed = kept::remove(&tx, kept_id)?;
+        let removed = kept::remove(&tx, kept_id, owner)?;
         tx.commit().map_err(storage)?;
         self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
         Ok(removed)
     }
 
-    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+    fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
         let mut conn = self.conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
-        let removed = kept::remove_of(&tx, panel_id)?;
+        let removed = kept::remove_of(&tx, panel_id, owner)?;
         tx.commit().map_err(storage)?;
         self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
         Ok(removed)

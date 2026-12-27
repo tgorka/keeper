@@ -356,6 +356,11 @@ struct Inner {
     dbs: Vec<Db>,
     /// Bumped on every reconfiguration, so work of an older one lands nowhere.
     generation: u64,
+    /// Monotonic counter bumped on every authoritative account/server/pairing
+    /// lifecycle transition (sign-in, sign-out, unpair, server change, device
+    /// removal, or credential replacement) so even an unobserved `A -> B -> A`
+    /// cycle advances the epoch.
+    owner_epoch: u64,
     tasks: Vec<JoinHandle<()>>,
     /// A discovery is pending or running.
     discovering: bool,
@@ -742,20 +747,32 @@ impl Hq {
         Some((server.as_str().to_owned(), state_dir))
     }
 
+    fn paired_owner_of(inner: &Inner) -> Option<(String, String)> {
+        if inner.authorization.removed {
+            return None;
+        }
+        let server = inner.server.as_ref()?.as_str();
+        let actor_id = inner.pairing.as_ref()?.actor_id.as_str();
+        if server.is_empty() || actor_id.is_empty() {
+            return None;
+        }
+        Some((server.to_owned(), actor_id.to_owned()))
+    }
+
     /// The authoritative signed-in / paired `(server_url, actor_id)` of this
     /// device, or `None` when unpaired, signed out, or removed by the server.
     #[must_use]
     pub fn paired_owner(&self) -> Option<(String, String)> {
+        Self::paired_owner_of(&lock(&self.inner))
+    }
+
+    /// The authoritative signed-in / paired `(server_url, actor_id)` together
+    /// with its monotonic transition epoch. Even an unobserved `A -> B -> A`
+    /// or unpair -> re-pair cycle carries a strictly greater epoch.
+    #[must_use]
+    pub fn paired_owner_snapshot(&self) -> (Option<(String, String)>, u64) {
         let inner = lock(&self.inner);
-        if inner.authorization.removed {
-            return None;
-        }
-        let server = inner.server.as_ref()?.as_str().to_owned();
-        let actor_id = inner.pairing.as_ref()?.actor_id.clone();
-        if server.is_empty() || actor_id.is_empty() {
-            return None;
-        }
-        Some((server, actor_id))
+        (Self::paired_owner_of(&inner), inner.owner_epoch)
     }
 
     /// A domain this device holds, linked, as `keeper-files` opens it
@@ -1114,6 +1131,11 @@ impl Hq {
         let host = known_host(&hosts.name);
         let (retired, generation) = {
             let mut inner = lock(&self.inner);
+            let before_owner = Self::paired_owner_of(&inner);
+            let before_cred = inner
+                .pairing
+                .as_ref()
+                .map(|p| (p.client_id.clone(), p.token.clone()));
             inner.generation += 1;
             let retired = Self::retire_all(&mut inner);
             if inner.server != server {
@@ -1124,6 +1146,14 @@ impl Hq {
             inner.address_refused = address_refused;
             inner.pairing = pairing.clone();
             inner.authorization = authorization.clone();
+            let after_owner = Self::paired_owner_of(&inner);
+            let after_cred = inner
+                .pairing
+                .as_ref()
+                .map(|p| (p.client_id.clone(), p.token.clone()));
+            if before_owner != after_owner || before_cred != after_cred {
+                inner.owner_epoch = inner.owner_epoch.saturating_add(1);
+            }
             inner.domains = domains;
             inner.answered = false;
             inner.offline = false;
@@ -1488,7 +1518,11 @@ impl Hq {
         let kept = keep(&authorization, &data_dir, &server, less).await;
         {
             let mut inner = lock(&self.inner);
+            let before_owner = Self::paired_owner_of(&inner);
             inner.authorization = authorization.clone();
+            if Self::paired_owner_of(&inner) != before_owner {
+                inner.owner_epoch = inner.owner_epoch.saturating_add(1);
+            }
             if !kept {
                 let task = self.keep_later(generation, data_dir.clone(), server.clone(), less);
                 inner.tasks.push(task);
@@ -2231,6 +2265,7 @@ impl Hq {
         crate::drive_settings::clear(&data_dir);
         {
             let mut inner = lock(&self.inner);
+            inner.owner_epoch = inner.owner_epoch.saturating_add(1);
             inner.refusals.clear();
             inner.stores.clear();
         }

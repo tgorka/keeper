@@ -90,7 +90,8 @@ export interface A2uiSurfaceDeleteOutput {
 export interface A2uiTypedKeepInput {
   surface_id: string;
   typed: Record<string, unknown>;
-  turn?: number;
+  /** Required Rust-issued turn token from `a2ui.typed_get` for the active account and panel generation. */
+  turn: number;
 }
 
 /** `a2ui.typed_keep`'s answer, returned only after durable disk commit. */

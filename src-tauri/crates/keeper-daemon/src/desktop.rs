@@ -22,7 +22,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use keeper_core_adapter::notes::NotesVaults;
 use keeper_daemon_api::HostState;
@@ -123,13 +123,73 @@ pub fn typed_owner_of(hq: Option<&Hq>) -> keeper_a2ui::TypedOwner {
     )
 }
 
+/// The authoritative [`keeper_a2ui::OwnerSnapshot`] for `hq`: owner identity
+/// plus its monotonic transition epoch from `Hq::paired_owner_snapshot`.
+#[must_use]
+pub fn typed_owner_snapshot_of(hq: Option<&Hq>) -> keeper_a2ui::OwnerSnapshot {
+    match hq {
+        Some(hq) => {
+            let (paired, epoch) = hq.paired_owner_snapshot();
+            let owner = paired.map_or_else(
+                keeper_a2ui::TypedOwner::local_unpaired,
+                |(server, person)| keeper_a2ui::TypedOwner::paired(server, person),
+            );
+            keeper_a2ui::OwnerSnapshot::new(owner, epoch)
+        }
+        None => keeper_a2ui::OwnerSnapshot::local_unpaired(0),
+    }
+}
+
 /// An authoritative [`keeper_a2ui::OwnerProvider`] reading the live `Hq` from
-/// `read_hq` on every call.
+/// `read_hq` on every call, advancing its snapshot epoch whenever either
+/// `Hq::paired_owner_snapshot`'s epoch moves or the `Hq` instance itself is
+/// replaced.
 #[must_use]
 pub fn typed_owner_provider(
     read_hq: impl Fn() -> Option<Arc<Hq>> + Send + Sync + 'static,
 ) -> keeper_a2ui::OwnerProvider {
-    Arc::new(move || typed_owner_of(read_hq().as_deref()))
+    struct ObservedOwner {
+        hq_ptr: Option<usize>,
+        hq_epoch: u64,
+        owner: keeper_a2ui::TypedOwner,
+        epoch: u64,
+    }
+    let state: Mutex<Option<ObservedOwner>> = Mutex::new(None);
+    Arc::new(move || {
+        let hq = read_hq();
+        let ptr = hq.as_ref().map(|arc| Arc::as_ptr(arc) as usize);
+        let snap = typed_owner_snapshot_of(hq.as_deref());
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let effective_epoch = match *guard {
+            Some(ref last)
+                if last.hq_ptr == ptr
+                    && last.hq_epoch == snap.epoch
+                    && last.owner == snap.owner =>
+            {
+                last.epoch
+            }
+            Some(ref last) => {
+                let next = last.epoch.saturating_add(1);
+                *guard = Some(ObservedOwner {
+                    hq_ptr: ptr,
+                    hq_epoch: snap.epoch,
+                    owner: snap.owner.clone(),
+                    epoch: next,
+                });
+                next
+            }
+            None => {
+                *guard = Some(ObservedOwner {
+                    hq_ptr: ptr,
+                    hq_epoch: snap.epoch,
+                    owner: snap.owner.clone(),
+                    epoch: snap.epoch,
+                });
+                snap.epoch
+            }
+        };
+        keeper_a2ui::OwnerSnapshot::new(snap.owner, effective_epoch)
+    })
 }
 
 /// The `a2ui` module over `slot`: `UNAVAILABLE` until the store is open,
@@ -865,6 +925,6 @@ mod typed_owner_tests {
             keeper_a2ui::TypedOwner::local_unpaired()
         );
         let provider = typed_owner_provider(|| None);
-        assert_eq!(provider(), keeper_a2ui::TypedOwner::local_unpaired());
+        assert_eq!(provider(), keeper_a2ui::OwnerSnapshot::local_unpaired(0));
     }
 }

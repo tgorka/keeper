@@ -26,6 +26,7 @@ import {
 
 interface MemorySurface {
   revision: number;
+  epoch: number;
   catalogId: string;
   title?: string;
   /** The declared slot it asks for, as Rust's definition records it (RJ/AD-7). */
@@ -150,9 +151,14 @@ export function createMemoryA2uiTransport(
   let dropNext = false;
   let failStart: string | null = null;
   let currentOwner = "local";
-  let ownerTurn = 1;
+  let nextTurn = 1;
+  let nextEpoch = 1;
   let locked = false;
   const typedByOwner = new Map<string, Map<string, Record<string, unknown>>>();
+  const issuedTurns = new Map<string, number>();
+
+  const turnKey = (surfaceId: string, epoch: number): string =>
+    `${currentOwner}\0${surfaceId}\0${epoch}`;
 
   const ownerTyped = (ownerKey: string): Map<string, Record<string, unknown>> => {
     let map = typedByOwner.get(ownerKey);
@@ -202,6 +208,7 @@ export function createMemoryA2uiTransport(
       const existing = surfaces.get(surfaceId);
       const surface: MemorySurface = {
         revision: (existing?.revision ?? 0) + 1,
+        epoch: existing?.epoch ?? nextEpoch++,
         catalogId: definition.catalogId ?? existing?.catalogId ?? A2UI_CATALOG_ID,
         title: definition.title ?? existing?.title,
         slot: definition.slot,
@@ -318,11 +325,17 @@ export function createMemoryA2uiTransport(
       if (locked) {
         throw lockedError();
       }
-      if (input.turn !== undefined && input.turn !== ownerTurn) {
-        throw ownerChangedError();
-      }
-      if (!surfaces.has(input.surface_id)) {
+      const surface = surfaces.get(input.surface_id);
+      if (surface === undefined) {
         throw notFound();
+      }
+      const expectedTurn = issuedTurns.get(turnKey(input.surface_id, surface.epoch));
+      if (
+        typeof input.turn !== "number" ||
+        expectedTurn === undefined ||
+        input.turn !== expectedTurn
+      ) {
+        throw ownerChangedError();
       }
       const map = ownerTyped(currentOwner);
       if (Object.keys(input.typed).length === 0) {
@@ -333,14 +346,22 @@ export function createMemoryA2uiTransport(
           JSON.parse(JSON.stringify(input.typed)) as Record<string, unknown>,
         );
       }
-      return { surface_id: input.surface_id, turn: ownerTurn };
+      return { surface_id: input.surface_id, turn: expectedTurn };
     },
     "a2ui.typed_get": async (input) => {
       if (locked) {
         throw lockedError();
       }
-      if (!surfaces.has(input.surface_id)) {
+      const surface = surfaces.get(input.surface_id);
+      if (surface === undefined) {
         throw notFound();
+      }
+      const key = turnKey(input.surface_id, surface.epoch);
+      let turn = issuedTurns.get(key);
+      if (turn === undefined) {
+        turn = nextTurn;
+        nextTurn += 1;
+        issuedTurns.set(key, turn);
       }
       const heldTyped = ownerTyped(currentOwner).get(input.surface_id);
       return {
@@ -349,7 +370,7 @@ export function createMemoryA2uiTransport(
           heldTyped === undefined
             ? {}
             : (JSON.parse(JSON.stringify(heldTyped)) as Record<string, unknown>),
-        turn: ownerTurn,
+        turn,
       };
     },
   };
@@ -441,7 +462,7 @@ export function createMemoryA2uiTransport(
     setOwner(ownerKey) {
       if (ownerKey !== currentOwner) {
         currentOwner = ownerKey;
-        ownerTurn += 1;
+        issuedTurns.clear();
       }
     },
     setLocked(next) {

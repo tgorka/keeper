@@ -437,4 +437,36 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("blocks dismissA2uiSurface and writeAllNow on owner conflict (H3)", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    // 1. Owner conflict prevents dismissal (no surface_delete called).
+    {
+      const base = createMemoryA2uiTransport();
+      base.agent.upsert("surface_x", { components: FORM });
+      resetA2uiAppForTest(base.transport);
+      startA2uiSurfaces();
+      await flushTick();
+      a2uiApp().rememberDraft("surface_x", { note: "unsaved A" });
+      base.setOwner("account-b");
+
+      const ok = await dismissA2uiSurface("surface_x");
+      expect(ok).toBe(false);
+      expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
+    }
+
+    // 2. Owner conflict prevents writeAllNow confirmation.
+    {
+      const base = createMemoryA2uiTransport();
+      base.agent.upsert("surface_x", { components: FORM });
+      resetA2uiAppForTest(base.transport);
+      startA2uiSurfaces();
+      await flushTick();
+      a2uiApp().rememberDraft("surface_x", { note: "unsaved A" });
+      base.setOwner("account-b");
+
+      expect(await writeAllNow()).toBe(false);
+    }
+  });
 });

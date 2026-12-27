@@ -514,9 +514,14 @@ impl Store {
         self.keeps_at_most.store(bytes, Ordering::SeqCst);
     }
 
-    /// `state` is what an undo will need: refuse where it would not be kept.
-    pub(super) fn keepable(&self, state: &KeptState) -> Result<(), A2uiError> {
-        if state.bytes() > self.keeps_at_most.load(Ordering::SeqCst) {
+    /// `state` (plus any live typed bytes carried into `kept_typed`) is what an
+    /// undo will need: refuse where it would not be kept.
+    pub(super) fn keepable_with_extra(
+        &self,
+        state: &KeptState,
+        extra_bytes: u64,
+    ) -> Result<(), A2uiError> {
+        if state.bytes().saturating_add(extra_bytes) > self.keeps_at_most.load(Ordering::SeqCst) {
             return Err(A2uiError::refuse(
                 reason::KEPT_BYTES,
                 "the present state is too large to be kept, so nothing takes its place",
@@ -525,12 +530,15 @@ impl Store {
         Ok(())
     }
 
-    /// One kept state whole, unless it is too old, exposing only the current
-    /// owner's unsent typed text.
-    pub(super) fn kept_state(&self, kept_id: &str) -> Result<KeptWhole, A2uiError> {
-        let (owner, _) = self.current_owner()?;
+    /// One kept state whole for an explicit `owner`, unless it is too old,
+    /// exposing only `owner`'s unsent typed text.
+    pub(super) fn kept_state_for(
+        &self,
+        kept_id: &str,
+        owner: &TypedOwner,
+    ) -> Result<KeptWhole, A2uiError> {
         self.backend
-            .kept_whole(kept_id, self.clock.now_ms(), &owner)?
+            .kept_whole(kept_id, self.clock.now_ms(), owner)?
             .filter(|kept| !expired(&kept.row))
             .ok_or_else(unknown_kept)
     }
@@ -594,7 +602,7 @@ impl Store {
     ) -> Result<KeptListOutput, A2uiError> {
         self.retry_erasure();
         let now_ms = self.clock.now_ms();
-        let (owner, _) = self.current_owner()?;
+        let owner = self.owner_snapshot()?.owner;
         let rows = self.backend.kept(now_ms, &owner)?;
         let_go_of_old(self.backend.as_ref(), now_ms);
         let typed_dropped = self.backend.typed_dropped(&owner)?;
@@ -664,9 +672,10 @@ impl Store {
     ) -> Result<KeptRemoveOutput, A2uiError> {
         self.retry_erasure();
         let now_ms = self.clock.now_ms();
+        let owner = self.owner_snapshot()?.owner;
         let removed = match (&input.kept_id, &input.panel_id, &input.surface_id) {
-            (Some(kept_id), None, None) => self.backend.remove_kept(kept_id)?,
-            (None, Some(panel_id), None) => self.backend.remove_kept_of(panel_id)?,
+            (Some(kept_id), None, None) => self.backend.remove_kept(kept_id, &owner)?,
+            (None, Some(panel_id), None) => self.backend.remove_kept_of(panel_id, &owner)?,
             (None, None, Some(surface_id)) => {
                 self.remove_left(surface_id)?;
                 1
