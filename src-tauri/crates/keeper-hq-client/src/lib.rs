@@ -1793,9 +1793,29 @@ impl Hq {
                             return Ok(());
                         }
                         inner.waiting_stale = WaitingStaleState::Unreadable {
-                            pending,
+                            pending: pending.clone(),
                             domains_unreadable,
                         };
+                    }
+                    if !pending.is_empty() {
+                        // If `domains.json` is unreadable while `waiting-stale.json`
+                        // IS readable, persist pending departures into
+                        // `waiting-stale.json` immediately (and retry on any
+                        // subsequent discovery while still unreadable) so a
+                        // restart + repair of the pre-departure `domains.json`
+                        // cannot forget the departure and publish stale
+                        // settings (INV-2).
+                        if let Ok(mut ws) = databases::WaitingStale::load(&data_dir, &server) {
+                            let mut changed = false;
+                            for entry in &pending {
+                                if ws.mark(&entry.database, &entry.actor_id) {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                let _ = keep_waiting_stale(&ws, &data_dir, &server).await;
+                            }
+                        }
                     }
                     if !authorization.open.is_empty() {
                         rejoin_deferred = true;
@@ -2809,8 +2829,7 @@ impl Hq {
             redeemed.discovery.databases.clone(),
             &redeemed.discovery.entries,
         );
-        self.commit_pairing_and_auth(&data_dir, &server, &record, &mut authorization)?;
-        keeper_core::registry::set_agents_server_url(&data_dir, Some(&server))?;
+        self.commit_pairing_and_auth(&data_dir, &server, &record, &mut authorization, true)?;
         {
             let mut inner = lock(&self.inner);
             inner.refusals.clear();
@@ -3172,10 +3191,10 @@ impl Hq {
     /// (called with `self.lifecycle` held): validates previous pairing without
     /// swallowing keychain errors, drains/migrates stale waiting markers and
     /// fences actor-switch `domains.json` resets, then writes the keychain
-    /// credential and `authorization.json`. If either `keychain_set` or
-    /// `authorization.save` fails after an actor-switch reset, rolls back both
-    /// `domains.json` and the previous actor's live `inner.domains` /
-    /// `inner.generation` (and keychain on `authorization.save` failure) so the
+    /// credential, `authorization.json`, and (when `persist_server_url` is set)
+    /// `agents.server_url` in the registry. If any write fails, rolls back
+    /// keychain, exact `authorization.json` bytes, `domains.json`, and the
+    /// previous actor's live `inner.domains` / `inner.generation` so the
     /// previous pairing stays operationally intact.
     pub(crate) fn commit_pairing_and_auth(
         &self,
@@ -3183,6 +3202,7 @@ impl Hq {
         server: &ServerUrl,
         record: &Pairing,
         authorization: &mut Authorization,
+        persist_server_url: bool,
     ) -> Result<(), HqError> {
         let key = keychain_key(server);
         let prev_raw = self.platform.keychain_get(&key)?;
@@ -3216,7 +3236,15 @@ impl Hq {
             ),
             other => other,
         };
-        if let Err(error) = saved {
+        let committed: Result<(), HqError> = match saved {
+            Err(error) => Err(error.into()),
+            Ok(()) if persist_server_url => {
+                keeper_core::registry::set_agents_server_url(data_dir, Some(server))
+                    .map_err(HqError::from)
+            }
+            Ok(()) => Ok(()),
+        };
+        if let Err(error) = committed {
             match &prev_raw {
                 Some(raw) => {
                     let _ = self.platform.keychain_set(&key, raw);
@@ -3229,7 +3257,7 @@ impl Hq {
             if let Some(reset) = reset {
                 reset.rollback(self, data_dir, server);
             }
-            return Err(error.into());
+            return Err(error);
         }
         if let Some(reset) = reset {
             reset.commit(self, server);

@@ -2300,11 +2300,13 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         );
         hq2.shutdown().await;
 
-        // 28. Round-15 Blocker #3 + Round-16 Blocker #4 (BOTH `keychain_set`
-        //     failure AND post-rename `Authorization::save` failure during
+        // 28. Round-15 Blocker #3 + Round-16 Blocker #4 + Round-17 P2
+        //     (`keychain_set` failure, post-rename `Authorization::save`
+        //     failure, AND `set_agents_server_url` registry failure during
         //     actor switch through real `pair_redeem` roll back keychain,
-        //     `authorization.json`, `domains.json`, `inner.domains`, and
-        //     `inner.generation` so Ana stays operationally intact!):
+        //     EXACT `authorization.json` bytes, `domains.json`,
+        //     `inner.domains`, and `inner.generation` so Ana stays
+        //     operationally intact!):
         let world = World::new();
         let server = Server::of(&["own", "crew", "makidrive"]);
         world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
@@ -2326,6 +2328,8 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             .expect("ana departs crew");
         let ana_gen = generation(&hq);
         let ana_auth_before = databases::Authorization::load(&world.data_dir(), &address);
+        let ana_auth_raw_before =
+            databases::Authorization::read_raw(&world.data_dir(), &address).expect("read raw auth");
         let ana_keychain_before = world
             .platform
             .keychain_get(&keychain_key(&address))
@@ -2369,9 +2373,9 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         );
         // (b) Post-rename `Authorization::save` failure (e.g. `sync_server_dir`
         //     failed AFTER Bob's `authorization.json` replaced Ana's on disk):
-        //     rollback MUST restore Ana's keychain, Ana's `authorization.json`
-        //     (NOT Bob's!), Ana's `domains.json`, `inner.domains`, and
-        //     `inner.generation`!
+        //     rollback MUST restore Ana's keychain, Ana's EXACT
+        //     `authorization.json` bytes (NOT Bob's!), Ana's `domains.json`,
+        //     `inner.domains`, and `inner.generation`!
         hq.fail_auth_save_after_write.store(true, Ordering::SeqCst);
         assert!(
             hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
@@ -2393,13 +2397,65 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "failed post-rename authorization.save must restore Ana's keychain credential"
         );
         assert_eq!(
-            databases::Authorization::load(&world.data_dir(), &address),
-            ana_auth_before,
-            "failed post-rename authorization.save must restore Ana's authorization.json (not leave Bob's on disk)"
+            databases::Authorization::read_raw(&world.data_dir(), &address).expect("read raw auth"),
+            ana_auth_raw_before,
+            "failed post-rename authorization.save must restore Ana's exact authorization.json bytes"
         );
         assert!(
             databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
             "failed post-rename authorization.save must restore Ana's domains.json"
+        );
+        // (c) Registry write (`set_agents_server_url`) failure during actor
+        //     switch (simulated with read-only `keeper.db` + sidecars):
+        //     rollback MUST restore Ana's keychain, exact `authorization.json`
+        //     bytes, `domains.json`, `inner.domains`, and `inner.generation`!
+        let db_files = [
+            world.data_dir().join("keeper.db"),
+            world.data_dir().join("keeper.db-wal"),
+            world.data_dir().join("keeper.db-shm"),
+        ];
+        for file in &db_files {
+            if file.exists() {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o444))
+                    .expect("chmod 444 keeper.db");
+            }
+        }
+        assert!(
+            hq.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+            "pair_redeem must return Err when set_agents_server_url fails"
+        );
+        for file in &db_files {
+            if file.exists() {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))
+                    .expect("restore 0600 keeper.db");
+            }
+        }
+        assert_eq!(
+            generation(&hq),
+            ana_gen,
+            "failed set_agents_server_url must roll back Ana's generation"
+        );
+        assert_eq!(
+            world
+                .platform
+                .keychain_get(&keychain_key(&address))
+                .expect("keychain ok")
+                .as_deref(),
+            Some(ana_keychain_before.as_str()),
+            "failed set_agents_server_url must restore Ana's keychain credential"
+        );
+        assert_eq!(
+            databases::Authorization::read_raw(&world.data_dir(), &address).expect("read raw auth"),
+            ana_auth_raw_before,
+            "failed set_agents_server_url must restore Ana's exact authorization.json bytes"
+        );
+        assert!(
+            hq.domains().borrow().is_kept("crew"),
+            "failed set_agents_server_url must restore Ana's in-memory domains"
+        );
+        assert!(
+            databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
+            "failed set_agents_server_url must restore Ana's domains.json"
         );
         // Verify Ana's restored generation still accepts discovery updates!
         hq.apply_discovery(ana_gen, Ok(described(&without_crew)))
@@ -2409,5 +2465,88 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o600))
             .expect("restore 0600");
         hq.shutdown().await;
+
+        // 29. Round-17 P1 (inverse of scenario #22 — corrupt `domains.json`
+        //     with readable empty `waiting-stale.json`): a departure observed
+        //     while `domains.json` is corrupt and `ana_card` is unreadable
+        //     MUST persist `(crew, ana)` into readable `waiting-stale.json`
+        //     without touching corrupt `domains.json`, so after shutting down,
+        //     restoring the ORIGINAL pre-departure `domains.json` (no `kept`
+        //     `crew`!), and restoring card readability, restarting with
+        //     discovery listing `crew` STILL drains the stale card with ZERO
+        //     publish (INV-2)!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        hq.shutdown().await;
+        // Snapshot the ORIGINAL pre-departure `domains.json` (no `kept` crew!)
+        // and corrupt `domains.json`, while `waiting-stale.json` is readable/empty.
+        let domains_path = databases::domains_file(&world.data_dir(), &address);
+        let original_pre_departure_domains =
+            std::fs::read(&domains_path).expect("read original pre-departure domains.json");
+        assert!(
+            !databases::load_domains_strict(&world.data_dir(), &address)
+                .expect("valid pre-departure domains.json")
+                .is_kept("crew"),
+            "precondition: pre-departure domains.json has no kept marker for crew"
+        );
+        std::fs::write(&domains_path, b"{corrupt domains").expect("corrupt domains.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        assert!(
+            hq2.status().borrow().databases.is_empty(),
+            "reopen fails closed on corrupt domains.json"
+        );
+        // Discovery omits `crew` while `domains.json` is corrupt and `ana_card`
+        // is unreadable: must leave corrupt `domains.json` untouched AND
+        // durably persist `(crew, ana)` into readable `waiting-stale.json`!
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("observe departure while domains.json is corrupt");
+        assert_eq!(
+            std::fs::read(&domains_path).expect("still corrupt"),
+            b"{corrupt domains",
+            "departure while domains_unreadable must not overwrite corrupt domains.json"
+        );
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("waiting-stale.json readable")
+                .is_stale("crew", "ana"),
+            "departure while domains_unreadable must persist marker into readable waiting-stale.json"
+        );
+        hq2.shutdown().await;
+        // Restore ORIGINAL pre-departure `domains.json` (WITHOUT `kept` crew!)
+        // and restore card readability, then restart with `crew` listed again!
+        std::fs::write(&domains_path, &original_pre_departure_domains)
+            .expect("restore original pre-departure domains.json");
+        std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o600))
+            .expect("restore 0600");
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        let hq3 = device(&world, &server, Some(hers())).await;
+        until("crew links cleanly after restart", || linked(&hq3, "crew")).await;
+        assert!(
+            !ana_card.exists(),
+            "stale waiting card drained on restart via persisted waiting-stale.json"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale waiting card must NEVER publish after corrupt-domains departure + restart (INV-2)"
+        );
+        hq3.shutdown().await;
     }
 }

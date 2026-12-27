@@ -1021,7 +1021,7 @@ impl Hq {
             enrolled.discovery.databases.clone(),
             &enrolled.discovery.entries,
         );
-        self.commit_pairing_and_auth(&data_dir, server, &record, &mut authorization)?;
+        self.commit_pairing_and_auth(&data_dir, server, &record, &mut authorization, false)?;
         tracing::info!(
             adopted = enrolled.adopted,
             databases = enrolled.discovery.databases.len(),
