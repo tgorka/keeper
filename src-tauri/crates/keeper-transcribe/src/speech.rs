@@ -113,15 +113,42 @@ impl Speech {
     /// # Errors
     /// The model's own.
     pub fn hear(&mut self, samples: &[f32]) -> Result<AsrOutput, EngineError> {
+        if samples.is_empty() {
+            return self.hear_regions(samples, &[]);
+        }
+        let whole = 0..samples.len();
+        self.hear_regions(samples, std::slice::from_ref(&whole))
+    }
+
+    /// The words in `regions` of `samples`, keeping each word's time in the
+    /// whole track. Unsorted or overlapping regions are normalized first, and
+    /// separated regions always begin a new word.
+    ///
+    /// # Errors
+    /// The model's own.
+    pub fn hear_regions(
+        &mut self,
+        samples: &[f32],
+        regions: &[std::ops::Range<usize>],
+    ) -> Result<AsrOutput, EngineError> {
+        let normalized = crate::vad::normalize_regions(regions, samples.len());
         let mut tokens: Vec<AsrToken> = Vec::new();
-        for piece in cuts(samples) {
-            let offset = piece.start as f64 / RATE as f64;
-            let until = piece.end as f64 / RATE as f64;
-            for mut token in self.piece(&samples[piece])? {
-                token.start = (token.start + offset).min(until);
-                token.end = (token.end + offset).min(until);
-                tokens.push(token);
+        for region in normalized {
+            let slice = &samples[region.start..region.end];
+            let mut region_tokens = Vec::new();
+            for piece in cuts(slice) {
+                let offset = (region.start + piece.start) as f64 / RATE as f64;
+                let until = (region.start + piece.end) as f64 / RATE as f64;
+                for mut token in self.piece(&slice[piece])? {
+                    token.start = (token.start + offset).min(until);
+                    token.end = (token.end + offset).min(until);
+                    region_tokens.push(token);
+                }
             }
+            if !tokens.is_empty() {
+                start_new_word(&mut region_tokens);
+            }
+            tokens.extend(region_tokens);
         }
         let confidence = if tokens.is_empty() {
             0.0
@@ -245,6 +272,17 @@ impl Speech {
     }
 }
 
+/// Marks the first piece of a separated speech region as a new word so
+/// downstream word assembly never glues it (or its timestamp) onto the
+/// previous region's last word.
+fn start_new_word(tokens: &mut [AsrToken]) {
+    if let Some(first) = tokens.first_mut() {
+        if !first.text.starts_with(['\u{2581}', ' ', '\t', '\n']) {
+            first.text.insert(0, '\u{2581}');
+        }
+    }
+}
+
 fn speech(error: ort::Error) -> EngineError {
     failed("the speech model", error)
 }
@@ -284,5 +322,25 @@ mod tests {
     fn how_sure_a_piece_is_is_its_share() {
         assert!((sure(&[0.0, 0.0], 0) - 0.5).abs() < 1e-6);
         assert!(sure(&[9.0, 0.0, 0.0], 0) > 0.99);
+    }
+
+    #[test]
+    fn separated_regions_never_merge_into_one_word() {
+        let token = |text: &str, start: f64, end: f64| AsrToken {
+            text: text.to_owned(),
+            start,
+            end,
+            confidence: 0.9,
+        };
+        let mut tokens = vec![token("\u{2581}hello", 1.0, 1.5)];
+        let mut next_region = vec![token("", 20.0, 20.0), token("world", 20.0, 20.5)];
+        start_new_word(&mut next_region);
+        tokens.extend(next_region);
+        let words = keeper_recordings::transcription::words::words_from_tokens(&tokens);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "hello");
+        assert_eq!(words[0].end, 1.5);
+        assert_eq!(words[1].text, "world");
+        assert_eq!(words[1].start, 20.0);
     }
 }

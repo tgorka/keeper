@@ -40,6 +40,7 @@ keeper-hq-client = { path = "../keeper-hq-client" }
 keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-ports = { path = "../keeper-ports" }
 keeper-private = { path = "../keeper-private" }
+serde_json = { workspace = true }
 tokio = { workspace = true, features = ["time", "sync", "rt", "macros"] }
 tracing = { workspace = true }
 
@@ -107,7 +108,6 @@ rusqlite = { workspace = true }
 # `wire/state.db` is opened `O_NOFOLLOW`, as the data directory's lock is.
 rustix = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
 ulid = { workspace = true }
 # Opaque zeroizing key-bundle bytes handed over the window key pipe (`start.rs`,
 # `headless.rs`) while keeping `keeper-daemon` 100% `vault-free`. Already in lock.

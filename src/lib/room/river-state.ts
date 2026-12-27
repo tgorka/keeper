@@ -54,7 +54,7 @@ export interface RiverGroundState {
 /**
  * Tracks whether `<Ground>` is actively mounted in the desktop shell.
  *
- * Non-room views (`settings`, `keeperbook`, `companion`), narrowed `<768px` PhoneShell
+ * Non-room views (`keeperbook`, `companion`), narrowed `<768px` PhoneShell
  * layouts, and map/room error fallbacks unmount `<Ground>` even while `riverState === "there"`.
  * When `<Ground>` is not mounted, `river-view.tsx`'s flag listener is not installed, so Linux
  * `Alt+1..5` must stay live as view shortcuts rather than becoming dead keys.
@@ -103,7 +103,7 @@ export function currentRiverState(): RiverState {
 /**
  * Whether `Alt+1..5` belong to the River's flags rather than keeper's view chords 1..5
  * (AR/AD-9, E01-REQ-07). True on Linux while `<Ground>` is mounted and the River ground
- * is active (`"there"`). Non-room views (`settings`, `keeperbook`, `companion`) and
+ * is active (`"there"`). Non-room views (`keeperbook`, `companion`) and
  * narrowed PhoneShell unmount `<Ground>`, keeping `Alt+1..5` live there. macOS binds
  * `⌘1..5` for views and `Alt+1..5` for flags, so there is no collision there.
  */

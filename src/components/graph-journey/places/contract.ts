@@ -335,6 +335,22 @@ export interface DrawnFaceProps {
   onKept(at: ThreadAt | null): void;
 }
 
+/** What a lazy stone body is given by the ordinary `Stone` it stands inside. */
+export interface PlaceBodyProps {
+  /** Identifies what the body renders (for example, a Settings category id). */
+  bodyKey?: string;
+}
+
+/** Restores a row's focus and scroll offset when returning from a stone sub-view (`crumb`). */
+export interface PlaceReturn {
+  readonly row: string;
+  readonly top: number;
+  /** Outer `.place-stone-body` scroll offset to restore alongside the row list's `top`. */
+  readonly bodyTop?: number;
+  /** Monotonic counter so each return applies once. */
+  readonly seq: number;
+}
+
 /** What the stone says and does when the person stands on it. */
 export interface PlaceFace {
   /**
@@ -342,6 +358,15 @@ export interface PlaceFace {
    * one. Such a stone has no pin, the map's own conversation gives way to it, and it is in no kept history.
    */
   draw?(): Promise<ComponentType<DrawnFaceProps>>;
+  /**
+   * Loads an inline body inside the ordinary `Stone` (keeping constant stone width, Pin, Ask beside,
+   * and visit history — unlike `draw`, which stays reserved for D-122 conversations).
+   */
+  body?(): Promise<ComponentType<PlaceBodyProps>>;
+  /** Identifies what `body` renders without replacing the loader reference. */
+  bodyKey?: string;
+  /** Sub-view title shown as `<Place> › <crumb>` in the stone's header while drilled in. */
+  crumb?: string;
   /** One sentence under the title, or nothing. */
   lead?: string | null;
   fields?: PlaceField[];
@@ -351,8 +376,17 @@ export interface PlaceFace {
   acts: PlaceAct[];
   /** While something is asked in place: Escape takes the question back before it leaves the stone. */
   cancel?: () => void;
+  /** Label for the `cancel` button (defaults to `"Done"` when `done` is true, else `"Cancel"`). */
+  cancelLabel?: string;
   /** Nothing is taken back by `cancel`: what was changed counts already, and its button says `Done`. */
   done?: boolean;
+  /** Restores a row's focus and scroll position after returning from a `crumb` sub-view. */
+  returnTo?: PlaceReturn | null;
+  /**
+   * Called when the ordinary `Stone` unmounts (leaving this place for another stone, folder, or
+   * flag — never while a room opens over the River and keeps this stone mounted underneath).
+   */
+  onLeave?(): void;
   /** How loud it is now, 0 to 1, beside the running clock; absent when nobody can say. */
   level?: number | null;
   rows: PlaceRow[];

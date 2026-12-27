@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   REVEAL_SETTLE_LIMIT_MS,
@@ -396,5 +396,75 @@ describe("SettingsCategories this-device notes", () => {
     const panel = screen.getByRole("region", { name: "Shortcuts" });
     expect(within(panel).queryByText(DEVICE_FILE_TITLE)).toBeNull();
     expect(within(panel).queryByText(DEVICE_ONLY_TITLE)).toBeNull();
+  });
+});
+
+describe("SettingsCategories room within & layout preservation", () => {
+  it("steps back on within only for in-room category drill-ins, not direct revealSection arrivals", () => {
+    const step = { current: null as (() => boolean) | null };
+    const registerWithin = (fn: () => boolean) => {
+      step.current = fn;
+      return () => {
+        if (step.current === fn) step.current = null;
+      };
+    };
+
+    // Opened directly onto Sync & drives via revealSection (as from "Open Drives" on the Settings stone).
+    settingsUiStore.getState().revealSection("sync");
+    render(<SettingsCategories layout="drill" sections={everySection()} within={registerWithin} />);
+    expect(visibleSections()).toEqual(["sync", "connections", "jobs"]);
+    // First Escape leaves the room directly (no double-Escape through an unvisited list).
+    expect(step.current?.()).toBe(false);
+
+    // If the person explicitly backs out to the category list and drills into a category inside the room:
+    fireEvent.click(screen.getByRole("button", { name: SETTINGS_BACK_LABEL }));
+    expect(visibleSections()).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Notifications & dock" }));
+    expect(visibleSections()).toEqual(["notifications", "background"]);
+
+    // Now Escape/Back steps back to the category list and restores focus to that category button.
+    let stepped = false;
+    act(() => {
+      stepped = step.current?.() ?? false;
+    });
+    expect(stepped).toBe(true);
+    expect(visibleSections()).toEqual([]);
+    expect(screen.getByRole("button", { name: "Notifications & dock" })).toHaveFocus();
+    // Second Escape leaves the room.
+    expect(step.current?.()).toBe(false);
+  });
+
+  it("never consumes within in rail layout and keeps section instances mounted across drill <-> rail", () => {
+    const step = { current: null as (() => boolean) | null };
+    const registerWithin = (fn: () => boolean) => {
+      step.current = fn;
+      return () => {
+        if (step.current === fn) step.current = null;
+      };
+    };
+    let mounts = 0;
+    function Stateful() {
+      useEffect(() => {
+        mounts += 1;
+      }, []);
+      return <p>section:notifications</p>;
+    }
+    const sections = everySection();
+    sections.notifications = { node: <Stateful /> };
+
+    const { rerender } = render(
+      <SettingsCategories layout="drill" sections={sections} within={registerWithin} />,
+    );
+    expect(mounts).toBe(1);
+    fireEvent.click(screen.getByRole("button", { name: "Notifications & dock" }));
+    expect(visibleSections()).toEqual(["notifications", "background"]);
+
+    rerender(<SettingsCategories layout="rail" sections={sections} within={registerWithin} />);
+    expect(mounts).toBe(1);
+    expect(step.current?.()).toBe(false);
+    expect(visibleSections()).toEqual(["notifications", "background"]);
+
+    rerender(<SettingsCategories layout="drill" sections={sections} within={registerWithin} />);
+    expect(mounts).toBe(1);
   });
 });
