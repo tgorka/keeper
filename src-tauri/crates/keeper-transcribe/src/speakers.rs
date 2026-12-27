@@ -65,7 +65,10 @@ pub struct Speakers {
 #[derive(Debug, Clone)]
 struct Voice {
     active: Vec<bool>,
-    /// Seconds it speaks alone.
+    /// Frames where this voice speaks alone in-bounds, used to normalize
+    /// duration by actual overlapping-window coverage.
+    solo: Vec<bool>,
+    /// Seconds it speaks alone in this window.
     alone: f32,
     vector: Option<Vec<f32>>,
 }
@@ -256,14 +259,60 @@ fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
     }
     found = consolidate(found, CENTROID_SAME);
     found.sort_by(|a, b| b.heard.total_cmp(&a.heard));
-    // Each moment lies in several windows.
-    let overlap = (WINDOW / STEP) as f32;
-    let least = (LEAST * overlap)
-        .max(total_heard * LEAST_SHARE)
-        .min(MOST_LEAST * overlap);
+    // `heard` is already coverage-normalized to real solo seconds.
+    let least = LEAST.max(total_heard * LEAST_SHARE).min(MOST_LEAST);
     let kept = found.iter().filter(|g| g.heard >= least).count();
     found.truncate(kept.clamp(1, MOST));
     found.into_iter().filter_map(|g| unit(g.weighted)).collect()
+}
+
+/// Founding `(vector, solo_seconds)` pairs from `windows`, normalizing each
+/// frame's solo time by the actual number of evaluated windows covering that
+/// frame so speakers at recording boundaries are not penalized relative to
+/// speakers in the middle.
+fn founding_voices(windows: &[Window], least_alone: f32) -> Vec<(&[f32], f32)> {
+    let total_frames = windows
+        .iter()
+        .map(|w| w.start / FRAME + w.frames)
+        .max()
+        .unwrap_or(0);
+    if total_frames == 0 {
+        return Vec::new();
+    }
+    let mut coverage = vec![0_u16; total_frames];
+    for window in windows {
+        let first = window.start / FRAME;
+        for at in 0..window.frames {
+            coverage[first + at] = coverage[first + at].saturating_add(1);
+        }
+    }
+    let frame_s = FRAME as f64 / RATE as f64;
+    let mut out = Vec::new();
+    for window in windows {
+        let first = window.start / FRAME;
+        for voice in &window.voices {
+            if voice.alone < least_alone {
+                continue;
+            }
+            let Some(vector) = voice.vector.as_deref() else {
+                continue;
+            };
+            let normalized: f64 = voice
+                .solo
+                .iter()
+                .enumerate()
+                .filter(|&(_, &on)| on)
+                .map(|(at, _)| {
+                    let cov = coverage.get(first + at).copied().unwrap_or(1).max(1);
+                    frame_s / f64::from(cov)
+                })
+                .sum();
+            if normalized > 0.0 {
+                out.push((vector, normalized as f32));
+            }
+        }
+    }
+    out
 }
 
 /// Which person each voice of one window is: no two voices are one person, and
@@ -494,12 +543,15 @@ impl Speakers {
                         continue;
                     }
                     let mut sound = Vec::new();
+                    let mut solo = vec![false; answers.len()];
                     for (at, answer) in answers.iter().enumerate() {
                         if answer[local] && answer.iter().filter(|on| **on).count() == 1 {
                             let from = (start + at * FRAME + LATER).min(samples.len());
-                            sound.extend_from_slice(
-                                &samples[from..(from + FRAME).min(samples.len())],
-                            );
+                            let to = (from + FRAME).min(samples.len());
+                            if to > from {
+                                sound.extend_from_slice(&samples[from..to]);
+                                solo[at] = true;
+                            }
                         }
                     }
                     let alone = sound.len() as f32 / RATE as f32;
@@ -510,6 +562,7 @@ impl Speakers {
                     };
                     of_window.push(Voice {
                         active,
+                        solo,
                         alone,
                         vector,
                     });
@@ -550,17 +603,9 @@ impl Speakers {
             return Ok(DiarOutput::default());
         }
         let windows = self.windows(samples, normalized.as_deref())?;
-        let of = |least: f32| -> Vec<(&[f32], f32)> {
-            windows
-                .iter()
-                .flat_map(|window| &window.voices)
-                .filter(|voice| voice.alone >= least)
-                .filter_map(|voice| Some((voice.vector.as_deref()?, voice.alone)))
-                .collect()
-        };
-        let mut founding = of(FOUNDS);
+        let mut founding = founding_voices(&windows, FOUNDS);
         if founding.is_empty() {
-            founding = of(MAKES);
+            founding = founding_voices(&windows, MAKES);
         }
         if founding.is_empty() {
             return Ok(DiarOutput::default());
@@ -611,8 +656,10 @@ mod tests {
     }
 
     fn voice(range: std::ops::Range<usize>, person: usize) -> Voice {
+        let active: Vec<bool> = (0..592).map(|f| range.contains(&f)).collect();
         Voice {
-            active: (0..592).map(|f| range.contains(&f)).collect(),
+            solo: active.clone(),
+            active,
             alone: 5.0,
             vector: Some(near(person, 0.1)),
         }
@@ -780,15 +827,86 @@ mod tests {
                 }
             }
         }
-        // Total heard = 50 + 32 + 1998*3 = 6076 -> floor = 0.008 * 6076 = 48.608 (< 64 cap).
-        // Truncating to AT_ONCE first would see only 3076 -> floor 24.608 and wrongly keep 32.
+        // Total heard = 6.5 + 4.0 + 1998*0.375 = 759.75 s -> floor = 0.008 * 759.75 = 6.078 s (< 8.0 cap).
+        // Truncating to AT_ONCE first would see only 384.75 s -> floor 3.078 s and wrongly keep 4.0 s.
         let mut heard: Vec<(&[f32], f32)> = Vec::with_capacity(2_000);
-        heard.push((vectors[0].as_slice(), 50.0));
-        heard.push((vectors[1].as_slice(), 32.0));
+        heard.push((vectors[0].as_slice(), 6.5));
+        heard.push((vectors[1].as_slice(), 4.0));
         for v in &vectors[2..] {
-            heard.push((v.as_slice(), 3.0));
+            heard.push((v.as_slice(), 0.375));
         }
         assert_eq!(people(&heard, SAME).len(), 1);
+    }
+
+    #[test]
+    fn boundary_speakers_keep_the_same_effective_duration_as_middle_speakers() {
+        // 20-minute recording on the exact implemented window grid with pyannote's 589-frame output.
+        let samples_len = 1_200 * RATE;
+        let win_frames = 589;
+        let last = samples_len.saturating_sub(WINDOW).div_ceil(STEP);
+        let starts: Vec<usize> = (0..=last).map(|i| i * STEP / FRAME * FRAME).collect();
+        let end_frame = starts.last().copied().unwrap_or(0) / FRAME + win_frames;
+        let v0 = near(0, 0.0);
+        let v1 = near(1, 0.0);
+
+        let build = |s1_range: std::ops::Range<usize>| -> Vec<Window> {
+            starts
+                .iter()
+                .map(|&start| {
+                    let first = start / FRAME;
+                    let mut voices = Vec::new();
+                    for (who, vec) in [(false, &v0), (true, &v1)] {
+                        let solo: Vec<bool> = (0..win_frames)
+                            .map(|at| s1_range.contains(&(first + at)) == who)
+                            .collect();
+                        let count = solo.iter().filter(|&&on| on).count();
+                        if count == 0 {
+                            continue;
+                        }
+                        let alone = (count * FRAME) as f32 / RATE as f32;
+                        voices.push(Voice {
+                            active: solo.clone(),
+                            solo,
+                            alone,
+                            vector: (alone >= MAKES).then(|| vec.clone()),
+                        });
+                    }
+                    Window {
+                        start,
+                        frames: win_frames,
+                        voices,
+                    }
+                })
+                .collect()
+        };
+
+        // 10 s of speech (~593 frames) must be kept identically at beginning, middle, and end.
+        let ten_s = 10 * RATE / FRAME;
+        for range in [
+            0..ten_s,
+            (end_frame / 2 - ten_s / 2)..(end_frame / 2 + ten_s / 2),
+            (end_frame - ten_s)..end_frame,
+        ] {
+            let windows = build(range.clone());
+            let founding = founding_voices(&windows, FOUNDS);
+            assert_eq!(
+                people(&founding, SAME).len(),
+                2,
+                "10 s speaker at {range:?}"
+            );
+        }
+
+        // 5 s blip (~296 frames, below the 8 s cap) must be dropped at beginning, middle, and end.
+        let five_s = 5 * RATE / FRAME;
+        for range in [
+            0..five_s,
+            (end_frame / 2 - five_s / 2)..(end_frame / 2 + five_s / 2),
+            (end_frame - five_s)..end_frame,
+        ] {
+            let windows = build(range.clone());
+            let founding = founding_voices(&windows, FOUNDS);
+            assert_eq!(people(&founding, SAME).len(), 1, "5 s blip at {range:?}");
+        }
     }
 
     #[test]
@@ -810,16 +928,16 @@ mod tests {
 
     #[test]
     fn brief_blips_are_dropped_on_long_recordings_while_short_speakers_stay_on_short_ones() {
-        // Long talk (~1000 window-s of person 0, ~15 window-s of a blip -> < 0.8% share)
+        // Long talk (600 s of person 0, 2 s of a blip -> < 0.8% share = 4.8 s)
         let p0 = near(0, 0.0);
         let p1 = near(1, 0.0);
-        let mut long_heard: Vec<(&[f32], f32)> = vec![(p0.as_slice(), 5.0); 400];
-        long_heard.extend(std::iter::repeat_n((p1.as_slice(), 3.0), 5)); // 15 < 0.008 * 2015
+        let mut long_heard: Vec<(&[f32], f32)> = vec![(p0.as_slice(), 5.0); 120];
+        long_heard.push((p1.as_slice(), 2.0));
         assert_eq!(people(&long_heard, SAME).len(), 1);
 
-        // Short talk: same 15 window-s speaker is well above 1.25 * 8 = 10 -> kept.
+        // Short talk (50 s of person 0): same 2 s speaker is well above LEAST (1.25 s) -> kept.
         let mut short_heard: Vec<(&[f32], f32)> = vec![(p0.as_slice(), 5.0); 10];
-        short_heard.extend(std::iter::repeat_n((p1.as_slice(), 3.0), 5));
+        short_heard.push((p1.as_slice(), 2.0));
         assert_eq!(people(&short_heard, SAME).len(), 2);
     }
 
