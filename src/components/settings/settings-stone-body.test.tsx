@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { selfRestartNote } from "@/components/settings/about-section";
 import { DEVICE_NAME_SAVE, DEVICE_NAME_TITLE } from "@/components/settings/device-name-section";
 import { SettingsStoneBody } from "@/components/settings/settings-stone-body";
-import { DEVICE_FILE_TITLE, DEVICE_ONLY_TITLE } from "@/lib/settings-device-notes";
+import { DEVICE_ONLY_TITLE } from "@/lib/settings-device-notes";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { configLayersStore } from "@/lib/stores/config-layers";
 import { defaultAgentStore } from "@/lib/stores/default-agent";
@@ -247,7 +247,7 @@ describe("SettingsStoneBody (all-in-river E02-REQ-02)", () => {
     fireEvent.change(input, { target: { value: "atlas-desk" } });
     fireEvent.click(screen.getByRole("button", { name: DEVICE_NAME_SAVE }));
     await waitFor(() => expect(ipc.deviceNameSet).toHaveBeenCalledWith("atlas-desk"));
-    expect(screen.getByText(DEVICE_FILE_TITLE)).toBeInTheDocument();
+    expect(screen.getByText(DEVICE_ONLY_TITLE)).toBeInTheDocument();
   });
 
   it("renders Privacy & storage stone sections without Diagnostics & studies", async () => {

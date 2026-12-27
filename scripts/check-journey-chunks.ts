@@ -120,6 +120,7 @@ export const AFTER_MAP: readonly { name: string; module: RegExp }[] = [
   { name: "Pinned conversation", module: /\/src\/lib\/places\/pinned-companion\.tsx$/ },
   { name: "People", module: /\/src\/lib\/places\/people\.tsx$/ },
   { name: "Rooms", module: /\/src\/lib\/places\/rooms\.tsx$/ },
+  { name: "Settings", module: /\/src\/lib\/places\/settings\.tsx$/ },
   { name: "Recordings", module: /\/src\/lib\/places\/recordings\.tsx$/ },
   { name: "Notifications", module: /\/src\/lib\/places\/notifications\.tsx$/ },
   { name: "Activity", module: /\/src\/lib\/places\/activity\.tsx$/ },
