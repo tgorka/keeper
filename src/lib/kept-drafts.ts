@@ -37,7 +37,17 @@ export interface KeptDraft extends Unsaved {
   readonly version: number;
 }
 
+interface MountedDraft {
+  readonly latest: {
+    current: () => (Unsaved & { words?: HeldWords; version?: number }) | null;
+  };
+  readonly words: HeldWords;
+  readonly meta: { current: Partial<Pick<Unsaved, "kind" | "key" | "name">> };
+}
+
 const kept = new Map<string, KeptDraft>();
+/** Mounted `useKeptDraft` editors, snapshotted on turn transitions so pre-answer edits survive under `UNKNOWN`. */
+const mounted = new Set<MountedDraft>();
 /** Which opening synchronously reserved a draft for its own StrictMode double-effect replay. */
 const takenBy = new WeakMap<KeptDraft, object>();
 let leaving = false;
@@ -55,6 +65,24 @@ export function leaveKeepingDrafts(go: () => void): void {
   }
 }
 
+const defaultNameFor = (kind?: Unsaved["kind"]) =>
+  kind === "file"
+    ? "File"
+    : kind === "session"
+      ? "Session draft"
+      : kind === "node"
+        ? "Node edit"
+        : "Recording note";
+
+const domainFor = (kind?: Unsaved["kind"]) =>
+  kind === "file"
+    ? "file:embed"
+    : kind === "session"
+      ? "session"
+      : kind === "node"
+        ? "node"
+        : "recording";
+
 /**
  * Keeps what `unsaved` answers when the editor goes away: while the person is taken elsewhere, or
  * with `always` however it goes. Returns `bind()` to lock this editor's turn synchronously on the
@@ -65,37 +93,54 @@ export function useKeptDraft(
   always = false,
 ): () => void {
   const latest = useRef(unsaved);
+  const meta = useRef<Partial<Pick<Unsaved, "kind" | "key" | "name">>>({});
   // Of whoever works here as this editor begins, however late it speaks.
   const words = useRef<HeldWords>(null);
-  words.current ??= wordsFromHere();
+  words.current ??= new HeldWords(
+    "draft",
+    "draft",
+    () => meta.current.name ?? defaultNameFor(meta.current.kind),
+  );
   latest.current = unsaved;
   const bind = useCallback(() => {
     markPreAnswerEdit();
     void words.current?.turn;
   }, []);
-  useLayoutEffect(
-    () => () => {
+  useLayoutEffect(() => {
+    const owned = words.current;
+    if (owned === null) return;
+    const entry: MountedDraft = { latest, words: owned, meta };
+    mounted.add(entry);
+    return () => {
+      mounted.delete(entry);
       const left = always || leaving ? latest.current() : null;
       if (left !== null) {
         const { words: own, version, ...rest } = left;
-        keepDraft(rest, own ?? words.current ?? undefined, version);
+        if (own === undefined) {
+          meta.current = rest;
+          owned.entryId = rest.key;
+        }
+        keepDraft(rest, own ?? owned, version);
       }
-    },
-    [always],
-  );
+    };
+  }, [always]);
   return bind;
 }
 
 const wordsFromHere = (unsaved?: Pick<Unsaved, "kind" | "key" | "name">) =>
   new HeldWords(
-    unsaved?.kind === "file" ? "file:embed" : "recording",
+    domainFor(unsaved?.kind),
     unsaved?.key ?? "note",
-    () => unsaved?.name ?? (unsaved?.kind === "file" ? "File" : "Recording note"),
+    () => unsaved?.name ?? defaultNameFor(unsaved?.kind),
   );
 
-/** Whether any draft currently waits in this window's in-memory kept map. */
+/** Whether any draft currently waits in this window's in-memory kept map or mounted editors. */
 export function hasKeptDrafts(): boolean {
-  return kept.size > 0;
+  if (kept.size > 0) return true;
+  for (const entry of mounted) {
+    if (entry.latest.current() !== null) return true;
+  }
+  return false;
 }
 
 /** Whether `words` is currently held in this window's in-memory kept drafts map. */
@@ -114,10 +159,15 @@ export function keepDraft(
 ): KeptDraft {
   const turn = words.turn;
   const entry: KeptDraft = { ...unsaved, turn, words, version };
-  // An editor of a turn that is over speaks last: these are not the next person's to see.
+  // An editor of a turn that is over speaks last: rescue under its own turn, never the next person's.
   if (turn !== turnNow()) {
     rescue(entry, false);
     return entry;
+  }
+  const displaced = kept.get(unsaved.key);
+  if (displaced !== undefined && displaced.words !== words) {
+    // Loosen any displaced independent holder so its rescued copy is never orphaned.
+    displaced.words.loosen();
   }
   kept.set(unsaved.key, entry);
   // Device drafts (recording notes) and files must survive a kill even within the same turn:
@@ -129,14 +179,27 @@ export function keepDraft(
   return entry;
 }
 
-/** What is this device's own (or a file buffer) is kept on disk for its author. */
+/** Persist a draft to Rust recovery storage: same-turn held writes cover device/file drafts, while
+ *  eviction on turn end (`held === false`) rescues ALL kinds so pre-answer/old-turn edits survive. */
 function rescue({ text, base, device, kind, words, version }: KeptDraft, held: boolean) {
-  if (device !== true && kind !== "file") return;
+  if (held && device !== true && kind !== "file") return;
   words.rescue(text, version, held, base ?? "");
 }
 
-/** Somebody else may work here from now on: nothing that was kept is shown to them. */
+/** Somebody else may work here from now on: rescue mounted & kept drafts under their own turn
+ *  (e.g. `UNKNOWN` for pre-answer edits) and clear the in-memory map so none leaks to the next person. */
 export function turnIsOver(): void {
+  for (const entry of mounted) {
+    const left = entry.latest.current();
+    if (left === null) continue;
+    const { words: own, version = 1, ...rest } = left;
+    const holder = own ?? entry.words;
+    if (own === undefined) {
+      entry.meta.current = rest;
+      holder.entryId = rest.key;
+    }
+    holder.rescue(rest.text, version, false, rest.base ?? "");
+  }
   for (const draft of kept.values()) rescue(draft, false);
   kept.clear();
   keptDraftsChanged(kept.values());

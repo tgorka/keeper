@@ -254,19 +254,22 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
   loadingRef.current = loading;
   const loadedKeyRef = useRef(loadedKey);
   loadedKeyRef.current = loadedKey;
-  /** Number of serialized saves currently in flight for this opening. */
-  const inFlightSaveCount = useRef(0);
-  /** In-flight save promise for this opening (`null` when idle so the first save starts synchronously). */
-  const saveInFlightRef = useRef<Promise<void> | null>(null);
-  const dirtyNow = content !== persisted || savingCount > 0;
-  const dirtyRef = useRef(false);
-  dirtyRef.current = contentRef.current !== persistedRef.current || inFlightSaveCount.current > 0;
-  /** Owned recovery value for this opened file buffer, and its monotonic edit counter. */
+  /** Per-generation save queues and in-flight counts so a hung save on one file never blocks another. */
+  const saveQueuesRef = useRef(new Map<number, { tail: Promise<void> | null; count: number }>());
+  const currentInFlight = () => saveQueuesRef.current.get(generation.current)?.count ?? 0;
+  /** Owned recovery value for this opened file buffer, and its monotonic edit counter (`0` = clean base). */
   const heldRef = useRef<HeldWords | null>(null);
   const editVersion = useRef(0);
+  const dirtyNow = content !== persisted || (savingCount > 0 && editVersion.current > 0);
+  const dirtyRef = useRef(false);
+  dirtyRef.current =
+    contentRef.current !== persistedRef.current ||
+    (currentInFlight() > 0 && editVersion.current > 0);
   useUnkeptFile(dirtyNow && loadedKey === draftKey, draftKey, "file");
   useKeptDraft(() =>
-    loading || loadedKey !== draftKey || (content === persisted && inFlightSaveCount.current === 0)
+    loading ||
+    loadedKey !== draftKey ||
+    (content === persisted && (currentInFlight() === 0 || editVersion.current === 0))
       ? null
       : {
           key: draftKey,
@@ -275,7 +278,7 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
           base: base.current,
           name: source.label,
           words: heldRef.current ?? undefined,
-          version: editVersion.current || 1,
+          version: editVersion.current,
         },
   );
   /** The buffer is a draft over a file that changed since: the next save says so, and no more. */
@@ -295,7 +298,8 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
     if (held === null) return;
     editVersion.current += 1;
     // Keep edits made during a pending save dirty/rescued even if undone back to old persisted base.
-    if (next !== persistedRef.current || inFlightSaveCount.current > 0) {
+    const savingHere = (saveQueuesRef.current.get(generation.current)?.count ?? 0) > 0;
+    if (next !== persistedRef.current || savingHere) {
       held.rescue(next, editVersion.current, true, base.current);
     } else if (!overChanged.current) {
       settleDraft(held, editVersion.current);
@@ -304,6 +308,7 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
 
   const read = useCallback(async (): Promise<void> => {
     const mine = ++generation.current;
+    setSavingCount(0);
     loadingRef.current = true;
     setLoading(true);
     if (source.unreachable !== null) {
@@ -400,7 +405,23 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
 
   const save = useCallback(
     async (again = false): Promise<boolean> => {
+      // Capture the exact opening generation and (text, version) snapshot at the moment `save()` is
+      // invoked: a queued save must write what was requested, never later unrequested keystrokes, and
+      // clean `save(true)` (version 0) must never settle a subsequent user edit (version >= 1).
       const mine = generation.current;
+      const requestedText = contentRef.current;
+      const requestedVersion = editVersion.current;
+      const requestedHeld = heldRef.current;
+      const requestedVm = vmRef.current;
+      const requestedLoading = loadingRef.current;
+      const requestedLoadedKey = loadedKeyRef.current;
+      let queue = saveQueuesRef.current.get(mine);
+      if (queue === undefined) {
+        queue = { tail: null, count: 0 };
+        saveQueuesRef.current.set(mine, queue);
+      }
+      const myQueue = queue;
+
       const runSave = async (): Promise<boolean> => {
         const declined = (reason: string): false => {
           console.info(`keeper: not saving ${source.label} — ${reason}`);
@@ -413,22 +434,20 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
           return declined(source.unreachable.reason);
         }
         // While another file opens, the buffer still holds the text of the one before.
-        const currentVm = vmRef.current;
-        if (currentVm === null || loadingRef.current || loadedKeyRef.current !== draftKey) {
+        if (requestedVm === null || requestedLoading || requestedLoadedKey !== draftKey) {
           return declined("it has not finished opening.");
         }
-        if (currentVm.binary) {
+        if (requestedVm.binary) {
           return declined(
             "its bytes are not text, so there is nothing an editor could write back.",
           );
         }
-        if (currentVm.oversize) {
+        if (requestedVm.oversize) {
           return declined(
-            `it is ${currentVm.sizeLabel} and only the first part was loaded; saving would truncate it.`,
+            `it is ${requestedVm.sizeLabel} and only the first part was loaded; saving would truncate it.`,
           );
         }
-        const written = contentRef.current;
-        if (written === persistedRef.current && !again) {
+        if (requestedText === persistedRef.current && !again) {
           return declined("nothing changed.");
         }
         if (overChanged.current) {
@@ -436,27 +455,29 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
           setError(CHANGED_MEANWHILE);
           return declined("it changed since this text was written; a second save replaces it.");
         }
-        // Another file may be shown by the time this one is written: nothing of that one is this
-        // save's to say.
-        const version = editVersion.current || 1;
-        const held = heldRef.current;
-        inFlightSaveCount.current += 1;
-        dirtyRef.current = true;
-        setSavingCount((n) => n + 1);
+        myQueue.count += 1;
+        if (generation.current === mine) {
+          dirtyRef.current = contentRef.current !== persistedRef.current || editVersion.current > 0;
+          setSavingCount(myQueue.count);
+        }
         let succeeded = false;
         try {
-          await source.write(written);
+          await source.write(requestedText);
           succeeded = true;
-          if (held !== null) settleDraft(held, version);
+          // Strictly distinguish clean baseline (version 0) from user edits (version >= 1) so a
+          // clean `save(true)` can never settle/drop a later edit `B` at version 1.
+          if (requestedHeld !== null && requestedVersion > 0) {
+            settleDraft(requestedHeld, requestedVersion);
+          }
           if (generation.current !== mine) {
             return true;
           }
-          base.current = written;
-          persistedRef.current = written;
+          base.current = requestedText;
+          persistedRef.current = requestedText;
           // Only now. A rejection must leave the file dirty so the next save tries
           // again, and must never roll the buffer back: losing what someone typed
           // is worse than showing text the disk does not have yet.
-          setPersisted(written);
+          setPersisted(requestedText);
           setError(null);
           return true;
         } catch (failure) {
@@ -467,33 +488,41 @@ export function useTextBuffer(source: TextFileSource): UseTextFileResult {
           setError(sentence(failure, `keeper could not save ${source.label}.`));
           return false;
         } finally {
-          inFlightSaveCount.current = Math.max(0, inFlightSaveCount.current - 1);
-          dirtyRef.current =
-            contentRef.current !== persistedRef.current || inFlightSaveCount.current > 0;
-          setSavingCount((n) => Math.max(0, n - 1));
-          // Reconcile if save failed while the buffer had been undone back to disk base.
-          if (
-            !succeeded &&
-            generation.current === mine &&
-            inFlightSaveCount.current === 0 &&
-            contentRef.current === persistedRef.current &&
-            !overChanged.current &&
-            held !== null
-          ) {
-            settleDraft(held, editVersion.current);
+          myQueue.count = Math.max(0, myQueue.count - 1);
+          if (generation.current === mine) {
+            dirtyRef.current =
+              contentRef.current !== persistedRef.current ||
+              (myQueue.count > 0 && editVersion.current > 0);
+            setSavingCount(myQueue.count);
+            // Reconcile if save failed while the buffer had been undone back to disk base.
+            if (
+              !succeeded &&
+              myQueue.count === 0 &&
+              contentRef.current === persistedRef.current &&
+              !overChanged.current &&
+              requestedHeld !== null &&
+              editVersion.current > 0
+            ) {
+              settleDraft(requestedHeld, editVersion.current);
+            }
           }
         }
       };
 
-      const before = saveInFlightRef.current;
+      const before = myQueue.tail;
       const queued = before === null ? runSave() : before.then(runSave, runSave);
       const settled = queued.then(
         () => undefined,
         () => undefined,
       );
-      saveInFlightRef.current = settled;
-      void settled.finally(() => {
-        if (saveInFlightRef.current === settled) saveInFlightRef.current = null;
+      myQueue.tail = settled;
+      void settled.then(() => {
+        if (myQueue.tail === settled) {
+          myQueue.tail = null;
+          if (myQueue.count === 0 && saveQueuesRef.current.get(mine) === myQueue) {
+            saveQueuesRef.current.delete(mine);
+          }
+        }
       });
       return await queued;
     },

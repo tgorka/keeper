@@ -270,7 +270,7 @@ function NodeHeader({
     if (editing === null || busy) return null;
     const [text, was] =
       editing === "title" ? [title, node.title] : [description, node.description ?? ""];
-    return text === was ? null : { key: draftKey(editing), text };
+    return text === was ? null : { key: draftKey(editing), kind: "node", text };
   });
   // biome-ignore lint/correctness/useExhaustiveDependencies: another node is another header (its key)
   useEffect(() => {

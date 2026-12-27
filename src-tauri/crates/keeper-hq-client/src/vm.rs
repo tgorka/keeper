@@ -91,11 +91,6 @@ pub struct HqStatusVm {
     /// The server row's line.
     pub sentence: String,
     pub device: Option<HqThisDeviceVm>,
-    // Whose domains this device holds, also while no address is set; absent until that
-    // was read.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub holder: Option<HqHolderVm>,
     pub databases: Vec<HqDatabaseVm>,
     /// Commits waiting on this device that no server takes: the local
     /// replica's, and with no address set every held replica's.
@@ -107,6 +102,11 @@ pub struct HqStatusVm {
     pub offer: Option<String>,
     /// Whether this device gets its credential by signing in (109.6).
     pub sign_in: HqSignInVm,
+    // Whose domains this device holds, also while no address is set; absent until that
+    // was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub holder: Option<HqHolderVm>,
 }
 
 /// Where this device stands with signing in to the agents server (109.6,

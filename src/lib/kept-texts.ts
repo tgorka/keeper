@@ -535,13 +535,15 @@ export function setOffers({
       Object.keys(comments).length > 0 ||
       hasKeptDrafts();
     typedBeforeAnswer = false;
-    keptTextsStore.setState({ turn, editors: editors + Number(wrote), offers: [] });
     if (wrote) {
+      // Rescue mounted & kept drafts while `turnNow()` is still `before`, so no un-bound mounted
+      // editor can lazily latch the incoming turn.
+      turnIsOver();
       present.clear();
       inEditors.clear();
       leafDraftsStore.setState({ drafts: {}, comments: {}, openLeaf: null });
-      turnIsOver();
     }
+    keptTextsStore.setState({ turn, editors: editors + Number(wrote), offers: [] });
   }
   keptTextsStore.setState({ ofNobody });
   offer(offers);

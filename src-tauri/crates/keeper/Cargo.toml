@@ -392,9 +392,11 @@ dispatch2 = { workspace = true }
 
 # Android encrypted secret file (`src/secret_file/`): XChaCha20-Poly1305 AEAD
 # keyed by the Android Keystore plugin.
-[target.'cfg(target_os = "android")'.dependencies]
-# The process's last act (`android::end_process`). Already in the tree.
+# Unix-wide safe filesystem flags (`O_NOFOLLOW | O_DIRECTORY` in `kept_texts.rs` and `authors.rs`).
+[target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
 # The start of `reqwest`'s certificate verifier, which asks Android over JNI
 # (`src/tls_android.rs`). Both are in the tree through it, at these versions;
 # MIT OR Apache-2.0.

@@ -109,7 +109,9 @@ export function SessionView({
   };
   const openingToken = useRef({});
   const bindDraft = useKeptDraft(() =>
-    sending.current > 0 || written.current === "" ? null : { key: draftKey, text: written.current },
+    sending.current > 0 || written.current === ""
+      ? null
+      : { key: draftKey, kind: "session", text: written.current },
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: once, into the composer just mounted
   useEffect(() => {

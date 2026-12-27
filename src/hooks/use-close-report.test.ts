@@ -406,31 +406,49 @@ it("bumps editors on pre-answer Look(99) and never attributes mounted editor dra
   expect(keptTextsStore.getState().turn).toBeNull();
   const initialEditors = keptTextsStore.getState().editors;
 
-  // Mount an editor like SessionView/NodeHeader that holds its text in a ref until unmount.
-  let typed = "";
+  // Mount BOTH session and node editors (as in SessionView / NodeHeader) that hold text until unmount.
+  let sessionTyped = "";
+  let nodeTyped = "";
   const mounted = renderHook(() => {
-    const bind = useKeptDraft(() =>
-      typed === "" ? null : { key: "session-pre-answer", kind: "session", text: typed },
+    const bindSession = useKeptDraft(() =>
+      sessionTyped === ""
+        ? null
+        : { key: "session-pre-answer", kind: "session", text: sessionTyped },
     );
-    return { bind };
+    const bindNode = useKeptDraft(() =>
+      nodeTyped === "" ? null : { key: "node-pre-answer", kind: "node", text: nodeTyped },
+    );
+    return { bindSession, bindNode };
   });
-  // User types before initial open resolves, binding the editor synchronously.
-  typed = "pre-answer session text";
-  act(() => mounted.result.current.bind());
+  // User types before initial open resolves, binding both editors synchronously.
+  sessionTyped = "pre-answer session text";
+  nodeTyped = "pre-answer node edit";
+  act(() => {
+    mounted.result.current.bindSession();
+    mounted.result.current.bindNode();
+  });
 
-  // Look(99) arrives BEFORE unmount: editors generation MUST bump immediately!
+  // Look(99) arrives BEFORE unmount: editors generation MUST bump immediately and BOTH pre-answer
+  // drafts MUST survive under UNKNOWN (never dropped and never attributed to turn 99)!
   act(() => look(99));
   expect(keptTextsStore.getState().turn).toBe(99);
   expect(keptTextsStore.getState().editors).toBe(initialEditors + 1);
+  expect(untold().find((u) => u.turn === UNKNOWN)?.texts).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ text: "pre-answer session text" }),
+      expect.objectContaining({ text: "pre-answer node edit" }),
+    ]),
+  );
 
-  // Even if leaveKeepingDrafts unmounts that editor afterwards, its words MUST NOT land in turn 99!
+  // Even if leaveKeepingDrafts unmounts those editors afterwards, words stay under UNKNOWN, never 99!
   act(() => leaveKeepingDrafts(() => mounted.unmount()));
   expect(takeDraft("session-pre-answer")).toBeNull();
+  expect(takeDraft("node-pre-answer")).toBeNull();
   expect(untold().filter((u) => u.turn === 99)).toEqual([]);
   report.unmount();
 });
 
-it("forces an editors bump on pre-answer Look(99) even before any editor calls bind (B2)", async () => {
+it("forces an editors bump on pre-answer Look(99) and preserves unbound mounted drafts under UNKNOWN (B2)", async () => {
   vi.mocked(windowEditsOpen).mockImplementationOnce(async (hears) => {
     say = hears;
     return await new Promise<OpenedEditsVm>(() => {});
@@ -441,7 +459,8 @@ it("forces an editors bump on pre-answer Look(99) even before any editor calls b
   expect(keptTextsStore.getState().turn).toBeNull();
   const initialEditors = keptTextsStore.getState().editors;
 
-  // Mount an editor without calling bind(): Look(99) arriving before open MUST still bump editors!
+  // Mount an editor without calling bind(): Look(99) arriving before open MUST still bump editors
+  // and rescue the mounted pre-answer draft under UNKNOWN!
   let typed = "unbound pre-answer text";
   const mounted = renderHook(() => {
     useKeptDraft(() =>
@@ -451,6 +470,9 @@ it("forces an editors bump on pre-answer Look(99) even before any editor calls b
   act(() => look(99));
   expect(keptTextsStore.getState().turn).toBe(99);
   expect(keptTextsStore.getState().editors).toBe(initialEditors + 1);
+  expect(untold().find((u) => u.turn === UNKNOWN)?.texts).toContainEqual(
+    expect.objectContaining({ text: "unbound pre-answer text" }),
+  );
   act(() => leaveKeepingDrafts(() => mounted.unmount()));
   expect(takeDraft("unbound-pre-answer")).toBeNull();
   expect(untold().filter((u) => u.turn === 99)).toEqual([]);
@@ -482,6 +504,28 @@ it("deduplicates overlapping claim requests across mounts and passes claimToken 
   await unclaimText(kept, ANA, 42);
   expect(windowUnclaimText).toHaveBeenCalledWith(7, ANA, kept.id, 42);
   unmount();
+});
+
+it("cleans up a rejected claim without emitting an unhandledRejection (Minor #12)", async () => {
+  vi.mocked(windowClaimText).mockReset();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  const { unmount } = renderHook(useCloseReport);
+  try {
+    await settle();
+    vi.mocked(windowClaimText).mockRejectedValueOnce(new Error("claim ipc failed"));
+    await expect(claimText(kept, ANA)).rejects.toThrow("claim ipc failed");
+    await settle();
+    expect(unhandled).toEqual([]);
+    // Entry was cleaned up so a subsequent retry issues a fresh IPC call.
+    vi.mocked(windowClaimText).mockResolvedValueOnce({ claimToken: 99, text: kept });
+    expect(await claimText(kept, ANA)).toEqual({ claimToken: 99, text: kept });
+    expect(windowClaimText).toHaveBeenCalledTimes(2);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+    unmount();
+  }
 });
 
 it("submits synchronously rescued dirty notes on Quitting within one shared deadline even when save hangs (B4)", async () => {
@@ -524,6 +568,40 @@ it("bounds multi-turn shutdown reports by one shared STOP_ANSWERED_WITHIN_MS dea
   // Must complete within ONE shared 2 s deadline, NOT 2 * 2 s = 4 s!
   await act(() => vi.advanceTimersByTimeAsync(STOP_ANSWERED_WITHIN_MS + 50));
   expect(windowEditsTold).toHaveBeenCalledWith(7, 16, false);
+  unmount();
+});
+
+it("flushes earlier turn Ana v2 in parallel on Quitting even when active turn Bo hangs (B4)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  // Ana v1 report hangs in background.
+  send.mockImplementationOnce(() => new Promise(() => {}));
+  await act(async () => write("ana v1"));
+  await settle();
+  // Ana types v2, then Bo arrives via Look(BO) and edits while Bo's report IPC hangs forever.
+  await act(async () => write("ana v2"));
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: BO }));
+  act(() => look(BO));
+  editors.clear();
+  await act(async () => write("bo v1"));
+
+  // During shutdown, Bo's report hangs while Ana's IPC succeeds immediately.
+  send.mockImplementation(async (report) => {
+    if (report.turn === BO) return await new Promise<void>(() => {});
+  });
+  say({ kind: "quitting", page: 7, token: 17 });
+  // Ana v2 MUST be sent immediately in parallel without being starved by hung Bo!
+  await act(() => vi.advanceTimersByTimeAsync(50));
+  expect(
+    reports().some(
+      (r) => r.turn === ANA && r.texts.some((t) => t.text === "ana v2" && t.version === 2),
+    ),
+  ).toBe(true);
+  expect(untold().filter((u) => u.turn === ANA)).toEqual([]);
+
+  // Entire stop still finishes within the single shared 2 s deadline.
+  await act(() => vi.advanceTimersByTimeAsync(STOP_ANSWERED_WITHIN_MS));
+  expect(windowEditsTold).toHaveBeenCalledWith(7, 17, false);
   unmount();
 });
 

@@ -17,7 +17,7 @@ server: string | null, phase: HqPhase,
 /**
  * The server row's line.
  */
-sentence: string, device: HqThisDeviceVm | null, holder?: HqHolderVm, databases: Array<HqDatabaseVm>,
+sentence: string, device: HqThisDeviceVm | null, databases: Array<HqDatabaseVm>, 
 /**
  * Commits waiting on this device that no server takes: the local
  * replica's, and with no address set every held replica's.
@@ -35,4 +35,4 @@ offer: string | null,
 /**
  * Whether this device gets its credential by signing in (109.6).
  */
-signIn: HqSignInVm, };
+signIn: HqSignInVm, holder?: HqHolderVm, };

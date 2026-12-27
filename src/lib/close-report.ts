@@ -203,9 +203,15 @@ export function startCloseReport(): CloseReport {
     setOffers({ turn, texts: [], resetEditors: true });
     // Flush old-turn untold work and new-turn counts in the background.
     tellSoon();
-    void flushing.finally(() => {
-      if (!stopped) tellSoon();
-    });
+    void (async () => {
+      try {
+        await flushing;
+      } catch (error) {
+        logFailure("closeReport.turnFlush")(error);
+      } finally {
+        if (!stopped) tellSoon();
+      }
+    })();
     return true;
   };
 
@@ -261,37 +267,38 @@ export function startCloseReport(): CloseReport {
     if (!same(last, counts) && !told.some((of) => of.turn === turn)) {
       told.push({ turn, texts: [], ended: [], refused: [], loose: [] });
     }
-    // Whoever is here now first, and what is refused of one turn holds up no other's.
+    if (told.length === 0) return true;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    // Dispatch every turn's snapshot in parallel under the single shared deadline so a hung reply
+    // for the active turn never starves an earlier turn's flush during shutdown.
     told.sort((a, b) => Number(b.turn === turn) - Number(a.turn === turn));
-    let isAll = true;
-    for (const of of told) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        isAll = false;
-        break;
-      }
-      seq += 1;
-      const mySeq = seq;
-      // Rust goes by the counts of the present turn alone.
-      const report = { page: currentPage, seq: mySeq, ...counts, ...of };
-      const anything = of.texts.length + of.ended.length + of.refused.length > 0;
-      try {
-        await inTime(windowReportEdits(report), remaining);
-      } catch (error) {
-        logFailure("closeReport.report")(error);
-        if (anything) notKept(error);
-        isAll = false;
-        continue;
-      }
-      if (of.turn === turn && mySeq >= lastSeq) {
-        lastSeq = mySeq;
-        last = counts;
-      }
-      heard(of);
-      // They may be of whoever is here again, and are to be offered as they are now.
-      if (of.turn !== turn && of.texts.length > 0) lookLater(0);
-    }
-    if (isAll && told.length > 0 && keptTextsStore.getState().failure !== null) {
+    const settled = await Promise.allSettled(
+      told.map(async (of) => {
+        seq += 1;
+        const mySeq = seq;
+        // Rust goes by the counts of the present turn alone.
+        const report = { page: currentPage, seq: mySeq, ...counts, ...of };
+        const anything = of.texts.length + of.ended.length + of.refused.length > 0;
+        try {
+          await inTime(windowReportEdits(report), remaining);
+        } catch (error) {
+          logFailure("closeReport.report")(error);
+          if (anything) notKept(error);
+          return false;
+        }
+        if (of.turn === turn && mySeq >= lastSeq) {
+          lastSeq = mySeq;
+          last = counts;
+        }
+        heard(of);
+        // They may be of whoever is here again, and are to be offered as they are now.
+        if (of.turn !== turn && of.texts.length > 0) lookLater(0);
+        return true;
+      }),
+    );
+    const isAll = settled.every((result) => result.status === "fulfilled" && result.value);
+    if (isAll && keptTextsStore.getState().failure !== null) {
       keptTextsStore.setState({ failure: null });
       toast.dismiss(KEPT_TOAST);
     }
@@ -410,17 +417,21 @@ export function startCloseReport(): CloseReport {
       const claimKey = `${turn}\u0000${id}\u0000${version}`;
       let entry = inFlightClaims.get(claimKey);
       if (entry === undefined) {
-        const promise = (async () => {
-          // It may be one of this page's own that Rust has not heard of yet.
-          if (untold().length > 0) await inTime(tell()).catch(logFailure("closeReport.tell"));
-          return await inTime(windowClaimText(await number(), turn, id, version));
+        const currentEntry: { promise: Promise<ClaimedTextVm | null>; owner: number } = {
+          promise: Promise.resolve(null),
+          owner: 0,
+        };
+        currentEntry.promise = (async () => {
+          try {
+            // It may be one of this page's own that Rust has not heard of yet.
+            if (untold().length > 0) await inTime(tell()).catch(logFailure("closeReport.tell"));
+            return await inTime(windowClaimText(await number(), turn, id, version));
+          } finally {
+            if (inFlightClaims.get(claimKey) === currentEntry) inFlightClaims.delete(claimKey);
+          }
         })();
-        entry = { promise, owner: 0 };
-        inFlightClaims.set(claimKey, entry);
-        const currentEntry = entry;
-        void promise.finally(() => {
-          if (inFlightClaims.get(claimKey) === currentEntry) inFlightClaims.delete(claimKey);
-        });
+        inFlightClaims.set(claimKey, currentEntry);
+        entry = currentEntry;
       }
       entry.owner += 1;
       const myOwner = entry.owner;

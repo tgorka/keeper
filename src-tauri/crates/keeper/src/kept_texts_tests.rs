@@ -1333,6 +1333,164 @@ fn a_symlinked_recovery_folder_is_rejected() {
     );
 }
 
+/// Important #1 (B1): older credential-bound `provisional` records (`authors::mark(person)`)
+/// still promote cleanly when that person signs in with that credential, and a legacy
+/// single-line `last-here` file still keeps early writes private until confirmed.
+#[test]
+fn legacy_credential_bound_provisional_and_single_line_last_here_promote() {
+    let (_home, dir) = place();
+    let folder = dir.join(FOLDER);
+    make(&folder).expect("folder");
+    let ana_person = Person {
+        author: author("https://hq.example", ANA),
+        credential: "1".to_owned(),
+    };
+    let legacy_mark = authors::mark(&ana_person);
+    // Write a legacy credential-bound provisional file directly on disk.
+    let stored = serde_json::json!({
+        "id": "leg",
+        "version": 1,
+        "owner": null,
+        "provisional": legacy_mark,
+        "domain": "alpha",
+        "entryId": "e-leg",
+        "nodeId": "n-leg",
+        "name": "leg.md",
+        "text": "legacy provisional words",
+        "baseText": "before",
+    });
+    std::fs::write(folder.join("unknown-leg.json"), stored.to_string()).expect("written");
+
+    // Signed out and Bo never see the legacy provisional record.
+    {
+        let mut nobody = Run::starts(&dir);
+        nobody.works(Who::Nobody);
+        assert_eq!(nobody.offers(1), []);
+    }
+    {
+        let mut bo = Run::of(&dir, BO);
+        assert_eq!(bo.offers(1), []);
+    }
+    // Ana with matching credential promotes and recovers it.
+    {
+        let mut ana = Run::of(&dir, ANA);
+        assert_eq!(ana.offers(1), [text("leg", 1, "legacy provisional words")]);
+        assert_eq!(
+            on_disk(&dir),
+            [(by(ANA), "legacy provisional words".to_owned())]
+        );
+    }
+
+    // Legacy single-line `last-here` (credential mark only, no second line) still protects early typing.
+    let (_home2, dir2) = place();
+    let folder2 = dir2.join(FOLDER);
+    make(&folder2).expect("folder2");
+    std::fs::write(folder2.join("last-here"), &legacy_mark).expect("single line");
+    {
+        let mut run = Run::starts(&dir2);
+        run.types(1, text("early", 1, "typed under single-line last-here"));
+        // Killed before confirmation.
+    }
+    {
+        let mut nobody = Run::starts(&dir2);
+        nobody.works(Who::Nobody);
+        assert_eq!(nobody.offers(1), []);
+    }
+    {
+        let mut ana = Run::of(&dir2, ANA);
+        assert_eq!(
+            ana.offers(1),
+            [text("early", 1, "typed under single-line last-here")]
+        );
+    }
+}
+
+/// Important #2 (B1): a corrupted or crafted `provisional` value containing multibyte UTF-8
+/// where byte 16 falls mid-character must never panic when checking unread twins.
+#[test]
+fn multibyte_utf8_provisional_mark_never_panics() {
+    let (_home, dir) = place();
+    let folder = dir.join(FOLDER);
+    make(&folder).expect("folder");
+    // 1 ASCII byte + 20 two-byte UTF-8 chars (`ą` = 0xC4 0x85) -> byte index 16 is mid-char!
+    let multibyte = format!("a{}", "ą".repeat(20));
+    assert!(!multibyte.is_char_boundary(16));
+    let stored = serde_json::json!({
+        "id": "uni",
+        "version": 1,
+        "owner": null,
+        "provisional": multibyte,
+        "domain": "alpha",
+        "entryId": "e-uni",
+        "nodeId": "n-uni",
+        "name": "uni.md",
+        "text": "unicode mark text",
+        "baseText": "before",
+    });
+    std::fs::write(folder.join("unknown-uni.json"), stored.to_string()).expect("written");
+
+    let mut nobody = Run::starts(&dir);
+    nobody.works(Who::Nobody);
+    // Must not panic and must stay hidden while signed out.
+    assert_eq!(nobody.offers(1), []);
+}
+
+/// Important #6 (#9): swapping `unsaved-files` to a symlink AFTER the store cached its
+/// folder lock is still rejected on subsequent `own`, write, delete (`remove`), and
+/// `authors::remember` calls, leaving the symlink target untouched.
+#[cfg(unix)]
+#[test]
+fn symlinked_folder_after_cached_lock_is_rejected_for_write_remove_and_remember() {
+    let (_home, dir) = place();
+    let (_outside_home, outside) = place();
+    let mut run = Run::of(&dir, ANA);
+    run.types(1, text("a", 1, "before swap"));
+    // Place a decoy file in `outside` matching `<ana>-a.json` to prove `remove` won't unlink it.
+    let decoy = outside.join(format!("{}-a.json", authors::tag(by(ANA).as_deref())));
+    std::fs::write(&decoy, "do not delete").expect("decoy");
+
+    // Move the real folder aside and replace `dir/unsaved-files` with a symlink to `outside`
+    // while `run.kept.lock` is still cached in memory!
+    let backup = dir.join("backup-real");
+    std::fs::rename(dir.join(FOLDER), &backup).expect("move aside");
+    std::os::unix::fs::symlink(&outside, dir.join(FOLDER)).expect("swap symlink");
+
+    // Cached lock re-check MUST fail `own`, writes, deletes, and `authors::remember`.
+    assert!(
+        run.kept.own(&dir).is_err(),
+        "cached lock must re-check real dir"
+    );
+    let write_res = run
+        .says(1, run.turn(), vec![text("a", 2, "after swap")], vec![])
+        .expect("turn");
+    assert!(write_res.is_err(), "write after swap must fail");
+    let del_res = run
+        .says(1, run.turn(), vec![], vec![end("a", 2)])
+        .expect("turn");
+    assert!(del_res.is_err(), "delete after swap must fail");
+    assert!(
+        authors::remember(&dir.join(FOLDER), &who(ANA, 2)).is_err(),
+        "authors::remember must reject symlinked folder"
+    );
+    assert!(
+        decoy.exists(),
+        "decoy file inside symlink target must not be deleted"
+    );
+    assert!(
+        !outside.join("last-here").exists(),
+        "last-here must not be written inside symlink target"
+    );
+    // Also verify `remove()` directly rejects a symlinked folder even when handed a lock.
+    let lock_dir = place();
+    let mut lock_kept = Kept::default();
+    let lock = lock_kept.own(&lock_dir.1).expect("lock");
+    assert!(
+        remove(&dir.join(FOLDER), &(by(ANA), "a".to_owned()), lock).is_err(),
+        "remove must reject symlinked folder"
+    );
+    assert!(decoy.exists());
+}
+
 fn restart(run: &mut Run, pages: &mut [Editors], numbers: &mut Page, dir: &Path) {
     run.kept.lock = None;
     *run = Run::starts(dir);

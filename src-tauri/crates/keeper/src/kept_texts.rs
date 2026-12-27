@@ -140,10 +140,12 @@ struct Kept {
     /// Texts stored under `None` before identity was confirmed while a remembered author mark
     /// was present, keyed by id -> stable author mark. Never offered while signed out.
     provisional: BTreeMap<String, String>,
-    /// Stable hashed author mark of the remembered person from `Turns`, refreshed by [`Kept::follow`].
-    remembered_author: Option<String>,
-    /// Confirmed signed-in person and their stable author mark from `Turns`, refreshed by [`Kept::follow`].
-    current_person: Option<(Author, String)>,
+    /// Provisional mark persisted on early writes before identity confirms (stable author
+    /// mark, or legacy credential mark from an older single-line `last-here`), refreshed by [`Kept::follow`].
+    remembered_provisional: Option<String>,
+    /// Confirmed signed-in person with both their stable author mark and current credential
+    /// mark from `Turns`, refreshed by [`Kept::follow`].
+    current_person: Option<(Author, String, String)>,
     /// Whether `Turns::is_known()` is true, refreshed by [`Kept::follow`].
     known: bool,
     /// Every file there was read.
@@ -179,26 +181,54 @@ struct Kept {
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
 impl Kept {
-    /// Acquire exclusive ownership of `<dir>/unsaved-files/` via `kept.lock`.
+    /// Acquire exclusive ownership of `<dir>/unsaved-files/` via `kept.lock`, always
+    /// re-validating that the recovery directory is still a real non-symlink directory even
+    /// when reusing a cached lock handle.
     fn own(&mut self, dir: &Path) -> std::io::Result<&FolderLock> {
+        let folder = dir.join(FOLDER);
         if self.lock.as_ref().is_some_and(|lock| lock.dir == dir) {
-            // Safe: checked `is_some_and` on the line above.
-            if let Some(ref lock) = self.lock {
-                return Ok(lock);
+            match check_real_dir(&folder) {
+                Ok(()) => {
+                    if let Some(ref lock) = self.lock {
+                        return Ok(lock);
+                    }
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && std::fs::symlink_metadata(dir)
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    // Transient outage where `dir` itself vanished while this process already
+                    // holds ownership: keep cached ownership so `take()` records the latest
+                    // in-memory state before `write()`/`make()` fails cleanly and retries once
+                    // `dir` returns (re-validating `check_real_dir` before any I/O).
+                    if let Some(ref lock) = self.lock {
+                        return Ok(lock);
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // `dir` exists but `unsaved-files` vanished: drop the stale lock handle
+                    // and fall through to recreate the folder and re-acquire `kept.lock`.
+                    self.lock = None;
+                }
+                Err(error) => {
+                    self.lock = None;
+                    return Err(error);
+                }
             }
         }
-        let folder = dir.join(FOLDER);
         make(&folder)?;
         let path = folder.join(LOCK);
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(
-            &mut options,
-            rustix::fs::OFlags::NOFOLLOW.bits() as i32,
-        );
+        {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::os::unix::fs::OpenOptionsExt::custom_flags(
+                &mut options,
+                rustix::fs::OFlags::NOFOLLOW.bits() as i32,
+            );
+        }
         let file = options.open(&path)?;
         match file.try_lock() {
             Ok(()) => {}
@@ -258,7 +288,8 @@ impl Kept {
                 // Where the provisional author's own named file failed to read, leave this
                 // provisional unknown copy untouched until that named file reads.
                 let unread_twin = provisional.as_deref().is_some_and(|mark| {
-                    mark.len() >= 16 && self.unread.contains(&format!("{}-{}", &mark[..16], key.1))
+                    is_hex_digest(mark)
+                        && self.unread.contains(&format!("{}-{}", &mark[..16], key.1))
                 });
                 if unread_twin {
                     self.unread.insert(stem(&key));
@@ -300,17 +331,21 @@ impl Kept {
         }
     }
 
-    /// Promote any persisted provisional unknown texts whose stable author mark matches the
-    /// confirmed signed-in person (even after credential rotation). Texts still waiting in
-    /// `self.early` from an unconfirmed current-run turn are skipped.
+    /// Promote any persisted provisional unknown texts whose mark matches the confirmed
+    /// signed-in person's stable author mark (surviving credential rotation) OR legacy
+    /// credential-bound mark. Texts still waiting in `self.early` from an unconfirmed
+    /// current-run turn are skipped.
     fn promote_provisional(&mut self) {
-        let Some((author, current_mark)) = self.current_person.clone() else {
+        let Some((author, author_mark, credential_mark)) = self.current_person.clone() else {
             return;
         };
         let matched: Vec<_> = self
             .provisional
             .iter()
-            .filter(|(id, mark)| !self.early.contains_key(*id) && **mark == current_mark)
+            .filter(|(id, mark)| {
+                !self.early.contains_key(*id)
+                    && (**mark == author_mark || **mark == credential_mark)
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in matched {
@@ -338,10 +373,10 @@ impl Kept {
 
     /// Bring this to what is known of the turns by now, before anything is said of it.
     fn follow(&mut self, turns: &Turns) {
-        self.remembered_author = turns.remembered_author().map(str::to_owned);
+        self.remembered_provisional = turns.remembered_provisional_mark().map(str::to_owned);
         self.current_person = turns
-            .current_person_mark()
-            .map(|(author, mark)| (author.clone(), mark));
+            .current_person_marks()
+            .map(|(author, author_mark, cred_mark)| (author.clone(), author_mark, cred_mark));
         self.known = turns.is_known();
         if self.turn != turns.now() {
             // Every editor of the turn before is taken down.
@@ -500,10 +535,10 @@ impl Kept {
                 );
             }
             // Only unconfirmed early turns before the first identity answer inherit the
-            // startup remembered author binding — never a confirmed signed-out turn.
+            // startup remembered binding — never a confirmed signed-out turn.
             if matches!(proof, TurnProof::Unconfirmed) && turn != UNKNOWN && !self.known {
                 self.early.insert(key.1.clone(), turn);
-                if let Some(mark) = &self.remembered_author {
+                if let Some(mark) = &self.remembered_provisional {
                     self.provisional.insert(key.1.clone(), mark.clone());
                 }
             }
@@ -1104,12 +1139,18 @@ fn file_of(folder: &Path, key: &Key) -> std::io::Result<PathBuf> {
 }
 
 fn remove(folder: &Path, key: &Key, _lock: &FolderLock) -> std::io::Result<()> {
+    check_real_dir(folder)?;
     match std::fs::remove_file(file_of(folder, key)?) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
         // Else a power cut brings back what the person discarded.
         Ok(()) => sync_folder(folder),
     }
+}
+
+/// Validate a 64-byte ASCII hexadecimal SHA-256 digest before slicing its 16-byte tag prefix.
+fn is_hex_digest(mark: &str) -> bool {
+    mark.len() == 64 && mark.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Validate that `folder` is a real directory, never a symlink.
@@ -1121,7 +1162,7 @@ fn check_real_dir(folder: &Path) -> std::io::Result<()> {
             "the unsaved-files folder is not a real directory",
         ));
     }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(unix)]
     {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);

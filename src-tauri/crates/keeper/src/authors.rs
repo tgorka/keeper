@@ -154,17 +154,25 @@ impl Turns {
         self.who != Who::NotYet
     }
 
-    /// Stable hashed author mark of the remembered person read from disk at startup, if any.
-    pub(crate) fn remembered_author(&self) -> Option<&str> {
-        self.remembered
-            .as_ref()
-            .and_then(|remembered| remembered.author.as_deref())
+    /// Provisional mark persisted on early writes before identity confirms: prefers the
+    /// stable hashed author mark, falling back to the legacy credential mark when an older
+    /// single-line `last-here` file is present.
+    pub(crate) fn remembered_provisional_mark(&self) -> Option<&str> {
+        self.remembered.as_ref().map(|remembered| {
+            remembered
+                .author
+                .as_deref()
+                .unwrap_or(remembered.credential.as_str())
+        })
     }
 
-    /// Whoever works here now and their stable author mark, when a signed-in person is confirmed.
-    pub(crate) fn current_person_mark(&self) -> Option<(&Author, String)> {
+    /// Whoever works here now with both their stable author mark and their current
+    /// credential mark (so older credential-bound provisional files also promote cleanly).
+    pub(crate) fn current_person_marks(&self) -> Option<(&Author, String, String)> {
         match &self.who {
-            Who::Person(person) => Some((&person.author, author_mark(&person.author))),
+            Who::Person(person) => {
+                Some((&person.author, author_mark(&person.author), mark(person)))
+            }
             Who::NotYet | Who::Nobody => None,
         }
     }
@@ -211,7 +219,7 @@ impl Turns {
 pub(crate) struct NeverGiven;
 
 /// Who worked here last, for the next start: a hash, since it only has to be compared.
-fn mark(person: &Person) -> String {
+pub(crate) fn mark(person: &Person) -> String {
     hash(&format!("{}\n{}", person.author, person.credential))
 }
 
@@ -219,8 +227,30 @@ fn place(folder: &Path) -> PathBuf {
     folder.join("last-here")
 }
 
+/// Reject a symlinked folder or symlinked `last-here` before reading, removing or writing.
+fn ensure_no_symlink(folder: &Path, path: &Path) -> std::io::Result<()> {
+    let dir_meta = std::fs::symlink_metadata(folder)?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the unsaved-files folder is not a real directory",
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "last-here must not be a symlink",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 pub(crate) fn remembered(folder: &Path) -> Option<Remembered> {
-    let raw = std::fs::read_to_string(place(folder)).ok()?;
+    let path = place(folder);
+    ensure_no_symlink(folder, &path).ok()?;
+    let raw = std::fs::read_to_string(&path).ok()?;
     let mut lines = raw.lines().map(str::trim).filter(|line| !line.is_empty());
     let credential = lines.next()?.to_owned();
     let author = lines.next().map(str::to_owned);
@@ -230,15 +260,28 @@ pub(crate) fn remembered(folder: &Path) -> Option<Remembered> {
 /// Remember who works here. Where that fails nobody is remembered: at the next start what
 /// is typed before they are named stays unknown, which is the safe side.
 pub(crate) fn remember(folder: &Path, who: &Who) -> std::io::Result<()> {
-    match std::fs::remove_file(place(folder)) {
+    let path = place(folder);
+    ensure_no_symlink(folder, &path)?;
+    match std::fs::remove_file(&path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
         _ => {}
     }
     match who {
-        Who::Person(person) => std::fs::write(
-            place(folder),
-            format!("{}\n{}", mark(person), author_mark(&person.author)),
-        ),
+        Who::Person(person) => {
+            use std::io::Write as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                std::os::unix::fs::OpenOptionsExt::custom_flags(
+                    &mut options,
+                    rustix::fs::OFlags::NOFOLLOW.bits() as i32,
+                );
+            }
+            let mut file = options.open(&path)?;
+            file.write_all(format!("{}\n{}", mark(person), author_mark(&person.author)).as_bytes())
+        }
         _ => Ok(()),
     }
 }
@@ -333,5 +376,21 @@ mod tests {
         assert_eq!(kept.author, Some(author_mark(&person("ana", "1").author)));
         remember(place.path(), &Who::Nobody).expect("forgotten");
         assert_eq!(remembered(place.path()), None);
+    }
+
+    #[test]
+    fn legacy_single_line_last_here_reads_and_confirms() {
+        let place = tempfile::tempdir().expect("a place");
+        let legacy_mark = mark(&person("ana", "1"));
+        std::fs::write(place.path().join("last-here"), &legacy_mark).expect("written");
+        let kept = remembered(place.path()).expect("read legacy");
+        assert_eq!(kept.credential, legacy_mark);
+        assert_eq!(kept.author, None);
+        let mut turns = Turns::begin(Some(kept));
+        assert_eq!(
+            turns.remembered_provisional_mark(),
+            Some(legacy_mark.as_str())
+        );
+        assert_eq!(turns.works_here(named("ana", "1")), Change::Known);
     }
 }

@@ -10,7 +10,14 @@ import {
   takeDraft,
   useKeptDraft,
 } from "./kept-drafts";
-import { HeldWords, keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "./kept-texts";
+import {
+  HeldWords,
+  keptTextsStore,
+  resetKeptTextsForTest,
+  setOffers,
+  UNKNOWN,
+  untold,
+} from "./kept-texts";
 
 let show: (shown: boolean) => void;
 function Editor({ name, always, device, onBlur }: Parameters<typeof Page>[0]) {
@@ -174,8 +181,59 @@ describe("unsaved text", () => {
       fireEvent.change(input, { target: { value: "typed early" } });
       setOffers({ turn: 99, texts: [] });
       expect(keptTextsStore.getState().editors).toBe(initialEditors + 1);
+      // Pre-answer session draft MUST survive under UNKNOWN and never land under turn 99!
+      expect(untold().find((u) => u.turn === UNKNOWN)?.texts).toContainEqual(
+        expect.objectContaining({ text: "typed early" }),
+      );
+      expect(untold().filter((u) => u.turn === 99)).toEqual([]);
       act(() => leaveKeepingDrafts(() => mounted.unmount()));
       expect(takeDraft("pre-open-bound")).toBeNull();
     });
+  });
+
+  it("loosens a displaced independent holder when two dirty editors share a key on leaveKeepingDrafts (Important #4)", () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    const wordsOne = new HeldWords("file:p1", "dup.txt", () => "dup.txt");
+    const wordsTwo = new HeldWords("file:p1", "dup.txt", () => "dup.txt");
+    wordsOne.rescue("from first editor", 1, true, "base");
+    wordsTwo.rescue("from second editor", 1, true, "base");
+    const firstId = untold()[0].texts.find((t) => t.text === "from first editor")?.id;
+    expect(firstId).toBeDefined();
+
+    let hide = () => {};
+    function TwoEditors() {
+      const [visible, setVisible] = useState(true);
+      hide = () => setVisible(false);
+      return visible ? (
+        <>
+          <DirtyFile words={wordsOne} text="from first editor" />
+          <DirtyFile words={wordsTwo} text="from second editor" />
+        </>
+      ) : null;
+    }
+    function DirtyFile({ words, text }: { words: HeldWords; text: string }) {
+      useKeptDraft(() => ({
+        key: "same-file-key",
+        kind: "file",
+        text,
+        base: "base",
+        name: "dup.txt",
+        words,
+        version: 1,
+      }));
+      return null;
+    }
+
+    render(<TwoEditors />);
+    act(() => leaveKeepingDrafts(hide));
+
+    // Displaced first holder MUST be loosened (offered for recovery, never orphaned in inEditors),
+    // while the second holder stays in `kept` for takeDraft.
+    expect(untold()[0]?.loose).toContain(firstId);
+    expect(keptTextsStore.getState().offers).toContainEqual(
+      expect.objectContaining({ id: firstId, text: "from first editor" }),
+    );
+    expect(takeDraft("same-file-key")?.text).toBe("from second editor");
   });
 });
