@@ -439,6 +439,71 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
 }
 
+#[cfg(test)]
+static FAIL_SYNC_DIRS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+/// Test-only guard injecting a deterministic `sync_dir` failure for `dir` until dropped.
+#[cfg(test)]
+pub(crate) struct FailDirSyncGuard(PathBuf);
+
+#[cfg(test)]
+impl FailDirSyncGuard {
+    pub(crate) fn on(dir: &Path) -> Self {
+        let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        FAIL_SYNC_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key.clone());
+        Self(key)
+    }
+}
+
+#[cfg(test)]
+impl Drop for FailDirSyncGuard {
+    fn drop(&mut self) {
+        FAIL_SYNC_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Durably fsync directory `dir` so renames/unlinks inside it survive power loss.
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), FilesError> {
+    #[cfg(test)]
+    {
+        let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if FAIL_SYNC_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&key)
+        {
+            return Err(FilesError::storage(
+                "sync dir",
+                &std::io::Error::other("injected directory sync_all failure"),
+            ));
+        }
+    }
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|error| FilesError::storage("sync dir", &error))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Fsync `dir` when it exists; `Ok(())` if `dir` does not exist.
+fn sync_dir_if_exists(dir: &Path) -> Result<(), FilesError> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    sync_dir(dir)
+}
+
 /// Delete leftover staging/handoff files beside `layout.queue_file` for a confirmed single-domain
 /// departure, preserving `files-queue.json.lock` (and any active per-request `.lock` file) so
 /// cross-process `flock` inodes stay stable.
@@ -893,11 +958,8 @@ fn mark_draft_ambiguous(path: &Path, is_json: bool) -> Result<(), FilesError> {
         let _ = std::fs::remove_file(&staging);
         return Err(fail(error));
     }
-    #[cfg(unix)]
     if let Some(dir) = path.parent() {
-        std::fs::File::open(dir)
-            .and_then(|dir| dir.sync_all())
-            .map_err(fail)?;
+        sync_dir(dir)?;
     }
     Ok(())
 }
@@ -1002,18 +1064,9 @@ fn purge_domain_drafts(
             DraftHeaderRead::Present(header) => header,
             DraftHeaderRead::Missing => continue,
             DraftHeaderRead::Malformed => {
-                if clean_orphans && !is_shared {
-                    remove_file(&path)?;
-                    if is_json {
-                        crate::queue::try_remove_unused_lock(
-                            &path.with_added_extension("lock"),
-                            &path,
-                        );
-                    }
-                } else {
-                    kept_any = true;
-                }
-                continue;
+                return Err(FilesError::Storage(
+                    "live draft: malformed header during departure cleanup".to_owned(),
+                ));
             }
         };
         if header.ambiguous_owner {
@@ -1132,6 +1185,16 @@ fn purge_for_departure_locked(
     if !is_shared_now {
         purge_single_domain_queue_sidecars(layout)?;
     }
+    // Always verify directory durability for both queue and live-drafts directories before
+    // dropping ownership rows (including on retries that encounter already-marked files).
+    if let Some(queue_dir) = layout
+        .queue_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        sync_dir_if_exists(queue_dir)?;
+    }
+    sync_dir_if_exists(&layout.live_drafts_dir())?;
     Ok(())
 }
 
@@ -1155,6 +1218,16 @@ fn fence_cleanup_locked(
         &layout.live_drafts_dir(),
     )?;
     purge_domain_drafts(layout, store, is_shared, Some(generation), true, false)?;
+    // Require directory fsync durability on both directories even on retries where the
+    // ambiguity markers were already renamed on an earlier attempt whose dir fsync failed.
+    if let Some(queue_dir) = layout
+        .queue_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        sync_dir_if_exists(queue_dir)?;
+    }
+    sync_dir_if_exists(&layout.live_drafts_dir())?;
     Ok(())
 }
 
@@ -1198,7 +1271,7 @@ pub(crate) fn finish_rejoin(
     let queue = crate::queue::Queue::new(layout.queue_file.clone()).of(membership.clone());
     let _ = queue.purge_stale_locked(&layout.live_drafts_dir());
     #[cfg(feature = "module")]
-    crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale(&queue);
+    crate::live_draft::LiveDrafts::new(layout, store, membership).purge_stale_locked(&queue);
     Ok(())
 }
 

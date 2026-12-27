@@ -1067,12 +1067,23 @@ impl Files {
             // when the local source file disappeared or the parent/entry was deleted remotely.
             if matches!(pending.body, Some(PendingBody::Source(_))) {
                 if self.transfer.is_some() {
-                    match self.recover_staged(&mut pending)? {
-                        Recovered::Done => {}
-                        Recovered::Unreached => return Ok(report),
-                        Recovered::Held => {
+                    match self.recover_staged(&mut pending) {
+                        Ok(Recovered::Done) => {}
+                        Ok(Recovered::Unreached) => return Ok(report),
+                        Ok(Recovered::Held) => {
+                            if matches!(self.membership.is_held(), Ok(false)) {
+                                let _ = crate::queue::Queue::release_handoff(&handoff);
+                                req_lock.remove();
+                            }
                             report.held = true;
                             return Ok(report);
+                        }
+                        Err(error) => {
+                            if matches!(self.membership.is_held(), Ok(false)) {
+                                let _ = crate::queue::Queue::release_handoff(&handoff);
+                                req_lock.remove();
+                            }
+                            return Err(error);
                         }
                     }
                 } else if !matches!(handoff.try_exists(), Ok(false)) {

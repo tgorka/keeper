@@ -7426,3 +7426,206 @@ async fn deferred_rebind_automatically_completes_or_closes_once_store_is_readabl
         .live_text(PAGE)
         .is_some_and(|t| !t.contains("DEPARTED_DEFERRED")));
 }
+
+/// Soon #1 (re-check #6): If `recover_put()` pauses after decoding a completed handoff, `leave()`
+/// completes meanwhile, and recovery resumes, settlement detects departure and removes BOTH the
+/// handoff AND its `files-queue.json.<sha256>.lock` file.
+#[cfg(unix)]
+#[test]
+fn recovered_handoff_after_leave_cleans_up_request_lock() {
+    use keeper_ports::transfer::{
+        DownloadReference, Downloaded, PlacementPlan, Progress, ScopedFileTransfer, SignedUrl,
+        StagedPut, UploadTarget, Uploaded,
+    };
+    use sha2::Digest as _;
+    use std::sync::Barrier;
+
+    struct PauseDuringRecover {
+        inner: Arc<dyn ScopedFileTransfer>,
+        barrier: Arc<Barrier>,
+    }
+
+    impl ScopedFileTransfer for PauseDuringRecover {
+        fn stage_put(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            handoff: Option<&std::path::Path>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<StagedPut, ReplicaError> {
+            self.inner
+                .stage_put(file, media_type, target, handoff, progress)
+        }
+
+        fn recover_put(
+            &self,
+            handoff: &std::path::Path,
+            content_id: &str,
+            size: u64,
+        ) -> Result<Option<StagedPut>, ReplicaError> {
+            let recovered = self.inner.recover_put(handoff, content_id, size)?;
+            if recovered.is_some() {
+                self.barrier.wait();
+                self.barrier.wait();
+            }
+            Ok(recovered)
+        }
+
+        fn confirm_put(
+            &self,
+            plan: &mut PlacementPlan,
+            content_id: &str,
+            size: u64,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner
+                .confirm_put(plan, content_id, size, media_type, target)
+        }
+
+        fn upload_proposal(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Uploaded, ReplicaError> {
+            self.inner
+                .upload_proposal(file, media_type, target, progress)
+        }
+
+        fn download_file(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_file(content_id, reference, size, dest, progress)
+        }
+
+        fn download_into(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            file: &mut std::fs::File,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_into(content_id, reference, size, file, progress)
+        }
+
+        fn grant_download(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<SignedUrl, ReplicaError> {
+            self.inner.grant_download(content_id, reference)
+        }
+
+        fn download_granted(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            granted: SignedUrl,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_granted(content_id, reference, granted, size, dest, progress)
+        }
+
+        fn prove_held(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner.prove_held(content_id, reference)
+        }
+    }
+
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    // Share the layout with a sibling domain so `leave("alpha")` cannot blind-wipe queue sidecars
+    // and `recoverer`'s own departure path must clean up both the handoff and its `.lock`.
+    std::fs::write(drive.state.path().join("beta.sqlite"), b"").expect("beta replica");
+    let big = drive.state.path().join("recover-depart.bin");
+    let bytes: Vec<u8> = (0..150_000).map(|i| ((i * 5 + 3) % 251) as u8).collect();
+    std::fs::write(&big, &bytes).expect("write");
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    offline
+        .put(
+            &big,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "recover-depart.bin".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue");
+    drop(offline);
+    let req_id = drive.files.pending().expect("pending")[0]
+        .request_id
+        .clone();
+
+    // Stage completed handoff on disk while `files-queue.json` still says `Source`.
+    let blocked = layout.queue_file.with_added_extension("lock");
+    let _ = std::fs::remove_file(&blocked);
+    std::fs::create_dir(&blocked).expect("block queue lock");
+    assert!(drive.files.flush().is_err());
+    std::fs::remove_dir(&blocked).expect("restore queue lock");
+
+    let handoff = layout.queue_file.with_added_extension(format!(
+        "{:x}.handoff",
+        sha2::Sha256::digest(req_id.as_bytes())
+    ));
+    let req_lock = layout.queue_file.with_added_extension(format!(
+        "{:x}.lock",
+        sha2::Sha256::digest(req_id.as_bytes())
+    ));
+    assert!(handoff.is_file(), "completed handoff staged");
+
+    let barrier = Arc::new(Barrier::new(2));
+    let recoverer = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(Arc::new(PauseDuringRecover {
+            inner: transfer(&drive.world, drive.state.path()),
+            barrier: Arc::clone(&barrier),
+        })),
+        &layout,
+    )
+    .expect("recoverer");
+
+    let req_lock_held_during_leave = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| recoverer.flush());
+        barrier.wait();
+        let leave_res = keeper_files::local::leave(&layout, SERVER, "alpha");
+        let lock_still_there = req_lock.is_file();
+        barrier.wait();
+        leave_res.expect("leave during recover");
+        assert!(
+            handle.join().expect("join").is_err(),
+            "departed recovery settlement must fail"
+        );
+        lock_still_there
+    });
+    assert!(
+        req_lock_held_during_leave,
+        "request lock stays while paused recoverer holds it during leave"
+    );
+    assert!(
+        !handoff.exists(),
+        "departed recovery must leave no handoff behind"
+    );
+    assert!(
+        !req_lock.exists(),
+        "departed recovery must clean up its per-request lock file"
+    );
+}

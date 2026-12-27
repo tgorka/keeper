@@ -746,15 +746,12 @@ impl Queue {
             let _ = std::fs::remove_file(&staging);
             return Err(fail(error));
         }
-        #[cfg(unix)]
-        std::fs::File::open(
-            self.file
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(std::path::Path::new(".")),
-        )
-        .and_then(|dir| dir.sync_all())
-        .map_err(fail)?;
+        let dir = self
+            .file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        crate::local::sync_dir(dir)?;
         Ok(())
     }
 
