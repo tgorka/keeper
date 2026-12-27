@@ -826,6 +826,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "files, pull requests, notes and people linked to one conversation on this device, resolved in memory for keeper's main window alone",
@@ -1279,6 +1280,13 @@
           "counts": {
             "$ref": "#/$defs/ShelfCountsVm",
             "description": "`active` counts the rows of linked machines where they were asked for;\nthe other two are this device's alone."
+          },
+          "drivesRevision": {
+            "default": 0,
+            "description": "Monotonic revision of local drive bindings, held domains, and file\nvisibility observed by this daemon. Rises only on drive/domain/file\nvisibility changes, never on ordinary conversation churn.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "environmentId": {
             "description": "The companion server's environment id: lets keeper tell a saved\nconversation of this machine's T3 from another machine's even when this\nshelf is empty.",
@@ -2936,6 +2944,13 @@
           "counts": {
             "$ref": "#/$defs/ShelfCountsVm",
             "description": "`active` counts the rows of linked machines where they were asked for;\nthe other two are this device's alone."
+          },
+          "drivesRevision": {
+            "default": 0,
+            "description": "Monotonic revision of local drive bindings, held domains, and file\nvisibility observed by this daemon. Rises only on drive/domain/file\nvisibility changes, never on ordinary conversation churn.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           },
           "environmentId": {
             "description": "The companion server's environment id: lets keeper tell a saved\nconversation of this machine's T3 from another machine's even when this\nshelf is empty.",

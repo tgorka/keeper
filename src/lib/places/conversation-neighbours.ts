@@ -17,7 +17,7 @@ import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import { sessionLinksStore } from "@/lib/people/sessions";
 import { accountsStore } from "@/lib/stores/accounts";
-import { useCompanion } from "@/lib/stores/companion";
+import { type CompanionState, companionStore, useCompanion } from "@/lib/stores/companion";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 
 export type { CompanionNeighboursVm };
@@ -264,6 +264,49 @@ accountsStore.subscribe((now, before) => {
 if (typeof window !== "undefined") {
   window.addEventListener(DRIVES_CHANGED_EVENT, notifyEnvChanged);
 }
+
+let lastDrivesRevision: number | null = null;
+let lastActiveDrivesRevision: number | null = null;
+let lastOtherDrivesRevision: number | null = null;
+
+function readFiniteRevision(value: number | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function observeCompanionDrivesRevision(state: CompanionState, fire: boolean): void {
+  const activeDrives = readFiniteRevision(state.active?.drivesRevision);
+  const otherDrives = readFiniteRevision(state.other?.page?.drivesRevision);
+  const activeChanged = activeDrives !== lastActiveDrivesRevision;
+  const otherChanged = otherDrives !== lastOtherDrivesRevision;
+  lastActiveDrivesRevision = activeDrives;
+  lastOtherDrivesRevision = otherDrives;
+
+  let observed: number | null = null;
+  if (activeChanged && activeDrives !== null && otherChanged && otherDrives !== null) {
+    observed = Math.max(activeDrives, otherDrives);
+  } else if (activeChanged && activeDrives !== null) {
+    observed = activeDrives;
+  } else if (otherChanged && otherDrives !== null) {
+    if (activeDrives === null || otherDrives >= activeDrives) {
+      observed = otherDrives;
+    }
+  }
+
+  if (observed === null) return;
+  if (lastDrivesRevision === null) {
+    lastDrivesRevision = observed;
+    return;
+  }
+  if (observed !== lastDrivesRevision) {
+    lastDrivesRevision = observed;
+    if (fire) notifyEnvChanged();
+  }
+}
+
+observeCompanionDrivesRevision(companionStore.getState(), false);
+companionStore.subscribe((state) => {
+  observeCompanionDrivesRevision(state, true);
+});
 
 const subscribeEnvVersion = (listener: () => void): (() => void) => {
   envListeners.add(listener);
@@ -715,9 +758,12 @@ export function useConversationNeighbours({
   return { enriched: state.enriched, partial: state.partial };
 }
 
-/** Test-only: reset module-level PR confirmation registry and in-memory pull map. */
+/** Test-only: reset module-level PR confirmation registry, pull map, and drives revision trackers. */
 export function resetConversationNeighboursForTest(): void {
   pullConfirmHandler = null;
   pendingPulls.clear();
+  lastDrivesRevision = null;
+  lastActiveDrivesRevision = null;
+  lastOtherDrivesRevision = null;
   notifyPullsChanged();
 }

@@ -1689,6 +1689,216 @@ describe("the feed", () => {
     expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-settled")).toBe(true);
   });
 
+  it("synchronously clears stale links, pending pulls, and Saved on a daemon-only drivesRevision bump even through Busy", async () => {
+    vi.useFakeTimers();
+    const busyError = {
+      code: "REFUSED",
+      reason: "neighbours_busy",
+      message: "Busy.",
+      retryable: true,
+    };
+    const warmedPayload: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-daemon",
+          title: "moved.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 92 }],
+      partial: false,
+    };
+    const freshPayload: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-fresh",
+          title: "fresh.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [],
+      partial: false,
+    };
+
+    companionStore.setState({
+      active: companionPage([row("t-a", { saved: "keeper://d/harbor/path/a.md" })], {
+        revision: 1,
+        drivesRevision: 1,
+      }),
+    });
+    neighboursCall
+      .mockResolvedValueOnce(warmedPayload)
+      .mockRejectedValueOnce(busyError)
+      .mockResolvedValueOnce(freshPayload);
+
+    render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-daemon")).toBe(true);
+    expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#92")).toBe(true);
+    expect(lookupPendingPull("pr:tgorka/keeper#92")).not.toBeNull();
+    const savedCallsBefore = vi.mocked(savedNodes.readSavedConversationNodes).mock.calls.length;
+
+    // Daemon-only `drivesRevision` change arrives via `companion.next` with ZERO DOM event,
+    // while the immediate refetch receives `neighbours_busy`.
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { saved: "keeper://d/harbor/path/a.md" })], {
+          revision: 2,
+          drivesRevision: 2,
+        }),
+      });
+    });
+    // Cleared immediately — never retained through Busy — and Saved advances its envVersion.
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-daemon")).toBe(false);
+    expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#92")).toBe(false);
+    expect(lookupPendingPull("pr:tgorka/keeper#92")).toBeNull();
+    expect(vi.mocked(savedNodes.readSavedConversationNodes).mock.calls.length).toBeGreaterThan(
+      savedCallsBefore,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-daemon")).toBe(false);
+    expect(lookupPendingPull("pr:tgorka/keeper#92")).toBeNull();
+    expect(place()?.face.note).toBe(PARTIAL_NEIGHBOURS_NOTE);
+
+    // Retry after Busy cooldown installs fresh links cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_BUSY_RETRY_MS);
+    });
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-fresh")).toBe(true);
+    expect(place()?.face.note).toBeNull();
+  });
+
+  it("keeps ordinary revision bumps soft through Busy without advancing Saved when drivesRevision is unchanged", async () => {
+    vi.useFakeTimers();
+    const busyError = {
+      code: "REFUSED",
+      reason: "neighbours_busy",
+      message: "Busy.",
+      retryable: true,
+    };
+    const warmedPayload: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-soft",
+          title: "soft.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 93 }],
+      partial: false,
+    };
+
+    companionStore.setState({
+      active: companionPage([row("t-a", { saved: "keeper://d/harbor/path/a.md" })], {
+        revision: 1,
+        drivesRevision: 4,
+      }),
+    });
+    neighboursCall.mockResolvedValueOnce(warmedPayload).mockRejectedValueOnce(busyError);
+
+    render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-soft")).toBe(true);
+    expect(lookupPendingPull("pr:tgorka/keeper#93")).not.toBeNull();
+    const savedCallsBefore = vi.mocked(savedNodes.readSavedConversationNodes).mock.calls.length;
+
+    // Bump only ordinary `revision` while keeping `drivesRevision` identical.
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { saved: "keeper://d/harbor/path/a.md" })], {
+          revision: 2,
+          drivesRevision: 4,
+        }),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-soft")).toBe(true);
+    expect(place()?.face.links.some(({ id }) => id === "pr:tgorka/keeper#93")).toBe(true);
+    expect(lookupPendingPull("pr:tgorka/keeper#93")).not.toBeNull();
+    expect(place()?.face.note).toBe(PARTIAL_NEIGHBOURS_NOTE);
+    expect(vi.mocked(savedNodes.readSavedConversationNodes).mock.calls.length).toBe(
+      savedCallsBefore,
+    );
+  });
+
+  it("re-enumerates app.domains and arms graph.watch when drivesRevision rises after an empty initial domain list", async () => {
+    vi.useFakeTimers();
+    domainsCall.mockResolvedValueOnce({ domains: [] });
+    companionStore.setState({
+      active: companionPage([row("t-b", { title: " " })], {
+        revision: 1,
+        drivesRevision: 10,
+      }),
+    });
+
+    render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-b");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(domainsCall).toHaveBeenCalledTimes(1);
+    expect(watchStarts).toHaveLength(0);
+    expect(activeWatches.size).toBe(0);
+
+    // A newly held domain appears on the daemon with no prior watch ending.
+    domainsCall.mockResolvedValue({
+      domains: [{ server: "https://hq.example", domain: "harbor" }],
+    });
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-b", { title: " " })], {
+          revision: 2,
+          drivesRevision: 11,
+        }),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(domainsCall).toHaveBeenCalledTimes(2);
+    expect(watchStarts).toHaveLength(1);
+    expect(activeWatches.size).toBe(1);
+    expect(watchStarts[0].operation).toBe("graph.watch");
+    expect(watchStarts[0].input).toEqual({
+      target: { server: "https://hq.example", domain: "harbor" },
+    });
+
+    // Leaving cancels the newly armed watch cleanly.
+    act(() => showPlaces([]));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(cancelledWatches).toContain(watchStarts[0].id);
+    expect(activeWatches.size).toBe(0);
+  });
+
   it("logs only allowlisted CoreError codes and reasons, never leaking URL canaries in raw.code or raw.reason", async () => {
     vi.useFakeTimers();
     const reportSpy = vi.spyOn(crashReport, "reportFrontendError");

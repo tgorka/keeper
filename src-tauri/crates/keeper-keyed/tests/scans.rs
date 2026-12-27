@@ -233,6 +233,7 @@ fn every_program_tells_and_none_opens() {
     all.extend([
         "keeper/src/notes_vault.rs",
         "keeper-cli/src/search.rs",
+        "keeper-daemon/src/companion.rs",
         "keeper-daemon/src/search.rs",
         "keeper-daemon/src/state.rs",
     ]);

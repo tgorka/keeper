@@ -40,7 +40,7 @@ import type { WorkflowStartedVm } from "@/lib/ipc/gen/WorkflowStartedVm";
 import type { WorkflowsInput } from "@/lib/ipc/gen/WorkflowsInput";
 
 /** The SHA-256 of `catalogue/modules/companion.json` these types were generated from. */
-export const MODULE_DIGEST = "af6d59713983a24b2b467f3842c49a16091baa97326a27184da27db727a95c3e";
+export const MODULE_DIGEST = "5208fafa28e1dfe55b862848a16c44244239e892272a217c22170e19d6e09b38";
 
 export type { CompanionNeedsVm };
 export type { CompanionNeighboursVm };

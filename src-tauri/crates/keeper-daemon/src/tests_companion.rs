@@ -3603,7 +3603,7 @@ fn cv_ad2_audit_rows(conn: &rusqlite::Connection) -> Vec<(String, String)> {
 }
 
 /// Deterministic tree listing (relative paths, file vs dir, and file bytes) of a
-/// folder on disk.
+/// folder on disk. Panics if any entry cannot be read.
 fn snapshot_dir_tree(root: &Path) -> Vec<(String, bool, Vec<u8>)> {
     let mut entries = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -3620,13 +3620,62 @@ fn snapshot_dir_tree(root: &Path) -> Vec<(String, bool, Vec<u8>)> {
                 entries.push((rel, true, Vec::new()));
                 stack.push(path);
             } else {
-                let bytes = std::fs::read(&path).unwrap_or_default();
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
                 entries.push((rel, false, bytes));
             }
         }
     }
     entries.sort();
     entries
+}
+
+/// Deterministic snapshot of only `*.graph-queue` files under `root`: filters
+/// by filename BEFORE reading so unrelated live SQLite files are never touched,
+/// and panics if any matching queue file cannot be read.
+fn snapshot_queue_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
+    if !root.exists() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for item in std::fs::read_dir(&dir).expect("read queue dir") {
+            let path = item.expect("queue dir entry").path();
+            let meta = std::fs::symlink_metadata(&path).expect("queue metadata");
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let is_queue = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains(".graph-queue"));
+            if !is_queue {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .expect("queue under root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|err| panic!("read queue file {}: {err}", path.display()));
+            entries.push((rel, bytes));
+        }
+    }
+    entries.sort();
+    entries
+}
+
+/// Read an optional queue file: returns `None` only on `NotFound` and panics on
+/// any other I/O error so unreadable queues can never pass silently.
+fn read_optional_queue(path: &Path) -> Option<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => panic!("read queue file {}: {err}", path.display()),
+    }
 }
 
 async fn wait_until_live_indexed(companion: &Companion, thread_id: &str) {
@@ -4473,23 +4522,9 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
     let graph_queue_path =
         keeper_hq_client::databases::graph_queue(dir.path(), &server_url, "work", "ana");
     let before_graph_queue_exists = graph_queue_path.exists();
-    let before_graph_queue_bytes = std::fs::read(&graph_queue_path).ok();
+    let before_graph_queue_bytes = read_optional_queue(&graph_queue_path);
     let servers_root = dir.path().join("hq").join("servers");
-    let snapshot_graph_queues = |root: &Path| -> Vec<(String, Vec<u8>)> {
-        if !root.exists() {
-            return Vec::new();
-        }
-        snapshot_dir_tree(root)
-            .into_iter()
-            .filter(|(rel, _, _)| {
-                rel.rsplit('/')
-                    .next()
-                    .is_some_and(|name| name.contains(".graph-queue"))
-            })
-            .map(|(rel, _, bytes)| (rel, bytes))
-            .collect()
-    };
-    let before_graph_queues = snapshot_graph_queues(&servers_root);
+    let before_graph_queues = snapshot_queue_tree(&servers_root);
     cv_ad2_install_triggers(&audit_conn, &tables);
     assert!(cv_ad2_audit_rows(&audit_conn).is_empty());
 
@@ -4886,12 +4921,12 @@ esac
         "standalone graph intent queue existence beside the replica must be unchanged"
     );
     assert_eq!(
-        std::fs::read(&graph_queue_path).ok(),
+        read_optional_queue(&graph_queue_path),
         before_graph_queue_bytes,
         "standalone graph intent queue bytes beside the replica must be unchanged"
     );
     assert_eq!(
-        snapshot_graph_queues(&servers_root),
+        snapshot_queue_tree(&servers_root),
         before_graph_queues,
         "all *.graph-queue files under hq/servers/ must remain byte-for-byte identical"
     );
@@ -5096,4 +5131,752 @@ async fn explicit_companion_save_works_independently_over_real_hq_drives() {
         .await
         .expect("companion follower stopped")
         .expect("no panic");
+}
+
+/// Story 3.3 · B1 Keyed-Lock / Ownership-Loss Cache Invalidation Proof:
+/// Clearing the read-only bindings cache (simulating keyed lock or loss of
+/// store ownership) and invalidating one store path must both force
+/// `resolve_neighbours` to fail closed (`partial = true`, zero files, zero
+/// notes) with zero `-wal`/`-shm` sidecars created, and must advance
+/// `neighbours_stamp`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neighbours_clear_bindings_cache_fails_closed_with_zero_sidecars_and_updates_stamp() {
+    use keeper_files::local::LocalStore;
+    use keeper_files::read_only::{clear_bindings_cache, invalidate_bindings};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+
+    let drive_dir = dir.path().join("drive-files");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open files");
+        files.set_folder("files", &drive_dir).expect("bind drive");
+    }
+
+    let wal_path = {
+        let mut os = layout.local_db.as_os_str().to_os_string();
+        os.push("-wal");
+        PathBuf::from(os)
+    };
+    let shm_path = {
+        let mut os = layout.local_db.as_os_str().to_os_string();
+        os.push("-shm");
+        PathBuf::from(os)
+    };
+    assert!(!wal_path.exists(), "-wal unlinked on LocalStore drop");
+    assert!(!shm_path.exists(), "-shm unlinked on LocalStore drop");
+
+    let drives = HqDrives::default();
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell);
+
+    let not_cancelled = AtomicBool::new(false);
+    let repo_base_str = drive_dir
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let query = NeighbourDriveQuery {
+        files: vec![NeighbourFileRequest {
+            base: repo_base_str,
+            relative_path: "CaseFile.rs".to_owned(),
+        }],
+        notes: vec![
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_note".to_owned(),
+                },
+            },
+            NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Path {
+                    path: "notes/design.md".to_owned(),
+                },
+            },
+        ],
+    };
+
+    let stamp_before = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_before");
+    let rev_before = drives.binding_revision();
+    let baseline = drives.resolve_neighbours(&query, &stamp_before, &not_cancelled);
+    assert!(!baseline.partial && !baseline.stale);
+    assert!(baseline.files[0].is_some());
+    assert!(baseline.notes[0].is_some());
+    assert!(baseline.notes[1].is_some());
+
+    let before_state_dir = snapshot_dir_tree(&state_dir);
+
+    // 1. Whole-cache clear (keyed lock transition) fails closed with zero sidecars.
+    clear_bindings_cache();
+    assert!(
+        drives.binding_revision() > rev_before,
+        "clearing bindings cache must advance binding_revision"
+    );
+    let stamp_after_clear = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_after_clear");
+    assert_ne!(
+        stamp_after_clear, stamp_before,
+        "clearing bindings cache must change neighbours_stamp"
+    );
+    let reply_after_clear = drives.resolve_neighbours(&query, &stamp_after_clear, &not_cancelled);
+    assert!(
+        reply_after_clear.partial && !reply_after_clear.stale,
+        "cleared bindings cache must fail closed as partial: {reply_after_clear:?}"
+    );
+    assert_eq!(reply_after_clear.files, [None]);
+    assert_eq!(reply_after_clear.notes, [None, None]);
+    assert!(!wal_path.exists(), "zero -wal sidecar created after clear");
+    assert!(!shm_path.exists(), "zero -shm sidecar created after clear");
+    assert_eq!(
+        snapshot_dir_tree(&state_dir),
+        before_state_dir,
+        "state_dir must stay byte-for-byte identical after clear"
+    );
+
+    // 2. Re-opening and closing `LocalStore` republishes the snapshot; per-path
+    //    `invalidate_bindings` then fails closed with zero sidecars as well.
+    {
+        let _store = LocalStore::open(&layout.local_db, &server, "work").expect("reopen store");
+    }
+    assert!(!wal_path.exists() && !shm_path.exists());
+    let before_reopened_state = snapshot_dir_tree(&state_dir);
+    let rev_reopened = drives.binding_revision();
+    let stamp_reopened = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_reopened");
+    let reopened = drives.resolve_neighbours(&query, &stamp_reopened, &not_cancelled);
+    assert!(!reopened.partial && !reopened.stale);
+    assert!(reopened.files[0].is_some());
+    assert!(reopened.notes[0].is_some());
+
+    invalidate_bindings(&layout.local_db);
+    assert!(
+        drives.binding_revision() > rev_reopened,
+        "invalidate_bindings must advance binding_revision"
+    );
+    let stamp_after_inv = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp_after_inv");
+    assert_ne!(
+        stamp_after_inv, stamp_reopened,
+        "invalidate_bindings must change neighbours_stamp"
+    );
+    let reply_after_inv = drives.resolve_neighbours(&query, &stamp_after_inv, &not_cancelled);
+    assert!(reply_after_inv.partial && !reply_after_inv.stale);
+    assert_eq!(reply_after_inv.files, [None]);
+    assert_eq!(reply_after_inv.notes, [None, None]);
+    assert!(!wal_path.exists() && !shm_path.exists());
+    assert_eq!(snapshot_dir_tree(&state_dir), before_reopened_state);
+}
+
+/// Story 3.3 · B2/M2 Replica File-Visibility Watcher Proof (parent lifecycle):
+/// A replica-only `files_entries` parent lifecycle change (with zero
+/// `held_drives` change and zero `kg_nodes` change) MUST bump
+/// `companion.notices().drives_revision()` and invalidate cached neighbours,
+/// while an unrelated table mutation (`actors`) does not spuriously bump
+/// `drives_revision()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_bumps_drives_revision_on_parent_lifecycle_and_ignores_unrelated_rows() {
+    use keeper_ports::companion::{NeighbourCheckpointFile, NeighbourFacts, WorktreeBase};
+    use keeper_runtime::Runtime;
+    use keeper_testkit::companion::ENVIRONMENT as FAKE_ENV;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let drive_dir = dir.path().join("watch-files");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open files");
+        files.set_folder("files", &drive_dir).expect("bind drive");
+    }
+    let repo_base_str = drive_dir
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let thread_id = "watch-parent-lifecycle-1";
+    let row = ThreadRecord {
+        id: thread_id.to_owned(),
+        project_id: "p1".to_owned(),
+        title: "Parent Lifecycle Watch".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let facts = NeighbourFacts {
+        worktree: WorktreeBase::Absent,
+        checkpoint_files: vec![NeighbourCheckpointFile {
+            scope_cwd: repo_base_str.clone(),
+            path: "CaseFile.rs".to_owned(),
+            at_ms: 1_766_400_100_000,
+        }],
+        pulls: Vec::new(),
+        note_tokens: Vec::new(),
+        partial: false,
+    };
+    let server = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Work".to_owned(),
+            workspace_root: Some(repo_base_str.clone()),
+            pinned_at_ms: None,
+            archived: false,
+        }],
+        threads: vec![row.clone()],
+        neighbour_facts: std::collections::BTreeMap::from([(row.id.clone(), facts)]),
+        ..Script::connected()
+    });
+
+    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(server))));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host.module()],
+    )
+    .expect("runtime builds");
+
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    let follow_task = tokio::spawn({
+        let companion = Arc::clone(host.companion());
+        let mut stop = watching.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move { host.watch_drives(watching).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("initial watch_drives pass completed")
+        .expect("watch_synced alive");
+    wait_until_live_indexed(host.companion(), thread_id).await;
+
+    let rev_before = host.companion().notices().drives_revision();
+    let synced_before = *synced.borrow();
+
+    // Negative control: an unrelated `actors` mutation triggers `hq.changes()`
+    // and runs `watch_drives`, yet must NOT bump `drives_revision()`.
+    let source = hq.sources()[0].clone();
+    let mut actor_row = serde_json::Map::new();
+    actor_row.insert("id".to_owned(), json!("unrelated_person"));
+    actor_row.insert("kind".to_owned(), json!("person"));
+    actor_row.insert("display_name".to_owned(), json!("Unrelated"));
+    actor_row.insert("family".to_owned(), Value::Null);
+    actor_row.insert("dir".to_owned(), json!("work"));
+    actor_row.insert("created_at_ms".to_owned(), json!(2));
+    actor_row.insert("author_actor".to_owned(), json!("ana"));
+    actor_row.insert("author_client".to_owned(), json!("dev1"));
+    source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "actors".to_owned(),
+            values: actor_row,
+            base_version: None,
+        }])
+        .expect("mutate unrelated actors row");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n > synced_before),
+    )
+    .await
+    .expect("watch_drives processed actors tick")
+    .expect("watch_synced alive");
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        rev_before,
+        "unrelated actors mutation must not spuriously bump drives_revision"
+    );
+
+    // Warm `companion.neighbours` and verify cache hit returns `n_case`.
+    let input = json!({"environmentId": FAKE_ENV, "threadId": thread_id});
+    let first = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect("initial companion.neighbours");
+    assert!(
+        first["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["nodeId"] == "n_case"),
+        "expected n_case before parent deletion: {first}"
+    );
+    let cached = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect("warm cache hit");
+    assert_eq!(cached, first);
+
+    // Replica-only `files_entries` parent lifecycle change (`dir_repo` -> deleted)
+    // with ZERO `held_drives` change and ZERO `kg_nodes` change!
+    let mut deleted_dir = serde_json::Map::new();
+    deleted_dir.insert("id".to_owned(), json!("dir_repo"));
+    deleted_dir.insert("domain".to_owned(), json!("work"));
+    deleted_dir.insert("drive_key".to_owned(), json!("work/files"));
+    deleted_dir.insert("parent_id".to_owned(), json!("root1"));
+    deleted_dir.insert("name".to_owned(), json!("Repo"));
+    deleted_dir.insert("name_fold".to_owned(), json!("repo"));
+    deleted_dir.insert("kind".to_owned(), json!("dir"));
+    deleted_dir.insert("content_id".to_owned(), Value::Null);
+    deleted_dir.insert("size".to_owned(), Value::Null);
+    deleted_dir.insert("media_type".to_owned(), Value::Null);
+    deleted_dir.insert("mtime_ms".to_owned(), json!(1));
+    deleted_dir.insert("mode".to_owned(), json!("normal"));
+    deleted_dir.insert("revision".to_owned(), json!("r2"));
+    deleted_dir.insert("lifecycle".to_owned(), json!("deleted"));
+    deleted_dir.insert("created_event_id".to_owned(), json!("e1"));
+    deleted_dir.insert("updated_event_id".to_owned(), json!("e2"));
+    deleted_dir.insert("updated_seq".to_owned(), json!("2"));
+    deleted_dir.insert("author_actor".to_owned(), json!("ana"));
+    deleted_dir.insert("author_client".to_owned(), json!("dev1"));
+    source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "files_entries".to_owned(),
+            values: deleted_dir,
+            base_version: None,
+        }])
+        .expect("delete dir_repo in replica");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent lifecycle change must bump drives_revision");
+
+    // Cached neighbour entry must be invalidated immediately (no stale cache hit).
+    let after = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input)
+        .await;
+    assert!(
+        after.is_err(),
+        "cached neighbours must be invalidated after parent lifecycle change: {after:?}"
+    );
+
+    let not_cancelled = AtomicBool::new(false);
+    let stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("fresh stamp");
+    let query = NeighbourDriveQuery {
+        files: vec![NeighbourFileRequest {
+            base: repo_base_str,
+            relative_path: "CaseFile.rs".to_owned(),
+        }],
+        notes: Vec::new(),
+    };
+    let resolved = host
+        .drives
+        .resolve_neighbours(&query, &stamp, &not_cancelled);
+    assert!(!resolved.stale && !resolved.partial);
+    assert_eq!(
+        resolved.files,
+        [None],
+        "file under deleted parent dir must no longer resolve"
+    );
+
+    quit.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), follow_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
+}
+
+/// Story 3.3 · B2/M2 Replica File-Visibility Watcher Proof (`files_entry_sources`):
+/// A replica-only `files_entry_sources` label insertion MUST bump
+/// `companion.notices().drives_revision()` and invalidate cached neighbours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_bumps_drives_revision_on_files_entry_sources_label_insert() {
+    use keeper_ports::companion::{NeighbourFacts, NeighbourNoteToken, WorktreeBase};
+    use keeper_runtime::Runtime;
+    use keeper_testkit::companion::ENVIRONMENT as FAKE_ENV;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let thread_id = "watch-source-label-1";
+    let row = ThreadRecord {
+        id: thread_id.to_owned(),
+        project_id: "p1".to_owned(),
+        title: "Source Label Watch".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let facts = NeighbourFacts {
+        worktree: WorktreeBase::Absent,
+        checkpoint_files: Vec::new(),
+        pulls: Vec::new(),
+        note_tokens: vec![NeighbourNoteToken {
+            token: "keeper://d/work/node/n_note".to_owned(),
+            at_ms: 1_766_400_100_000,
+        }],
+        partial: false,
+    };
+    let server = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Work".to_owned(),
+            workspace_root: None,
+            pinned_at_ms: None,
+            archived: false,
+        }],
+        threads: vec![row.clone()],
+        neighbour_facts: std::collections::BTreeMap::from([(row.id.clone(), facts)]),
+        ..Script::connected()
+    });
+
+    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(server))));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host.module()],
+    )
+    .expect("runtime builds");
+
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    let follow_task = tokio::spawn({
+        let companion = Arc::clone(host.companion());
+        let mut stop = watching.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move { host.watch_drives(watching).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("initial watch_drives pass completed")
+        .expect("watch_synced alive");
+    wait_until_live_indexed(host.companion(), thread_id).await;
+
+    let input = json!({"environmentId": FAKE_ENV, "threadId": thread_id});
+    let first = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect("initial companion.neighbours");
+    assert!(
+        first["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["nodeId"] == "n_note"),
+        "expected n_note before label insertion: {first}"
+    );
+    let cached = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect("warm cache hit");
+    assert_eq!(cached, first);
+
+    let rev_before = host.companion().notices().drives_revision();
+
+    // Insert a `files_entry_sources` label for `e_note` (`notes/design.md`).
+    let source = hq.sources()[0].clone();
+    let mut label_row = serde_json::Map::new();
+    label_row.insert("id".to_owned(), json!("e_note"));
+    label_row.insert("domain".to_owned(), json!("work"));
+    label_row.insert("revision".to_owned(), json!("r2"));
+    label_row.insert("sources".to_owned(), json!("[\"classified\"]"));
+    label_row.insert("author_actor".to_owned(), json!("ana"));
+    label_row.insert("author_client".to_owned(), json!("dev1"));
+    source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "files_entry_sources".to_owned(),
+            values: label_row,
+            base_version: None,
+        }])
+        .expect("insert files_entry_sources label");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("files_entry_sources insert must bump drives_revision");
+
+    let after = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input)
+        .await;
+    assert!(
+        after.is_err(),
+        "cached neighbours must be invalidated after label insertion: {after:?}"
+    );
+
+    let not_cancelled = AtomicBool::new(false);
+    let stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("fresh stamp");
+    let query = NeighbourDriveQuery {
+        files: Vec::new(),
+        notes: vec![NeighbourNoteRequest {
+            domain: "work".to_owned(),
+            target: NeighbourNoteTarget::Node {
+                node_id: "n_note".to_owned(),
+            },
+        }],
+    };
+    let resolved = host
+        .drives
+        .resolve_neighbours(&query, &stamp, &not_cancelled);
+    assert!(!resolved.stale && !resolved.partial);
+    assert_eq!(
+        resolved.notes,
+        [None],
+        "labelled note must no longer resolve"
+    );
+
+    quit.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), follow_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
+}
+
+/// Story 3.3 · B2/M2 Newly-Held Domain Watcher Proof:
+/// Both a newly held domain appearing inside an already-bound `Hq` that
+/// previously held 0 domains AND `CompanionHost::bound` transitioning from
+/// 0 domains to a held domain MUST bump `companion.notices().drives_revision()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_bumps_drives_revision_when_newly_held_domain_appears() {
+    use keeper_hq_client::pairing::PairingCode;
+    use keeper_hq_client::push::{PushTarget, PushedItem};
+    use keeper_hq_client::routes::{
+        Answer, Attested, AuthConfig, Discovery, Enrolled, Enrolment, Issued, Redeemed, Routes,
+    };
+    use keeper_ports::server::ServerUrl;
+
+    struct ToggleRoutes {
+        show_domain: AtomicBool,
+        empty: Arc<crate::test_support::Discovers>,
+        full: Arc<crate::test_support::Discovers>,
+    }
+
+    impl Routes for ToggleRoutes {
+        fn discover<'a>(&'a self, server: &'a ServerUrl, token: &'a str) -> Answer<'a, Discovery> {
+            if self.show_domain.load(Ordering::SeqCst) {
+                self.full.discover(server, token)
+            } else {
+                self.empty.discover(server, token)
+            }
+        }
+        fn redeem<'a>(
+            &'a self,
+            server: &'a ServerUrl,
+            code: &'a PairingCode,
+            host: &'a str,
+            name: &'a str,
+        ) -> Answer<'a, Redeemed> {
+            self.full.redeem(server, code, host, name)
+        }
+        fn start<'a>(&'a self, server: &'a ServerUrl, token: &'a str) -> Answer<'a, Issued> {
+            self.full.start(server, token)
+        }
+        fn revoke<'a>(
+            &'a self,
+            server: &'a ServerUrl,
+            token: &'a str,
+            client_id: &'a str,
+        ) -> Answer<'a, ()> {
+            self.full.revoke(server, token, client_id)
+        }
+        fn set_push_target<'a>(
+            &'a self,
+            server: &'a ServerUrl,
+            token: &'a str,
+            target: Option<&'a PushTarget>,
+        ) -> Answer<'a, ()> {
+            self.full.set_push_target(server, token, target)
+        }
+        fn push_item<'a>(
+            &'a self,
+            server: &'a ServerUrl,
+            token: &'a str,
+            item: &'a PushedItem,
+        ) -> Answer<'a, Vec<u8>> {
+            self.full.push_item(server, token, item)
+        }
+        fn auth_config<'a>(&'a self, server: &'a ServerUrl) -> Answer<'a, AuthConfig> {
+            self.full.auth_config(server)
+        }
+        fn enroll<'a>(
+            &'a self,
+            server: &'a ServerUrl,
+            id_token: &'a str,
+            host: &'a str,
+            name: &'a str,
+            adopt: Option<&'a str>,
+        ) -> Answer<'a, Enrolled> {
+            self.full.enroll(server, id_token, host, name, adopt)
+        }
+        fn attest<'a>(
+            &'a self,
+            server: &'a ServerUrl,
+            token: &'a str,
+            id_token: &'a str,
+        ) -> Answer<'a, Attested> {
+            self.full.attest(server, token, id_token)
+        }
+        fn enrolments<'a>(
+            &'a self,
+            server: &'a ServerUrl,
+            token: &'a str,
+        ) -> Answer<'a, Vec<Enrolment>> {
+            self.full.enrolments(server, token)
+        }
+    }
+
+    // Part A: An already-bound `Hq` starts with 0 held domains; then discovery
+    // introduces `work` on the same `Hq` with no second `bound()` call.
+    let dir = tempfile::tempdir().unwrap();
+    let server_url = ServerUrl::parse(crate::test_support::TEST_SERVER)
+        .expect("url")
+        .expect("server");
+    keeper_core::registry::set_agents_server_url(dir.path(), Some(&server_url)).expect("server");
+
+    let empty = crate::test_support::Discovers::of("work");
+    empty.leave();
+    let full = crate::test_support::Discovers::of("work");
+    let routes = Arc::new(ToggleRoutes {
+        show_domain: AtomicBool::new(false),
+        empty,
+        full,
+    });
+    let device = crate::test_support::Paired {
+        dir: dir.path().to_path_buf(),
+        key: format!("agents-server/{}", server_url.as_str()),
+        item: json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
+            .to_string()
+            .into(),
+    };
+    let hq = Hq::new(
+        Arc::new(device),
+        Arc::new(keeper_replica::SyncularOpener),
+        Arc::clone(&routes) as Arc<dyn Routes>,
+        Arc::new(keeper_hq_client::signin::NoAccount),
+        "keeper on test".to_owned(),
+        || keeper_hq_client::DeviceHosts::same("test"),
+    );
+    hq.start().await.expect("starts with zero domains");
+    assert!(
+        hq.sources().is_empty(),
+        "hq starts with 0 held domains: {:?}",
+        hq.sources().len()
+    );
+
+    let host = Arc::new(CompanionHost::new(None, None));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move { host.watch_drives(watching).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("initial 0-domain watch pass")
+        .expect("watch_synced alive");
+
+    let rev_zero_domains = host.companion().notices().drives_revision();
+
+    // Now reveal `work` in discovery on the SAME `Hq` (zero extra `bound()` calls).
+    routes.show_domain.store(true, Ordering::SeqCst);
+    hq.set_server(crate::test_support::TEST_SERVER)
+        .await
+        .expect("rediscover newly held domain");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !hq.sources().iter().any(|s| s.database == "work") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("work domain opened on hq");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_zero_domains {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("newly held domain must bump drives_revision");
+
+    quit.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
+
+    // Part B: Unbound `CompanionHost` (0 domains) transitions via `bound()` to
+    // holding `work`, bumping `drives_revision()`.
+    let unbound_host = Arc::new(CompanionHost::new(None, None));
+    let (quit_b, watching_b) = tokio::sync::watch::channel(false);
+    let mut synced_b = unbound_host.watch_synced();
+    let watch_b = tokio::spawn({
+        let host = Arc::clone(&unbound_host);
+        async move { host.watch_drives(watching_b).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), synced_b.wait_for(|&n| n >= 1))
+        .await
+        .expect("unbound watch pass")
+        .expect("watch_synced_b alive");
+
+    let rev_unbound = unbound_host.companion().notices().drives_revision();
+    unbound_host.bound(&shell);
+    assert!(
+        unbound_host.companion().notices().drives_revision() > rev_unbound,
+        "bound() with newly held domain must bump drives_revision"
+    );
+
+    quit_b.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_b).await;
+    hq.shutdown().await;
 }

@@ -90,6 +90,7 @@ pub(super) async fn page(
     machines: bool,
 ) -> Result<ThreadsPageVm, Fault> {
     let revision = companion.notices().revision();
+    let drives_revision = companion.notices().drives_revision();
     let slot = companion.index();
     if companion.listing(|listing| listing.as_of_ms()).is_none() {
         return Err(unlisted(slot));
@@ -168,6 +169,7 @@ pub(super) async fn page(
     };
     Ok(ThreadsPageVm {
         revision,
+        drives_revision,
         machines,
         others,
         environment_id: Some(page.environment),

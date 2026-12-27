@@ -607,6 +607,12 @@ pub struct ThreadsPageVm {
     /// The index's revision this page was read at.
     #[ts(type = "number")]
     pub revision: u64,
+    /// Monotonic revision of local drive bindings, held domains, and file
+    /// visibility observed by this daemon. Rises only on drive/domain/file
+    /// visibility changes, never on ordinary conversation churn.
+    #[serde(default)]
+    #[ts(type = "number", optional)]
+    pub drives_revision: u64,
     /// The companion server's environment id: lets keeper tell a saved
     /// conversation of this machine's T3 from another machine's even when this
     /// shelf is empty.

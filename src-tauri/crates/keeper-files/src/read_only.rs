@@ -8,23 +8,20 @@
 //! is skipped and reported via [`ReadOnlyDrives::incomplete`].
 
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
-use std::fs::File;
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use keeper_files_api::rows::Entry as FileEntry;
 use keeper_files_api::rules::is_reserved_drive_key;
 use keeper_files_api::RESERVED_DRIVE;
 use keeper_folder::volume::{self, VolumeStatus};
 use keeper_ports::Source;
-use rusqlite::{params, OpenFlags, TransactionBehavior};
+use rusqlite::{params, TransactionBehavior};
 
 use crate::folder::{DirHandle, Marker};
-use crate::local::store::{db_err, LocalStore, BUSY_TIMEOUT};
+use crate::local::store::{db_err, LocalStore};
 use crate::local::{query_labelled_entries, DOMAIN_WIDE};
 use crate::tree::{
     is_for_logs, path_through_in, query_drives, query_entry, resolve_path_in, Folders,
@@ -63,10 +60,11 @@ pub enum DomainBindings {
 }
 
 static BINDINGS_REVISION: AtomicU64 = AtomicU64::new(0);
+static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// Cheap, non-blocking monotonic revision bumped whenever an in-process
-/// [`LocalStore`] opens a new/changed store or mutates drive bindings or
-/// domain departure state.
+/// [`LocalStore`] opens a new/changed store, mutates drive bindings or domain
+/// departure state, or invalidates the bindings cache.
 #[must_use]
 pub fn bindings_revision() -> u64 {
     BINDINGS_REVISION.load(Ordering::SeqCst)
@@ -76,53 +74,70 @@ fn bump_bindings_revision() {
     BINDINGS_REVISION.fetch_add(1, Ordering::SeqCst);
 }
 
+/// Clear every cached [`LocalStore`] binding snapshot and advance both the
+/// cache epoch and [`bindings_revision`]. Lifecycle callers invoke this on
+/// lock or ownership transitions so no in-flight snapshot publication from an
+/// earlier epoch can repopulate the cache.
+pub fn clear_bindings_cache() {
+    CACHE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    bindings_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+    bump_bindings_revision();
+}
+
+/// Invalidate any cached [`LocalStore`] binding snapshot for `db_path` and
+/// advance [`bindings_revision`]. Subsequent read-only lookups on an existing
+/// store fail closed until an authorized store owner publishes a coherent
+/// snapshot.
+pub fn invalidate_bindings(db_path: &Path) {
+    let key = cache_path_key(db_path);
+    let lock = path_lock(&key);
+    let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    bindings_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&key);
+    bump_bindings_revision();
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileFingerprint {
+struct FileStat {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
-    ino_dev: (u64, u64),
+    unix: (u64, u64, i64, i64, u32),
 }
 
-impl FileFingerprint {
+impl FileStat {
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         #[cfg(unix)]
-        let ino_dev = {
+        let unix = {
             use std::os::unix::fs::MetadataExt as _;
-            (meta.ino(), meta.dev())
+            (
+                meta.ino(),
+                meta.dev(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+                meta.mode(),
+            )
         };
         Self {
             len: meta.len(),
             modified: meta.modified().ok(),
             #[cfg(unix)]
-            ino_dev,
+            unix,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WalFingerprint {
-    file: FileFingerprint,
-    header_len: usize,
-    header: [u8; 32],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DbFingerprint {
-    db: FileFingerprint,
-    /// First up-to-100 bytes of `files.sqlite` (covers SQLite's change counter
-    /// and header as well as SQLCipher's page-1 salt/ciphertext) to catch
-    /// same-size writes within a single filesystem mtime tick.
-    db_header_len: usize,
-    db_header: [u8; 100],
-    /// Non-empty `-wal` sidecar fingerprint (`None` when absent or 0 bytes,
-    /// since a 0-byte WAL carries zero frames).
-    wal: Option<WalFingerprint>,
-}
-
-struct DbProbe {
-    fingerprint: DbFingerprint,
-    wal_exists: bool,
+struct DbStat {
+    db: FileStat,
+    /// Non-empty `-wal` sidecar metadata (`None` when absent or 0 bytes, since
+    /// a 0-byte WAL carries zero frames).
+    wal: Option<FileStat>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +174,8 @@ impl RawFileBindings {
 }
 
 struct CachedFileBindings {
-    fingerprint: DbFingerprint,
+    epoch: u64,
+    stat: DbStat,
     raw: RawFileBindings,
 }
 
@@ -202,128 +218,89 @@ fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Build a percent-encoded SQLite `file:` URI for strictly read-only access
-/// with `readonly_shm=1` so SQLite never opens `-shm` with `O_RDWR|O_CREAT`.
-fn readonly_sqlite_uri(path: &Path) -> String {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    #[cfg(unix)]
-    let bytes = std::os::unix::ffi::OsStrExt::as_bytes(abs.as_os_str()).to_vec();
-    #[cfg(not(unix))]
-    let bytes = format!("/{}", abs.to_string_lossy().replace('\\', "/")).into_bytes();
-    // Empty authority (`file://`) for leading `/` so a path beginning with two
-    // slashes does not have its first segment parsed as an authority.
-    let mut uri = match bytes.first() {
-        Some(b'/') => "file://",
-        _ => "file:",
-    }
-    .to_owned();
-    for byte in bytes {
-        match byte {
-            b'/' | b':' | b'-' | b'_' | b'.' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => {
-                uri.push(char::from(byte));
-            }
-            _ => {
-                let _ = write!(uri, "%{byte:02X}");
-            }
-        }
-    }
-    uri.push_str("?mode=ro&readonly_shm=1");
-    uri
-}
-
-fn read_prefix(file: &mut File, buf: &mut [u8]) -> Result<usize, std::io::Error> {
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(total)
-}
-
-/// Probe `db_path` (pure `O_RDONLY`) and its `-wal` sidecar (`symlink_metadata`)
-/// without creating or writing any file.
+/// Inspect `db_path` and its `-wal` sidecar using `std::fs::symlink_metadata`
+/// alone — opening zero file descriptors so live SQLite POSIX `fcntl` locks
+/// and WAL/SHM sidecars are never disturbed.
 ///
 /// Returns `Ok(None)` ONLY when `db_path` itself does not exist (`NotFound`).
-/// Permission errors, non-regular files, and non-`NotFound` `-wal` errors
-/// return `Err(FilesError::Storage(_))`.
-fn read_db_probe(db_path: &Path) -> Result<Option<DbProbe>, FilesError> {
-    let wal_path = sidecar_path(db_path, "-wal");
-    for _ in 0..2 {
-        let mut db_file = match File::open(db_path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(FilesError::storage("local_db", &err)),
-        };
-        let db_meta = db_file
-            .metadata()
-            .map_err(|err| FilesError::storage("local_db", &err))?;
-        if !db_meta.is_file() {
-            return Err(FilesError::Storage(
-                "local_db is not a regular file".to_owned(),
-            ));
+/// Permission errors, non-regular files, mode-000 files, and non-`NotFound`
+/// `-wal` errors return `Err(FilesError::Storage(_))`.
+fn read_db_stat(db_path: &Path) -> Result<Option<DbStat>, FilesError> {
+    let db_meta = match std::fs::symlink_metadata(db_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(FilesError::storage("local_db", &err)),
+    };
+    if !db_meta.is_file() {
+        return Err(FilesError::Storage(
+            "local_db is not a regular file".to_owned(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (db_meta.mode() & 0o444) == 0 {
+            return Err(FilesError::Storage("local_db is not readable".to_owned()));
         }
-        let mut db_header = [0_u8; 100];
-        let db_header_len = read_prefix(&mut db_file, &mut db_header)
-            .map_err(|err| FilesError::storage("local_db", &err))?;
-        drop(db_file);
+    }
 
-        let (wal_exists, wal) = match std::fs::symlink_metadata(&wal_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, None),
-            Err(err) => return Err(FilesError::storage("local_db_wal", &err)),
-            Ok(wal_meta) => {
-                if !wal_meta.is_file() {
+    let wal_path = sidecar_path(db_path, "-wal");
+    let wal = match std::fs::symlink_metadata(&wal_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(FilesError::storage("local_db_wal", &err)),
+        Ok(wal_meta) => {
+            if !wal_meta.is_file() {
+                return Err(FilesError::Storage(
+                    "local_db_wal is not a regular file".to_owned(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if (wal_meta.mode() & 0o444) == 0 {
                     return Err(FilesError::Storage(
-                        "local_db_wal is not a regular file".to_owned(),
+                        "local_db_wal is not readable".to_owned(),
                     ));
                 }
-                if wal_meta.len() == 0 {
-                    (true, None)
-                } else {
-                    let mut wal_file = match File::open(&wal_path) {
-                        Ok(file) => file,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(err) => return Err(FilesError::storage("local_db_wal", &err)),
-                    };
-                    let open_meta = wal_file
-                        .metadata()
-                        .map_err(|err| FilesError::storage("local_db_wal", &err))?;
-                    if !open_meta.is_file() {
-                        return Err(FilesError::Storage(
-                            "local_db_wal is not a regular file".to_owned(),
-                        ));
-                    }
-                    let mut wal_header = [0_u8; 32];
-                    let wal_header_len = read_prefix(&mut wal_file, &mut wal_header)
-                        .map_err(|err| FilesError::storage("local_db_wal", &err))?;
-                    (
-                        true,
-                        Some(WalFingerprint {
-                            file: FileFingerprint::from_metadata(&open_meta),
-                            header_len: wal_header_len,
-                            header: wal_header,
-                        }),
-                    )
-                }
             }
-        };
+            if wal_meta.len() == 0 {
+                None
+            } else {
+                Some(FileStat::from_metadata(&wal_meta))
+            }
+        }
+    };
 
-        return Ok(Some(DbProbe {
-            fingerprint: DbFingerprint {
-                db: FileFingerprint::from_metadata(&db_meta),
-                db_header_len,
-                db_header,
-                wal,
-            },
-            wal_exists,
-        }));
+    Ok(Some(DbStat {
+        db: FileStat::from_metadata(&db_meta),
+        wal,
+    }))
+}
+
+fn data_version(conn: &rusqlite::Connection) -> Result<i64, FilesError> {
+    conn.pragma_query_value(None, "data_version", |row| row.get(0))
+        .map_err(db_err)
+}
+
+fn capture_coherent_snapshot(
+    key: &Path,
+    conn: &mut rusqlite::Connection,
+) -> Option<(u64, DbStat, RawFileBindings)> {
+    for _ in 0..3 {
+        let epoch_before = CACHE_EPOCH.load(Ordering::SeqCst);
+        let dv_before = data_version(conn).ok()?;
+        let stat_before = read_db_stat(key).ok()??;
+        let raw = read_all_bindings(conn).ok()?;
+        #[cfg(test)]
+        tests::invoke_after_read_hook(key);
+        let stat_after = read_db_stat(key).ok()??;
+        let dv_after = data_version(conn).ok()?;
+        let epoch_after = CACHE_EPOCH.load(Ordering::SeqCst);
+        if epoch_before == epoch_after && dv_before == dv_after && stat_before == stat_after {
+            return Some((epoch_after, stat_after, raw));
+        }
     }
-    Err(FilesError::Storage(
-        "local_db_wal changed concurrently during probe".to_owned(),
-    ))
+    None
 }
 
 fn read_all_bindings(conn: &mut rusqlite::Connection) -> Result<RawFileBindings, FilesError> {
@@ -399,7 +376,8 @@ fn read_all_bindings(conn: &mut rusqlite::Connection) -> Result<RawFileBindings,
 
 /// Refresh the in-memory bindings cache from an open [`LocalStore`] connection
 /// after opening or committing a change. Bumps [`BINDINGS_REVISION`] when
-/// `force_bump` is `true` or the cached bindings changed.
+/// `force_bump` is `true`, the cached bindings changed, or freshness could not
+/// be verified (in which case the cached entry is invalidated).
 pub(crate) fn refresh_bindings_from_conn(
     path: &Path,
     conn: &mut rusqlite::Connection,
@@ -408,21 +386,16 @@ pub(crate) fn refresh_bindings_from_conn(
     let key = cache_path_key(path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let raw = read_all_bindings(conn).ok();
-    let probe = read_db_probe(&key).ok().flatten();
+    let snapshot = capture_coherent_snapshot(&key, conn);
     let mut cache = bindings_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let changed = match (raw, probe) {
-        (Some(raw), Some(probe)) => {
-            let changed = cache.get(&key).is_none_or(|prev| prev.raw != raw);
-            cache.insert(
-                key,
-                CachedFileBindings {
-                    fingerprint: probe.fingerprint,
-                    raw,
-                },
-            );
+    let changed = match snapshot {
+        Some((epoch, stat, raw)) if CACHE_EPOCH.load(Ordering::SeqCst) == epoch => {
+            let changed = cache
+                .get(&key)
+                .is_none_or(|prev| prev.epoch != epoch || prev.raw != raw);
+            cache.insert(key, CachedFileBindings { epoch, stat, raw });
             changed
         }
         _ => {
@@ -436,27 +409,74 @@ pub(crate) fn refresh_bindings_from_conn(
     }
 }
 
-/// Snapshot bindings from `conn` before closing it, drop `conn` (allowing
-/// SQLite to checkpoint and unlink `-wal`/`-shm` when it is the last handle),
-/// and store the post-close [`DbFingerprint`] so subsequent read-only checks
-/// hit the in-memory cache without reopening SQLite or creating sidecars.
+/// Invalidate cached bindings after a [`LocalStore`] write or commit error
+/// where on-disk freshness is uncertain.
+pub(crate) fn invalidate_bindings_on_error(path: &Path) {
+    invalidate_bindings(path);
+}
+
+/// Checkpoint (non-blocking) and snapshot bindings from `conn` before closing
+/// it, drop `conn`, and publish the post-close [`DbStat`] only when on-disk
+/// metadata matches the pre-close snapshot (or an expected clean unlink of an
+/// empty WAL). Otherwise invalidate the cached entry so subsequent reads fail
+/// closed.
 pub(crate) fn sync_bindings_on_close(path: &Path, mut conn: rusqlite::Connection) {
     let key = cache_path_key(path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let raw = read_all_bindings(&mut conn).ok();
+
+    let _ = conn.busy_timeout(Duration::ZERO);
+    let (checkpoint_ok, busy, log) =
+        match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        }) {
+            Ok((busy, log, _checkpointed)) => (true, busy, log),
+            Err(_) => (false, 1, 1),
+        };
+
+    let Some((epoch, stat_mid, raw)) = capture_coherent_snapshot(&key, &mut conn) else {
+        drop(conn);
+        bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        bump_bindings_revision();
+        return;
+    };
+
+    let wal_was_empty = checkpoint_ok
+        && busy == 0
+        && log <= 0
+        && stat_mid.wal.as_ref().is_none_or(|wal| wal.len == 0);
+
     drop(conn);
-    let probe = read_db_probe(&key).ok().flatten();
+
+    #[cfg(test)]
+    tests::invoke_after_close_hook(&key);
+
+    let stat_after = read_db_stat(&key).ok().flatten();
     let mut cache = bindings_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let changed = match (raw, probe) {
-        (Some(raw), Some(probe)) => {
-            let changed = cache.get(&key).is_none_or(|prev| prev.raw != raw);
+    let epoch_ok = CACHE_EPOCH.load(Ordering::SeqCst) == epoch;
+    let changed = match stat_after {
+        Some(after)
+            if epoch_ok
+                && (after == stat_mid
+                    || (wal_was_empty && after.db == stat_mid.db && after.wal.is_none())) =>
+        {
+            let changed = cache
+                .get(&key)
+                .is_none_or(|prev| prev.epoch != epoch || prev.raw != raw);
             cache.insert(
                 key,
                 CachedFileBindings {
-                    fingerprint: probe.fingerprint,
+                    epoch,
+                    stat: after,
                     raw,
                 },
             );
@@ -482,99 +502,40 @@ fn load_domain_bindings(
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
 
-    let Some(probe) = read_db_probe(db_path)? else {
-        let mut cache = bindings_cache()
+    let Some(stat) = read_db_stat(db_path)? else {
+        bindings_cache()
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        cache.remove(&key);
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
         return Ok(None);
     };
 
+    let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
+    let cache = bindings_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = cache
+        .get(&key)
+        .filter(|entry| entry.epoch == epoch && entry.stat == stat)
     {
-        let cache = bindings_cache()
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(entry) = cache
-            .get(&key)
-            .filter(|entry| entry.fingerprint == probe.fingerprint)
-        {
-            return Ok(Some(entry.raw.for_domain(server, domain)));
-        }
+        return Ok(Some(entry.raw.for_domain(server, domain)));
     }
 
-    // Cache miss: refuse to open a WAL (or encrypted) store whose `-wal` or
-    // `-shm` sidecar is absent so SQLite can never create sidecars during a
-    // read-only check. Plain rollback-journal SQLite files touch neither.
-    let is_plain_rollback_journal = probe.fingerprint.db_header_len >= 20
-        && &probe.fingerprint.db_header[..16] == b"SQLite format 3\0"
-        && probe.fingerprint.db_header[18] != 2
-        && probe.fingerprint.db_header[19] != 2;
-
-    if !is_plain_rollback_journal {
-        if !probe.wal_exists {
-            return Err(FilesError::Storage(
-                "local_db: WAL sidecar absent; refusing read-only sidecar creation".to_owned(),
-            ));
-        }
-        let shm_path = sidecar_path(db_path, "-shm");
-        match std::fs::symlink_metadata(&shm_path) {
-            Ok(shm_meta) if shm_meta.is_file() => {}
-            Ok(_) => {
-                return Err(FilesError::Storage(
-                    "local_db_shm is not a regular file".to_owned(),
-                ));
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Err(FilesError::Storage(
-                    "local_db: SHM sidecar absent; refusing read-only sidecar creation".to_owned(),
-                ));
-            }
-            Err(err) => return Err(FilesError::storage("local_db_shm", &err)),
-        }
-    }
-
-    let uri = readonly_sqlite_uri(db_path);
-    let mut conn = rusqlite::Connection::open_with_flags(
-        &uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_URI,
-    )
-    .map_err(db_err)?;
-    conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
-    conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")
-        .map_err(db_err)?;
-
-    let raw = read_all_bindings(&mut conn)?;
-    drop(conn);
-
-    if let Ok(Some(after_probe)) = read_db_probe(db_path) {
-        if after_probe.fingerprint == probe.fingerprint {
-            let mut cache = bindings_cache()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            cache.insert(
-                key,
-                CachedFileBindings {
-                    fingerprint: after_probe.fingerprint,
-                    raw: raw.clone(),
-                },
-            );
-        }
-    }
-
-    Ok(Some(raw.for_domain(server, domain)))
+    Err(FilesError::Storage(
+        "local_db: no verified in-process binding snapshot".to_owned(),
+    ))
 }
 
 /// Inspect `layout.local_db` strictly read-only and verify every non-reserved
-/// bound drive folder for `(server, domain)` without creating stores, WAL/SHM
+/// bound drive folder for `(server, domain)` without opening file descriptors
+/// or SQLite connections on `layout.local_db`, creating stores or WAL/SHM
 /// sidecars, clearing `left`, adopting generations, or writing markers.
 ///
 /// # Errors
 ///
-/// Returns [`FilesError::Storage`] if `layout.local_db` cannot be opened (other
-/// than `NotFound`), is not a regular file, is a closed WAL store outside the
-/// in-memory bindings cache, or fails to query read-only.
+/// Returns [`FilesError::Storage`] if `layout.local_db` (or its `-wal` sidecar)
+/// cannot be stat'ed (other than `NotFound`), is not a regular readable file,
+/// or has no matching verified in-process binding snapshot.
 pub fn verified_drives(
     layout: &Layout,
     server: &str,
@@ -759,19 +720,130 @@ impl ManifestView {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-    use std::sync::atomic::AtomicBool;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
+    use rusqlite::params;
     use tempfile::TempDir;
 
     use super::{
-        bindings_revision, sidecar_path, verified_drives, verified_drives_cancellable,
-        DomainBindings, ReadOnlyDrives,
+        bindings_revision, cache_path_key, clear_bindings_cache, invalidate_bindings, sidecar_path,
+        verified_drives, verified_drives_cancellable, DomainBindings, ReadOnlyDrives,
     };
-    use crate::local::LocalStore;
+    use crate::folder::{marker_name, write_marker, DirHandle, Marker};
+    use crate::local::{LocalStore, PendingRow, Row, Seen};
     use crate::{FilesError, Layout};
+
+    fn test_serial_lock() -> &'static Mutex<()> {
+        static SERIAL: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+        &SERIAL
+    }
+
+    type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+    fn after_read_slots() -> &'static Mutex<HashMap<PathBuf, PathHook>> {
+        static SLOTS: LazyLock<Mutex<HashMap<PathBuf, PathHook>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &SLOTS
+    }
+
+    fn after_close_slots() -> &'static Mutex<HashMap<PathBuf, PathHook>> {
+        static SLOTS: LazyLock<Mutex<HashMap<PathBuf, PathHook>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &SLOTS
+    }
+
+    struct HookGuard {
+        key: PathBuf,
+        slots: &'static Mutex<HashMap<PathBuf, PathHook>>,
+    }
+
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            self.slots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.key);
+        }
+    }
+
+    fn on_after_read(path: &Path, hook: PathHook) -> HookGuard {
+        let key = cache_path_key(path);
+        after_read_slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), hook);
+        HookGuard {
+            key,
+            slots: after_read_slots(),
+        }
+    }
+
+    fn on_after_close(path: &Path, hook: PathHook) -> HookGuard {
+        let key = cache_path_key(path);
+        after_close_slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), hook);
+        HookGuard {
+            key,
+            slots: after_close_slots(),
+        }
+    }
+
+    pub(super) fn invoke_after_read_hook(key: &Path) {
+        let hook = after_read_slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if let Some(hook) = hook {
+            hook(key);
+        }
+    }
+
+    pub(super) fn invoke_after_close_hook(key: &Path) {
+        let hook = after_close_slots()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        if let Some(hook) = hook {
+            hook(key);
+        }
+    }
+
+    fn bind_verified_drive(
+        store: &LocalStore,
+        server: &str,
+        domain: &str,
+        drive: &str,
+        folder: &Path,
+    ) -> String {
+        std::fs::create_dir_all(folder).expect("create drive folder");
+        let name = marker_name(server, domain, drive);
+        write_marker(folder, &name, "gen-1").expect("write marker");
+        let dir = DirHandle::open(folder).expect("open dir handle");
+        let Marker::Here {
+            generation,
+            identity,
+        } = dir.marker(&name)
+        else {
+            panic!("expected written marker");
+        };
+        store
+            .rebind_folder(drive, folder, &generation, &identity)
+            .expect("rebind_folder");
+        generation
+    }
 
     #[test]
     fn absent_local_db_returns_active_empty() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = TempDir::new().expect("tempdir");
         let layout = Layout::under(dir.path());
         assert_eq!(
@@ -783,6 +855,9 @@ mod tests {
 
     #[test]
     fn non_regular_local_db_returns_error() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = TempDir::new().expect("tempdir");
         let layout = Layout::under(dir.path());
         std::fs::create_dir_all(&layout.local_db).expect("dir at local_db");
@@ -798,6 +873,9 @@ mod tests {
     fn permission_denied_local_db_returns_error() {
         use std::os::unix::fs::PermissionsExt as _;
 
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if rustix::process::geteuid().as_raw() == 0 {
             return;
         }
@@ -823,6 +901,9 @@ mod tests {
 
     #[test]
     fn closed_wal_store_outside_cache_refuses_sidecar_creation() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = TempDir::new().expect("tempdir");
         let layout = Layout::under(dir.path());
         {
@@ -844,6 +925,7 @@ mod tests {
         let shm = sidecar_path(&layout.local_db, "-shm");
         assert!(!wal.exists(), "-wal must be absent after clean close");
         assert!(!shm.exists(), "-shm must be absent after clean close");
+        let before_bytes = std::fs::read(&layout.local_db).expect("read db before");
 
         let result = verified_drives(&layout, "https://srv.example", "work");
         assert!(
@@ -852,10 +934,18 @@ mod tests {
         );
         assert!(!wal.exists(), "verified_drives must not create -wal");
         assert!(!shm.exists(), "verified_drives must not create -shm");
+        assert_eq!(
+            std::fs::read(&layout.local_db).expect("read db after"),
+            before_bytes,
+            "local_db bytes must remain unchanged"
+        );
     }
 
     #[test]
     fn local_store_lifecycle_caches_closed_wal_tracks_left_and_respects_cancel() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let dir = TempDir::new().expect("tempdir");
         let layout = Layout::under(dir.path());
         let server = "https://srv.example";
@@ -924,5 +1014,486 @@ mod tests {
             verified_drives(&layout, server, domain).expect("active again"),
             DomainBindings::Active(_)
         ));
+    }
+
+    #[test]
+    fn live_writer_normal_writes_keep_shm_read_marks_and_wal_unchanged() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let layout = Layout::under(dir.path());
+        let server = "https://srv.example";
+        let domain = "work";
+        let folder = dir.path().join("drive-files");
+
+        let store = LocalStore::open(&layout.local_db, server, domain).expect("open");
+        let generation = bind_verified_drive(&store, server, domain, "files", &folder);
+        let rev_after_bind = bindings_revision();
+
+        // Advance the live WAL via ordinary non-binding store writes.
+        store
+            .upsert(&Row {
+                entry_id: "e-live".to_owned(),
+                drive: "files".to_owned(),
+                content_id: "sha256:live".to_owned(),
+                revision: "rev-1".to_owned(),
+                at_ms: 1_000,
+                last_used_ms: None,
+                synced_at_ms: None,
+                local_origin: true,
+                pinned: false,
+                release_at_ms: None,
+                size_bytes: Some(128),
+                fetch_tmp: None,
+                fetch_done: None,
+            })
+            .expect("upsert");
+        store
+            .upsert_pending(&PendingRow {
+                request_id: "req-live".to_owned(),
+                entry_id: Some("e-live".to_owned()),
+                parent_id: None,
+                name: Some("doc.md".to_owned()),
+                base_revision: None,
+                content_id: "sha256:live".to_owned(),
+                uploaded_at_ms: Some(1_000),
+                outcome: None,
+            })
+            .expect("upsert_pending");
+        assert!(
+            store
+                .set_seen(
+                    &Seen {
+                        entry_id: "e-live".to_owned(),
+                        drive: "files".to_owned(),
+                        path: "doc.md".to_owned(),
+                        content_id: "sha256:live".to_owned(),
+                        size: 128,
+                        mtime_ns: 1_000_000,
+                        inode: 42,
+                    },
+                    &generation,
+                )
+                .expect("set_seen"),
+            "set_seen must match bound generation"
+        );
+        store.set_brought("sha256:live").expect("set_brought");
+        assert_eq!(
+            bindings_revision(),
+            rev_after_bind,
+            "non-binding writes keep cache fresh without bumping binding revision"
+        );
+
+        let wal = sidecar_path(&layout.local_db, "-wal");
+        let shm = sidecar_path(&layout.local_db, "-shm");
+        let wal_before = std::fs::read(&wal).expect("read -wal before");
+        let shm_before = std::fs::read(&shm).expect("read -shm before");
+        assert!(!wal_before.is_empty(), "-wal must contain live frames");
+        assert!(
+            shm_before.len() >= 136,
+            "-shm must include the wal-index header and read marks"
+        );
+
+        let DomainBindings::Active(ro) =
+            verified_drives(&layout, server, domain).expect("live verified_drives")
+        else {
+            panic!("expected active domain");
+        };
+        assert!(!ro.incomplete);
+        assert_eq!(ro.drives.len(), 1);
+        assert_eq!(ro.drives[0].drive, "files");
+        assert_eq!(ro.drives[0].generation, generation);
+
+        let wal_after = std::fs::read(&wal).expect("read -wal after");
+        let shm_after = std::fs::read(&shm).expect("read -shm after");
+        assert_eq!(
+            shm_after, shm_before,
+            "verified_drives must leave -shm (including read marks) byte-for-byte identical"
+        );
+        assert_eq!(
+            wal_after, wal_before,
+            "verified_drives must leave -wal byte-for-byte identical"
+        );
+    }
+
+    #[test]
+    fn closing_last_writer_and_unmanaged_stores_create_zero_sidecars_and_fail_closed() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let layout = Layout::under(dir.path());
+        let server = "https://srv.example";
+        let domain = "work";
+        let folder = dir.path().join("drive-files");
+
+        let wal = sidecar_path(&layout.local_db, "-wal");
+        let shm = sidecar_path(&layout.local_db, "-shm");
+
+        let generation = {
+            let store = LocalStore::open(&layout.local_db, server, domain).expect("open");
+            let gen = bind_verified_drive(&store, server, domain, "files", &folder);
+            store.set_brought("sha256:closing").expect("set_brought");
+            assert!(wal.exists() && shm.exists(), "sidecars exist while open");
+            gen
+        };
+        assert!(!wal.exists(), "-wal unlinked on clean LocalStore drop");
+        assert!(!shm.exists(), "-shm unlinked on clean LocalStore drop");
+        let db_bytes_before = std::fs::read(&layout.local_db).expect("read db");
+
+        let DomainBindings::Active(ro) =
+            verified_drives(&layout, server, domain).expect("closed cache hit")
+        else {
+            panic!("expected active domain");
+        };
+        assert!(!ro.incomplete);
+        assert_eq!(ro.drives.len(), 1);
+        assert_eq!(ro.drives[0].drive, "files");
+        assert_eq!(ro.drives[0].generation, generation);
+        assert!(!wal.exists(), "cache hit must not create -wal");
+        assert!(!shm.exists(), "cache hit must not create -shm");
+        assert_eq!(
+            std::fs::read(&layout.local_db).expect("read db after"),
+            db_bytes_before
+        );
+
+        // Explicit invalidation and process-wide clear fail closed with zero sidecars.
+        let rev_before_invalidate = bindings_revision();
+        invalidate_bindings(&layout.local_db);
+        assert!(bindings_revision() > rev_before_invalidate);
+        assert!(matches!(
+            verified_drives(&layout, server, domain),
+            Err(FilesError::Storage(_))
+        ));
+        assert!(!wal.exists() && !shm.exists());
+
+        {
+            let _reopen = LocalStore::open(&layout.local_db, server, domain).expect("reopen");
+        }
+        assert!(matches!(
+            verified_drives(&layout, server, domain),
+            Ok(DomainBindings::Active(_))
+        ));
+        let rev_before_clear = bindings_revision();
+        clear_bindings_cache();
+        assert!(bindings_revision() > rev_before_clear);
+        assert!(matches!(
+            verified_drives(&layout, server, domain),
+            Err(FilesError::Storage(_))
+        ));
+        assert!(!wal.exists() && !shm.exists());
+
+        // External write landing right after `drop(conn)` during `LocalStore::drop`
+        // invalidates the close snapshot so subsequent admission fails closed.
+        let held_writer: Arc<Mutex<Option<rusqlite::Connection>>> = Arc::new(Mutex::new(None));
+        {
+            let store = LocalStore::open(&layout.local_db, server, domain).expect("reopen 2");
+            let held_clone = Arc::clone(&held_writer);
+            let left_key = LocalStore::left_key_for(server, domain);
+            let _hook = on_after_close(
+                &layout.local_db,
+                Arc::new(move |db_path| {
+                    let conn = rusqlite::Connection::open(db_path).expect("after-close open");
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                        params![&left_key, domain],
+                    )
+                    .expect("after-close departure");
+                    *held_clone.lock().unwrap_or_else(PoisonError::into_inner) = Some(conn);
+                }),
+            );
+            drop(store);
+        }
+        assert!(
+            matches!(
+                verified_drives(&layout, server, domain),
+                Err(FilesError::Storage(_))
+            ),
+            "post-close external mutation must invalidate cache and fail closed"
+        );
+        held_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+
+        // An unmanaged rollback-journal database must also fail closed with zero sidecars.
+        let rb_dir = TempDir::new().expect("rb tempdir");
+        let rb_layout = Layout::under(rb_dir.path());
+        {
+            let conn = rusqlite::Connection::open(&rb_layout.local_db).expect("open rollback");
+            conn.execute_batch(
+                "PRAGMA journal_mode=DELETE;
+                 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE drives (
+                     server TEXT NOT NULL,
+                     domain TEXT NOT NULL,
+                     drive TEXT NOT NULL,
+                     folder TEXT,
+                     PRIMARY KEY (server, domain, drive)
+                 );",
+            )
+            .expect("init rollback schema");
+        }
+        let rb_wal = sidecar_path(&rb_layout.local_db, "-wal");
+        let rb_shm = sidecar_path(&rb_layout.local_db, "-shm");
+        let rb_before = std::fs::read(&rb_layout.local_db).expect("read rollback db");
+        assert!(!rb_wal.exists() && !rb_shm.exists());
+        assert!(
+            matches!(
+                verified_drives(&rb_layout, server, domain),
+                Err(FilesError::Storage(_))
+            ),
+            "unmanaged rollback-journal store must fail closed"
+        );
+        assert!(!rb_wal.exists(), "rollback check must not create -wal");
+        assert!(!rb_shm.exists(), "rollback check must not create -shm");
+        assert_eq!(
+            std::fs::read(&rb_layout.local_db).expect("read rollback db after"),
+            rb_before
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_probe_child_helper() {
+        let Some(db_path) = std::env::var_os("KEEPER_TEST_LOCK_PROBE_DB") else {
+            return;
+        };
+        let mode =
+            std::env::var("KEEPER_TEST_LOCK_PROBE_MODE").unwrap_or_else(|_| "wal".to_owned());
+        let conn = rusqlite::Connection::open(Path::new(&db_path)).expect("child open local_db");
+        conn.busy_timeout(std::time::Duration::ZERO)
+            .expect("child busy_timeout(0)");
+
+        let begin_err = conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect_err("child BEGIN IMMEDIATE must observe parent's POSIX lock (SQLITE_BUSY)");
+        assert_eq!(
+            begin_err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy),
+            "expected SQLITE_BUSY on BEGIN IMMEDIATE, got: {begin_err:?}"
+        );
+
+        if mode == "wal" {
+            let mode_err = conn
+                .query_row("PRAGMA journal_mode = DELETE;", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .expect_err(
+                    "child PRAGMA journal_mode=DELETE must observe parent's main-db POSIX SHARED_LOCK",
+                );
+            assert_eq!(
+                mode_err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy),
+                "expected SQLITE_BUSY on PRAGMA journal_mode=DELETE, got: {mode_err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn second_process_observes_posix_fcntl_locks() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let run_child_probe = |db_path: &Path, mode: &str| {
+            let exe = std::env::current_exe().expect("current_exe");
+            let output = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "read_only::tests::lock_probe_child_helper",
+                    "--nocapture",
+                ])
+                .env("KEEPER_TEST_LOCK_PROBE_DB", db_path)
+                .env("KEEPER_TEST_LOCK_PROBE_MODE", mode)
+                .output()
+                .expect("spawn lock probe child");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "lock probe child ({mode}) failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status.code(),
+            );
+        };
+
+        let server = "https://srv.example";
+        let domain = "work";
+
+        // 1. WAL store with live `LocalStore` + active `BEGIN IMMEDIATE` write lock.
+        let dir = TempDir::new().expect("tempdir");
+        let layout = Layout::under(dir.path());
+        let folder = dir.path().join("drive-files");
+        let store_a = LocalStore::open(&layout.local_db, server, domain).expect("open store_a");
+        bind_verified_drive(&store_a, server, domain, "files", &folder);
+
+        let writer = rusqlite::Connection::open(&layout.local_db).expect("open writer");
+        writer
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("parent BEGIN IMMEDIATE");
+
+        assert!(matches!(
+            verified_drives(&layout, server, domain),
+            Ok(DomainBindings::Active(ro)) if ro.drives.len() == 1
+        ));
+        {
+            let _store_b =
+                LocalStore::open(&layout.local_db, server, domain).expect("open store_b");
+        }
+        assert!(matches!(
+            verified_drives(&layout, server, domain),
+            Ok(DomainBindings::Active(ro)) if ro.drives.len() == 1
+        ));
+
+        run_child_probe(&layout.local_db, "wal");
+
+        let wal = sidecar_path(&layout.local_db, "-wal");
+        let shm = sidecar_path(&layout.local_db, "-shm");
+        assert!(
+            wal.exists() && shm.exists(),
+            "child exit must not unlink parent's live WAL/SHM sidecars"
+        );
+        writer.execute_batch("ROLLBACK;").expect("rollback wal");
+        drop(writer);
+        drop(store_a);
+
+        // 2. Rollback-journal store holding a direct POSIX `RESERVED_LOCK` on `files.sqlite`.
+        let rb_dir = TempDir::new().expect("rb tempdir");
+        let rb_layout = Layout::under(rb_dir.path());
+        let rb_conn = rusqlite::Connection::open(&rb_layout.local_db).expect("open rollback");
+        rb_conn
+            .execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (n INTEGER);")
+            .expect("init rollback");
+        rb_conn
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1);")
+            .expect("rollback BEGIN IMMEDIATE");
+
+        assert!(matches!(
+            verified_drives(&rb_layout, server, domain),
+            Err(FilesError::Storage(_))
+        ));
+
+        run_child_probe(&rb_layout.local_db, "rollback");
+
+        rb_conn
+            .execute_batch("ROLLBACK;")
+            .expect("rollback rollback-db");
+    }
+
+    #[test]
+    fn departure_during_cache_publication_never_serves_stale_active() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let server = "https://srv.example";
+        let domain = "work";
+
+        // 1. One-shot departure between `read_all_bindings` and `stat_after`:
+        //    retry must observe `Left` and never publish stale pre-departure `Active`.
+        {
+            let dir = TempDir::new().expect("tempdir");
+            let layout = Layout::under(dir.path());
+            let folder = dir.path().join("drive-files");
+            let store = LocalStore::open(&layout.local_db, server, domain).expect("open");
+            bind_verified_drive(&store, server, domain, "files", &folder);
+            assert!(matches!(
+                verified_drives(&layout, server, domain),
+                Ok(DomainBindings::Active(ro)) if ro.drives.len() == 1
+            ));
+
+            let fire_once = AtomicBool::new(true);
+            let fired = Arc::new(AtomicUsize::new(0));
+            let fired_clone = Arc::clone(&fired);
+            let left_key = LocalStore::left_key_for(server, domain);
+            let hook = on_after_read(
+                &layout.local_db,
+                Arc::new(move |db_path| {
+                    if fire_once.swap(false, Ordering::AcqRel) {
+                        let conn =
+                            rusqlite::Connection::open(db_path).expect("concurrent departure conn");
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                            params![&left_key, domain],
+                        )
+                        .expect("commit concurrent departure");
+                        fired_clone.fetch_add(1, Ordering::SeqCst);
+                    }
+                }),
+            );
+
+            store
+                .set_cursor("files", Some("cursor-1"))
+                .expect("set_cursor");
+            drop(hook);
+
+            assert_eq!(fired.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                verified_drives(&layout, server, domain).expect("retry published Left"),
+                DomainBindings::Left
+            );
+            drop(store);
+            assert_eq!(
+                verified_drives(&layout, server, domain).expect("closed Left"),
+                DomainBindings::Left
+            );
+        }
+
+        // 2. Persistent contention across all publication retries:
+        //    publication must invalidate the cache so `verified_drives` fails closed.
+        {
+            let dir = TempDir::new().expect("tempdir");
+            let layout = Layout::under(dir.path());
+            let folder = dir.path().join("drive-files");
+            let store = LocalStore::open(&layout.local_db, server, domain).expect("open");
+            bind_verified_drive(&store, server, domain, "files", &folder);
+            assert!(matches!(
+                verified_drives(&layout, server, domain),
+                Ok(DomainBindings::Active(ro)) if ro.drives.len() == 1
+            ));
+
+            let rev_before = bindings_revision();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let attempts_clone = Arc::clone(&attempts);
+            let left_key = LocalStore::left_key_for(server, domain);
+            let hook = on_after_read(
+                &layout.local_db,
+                Arc::new(move |db_path| {
+                    let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                    let conn = rusqlite::Connection::open(db_path).expect("contention conn");
+                    if n == 0 {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                            params![&left_key, domain],
+                        )
+                        .expect("commit departure");
+                    } else {
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                            params![format!("contention:{n}"), "1"],
+                        )
+                        .expect("commit contention write");
+                    }
+                }),
+            );
+
+            store
+                .set_cursor("files", Some("cursor-2"))
+                .expect("set_cursor");
+            drop(hook);
+
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert!(
+                bindings_revision() > rev_before,
+                "cache invalidation on unstable publication must bump binding revision"
+            );
+            assert!(
+                matches!(
+                    verified_drives(&layout, server, domain),
+                    Err(FilesError::Storage(_))
+                ),
+                "persistent contention must invalidate cache and fail closed"
+            );
+        }
     }
 }

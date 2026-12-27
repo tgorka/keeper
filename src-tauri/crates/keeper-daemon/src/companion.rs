@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use keeper_companion::module::CompanionModule;
@@ -32,7 +32,7 @@ use keeper_ports::companion::{
     NeighbourNoteTarget, Redacted, Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode,
     SecretError, Secrets, SessionFile, StoreError, Switch, Written,
 };
-use keeper_ports::{ReplicaError, Source};
+use keeper_ports::{Replica, ReplicaError, Source};
 use keeper_runtime_api::Module;
 use rusqlite::{params, OptionalExtension as _, Row};
 use serde_json::{json, Map, Value};
@@ -59,6 +59,10 @@ pub fn this_install() -> Option<Arc<dyn CompanionServer>> {
 pub(crate) struct CompanionHost {
     companion: Arc<Companion>,
     drives: Arc<HqDrives>,
+    has_server: bool,
+    bound_notify: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    watch_synced: tokio::sync::watch::Sender<u64>,
 }
 
 impl CompanionHost {
@@ -66,6 +70,7 @@ impl CompanionHost {
     /// process with no store of its own (keeper's window attached to
     /// `keeperd`) has the switch off for good.
     pub(crate) fn new(state: Option<StateSlot>, server: Option<Arc<dyn CompanionServer>>) -> Self {
+        let has_server = server.is_some();
         let drives = Arc::new(HqDrives::default());
         let companion = Companion::new(Lent {
             server,
@@ -75,7 +80,14 @@ impl CompanionHost {
             history: Arc::new(StateHistory(state)),
             drives: Arc::clone(&drives) as Arc<dyn Drives>,
         });
-        Self { companion, drives }
+        Self {
+            companion,
+            drives,
+            has_server,
+            bound_notify: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_synced: tokio::sync::watch::Sender::new(0),
+        }
     }
 
     /// The module for one composition.
@@ -87,19 +99,134 @@ impl CompanionHost {
     /// drives again, and cached/in-flight neighbour work is invalidated.
     pub(crate) fn bound(&self, shell: &Arc<dyn Shell>) {
         self.drives.set_shell(Arc::clone(shell));
+        let _ = self.drives.sync_keyed_generation();
+        self.bound_notify.send_modify(|n| *n = n.wrapping_add(1));
         self.drives_changed();
     }
 
-    /// Local drive bindings or held folders changed: invalidate companion
-    /// neighbour work, tell history, and raise the companion notice revision.
+    /// Local drive bindings, held domains, or file visibility changed:
+    /// invalidate companion neighbour work, tell history, and raise the
+    /// companion drives revision.
     pub(crate) fn drives_changed(&self) {
         self.companion.neighbours_rebound();
         self.companion.notices().say(Notice::DrivesChanged);
-        let _ = self.companion.notices().moved();
+        let _ = self.companion.notices().drives_moved();
     }
 
     pub(crate) fn companion(&self) -> &Arc<Companion> {
         &self.companion
+    }
+
+    pub(crate) fn has_server(&self) -> bool {
+        self.has_server
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watch_synced(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_synced.subscribe()
+    }
+
+    /// Watch the bound `Hq` for held-domain additions/removals and replica-only
+    /// file/graph visibility changes (parent lifecycle, move/rename, source
+    /// labels, `files_head`, `kg_file_refs`, `kg_nodes`) so viewing windows
+    /// receive a distinct `drives_revision` bump even when `held_drives` and
+    /// `kg_nodes` did not change.
+    pub(crate) async fn watch_drives(&self, mut quit: tokio::sync::watch::Receiver<bool>) {
+        let mut bound_rx = self.bound_notify.subscribe();
+        let mut last_fp: Option<[u8; 32]> = None;
+
+        loop {
+            if *quit.borrow() {
+                return;
+            }
+            bound_rx.mark_unchanged();
+            let Some((_, hq)) = self.drives.bound() else {
+                if last_fp.is_some_and(|prev| prev != UNBOUND_VISIBILITY_FP) {
+                    self.drives_changed();
+                }
+                last_fp = Some(UNBOUND_VISIBILITY_FP);
+                #[cfg(test)]
+                self.watch_synced.send_modify(|n| *n = n.wrapping_add(1));
+                let has_shell = self.drives.has_shell();
+                tokio::select! {
+                    biased;
+                    _ = quit.wait_for(|done| *done) => return,
+                    changed = bound_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = tokio::time::sleep(LOOK_AGAIN), if has_shell => {}
+                }
+                continue;
+            };
+
+            let mut hq_domains = hq.domains();
+            let mut hq_changes = hq.changes();
+            let mut hq_status = hq.status();
+            let mut source_cache: HashMap<SourceVisibilityKey, CachedSourceSig> = HashMap::new();
+
+            loop {
+                if *quit.borrow() {
+                    return;
+                }
+                hq_domains.mark_unchanged();
+                hq_changes.mark_unchanged();
+                hq_status.mark_unchanged();
+
+                let hq_for_fp = Arc::clone(&hq);
+                let drives_for_fp = Arc::clone(&self.drives);
+                let Ok((next_fp, returned_cache)) = tokio::task::spawn_blocking(move || {
+                    let fp = compute_visibility_fingerprint(
+                        &drives_for_fp,
+                        &hq_for_fp,
+                        &mut source_cache,
+                    );
+                    (fp, source_cache)
+                })
+                .await
+                else {
+                    return;
+                };
+                source_cache = returned_cache;
+
+                if *quit.borrow() {
+                    return;
+                }
+                if last_fp.is_some_and(|prev| prev != next_fp) {
+                    self.drives_changed();
+                }
+                last_fp = Some(next_fp);
+                #[cfg(test)]
+                self.watch_synced.send_modify(|n| *n = n.wrapping_add(1));
+
+                tokio::select! {
+                    biased;
+                    _ = quit.wait_for(|done| *done) => return,
+                    changed = bound_rx.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        break;
+                    }
+                    changed = hq_domains.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = hq_changes.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    changed = hq_status.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -442,12 +569,24 @@ type AfterMarkerHook = Arc<dyn Fn() + Send + Sync>;
 
 /// The drives of the `Hq` the core is bound to; none before the first
 /// binding.
-#[derive(Default)]
 struct HqDrives {
     shell: RwLock<Option<Arc<dyn Shell>>>,
     binding_gen: AtomicU64,
+    last_keyed_gen: AtomicU64,
     #[cfg(test)]
     after_marker_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
+}
+
+impl Default for HqDrives {
+    fn default() -> Self {
+        Self {
+            shell: RwLock::new(None),
+            binding_gen: AtomicU64::new(0),
+            last_keyed_gen: AtomicU64::new(keeper_keyed::generation()),
+            #[cfg(test)]
+            after_marker_hook: std::sync::Mutex::new(None),
+        }
+    }
 }
 
 impl HqDrives {
@@ -455,6 +594,21 @@ impl HqDrives {
         let mut guard = self.shell.write().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(shell);
         self.binding_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn sync_keyed_generation(&self) -> u64 {
+        let now = keeper_keyed::generation();
+        if self.last_keyed_gen.swap(now, Ordering::SeqCst) != now {
+            keeper_files::read_only::clear_bindings_cache();
+        }
+        now
+    }
+
+    fn has_shell(&self) -> bool {
+        self.shell
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
     }
 
     #[cfg(test)]
@@ -497,6 +651,7 @@ impl HqDrives {
             return Some(SnapshotOutcome::Unbound);
         };
 
+        let keyed_gen_before = self.sync_keyed_generation();
         let files_rev_before = keeper_files::read_only::bindings_revision();
         let mut hasher = Sha256::new();
         let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
@@ -506,6 +661,8 @@ impl HqDrives {
         };
         hasher.update(b"G");
         hasher.update(gen_before.to_le_bytes());
+        hasher.update(b"K");
+        hasher.update(keyed_gen_before.to_le_bytes());
         hasher.update(b"P");
         hasher.update(
             u64::try_from(Arc::as_ptr(&hq_before) as usize)
@@ -526,6 +683,10 @@ impl HqDrives {
         let mut domains = Vec::with_capacity(sources.len());
         let mut captured_states = Vec::with_capacity(sources.len());
         for source in sources {
+            if keeper_keyed::generation() != keyed_gen_before {
+                let _ = self.sync_keyed_generation();
+                return None;
+            }
             if cancelled.load(Ordering::Acquire)
                 || self.binding_gen.load(Ordering::SeqCst) != gen_before
                 || keeper_files::read_only::bindings_revision() != files_rev_before
@@ -545,43 +706,52 @@ impl HqDrives {
                     .to_le_bytes(),
             );
             let drives_state = match hq_before.files_state(&source.database) {
-                Some((files_server, state_dir)) => match verified_drives_cancellable(
-                    &Layout::under(&state_dir),
-                    &files_server,
-                    &source.database,
-                    cancelled,
-                ) {
-                    Ok(Some(DomainBindings::Left)) => {
-                        hasher.update(b"L");
-                        DomainDrivesState::Left
-                    }
-                    Ok(Some(DomainBindings::Active(mut ro))) => {
-                        ro.drives.sort_by(|a, b| {
-                            (&a.drive, &a.folder, &a.generation).cmp(&(
-                                &b.drive,
-                                &b.folder,
-                                &b.generation,
-                            ))
-                        });
-                        hasher.update(b"R");
-                        hasher.update([u8::from(ro.incomplete)]);
-                        for drive in &ro.drives {
-                            feed(&mut hasher, b"V", drive.drive.as_bytes());
-                            feed(
-                                &mut hasher,
-                                b"F",
-                                drive.folder.as_os_str().as_encoded_bytes(),
-                            );
-                            feed(&mut hasher, b"N", drive.generation.as_bytes());
-                        }
-                        DomainDrivesState::Ready(ro)
-                    }
-                    Ok(None) => return None,
-                    Err(_) => {
+                Some((files_server, state_dir)) => {
+                    let layout = Layout::under(&state_dir);
+                    if keeper_keyed::is_dir_shut(&state_dir) {
+                        keeper_files::read_only::invalidate_bindings(&layout.local_db);
                         hasher.update(b"E");
                         DomainDrivesState::ReadError
+                    } else {
+                        match verified_drives_cancellable(
+                            &layout,
+                            &files_server,
+                            &source.database,
+                            cancelled,
+                        ) {
+                            Ok(Some(DomainBindings::Left)) => {
+                                hasher.update(b"L");
+                                DomainDrivesState::Left
+                            }
+                            Ok(Some(DomainBindings::Active(mut ro))) => {
+                                ro.drives.sort_by(|a, b| {
+                                    (&a.drive, &a.folder, &a.generation).cmp(&(
+                                        &b.drive,
+                                        &b.folder,
+                                        &b.generation,
+                                    ))
+                                });
+                                hasher.update(b"R");
+                                hasher.update([u8::from(ro.incomplete)]);
+                                for drive in &ro.drives {
+                                    feed(&mut hasher, b"V", drive.drive.as_bytes());
+                                    feed(
+                                        &mut hasher,
+                                        b"F",
+                                        drive.folder.as_os_str().as_encoded_bytes(),
+                                    );
+                                    feed(&mut hasher, b"N", drive.generation.as_bytes());
+                                }
+                                DomainDrivesState::Ready(ro)
+                            }
+                            Ok(None) => return None,
+                            Err(_) => {
+                                hasher.update(b"E");
+                                DomainDrivesState::ReadError
+                            }
+                        }
                     }
-                },
+                }
                 None => {
                     hasher.update(b"M");
                     DomainDrivesState::MissingState
@@ -603,10 +773,15 @@ impl HqDrives {
             hook();
         }
 
-        // Post-check after all slow marker/volume I/O: cancellation, binding
-        // generation, Hq pointer identity, local bindings revision, server,
-        // domain list, and every captured replica revision must still match.
+        // Post-check after all slow marker/volume I/O: cancellation, keyed lock
+        // generation, binding generation, Hq pointer identity, local bindings
+        // revision, server, domain list, shut state, and every captured replica
+        // revision must still match.
         if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        if keeper_keyed::generation() != keyed_gen_before {
+            let _ = self.sync_keyed_generation();
             return None;
         }
         let (gen_after, Some((_shell_after, hq_after))) = self.shell_state() else {
@@ -641,6 +816,13 @@ impl HqDrives {
                 || source_after.actor != source_before.actor
                 || source_after.client != source_before.client
             {
+                return None;
+            }
+            if let Some((_, state_dir)) = hq_after
+                .files_state(&source_after.database)
+                .filter(|(_, state_dir)| keeper_keyed::is_dir_shut(state_dir))
+            {
+                keeper_files::read_only::invalidate_bindings(&Layout::under(&state_dir).local_db);
                 return None;
             }
             let state_after = source_after.replica.state();
@@ -860,12 +1042,274 @@ impl Drives for HqDrives {
         }
     }
 
-    /// Cheap, non-blocking monotonic revision of this device's drive bindings.
+    /// Cheap, non-blocking monotonic revision of this device's drive bindings
+    /// and keyed lock generation.
     fn binding_revision(&self) -> u64 {
         self.binding_gen
             .load(Ordering::SeqCst)
             .wrapping_add(keeper_files::read_only::bindings_revision())
+            .wrapping_add(keeper_keyed::generation())
     }
+}
+
+/// Sentinel visibility fingerprint when no `Hq` is bound.
+const UNBOUND_VISIBILITY_FP: [u8; 32] = [0_u8; 32];
+
+type SourceVisibilityKey = (String, String, String);
+
+struct CachedSourceSig {
+    replica: Weak<dyn Replica>,
+    rows: u64,
+    digest: [u8; 32],
+}
+
+enum VisibilityQueryResult {
+    Rows(Vec<Map<String, Value>>),
+    MissingTable,
+    Error,
+}
+
+fn sql_text_sig(col: &str, weights: [u32; 6]) -> String {
+    let expr = format!("CAST(COALESCE({col}, '') AS TEXT)");
+    format!(
+        "(length({expr}) * {} \
+         + coalesce(unicode(substr({expr}, 1, 1)), 0) * {} \
+         + coalesce(unicode(substr({expr}, 2, 1)), 0) * {} \
+         + coalesce(unicode(substr({expr}, (length({expr}) + 1) / 2, 1)), 0) * {} \
+         + coalesce(unicode(substr({expr}, -2, 1)), 0) * {} \
+         + coalesce(unicode(substr({expr}, -1, 1)), 0) * {})",
+        weights[0], weights[1], weights[2], weights[3], weights[4], weights[5]
+    )
+}
+
+const VIS_SQL_FILES_HEAD: &str = "SELECT id, domain, CAST(COALESCE(drives, '') AS TEXT) AS drives \
+     FROM files_head WHERE domain = ?1 ORDER BY id";
+
+static VIS_SQL_FILES_ENTRIES: LazyLock<String> = LazyLock::new(|| {
+    let h1 = format!(
+        "({} + {} + {} + {} + {} \
+          + CASE lifecycle WHEN 'live' THEN 1 WHEN 'deleted' THEN 2 ELSE 3 END * 131 \
+          + CASE kind WHEN 'dir' THEN 1 WHEN 'file' THEN 2 ELSE 3 END * 137) % 1000000007",
+        sql_text_sig("id", [3, 5, 7, 11, 13, 17]),
+        sql_text_sig("parent_id", [19, 23, 29, 31, 37, 41]),
+        sql_text_sig("drive_key", [43, 47, 53, 59, 61, 67]),
+        sql_text_sig("name", [71, 73, 79, 83, 89, 97]),
+        sql_text_sig("name_fold", [101, 103, 107, 109, 113, 127]),
+    );
+    let h2 = format!(
+        "({} + {} + {} + {} + {} \
+          + CASE lifecycle WHEN 'live' THEN 1 WHEN 'deleted' THEN 2 ELSE 3 END * 139 \
+          + CASE kind WHEN 'dir' THEN 1 WHEN 'file' THEN 2 ELSE 3 END * 149) % 1000000009",
+        sql_text_sig("id", [5, 7, 11, 13, 17, 19]),
+        sql_text_sig("parent_id", [23, 29, 31, 37, 41, 43]),
+        sql_text_sig("drive_key", [47, 53, 59, 61, 67, 71]),
+        sql_text_sig("name", [73, 79, 83, 89, 97, 101]),
+        sql_text_sig("name_fold", [103, 107, 109, 113, 127, 131]),
+    );
+    format!(
+        "SELECT COUNT(*) AS n, \
+                SUM(CASE WHEN lifecycle = 'live' THEN 1 ELSE 0 END) AS live_n, \
+                SUM(CASE WHEN kind = 'dir' THEN 1 ELSE 0 END) AS dir_n, \
+                SUM(CASE WHEN kind = 'dir' AND lifecycle = 'live' THEN 1 ELSE 0 END) AS live_dir_n, \
+                SUM({h1}) AS h1, \
+                SUM({h2}) AS h2 \
+         FROM files_entries WHERE domain = ?1"
+    )
+});
+
+static VIS_SQL_FILES_SOURCES: LazyLock<String> = LazyLock::new(|| {
+    let h1 = format!(
+        "({} + {}) % 1000000007",
+        sql_text_sig("id", [3, 5, 7, 11, 13, 17]),
+        sql_text_sig("sources", [19, 23, 29, 31, 37, 41]),
+    );
+    let h2 = format!(
+        "({} + {}) % 1000000009",
+        sql_text_sig("id", [5, 7, 11, 13, 17, 19]),
+        sql_text_sig("sources", [23, 29, 31, 37, 41, 43]),
+    );
+    format!(
+        "SELECT COUNT(*) AS n, \
+                SUM(CASE WHEN TRIM(CAST(COALESCE(sources, '') AS TEXT)) NOT IN ('', '[]', 'null') \
+                         THEN 1 ELSE 0 END) AS labelled_n, \
+                SUM({h1}) AS h1, \
+                SUM({h2}) AS h2 \
+         FROM files_entry_sources WHERE domain = ?1"
+    )
+});
+
+static VIS_SQL_KG_FILE_REFS: LazyLock<String> = LazyLock::new(|| {
+    let h1 = format!(
+        "({} + {} + CASE node_kind WHEN 'Resource' THEN 1 WHEN 'Collection' THEN 2 ELSE 3 END * 43) % 1000000007",
+        sql_text_sig("entry_id", [3, 5, 7, 11, 13, 17]),
+        sql_text_sig("node_id", [19, 23, 29, 31, 37, 41]),
+    );
+    let h2 = format!(
+        "({} + {} + CASE node_kind WHEN 'Resource' THEN 1 WHEN 'Collection' THEN 2 ELSE 3 END * 47) % 1000000009",
+        sql_text_sig("entry_id", [5, 7, 11, 13, 17, 19]),
+        sql_text_sig("node_id", [23, 29, 31, 37, 41, 43]),
+    );
+    format!(
+        "SELECT COUNT(*) AS n, \
+                SUM(CASE WHEN node_kind = 'Resource' THEN 1 ELSE 0 END) AS res_n, \
+                SUM({h1}) AS h1, \
+                SUM({h2}) AS h2 \
+         FROM kg_file_refs WHERE graph = ?1"
+    )
+});
+
+static VIS_SQL_KG_NODES: LazyLock<String> = LazyLock::new(|| {
+    let h1 = format!(
+        "({} + {} + {} + {} + CASE lifecycle WHEN 'active' THEN 1 ELSE 2 END * 101) % 1000000007",
+        sql_text_sig("id", [3, 5, 7, 11, 13, 17]),
+        sql_text_sig("title", [19, 23, 29, 31, 37, 41]),
+        sql_text_sig("properties", [43, 47, 53, 59, 61, 67]),
+        sql_text_sig("merged_into_id", [71, 73, 79, 83, 89, 97]),
+    );
+    let h2 = format!(
+        "({} + {} + {} + {} + CASE lifecycle WHEN 'active' THEN 1 ELSE 2 END * 103) % 1000000009",
+        sql_text_sig("id", [5, 7, 11, 13, 17, 19]),
+        sql_text_sig("title", [23, 29, 31, 37, 41, 43]),
+        sql_text_sig("properties", [47, 53, 59, 61, 67, 71]),
+        sql_text_sig("merged_into_id", [73, 79, 83, 89, 97, 101]),
+    );
+    format!(
+        "SELECT COUNT(*) AS n, \
+                SUM(CASE WHEN lifecycle = 'active' AND (merged_into_id IS NULL OR merged_into_id = '') \
+                         THEN 1 ELSE 0 END) AS active_n, \
+                SUM({h1}) AS h1, \
+                SUM({h2}) AS h2 \
+         FROM kg_nodes WHERE graph = ?1 AND kind = 'Resource'"
+    )
+});
+
+fn query_visibility(source: &Source, sql: &str) -> VisibilityQueryResult {
+    match source.replica.query(sql, &[json!(&source.database)]) {
+        Ok(rows) => VisibilityQueryResult::Rows(rows),
+        Err(error) if absent_graph_table(&error) => VisibilityQueryResult::MissingTable,
+        Err(_) => VisibilityQueryResult::Error,
+    }
+}
+
+fn feed_visibility_rows(hasher: &mut Sha256, tag: &[u8], result: VisibilityQueryResult) {
+    hasher.update(tag);
+    match result {
+        VisibilityQueryResult::MissingTable => hasher.update(b"A"),
+        VisibilityQueryResult::Error => hasher.update(b"E"),
+        VisibilityQueryResult::Rows(rows) => {
+            hasher.update(b"R");
+            hasher.update(u64::try_from(rows.len()).unwrap_or(u64::MAX).to_le_bytes());
+            for row in rows {
+                let encoded = Value::Object(row).to_string();
+                hasher.update(
+                    u64::try_from(encoded.len())
+                        .unwrap_or(u64::MAX)
+                        .to_le_bytes(),
+                );
+                hasher.update(encoded.as_bytes());
+            }
+        }
+    }
+}
+
+fn compute_source_visibility_hash(source: &Source) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    feed_visibility_rows(
+        &mut hasher,
+        b"H",
+        query_visibility(source, VIS_SQL_FILES_HEAD),
+    );
+    feed_visibility_rows(
+        &mut hasher,
+        b"E",
+        query_visibility(source, &VIS_SQL_FILES_ENTRIES),
+    );
+    feed_visibility_rows(
+        &mut hasher,
+        b"S",
+        query_visibility(source, &VIS_SQL_FILES_SOURCES),
+    );
+    feed_visibility_rows(
+        &mut hasher,
+        b"R",
+        query_visibility(source, &VIS_SQL_KG_FILE_REFS),
+    );
+    feed_visibility_rows(
+        &mut hasher,
+        b"N",
+        query_visibility(source, &VIS_SQL_KG_NODES),
+    );
+    hasher.finalize().into()
+}
+
+fn compute_visibility_fingerprint(
+    drives: &HqDrives,
+    hq: &Hq,
+    source_cache: &mut HashMap<SourceVisibilityKey, CachedSourceSig>,
+) -> [u8; 32] {
+    let keyed_gen = drives.sync_keyed_generation();
+    let bindings_rev = keeper_files::read_only::bindings_revision();
+    let server = hq.status().borrow().server.clone().unwrap_or_default();
+
+    let mut hasher = Sha256::new();
+    let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
+        hasher.update(tag);
+        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hasher.update(bytes);
+    };
+    hasher.update(b"B");
+    hasher.update(b"K");
+    hasher.update(keyed_gen.to_le_bytes());
+    hasher.update(b"F");
+    hasher.update(bindings_rev.to_le_bytes());
+    feed(&mut hasher, b"S", server.as_bytes());
+
+    let mut sources = hq.sources();
+    sources.sort_by(|a, b| {
+        (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+    });
+    let mut seen_keys = HashSet::with_capacity(sources.len());
+    for source in sources {
+        let key = (
+            source.database.clone(),
+            source.actor.clone(),
+            source.client.clone(),
+        );
+        seen_keys.insert(key.clone());
+        let rows = source.replica.state().rows;
+        let cached = source_cache
+            .get(&key)
+            .filter(|entry| {
+                entry.rows == rows
+                    && entry
+                        .replica
+                        .upgrade()
+                        .is_some_and(|prev| Arc::ptr_eq(&prev, &source.replica))
+            })
+            .map(|entry| entry.digest);
+        let digest = match cached {
+            Some(digest) => digest,
+            None => {
+                let digest = compute_source_visibility_hash(&source);
+                source_cache.insert(
+                    key,
+                    CachedSourceSig {
+                        replica: Arc::downgrade(&source.replica),
+                        rows,
+                        digest,
+                    },
+                );
+                digest
+            }
+        };
+        feed(&mut hasher, b"D", source.database.as_bytes());
+        feed(&mut hasher, b"A", source.actor.as_bytes());
+        feed(&mut hasher, b"C", source.client.as_bytes());
+        hasher.update(b"H");
+        hasher.update(digest);
+    }
+    source_cache.retain(|k, _| seen_keys.contains(k));
+    hasher.finalize().into()
 }
 
 enum DomainDrivesState {
@@ -1598,16 +2042,17 @@ impl crate::Core {
     /// (E02-REQ-03): history treats drives that are still opening as starting
     /// (`HqDrives::opening`) and re-sweeps once `CompanionHost::bound` signals
     /// `Notice::DrivesChanged`.
-    pub async fn follow_companion(self: Arc<Self>, mut quit: tokio::sync::watch::Receiver<bool>) {
-        if *quit.borrow() {
+    pub async fn follow_companion(self: Arc<Self>, quit: tokio::sync::watch::Receiver<bool>) {
+        if *quit.borrow() || !self.companion.has_server() {
             return;
         }
         let companion = Arc::clone(self.companion.companion());
-        companion
-            .follow(async move {
-                let _ = quit.wait_for(|quit| *quit).await;
-            })
-            .await;
+        let mut follow_quit = quit.clone();
+        let follow = companion.follow(async move {
+            let _ = follow_quit.wait_for(|done| *done).await;
+        });
+        let watch = self.companion.watch_drives(quit);
+        tokio::join!(follow, watch);
     }
 }
 

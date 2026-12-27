@@ -112,6 +112,43 @@ struct CacheKey {
     drives_stamp: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StampKey {
+    connection_gen: u64,
+    drives_gen: u64,
+    binding_rev: u64,
+    environment_id: String,
+    project_id: String,
+    thread_id: String,
+    updated_at_ms: u64,
+    active: bool,
+    finished_run_id: Option<String>,
+    workspace_root: Option<String>,
+}
+
+impl StampKey {
+    fn from_ctx(ctx: &CallContext<'_>) -> Self {
+        Self {
+            connection_gen: ctx.gen_before,
+            drives_gen: ctx.drives_gen_before,
+            binding_rev: ctx.binding_rev_before,
+            environment_id: ctx.env.to_owned(),
+            project_id: ctx.expected_row.project_id.clone(),
+            thread_id: ctx.thread_id.to_owned(),
+            updated_at_ms: ctx.expected_row.updated_at_ms,
+            active: ctx.expected_row.active,
+            finished_run_id: ctx.expected_row.finished_run_id.clone(),
+            workspace_root: ctx.expected_row.workspace_root.clone(),
+        }
+    }
+}
+
+struct StampFlight {
+    key: StampKey,
+    done: watch::Sender<Option<Result<String, Fault>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
 struct CachedEntry {
     key: CacheKey,
     value: CompanionNeighboursVm,
@@ -142,6 +179,8 @@ struct State {
     cached: Option<CachedEntry>,
     /// At most one in-flight read per companion.
     in_flight: Option<Arc<InFlight>>,
+    /// At most one in-flight `neighbours_stamp` blocking walk per companion (S2).
+    stamp_in_flight: Option<Arc<StampFlight>>,
     /// Recent cache-miss start timestamps within the last 30 s.
     starts: Vec<StartRecord>,
     /// Coalescing flag ensuring at most one idle expiry timer task runs at a time (S2).
@@ -185,6 +224,18 @@ enum Plan {
     Hit(CompanionNeighboursVm),
     Wait(watch::Receiver<Option<Outcome>>),
     Lead(Arc<InFlight>),
+}
+
+enum StampPlan {
+    Lead(Arc<StampFlight>),
+    Wait(watch::Receiver<Option<Result<String, Fault>>>),
+}
+
+fn waiter_stamp_fault(fault: &Fault) -> Fault {
+    match fault {
+        Fault::Unavailable(reason) => Fault::Unavailable(*reason),
+        _ => Fault::Busy,
+    }
 }
 
 fn prune_starts(starts: &mut Vec<StartRecord>, now_ms: u64) {
@@ -245,11 +296,11 @@ fn schedule_idle_prune(companion: &Companion) {
                     .iter()
                     .map(|rec| {
                         let age = now_ms.saturating_sub(rec.at_ms);
-                        IDENTITY_COOLDOWN_MS.saturating_sub(age).saturating_add(100)
+                        IDENTITY_COOLDOWN_MS.saturating_sub(age).max(1)
                     })
                     .min();
                 match earliest_remaining {
-                    Some(ms) => ms.min(IDENTITY_COOLDOWN_MS + 100),
+                    Some(ms) => ms.min(IDENTITY_COOLDOWN_MS),
                     None => {
                         state.prune_scheduled = false;
                         return;
@@ -270,14 +321,18 @@ impl Slot {
     /// results, cancel any in-flight lookup, and wake waiters (B2).
     pub(crate) fn rebound(&self) {
         self.drives_gen.fetch_add(1, Ordering::SeqCst);
-        let active = {
+        let (active, stamp) = {
             let mut state = lock(&self.state);
             state.cached = None;
-            state.in_flight.take()
+            (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
             active.cancelled.store(true, Ordering::Release);
             let _ = active.done.send_replace(Some(Err(Fault::Busy)));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp.done.send_replace(Some(Err(Fault::Busy)));
         }
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
     }
@@ -294,17 +349,23 @@ impl Slot {
     /// `unfence()` calls until the returned guard drops, clear cached state
     /// and timestamps, and cancel any in-flight work immediately.
     pub(crate) fn hold_fence_and_clear(&self, reason: CompanionReason) -> FenceHold<'_> {
-        let active = {
+        let (active, stamp) = {
             let mut state = lock(&self.state);
             state.hold_fence = state.hold_fence.saturating_add(1);
             state.fenced = Some(reason);
             state.cached = None;
             state.starts.clear();
-            state.in_flight.take()
+            (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
             active.cancelled.store(true, Ordering::Release);
             let _ = active
+                .done
+                .send_replace(Some(Err(Fault::Unavailable(reason))));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp
                 .done
                 .send_replace(Some(Err(Fault::Unavailable(reason))));
         }
@@ -315,16 +376,22 @@ impl Slot {
     /// Close admission synchronously with `reason`, clear cached state and
     /// timestamps, and cancel any in-flight work immediately.
     pub(crate) fn fence_and_clear(&self, reason: CompanionReason) {
-        let active = {
+        let (active, stamp) = {
             let mut state = lock(&self.state);
             state.fenced = Some(reason);
             state.cached = None;
             state.starts.clear();
-            state.in_flight.take()
+            (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
             active.cancelled.store(true, Ordering::Release);
             let _ = active
+                .done
+                .send_replace(Some(Err(Fault::Unavailable(reason))));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp
                 .done
                 .send_replace(Some(Err(Fault::Unavailable(reason))));
         }
@@ -334,13 +401,34 @@ impl Slot {
     /// Close admission and clear cached/in-flight state only if `companion` is
     /// still on `expected_gen` (B3). A stale refusal from an earlier connection
     /// generation never fences a newer reconnection.
+    /// Clear any cached neighbours entry for `expected_gen` without altering
+    /// `fenced` or in-flight waiter outcomes (used when local switch-off aborts
+    /// `until_off` while `stopped()` owns the full lifecycle fence).
+    fn clear_cached_for_generation(&self, companion: &Companion, expected_gen: u64) {
+        let mut state = lock(&self.state);
+        if companion.connection_generation() == expected_gen {
+            state.cached = None;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn fence_and_clear_for_generation(
         &self,
         companion: &Companion,
         expected_gen: u64,
         reason: CompanionReason,
     ) -> bool {
-        let active = {
+        self.fence_and_clear_for_generation_with_outcome(companion, expected_gen, reason, None)
+    }
+
+    fn fence_and_clear_for_generation_with_outcome(
+        &self,
+        companion: &Companion,
+        expected_gen: u64,
+        reason: CompanionReason,
+        waiter_outcome: Option<(&Arc<AtomicBool>, Fault)>,
+    ) -> bool {
+        let (active, stamp) = {
             let mut state = lock(&self.state);
             if companion.connection_generation() != expected_gen {
                 return false;
@@ -348,11 +436,19 @@ impl Slot {
             state.fenced = Some(reason);
             state.cached = None;
             state.starts.clear();
-            state.in_flight.take()
+            (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
             active.cancelled.store(true, Ordering::Release);
-            let _ = active
+            let fault = match waiter_outcome {
+                Some((owner, fault)) if Arc::ptr_eq(&active.cancelled, owner) => fault,
+                _ => Fault::Unavailable(reason),
+            };
+            let _ = active.done.send_replace(Some(Err(fault)));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp
                 .done
                 .send_replace(Some(Err(Fault::Unavailable(reason))));
         }
@@ -385,16 +481,22 @@ impl Slot {
     /// Clear cached VM, timestamps, and any in-flight read without altering
     /// the current fence (called on generation bumps).
     pub(crate) fn clear(&self) {
-        let (active, reason) = {
+        let (active, stamp, reason) = {
             let mut state = lock(&self.state);
             state.cached = None;
             state.starts.clear();
             let reason = state.fenced.unwrap_or(CompanionReason::NotConnected);
-            (state.in_flight.take(), reason)
+            (state.in_flight.take(), state.stamp_in_flight.take(), reason)
         };
         if let Some(active) = active {
             active.cancelled.store(true, Ordering::Release);
             let _ = active
+                .done
+                .send_replace(Some(Err(Fault::Unavailable(reason))));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp
                 .done
                 .send_replace(Some(Err(Fault::Unavailable(reason))));
         }
@@ -404,21 +506,25 @@ impl Slot {
     /// Clear cached VM and cancel any in-flight work without fencing
     /// permanently (e.g. on transient stream loss, resync, or project change).
     pub(crate) fn invalidate_and_clear(&self) {
-        let active = {
+        let (active, stamp) = {
             let mut state = lock(&self.state);
             state.cached = None;
-            state.in_flight.take()
+            (state.in_flight.take(), state.stamp_in_flight.take())
         };
         if let Some(active) = active {
             active.cancelled.store(true, Ordering::Release);
             let _ = active.done.send_replace(Some(Err(Fault::Busy)));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp.done.send_replace(Some(Err(Fault::Busy)));
         }
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
     }
 
     /// Clear cached VM and cancel any in-flight read for a removed conversation.
     pub(crate) fn invalidate_thread(&self, thread_id: &str, now_ms: u64) {
-        let active = {
+        let (active, stamp) = {
             let mut state = lock(&self.state);
             prune_starts(&mut state.starts, now_ms);
             if state
@@ -428,7 +534,7 @@ impl Slot {
             {
                 state.cached = None;
             }
-            if state
+            let active = if state
                 .in_flight
                 .as_ref()
                 .is_some_and(|active| active.key.thread_id == thread_id)
@@ -436,11 +542,25 @@ impl Slot {
                 state.in_flight.take()
             } else {
                 None
-            }
+            };
+            let stamp = if state
+                .stamp_in_flight
+                .as_ref()
+                .is_some_and(|stamp| stamp.key.thread_id == thread_id)
+            {
+                state.stamp_in_flight.take()
+            } else {
+                None
+            };
+            (active, stamp)
         };
         if let Some(active) = active {
             active.cancelled.store(true, Ordering::Release);
             let _ = active.done.send_replace(Some(Err(Fault::UnknownThread)));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp.done.send_replace(Some(Err(Fault::Busy)));
         }
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
     }
@@ -448,7 +568,7 @@ impl Slot {
     /// Clear cached VM and cancel any in-flight read for a conversation whose
     /// freshness snapshot changed while live.
     pub(crate) fn invalidate_thread_changed(&self, thread_id: &str, now_ms: u64) {
-        let (touched, active) = {
+        let (touched, active, stamp) = {
             let mut state = lock(&self.state);
             prune_starts(&mut state.starts, now_ms);
             let mut touched = false;
@@ -470,11 +590,25 @@ impl Slot {
             } else {
                 None
             };
-            (touched, active)
+            let stamp = if state
+                .stamp_in_flight
+                .as_ref()
+                .is_some_and(|stamp| stamp.key.thread_id == thread_id)
+            {
+                touched = true;
+                state.stamp_in_flight.take()
+            } else {
+                None
+            };
+            (touched, active, stamp)
         };
         if let Some(active) = active {
             active.cancelled.store(true, Ordering::Release);
             let _ = active.done.send_replace(Some(Err(Fault::Busy)));
+        }
+        if let Some(stamp) = stamp {
+            stamp.cancelled.store(true, Ordering::Release);
+            let _ = stamp.done.send_replace(Some(Err(Fault::Busy)));
         }
         if touched {
             self.invalidated.send_modify(|n| *n = n.saturating_add(1));
@@ -491,14 +625,17 @@ impl Slot {
         self.invalidated.subscribe()
     }
 
-    /// Cheap pre-stamp gate (S2): refuse callers that would fail `Busy` (or
-    /// authority checks) before spawning blocking `neighbours_stamp` work.
-    fn check_before_stamp(
+    /// Single-flight stamp admission (S2): reserve the one blocking
+    /// `neighbours_stamp` slot before spawning, coalesce identical callers and
+    /// same-generation verifiers onto it, and refuse conflicting cold callers
+    /// with `Fault::Busy` before any blocking walk starts.
+    fn acquire_stamp(
         &self,
         companion: &Companion,
         ctx: &CallContext<'_>,
         now_ms: u64,
-    ) -> Result<(), Fault> {
+        verification_only: bool,
+    ) -> Result<StampPlan, Fault> {
         let mut state = lock(&self.state);
         prune_starts(&mut state.starts, now_ms);
         if !companion.switched_on() {
@@ -515,67 +652,25 @@ impl Slot {
         {
             return Err(Fault::Busy);
         }
-        // A fresh cached entry matching all non-stamp key fields may still hit
-        // once the stamp is verified, so let it read the stamp even during
-        // cooldown or another thread's in-flight lookup.
-        if let Some(entry) = &state.cached {
+
+        let caller_key = StampKey::from_ctx(ctx);
+        let is_cache_hit_candidate = state.cached.as_ref().is_some_and(|entry| {
             let fresh =
                 entry.cached_at_ms <= now_ms && now_ms - entry.cached_at_ms < IDENTITY_COOLDOWN_MS;
-            if fresh && key_matches_without_stamp(&entry.key, ctx) {
-                return Ok(());
-            }
-        }
-        if let Some(active) = &state.in_flight {
-            if key_matches_without_stamp(&active.key, ctx) {
-                return Ok(());
-            }
-            return Err(Fault::Busy);
-        }
-        if state
-            .starts
-            .iter()
-            .any(|rec| now_ms - rec.at_ms < GLOBAL_COOLDOWN_MS)
-        {
-            return Err(Fault::Busy);
-        }
-        if state.starts.iter().any(|rec| {
-            rec.environment_id == ctx.env
-                && rec.thread_id == ctx.thread_id
-                && now_ms - rec.at_ms < IDENTITY_COOLDOWN_MS
-        }) {
-            return Err(Fault::Busy);
-        }
-        Ok(())
-    }
+            fresh && key_matches_without_stamp(&entry.key, ctx)
+        });
+        let is_in_flight_waiter = state
+            .in_flight
+            .as_ref()
+            .is_some_and(|active| key_matches_without_stamp(&active.key, ctx));
 
-    fn acquire(&self, companion: &Companion, key: &CacheKey, now_ms: u64) -> Result<Plan, Fault> {
-        let (plan, should_schedule_prune) = {
-            let mut state = lock(&self.state);
-            prune_starts(&mut state.starts, now_ms);
-            if !companion.switched_on() {
-                return Err(Fault::Unavailable(CompanionReason::Off));
-            }
-            if let Some(reason) = state.fenced {
-                return Err(Fault::Unavailable(reason));
-            }
-            if companion.connection_generation() != key.connection_gen {
-                return Err(Fault::Unavailable(CompanionReason::NotConnected));
-            }
-            if self.drives_gen() != key.drives_gen
-                || companion.drives().binding_revision() != key.binding_rev
-            {
+        if !verification_only && !is_cache_hit_candidate && !is_in_flight_waiter {
+            if state.in_flight.is_some() {
                 return Err(Fault::Busy);
             }
-            if let Some(entry) = &state.cached {
-                let fresh = entry.cached_at_ms <= now_ms
-                    && now_ms - entry.cached_at_ms < IDENTITY_COOLDOWN_MS;
-                if entry.key == *key && fresh {
-                    return Ok(Plan::Hit(entry.value.clone()));
-                }
-            }
-            if let Some(active) = &state.in_flight {
-                if active.key == *key {
-                    return Ok(Plan::Wait(active.done.subscribe()));
+            if let Some(sf) = &state.stamp_in_flight {
+                if sf.key == caller_key {
+                    return Ok(StampPlan::Wait(sf.done.subscribe()));
                 }
                 return Err(Fault::Busy);
             }
@@ -587,33 +682,194 @@ impl Slot {
                 return Err(Fault::Busy);
             }
             if state.starts.iter().any(|rec| {
-                rec.environment_id == key.environment_id
-                    && rec.thread_id == key.thread_id
+                rec.environment_id == ctx.env
+                    && rec.thread_id == ctx.thread_id
                     && now_ms - rec.at_ms < IDENTITY_COOLDOWN_MS
             }) {
                 return Err(Fault::Busy);
             }
-            state.starts.push(StartRecord {
-                at_ms: now_ms,
-                environment_id: key.environment_id.clone(),
-                thread_id: key.thread_id.clone(),
-            });
-            let should_schedule = !state.prune_scheduled;
-            if should_schedule {
-                state.prune_scheduled = true;
-            }
-            let in_flight = Arc::new(InFlight {
-                key: key.clone(),
-                done: watch::Sender::new(None),
-                cancelled: Arc::new(AtomicBool::new(false)),
-            });
-            state.in_flight = Some(Arc::clone(&in_flight));
-            (Plan::Lead(in_flight), should_schedule)
-        };
-        if should_schedule_prune {
-            schedule_idle_prune(companion);
         }
-        Ok(plan)
+
+        if let Some(sf) = &state.stamp_in_flight {
+            if sf.key.connection_gen == ctx.gen_before
+                && sf.key.drives_gen == ctx.drives_gen_before
+                && sf.key.binding_rev == ctx.binding_rev_before
+            {
+                return Ok(StampPlan::Wait(sf.done.subscribe()));
+            }
+            return Err(Fault::Busy);
+        }
+
+        let flight = Arc::new(StampFlight {
+            key: caller_key,
+            done: watch::Sender::new(None),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        state.stamp_in_flight = Some(Arc::clone(&flight));
+        Ok(StampPlan::Lead(flight))
+    }
+
+    fn acquire(
+        &self,
+        companion: &Companion,
+        key: &CacheKey,
+        now_ms: u64,
+        stamp_guard: Option<StampFlightGuard<'_>>,
+    ) -> Result<Plan, Fault> {
+        let result = {
+            let mut state = lock(&self.state);
+            if let Some(guard) = stamp_guard.as_ref() {
+                guard.clear_under_lock(&mut state);
+            }
+            prune_starts(&mut state.starts, now_ms);
+            if !companion.switched_on() {
+                Err(Fault::Unavailable(CompanionReason::Off))
+            } else if let Some(reason) = state.fenced {
+                Err(Fault::Unavailable(reason))
+            } else if companion.connection_generation() != key.connection_gen {
+                Err(Fault::Unavailable(CompanionReason::NotConnected))
+            } else if self.drives_gen() != key.drives_gen
+                || companion.drives().binding_revision() != key.binding_rev
+            {
+                Err(Fault::Busy)
+            } else if let Some(vm) = state.cached.as_ref().and_then(|entry| {
+                let fresh = entry.cached_at_ms <= now_ms
+                    && now_ms - entry.cached_at_ms < IDENTITY_COOLDOWN_MS;
+                (entry.key == *key && fresh).then(|| entry.value.clone())
+            }) {
+                Ok((Plan::Hit(vm), false))
+            } else {
+                acquire_miss_under_lock(&mut state, key, now_ms)
+            }
+        };
+        match result {
+            Ok((plan, should_schedule_prune)) => {
+                if let Some(mut guard) = stamp_guard {
+                    guard.publish_result(Ok(key.drives_stamp.clone()));
+                }
+                if should_schedule_prune {
+                    schedule_idle_prune(companion);
+                }
+                Ok(plan)
+            }
+            Err(fault) => {
+                if let Some(mut guard) = stamp_guard {
+                    guard.publish_result(Err(waiter_stamp_fault(&fault)));
+                }
+                Err(fault)
+            }
+        }
+    }
+}
+
+fn acquire_miss_under_lock(
+    state: &mut State,
+    key: &CacheKey,
+    now_ms: u64,
+) -> Result<(Plan, bool), Fault> {
+    if let Some(active) = &state.in_flight {
+        if active.key == *key {
+            return Ok((Plan::Wait(active.done.subscribe()), false));
+        }
+        return Err(Fault::Busy);
+    }
+    if state
+        .starts
+        .iter()
+        .any(|rec| now_ms - rec.at_ms < GLOBAL_COOLDOWN_MS)
+    {
+        return Err(Fault::Busy);
+    }
+    if state.starts.iter().any(|rec| {
+        rec.environment_id == key.environment_id
+            && rec.thread_id == key.thread_id
+            && now_ms - rec.at_ms < IDENTITY_COOLDOWN_MS
+    }) {
+        return Err(Fault::Busy);
+    }
+    state.starts.push(StartRecord {
+        at_ms: now_ms,
+        environment_id: key.environment_id.clone(),
+        thread_id: key.thread_id.clone(),
+    });
+    let should_schedule = !state.prune_scheduled;
+    if should_schedule {
+        state.prune_scheduled = true;
+    }
+    let in_flight = Arc::new(InFlight {
+        key: key.clone(),
+        done: watch::Sender::new(None),
+        cancelled: Arc::new(AtomicBool::new(false)),
+    });
+    state.in_flight = Some(Arc::clone(&in_flight));
+    Ok((Plan::Lead(in_flight), should_schedule))
+}
+
+struct StampFlightGuard<'a> {
+    slot: &'a Slot,
+    flight: Arc<StampFlight>,
+    finished: bool,
+}
+
+impl StampFlightGuard<'_> {
+    fn clear_under_lock(&self, state: &mut State) {
+        if state
+            .stamp_in_flight
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+        {
+            state.stamp_in_flight = None;
+        }
+    }
+
+    fn publish_result(&mut self, result: Result<String, Fault>) {
+        self.finished = true;
+        let _ = self.flight.done.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(result);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    fn finish_ok(mut self, stamp: String) {
+        {
+            let mut state = lock(&self.slot.state);
+            self.clear_under_lock(&mut state);
+        }
+        self.publish_result(Ok(stamp));
+    }
+
+    fn finish_err(mut self, fault: Fault) {
+        self.flight.cancelled.store(true, Ordering::Release);
+        {
+            let mut state = lock(&self.slot.state);
+            self.clear_under_lock(&mut state);
+        }
+        self.publish_result(Err(fault));
+    }
+}
+
+impl Drop for StampFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.flight.cancelled.store(true, Ordering::Release);
+            let fault = {
+                let mut state = lock(&self.slot.state);
+                self.clear_under_lock(&mut state);
+                state.fenced.map_or(Fault::Busy, Fault::Unavailable)
+            };
+            let _ = self.flight.done.send_if_modified(|slot| {
+                if slot.is_none() {
+                    *slot = Some(Err(fault));
+                    true
+                } else {
+                    false
+                }
+            });
+        }
     }
 }
 
@@ -749,16 +1005,6 @@ struct CallContext<'a> {
     deadline: tokio::time::Instant,
 }
 
-/// Ensures a blocking drive-stamp task observes cancellation whenever its
-/// awaiting future finishes, times out, invalidates, or is dropped (S2).
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
-
 async fn neighbours_inner(
     companion: &Companion,
     input: NeighboursInput,
@@ -826,13 +1072,9 @@ async fn neighbours_inner(
     };
 
     recheck_all_valid(companion, &ctx)?;
-    companion
-        .neighbours()
-        .check_before_stamp(companion, &ctx, companion.now_ms())?;
 
-    let drives_stamp = read_drives_stamp(companion, &ctx, &mut invalidated).await?;
-
-    recheck_all_valid(companion, &ctx)?;
+    let (drives_stamp, stamp_guard) =
+        acquire_and_read_drives_stamp(companion, &ctx, &mut invalidated, false).await?;
 
     let key = CacheKey {
         connection_gen: gen_before,
@@ -849,13 +1091,17 @@ async fn neighbours_inner(
     };
     let now_ms = companion.now_ms();
 
-    match companion.neighbours().acquire(companion, &key, now_ms)? {
+    match companion
+        .neighbours()
+        .acquire(companion, &key, now_ms, stamp_guard)?
+    {
         Plan::Hit(vm) => {
             recheck_all_valid(companion, &ctx)?;
             Ok(vm)
         }
         Plan::Wait(mut rx) => {
             let waited: Outcome = {
+                let rx_peek = rx.clone();
                 let wait_fut = tokio::time::timeout_at(
                     deadline,
                     companion.until_off(rx.wait_for(Option::is_some)),
@@ -865,6 +1111,10 @@ async fn neighbours_inner(
                     tokio::select! {
                         biased;
                         changed = invalidated.changed() => {
+                            let done = rx_peek.borrow().clone();
+                            if let Some(Err(fault)) = done {
+                                return Err(fault);
+                            }
                             if changed.is_err() {
                                 return Err(invalidated_fault(companion, gen_before, env));
                             }
@@ -886,7 +1136,8 @@ async fn neighbours_inner(
             };
             let vm = waited?;
             recheck_all_valid(companion, &ctx)?;
-            let fresh_stamp = read_drives_stamp(companion, &ctx, &mut invalidated).await?;
+            let (fresh_stamp, _) =
+                acquire_and_read_drives_stamp(companion, &ctx, &mut invalidated, true).await?;
             if fresh_stamp != key.drives_stamp {
                 return Err(Fault::Busy);
             }
@@ -913,15 +1164,58 @@ async fn neighbours_inner(
     }
 }
 
-async fn read_drives_stamp(
-    companion: &Companion,
+async fn acquire_and_read_drives_stamp<'a>(
+    companion: &'a Companion,
     ctx: &CallContext<'_>,
     invalidated: &mut watch::Receiver<u64>,
+    verification_only: bool,
+) -> Result<(String, Option<StampFlightGuard<'a>>), Fault> {
+    match companion.neighbours().acquire_stamp(
+        companion,
+        ctx,
+        companion.now_ms(),
+        verification_only,
+    )? {
+        StampPlan::Wait(rx) => {
+            let stamp = wait_for_stamp(companion, ctx, rx, invalidated).await?;
+            Ok((stamp, None))
+        }
+        StampPlan::Lead(flight) => {
+            let guard = StampFlightGuard {
+                slot: companion.neighbours(),
+                flight: Arc::clone(&flight),
+                finished: false,
+            };
+            match run_stamp_lead(companion, ctx, &flight, invalidated).await {
+                Ok(stamp) => {
+                    if verification_only {
+                        guard.finish_ok(stamp.clone());
+                        recheck_all_valid(companion, ctx)?;
+                        Ok((stamp, None))
+                    } else if let Err(fault) = recheck_all_valid(companion, ctx) {
+                        guard.finish_ok(stamp);
+                        Err(fault)
+                    } else {
+                        Ok((stamp, Some(guard)))
+                    }
+                }
+                Err(fault) => {
+                    guard.finish_err(waiter_stamp_fault(&fault));
+                    Err(fault)
+                }
+            }
+        }
+    }
+}
+
+async fn run_stamp_lead(
+    companion: &Companion,
+    ctx: &CallContext<'_>,
+    flight: &Arc<StampFlight>,
+    invalidated: &mut watch::Receiver<u64>,
 ) -> Result<String, Fault> {
-    let stamp_cancelled = Arc::new(AtomicBool::new(false));
-    let _cancel_guard = CancelOnDrop(Arc::clone(&stamp_cancelled));
     let drives = companion.drives();
-    let flag = Arc::clone(&stamp_cancelled);
+    let flag = Arc::clone(&flight.cancelled);
     let handle = tokio::task::spawn_blocking(move || drives.neighbours_stamp(&flag));
     let work = tokio::time::timeout_at(ctx.deadline, companion.until_off(handle));
     tokio::pin!(work);
@@ -930,41 +1224,100 @@ async fn read_drives_stamp(
             biased;
             changed = invalidated.changed() => {
                 if changed.is_err() {
-                    stamp_cancelled.store(true, Ordering::Release);
+                    flight.cancelled.store(true, Ordering::Release);
                     return Err(invalidated_fault(companion, ctx.gen_before, ctx.env));
                 }
                 if let Err(fault) = recheck_all_valid(companion, ctx) {
-                    stamp_cancelled.store(true, Ordering::Release);
+                    flight.cancelled.store(true, Ordering::Release);
                     return Err(fault);
                 }
             }
             res = &mut work => break res,
         }
     };
-    let stamp = match res {
+    match res {
         Err(_) => {
-            stamp_cancelled.store(true, Ordering::Release);
-            return Err(Fault::Unavailable(CompanionReason::Disk));
+            flight.cancelled.store(true, Ordering::Release);
+            Err(Fault::Unavailable(CompanionReason::Disk))
         }
         Ok(Err(reason)) => {
-            stamp_cancelled.store(true, Ordering::Release);
-            return Err(Fault::Unavailable(reason));
+            flight.cancelled.store(true, Ordering::Release);
+            Err(Fault::Unavailable(reason))
         }
-        Ok(Ok(Ok(Some(stamp)))) => stamp,
+        Ok(Ok(Ok(Some(stamp)))) => Ok(stamp),
         Ok(Ok(Ok(None))) => {
-            if stamp_cancelled.load(Ordering::Acquire) {
+            if flight.cancelled.load(Ordering::Acquire) {
                 return Err(cancelled_fault(companion, ctx));
             }
             recheck_all_valid(companion, ctx)?;
-            return Err(Fault::Busy);
+            Err(Fault::Busy)
         }
         Ok(Ok(Err(_))) => {
-            stamp_cancelled.store(true, Ordering::Release);
-            return Err(Fault::Unavailable(CompanionReason::Disk));
+            flight.cancelled.store(true, Ordering::Release);
+            Err(Fault::Unavailable(CompanionReason::Disk))
+        }
+    }
+}
+
+async fn wait_for_stamp(
+    companion: &Companion,
+    ctx: &CallContext<'_>,
+    mut rx: watch::Receiver<Option<Result<String, Fault>>>,
+    invalidated: &mut watch::Receiver<u64>,
+) -> Result<String, Fault> {
+    let waited = {
+        let rx_peek = rx.clone();
+        let wait_fut = tokio::time::timeout_at(
+            ctx.deadline,
+            companion.until_off(rx.wait_for(Option::is_some)),
+        );
+        tokio::pin!(wait_fut);
+        loop {
+            tokio::select! {
+                biased;
+                changed = invalidated.changed() => {
+                    let done = rx_peek.borrow().clone();
+                    if let Some(Err(fault)) = done {
+                        return match fault {
+                            Fault::Busy => {
+                                recheck_all_valid(companion, ctx)?;
+                                Err(Fault::Busy)
+                            }
+                            other => Err(other),
+                        };
+                    }
+                    if changed.is_err() {
+                        return Err(invalidated_fault(companion, ctx.gen_before, ctx.env));
+                    }
+                    recheck_all_valid(companion, ctx)?;
+                }
+                res = &mut wait_fut => {
+                    break match res {
+                        Err(_) => Err(Fault::Unavailable(CompanionReason::Disk)),
+                        Ok(Err(reason)) => Err(Fault::Unavailable(reason)),
+                        Ok(Ok(Ok(guard))) => guard
+                            .as_ref()
+                            .cloned()
+                            .unwrap_or(Err(Fault::Unavailable(CompanionReason::NotConnected))),
+                        Ok(Ok(Err(_))) => {
+                            Err(invalidated_fault(companion, ctx.gen_before, ctx.env))
+                        }
+                    };
+                }
+            }
         }
     };
-    recheck_all_valid(companion, ctx)?;
-    Ok(stamp)
+    match waited {
+        Ok(stamp) => {
+            recheck_all_valid(companion, ctx)?;
+            Ok(stamp)
+        }
+        Err(Fault::Busy) => {
+            recheck_all_valid(companion, ctx)?;
+            Err(Fault::Busy)
+        }
+        Err(other) => Err(other),
+    }
 }
 
 fn build_still_eligible(
@@ -1080,18 +1433,33 @@ async fn fetch_and_resolve(
                     break match outcome {
                         Ok(Ok(facts)) => facts,
                         Ok(Err(fault)) => {
-                            if cancelled.load(Ordering::Acquire) {
-                                return Err(cancelled_fault(companion, ctx));
+                            let precedence = if cancelled.load(Ordering::Acquire) {
+                                Err(cancelled_fault(companion, ctx))
+                            } else {
+                                recheck_all_valid(companion, ctx)
+                            };
+                            let refusal = authoritative_refusal(&fault);
+                            let final_fault = match precedence {
+                                Err(prec) => prec,
+                                Ok(()) => fault,
+                            };
+                            if let Some(reason) = refusal {
+                                if reason == CompanionReason::Off && !companion.switched_on() {
+                                    companion
+                                        .neighbours()
+                                        .clear_cached_for_generation(companion, ctx.gen_before);
+                                } else {
+                                    companion
+                                        .neighbours()
+                                        .fence_and_clear_for_generation_with_outcome(
+                                            companion,
+                                            ctx.gen_before,
+                                            reason,
+                                            Some((cancelled, final_fault.clone())),
+                                        );
+                                }
                             }
-                            recheck_all_valid(companion, ctx)?;
-                            if let Some(reason) = authoritative_refusal(&fault) {
-                                companion.neighbours().fence_and_clear_for_generation(
-                                    companion,
-                                    ctx.gen_before,
-                                    reason,
-                                );
-                            }
-                            return Err(fault);
+                            return Err(final_fault);
                         }
                         Err(_) => {
                             cancelled.store(true, Ordering::Release);
@@ -5607,6 +5975,592 @@ mod tests {
                 vm_ws.nodes.is_empty(),
                 "workspace_root {bad}: must suppress all files"
             );
+        }
+    }
+
+    /// B3: when archived thread B is held in `neighbour_facts` and a same-epoch
+    /// first-page archive refresh either omits B or replaces B's freshness
+    /// fields before `Revoked` arrives, both B's leader and coalesced waiter
+    /// preserve `UnknownThread` / `Busy` while warm cached thread A is still
+    /// evicted and fenced (zero transport calls, stays fenced across
+    /// `unfence_transient`, reopens only on confirmed fresh grant authority).
+    /// A newer connection generation is spared.
+    #[tokio::test]
+    async fn b3_archived_b_omission_and_replacement_still_fence_warm_a_on_revoked() {
+        let make_script = || {
+            let mut script = Script::connected();
+            script.projects = vec![project("p1", Some("/drives/work/repo"))];
+            script.threads = vec![thread("thread-a", "p1", 100)];
+            script.archived = vec![ThreadRecord {
+                archived_at_ms: Some(100),
+                ..thread("thread-b", "p1", 100)
+            }];
+            script.neighbour_facts.insert(
+                "thread-a".to_owned(),
+                NeighbourFacts {
+                    pulls: vec![NeighbourPull {
+                        host: Some("github.com".to_owned()),
+                        repository: "tgorka/keeper".to_owned(),
+                        number: 201,
+                        url: "https://github.com/tgorka/keeper/pull/201".to_owned(),
+                        at_ms: 100,
+                    }],
+                    ..NeighbourFacts::default()
+                },
+            );
+            script
+                .neighbour_facts
+                .insert("thread-b".to_owned(), NeighbourFacts::default());
+            script
+        };
+
+        for (replace_instead_of_omit, expected_b_fault) in
+            [(false, Fault::UnknownThread), (true, Fault::Busy)]
+        {
+            let bench = ready_bench(make_script(), Vec::new()).await;
+
+            // Load the first-page archive so archived thread B is cached and current.
+            let initial_archive = index::threads(
+                &bench.companion,
+                ThreadsInput {
+                    shelf: Shelf::Archived,
+                    cursor: None,
+                    limit: Some(50),
+                    machines: None,
+                },
+            )
+            .await
+            .expect("initial archive");
+            assert_eq!(initial_archive.rows.len(), 1);
+            assert_eq!(initial_archive.rows[0].id, "thread-b");
+            let epoch_before = bench.companion.index().epoch();
+
+            // 1. Warm active thread A at t = 0.
+            let vm_a = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+                .await
+                .expect("warm thread A");
+            assert_eq!(vm_a.pulls.len(), 1);
+            assert_eq!(bench.fake.neighbour_calls().len(), 1);
+
+            // 2. Advance 6 s, start archived thread B (leader + coalesced waiter)
+            //    and hold the provider call.
+            bench.clock.advance(6_000);
+            let hold_nf = bench.fake.hold("neighbour_facts");
+            let c_leader = Arc::clone(&bench.companion);
+            let leader_b =
+                tokio::spawn(
+                    async move { neighbours(&c_leader, input(ENVIRONMENT, "thread-b")).await },
+                );
+            soon(bench.fake.called("neighbour_facts", 2)).await;
+
+            let c_waiter = Arc::clone(&bench.companion);
+            let waiter_b =
+                tokio::spawn(
+                    async move { neighbours(&c_waiter, input(ENVIRONMENT, "thread-b")).await },
+                );
+            soon(async {
+                while lock(&bench.companion.neighbours().state)
+                    .in_flight
+                    .as_ref()
+                    .map_or(0, |active| active.done.receiver_count())
+                    < 1
+                {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            })
+            .await;
+            settle().await;
+
+            // 3. While B is held, run a successful first-page archive refresh
+            //    in the same listing epoch that omits B or replaces B's
+            //    freshness fields (`updated_at_ms`).
+            if replace_instead_of_omit {
+                bench.fake.script(|s| {
+                    s.archived = vec![ThreadRecord {
+                        archived_at_ms: Some(100),
+                        ..thread("thread-b", "p1", 200)
+                    }];
+                });
+            } else {
+                bench.fake.script(|s| s.archived.clear());
+            }
+            let refreshed = index::threads(
+                &bench.companion,
+                ThreadsInput {
+                    shelf: Shelf::Archived,
+                    cursor: None,
+                    limit: Some(50),
+                    machines: None,
+                },
+            )
+            .await
+            .expect("refresh archive");
+            assert_eq!(bench.companion.index().epoch(), epoch_before);
+            if replace_instead_of_omit {
+                assert_eq!(refreshed.rows.len(), 1);
+                assert_eq!(
+                    bench
+                        .companion
+                        .index()
+                        .archived("thread-b")
+                        .expect("replaced B")
+                        .updated_at_ms,
+                    200
+                );
+            } else {
+                assert!(refreshed.rows.is_empty());
+                assert!(bench.companion.index().archived("thread-b").is_none());
+            }
+
+            // 4. Deliver `Revoked` for held B.
+            bench
+                .fake
+                .fail_next("neighbour_facts", CompanionError::Revoked);
+            hold_nf.release();
+
+            assert_eq!(
+                soon(leader_b).await.expect("leader join"),
+                Err(expected_b_fault.clone())
+            );
+            assert_eq!(
+                soon(waiter_b).await.expect("waiter join"),
+                Err(expected_b_fault)
+            );
+
+            // 5. Warm A must already be evicted and fenced: zero transport calls,
+            //    unaffected by `unfence_transient`, reopened only by fresh grant
+            //    authority (`unfence`).
+            assert!(lock(&bench.companion.neighbours().state).cached.is_none());
+            assert_eq!(
+                bench.companion.neighbours().fenced_reason(),
+                Some(CompanionReason::Revoked)
+            );
+            assert_eq!(
+                neighbours(&bench.companion, input(ENVIRONMENT, "thread-a")).await,
+                Err(Fault::Unavailable(CompanionReason::Revoked))
+            );
+            assert_eq!(
+                bench.fake.neighbour_calls().len(),
+                2,
+                "fenced thread A must make zero transport calls"
+            );
+
+            bench.companion.neighbours().unfence_transient();
+            assert_eq!(
+                neighbours(&bench.companion, input(ENVIRONMENT, "thread-a")).await,
+                Err(Fault::Unavailable(CompanionReason::Revoked))
+            );
+            assert_eq!(
+                bench.fake.neighbour_calls().len(),
+                2,
+                "unfence_transient must not reopen authoritative Revoked fence"
+            );
+
+            let _ = status::status(&bench.companion).await;
+            let reopened = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+                .await
+                .expect("reopened after fresh grant authority");
+            assert_eq!(reopened, vm_a);
+            assert_eq!(bench.fake.neighbour_calls().len(), 3);
+        }
+
+        // 6. Newer-generation guard: if connection generation bumped before B's
+        //    `Revoked` arrived, the newer generation must NOT be fenced.
+        let bench = ready_bench(make_script(), Vec::new()).await;
+        let _ = index::threads(
+            &bench.companion,
+            ThreadsInput {
+                shelf: Shelf::Archived,
+                cursor: None,
+                limit: Some(50),
+                machines: None,
+            },
+        )
+        .await
+        .expect("initial archive");
+        let gen_0 = bench.companion.connection_generation();
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+            .await
+            .expect("warm A on gen 0");
+        bench.clock.advance(6_000);
+
+        let hold_nf = bench.fake.hold("neighbour_facts");
+        let c = Arc::clone(&bench.companion);
+        let old_b =
+            tokio::spawn(async move { neighbours(&c, input(ENVIRONMENT, "thread-b")).await });
+        soon(bench.fake.called("neighbour_facts", 2)).await;
+
+        bench.fake.script(|s| s.archived.clear());
+        let _ = index::threads(
+            &bench.companion,
+            ThreadsInput {
+                shelf: Shelf::Archived,
+                cursor: None,
+                limit: Some(50),
+                machines: None,
+            },
+        )
+        .await
+        .expect("refresh archive");
+
+        // Bump connection generation directly before releasing `Revoked` so
+        // `old_b` actually reaches `fence_and_clear_for_generation_with_outcome`
+        // with a stale `gen_before` against `gen_1`.
+        bench
+            .companion
+            .connection_gen
+            .fetch_add(1, Ordering::SeqCst);
+        let gen_1 = bench.companion.connection_generation();
+        assert!(gen_1 > gen_0);
+        bench
+            .fake
+            .fail_next("neighbour_facts", CompanionError::Revoked);
+        hold_nf.release();
+
+        assert_eq!(
+            soon(old_b).await.expect("old b join"),
+            Err(Fault::Unavailable(CompanionReason::NotConnected))
+        );
+        assert_eq!(bench.companion.neighbours().fenced_reason(), None);
+
+        bench.clock.advance(IDENTITY_COOLDOWN_MS);
+        let vm_gen1 = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+            .await
+            .expect("warm A on gen 1");
+        let calls_after_gen1 = bench.fake.neighbour_calls().len();
+        let dummy_owner = Arc::new(AtomicBool::new(false));
+        assert!(!bench
+            .companion
+            .neighbours()
+            .fence_and_clear_for_generation_with_outcome(
+                &bench.companion,
+                gen_0,
+                CompanionReason::Revoked,
+                Some((&dummy_owner, Fault::UnknownThread)),
+            ));
+        assert_eq!(bench.companion.neighbours().fenced_reason(), None);
+        assert_eq!(
+            neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+                .await
+                .expect("gen 1 warm cache preserved"),
+            vm_gen1
+        );
+        assert_eq!(bench.fake.neighbour_calls().len(), calls_after_gen1);
+    }
+
+    /// S2: pausing the very first cold `neighbours_stamp` call reserves the
+    /// single stamp slot before spawning; concurrent cold calls for different
+    /// threads fail `Fault::Busy` immediately without spawning extra stamp
+    /// walks, identical cold callers coalesce onto the single paused stamp,
+    /// and cold admission completes with 1 `neighbours_stamp` and 1 provider
+    /// call.
+    #[tokio::test]
+    async fn s2_paused_first_stamp_refuses_different_threads_and_coalesces_identical_callers() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Condvar, PoisonError};
+
+        use keeper_testkit::companion::FixedDrives;
+        use tokio::sync::Notify;
+
+        struct PausedFirstStampDrives {
+            inner: Arc<FixedDrives>,
+            stamp_calls: Arc<AtomicUsize>,
+            entered: Arc<Notify>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Drives for PausedFirstStampDrives {
+            fn drives(&self) -> Vec<DriveFacts> {
+                self.inner.drives()
+            }
+            fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
+                self.inner.keeps_path(id, path)
+            }
+            fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile> {
+                self.inner.session_template(title, date, stamp)
+            }
+            fn resolve_neighbours(
+                &self,
+                query: &NeighbourDriveQuery,
+                expected_stamp: &str,
+                cancelled: &AtomicBool,
+            ) -> NeighbourDriveReply {
+                self.inner
+                    .resolve_neighbours(query, expected_stamp, cancelled)
+            }
+            fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+                let call = self.stamp_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    self.entered.notify_one();
+                    let (m, cv) = &*self.gate;
+                    let mut released = lock(m);
+                    while !*released && !cancelled.load(Ordering::Acquire) {
+                        let (next, _) = cv
+                            .wait_timeout(released, Duration::from_millis(10))
+                            .unwrap_or_else(PoisonError::into_inner);
+                        released = next;
+                    }
+                    if cancelled.load(Ordering::Acquire) {
+                        return None;
+                    }
+                }
+                self.inner.neighbours_stamp(cancelled)
+            }
+            fn binding_revision(&self) -> u64 {
+                self.inner.binding_revision()
+            }
+        }
+
+        let stamp_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let inner_drives = Arc::new(FixedDrives::default());
+        inner_drives.set_neighbours_stamp("stamp-cold");
+        let drives = Arc::new(PausedFirstStampDrives {
+            inner: Arc::clone(&inner_drives),
+            stamp_calls: Arc::clone(&stamp_calls),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+        });
+
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![
+            thread("t-a", "p1", 100),
+            thread("t-b", "p1", 100),
+            thread("t-c", "p1", 100),
+        ];
+        script.neighbour_facts.insert(
+            "t-a".to_owned(),
+            NeighbourFacts {
+                pulls: vec![NeighbourPull {
+                    host: Some("github.com".to_owned()),
+                    repository: "tgorka/keeper".to_owned(),
+                    number: 301,
+                    url: "https://github.com/tgorka/keeper/pull/301".to_owned(),
+                    at_ms: 100,
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+        script
+            .neighbour_facts
+            .insert("t-b".to_owned(), NeighbourFacts::default());
+        script
+            .neighbour_facts
+            .insert("t-c".to_owned(), NeighbourFacts::default());
+
+        let fake = FakeCompanionServer::new(script);
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(fake.clone())),
+            switch: Arc::new(FakeSwitch::new(true)),
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::new(FakeClock::at(100_000)),
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&drives) as Arc<dyn Drives>,
+        });
+        companion.probe().await.expect("probe");
+        companion.listing(|l| {
+            l.replace(
+                Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1", Some("/drives/work/repo"))],
+                    threads: vec![
+                        thread("t-a", "p1", 100),
+                        thread("t-b", "p1", 100),
+                        thread("t-c", "p1", 100),
+                    ],
+                    ..Snapshot::default()
+                },
+                100_000,
+            );
+            l.set_live(true, 100_000);
+        });
+
+        // Hold `neighbour_facts` so we can verify cold-admission stamp count
+        // before post-wait verification stamps run.
+        let hold_nf = fake.hold("neighbour_facts");
+
+        // 1. Launch first cold caller for `t-a` and wait until its stamp is paused.
+        let c1 = Arc::clone(&companion);
+        let a1 = tokio::spawn(async move { neighbours(&c1, input(ENVIRONMENT, "t-a")).await });
+        soon(entered.notified()).await;
+        assert_eq!(stamp_calls.load(Ordering::SeqCst), 1);
+
+        // 2. While the first stamp is paused, different cold threads fail `Busy`
+        //    immediately without spawning extra `neighbours_stamp` work.
+        let (res_b1, res_c1, res_b2) = tokio::join!(
+            neighbours(&companion, input(ENVIRONMENT, "t-b")),
+            neighbours(&companion, input(ENVIRONMENT, "t-c")),
+            neighbours(&companion, input(ENVIRONMENT, "t-b")),
+        );
+        assert_eq!(res_b1, Err(Fault::Busy));
+        assert_eq!(res_c1, Err(Fault::Busy));
+        assert_eq!(res_b2, Err(Fault::Busy));
+        assert_eq!(
+            stamp_calls.load(Ordering::SeqCst),
+            1,
+            "different cold threads during paused first stamp must not spawn neighbours_stamp"
+        );
+
+        // 3. Launch multiple identical cold callers for `t-a`: they coalesce onto
+        //    the single paused stamp without spawning extra blocking walks.
+        let c2 = Arc::clone(&companion);
+        let c3 = Arc::clone(&companion);
+        let a2 = tokio::spawn(async move { neighbours(&c2, input(ENVIRONMENT, "t-a")).await });
+        let a3 = tokio::spawn(async move { neighbours(&c3, input(ENVIRONMENT, "t-a")).await });
+        soon(async {
+            while lock(&companion.neighbours().state)
+                .stamp_in_flight
+                .as_ref()
+                .map_or(0, |sf| sf.done.receiver_count())
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        settle().await;
+        assert_eq!(
+            stamp_calls.load(Ordering::SeqCst),
+            1,
+            "identical cold callers must coalesce onto the single paused stamp"
+        );
+
+        // 4. Release the paused stamp: cold admission transitions atomically into
+        //    1 `in_flight` provider call and 2 coalesced waiters with 1 total
+        //    cold-admission `neighbours_stamp` invocation.
+        {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        soon(fake.called("neighbour_facts", 1)).await;
+        soon(async {
+            while lock(&companion.neighbours().state)
+                .in_flight
+                .as_ref()
+                .map_or(0, |active| active.done.receiver_count())
+                < 2
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+        assert_eq!(
+            stamp_calls.load(Ordering::SeqCst),
+            1,
+            "cold admission across leader and identical callers must invoke neighbours_stamp once"
+        );
+        assert_eq!(
+            fake.neighbour_calls().len(),
+            1,
+            "cold admission must invoke neighbour_facts once"
+        );
+        assert_eq!(
+            neighbours(&companion, input(ENVIRONMENT, "t-b")).await,
+            Err(Fault::Busy)
+        );
+        assert_eq!(stamp_calls.load(Ordering::SeqCst), 1);
+
+        // 5. Release the provider call: all three callers succeed with the same VM
+        //    from the single provider call.
+        hold_nf.release();
+        let vm1 = soon(a1).await.expect("a1 join").expect("a1 ok");
+        let vm2 = soon(a2).await.expect("a2 join").expect("a2 ok");
+        let vm3 = soon(a3).await.expect("a3 join").expect("a3 ok");
+        assert_eq!(vm1.pulls.len(), 1);
+        assert_eq!(vm2, vm1);
+        assert_eq!(vm3, vm1);
+        assert_eq!(fake.neighbour_calls().len(), 1);
+    }
+
+    /// S2: idle pruning wakes at the strict 30,000 ms boundary (never
+    /// 30,100 ms): records remain present at 29,999 ms and are pruned at
+    /// exactly `IDENTITY_COOLDOWN_MS` (30,000 ms) with no further activity.
+    #[tokio::test]
+    async fn s2_idle_start_records_prune_at_strict_30s_boundary() {
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t1", "p1", 100), thread("t2", "p1", 100)];
+        script
+            .neighbour_facts
+            .insert("t1".to_owned(), NeighbourFacts::default());
+        script
+            .neighbour_facts
+            .insert("t2".to_owned(), NeighbourFacts::default());
+
+        let bench = ready_bench(script, Vec::new()).await;
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t1"))
+            .await
+            .expect("t1");
+        bench.clock.advance(10_000);
+        let _ = neighbours(&bench.companion, input(ENVIRONMENT, "t2"))
+            .await
+            .expect("t2");
+        settle().await;
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert_eq!(state.starts.len(), 2);
+            assert!(state.prune_scheduled);
+        }
+
+        // Pause Tokio time once blocking stamp/resolve work finishes, then
+        // synchronize the idle timer onto paused time right before t1 expires so
+        // t2's remaining 10,000 ms sleep starts at a paused instant.
+        tokio::time::pause();
+        bench.clock.advance(19_999);
+        tokio::time::advance(Duration::from_millis(IDENTITY_COOLDOWN_MS + 1)).await;
+        settle().await;
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert_eq!(
+                state.starts.len(),
+                2,
+                "t1 must not be pruned at age 29,999 ms"
+            );
+        }
+
+        // Crossing age 30,000 ms for t1 prunes t1 and schedules t2 for its
+        // exact remaining 10,000 ms (no +100 ms slack).
+        bench.clock.advance(1);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        settle().await;
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert_eq!(state.starts.len(), 1);
+            assert_eq!(state.starts[0].thread_id, "t2");
+            assert!(state.prune_scheduled);
+        }
+
+        // At t2 age 29,999 ms (9,999 ms elapsed since t1 pruned): still present.
+        bench.clock.advance(9_999);
+        tokio::time::advance(Duration::from_millis(9_999)).await;
+        settle().await;
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert_eq!(
+                state.starts.len(),
+                1,
+                "t2 must still be retained at age 29,999 ms"
+            );
+            assert!(state.prune_scheduled);
+        }
+
+        // At exact 30,000 ms age (10,001 ms total including 1 ms timer-wheel
+        // tick rounding, well below the removed 100 ms slack): pruned.
+        bench.clock.advance(1);
+        tokio::time::advance(Duration::from_millis(2)).await;
+        settle().await;
+        tokio::time::resume();
+        {
+            let state = lock(&bench.companion.neighbours().state);
+            assert!(
+                state.starts.is_empty(),
+                "t2 must be pruned at exact IDENTITY_COOLDOWN_MS (30,000 ms)"
+            );
+            assert!(!state.prune_scheduled);
         }
     }
 }
