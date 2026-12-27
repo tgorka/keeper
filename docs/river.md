@@ -129,6 +129,11 @@ together on the right bank.
   00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector shows the number and sets high,
   normal or low (20, 50, 80); a stone's Sort (`Updated`, `Date`, `Title`, `Order`) says what follows the priority, and a
   saved sort stays as chosen.
+- **Tag filters autocomplete and negate.** Focusing the `#tag` field on any stone or in the search bar lists every
+  available tag across the visible drives (with counts, most used first) and narrows live as you type, ignoring a leading
+  `#`, `-` or `!`. Typing `-tag` or `!tag` (or picking a suggestion while negating) adds an excluding chip (`−#tag`),
+  which leaves out that tag and any tag below it; clicking a tag chip switches between `#tag` and `−#tag`, and its `×`
+  removes the filter.
 - **The Inspector says when a thing was made and changed.** The summary shows the local day and age of both `Created`
   and `Modified`. **All properties** adds the time and, where this device knows it, whether it was you, another
   person, an agent or a program. This device cannot yet name who changed a file itself. A date the document gives

@@ -99,7 +99,12 @@ export function FolderTextsStone({ at, several, onClose, onChanged }: FolderText
         </button>
         <h4 id={headingId} className="folder-texts-title">
           Proposed texts
-          {several && <span className="font-normal text-muted-foreground"> in {at.domain}</span>}
+          {several && (
+            <>
+              {" "}
+              <span className="font-normal text-muted-foreground">in {at.domain}</span>
+            </>
+          )}
         </h4>
       </div>
       <div className="folder-texts-scroll">

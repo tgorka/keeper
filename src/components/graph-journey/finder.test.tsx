@@ -127,7 +127,7 @@ describe("the stone's filter (E02-REQ-27, E05-REQ-03)", () => {
     const chips = within(filterBar()).getByRole("group", { name: "Filters" });
     fireEvent.click(within(chips).getByRole("button", { name: "Incoming" }));
     fireEvent.click(within(chips).getByRole("button", { name: "High" }));
-    const tag = within(chips).getByRole("textbox", { name: "Filter by tag" });
+    const tag = within(chips).getByRole("combobox", { name: "Filter by tag" });
     fireEvent.change(tag, { target: { value: "#harbor" } });
     fireEvent.keyDown(tag, { key: "Enter" });
     await waitFor(() => expect(rows()).toHaveLength(1));

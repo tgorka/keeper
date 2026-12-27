@@ -105,6 +105,7 @@ export function asks(question: SearchQuestion): string {
     set(question.priorities),
     set(question.tags),
     set(question.properties),
+    ...(question.excludedTags?.length ? [set(question.excludedTags)] : []),
   ]);
 }
 

@@ -135,7 +135,7 @@ describe("leadTo (E02-REQ-05 & E02-REQ-06)", () => {
     await act(async () => {});
 
     expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
-    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study");
+    expect(goNode).toHaveBeenCalledWith("keeper://d/alpha/node/m-study", expect.any(Function));
     expect(proposedTextsStoneStore.getState().openFolder).toEqual({
       server: "https://hq.example",
       domain: "alpha",
