@@ -47,6 +47,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { flushSync } from "react-dom";
 import { useStore } from "zustand";
 import { safeHref } from "@/components/viewers/html-view";
 import type {
@@ -1642,10 +1643,15 @@ export function LeafViewer({
       overChangedRef.current = false;
       dirtyRef.current = false;
       if (navRef.current === nav) navRef.current = null;
-      setPendingNav(null);
       if (nav.kind === "leave") {
+        // Whoever asked goes on at once, and looks whether a question still stands: after a save the page
+        // would be drawn only later.
+        flushSync(() => setPendingNav(null));
         nav.answer(true);
-      } else if (nav.kind === "shut") {
+        return;
+      }
+      setPendingNav(null);
+      if (nav.kind === "shut") {
         shut?.();
       } else if (nav.kind === "close") {
         onClose();

@@ -21,6 +21,7 @@ import { RIVER_DOMAIN, RIVER_IDS, riverLeafText } from "../../../../dev/river-fi
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
 import { resetAskAboutForTest } from "../ask-gate";
 import { resetAskHandoffForTest } from "../ask-handoff";
+import * as driveSave from "../drive-save";
 import { LeafViewer, type LeafViewerProps } from "../leaf-viewer";
 import type { PlaceVm } from "../places/contract";
 import { ASK_HANDOFF, FEATURE_STONE } from "../pressed";
@@ -1014,6 +1015,65 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4)", () => {
     await waitFor(() => expect(box()).toBeNull());
     // No second Unsaved changes dialog!
     expect(question()).toBeNull();
+  });
+
+  it("begins the conversation after Save & continue too, and not once the person has gone on", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let land!: () => void;
+    vi.spyOn(driveSave, "saveFileText").mockImplementation(
+      async (_client, _domain, entryId) =>
+        new Promise((resolve) => {
+          land = () => resolve({ outcome: "accepted", sentence: "Saved.", entryId });
+        }),
+    );
+    let current: (() => boolean) | undefined;
+    let answer!: (opened: boolean) => void;
+    const ask = vi.fn(
+      (_subject: unknown, options?: { isCurrent?: () => boolean }) =>
+        new Promise<boolean>((resolve) => {
+          current = options?.isCurrent;
+          answer = resolve;
+        }),
+    );
+    await atYear({
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        linuxShortcuts: () => true,
+        openInT3: vi.fn(async () => true),
+        ask,
+      },
+    });
+    await open();
+    const saveAndAsk = async (text: string) => {
+      write(text);
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      await waitFor(() => expect(question()).not.toBeNull());
+      fireEvent.click(
+        within(question() as HTMLElement).getByRole("button", { name: "Save & continue" }),
+      );
+      // Outside `act`, as in a window: the page is drawn only after whoever waits has been told.
+      await waitFor(() => expect(land).toBeDefined());
+      land();
+    };
+
+    await saveAndAsk("Kept.");
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    expect(question()).toBeNull();
+    expect(current?.()).toBe(true);
+    // The map gives the focus to its stone; then the person takes it elsewhere.
+    fireEvent.click(screen.getByRole("button", { name: /Change light at the house/ }));
+    await waitFor(() => expect(document.activeElement).toHaveAttribute("data-stone-button"));
+    expect(current?.()).toBe(true);
+    act(() =>
+      within(box() as HTMLElement)
+        .getByRole("button", { name: /Back to/ })
+        .focus(),
+    );
+    expect(current?.()).toBe(false);
+    answer(false);
+    expect(box()).not.toBeNull();
   });
 
   it("cancels held-Enter keyboard Ask on focus change from direct FileBar button", async () => {
