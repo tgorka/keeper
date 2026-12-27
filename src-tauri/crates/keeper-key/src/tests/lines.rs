@@ -54,6 +54,16 @@ async fn what_keeperd_asks_arrives_as_it_was_meant() {
     assert!(matches!(asked(&Ask::AtWork).await, Some(Ask::AtWork)));
     assert!(matches!(asked(&Ask::Settled).await, Some(Ask::Settled)));
     assert!(matches!(asked(&Ask::Closed).await, Some(Ask::Closed)));
+    let Some(Ask::FlushCiphertext(path)) =
+        asked(&Ask::FlushCiphertext("drive/sub/long.md".into())).await
+    else {
+        panic!("flush ciphertext");
+    };
+    assert_eq!(path, "drive/sub/long.md");
+    assert!(matches!(
+        asked(&Ask::UncleanOrphans).await,
+        Some(Ask::UncleanOrphans)
+    ));
     let root = RootInHand::take(&mut [7; 32]);
     let Some(Ask::Open(read)) = asked(&Ask::Open(root)).await else {
         panic!("a root");
@@ -64,7 +74,12 @@ async fn what_keeperd_asks_arrives_as_it_was_meant() {
 /// The holder finds these itself, and keeps the pair's key.
 #[tokio::test]
 async fn keeperd_cannot_ask_for_what_is_not_its_own() {
-    for reason in [Reason::Deadline, Reason::Logout, Reason::Stopped] {
+    for reason in [
+        Reason::Deadline,
+        Reason::Logout,
+        Reason::FolderLost,
+        Reason::Stopped,
+    ] {
         assert!(asked(&Ask::Lock(reason)).await.is_none(), "{reason:?}");
     }
     let pair = Ask::Key(KeyName::Sealing(Purpose::Pair));
@@ -79,6 +94,7 @@ async fn what_stands_and_what_is_answered_arrives_as_it_was_meant() {
         Reason::ByHand,
         Reason::CutOff,
         Reason::Logout,
+        Reason::FolderLost,
         Reason::Stopped,
     ];
     let mut states = vec![State::Locked, State::Open { deadline: until }];
@@ -103,10 +119,31 @@ async fn what_stands_and_what_is_answered_arrives_as_it_was_meant() {
         Refusal::Envelope,
         Refusal::NoSession,
         Refusal::NotUnderstood,
+        Refusal::BareFolderNotEmpty,
+        Refusal::BareFolderDamaged,
+        Refusal::FolderOlder,
+        Refusal::DirectoryOlder,
+        Refusal::OtherPair,
+        Refusal::PairDamaged,
+        Refusal::GocryptfsTooOld,
+        Refusal::FolderMount,
     ] {
         let read = told(&Tell::Refused(refusal)).await;
         assert!(matches!(read, Told::Answer(Answer::Refused(read)) if read == refusal));
     }
+    let orphans = told(&Tell::Orphans(vec!["drive-a".into(), "*".into()])).await;
+    assert!(matches!(orphans, Told::Answer(Answer::Orphans(list)) if list == ["drive-a", "*"]));
+
+    // Minor #13: an oversized orphan drive list (> 8 KiB) collapses safely to
+    // `["*"]` instead of producing an unreadable frame.
+    let many: Vec<String> = (0..500)
+        .map(|i| format!("very-long-drive-name-{i:04}"))
+        .collect();
+    let collapsed = told(&Tell::Orphans(many)).await;
+    assert!(
+        matches!(collapsed, Told::Answer(Answer::Orphans(list)) if list == ["*"]),
+        "oversized orphan list must collapse to [\"*\"]"
+    );
 
     let vault = Device::new().unlock();
     let name = KeyName::Sealing(Purpose::Queue);
@@ -123,7 +160,7 @@ async fn what_stands_and_what_is_answered_arrives_as_it_was_meant() {
 /// Bytes nobody sends: refused or the end of the line, never a guess.
 #[tokio::test]
 async fn what_nobody_says_is_not_understood() {
-    let frames: [(u8, &[u8]); 13] = [
+    let frames: [(u8, &[u8]); 16] = [
         (1, &[]),
         (1, &[1, 0]),
         (1, &[2]),
@@ -137,12 +174,15 @@ async fn what_nobody_says_is_not_understood() {
         (6, &[0; 33]),
         (7, &[0]),
         (8, &[]),
+        (8, b"a\0b"),
+        (9, &[0]),
+        (10, &[]),
     ];
     for (kind, body) in frames {
         let read = Ask::read(kind, Frame::new(body.to_vec()));
         assert!(read.is_none(), "{kind} {body:?}");
     }
-    let frames: [(u8, &[u8]); 9] = [
+    let frames: [(u8, &[u8]); 11] = [
         (16, &[1, 0]),
         (16, &[1, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
         (16, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
@@ -152,6 +192,8 @@ async fn what_nobody_says_is_not_understood() {
         (19, &[0]),
         (19, &[]),
         (20, &[]),
+        (20, &[0, 0, 0, 1]),
+        (21, &[]),
     ];
     for (kind, body) in frames {
         let read = Told::read(kind, Frame::new(body.to_vec()));
