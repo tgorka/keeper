@@ -95,8 +95,18 @@ export type JourneyActionRequest = InDrives &
   );
 
 export type JourneyActionOutcome =
+  | {
+      kind: "added";
+      page: AddedPage;
+      drive: DomainVm;
+      title: string;
+      parentTitle: string;
+      /** Built here for non-stood pages so River stays lean until this dialog is pressed. */
+      done: TopicDone;
+      /** Sentence shown when a stood page is still pending on this device. */
+      pendingSentence: string;
+    }
   | { kind: "created"; item: CreatedItem }
-  | { kind: "added"; page: AddedPage; drive: DomainVm; title: string; parentTitle: string }
   | { kind: "renamed"; nodeId: string; name: string; title: string; proposed?: boolean }
   | { kind: "deleted"; nodeId: string; isCollection: boolean; proposed?: boolean }
   /** A place's rules were written: the line that says so, with its way back. */
@@ -444,7 +454,28 @@ export function JourneyActionDialog({
         previousFocusRef.current = null;
         restoreFocusAndClose();
         const { parentTitle } = request;
-        onComplete({ kind: "added", page, drive: domain, title, parentTitle });
+        const done: TopicDone = {
+          act: "done",
+          title: `New ${page.program ? "address" : "page"} “${title}” in ${parentTitle}`,
+          lines: [page.sentence],
+          undo:
+            page.nodeId === null
+              ? null
+              : {
+                  drive: domain,
+                  edit: { kind: "archive_node", node_id: page.nodeId },
+                  title: `“${title}” is taken back`,
+                },
+        };
+        onComplete({
+          kind: "added",
+          page,
+          drive: domain,
+          title,
+          parentTitle,
+          done,
+          pendingSentence: `${page.sentence} The map shows it once it was sent.`,
+        });
         return;
       }
       if (request.kind === "create-file" || request.kind === "create-folder") {

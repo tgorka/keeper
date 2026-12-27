@@ -53,11 +53,14 @@ mod peer;
 pub mod rooms;
 mod socket;
 mod speech;
+pub mod subject;
 mod thread_watch;
 #[cfg(unix)]
 mod trust;
 mod watch;
 mod workflows_watch;
+
+pub use subject::{parse_about_subject, parse_about_subject_redacted};
 
 use credential::{Asked, Credential};
 use discover::Found;
@@ -628,7 +631,7 @@ impl T3Server {
                 None,
             )
             .await?;
-        decode::transcript(&value)
+        decode::transcript_for(thread_id, &value)
     }
 
     /// Dispatch `payload` once over `orchestration.dispatchCommand`, retrying on

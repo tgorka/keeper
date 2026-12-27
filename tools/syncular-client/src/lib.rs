@@ -94,6 +94,7 @@ pub use client::{
     SyncClient, SECURITY_PREFLIGHT_REQUIRED_CODE,
 };
 pub use schema::{compile_schema, parse_schema_json, ClientSchema};
+pub use ssp2;
 pub use transport::{
     BlobDownload, BlobUploadGrant, SegmentFetch, SegmentRequest, Transport, TransportError,
 };

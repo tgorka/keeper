@@ -1,68 +1,24 @@
 /** One line of the agents' sidebar: a conversation, or a project or group it lies in. */
 import {
-  Archive,
   ChevronDown,
   ChevronRight,
-  Circle,
-  CircleCheck,
-  CircleHelp,
-  CircleX,
   Ellipsis,
   Folder,
   FolderOpen,
   Layers2,
-  Loader,
-  type LucideIcon,
   MessageCircle,
-  Moon,
   Pin,
-  TriangleAlert,
 } from "lucide-react";
 import { memo, type ReactNode } from "react";
-import { asOf, machineOf, says } from "@/lib/companion-rows";
+import { machineOf } from "@/lib/companion-rows";
 import { isFresh } from "@/lib/conversation-key";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
-import type { ThreadState } from "@/lib/ipc/gen/ThreadState";
 import { plain } from "@/lib/people/people";
 import { cn } from "@/lib/utils";
+import { STATE_SIGN, STATE_WORD, StateSign, stateWords } from "../state-sign";
 import { projectTitle, shortAge, type TreeItem, threadItemId, threadTitle } from "./list-state";
 
-/** Each state by a shape of its own; the colour only helps. */
-const SIGN: Record<ThreadState, { icon: LucideIcon; ink: string; word: string }> = {
-  needs_you: { icon: TriangleAlert, ink: "text-held", word: "Needs you" },
-  working: { icon: Loader, ink: "text-bridge-healthy", word: "Working" },
-  failed: { icon: CircleX, ink: "text-destructive", word: "Failed" },
-  snoozed: { icon: Moon, ink: "text-muted-foreground", word: "Snoozed" },
-  idle: { icon: Circle, ink: "text-muted-foreground", word: "Idle" },
-  settled: { icon: CircleCheck, ink: "text-muted-foreground", word: "Settled" },
-  archived: { icon: Archive, ink: "text-muted-foreground", word: "Archived" },
-};
-
-export const STATE_WORD = (state: ThreadState): string => SIGN[state].word;
-
-export function StateSign({
-  row,
-  className,
-}: {
-  row: Pick<ThreadRowVm, "state" | "needs">;
-  className?: string;
-}) {
-  const { icon, ink } = SIGN[row.state];
-  const Icon = row.state === "needs_you" && row.needs === "question" ? CircleHelp : icon;
-  return (
-    <Icon
-      aria-hidden="true"
-      className={cn("size-3.5 shrink-0", row.state === "idle" && "size-2.5 mx-0.5", ink, className)}
-    />
-  );
-}
-
-/**
- * A row's state in words: the companion's, with what the error or the snooze says, and from when it is
- * where its machine does not answer for it.
- */
-export const stateWords = (row: ThreadRowVm, now: number): string =>
-  [plain(says(row, now) ?? STATE_WORD(row.state)), asOf(row, now)].filter(Boolean).join(", ");
+export { STATE_WORD, StateSign, stateWords };
 
 export const ROW =
   "flex w-full min-w-0 shrink-0 items-center gap-2.5 rounded-sm px-2.5 text-left text-sm outline-none hover:bg-secondary focus-visible:inset-ring-2 focus-visible:inset-ring-ring disabled:opacity-50 [&_svg]:shrink-0";
@@ -177,7 +133,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadProps) {
           <bdi className="truncate">{title}</bdi>
           {told && (
             <span className="truncate font-normal text-muted-foreground text-xs">
-              <bdi className={quiet ? undefined : SIGN[row.state].ink}>{words}</bdi>
+              <bdi className={quiet ? undefined : STATE_SIGN[row.state].ink}>{words}</bdi>
               {" · "}
               <bdi>{where}</bdi>
             </span>

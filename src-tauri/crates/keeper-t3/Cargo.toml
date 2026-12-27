@@ -14,6 +14,7 @@ workspace = true
 # It alone knows the server's wire. Every dependency below was already in
 # `Cargo.lock`: the provider adds edges, never a crate.
 [dependencies]
+keeper-link-api = { path = "../keeper-link-api" }
 keeper-ports = { path = "../keeper-ports" }
 futures-core = { workspace = true }
 # The watch is a stream made of one async step at a time (no task of its own).

@@ -3455,8 +3455,15 @@ impl AccountManager {
             .await
             .map_err(|e| SendError::Upload(format!("could not hold the attached file: {e}")))?;
         let path = dir.join(filename);
-        tokio::fs::write(&path, bytes)
-            .await
+        let held = async {
+            tokio::fs::write(&path, bytes).await?;
+            // The file it was made from may be an iPhone's copy, which goes once this is held.
+            if cfg!(target_os = "ios") {
+                tokio::fs::File::open(&path).await?.sync_all().await?;
+            }
+            Ok::<(), std::io::Error>(())
+        };
+        held.await
             .map_err(|e| SendError::Upload(format!("could not hold the attached file: {e}")))?;
         Ok(registry::HeldAttachment {
             path: path.to_string_lossy().into_owned(),

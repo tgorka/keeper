@@ -2,17 +2,23 @@ import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as subjectModule from "@/components/companion-chat/subject";
+import { desktopJourneyShell, setSubjectLoaderForTest } from "@/lib/contributions/journey-shell";
 import { requestedPlaceStore, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { homeVm } from "@/test/home-vm";
 import { type InsideFake, insideFake } from "../../../dev/companion-inside-fixture";
+import { accountsStore } from "./accounts";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "./capabilities";
+import { companionStore, resetCompanionForTest } from "./companion";
 import {
+  afterKeysReleased,
   bringBack,
   COMPANION_VIEW,
   chooseWindow,
   companionInsideStore,
   companionWhere,
   detachCompanion,
+  discardPendingCompanionDraft,
   followCompanionInside,
   followKeys,
   inClient,
@@ -704,5 +710,417 @@ describe("a key that is held", () => {
     expect(run).not.toHaveBeenCalled();
     key("keyup", "KeyK");
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("afterKeysReleased runs on keyup, cancels on blur without firing, and supports explicit cancel", () => {
+    const immediate = vi.fn();
+    afterKeysReleased(immediate);
+    expect(immediate).toHaveBeenCalledTimes(1);
+
+    const onUp = vi.fn();
+    key("keydown", "AltLeft");
+    key("keydown", "KeyA");
+    afterKeysReleased(onUp);
+    key("keyup", "KeyA");
+    expect(onUp).not.toHaveBeenCalled();
+    key("keyup", "AltLeft");
+    expect(onUp).toHaveBeenCalledTimes(1);
+
+    const onBlur = vi.fn();
+    key("keydown", "AltLeft");
+    afterKeysReleased(onBlur);
+    window.dispatchEvent(new Event("blur"));
+    key("keyup", "AltLeft");
+    expect(onBlur).not.toHaveBeenCalled();
+
+    const cancelled = vi.fn();
+    key("keydown", "Enter");
+    const cancel = afterKeysReleased(cancelled);
+    cancel();
+    key("keyup", "Enter");
+    expect(cancelled).not.toHaveBeenCalled();
+  });
+});
+
+describe("one-shot Ask draft fencing (story 3.4)", () => {
+  afterEach(() => {
+    resetCompanionForTest();
+  });
+
+  it("excludes one-shot Ask prompt from last, bringBack, and detachCompanion while keeping enters=false", async () => {
+    await follow();
+    const prompt = 'About "Harbor walk" (keeper://d/tgdrive/node/n-1):\n\n';
+    await openCompanion({ prompt }, { enters: false, oneShotDraft: true });
+    expect(last(fake.calls)?.input).toEqual({ prompt });
+    expect(state().enters).toBe(false);
+    expect(state().last).toBeNull();
+
+    // Bring it back after failure never replays the one-shot prompt.
+    fake.say({ state: "failed", threadId: null });
+    await vi.waitFor(() => expect(state().vm.state).toBe("failed"));
+    await bringBack();
+    expect(last(fake.calls)?.input).toEqual({});
+
+    // Detaching when vm is none never carries the one-shot prompt.
+    fake.say({ state: "none", threadId: null });
+    await vi.waitFor(() => expect(state().vm.state).toBe("none"));
+    await detachCompanion();
+    expect(windows).toEqual([{ command: "companion_open", input: {} }]);
+  });
+
+  it("does not replay one-shot Ask prompt after refusal while preserving unrelated draft workflows", async () => {
+    shell({ scene: "refused" });
+    await follow();
+    const prompt = 'About "Harbor walk" (keeper://d/tgdrive/node/n-1):\n\n';
+    await expect(
+      openCompanion({ prompt }, { enters: false, oneShotDraft: true }),
+    ).rejects.toMatchObject({ reason: "asleep" });
+    expect(state().last).toBeNull();
+    await expect(bringBack()).rejects.toMatchObject({ reason: "asleep" });
+    expect(last(fake.calls)?.input).toEqual({});
+
+    // Unrelated workflow with threadId + prompt keeps its retry draft on refusal.
+    const unrelated = { threadId: "t-keep", prompt: "Unrelated draft" };
+    await expect(openCompanion(unrelated)).rejects.toMatchObject({ reason: "asleep" });
+    await expect(bringBack()).rejects.toMatchObject({ reason: "asleep" });
+    expect(last(fake.calls)?.input).toEqual(unrelated);
+  });
+
+  it("discardPendingCompanionDraft fences late resolve/reject and companion disconnect discards pending draft", async () => {
+    await follow();
+    let resolveOpen!: (ok: boolean) => void;
+    fake.handlers.companion_inside_open = () =>
+      new Promise<boolean>((resolve) => {
+        resolveOpen = resolve;
+      });
+    const prompt = 'About "Harbor walk" (keeper://d/tgdrive/node/n-1):\n\n';
+    const pending = openCompanion({ prompt }, { enters: false, oneShotDraft: true, actionId: 1 });
+    expect(state().opening).toEqual({ prompt });
+
+    discardPendingCompanionDraft(1);
+    expect(state().opening).toBeNull();
+    expect(state().enters).toBe(false);
+    expect(state().last).toBeNull();
+
+    // Late resolution after turn fence does not mutate store state or set refusal.
+    resolveOpen(false);
+    await pending;
+    expect(state().refusal).toBeNull();
+    expect(state().opening).toBeNull();
+
+    // Disconnect while another one-shot Ask is in flight discards the pending draft automatically.
+    let rejectOpen!: (err: unknown) => void;
+    fake.handlers.companion_inside_open = () =>
+      new Promise<boolean>((_resolve, reject) => {
+        rejectOpen = reject;
+      });
+    const pending2 = openCompanion({ prompt }, { enters: false, oneShotDraft: true, actionId: 2 });
+    expect(state().opening).toEqual({ prompt });
+    companionStore.setState({ on: false });
+    expect(state().opening).toBeNull();
+    rejectOpen({ code: "UNAVAILABLE", reason: "off", message: "Off.", retryable: false });
+    await expect(pending2).rejects.toMatchObject({ reason: "off" });
+    expect(state().refusal).toBeNull();
+  });
+
+  it("scopes discardPendingCompanionDraft & isCurrent strictly by actionId and blocks stale IPC in inside & separate-window modes", async () => {
+    await follow();
+    const p1 = 'About "Old note" (keeper://d/tgdrive/node/n-old):\n\n';
+    const p2 = 'About "New note" (keeper://d/tgdrive/node/n-new):\n\n';
+
+    // Stale isCurrent() prevents IPC & store turn in inside mode AND separate-window mode.
+    const callsBefore = fake.calls.length;
+    const abortedInside = await openCompanion(
+      { prompt: p1 },
+      { enters: false, oneShotDraft: true, actionId: 10, isCurrent: () => false },
+    );
+    expect(abortedInside).toBe(false);
+    expect(fake.calls).toHaveLength(callsBefore);
+    expect(state().opening).toBeNull();
+
+    has(false);
+    const abortedWindow = await openCompanion(
+      { prompt: p1 },
+      { enters: false, oneShotDraft: true, actionId: 11, isCurrent: () => false },
+    );
+    expect(abortedWindow).toBe(false);
+    expect(windows).toHaveLength(0);
+    has(true);
+
+    // Discarding expired actionId=20 does NOT disturb a newer in-flight actionId=21.
+    let resolveSecond!: (ok: boolean) => void;
+    fake.handlers.companion_inside_open = () =>
+      new Promise<boolean>((resolve) => {
+        resolveSecond = resolve;
+      });
+    const second = openCompanion(
+      { prompt: p2 },
+      { enters: false, oneShotDraft: true, actionId: 21, isCurrent: () => true },
+    );
+    expect(state().opening).toEqual({ prompt: p2 });
+    discardPendingCompanionDraft(20);
+    expect(state().opening).toEqual({ prompt: p2 });
+    resolveSecond(true);
+    expect(await second).toBe(true);
+    expect(state().opening).toBeNull();
+  });
+
+  it("blocks desktopConversation.ask after delayed subject import on expiry, blur-and-refocus, account change, or separate-window supersession", async () => {
+    const focusSpy = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    await follow();
+    const usableStatus = {
+      enabled: true,
+      connected: true,
+      available: true,
+      reason: null,
+      version: null,
+      protocol: null,
+      url: null,
+    } as unknown as NonNullable<ReturnType<typeof companionStore.getState>["status"]>;
+    companionStore.setState({ on: true, status: usableStatus });
+
+    try {
+      // 1. Delay subject.ts import; expire isCurrent before resolving -> ZERO IPC (inside & window).
+      for (const separateWindow of [false, true]) {
+        has(!separateWindow);
+        const insideCallsBefore = fake.calls.length;
+        const windowCallsBefore = windows.length;
+        let resolveImport!: (mod: typeof subjectModule) => void;
+        setSubjectLoaderForTest(
+          () =>
+            new Promise((resolve) => {
+              resolveImport = resolve;
+            }),
+        );
+        let current = true;
+        const pending = desktopJourneyShell.conversation?.ask?.(
+          { title: "Harbor walk", link: "keeper://d/tgdrive/node/n-1" },
+          { actionId: 40, isCurrent: () => current },
+        );
+        current = false;
+        resolveImport(subjectModule);
+        expect(await pending).toBe(false);
+        expect(fake.calls).toHaveLength(insideCallsBefore);
+        expect(windows).toHaveLength(windowCallsBefore);
+      }
+
+      // 2. Delay subject.ts import; blur window AND refocus BEFORE resolving -> ZERO IPC, fresh Ask succeeds!
+      has(true);
+      const callsBeforeBlur = fake.calls.length;
+      let resolveImportBlur!: (mod: typeof subjectModule) => void;
+      setSubjectLoaderForTest(
+        () =>
+          new Promise((resolve) => {
+            resolveImportBlur = resolve;
+          }),
+      );
+      const pendingBlur = desktopJourneyShell.conversation?.ask?.(
+        { title: "Harbor walk", link: "keeper://d/tgdrive/node/n-1" },
+        { actionId: 42, isCurrent: () => true },
+      );
+      focusSpy.mockReturnValue(false);
+      window.dispatchEvent(new Event("blur"));
+      focusSpy.mockReturnValue(true);
+      window.dispatchEvent(new Event("focus"));
+      resolveImportBlur(subjectModule);
+      expect(await pendingBlur).toBe(false);
+      expect(fake.calls).toHaveLength(callsBeforeBlur);
+
+      // Fresh subsequent Ask succeeds cleanly and forwards actionId into requestedPlaceStore!
+      setSubjectLoaderForTest(null);
+      companionInsideStore.setState({
+        window: false,
+        full: false,
+        river: { width: 1400, height: 900, inWidth: innerWidth, inHeight: innerHeight },
+      });
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      const freshOk = await desktopJourneyShell.conversation?.ask?.(
+        { title: "Harbor walk", link: "keeper://d/tgdrive/node/n-1" },
+        { actionId: 43, isCurrent: () => true },
+      );
+      expect(freshOk).toBe(true);
+      expect(requestedPlaceStore.getState().actionId).toBe(43);
+
+      // Ordinary Companion open omits actionId from requestedPlaceStore.
+      await openCompanion({ threadId: "t-ordinary" }, { where: "stone" });
+      expect(requestedPlaceStore.getState().actionId).toBeUndefined();
+
+      // 3. Delay subject.ts import; change account (and flip companion off -> back on) -> ZERO IPC!
+      has(true);
+      const callsBefore = fake.calls.length;
+      let resolveImport2!: (mod: typeof subjectModule) => void;
+      setSubjectLoaderForTest(
+        () =>
+          new Promise((resolve) => {
+            resolveImport2 = resolve;
+          }),
+      );
+      const pending2 = desktopJourneyShell.conversation?.ask?.(
+        { title: "Harbor walk", link: "keeper://d/tgdrive/node/n-1" },
+        { actionId: 41, isCurrent: () => true },
+      );
+      accountsStore.getState().hydrateAll([
+        {
+          accountId: "acct-switched",
+          userId: "@switched:example.org",
+          homeserverUrl: "https://matrix.example.org",
+          displayName: "Switched",
+          hueIndex: 0,
+          provider: "matrix",
+        } as unknown as Parameters<ReturnType<typeof accountsStore.getState>["addAccount"]>[0],
+      ]);
+      // Even though companion is still usable, authority generation advanced!
+      resolveImport2(subjectModule);
+      expect(await pending2).toBe(false);
+      expect(fake.calls).toHaveLength(callsBefore);
+    } finally {
+      focusSpy.mockRestore();
+      setSubjectLoaderForTest(null);
+      accountsStore.getState().clear();
+    }
+  });
+
+  it("preserves an unrelated failed ordinary prompt in last when a subsequent one-shot Ask fails or times out", async () => {
+    shell({ scene: "refused" });
+    await follow();
+    const ordinary = { threadId: "t-ordinary", prompt: "Keep my ordinary draft" };
+    await expect(openCompanion(ordinary)).rejects.toMatchObject({ reason: "asleep" });
+    expect(state().last).toEqual(ordinary);
+
+    // 1. Subsequent one-shot Ask fails -> ordinary draft MUST remain intact in `last`!
+    const oneShot = 'About "Harbor walk" (keeper://d/tgdrive/node/n-1):\n\n';
+    await expect(
+      openCompanion({ prompt: oneShot }, { enters: false, oneShotDraft: true, actionId: 50 }),
+    ).rejects.toMatchObject({ reason: "asleep" });
+    expect(state().last).toEqual(ordinary);
+
+    // 2. Subsequent one-shot Ask times out -> discardPendingCompanionDraft(51) MUST preserve `last`!
+    let rejectHanging!: (err: unknown) => void;
+    fake.handlers.companion_inside_open = () =>
+      new Promise<boolean>((_resolve, reject) => {
+        rejectHanging = reject;
+      });
+    const timedOut = openCompanion(
+      { prompt: oneShot },
+      { enters: false, oneShotDraft: true, actionId: 51 },
+    );
+    discardPendingCompanionDraft(51);
+    expect(state().last).toEqual(ordinary);
+    rejectHanging({ code: "TIMEOUT", reason: "timeout", message: "late", retryable: true });
+    await expect(timedOut).rejects.toMatchObject({ code: "TIMEOUT", reason: "timeout" });
+    expect(state().last).toEqual(ordinary);
+
+    // Retrying via bringBack() retries ONLY the ordinary prompt, never the one-shot prompt!
+    shell();
+    await follow();
+    companionInsideStore.setState({ last: ordinary, refusal: "Previously failed" });
+    await bringBack();
+    expect(last(fake.calls)?.input).toEqual(ordinary);
+  });
+
+  it("logs code-only errors and writes fixed refusal sentences at first catch for oneShotDraft and aboutRow, including stale and separate-window failures", async () => {
+    await follow();
+    const reported: unknown[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const origHandlers = fake.handlers;
+    mockIPC(
+      (command, payload) => {
+        if (command === "frontend_error_report") {
+          reported.push(payload);
+          return Promise.resolve(null);
+        }
+        const input = (payload ?? {}) as Record<string, unknown>;
+        if (command in origHandlers) return origHandlers[command](input);
+        if (command === "companion_open") {
+          const err = new Error("CANARY_WINDOW_MSG_777 http://127.0.0.1:9876/secret");
+          err.stack = "Error: CANARY_WINDOW_STACK_888 at /Users/private/secret.ts:42";
+          return Promise.reject(
+            Object.assign(err, { code: "UNAVAILABLE", reason: "not_running", retryable: false }),
+          );
+        }
+        return Promise.resolve(null);
+      },
+      { shouldMockEvents: true },
+    );
+
+    const makeCanaryError = (tag: string, code = "UNAVAILABLE", reason = "not_running") => {
+      const err = new Error(`CANARY_MSG_${tag} keeper://d/secret/node/999`);
+      err.stack = `Error: CANARY_STACK_${tag} at /home/private/secret_${tag}.ts:10`;
+      return Object.assign(err, { code, reason, retryable: false });
+    };
+
+    try {
+      // 1. Active oneShotDraft inside failure.
+      origHandlers.companion_inside_open = () => Promise.reject(makeCanaryError("ACTIVE_ASK"));
+      await expect(
+        openCompanion(
+          { prompt: 'About "Secret" (keeper://d/tgdrive/node/n-1):\n\n' },
+          { enters: false, oneShotDraft: true, actionId: 60 },
+        ),
+      ).rejects.toMatchObject({ code: "UNAVAILABLE", reason: "not_running" });
+      expect(state().refusal).toBe("Companion is not running on this device.");
+
+      // 1b. Unexpected non-CoreError native rejection maps to open_refused with zero canary leakage.
+      origHandlers.companion_inside_open = () =>
+        Promise.reject("CANARY_RAW_STRING_444 /secret/native/path");
+      await expect(
+        openCompanion(
+          { prompt: 'About "Secret" (keeper://d/tgdrive/node/n-1):\n\n' },
+          { enters: false, oneShotDraft: true, actionId: 600 },
+        ),
+      ).rejects.toMatchObject({ code: "open_refused" });
+      expect(state().refusal).toBe("The conversation did not open.");
+
+      // 2. Stale oneShotDraft failure AFTER expiry/discard.
+      let rejectStale!: (err: unknown) => void;
+      origHandlers.companion_inside_open = () =>
+        new Promise<boolean>((_r, reject) => {
+          rejectStale = reject;
+        });
+      const stalePromise = openCompanion(
+        { prompt: 'About "Secret" (keeper://d/tgdrive/node/n-1):\n\n' },
+        { enters: false, oneShotDraft: true, actionId: 61 },
+      );
+      discardPendingCompanionDraft(61);
+      rejectStale(makeCanaryError("STALE_ASK", "INTERNAL", "disk"));
+      await expect(stalePromise).rejects.toMatchObject({ code: "INTERNAL", reason: "disk" });
+
+      // 3. aboutRow inside failure.
+      origHandlers.companion_inside_open = () =>
+        Promise.reject(makeCanaryError("ABOUT_ROW", "UNAVAILABLE", "off"));
+      await expect(
+        openCompanion(
+          { threadId: "t-1", environmentId: "env-1" },
+          { enters: false, aboutRow: true },
+        ),
+      ).rejects.toMatchObject({ code: "UNAVAILABLE", reason: "off" });
+      expect(state().refusal).toBe("Companion is switched off on this device.");
+
+      // 4. Separate-window failure for oneShotDraft & aboutRow.
+      has(false);
+      await expect(
+        openCompanion(
+          { prompt: 'About "Secret" (keeper://d/tgdrive/node/n-1):\n\n' },
+          { enters: false, oneShotDraft: true, actionId: 62 },
+        ),
+      ).rejects.toMatchObject({ code: "UNAVAILABLE", reason: "not_running" });
+
+      // Assert ZERO canaries in UI refusal, reported payloads, or console output.
+      const serialized = JSON.stringify({
+        refusal: state().refusal,
+        reported,
+        consoleErr: errorSpy.mock.calls,
+        consoleWarn: warnSpy.mock.calls,
+      });
+      expect(serialized).not.toContain("CANARY_");
+      expect(serialized).not.toContain("/Users/private");
+      expect(serialized).not.toContain("/home/private");
+      expect(serialized).not.toContain("127.0.0.1:9876");
+      expect(serialized).not.toContain("keeper://d/secret");
+    } finally {
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });
