@@ -2437,10 +2437,22 @@ impl Hq {
         // copy is kept.
         let mut left: Vec<(String, Unsent)> = Vec::with_capacity(leaving.len());
         for (at, (name, replica)) in leaving.iter().enumerate() {
+            let path_safe = databases::is_real_database_dir(&data_dir, &server, name)
+                && databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id);
             let unsent = if !stopped.get(before_leaving + at).copied().unwrap_or(false) {
                 tracing::warn!(
                     database = name.as_str(),
                     "a left domain's replica ended without its stop; its copy is kept"
+                );
+                Unsent {
+                    outbox: 0,
+                    graph_intents: 0,
+                    unreadable: true,
+                }
+            } else if !path_safe {
+                tracing::warn!(
+                    database = name.as_str(),
+                    "a left domain's directory or sidecar path is symlinked or unreadable; its copy is kept"
                 );
                 Unsent {
                     outbox: 0,
@@ -2476,9 +2488,7 @@ impl Hq {
             // device's rows; pinned files stay in their folders (119.1,
             // DF/AD-13). The search index goes with it, as the text of the
             // same files is in it (JS/AD-2).
-            let left_files = if databases::is_real_database_dir(&data_dir, &server, name)
-                && databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
-            {
+            let left_files = if path_safe {
                 let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
                 let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
                 let (server_name, domain) = (server.as_str().to_owned(), name.clone());

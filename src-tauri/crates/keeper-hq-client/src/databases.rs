@@ -593,8 +593,13 @@ const GRAPH_TERMINAL: [&str; 9] = [
 /// resolved (114.5), read-only; no queue there is none. keeper-core does not
 /// link the graph client, so this reads the file's one table itself.
 pub fn unresolved_graph_intents(path: &Path) -> Result<u32, String> {
-    if !path.exists() {
-        return Ok(0);
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.to_string()),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err("graph queue is a symbolic link or not a regular file".to_owned());
+        }
+        Ok(_) => {}
     }
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

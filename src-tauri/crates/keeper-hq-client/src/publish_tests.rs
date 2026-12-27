@@ -3610,12 +3610,17 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "symlinked database directory still retains conservative internal marker"
         );
         // Round-25 Finding #2 (`pair_redeem` must also exclude unsafe symlinked
-        // listed domains from `authorization.open` even with no stale marker):
+        // listed domains from `authorization.open` even with NO disk OR
+        // in-memory stale marker): shut down, remove `waiting-stale.json`, and
+        // restart fresh before redeeming!
+        hq2.shutdown().await;
         std::fs::remove_file(databases::waiting_stale_file(&world.data_dir(), &address))
-            .expect("clear stale file to prove pair_redeem checks path directly");
+            .expect("clear stale file before fresh restart");
+        server.online.store(false, Ordering::SeqCst);
+        let hq3 = device(&world, &server, None).await;
         *lock(&world.routes.redeem_discovery) = Some(described(&hers()));
         server.online.store(true, Ordering::SeqCst);
-        hq2.pair_redeem("0123456789ABCDEFGHJKMNPQ")
+        hq3.pair_redeem("0123456789ABCDEFGHJKMNPQ")
             .await
             .expect("pair_redeem succeeds while deferring symlinked crew");
         assert!(
@@ -3625,14 +3630,14 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "pair_redeem must NOT persist symlinked crew in authorization.open"
         );
         assert!(
-            !hq2.status()
+            !hq3.status()
                 .borrow()
                 .databases
                 .iter()
                 .any(|db| db.name == "crew"),
             "pair_redeem must NOT admit symlinked crew into inner.dbs"
         );
-        hq2.shutdown().await;
+        hq3.shutdown().await;
 
         // 42b. Round-25 Finding #1 (real `crew/ana.sqlite` + symlinked
         //      `crew/ana.files` -> external directory): offline startup MUST
@@ -3677,6 +3682,46 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "departure MUST NOT run local::leave through a symlinked <actor>.files directory"
         );
         hq2.shutdown().await;
+
+        // 42c. Round-26 Finding #1 (live departure MUST validate path BEFORE
+        //      reading `<actor>.graph-queue`): an already-live `crew` domain
+        //      whose `ana.graph-queue` becomes symlinked to an empty decoy
+        //      SQLite queue (0 unresolved intents) MUST NOT trust the decoy
+        //      queue or delete the copy — it conservatively marks the copy
+        //      kept/unreadable and skips destructive cleanup!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        let outside_dir = tempfile::tempdir().expect("outside decoy queue dir");
+        let decoy_queue = outside_dir.path().join("decoy.graph-queue");
+        {
+            let conn = rusqlite::Connection::open(&decoy_queue).expect("open decoy queue");
+            conn.execute_batch("CREATE TABLE graph_intents (state TEXT NOT NULL);")
+                .expect("create empty graph_intents table");
+        }
+        let crew_queue = databases::graph_queue(&world.data_dir(), &address, "crew", "ana");
+        if crew_queue.exists() {
+            std::fs::remove_file(&crew_queue).expect("remove real queue");
+        }
+        symlink(&decoy_queue, &crew_queue).expect("symlink live crew graph-queue -> empty decoy");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("live departure with symlinked graph-queue fails closed");
+        assert!(
+            hq.domains().borrow().is_kept("crew"),
+            "live departure with symlinked graph-queue must conservatively mark copy kept/unreadable instead of trusting decoy 0 count"
+        );
+        assert!(
+            databases::replica(&world.data_dir(), &address, "crew", "ana").exists(),
+            "live departure with symlinked graph-queue must NOT delete the replica"
+        );
+        assert!(
+            databases::unresolved_graph_intents(&crew_queue).is_err(),
+            "unresolved_graph_intents itself refuses symlinked queue files"
+        );
+        hq.shutdown().await;
 
         // 43. Round-24 Finding #1 (combine #22 + #41: corrupt `waiting-stale.json`
         //     + inaccessible `crew/` + readable `domains.json`): departure in
