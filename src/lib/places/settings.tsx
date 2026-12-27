@@ -294,6 +294,9 @@ const go: SettingsGo = {
 /** Publishes Settings while the map is on screen. */
 export function SettingsPlace() {
   const hidden = useHiddenViews().includes("settings");
+  useEffect(() => {
+    if (hidden) publishPlace(ID, null);
+  }, [hidden]);
   return hidden ? null : <SettingsHere />;
 }
 

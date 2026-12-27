@@ -36,7 +36,8 @@ import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-ston
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { settingsCategories, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
-import { publishedStore } from "./published";
+import { loadingPlace, SETTINGS_SIGN } from "./later";
+import { publishedStore, publishPlace } from "./published";
 import {
   loadSettingsStoneBody,
   SECTION_NAME,
@@ -514,6 +515,14 @@ describe("the Settings feed", () => {
     expect(place()?.folders).toEqual([]);
     expect(files.filesReadonlyRoots).not.toHaveBeenCalled();
     act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["settings"] })));
+    expect(place()).toBeUndefined();
+  });
+
+  it("clears a stale Loading placeholder if settings is already hidden when SettingsPlace mounts", () => {
+    publishPlace("settings", loadingPlace(SETTINGS_SIGN));
+    expect(place()?.reading.text).toBe("Loading");
+    homeStore.getState().applyHome(homeVm({ hiddenViews: ["settings"] }));
+    render(<SettingsPlace />);
     expect(place()).toBeUndefined();
   });
 });
