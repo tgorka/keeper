@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use keeper_recordings::transcription::EngineError;
-use ort::session::Session;
+use ort::session::{Session, SessionOutputs};
 use ort::value::TensorRef;
 
 use crate::engine::{failed, session};
@@ -31,30 +31,47 @@ const MIN_SILENCE: usize = 2 * RATE;
 /// Context kept before and after each speech region (400 ms).
 const PAD: usize = RATE * 400 / 1_000;
 
+const REQUIRED_INPUTS: [&str; 3] = ["input", "h", "c"];
+const REQUIRED_OUTPUTS: [&str; 3] = ["speech_probs", "hn", "cn"];
+
 pub struct Vad {
     session: Session,
 }
 
 impl Vad {
     /// # Errors
-    /// A model file ONNX Runtime does not open.
+    /// A model file ONNX Runtime does not open, or a graph missing Silero v6's
+    /// expected inputs or outputs.
     pub fn load(path: &Path) -> Result<Self, EngineError> {
         // Silero VAD is tiny and sequential; one thread processes an hour in ~1.5 s.
-        Ok(Self {
-            session: session(path, 1)?,
-        })
+        let session = session(path, 1)?;
+        for name in REQUIRED_INPUTS {
+            if !session.inputs().iter().any(|input| input.name() == name) {
+                return Err(EngineError(format!(
+                    "the speech-activity model has no input {name}"
+                )));
+            }
+        }
+        for name in REQUIRED_OUTPUTS {
+            if !session.outputs().iter().any(|output| output.name() == name) {
+                return Err(EngineError(format!(
+                    "the speech-activity model has no output {name}"
+                )));
+            }
+        }
+        Ok(Self { session })
     }
 
     /// Sample ranges in `samples` that hold speech, sorted and non-overlapping.
     ///
     /// # Errors
-    /// The model's own.
+    /// The model's own, or non-finite probabilities/states from the model.
     pub fn regions(&mut self, samples: &[f32]) -> Result<Vec<Range<usize>>, EngineError> {
         if samples.is_empty() {
             return Ok(Vec::new());
         }
         let probs = self.probabilities(samples)?;
-        Ok(regions_from_probs(&probs, samples.len()))
+        regions_from_probs(&probs, samples.len())
     }
 
     fn probabilities(&mut self, samples: &[f32]) -> Result<Vec<f32>, EngineError> {
@@ -96,30 +113,24 @@ impl Vad {
                 ])
                 .map_err(vad_err)?;
 
-            let batch_probs = outputs["speech_probs"]
-                .try_extract_tensor::<f32>()
-                .map_err(vad_err)?
-                .1;
+            let batch_probs = read_tensor(&outputs, "speech_probs")?;
             if batch_probs.len() != count {
                 return Err(EngineError(
                     "the speech-activity model answered the wrong number of frames".to_owned(),
                 ));
             }
+            validate_finite(batch_probs, "probability")?;
             probs.extend_from_slice(batch_probs);
 
-            let next_h = outputs["hn"]
-                .try_extract_tensor::<f32>()
-                .map_err(vad_err)?
-                .1;
-            let next_c = outputs["cn"]
-                .try_extract_tensor::<f32>()
-                .map_err(vad_err)?
-                .1;
+            let next_h = read_tensor(&outputs, "hn")?;
+            let next_c = read_tensor(&outputs, "cn")?;
             if next_h.len() != STATE || next_c.len() != STATE {
                 return Err(EngineError(
                     "the speech-activity model returned an unexpected state shape".to_owned(),
                 ));
             }
+            validate_finite(next_h, "state")?;
+            validate_finite(next_c, "state")?;
             h.copy_from_slice(next_h);
             c.copy_from_slice(next_c);
 
@@ -130,11 +141,57 @@ impl Vad {
     }
 }
 
+fn read_tensor<'a>(outputs: &'a SessionOutputs<'_>, name: &str) -> Result<&'a [f32], EngineError> {
+    let value = outputs
+        .get(name)
+        .ok_or_else(|| EngineError(format!("the speech-activity model has no output {name}")))?;
+    Ok(value.try_extract_tensor::<f32>().map_err(vad_err)?.1)
+}
+
+fn validate_finite(values: &[f32], kind: &str) -> Result<(), EngineError> {
+    if values.iter().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(EngineError(format!(
+            "the speech-activity model returned a non-finite {kind}"
+        )))
+    }
+}
+
+/// Clamps, sorts and merges sample ranges into non-empty, sorted, strictly
+/// non-overlapping ranges inside `0..max_len`.
+pub(crate) fn normalize_regions(regions: &[Range<usize>], max_len: usize) -> Vec<Range<usize>> {
+    let mut normalized: Vec<Range<usize>> = regions
+        .iter()
+        .filter_map(|r| {
+            let start = r.start.min(max_len);
+            let end = r.end.min(max_len);
+            (start < end).then_some(start..end)
+        })
+        .collect();
+    normalized.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(normalized.len());
+    for range in normalized {
+        if let Some(last) = merged.last_mut() {
+            if range.start <= last.end {
+                last.end = last.end.max(range.end);
+                continue;
+            }
+        }
+        merged.push(range);
+    }
+    merged
+}
+
 /// Turns per-frame speech probabilities into sorted, padded, non-overlapping
 /// sample ranges bounded by `total_samples`.
-fn regions_from_probs(probs: &[f32], total_samples: usize) -> Vec<Range<usize>> {
+fn regions_from_probs(
+    probs: &[f32],
+    total_samples: usize,
+) -> Result<Vec<Range<usize>>, EngineError> {
+    validate_finite(probs, "probability")?;
     if total_samples == 0 || probs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     let mut speeches: Vec<Range<usize>> = Vec::new();
@@ -152,7 +209,8 @@ fn regions_from_probs(probs: &[f32], total_samples: usize) -> Vec<Range<usize>> 
             }
         } else if prob < NEG_THRESHOLD && triggered {
             let end_at = *temp_end.get_or_insert(at);
-            if at.saturating_sub(end_at) >= MIN_SILENCE {
+            let frame_end = (at + WINDOW).min(total_samples);
+            if frame_end.saturating_sub(end_at) >= MIN_SILENCE {
                 if let Some(start) = current_start.take() {
                     let start = start.min(total_samples);
                     let end = end_at.min(total_samples);
@@ -195,7 +253,7 @@ fn regions_from_probs(probs: &[f32], total_samples: usize) -> Vec<Range<usize>> 
     }
 
     speeches.retain(|r| r.start < r.end);
-    speeches
+    Ok(speeches)
 }
 
 fn vad_err(error: ort::Error) -> EngineError {
@@ -208,9 +266,21 @@ mod tests {
 
     #[test]
     fn silence_gives_no_regions_and_empty_audio_gives_none() {
-        assert!(regions_from_probs(&[], 0).is_empty());
-        assert!(regions_from_probs(&vec![0.1; 200], 200 * WINDOW).is_empty());
-        assert!(regions_from_probs(&vec![0.49; 200], 200 * WINDOW).is_empty());
+        assert!(regions_from_probs(&[], 0).expect("ok").is_empty());
+        assert!(regions_from_probs(&vec![0.1; 200], 200 * WINDOW)
+            .expect("ok")
+            .is_empty());
+        assert!(regions_from_probs(&vec![0.49; 200], 200 * WINDOW)
+            .expect("ok")
+            .is_empty());
+    }
+
+    #[test]
+    fn non_finite_probabilities_and_states_are_rejected() {
+        assert!(regions_from_probs(&[0.8, f32::NAN, 0.0], 3 * WINDOW).is_err());
+        assert!(regions_from_probs(&[f32::INFINITY], WINDOW).is_err());
+        assert!(validate_finite(&[0.0, f32::NEG_INFINITY], "state").is_err());
+        assert!(validate_finite(&[0.0, f32::NAN], "state").is_err());
     }
 
     #[test]
@@ -225,7 +295,7 @@ mod tests {
         probs[220..251].fill(0.9);
 
         let total = probs.len() * WINDOW;
-        let regions = regions_from_probs(&probs, total);
+        let regions = regions_from_probs(&probs, total).expect("ok");
         assert_eq!(regions.len(), 2, "{regions:?}");
         // First region spans both 1a and 1b (bridged across the 1 s pause), padded by PAD.
         assert_eq!(regions[0].start, frames_per_s * WINDOW - PAD);
@@ -237,15 +307,48 @@ mod tests {
     }
 
     #[test]
+    fn two_second_silence_splits_at_63_frames_not_62_and_honors_partial_tails() {
+        // 62 frames = 31_744 samples (< 32_000 MIN_SILENCE): stays one region.
+        // 63 frames = 32_256 samples (>= 32_000): splits into two regions.
+        // 64 frames = 32_768 samples (>= 32_000): splits into two regions.
+        let run = |silent_frames: usize| {
+            let mut probs = vec![0.0_f32; 20 + silent_frames + 10];
+            probs[0..10].fill(0.9);
+            probs[10 + silent_frames..10 + silent_frames + 10].fill(0.9);
+            regions_from_probs(&probs, probs.len() * WINDOW).expect("ok")
+        };
+        assert_eq!(run(62).len(), 1);
+        assert_eq!(run(63).len(), 2);
+        assert_eq!(run(64).len(), 2);
+
+        // Partial tail: 62 full silent frames (31_744) + 255 tail samples = 31_999 < 32_000 -> open to end.
+        // 62 full silent frames + 256 tail samples = 32_000 >= 32_000 -> closes at speech end + PAD.
+        let mut tail_probs = vec![0.0_f32; 10 + 63];
+        tail_probs[0..10].fill(0.9);
+        let short_tail = 72 * WINDOW + 255;
+        let exact_tail = 72 * WINDOW + 256;
+        assert_eq!(
+            regions_from_probs(&tail_probs, short_tail).expect("ok")[0],
+            0..short_tail
+        );
+        assert_eq!(
+            regions_from_probs(&tail_probs, exact_tail).expect("ok")[0],
+            0..(10 * WINDOW + PAD)
+        );
+    }
+
+    #[test]
     fn probabilities_between_neg_and_pos_thresholds_continue_speech_without_starting_it() {
         let mut probs = vec![0.40_f32; 150];
         // Never hits 0.5 -> stays quiet.
-        assert!(regions_from_probs(&probs, probs.len() * WINDOW).is_empty());
+        assert!(regions_from_probs(&probs, probs.len() * WINDOW)
+            .expect("ok")
+            .is_empty());
 
         // Hits 0.5 once at frame 20, then stays at 0.40 (> 0.35) -> remains active until end.
         probs[20] = 0.6;
         let total = probs.len() * WINDOW;
-        let regions = regions_from_probs(&probs, total);
+        let regions = regions_from_probs(&probs, total).expect("ok");
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0], (20 * WINDOW - PAD)..total);
     }
@@ -254,8 +357,17 @@ mod tests {
     fn regions_are_clamped_to_exact_sample_length() {
         let probs = vec![0.9_f32; 10];
         let total = 9 * WINDOW + 123;
-        let regions = regions_from_probs(&probs, total);
+        let regions = regions_from_probs(&probs, total).expect("ok");
         assert_eq!(regions.len(), 1);
         assert_eq!(regions[0], 0..total);
+    }
+
+    #[test]
+    fn normalize_regions_sorts_merges_and_clamps_arbitrary_ranges() {
+        let out = normalize_regions(
+            &[400..600, 100..250, 200..300, 250..250, 120..180, 900..1000],
+            500,
+        );
+        assert_eq!(out, vec![100..300, 400..500]);
     }
 }

@@ -8,12 +8,12 @@ use keeper_recordings::transcription::{Speaker, Transcript, TranscriptionLanguag
 
 /// A line surer than this is written. Of 2 757 words of public speech, read, on the
 /// phone and at a meeting, 4 stand in lines below it.
-const LINE: f32 = 0.75;
+const LINE: f64 = 0.75;
 /// A whole recording surer than this holds speech. Public recordings were 0.94 sure
 /// and more, among them one with noise over the talk; one with no speech in it, a
 /// pendant that rubbed against cloth, was 0.61. When a noisy recording still holds
 /// at least [`WHOLE_KEEP`] sure words averaging at least [`WHOLE`], those survive.
-const WHOLE: f32 = 0.80;
+const WHOLE: f64 = 0.80;
 const WHOLE_KEEP: usize = 20;
 
 /// Who spoke less than this may be a scrap of somebody else.
@@ -23,14 +23,14 @@ const LIKE: f32 = 0.55;
 /// And how much more like them than like anybody else.
 const CLEARLY: f32 = 0.15;
 
-fn sureness<'a>(lines: impl IntoIterator<Item = &'a Utterance>) -> Option<f32> {
+fn sureness<'a>(lines: impl IntoIterator<Item = &'a Utterance>) -> Option<f64> {
     let (sum, count) = lines
         .into_iter()
         .flat_map(|line| &line.words)
-        .fold((0.0_f32, 0_u32), |(sum, n), word| {
-            (sum + word.confidence, n + 1)
+        .fold((0.0_f64, 0_u64), |(sum, n), word| {
+            (sum + f64::from(word.confidence), n + 1)
         });
-    (count > 0).then_some(sum / count as f32)
+    (count > 0).then_some(sum / count as f64)
 }
 
 /// Take out what the model made of noise; answers how many words that was. Speakers
@@ -249,6 +249,49 @@ mod tests {
         ]);
         assert_eq!(leave_out_the_unsure(&mut noisy), 85);
         assert!(noisy.utterances.is_empty() && noisy.speakers.is_empty());
+    }
+
+    #[test]
+    fn exact_threshold_words_are_not_lost_to_float_accumulation() {
+        let noise_words = "n ".repeat(59) + "n";
+        let exact_whole = "w ".repeat(23) + "w"; // 24 words each at 0.80_f32
+        let mut mixed = transcript(&[
+            ("S1", "mixed", None, &[(10.0, &exact_whole, 0.80_f32)]),
+            ("S2", "mixed", None, &[(40.0, &noise_words, 0.55_f32)]),
+        ]);
+        assert_eq!(leave_out_the_unsure(&mut mixed), 60);
+        assert_eq!((ids(&mixed), mixed.utterances.len()), (vec!["S1"], 1));
+
+        let exact_line = "l ".repeat(23) + "l"; // 24 words each at 0.75_f32
+        let mut clean = transcript(&[
+            (
+                "S1",
+                "mixed",
+                None,
+                &[(10.0, "a b c d e f g h i j", 0.95_f32)],
+            ),
+            ("S2", "mixed", None, &[(10.0, &exact_line, 0.75_f32)]),
+        ]);
+        assert_eq!(leave_out_the_unsure(&mut clean), 0);
+        assert_eq!(clean.utterances.len(), 2);
+    }
+
+    #[test]
+    fn a_scrap_merges_when_margin_reaches_clearly_and_stays_separate_below_it() {
+        // S1 = [1, 0], S2 = [0.45, 0.893] (distinct speakers, likeness 0.45).
+        // S3 = [0.80, 0.60]: like S1 = 0.80, like S2 = 0.896 (margin 0.096 < 0.15) -> kept separate.
+        // S4 = [0.90, 0.436]: like S1 = 0.90, like S2 = 0.794 (margin 0.106 < 0.15) -> kept separate.
+        // S5 = [0.94, 0.341]: like S1 = 0.94, like S2 = 0.728 (margin 0.212 >= 0.15) -> joins S1.
+        let mut talk = transcript(&[
+            ("S1", "mixed", Some([1.0, 0.0]), &[(40.0, "long", 1.0)]),
+            ("S2", "mixed", Some([0.45, 0.893]), &[(40.0, "long", 1.0)]),
+            ("S3", "mixed", Some([0.80, 0.60]), &[(5.0, "ambig", 1.0)]),
+            ("S4", "mixed", Some([0.90, 0.436]), &[(5.0, "close", 1.0)]),
+            ("S5", "mixed", Some([0.94, 0.341]), &[(5.0, "clear", 1.0)]),
+        ]);
+        join_scraps(&mut talk);
+        assert_eq!(ids(&talk), ["S1", "S2", "S3", "S4"]);
+        assert_eq!(talk.utterances[4].speaker, "S1");
     }
 
     #[test]

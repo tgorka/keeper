@@ -70,6 +70,15 @@ struct Voice {
     vector: Option<Vec<f32>>,
 }
 
+/// One evaluated segmentation window, keeping its frame count even when no
+/// voice is active after masking so every evaluated window votes in `looked`.
+#[derive(Debug, Clone)]
+struct Window {
+    start: usize,
+    frames: usize,
+    voices: Vec<Voice>,
+}
+
 fn unit(mut vector: Vec<f32>) -> Option<Vec<f32>> {
     let length = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
     if !length.is_finite() || length <= f32::EPSILON {
@@ -207,6 +216,13 @@ fn consolidate(mut groups: Vec<Group>, same: f32) -> Vec<Group> {
 /// The people behind `vectors`, each with how long it was heard alone: one
 /// vector each, the longest heard first.
 fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
+    // Compute total heard duration before any AT_ONCE truncation so long,
+    // fragmented recordings never undercount the proportional duration floor.
+    let total_heard = vectors
+        .iter()
+        .map(|(_, heard)| f64::from(*heard))
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .sum::<f64>() as f32;
     let mut found: Vec<Group> = Vec::new();
     for piece in vectors.chunks(AT_ONCE) {
         let single: Vec<Group> = piece
@@ -242,7 +258,6 @@ fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
     found.sort_by(|a, b| b.heard.total_cmp(&a.heard));
     // Each moment lies in several windows.
     let overlap = (WINDOW / STEP) as f32;
-    let total_heard: f32 = found.iter().map(|g| g.heard).sum();
     let least = (LEAST * overlap)
         .max(total_heard * LEAST_SHARE)
         .min(MOST_LEAST * overlap);
@@ -306,24 +321,20 @@ fn seated(voices: &[Voice], people: &[Vec<f32>]) -> Vec<Option<usize>> {
 /// Every person's turns out of what the windows say, in frames. Whoever is like
 /// nobody stands after the last person: one more speaker, without a vector, so
 /// that nobody is given those words.
-fn turns(
-    windows: &[(usize, Vec<Voice>)],
-    people: &[Vec<f32>],
-    frames: usize,
-) -> Vec<(usize, usize, usize)> {
+fn turns(windows: &[Window], people: &[Vec<f32>], frames: usize) -> Vec<(usize, usize, usize)> {
     let mut votes = vec![vec![0_u16; frames]; people.len() + 1];
     let mut talking = vec![0_u16; frames];
     let mut looked = vec![0_u16; frames];
-    for (start, voices) in windows {
-        let first = start / FRAME;
-        let seats = seated(voices, people);
-        for at in 0..voices.first().map_or(0, |v| v.active.len()) {
+    for window in windows {
+        let first = window.start / FRAME;
+        let seats = seated(&window.voices, people);
+        for at in 0..window.frames {
             let Some(slot) = looked.get_mut(first + at) else {
                 break;
             };
             *slot += 1;
-            for (voice, seat) in voices.iter().zip(&seats) {
-                if voice.active[at] {
+            for (voice, seat) in window.voices.iter().zip(&seats) {
+                if voice.active.get(at).copied().unwrap_or(false) {
                     talking[first + at] += 1;
                     votes[seat.unwrap_or(people.len())][first + at] += 1;
                 }
@@ -421,13 +432,13 @@ impl Speakers {
     }
 
     /// The voices of each window of `samples`, with their vectors. When `regions`
-    /// is given, windows outside speech are skipped and non-speech frames are
-    /// masked before extracting voice vectors.
+    /// is given (normalized: sorted and non-overlapping), windows outside speech
+    /// are skipped and non-speech frames are masked before extracting voice vectors.
     fn windows(
         &mut self,
         samples: &[f32],
         regions: Option<&[std::ops::Range<usize>]>,
-    ) -> Result<Vec<(usize, Vec<Voice>)>, EngineError> {
+    ) -> Result<Vec<Window>, EngineError> {
         let last = samples.len().saturating_sub(WINDOW).div_ceil(STEP);
         // Starts on the frames' own grid, so that windows are laid over each other exactly.
         let mut starts: Vec<usize> = (0..=last).map(|i| i * STEP / FRAME * FRAME).collect();
@@ -503,7 +514,11 @@ impl Speakers {
                         vector,
                     });
                 }
-                found.push((start, of_window));
+                found.push(Window {
+                    start,
+                    frames,
+                    voices: of_window,
+                });
             }
         }
         Ok(found)
@@ -518,7 +533,7 @@ impl Speakers {
     }
 
     /// Who spoke when inside `regions` of `samples`, or the whole track when
-    /// `regions` is `None`.
+    /// `regions` is `None`. Unsorted or overlapping regions are normalized first.
     ///
     /// # Errors
     /// The models' own.
@@ -527,14 +542,18 @@ impl Speakers {
         samples: &[f32],
         regions: Option<&[std::ops::Range<usize>]>,
     ) -> Result<DiarOutput, EngineError> {
-        if regions.is_some_and(<[std::ops::Range<usize>]>::is_empty) {
+        let normalized = regions.map(|r| crate::vad::normalize_regions(r, samples.len()));
+        if normalized
+            .as_deref()
+            .is_some_and(<[std::ops::Range<usize>]>::is_empty)
+        {
             return Ok(DiarOutput::default());
         }
-        let windows = self.windows(samples, regions)?;
+        let windows = self.windows(samples, normalized.as_deref())?;
         let of = |least: f32| -> Vec<(&[f32], f32)> {
             windows
                 .iter()
-                .flat_map(|(_, voices)| voices)
+                .flat_map(|window| &window.voices)
                 .filter(|voice| voice.alone >= least)
                 .filter_map(|voice| Some((voice.vector.as_deref()?, voice.alone)))
                 .collect()
@@ -596,6 +615,14 @@ mod tests {
             active: (0..592).map(|f| range.contains(&f)).collect(),
             alone: 5.0,
             vector: Some(near(person, 0.1)),
+        }
+    }
+
+    fn window(start: usize, voices: Vec<Voice>) -> Window {
+        Window {
+            start,
+            frames: 592,
+            voices,
         }
     }
 
@@ -667,7 +694,7 @@ mod tests {
     #[test]
     fn a_stranger_has_turns_of_their_own_and_nobody_else_gets_them() {
         let people = vec![near(0, 0.0), near(1, 0.0)];
-        let windows = vec![(0, vec![voice(0..200, 0), voice(250..400, 5)])];
+        let windows = vec![window(0, vec![voice(0..200, 0), voice(250..400, 5)])];
         assert_eq!(turns(&windows, &people, 592), [(0, 200, 0), (250, 400, 2)]);
     }
 
@@ -709,7 +736,7 @@ mod tests {
     #[test]
     fn who_talks_at_once_has_a_turn_each() {
         let people = vec![near(0, 0.0), near(1, 0.0)];
-        let windows = vec![(0, vec![voice(0..300, 0), voice(200..500, 1)])];
+        let windows = vec![window(0, vec![voice(0..300, 0), voice(200..500, 1)])];
         assert_eq!(turns(&windows, &people, 592), [(0, 300, 0), (200, 500, 1)]);
     }
 
@@ -719,7 +746,49 @@ mod tests {
         let mut spoken = voice(0..100, 0);
         spoken.active[130..200].fill(true);
         spoken.active[400..410].fill(true);
-        assert_eq!(turns(&[(0, vec![spoken])], &people, 592), [(0, 200, 0)]);
+        assert_eq!(
+            turns(&[window(0, vec![spoken])], &people, 592),
+            [(0, 200, 0)]
+        );
+    }
+
+    #[test]
+    fn silent_or_masked_evaluated_windows_still_vote_in_looked() {
+        let people = vec![near(0, 0.0)];
+        // One positive window plus two evaluated windows with zero active voices:
+        // 1/3 talking must round down to 0 instead of becoming 1/1 unanimous.
+        let windows = vec![
+            window(0, vec![voice(0..200, 0)]),
+            window(0, Vec::new()),
+            window(0, Vec::new()),
+        ];
+        assert!(turns(&windows, &people, 592).is_empty());
+    }
+
+    #[test]
+    fn proportional_floor_uses_total_heard_before_truncation() {
+        // 2,000 mutually distinct 2-hot unit vectors in 64D: max pairwise cosine is 0.50 (< SAME/CENTROID_SAME).
+        let mut vectors = Vec::with_capacity(2_000);
+        'outer: for i in 0..64 {
+            for j in (i + 1)..64 {
+                let mut v = vec![0.0_f32; 64];
+                v[i] = 1.0;
+                v[j] = 1.0;
+                vectors.push(unit(v).expect("unit"));
+                if vectors.len() == 2_000 {
+                    break 'outer;
+                }
+            }
+        }
+        // Total heard = 50 + 32 + 1998*3 = 6076 -> floor = 0.008 * 6076 = 48.608 (< 64 cap).
+        // Truncating to AT_ONCE first would see only 3076 -> floor 24.608 and wrongly keep 32.
+        let mut heard: Vec<(&[f32], f32)> = Vec::with_capacity(2_000);
+        heard.push((vectors[0].as_slice(), 50.0));
+        heard.push((vectors[1].as_slice(), 32.0));
+        for v in &vectors[2..] {
+            heard.push((v.as_slice(), 3.0));
+        }
+        assert_eq!(people(&heard, SAME).len(), 1);
     }
 
     #[test]
