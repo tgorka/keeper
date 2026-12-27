@@ -107,9 +107,27 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   Settings room, `SettingsPane` adapts between `drill` (`< 768 px`) and `rail` (`>= 768 px`) in a single mounted `SettingsBody`, wires
   `room.within` only for in-room category drill-ins (so direct `revealSection` arrivals close on one `Escape`), and still opens directly
   without `<Ground>` whenever `riverState !== "there"` (Story 1.6 failure recovery untouched).
+- **Whatever leads to a setting lands on it, and proposed texts open on their folder's stone (all-in-river Epic 2, Story 2.2: E02-REQ-05,
+  E02-REQ-06).** One lightweight router (`src/lib/open-setting.ts`, free of static Settings UI and `signals.ts` imports) handles every notice,
+  banner, menu item, dialog, and refusal link across keeper:
+  - `openSetting(section, focusId?, onCommit?)` checks `viewIsThere("settings")` first (refusing with zero state mutation when hidden). On a
+    healthy desktop River (`currentRiverState() === "there"` and not reduced-capability), the 11 `"stone"` sections open the own Settings
+    stone (`own: true`, bypassing any organisation `settings/` folder) drilled straight into `categoryOf(section)` with `focusSection` and
+    `focusId`, scrolling the section into view and landing focus on the named control, heading, or first focusable control once hydrated
+    (`requestAnimationFrame`-guarded against `focusRiver` and StrictMode-safe). The 18 `"room"` sections — and every section when the River
+    is absent, failed, hidden, or reduced-capability — open the Settings view via `goToView("settings", onCommit)`. Both refusal gates
+    (`holdViewDoor` on dirty rooms and `file.leave` on dirty open files) run before mutating `settingsStoneStore`, `settingsUiStore`,
+    `pendingConnectionStore`, or `askedTextsStore`.
+  - `openProposedTexts({ folder, domain, server, link, title })` navigates directly to that folder's stone on the River and opens a lazy
+    inline `FolderTextsStone` review panel (`src/components/settings/folder-texts-stone.tsx`, wrapped in `.dark .room-river
+    .place-stone-surface` tokens, loaded via `JourneyShell.folderTexts` so `journey lazy JS` and the web extension carry zero Settings UI or
+    Tauri IPC) without opening Settings. Waiting folders are matched strictly by `(server, domain, id)` so `All drives` never collides,
+    coexist cleanly with `PlaceStrip`, close on **Back to folder**, **Escape**, or navigating off the folder, and immediately trigger
+    `refreshTexts()` and a folder frame refresh on Approve, Refuse, or Undo. When the River is unavailable or no folder link/domain is
+    known, `openProposedTexts` falls back to Settings › Local socket (`askForTexts`) inside `goToView`'s `onCommit`.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
-  rooms in Back/Forward, Settings categories and short sections on the ordinary stone, and the pure `WindowPlace` contract ready for
-  D-118. Open: external `revealSection` routing (Story 2.2), D-118 device encryption stone component (Story 2.3), Home controls migration
-  (Story 2.4), Keeperbook/Companion migrations, the room's bar with a view's own search.
+  rooms in Back/Forward, Settings categories and short sections on the ordinary stone, unified `openSetting` and inline folder proposed-texts
+  routing, and the pure `WindowPlace` contract ready for D-118. Open: D-118 device encryption stone component (Story 2.3), Home controls
+  migration (Story 2.4), Keeperbook/Companion migrations, the room's bar with a view's own search.

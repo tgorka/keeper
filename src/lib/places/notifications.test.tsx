@@ -37,9 +37,17 @@ import {
   wireProposalsSubscribe,
 } from "@/lib/ipc/client";
 import { keepQuiet } from "@/lib/quiet";
+import { riverFailureStore } from "@/lib/room/river-state";
+import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { platformStore } from "@/lib/stores/platform";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { resetDraftedForTest } from "@/lib/stores/proposed-drafts";
-import { askedTextsStore } from "@/lib/stores/proposed-texts";
+import {
+  askedTextsStore,
+  proposedTextsStoneStore,
+  refreshTexts,
+  resetProposedTextsStoneForTest,
+} from "@/lib/stores/proposed-texts";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { domainFixture, driveFixture, overviewFixture } from "@/test/drives-sync-fixture";
 import {
@@ -52,6 +60,7 @@ import { NO_SOURCE } from "./device-source";
 import type { NoticeSignals } from "./notices";
 import { NotificationsPlace, notificationsVm, SEEN_NOTE } from "./notifications";
 import { publishedStore, showPlaces } from "./published";
+import { requestedNodeStore, resetRequestedPlaceForTest } from "./requested-place";
 import { recordingsSignal, syncSignal } from "./signals";
 import { SyncPlace } from "./sync";
 import { NOT_READ } from "./sync-state";
@@ -106,11 +115,21 @@ beforeEach(() => {
   vi.mocked(recordingStatus).mockReset().mockResolvedValue(IDLE_RECORDING_STATUS);
   vi.mocked(recordingSessionMeta).mockReset();
   resetDraftedForTest();
+  resetRequestedPlaceForTest();
+  resetProposedTextsStoneForTest();
+  riverFailureStore.getState().setFailed(false);
+  capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
+  primaryViewStore.setState({ view: "inbox" });
+  settingsUiStore.getState().clearReveal();
   drafted(async () => ({ revision: 1, drafts: [] }));
   showPlaces(["notifications"]);
 });
 afterEach(() => {
   resetDraftedForTest();
+  resetRequestedPlaceForTest();
+  resetProposedTextsStoneForTest();
+  riverFailureStore.getState().setFailed(false);
+  settingsUiStore.getState().clearReveal();
   resetCoreClientForTest();
   vi.useRealTimers();
 });
@@ -241,19 +260,37 @@ describe("the texts a model proposed", () => {
     await later(0);
   };
 
-  it("say on their folder's stone how many wait, and lead there", async () => {
+  it("say on their folder's stone how many wait, lead directly to the folder stone on the River, refresh immediately, and fall back to Settings when River is absent", async () => {
     waiting(folders[0]);
     await show();
+    expect(proposedTextsStoneStore.getState().folders).toEqual([folders[0]]);
     const [tie] = place()?.ties ?? [];
     expect(tie).toMatchObject({ link: folders[0].link, says: "20 texts wait for you" });
+
+    // With desktop River active: leads straight to the folder's stone without opening Settings.
     act(() => tie.run?.());
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+    expect(requestedNodeStore.getState().link).toBe(folders[0].link);
+    expect(askedTextsStore.getState().folder).toBeNull();
+    expect(settingsUiStore.getState().reveal).toBeNull();
+
+    // refreshTexts() triggers an immediate re-read without waiting 60 s.
+    waiting(folders[0], folders[1]);
+    await act(async () => {
+      await refreshTexts();
+    });
+    expect(proposedTextsStoneStore.getState().folders).toEqual([folders[0], folders[1]]);
+
+    // Without the River: falls back cleanly to Settings › Local socket.
+    riverFailureStore.getState().setFailed(true);
+    primaryViewStore.setState({ view: "inbox" });
+    act(() => tie.run?.());
+    expect(primaryViewStore.getState().view).toBe("settings");
     expect(askedTextsStore.getState().folder).toBe("m-study");
     expect(settingsUiStore.getState().reveal).toMatchObject({
       section: "local-api",
       focusId: "proposed-texts-m-study",
     });
-    settingsUiStore.getState().clearReveal();
-    askedTextsStore.setState({ folder: null });
   });
 
   it("say whose they are where several drives have some", async () => {

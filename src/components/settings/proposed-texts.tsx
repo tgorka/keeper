@@ -32,7 +32,7 @@ import type { ProposedWordsVm } from "@/lib/ipc/gen/ProposedWordsVm";
 import type { TextDecidedVm } from "@/lib/ipc/gen/TextDecidedVm";
 import type { TextFate } from "@/lib/ipc/gen/TextFate";
 import { isIpcError } from "@/lib/panel-kinds";
-import { askedTextsStore, textsHeadingId } from "@/lib/stores/proposed-texts";
+import { askedTextsStore, refreshTexts, textsHeadingId } from "@/lib/stores/proposed-texts";
 import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 
@@ -73,7 +73,7 @@ const reports = {
 
 // ── What was decided while this window is open ─────────────────────────────────────────────────
 
-interface TextsFolder extends ProposedAt {
+export interface TextsFolder extends ProposedAt {
   title: string;
 }
 
@@ -104,10 +104,17 @@ interface TextsState {
   said: Readonly<Record<string, { sentence: string; failed: boolean } | undefined>>;
   /** Moves with every press that ended: what waits is another then. */
   ended: number;
+  /** Moves with every Approve, Refuse, or Undo so the River refreshes waiting counts and frames. */
+  changed: number;
 }
 
-const NOTHING: TextsState = { by: {}, left: {}, pressing: {}, said: {}, ended: 0 };
+const NOTHING: TextsState = { by: {}, left: {}, pressing: {}, said: {}, ended: 0, changed: 0 };
 const textsStore = createStore<TextsState>(() => NOTHING);
+
+function notifyChanged(): void {
+  textsStore.setState(({ changed }) => ({ changed: changed + 1 }));
+  void refreshTexts();
+}
 
 const keyOf = ({ server, domain, folder }: ProposedAt) => JSON.stringify([server, domain, folder]);
 
@@ -187,6 +194,7 @@ async function press(
   }
   pressing(undefined);
   textsStore.setState(({ ended }) => ({ ended: ended + 1 }));
+  notifyChanged();
 }
 
 /** Ask what became of what had no answer, or went from the list by another way than a press here. */
@@ -343,7 +351,11 @@ function DecidedRow({ decided }: { decided: Decided }) {
   const undo = async (eventId: string) => {
     setBusy(true);
     try {
-      became(of, await proposedTextUndo(at, text.proposalId, eventId));
+      const result = await proposedTextUndo(at, text.proposalId, eventId);
+      became(of, result);
+      if (result.fate === "undone") {
+        notifyChanged();
+      }
     } catch (raw: unknown) {
       reports.undo(raw);
       const sentence = syncErrorMessage(raw, "It could not be undone. Try again.");
@@ -389,16 +401,25 @@ function DecidedRow({ decided }: { decided: Decided }) {
 // ── One folder ─────────────────────────────────────────────────────────────────────────────────
 
 /** The texts of `at`, whole, and the press for all of them. */
-function FolderTexts({ at }: { at: TextsFolder }) {
+export function FolderTexts({ at, onChanged }: { at: TextsFolder; onChanged?: () => void }) {
   const { server, domain, folder } = at;
   const key = keyOf(at);
   const [open, setOpen] = useState<readonly ProposedTextVm[] | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
-  const { by, left, ended } = useStore(textsStore);
+  const { by, left, ended, changed } = useStore(textsStore);
   const busy = useStore(textsStore, (state) => state.pressing[key]);
   const said = useStore(textsStore, (state) => state.said[key]);
   const summary = useRef<HTMLParagraphElement>(null);
   const turn = useRef(0);
+  const seenChanged = useRef(changed);
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
+
+  useEffect(() => {
+    if (changed === seenChanged.current) return;
+    seenChanged.current = changed;
+    onChangedRef.current?.();
+  }, [changed]);
 
   const read = useCallback(async () => {
     turn.current += 1;

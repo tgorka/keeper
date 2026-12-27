@@ -82,6 +82,10 @@ close. **All settings** (or **Escape** outside a text field — inside a text fi
 field first) returns to the category list at the exact scroll position and category button. Wide or sensitive sections
 open in the Settings room over the River (`drill` on narrow stones under 768 px, `rail` when wide or full screen,
 keeping one mounted form across resizes), and when the River is absent or failed Settings still opens directly.
+Every notice, banner, menu item, and refusal link that points to a setting routes through the same rule: short sections
+land straight on the Settings stone drilled into their category with the targeted section or field in focus (even when
+the organisation's drive has a `settings/` folder), wide or sensitive sections open the Settings room on that section,
+and cancelling an unsaved edit in a room or open file leaves nothing waiting behind.
 
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
@@ -140,10 +144,14 @@ together on the right bank.
   few lines under its name; the arrow at their end shows all of it, of each drive the stone is in. A file shows itself in
   the viewer. A small spark before a text says that a model wrote it, and `Out of date` that what it was made from has
   changed since; point at the spark for more. What nobody described says nothing.
-- **What a model wants to say of a folder waits for you.** The folder's stone says `20 texts wait for you`, and Notifications
-  has a row for it. Both lead to Settings › Local socket, where every text of the folder and of what is in it stands
-  beside the words it would replace. One press approves those that are ticked, another refuses them; what cannot be
-  approved any more stays open with the reason, and each approved one can be undone by itself until keeper's window closes.
+- **What a model wants to say of a folder waits on that folder's stone.** The folder's stone says `20 texts wait for you`
+  (beside any module strip on that folder, matched strictly to that folder's drive and server), and Notifications has a row
+  for it. Pressing either opens and decides the folder's proposed texts right on that folder's stone without leaving for
+  Settings: every text of the folder and of what is in it stands beside the words it would replace. One press approves
+  those that are ticked, another refuses them; what cannot be approved any more stays open with the reason, each approved
+  one can be undone by itself until keeper's window closes, and any decision refreshes the folder and Notifications right
+  away. **Back to folder** or **Escape** returns to the folder's file list. When the River is not active, the lead falls
+  back to Settings › Local socket.
 - **A topic lists what carries its tag.** A folder with `keeper:tag` stands for that tag: beside what it contains, its
   stone lists every folder and file of its drive tagged so, or with a tag below it, once each. `product` lists what is
   tagged `product/benchmarks`, never what is tagged `products`, nor the folder the topic lies in. Nothing moves: a page

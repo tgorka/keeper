@@ -27,6 +27,12 @@ import type {
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { keepQuiet } from "@/lib/quiet";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  proposedTextsStoneStore,
+  resetProposedTextsStoneForTest,
+} from "@/lib/stores/proposed-texts";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 import {
   findNodes,
   RIVER_DOMAIN,
@@ -210,11 +216,105 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
   });
 
   it("says no drive is on this device, with Settings › Drives and a breadcrumb", async () => {
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    settingsUiStore.getState().clearReveal();
     fakeClient([]);
     render(<RiverView />);
     expect(await screen.findByText("No drive is on this device.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Settings › Drives" })).toBeInTheDocument();
+    const driveSettings = screen.getByRole("button", { name: "Settings › Drives" });
+    expect(driveSettings).toBeInTheDocument();
     expect(within(breadcrumb()).getByText("No drive")).toBeInTheDocument();
+
+    fireEvent.click(driveSettings);
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(settingsUiStore.getState().reveal).toEqual({ section: "sync", focusId: null });
+    settingsUiStore.getState().clearReveal();
+  });
+
+  it("opens waiting proposed texts right on their folder stone without Settings and closes on folder change (E02-REQ-06)", async () => {
+    resetProposedTextsStoneForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    settingsUiStore.getState().clearReveal();
+    fakeClient();
+    const onChangedSpy = vi.fn();
+    const FakeFolderTexts = ({
+      at,
+      onClose,
+      onChanged,
+    }: {
+      at: { server: string; domain: string; folder: string; title: string };
+      onClose: () => void;
+      onChanged: () => void;
+    }) => (
+      <div data-testid="fake-folder-texts">
+        <span>{`Review ${at.folder} (${at.domain})`}</span>
+        <button type="button" onClick={onClose}>
+          Back to folder
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            onChangedSpy();
+            onChanged();
+          }}
+        >
+          Trigger change
+        </button>
+      </div>
+    );
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      folderTexts: async () => FakeFolderTexts,
+    };
+    // Seed a waiting folder matching RIVER_IDS.root's exact (server, domain, id) AND a colliding bare id on another server.
+    proposedTextsStoneStore.getState().setFolders([
+      {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        id: RIVER_IDS.root,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.root}`,
+        title: "Root",
+        count: 4,
+        newest: "j1",
+        newestAtMs: 1_000,
+      },
+      {
+        server: "https://other-server.example",
+        domain: RIVER_DOMAIN.domain,
+        id: RIVER_IDS.root,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.root}`,
+        title: "Root",
+        count: 9,
+        newest: "j2",
+        newestAtMs: 1_000,
+      },
+    ]);
+
+    try {
+      render(<RiverView shell={shell} />);
+      const barButton = await screen.findByRole("button", { name: "4 texts wait for you" });
+      expect(barButton).toBeInTheDocument();
+      // Colliding entry from another server must NOT appear!
+      expect(screen.queryByRole("button", { name: /9 texts wait/ })).toBeNull();
+
+      fireEvent.click(barButton);
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
+        `Review ${RIVER_IDS.root} (${RIVER_DOMAIN.domain})`,
+      );
+      expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+      expect(settingsUiStore.getState().reveal).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Trigger change" }));
+      expect(onChangedSpy).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "Back to folder" }));
+      expect(screen.queryByTestId("fake-folder-texts")).toBeNull();
+      expect(
+        await screen.findByRole("button", { name: "4 texts wait for you" }),
+      ).toBeInTheDocument();
+    } finally {
+      resetProposedTextsStoneForTest();
+    }
   });
 
   it("shows a loading crumb while the drives are read, never 'No drive'", async () => {

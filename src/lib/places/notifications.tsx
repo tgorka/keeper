@@ -144,8 +144,8 @@ function textTies({ texts }: NoticeSignals): PlaceTie[] {
   const folders = texts.value?.folders ?? [];
   // A stone may be of several drives: then each says whose it speaks of.
   const several = new Set(folders.map(({ domain }) => domain)).size > 1;
-  return folders.map(({ id, link, domain, count }) => {
-    const target = leadTo({ to: "texts", folder: id });
+  return folders.map(({ server, id, link, domain, title, count }) => {
+    const target = leadTo({ to: "texts", folder: id, domain, server, link, title });
     return {
       link,
       verb: "Tells of",
