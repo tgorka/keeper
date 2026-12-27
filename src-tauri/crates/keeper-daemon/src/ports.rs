@@ -134,7 +134,13 @@ fn sorted_drive_keys(database: &str, drives: &[keeper_files_api::view::DriveVm])
 }
 
 fn ensure_subscribed(source: &keeper_ports::Source, files: &Files) -> Result<(), String> {
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let drives = files.drives().map_err(|error| error.to_string())?;
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let drive_keys = sorted_drive_keys(&source.database, &drives);
     let weak = Arc::downgrade(&source.replica);
     {
@@ -151,10 +157,16 @@ fn ensure_subscribed(source: &keeper_ports::Source, files: &Files) -> Result<(),
         }
     }
     for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
+        if keeper_private::deadline_over() {
+            return Err("search_too_long".to_owned());
+        }
         source
             .replica
             .subscribe(unit)
             .map_err(|error| error.to_string())?;
+    }
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
     }
     let subscribed = files
         .subscribe_drives()
@@ -188,9 +200,15 @@ pub fn open_files_with(
     transfer: bool,
     subscribe: bool,
 ) -> Result<Files, String> {
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let (link, files) = build(hq, domain, transfer)?;
     if !subscribe {
         return Ok(files);
+    }
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
     }
     ensure_subscribed(&link.source, &files)?;
     Ok(files)

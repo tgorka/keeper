@@ -136,16 +136,25 @@ const OPEN_FOR: Duration = Duration::from_secs(5);
 
 impl ToJudge {
     fn open(&self, at: At<'_>) -> Option<Arc<Files>> {
+        if keeper_private::deadline_over() {
+            return None;
+        }
         let target = DomainTarget {
             server: at.server.to_owned(),
             domain: at.domain.to_owned(),
         };
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if keeper_private::deadline_over() {
+            return None;
+        }
         open.retain(|(_, since, _)| since.elapsed() < OPEN_FOR);
         if let Some((.., files)) = open.iter().find(|(of, ..)| *of == target) {
             return Some(Arc::clone(files));
         }
         let files = (chosen(&self.bindings, &target).ok()?.open)().ok()?;
+        if keeper_private::deadline_over() {
+            return None;
+        }
         let files = Arc::new(files);
         if files.transfer.is_some() {
             open.push((target, Instant::now(), Arc::clone(&files)));
@@ -5608,5 +5617,294 @@ mod tests {
             .expect("follow-up query must succeed");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["id"], file_id);
+    }
+
+    #[test]
+    fn to_judge_open_and_query_drives_abort_on_deadline() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use keeper_ports::{
+            BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+            ReplicaState, RowOp, RowWrites, RowsAt, Source, Unit, UploadRefusal, WindowBase,
+            WindowState,
+        };
+        use keeper_private::Texts as _;
+        use keeper_testkit::tables::Tables;
+        use serde_json::{Map, Value};
+        use sha2::{Digest as _, Sha256};
+
+        struct DrivesCountingReplica {
+            inner: Arc<Tables>,
+            off: Arc<AtomicBool>,
+            after_cancel: Arc<AtomicUsize>,
+        }
+
+        impl Replica for DrivesCountingReplica {
+            fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                if self.off.load(Ordering::SeqCst) {
+                    self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.query(sql, params)
+            }
+            fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+                if self.off.load(Ordering::SeqCst) {
+                    self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.query_at(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &WindowBase,
+                units: &[String],
+            ) -> Result<Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<CommandResult, ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now()
+            }
+            fn state(&self) -> ReplicaState {
+                self.inner.state()
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close()
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tables = Arc::new(Tables::new());
+        let domain = "mine";
+        let server = "https://hq.example";
+        let layout = crate::Layout::under(&dir.path().join("state"));
+        let body = b"Open note.\n";
+        let cid = format!("sha256:{:x}", Sha256::digest(body));
+
+        // 1. Cancellation while waiting on `ToJudge::open`'s mutex must abort
+        // before invoking the opener closure or running any SQL.
+        {
+            let off = Arc::new(AtomicBool::new(false));
+            let after_cancel = Arc::new(AtomicUsize::new(0));
+            let opener_calls = Arc::new(AtomicUsize::new(0));
+            let entering = Arc::new(AtomicBool::new(false));
+            let files_source = Source {
+                database: domain.to_owned(),
+                replica: Arc::new(DrivesCountingReplica {
+                    inner: Arc::clone(&tables),
+                    off: Arc::clone(&off),
+                    after_cancel: Arc::clone(&after_cancel),
+                }),
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            };
+            let to_judge = Arc::new(ToJudge {
+                bindings: Arc::new(vec![FilesBinding {
+                    server: server.to_owned(),
+                    domain: domain.to_owned(),
+                    open: Arc::new({
+                        let layout = layout.clone();
+                        let files_source = files_source.clone();
+                        let opener_calls = Arc::clone(&opener_calls);
+                        move || {
+                            opener_calls.fetch_add(1, Ordering::SeqCst);
+                            let files = Files::new(server, files_source.clone(), None, &layout)
+                                .map_err(|e| e.to_string())?;
+                            let _ = files.drives().map_err(|e| e.to_string())?;
+                            Ok(files)
+                        }
+                    }),
+                }]),
+                open: Mutex::default(),
+            });
+
+            let guard = to_judge.open.lock().expect("lock open");
+            let worker_judge = Arc::clone(&to_judge);
+            let worker_off = Arc::clone(&off);
+            let worker_entering = Arc::clone(&entering);
+            let worker_cid = cid.clone();
+            let handle = std::thread::spawn(move || {
+                keeper_private::with_deadline(
+                    Instant::now() + Duration::from_secs(60),
+                    worker_off,
+                    move || {
+                        worker_entering.store(true, Ordering::Release);
+                        worker_judge.here(
+                            At {
+                                server,
+                                domain,
+                                entry: "01J00000000000000000000006",
+                            },
+                            &worker_cid,
+                            1024,
+                        )
+                    },
+                )
+            });
+            while !entering.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            off.store(true, Ordering::SeqCst);
+            drop(guard);
+
+            assert!(handle.join().expect("joined").is_none());
+            assert_eq!(opener_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(after_cancel.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Cancellation inside the opener closure right before `files.drives()`
+        // must execute ZERO SQL statements in `query_drives`.
+        {
+            let off = Arc::new(AtomicBool::new(false));
+            let after_cancel = Arc::new(AtomicUsize::new(0));
+            let opener_calls = Arc::new(AtomicUsize::new(0));
+            let files_source = Source {
+                database: domain.to_owned(),
+                replica: Arc::new(DrivesCountingReplica {
+                    inner: Arc::clone(&tables),
+                    off: Arc::clone(&off),
+                    after_cancel: Arc::clone(&after_cancel),
+                }),
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            };
+            let to_judge = ToJudge {
+                bindings: Arc::new(vec![FilesBinding {
+                    server: server.to_owned(),
+                    domain: domain.to_owned(),
+                    open: Arc::new({
+                        let layout = layout.clone();
+                        let files_source = files_source.clone();
+                        let off = Arc::clone(&off);
+                        let opener_calls = Arc::clone(&opener_calls);
+                        move || {
+                            opener_calls.fetch_add(1, Ordering::SeqCst);
+                            let files = Files::new(server, files_source.clone(), None, &layout)
+                                .map_err(|e| e.to_string())?;
+                            off.store(true, Ordering::SeqCst);
+                            let _ = files.drives().map_err(|e| e.to_string())?;
+                            Ok(files)
+                        }
+                    }),
+                }]),
+                open: Mutex::default(),
+            };
+            let answer = keeper_private::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                Arc::clone(&off),
+                || {
+                    to_judge.here(
+                        At {
+                            server,
+                            domain,
+                            entry: "01J00000000000000000000006",
+                        },
+                        &cid,
+                        1024,
+                    )
+                },
+            );
+            assert!(answer.is_none());
+            assert_eq!(opener_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                after_cancel.load(Ordering::SeqCst),
+                0,
+                "query_drives must execute ZERO SQL after cancellation"
+            );
+        }
     }
 }
