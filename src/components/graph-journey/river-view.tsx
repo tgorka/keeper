@@ -3398,7 +3398,7 @@ export default function RiverView({
   const { goTo: goToNode, failures } = river;
   const { leave: leaveFile, open: putFile } = file;
   const { leave: leaveRawFile } = rawFile;
-  const { press } = walk;
+  const { press, ticket } = walk;
   const { leave: leaveHere } = walk;
   const goTo = useCallback(
     (to: RiverFocus) => {
@@ -3457,12 +3457,14 @@ export default function RiverView({
       const snap = raw as AgentRiverSnap | null;
       if (snap === null) return;
       // A file that is on its way is not wanted any more, and one that is open says whether it may go.
-      press();
+      const asked = press();
       const { openLeaf: open } = agentShowRef.current;
       // The very file they had open before stays as it is, with what they wrote in it.
       const stays =
         open !== null && snap.openLeaf !== null && samePlace(open.place, snap.openLeaf.place);
       const go = () => {
+        // Asked for something else while the file thought: that stands now.
+        if (asked !== ticket()) return;
         const cur = agentShowRef.current;
         if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
         else cur.endSearch();
@@ -3530,7 +3532,7 @@ export default function RiverView({
       unregister();
       unsub();
     };
-  }, [detached, failures, goTo, putFile, leaveRawFile, press]);
+  }, [detached, failures, goTo, putFile, leaveRawFile, press, ticket]);
 
   // A row picked, a filter or a search begun after a link was opened is the later choice: the map may
   // still arrive, but the link's note is not selected over it. What stood there before is not one.

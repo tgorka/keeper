@@ -150,3 +150,23 @@ it("is asked before the way back from an agent's show, unless it was open before
   await waitFor(() => expect(leaf()).toBeNull());
   expect(went).toHaveBeenCalledTimes(2);
 });
+
+it("does not go back once something else was shown while the file thought", async () => {
+  await opened();
+  const before = mountedRiver()?.snapshot();
+  ask("f-notes-0");
+  await shown("f-notes-0");
+  let answer = (_: boolean) => {};
+  mayGo.mockReturnValue(
+    new Promise((resolve) => {
+      answer = resolve;
+    }),
+  );
+  const went = vi.fn();
+  await act(async () => mountedRiver()?.restore(before, went));
+  await waitFor(() => expect(mayGo).toHaveBeenCalledOnce());
+  ask("f-notes-1");
+  await act(async () => answer(true));
+  await shown("f-notes-1");
+  expect(went).not.toHaveBeenCalled();
+});
