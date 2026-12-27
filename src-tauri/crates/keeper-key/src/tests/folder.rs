@@ -40,13 +40,14 @@ use crate::folder::{
     assert_bare_locked_at, assert_bare_locked_at_async, check_bare_entries,
     check_gocryptfs_version, check_sentinel_owner_and_type, classify_expected_fuse_mount,
     classify_mount_status, classify_unmount_target, clean_closed_folder, cleanup_partial_mount,
-    combine_mount_and_cleanup, confirm_bare_relocked, drive_label, find_busy_holders,
-    find_gocryptfs, finish_with_relock, inspect_mountinfo, mount_status, parse_gocryptfs_version,
-    parse_mountinfo, poll_unmount_status_bounded, prepare_bare_folder, race_alive_with_cancel,
-    recv_fuse_fd, recv_fuse_fd_async, scan_proc_root, sentinel_path, spawn_stderr_drain,
+    combine_mount_and_cleanup, confirm_bare_relocked, confirm_dead_mount_cleared,
+    decide_partial_cleanup_action, drive_label, find_busy_holders, find_gocryptfs,
+    finish_with_relock, inspect_mountinfo, mount_status, parse_gocryptfs_version, parse_mountinfo,
+    poll_unmount_status_bounded, prepare_bare_folder, race_alive_with_cancel, recv_fuse_fd,
+    recv_fuse_fd_async, scan_proc_root, sentinel_path, spawn_stderr_drain,
     stage_non_dumpable_gocryptfs, validate_runtime_dir, verify_and_lock_bare,
     verify_and_lock_bare_sync, verify_bare_sentinel_if_searchable, BusyScan, FolderConfig,
-    FolderError, HolderKind, MountStatus, MountedFolder, UnmountTarget,
+    FolderError, HolderKind, MountStatus, MountedFolder, PartialCleanupAction, UnmountTarget,
 };
 
 #[test]
@@ -224,17 +225,33 @@ fn mountinfo_parser_matches_exact_escaped_bind_and_nested_mounts() {
     assert!(exact_parent.is_empty());
     assert!(nested_parent);
 
-    // B4 + Bloker 4: ONLY `ENOTCONN` on a single unstacked root keeper FUSE mount
-    // classifies as `Dead`; any other `statfs` error propagates as `Err`!
+    // B4 + Bloker 4 + Round 5: ONLY `ENOTCONN` on a single unstacked root
+    // keeper FUSE mount classifies as `Dead(mount_id)` carrying the exact
+    // observed `mount_id`; any other `statfs` error propagates as `Err`!
     assert_eq!(
         classify_mount_status(&exact_fuse, false, Err(Errno::NOTCONN)).unwrap(),
-        MountStatus::Dead
+        MountStatus::Dead(105)
     );
     assert!(classify_mount_status(&exact_fuse, true, Err(Errno::NOTCONN)).is_err());
     assert!(classify_mount_status(&exact_bind, false, Err(Errno::NOTCONN)).is_err());
     assert!(classify_mount_status(&exact_fuse, false, Err(Errno::IO)).is_err());
     assert!(classify_mount_status(&exact_fuse, false, Err(Errno::CONNABORTED)).is_err());
     assert!(classify_mount_status(&exact_fuse, false, Err(Errno::ACCESS)).is_err());
+
+    // Round 5 #2: post-unmount `mount_status` errors and lingering mounts MUST
+    // map to `FolderError::UnmountFailed` (`is_teardown_failure()`), never `Io`.
+    confirm_dead_mount_cleared(Ok(MountStatus::None)).unwrap();
+    for bad in [
+        Ok(MountStatus::Live),
+        Ok(MountStatus::Dead(105)),
+        Err(io::Error::other("procfs read failed")),
+    ] {
+        let err = confirm_dead_mount_cleared(bad).unwrap_err();
+        assert!(
+            matches!(err, FolderError::UnmountFailed(_)) && err.is_teardown_failure(),
+            "post-unmount dead check failure must be UnmountFailed: {err}"
+        );
+    }
 
     // Non-canonical trailing slash / dot segments are refused by `mount_status` (B4).
     assert!(mount_status(Path::new("/home/alice/keeper/")).is_err());
@@ -1885,16 +1902,29 @@ async fn bare_relock_failure_takes_priority_over_validation_errors() {
     assert_eq!(fs::symlink_metadata(&ok_dir).unwrap().mode() & 0o777, 0);
 
     // 3. `assert_bare_locked_at` (and async wrapper) returns `RelockFailed`
-    //    (not `BareFolderDamaged`/`Io`) when `bare_fd` cannot be locked to 0000
-    //    (real kernel check on root-owned `/` where `chmod 0000` gets EPERM).
+    //    (not `BareFolderDamaged`/`Io`) when `bare_fd` cannot be locked to 0000:
+    //    use a 100%-isolated dangling symlink inside `TempDir` opened with
+    //    `O_PATH | O_NOFOLLOW` (mode `0o120777`, `chmod` fails with `ENOENT`
+    //    even if tests are run as root — NEVER touches any system path!).
     let unmounted_path = root.join("not-a-mount");
     fs::create_dir(&unmounted_path).unwrap();
-    let root_fd = rfs::open("/", open_flags, Mode::empty()).unwrap();
-    let root_stat = rfs::fstat(&root_fd).unwrap();
+    let dangling_link = root.join("unrelockable-dangling-link");
+    symlink(
+        root.join("nonexistent-target-inside-tempdir"),
+        &dangling_link,
+    )
+    .unwrap();
+    let unchm_fd = rfs::open(
+        &dangling_link,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let unchm_stat = rfs::fstat(&unchm_fd).unwrap();
     let err = assert_bare_locked_at(
         &unmounted_path,
-        &root_fd,
-        (root_stat.st_dev, root_stat.st_ino),
+        &unchm_fd,
+        (unchm_stat.st_dev, unchm_stat.st_ino),
     )
     .unwrap_err();
     assert!(
@@ -1903,8 +1933,8 @@ async fn bare_relock_failure_takes_priority_over_validation_errors() {
     );
     let err_async = assert_bare_locked_at_async(
         &unmounted_path,
-        &root_fd,
-        (root_stat.st_dev, root_stat.st_ino),
+        &unchm_fd,
+        (unchm_stat.st_dev, unchm_stat.st_ino),
     )
     .await
     .unwrap_err();
@@ -2161,35 +2191,73 @@ async fn unmount_clean_death_and_partial_cleanup_refuse_foreign_mount_and_kill_c
     );
     assert_pid_dead_and_reaped(pid_b, "unmount");
 
-    // (c) `cleanup_partial_mount` on foreign mount `/proc` with live child.
-    let child_c = tokio::process::Command::new("sleep")
-        .arg("60")
-        .spawn()
-        .unwrap();
-    let pid_c = child_c.id().unwrap();
-    let bare_fd_c = rfs::open(&bare_dir, open_flags, Mode::empty()).unwrap();
-    let st_c = rfs::fstat(&bare_fd_c).unwrap();
-    let err_c = cleanup_partial_mount(
-        Some(child_c),
-        None,
-        &fake_fm,
-        Path::new("/proc"),
-        Some(999_993),
-        &root.join("ctl-c"),
-        &bare_fd_c,
-        (st_c.st_dev, st_c.st_ino),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(err_c, FolderError::UnmountFailed(_)),
-        "cleanup_partial_mount on foreign mount must return UnmountFailed: {err_c}"
+    // Round 5 #3: partial-mount cleanup NEVER authorizes `fusermount3` when
+    // `expected_mount_id` is `None` (even for a keeper-labeled `Owned` mount!),
+    // or when `mount_id` does not match.
+    assert_eq!(
+        decide_partial_cleanup_action(None, UnmountTarget::Absent),
+        PartialCleanupAction::Nothing
     );
-    assert!(
-        !marker.exists(),
-        "cleanup_partial_mount must NEVER invoke fusermount3 on a foreign mount"
+    assert_eq!(
+        decide_partial_cleanup_action(Some(77), UnmountTarget::Absent),
+        PartialCleanupAction::Nothing
     );
-    assert_pid_dead_and_reaped(pid_c, "cleanup_partial_mount");
+    assert_eq!(
+        decide_partial_cleanup_action(None, UnmountTarget::Owned(77)),
+        PartialCleanupAction::Refuse
+    );
+    assert_eq!(
+        decide_partial_cleanup_action(None, UnmountTarget::ForeignOrStacked),
+        PartialCleanupAction::Refuse
+    );
+    assert_eq!(
+        decide_partial_cleanup_action(Some(77), UnmountTarget::Owned(88)),
+        PartialCleanupAction::Refuse
+    );
+    assert_eq!(
+        decide_partial_cleanup_action(Some(77), UnmountTarget::ForeignOrStacked),
+        PartialCleanupAction::Refuse
+    );
+    assert_eq!(
+        decide_partial_cleanup_action(Some(77), UnmountTarget::Owned(77)),
+        PartialCleanupAction::Unmount(77)
+    );
+
+    // (c) `cleanup_partial_mount` on foreign mount `/proc` with live child,
+    //     both with a pinned `Some(mount_id)` AND with `None` (early cleanup).
+    for (label, mount_id_opt) in [
+        ("cleanup_partial_mount(Some)", Some(999_993)),
+        ("cleanup_partial_mount(None)", None),
+    ] {
+        let child_c = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid_c = child_c.id().unwrap();
+        let bare_fd_c = rfs::open(&bare_dir, open_flags, Mode::empty()).unwrap();
+        let st_c = rfs::fstat(&bare_fd_c).unwrap();
+        let err_c = cleanup_partial_mount(
+            Some(child_c),
+            None,
+            &fake_fm,
+            Path::new("/proc"),
+            mount_id_opt,
+            &root.join("ctl-c"),
+            &bare_fd_c,
+            (st_c.st_dev, st_c.st_ino),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_c, FolderError::UnmountFailed(_)),
+            "{label} on foreign/unverified mount must return UnmountFailed: {err_c}"
+        );
+        assert!(
+            !marker.exists(),
+            "{label} must NEVER invoke fusermount3 without a verified mount_id"
+        );
+        assert_pid_dead_and_reaped(pid_c, label);
+    }
 
     fs::set_permissions(&bare_dir, fs::Permissions::from_mode(0o700)).unwrap();
 }
