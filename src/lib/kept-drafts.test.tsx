@@ -132,6 +132,17 @@ describe("unsaved text", () => {
     leave();
     expect(onBlur).toHaveBeenCalledTimes(1);
   });
+  it("handles nested leaveKeepingDrafts calls without dropping drafts or nesting flushSync", async () => {
+    render(<Page name="nested" />);
+    await typed("nested", "kept across outer and room door");
+    act(() =>
+      leaveKeepingDrafts(() => {
+        leaveKeepingDrafts(() => show(false));
+      }),
+    );
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(takeDraft("nested")?.text).toBe("kept across outer and room door");
+  });
 
   it("reserves a taken draft synchronously for one opening while still allowing same-opening replay (B7c)", async () => {
     keepDraft({ key: "shared", text: "once" });

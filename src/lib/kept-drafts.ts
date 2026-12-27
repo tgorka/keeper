@@ -60,6 +60,13 @@ export function leaveKeepingDrafts(go: () => void, of: Element = document.docume
   const { activeElement } = document;
   // Nothing blurs a field that is unmounted, so what saves on blur is told here.
   if (activeElement instanceof HTMLElement && of.contains(activeElement)) activeElement.blur();
+  // Already inside an enclosing `leaveKeepingDrafts` flush (for instance when a link or
+  // `window.show` calls `setView` and a standing room's `holdViewDoor` also wraps the switch):
+  // run inline so we never nest `flushSync` or clear `leaving` before the outer flush completes.
+  if (leaving) {
+    go();
+    return;
+  }
   leaving = true;
   try {
     // The editors unmount before this returns, and not in some later render.

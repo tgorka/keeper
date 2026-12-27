@@ -388,6 +388,16 @@ static CONTRIBUTIONS: keeper_runtime_api::Contributions = keeper_runtime_api::Co
         condition: keeper_runtime_api::Condition::ALWAYS,
         web: true,
     }],
+    actions: &[keeper_runtime_api::ActionContribution {
+        id: "open-river",
+        title: "Open River",
+        category: "Navigation",
+        keywords: &["river", "map", "journey"],
+        shortcut: None,
+        requires_open_chat: false,
+        toggle_group: None,
+        condition: keeper_runtime_api::Condition::ALWAYS,
+    }],
     slots: api::AGENT_SLOTS,
     commands: &[keeper_runtime_api::CommandContribution {
         module: api::MODULE,

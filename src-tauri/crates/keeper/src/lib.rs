@@ -1065,6 +1065,7 @@ pub fn run_with(mode: Mode) {
                 app.on_menu_event(|app, event| {
                     menu::handle_menu_event(app, event.id().as_ref());
                 });
+                menu::watch_menu(app.handle().clone());
             }
 
             // The Linux session's window (Lane L): no toolkit title bar under a

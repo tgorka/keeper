@@ -1099,6 +1099,23 @@ mod tests {
             let slot = registry.slots.iter().find(|slot| slot.id == id);
             assert_eq!(slot.map(|slot| slot.module.as_str()), Some("app"), "{id}");
         }
+        // all-in-river E01-REQ-10: app and graph contribute navigation actions for
+        // every view not already in `keeper_core::palette`.
+        let action_ids: Vec<&str> = runtime.actions().iter().map(|a| a.id).collect();
+        assert_eq!(
+            action_ids,
+            [
+                "open-home",
+                "open-agents",
+                "open-sync",
+                "open-files",
+                "open-notes",
+                "open-keeperbook",
+                "open-graph",
+                "open-settings",
+                "open-river",
+            ]
+        );
     }
 
     /// A module that fills a slot its required host does not declare.

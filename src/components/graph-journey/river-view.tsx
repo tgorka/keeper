@@ -1848,12 +1848,11 @@ export default function RiverView({
     refuse: (sentence) => setRefusal(sentence),
     until: "press",
   });
-  const modalOpen =
-    room?.covered === true ||
-    (file.covers && OpenFile !== null) ||
+  const mapModal =
     (opened !== null && NodeOpen !== null) ||
     (actionDialog !== null && ActionDialog !== null) ||
     (topics !== null && topics.act !== "done" && TopicDialog !== null);
+  const modalOpen = room?.covered === true || (file.covers && OpenFile !== null) || mapModal;
   const [contextMenu, setContextMenu] = useState<MapMenuState | null>(null);
   const RiverMenu = usePressed(RIVER_MENU, contextMenu !== null, {
     close: () => setContextMenu(null),
@@ -1926,7 +1925,8 @@ export default function RiverView({
   // Light, water, lanterns and the calico (journey E02 S5). Motion off — reduced motion at start,
   // or the person's toggle — is K0 → K2 at once too (EXPERIENCE.md › Keyframes): the CSS reads
   // `data-motion`.
-  const covered = shell?.useCovered?.() === true || room?.covered === true;
+  const shellCovered = shell?.useCovered?.() === true;
+  const covered = shellCovered || room?.covered === true;
   const ambience = useAmbience(
     frame === null ? null : landscapeFor(depth),
     frame?.focus ?? null,
@@ -4007,17 +4007,24 @@ export default function RiverView({
   // while River is on screen, before keeper's own views hear them (Alt 1 to 5 are theirs on Linux).
   const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
   fromNowhere.current = (event) => {
+    if (shellCovered) return;
+    if (
+      document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !== null
+    )
+      return;
+    const key = placeKey(event);
+    if (key === null) return;
     const { target } = event;
-    // The flags are the flags in a view too, on the stone and in full screen.
+    // The flags are the flags everywhere while River stands (map, room, sidebar/banners, and
+    // non-editing open files in stone or full screen); every other place key keeps its own bounds.
     const inRoom = room !== null && (room.covered || file.owns(event));
-    if (!inRoom) {
-      if (covered || modalOpen) return;
+    if (key.type === "flag") {
+      if (mapModal) return;
+    } else {
+      if (inRoom || covered || modalOpen) return;
       if (target !== document.body && target !== document.documentElement) return;
       if (file.owns(event)) return;
     }
-    if (document.querySelector('[role="dialog"], [aria-modal="true"]') !== null) return;
-    const key = placeKey(event);
-    if (key === null || (inRoom && key.type !== "flag")) return;
     event.preventDefault();
     event.stopPropagation();
     onPlacesKey(key);

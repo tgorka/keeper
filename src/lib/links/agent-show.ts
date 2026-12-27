@@ -15,9 +15,14 @@ import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { capabilitiesStore } from "@/lib/stores/capabilities";
 import { inClient } from "@/lib/stores/companion-inside";
-import { type FilesTarget, filesTargetStore, showEntryInFiles } from "@/lib/stores/files-target";
+import { type FilesTarget, filesTargetStore } from "@/lib/stores/files-target";
 import { hiddenViews } from "@/lib/stores/home";
-import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import {
+  hasViewDoor,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import {
   agentShown,
@@ -129,13 +134,31 @@ function canShowView(id: string): boolean {
   );
 }
 
-function switchViewKeepingDrafts(view: PrimaryView): void {
-  if (primaryViewStore.getState().view !== view) {
-    leaveKeepingDrafts(() => primaryViewStore.getState().setView(view));
+/**
+ * Switch to `view` while keeping drafts, honoring any standing room's `holdViewDoor`.
+ *
+ * When a room holds `viewDoor` and `view` differs from the current view, `Ground`
+ * wraps the actual commit in `leaveKeepingDrafts` AFTER `beforeLeave` approves —
+ * skipping an outer `leaveKeepingDrafts` prevents blurring `document.activeElement`
+ * before the user answers an async unsaved-work prompt, and `onCommit` fires only
+ * if and when the switch commits.
+ */
+function switchViewKeepingDrafts(view: PrimaryView, onCommit?: () => void): void {
+  if (hasViewDoor() && primaryViewStore.getState().view !== view) {
+    primaryViewStore.getState().setView(view, onCommit);
+    return;
   }
+  leaveKeepingDrafts(() => primaryViewStore.getState().setView(view, onCommit));
 }
 
-function openPathTarget(event: Extract<WindowShowEvent, { kind: "path" }>): void {
+/** Monotonic token invalidating in-flight `findInDrives` lookups superseded by a newer apply/Back/dismiss. */
+let pendingApplyToken = 0;
+
+function openPathTarget(
+  event: Extract<WindowShowEvent, { kind: "path" }>,
+  commitActive: () => void,
+  token: number,
+): void {
   if (!canShowView("files")) {
     return;
   }
@@ -148,15 +171,21 @@ function openPathTarget(event: Extract<WindowShowEvent, { kind: "path" }>): void
       // It was asked for itself: a file opens, as one a link leads to does.
       open: true,
     };
-    leaveKeepingDrafts(() => showEntryInFiles(place));
+    switchViewKeepingDrafts("files", () => {
+      if (token !== pendingApplyToken) return;
+      commitActive();
+      filesTargetStore.getState().show(place);
+    });
     return;
   }
   void findInDrives(event.domain, event.path)
     .then((place) => {
-      if (place === null) return;
-      // Only apply if this event is still the active one.
-      if (agentShowStore.getState().active?.seq !== event.seq) return;
-      leaveKeepingDrafts(() => showEntryInFiles({ ...place, open: true }));
+      if (place === null || token !== pendingApplyToken) return;
+      switchViewKeepingDrafts("files", () => {
+        if (token !== pendingApplyToken) return;
+        commitActive();
+        filesTargetStore.getState().show({ ...place, open: true });
+      });
     })
     .catch(logFailure("window.show.path"));
 }
@@ -183,6 +212,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
   },
 
   apply(event) {
+    const token = ++pendingApplyToken;
     const state = get();
     // Keep the person's ORIGINAL place from before the first agent show in a row.
     const returnTo: AgentShowReturnTo = state.returnTo ?? {
@@ -190,23 +220,26 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
       filesTarget: filesTargetStore.getState().target,
       river: mountedRiver()?.snapshot() ?? null,
     };
-    // Always preserve drafts on the current view (including editors on the same view).
-    leaveKeepingDrafts(() => {
+    const commitActive = () => {
+      if (token !== pendingApplyToken) return;
       set({
         active: event,
         waiting: null,
         returnTo,
         pendingRiverRestore: null,
       });
-    });
+    };
     if (event.kind === "path") {
-      openPathTarget(event);
-    } else if (canShowView("journey")) {
-      switchViewKeepingDrafts("journey" as PrimaryView);
+      openPathTarget(event, commitActive, token);
+    } else if (canShowView(RIVER_VIEW)) {
+      switchViewKeepingDrafts(RIVER_VIEW, commitActive);
+    } else if (!hasViewDoor() && mountedRiver() !== null) {
+      commitActive();
     }
   },
 
   goBack() {
+    const token = ++pendingApplyToken;
     const { returnTo } = get();
     if (returnTo === null) {
       set({ active: null, waiting: null });
@@ -215,17 +248,19 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     const targetView = returnTo.view;
     const riverSnap = returnTo.river;
     const filesSnap = returnTo.filesTarget;
-    set({
-      active: null,
-      waiting: null,
-      returnTo: null,
-      pendingRiverRestore: mountedRiver() === null ? riverSnap : null,
+    switchViewKeepingDrafts(targetView, () => {
+      if (token !== pendingApplyToken) return;
+      set({
+        active: null,
+        waiting: null,
+        returnTo: null,
+        pendingRiverRestore: mountedRiver() === null ? riverSnap : null,
+      });
+      if (targetView === "files" && filesSnap !== null) {
+        filesTargetStore.getState().show(filesSnap);
+      }
+      if (riverSnap !== null) mountedRiver()?.restore(riverSnap);
     });
-    switchViewKeepingDrafts(targetView);
-    if (targetView === "files" && filesSnap !== null) {
-      filesTargetStore.getState().show(filesSnap);
-    }
-    if (riverSnap !== null) mountedRiver()?.restore(riverSnap);
   },
 
   dismissWaiting() {
@@ -233,6 +268,7 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
   },
 
   dismissActive() {
+    pendingApplyToken += 1;
     set({ active: null, returnTo: null });
   },
 
@@ -253,6 +289,7 @@ providePendingRiverRestore(() => agentShowStore.getState().takePendingRiverResto
 
 /** Reset store state between tests. */
 export function resetAgentShowForTest(): void {
+  pendingApplyToken += 1;
   agentShowStore.setState({
     waiting: null,
     active: null,
