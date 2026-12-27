@@ -832,9 +832,10 @@ export function useRiver(start?: RiverFocus, queries = true): River {
           return;
         }
         now.atlas.forget();
-        for (const drive of now.atlas.drives) invalidateDrive(drive);
         // The stone they go to is read anew by that; read here, the one they left would overtake it.
+        // Nor is a drive stale by this: its frame on the way would land so, and nobody would read it again.
         if (here && (pending.current !== null || recalling.current !== 0)) return;
+        for (const drive of now.atlas.drives) invalidateDrive(drive);
         // A watch that failed or was refused (the graph not here yet) is open again after Retry.
         setWatchEpoch((n) => n + 1);
         void load(now.atlas, here ? now.shown : now.asked, true);
