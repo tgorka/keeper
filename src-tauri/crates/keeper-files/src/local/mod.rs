@@ -601,37 +601,168 @@ pub(crate) fn complete_pending_fence(
     }
 }
 
-/// Minimal header of a live draft or `.copy` file for domain/generation inspection without
-/// requiring the `module` feature.
-#[derive(serde::Deserialize)]
-struct DraftHeader {
-    #[serde(default)]
-    entry_id: Option<String>,
-    #[serde(default)]
+/// Fields inspected during domain cleanup once a live draft or `.copy` file has been
+/// validated as a complete, readable `LiveDraft` with no `.kseal` companion.
+struct DraftCleanupInfo {
+    entry_id: String,
     domain: Option<String>,
-    #[serde(default)]
     membership: Option<i64>,
-    #[serde(default)]
     ambiguous_owner: bool,
 }
 
-enum DraftHeaderRead {
-    Present(DraftHeader),
+enum DraftCleanupRead {
+    Present(DraftCleanupInfo),
     Missing,
-    Malformed,
+    Unreadable,
 }
 
-fn read_draft_header(path: &Path) -> Result<DraftHeaderRead, FilesError> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(DraftHeaderRead::Missing);
-        }
-        Err(error) => return Err(FilesError::storage("live draft", &error)),
+fn strip_sealed_ending(name: &str) -> Option<&str> {
+    let (at, _) = name.rmatch_indices('.').next()?;
+    let (stem, end) = name.split_at(at);
+    keeper_paths::names::same_entry_folded(end, keeper_ports::sealed::SEALED_ENDING).then_some(stem)
+}
+
+fn is_sealed_entry(name: &str) -> bool {
+    strip_sealed_ending(name).is_some()
+}
+
+fn has_sealed_companion(path: &Path) -> std::io::Result<bool> {
+    let mut sealed = path.as_os_str().to_os_string();
+    sealed.push(keeper_ports::sealed::SEALED_ENDING);
+    match std::fs::symlink_metadata(Path::new(&sealed)) {
+        Ok(_) => return Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let (Some(parent), Some(plain_name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Ok(false);
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(header) => Ok(DraftHeaderRead::Present(header)),
-        Err(_) => Ok(DraftHeaderRead::Malformed),
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(|name| {
+            strip_sealed_ending(name)
+                .is_some_and(|stem| keeper_paths::names::same_entry_folded(stem, plain_name))
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "module")]
+fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
+    match crate::live_draft::read_state(path) {
+        crate::live_draft::DraftRead::Absent => DraftCleanupRead::Missing,
+        crate::live_draft::DraftRead::Unreadable => DraftCleanupRead::Unreadable,
+        crate::live_draft::DraftRead::Open(draft) => DraftCleanupRead::Present(DraftCleanupInfo {
+            entry_id: draft.entry_id,
+            domain: draft.domain,
+            membership: draft.membership,
+            ambiguous_owner: draft.ambiguous_owner,
+        }),
+    }
+}
+
+/// Complete `LiveDraft` validation mirror used when `keeper-files` is built without the
+/// `module` feature: requires every mandatory `LiveDraft` field so truncated/partial JSON
+/// is never mistaken for a valid draft and never deleted during departure cleanup.
+#[cfg(not(feature = "module"))]
+fn read_draft_for_cleanup(path: &Path) -> DraftCleanupRead {
+    #[derive(serde::Deserialize)]
+    struct CompleteDraftStep {
+        #[allow(dead_code)]
+        commit: String,
+        #[allow(dead_code)]
+        client: u64,
+        #[allow(dead_code)]
+        clock: u32,
+        #[allow(dead_code)]
+        splices: Vec<keeper_files_api::live_file::LiveTextSplice>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CompleteLiveDraft {
+        entry_id: String,
+        #[allow(dead_code)]
+        actor: String,
+        #[allow(dead_code)]
+        opened_at_ms: i64,
+        #[allow(dead_code)]
+        opened_by_actor: String,
+        #[allow(dead_code)]
+        synced_text: String,
+        #[serde(default)]
+        #[allow(dead_code)]
+        ground_is_sure: bool,
+        #[serde(default)]
+        #[allow(dead_code)]
+        sent: Vec<CompleteDraftStep>,
+        #[allow(dead_code)]
+        text: String,
+        #[allow(dead_code)]
+        crdt: String,
+        #[allow(dead_code)]
+        commits: Vec<String>,
+        #[serde(default)]
+        domain: Option<String>,
+        #[serde(default)]
+        membership: Option<i64>,
+        #[serde(default)]
+        #[allow(dead_code)]
+        membership_unverified: bool,
+        #[serde(default)]
+        ambiguous_owner: bool,
+    }
+
+    match has_sealed_companion(path) {
+        Ok(true) | Err(_) => return DraftCleanupRead::Unreadable,
+        Ok(false) => {}
+    }
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return DraftCleanupRead::Missing;
+        }
+        Err(_) => return DraftCleanupRead::Unreadable,
+    };
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return DraftCleanupRead::Unreadable;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        opts.custom_flags(flags.bits().cast_signed());
+    }
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return DraftCleanupRead::Missing;
+        }
+        Err(_) => return DraftCleanupRead::Unreadable,
+    };
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return DraftCleanupRead::Unreadable;
+    }
+    match serde_json::from_slice::<CompleteLiveDraft>(&bytes) {
+        Ok(draft) => DraftCleanupRead::Present(DraftCleanupInfo {
+            entry_id: draft.entry_id,
+            domain: draft.domain,
+            membership: draft.membership,
+            ambiguous_owner: draft.ambiguous_owner,
+        }),
+        Err(_) => DraftCleanupRead::Unreadable,
     }
 }
 
@@ -795,20 +926,30 @@ pub(crate) fn is_shared_layout(layout: &Layout, store: &LocalStore) -> bool {
                     return true;
                 };
                 let path = item.path();
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_sealed_entry)
+                {
+                    // Standalone `.kseal`/`.KSEAL` files are preserved unconditionally by
+                    // `purge_domain_drafts`, without making a single-domain layout look shared
+                    // and blocking `cache/`/`plans/` cleanup.
+                    continue;
+                }
                 if !path
                     .extension()
                     .is_some_and(|ext| ext == "json" || ext == "copy")
                 {
                     continue;
                 }
-                match read_draft_header(&path) {
-                    Ok(DraftHeaderRead::Present(header))
-                        if header.domain.as_deref().is_some_and(|d| d != domain) =>
+                match read_draft_for_cleanup(&path) {
+                    DraftCleanupRead::Present(info)
+                        if info.domain.as_deref().is_some_and(|d| d != domain) =>
                     {
                         return true;
                     }
-                    Ok(DraftHeaderRead::Present(_) | DraftHeaderRead::Missing) => {}
-                    Ok(DraftHeaderRead::Malformed) | Err(_) => return true,
+                    DraftCleanupRead::Present(_) | DraftCleanupRead::Missing => {}
+                    DraftCleanupRead::Unreadable => return true,
                 }
             }
         }
@@ -884,16 +1025,34 @@ pub(crate) fn classify_unstamped(
 fn mark_draft_ambiguous(path: &Path, is_json: bool) -> Result<(), FilesError> {
     use std::io::Write as _;
     let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
+    if has_sealed_companion(path).map_err(fail)? {
+        return Err(FilesError::Storage(
+            "live draft: sealed companion stands beside ambiguous draft".to_owned(),
+        ));
+    }
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fail(error)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(FilesError::Storage(
+            "live draft: ambiguous draft is not a regular file".to_owned(),
+        ));
+    }
     let _lock = if is_json {
         let lock_path = path.with_added_extension("lock");
         let mut acquired = None;
         for _ in 0..4 {
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&lock_path)
-                .map_err(fail)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600)
+                    .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+            }
+            let file = opts.open(&lock_path).map_err(fail)?;
             match file.try_lock() {
                 Ok(()) if crate::queue::same_inode(&file, &lock_path) => {
                     acquired = Some(Some(file));
@@ -951,7 +1110,15 @@ fn mark_draft_ambiguous(path: &Path, is_json: bool) -> Result<(), FilesError> {
         .map_err(|_| FilesError::Storage("live draft: encode ambiguous marker".to_owned()))?;
     let staging = path.with_added_extension(format!("{}.tmp", ulid::Ulid::new()));
     let write_res = (|| -> Result<(), FilesError> {
-        let mut out = std::fs::File::create(&staging).map_err(fail)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+        }
+        let mut out = opts.open(&staging).map_err(fail)?;
         out.write_all(&encoded).map_err(fail)?;
         out.sync_all().map_err(fail)?;
         Ok(())
@@ -988,8 +1155,8 @@ fn tmp_protected_by_other_or_lock(tmp_path: &Path, departing_domain: &str) -> bo
                 return true;
             }
         }
-        if let Ok(DraftHeaderRead::Present(header)) = read_draft_header(&json_path) {
-            if header
+        if let DraftCleanupRead::Present(info) = read_draft_for_cleanup(&json_path) {
+            if info
                 .domain
                 .as_deref()
                 .is_some_and(|d| d != departing_domain)
@@ -1056,6 +1223,15 @@ fn purge_domain_drafts(
             words_files.push(path);
             continue;
         }
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_sealed_entry)
+        {
+            // Never remove sealed `.kseal`/`.KSEAL` drafts as unknown files.
+            kept_any = true;
+            continue;
+        }
         let is_json = ext == Some("json");
         let is_copy = ext == Some("copy");
         if !is_json && !is_copy {
@@ -1066,34 +1242,28 @@ fn purge_domain_drafts(
             }
             continue;
         }
-        let header = match read_draft_header(&path)? {
-            DraftHeaderRead::Present(header) => header,
-            DraftHeaderRead::Missing => continue,
-            DraftHeaderRead::Malformed => {
+        let info = match read_draft_for_cleanup(&path) {
+            DraftCleanupRead::Present(info) => info,
+            DraftCleanupRead::Missing => continue,
+            DraftCleanupRead::Unreadable => {
                 return Err(FilesError::Storage(
-                    "live draft: malformed header during departure cleanup".to_owned(),
+                    "live draft: unreadable draft during departure cleanup".to_owned(),
                 ));
             }
         };
-        if header.ambiguous_owner {
+        if info.ambiguous_owner {
             kept_any = true;
             continue;
         }
-        let ownership = match header.domain.as_deref() {
+        let ownership = match info.domain.as_deref() {
             Some(d) if d == domain => LegacyOwnership::Mine,
             Some(_) => LegacyOwnership::Other,
-            None => match header.entry_id.as_deref() {
-                Some(entry_id) => {
-                    classify_unstamped(state_dir, store, is_shared, None, entry_id, None)
-                }
-                None if !is_shared => LegacyOwnership::Mine,
-                None => LegacyOwnership::Ambiguous,
-            },
+            None => classify_unstamped(state_dir, store, is_shared, None, &info.entry_id, None),
         };
         match ownership {
             LegacyOwnership::Mine => {
                 let stale = match stale_before {
-                    Some(generation) => crate::membership_is_stale(header.membership, generation),
+                    Some(generation) => crate::membership_is_stale(info.membership, generation),
                     None => true,
                 };
                 if !stale {

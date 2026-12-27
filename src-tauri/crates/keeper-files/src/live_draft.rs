@@ -153,6 +153,27 @@ impl LiveDraft {
     }
 }
 
+/// Outcome of inspecting one live draft file on disk without overwriting or
+/// silently treating a damaged, symlinked, or sealed file as absent.
+pub(crate) enum DraftRead {
+    /// Confirmed absent on disk (no `.kseal` companion and reachable real parent).
+    Absent,
+    /// Parsed into a readable [`LiveDraft`].
+    Open(Box<LiveDraft>),
+    /// Damaged JSON, unreadable file, symlink, non-regular file, unreadable or
+    /// symlinked folder, or a `.kseal` companion stands here. Must be preserved
+    /// untouched byte-for-byte.
+    Unreadable,
+}
+
+/// Unlocked drafts claimed for one `(entry_id, actor)` pair together with the
+/// count of unreadable/sealed candidate files left untouched on disk.
+#[derive(Default)]
+pub(crate) struct ClaimedDrafts {
+    pub drafts: Vec<(OwnedDraft, LiveDraft)>,
+    pub unreadable: usize,
+}
+
 /// Exclusive OS-enforced lock over one session's or recovered draft file (`<draft>.lock`).
 /// While held, no other process or session will adopt, overwrite, or unlink this draft.
 /// Automatically released by the OS if the holding process exits or crashes.
@@ -168,13 +189,36 @@ impl OwnedDraft {
     }
 
     /// Remove only the draft JSON file while keeping this handle's lock intact (for example when
-    /// a post-write check discovers the domain was left).
+    /// a post-write check discovers the domain was left). Never unlinks an unreadable, damaged,
+    /// symlinked, or `.kseal`-companioned draft.
     pub(crate) fn remove_file_only(&self) {
+        if matches!(read_state(&self.path), DraftRead::Unreadable) {
+            tracing::warn!(
+                "files: preserving unreadable live draft untouched instead of removing it"
+            );
+            return;
+        }
         LiveDrafts::remove(&self.path);
     }
 
+    /// Remove only the companion lock file while holding it and drop the lock, leaving the draft
+    /// file itself untouched (for example when preserving an unreadable draft byte-for-byte).
+    pub(crate) fn release_lock_only(self) {
+        LiveDrafts::remove(&draft_lock_path(&self.path));
+        drop(self.lock);
+    }
+
     /// Remove the draft JSON file and then its companion lock file while holding the lock.
+    /// If the draft file on disk is unreadable, damaged, symlinked, or has a `.kseal` companion,
+    /// releases only the `.lock` file and preserves the draft untouched byte-for-byte.
     pub(crate) fn remove(self) {
+        if matches!(read_state(&self.path), DraftRead::Unreadable) {
+            tracing::warn!(
+                "files: preserving unreadable live draft untouched and releasing its lock only"
+            );
+            self.release_lock_only();
+            return;
+        }
         LiveDrafts::remove(&self.path);
         LiveDrafts::remove(&draft_lock_path(&self.path));
         drop(self.lock);
@@ -229,6 +273,14 @@ fn try_lock_live_inode_with(
         if create {
             opts.create(true).truncate(false);
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            if create {
+                opts.mode(0o600);
+            }
+            opts.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+        }
         let file = match opts.open(lock_path) {
             Ok(file) => file,
             Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
@@ -262,10 +314,78 @@ fn try_lock_live_inode_with(
 }
 
 /// Remove an orphan per-draft `.json.lock` file only if nobody holds it (verified live inode) and
-/// its `.json` file is gone. Never touches entry-level `<entry_hex>.lock` files.
+/// its `.json` file (and any `.kseal` companion) is gone. Never touches entry-level
+/// `<entry_hex>.lock` files and never re-walks a symlinked `live-drafts/` folder.
+#[cfg(unix)]
+fn try_remove_unused_lock(lock_path: &Path, json_path: &Path) {
+    use keeper_ports::sealed::{open_folder, LinkedFolder};
+    use rustix::fs::{fstat, openat, statat, unlinkat, AtFlags, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let (Some(dir), Some(lock_name), Some(json_name)) = (
+        lock_path.parent(),
+        lock_path.file_name(),
+        json_path.file_name(),
+    ) else {
+        return;
+    };
+    let Ok(Some(dir_fd)) = open_folder(dir, LinkedFolder::Refused) else {
+        return;
+    };
+    for _ in 0..MAX_LOCK_RETRIES {
+        let Ok(fd) = openat(
+            &dir_fd,
+            lock_name,
+            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return;
+        };
+        let file = std::fs::File::from(fd);
+        match file.try_lock() {
+            Ok(()) => {
+                let (Ok(fd_st), Ok(path_st)) = (
+                    fstat(&file),
+                    statat(&dir_fd, lock_name, AtFlags::SYMLINK_NOFOLLOW),
+                ) else {
+                    return;
+                };
+                if fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino {
+                    drop(file);
+                    continue;
+                }
+                let json_absent = matches!(
+                    statat(&dir_fd, json_name, AtFlags::SYMLINK_NOFOLLOW),
+                    Err(Errno::NOENT)
+                );
+                if json_absent && matches!(has_sealed_companion_in(&dir_fd, json_name), Ok(false)) {
+                    let _ = unlinkat(&dir_fd, lock_name, AtFlags::empty());
+                }
+                drop(file);
+                return;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => return,
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                let json_absent = matches!(
+                    statat(&dir_fd, json_name, AtFlags::SYMLINK_NOFOLLOW),
+                    Err(Errno::NOENT)
+                );
+                if json_absent && matches!(has_sealed_companion_in(&dir_fd, json_name), Ok(false)) {
+                    let _ = unlinkat(&dir_fd, lock_name, AtFlags::empty());
+                }
+                return;
+            }
+            Err(std::fs::TryLockError::Error(_)) => return,
+        }
+    }
+}
+
+#[cfg(not(unix))]
 fn try_remove_unused_lock(lock_path: &Path, json_path: &Path) {
     if let Ok(DraftLockAttempt::Locked(lock)) = try_lock_live_inode(lock_path, false) {
-        if !json_path.exists() {
+        if !json_path.exists() && matches!(has_sealed_companion(json_path), Ok(false)) {
             LiveDrafts::remove(lock_path);
         }
         drop(lock);
@@ -508,7 +628,7 @@ impl LiveDrafts {
         let path = self.new_place(entry_id);
         let lock_path = draft_lock_path(&path);
         for attempt in 0..2 {
-            std::fs::create_dir_all(&self.dir).map_err(fail)?;
+            ensure_real_dir(&self.dir).map_err(fail)?;
             match try_lock_live_inode(&lock_path, true) {
                 Ok(DraftLockAttempt::Locked(lock)) => return Ok(OwnedDraft { path, lock }),
                 Ok(DraftLockAttempt::WouldBlock | DraftLockAttempt::Missing) => {
@@ -518,7 +638,7 @@ impl LiveDrafts {
                 }
                 Err(error) if attempt == 0 && error.kind() == std::io::ErrorKind::NotFound => {
                     // A concurrent purge may have removed the empty `live-drafts/` directory
-                    // right after `create_dir_all`; recreate once and retry.
+                    // right after `ensure_real_dir`; recreate once and retry.
                 }
                 Err(error) => return Err(fail(error)),
             }
@@ -530,7 +650,7 @@ impl LiveDrafts {
 
     /// Attempt to claim exclusive ownership of an existing candidate draft file without blocking,
     /// verifying that the locked fd refers to the live lock file inode. Returns `None` if an
-    /// active writer currently holds its lock or if the file disappeared.
+    /// active writer currently holds its lock or if the file disappeared or is not a regular file.
     pub(crate) fn try_claim(&self, path: &Path) -> Option<OwnedDraft> {
         let lock_path = draft_lock_path(path);
         let lock = match try_lock_live_inode(&lock_path, true) {
@@ -541,7 +661,9 @@ impl LiveDrafts {
                 return None;
             }
         };
-        if !path.is_file() {
+        let is_regular = std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+        if !is_regular {
             Self::remove(&lock_path);
             drop(lock);
             return None;
@@ -550,6 +672,61 @@ impl LiveDrafts {
             path: path.to_path_buf(),
             lock,
         })
+    }
+
+    fn standalone_sealed_candidates(
+        &self,
+        entry_id: &str,
+        actor: &str,
+        plain: &[PathBuf],
+    ) -> usize {
+        let Ok(items) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let entry_hex = format!("{:x}", Sha256::digest(entry_id.as_bytes()));
+        let entry_prefix = format!("{entry_hex}-");
+        let actor_prefix = format!(
+            "{:x}-",
+            Sha256::digest(format!("{entry_id}\0{actor}").as_bytes())
+        );
+        let mut count = 0usize;
+        for item in items.flatten() {
+            let os_name = item.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            let Some(plain_name) = strip_sealed_ending(name) else {
+                continue;
+            };
+            let plain_path = Path::new(plain_name);
+            let is_json = plain_path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| keeper_paths::names::same_entry_folded(ext, "json"));
+            if !is_json {
+                continue;
+            }
+            let matches_entry = plain_path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| {
+                    stem == entry_hex
+                        || stem.starts_with(&entry_prefix)
+                        || stem.starts_with(&actor_prefix)
+                });
+            if !matches_entry {
+                continue;
+            }
+            let already_counted = plain.iter().any(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| keeper_paths::names::same_entry_folded(n, plain_name))
+            });
+            if !already_counted {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Every existing `.json` draft file on disk that may belong to `(entry_id, actor)`: both
@@ -690,66 +867,116 @@ impl LiveDrafts {
 
     /// Claim and read every unlocked draft of `actor` for `entry_id` belonging to this domain and
     /// current membership generation, newest first. Active drafts locked by another live session
-    /// are skipped untouched; stale drafts of this domain from departed generations are purged.
-    pub(crate) fn of_actor_claimed(
-        &self,
-        entry_id: &str,
-        actor: &str,
-    ) -> Vec<(OwnedDraft, LiveDraft)> {
+    /// are skipped untouched; stale drafts of this domain from departed generations are purged;
+    /// unreadable, symlinked, or sealed drafts are left untouched byte-for-byte and counted in
+    /// [`ClaimedDrafts::unreadable`].
+    pub(crate) fn of_actor_claimed(&self, entry_id: &str, actor: &str) -> ClaimedDrafts {
         let DraftMembership::Known(membership) = self.resolve_membership() else {
-            return Vec::new();
+            return ClaimedDrafts::default();
         };
+        match check_parent(&self.dir) {
+            Ok(false) => return ClaimedDrafts::default(),
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(%error, "files: live drafts folder could not be opened");
+                return ClaimedDrafts {
+                    drafts: Vec::new(),
+                    unreadable: 1,
+                };
+            }
+        }
         let domain = membership.domain();
         let current = membership.departures();
         let candidates = self.candidates(entry_id, actor);
+        let mut unreadable = self.standalone_sealed_candidates(entry_id, actor, &candidates);
         if candidates.is_empty() {
-            return Vec::new();
+            return ClaimedDrafts {
+                drafts: Vec::new(),
+                unreadable,
+            };
+        }
+        // Inspect candidates before creating any `.json.lock` so damaged, symlinked, or sealed
+        // files stay completely untouched on disk without orphan locks.
+        let mut readable_paths = Vec::with_capacity(candidates.len());
+        let mut has_unstamped = false;
+        for path in candidates {
+            match read_state(&path) {
+                DraftRead::Absent => {}
+                DraftRead::Unreadable => unreadable += 1,
+                DraftRead::Open(draft) => {
+                    if draft.domain.is_none() && !draft.ambiguous_owner {
+                        has_unstamped = true;
+                    }
+                    readable_paths.push(path);
+                }
+            }
+        }
+        if readable_paths.is_empty() {
+            return ClaimedDrafts {
+                drafts: Vec::new(),
+                unreadable,
+            };
         }
         // Acquire `files-queue.json.lock` ONCE up front whenever any candidate is unstamped so
         // lock order stays strictly `files-queue.json.lock -> per-draft .json.lock` across ALL
         // candidates (never acquiring `files-queue.json.lock` while holding an earlier draft lock).
-        let has_unstamped = candidates
-            .iter()
-            .any(|path| read(path).is_some_and(|d| d.domain.is_none() && !d.ambiguous_owner));
         let _queue_lock = if has_unstamped {
             let Ok(lock) = crate::queue::lock_queue_file(&self.queue_file()) else {
-                return Vec::new();
+                return ClaimedDrafts {
+                    drafts: Vec::new(),
+                    unreadable,
+                };
             };
             Some(lock)
         } else {
             None
         };
         let mut shared: Option<bool> = None;
-        let mut found: Vec<(OwnedDraft, LiveDraft)> = candidates
-            .into_iter()
-            .filter_map(|path| {
-                let owned = self.try_claim(&path)?;
-                let draft = read(owned.path())?;
-                if draft.domain.is_none() && _queue_lock.is_none() {
-                    // Never acquire `files-queue.json.lock` while earlier `OwnedDraft` locks may
-                    // already be held.
-                    return None;
+        let mut found: Vec<(OwnedDraft, LiveDraft)> = Vec::new();
+        for path in readable_paths {
+            let Some(owned) = self.try_claim(&path) else {
+                continue;
+            };
+            let draft = match read_state(owned.path()) {
+                DraftRead::Open(draft) => *draft,
+                DraftRead::Unreadable => {
+                    unreadable += 1;
+                    owned.release_lock_only();
+                    continue;
                 }
-                let is_shared = if draft.domain.is_none() {
-                    *shared.get_or_insert_with(|| self.is_shared())
-                } else {
-                    false
-                };
-                if !self.draft_owned_by_us(&draft, domain, is_shared) {
-                    return None;
+                DraftRead::Absent => {
+                    owned.release_lock_only();
+                    continue;
                 }
-                if draft.is_stale(current) {
-                    owned.remove();
-                    return None;
-                }
-                (draft.entry_id == entry_id && draft.actor == actor && draft.belongs_to(current))
-                    .then_some((owned, draft))
-            })
-            .collect();
+            };
+            if draft.domain.is_none() && _queue_lock.is_none() {
+                // Never acquire `files-queue.json.lock` while earlier `OwnedDraft` locks may
+                // already be held.
+                continue;
+            }
+            let is_shared = if draft.domain.is_none() {
+                *shared.get_or_insert_with(|| self.is_shared())
+            } else {
+                false
+            };
+            if !self.draft_owned_by_us(&draft, domain, is_shared) {
+                continue;
+            }
+            if draft.is_stale(current) {
+                owned.remove();
+                continue;
+            }
+            if draft.entry_id == entry_id && draft.actor == actor && draft.belongs_to(current) {
+                found.push((owned, draft));
+            }
+        }
         if found.len() > 1 {
             found.sort_by_key(|(owned, _)| std::cmp::Reverse(crate::put::mtime_ms(owned.path())));
         }
-        found
+        ClaimedDrafts {
+            drafts: found,
+            unreadable,
+        }
     }
 
     /// Non-locking check whether any recoverable draft of `(entry_id, actor)` exists on disk
@@ -1093,9 +1320,13 @@ impl LiveDrafts {
     /// Stamps the current membership generation without holding a SQLite transaction across disk
     /// `sync_all`. If membership cannot be read while `Unknown`, writes the draft marked
     /// unverified and returns [`SavedDraft::Unverified`] so callers keep retrying validation.
+    ///
+    /// If `owned.path()` has become unreadable on disk (damaged bytes, symlink, or a `.kseal`
+    /// companion), preserves that file byte-for-byte untouched, allocates a fresh draft path
+    /// beside it, writes the new draft there, and updates `owned` to point at the new path.
     pub(crate) fn save(
         &self,
-        owned: &OwnedDraft,
+        owned: &mut OwnedDraft,
         draft: &LiveDraft,
     ) -> Result<SavedDraft, FilesError> {
         let mut stamped = draft.clone();
@@ -1128,7 +1359,23 @@ impl LiveDrafts {
         };
         let bytes = serde_json::to_vec(&stamped)
             .map_err(|_| FilesError::Storage("live draft: not written".to_owned()))?;
-        write_whole(&self.dir, owned.path(), &bytes)?;
+        match read_state(owned.path()) {
+            DraftRead::Absent | DraftRead::Open(_) => {
+                write_whole(&self.dir, owned.path(), &bytes)?;
+            }
+            DraftRead::Unreadable => {
+                tracing::warn!(
+                    "files: preserving unreadable live draft untouched and saving beside it"
+                );
+                let next = self.claim_new_place(&draft.entry_id)?;
+                if let Err(error) = write_whole(&self.dir, next.path(), &bytes) {
+                    next.remove();
+                    return Err(error);
+                }
+                let preserved = std::mem::replace(owned, next);
+                preserved.release_lock_only();
+            }
+        }
         if let Some(membership) = &known {
             if matches!(membership.is_held(), Ok(false)) {
                 owned.remove_file_only();
@@ -1162,12 +1409,12 @@ impl LiveDrafts {
         let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
         let staging = path.with_added_extension(format!("{}.tmp", ulid::Ulid::new()));
         let write_staging = || -> Result<(), FilesError> {
-            std::fs::create_dir_all(&self.dir).map_err(fail)?;
-            let mut file = match std::fs::File::create(&staging) {
+            ensure_real_dir(&self.dir).map_err(fail)?;
+            let mut file = match open_staging_file(&staging) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir_all(&self.dir).map_err(fail)?;
-                    std::fs::File::create(&staging).map_err(fail)?
+                    ensure_real_dir(&self.dir).map_err(fail)?;
+                    open_staging_file(&staging).map_err(fail)?
                 }
                 Err(error) => return Err(fail(error)),
             };
@@ -1206,28 +1453,313 @@ impl LiveDrafts {
     }
 
     pub(crate) fn remove(path: &Path) {
-        match std::fs::remove_file(path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(%error, "files: a delivered live draft could not be removed");
+        #[cfg(unix)]
+        {
+            use keeper_ports::sealed::{open_folder, LinkedFolder};
+            use rustix::fs::{unlinkat, AtFlags};
+            use rustix::io::Errno;
+
+            let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+                return;
+            };
+            match open_folder(dir, LinkedFolder::Refused) {
+                Ok(Some(dir_fd)) => match unlinkat(&dir_fd, name, AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "files: a delivered live draft could not be removed");
+                    }
+                },
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "files: live drafts folder could not be opened for removal");
+                }
             }
-            _ => {}
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(dir) = path.parent() {
+                if !matches!(check_parent(dir), Ok(true)) {
+                    return;
+                }
+            }
+            match std::fs::remove_file(path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(%error, "files: a delivered live draft could not be removed");
+                }
+                _ => {}
+            }
         }
     }
 }
 
+#[cfg(any(not(unix), test))]
+fn append_ending(path: &Path, ending: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(ending);
+    PathBuf::from(os)
+}
+
+fn strip_sealed_ending(name: &str) -> Option<&str> {
+    let (at, _) = name.rmatch_indices('.').next()?;
+    let (stem, end) = name.split_at(at);
+    keeper_paths::names::same_entry_folded(end, keeper_ports::sealed::SEALED_ENDING).then_some(stem)
+}
+
+fn is_sealed_entry(name: &str) -> bool {
+    strip_sealed_ending(name).is_some()
+}
+
+fn is_sealed_companion(entry_name: &str, plain_name: &str) -> bool {
+    strip_sealed_ending(entry_name)
+        .is_some_and(|stem| keeper_paths::names::same_entry_folded(stem, plain_name))
+}
+
+#[cfg(unix)]
+fn check_parent(parent: &Path) -> std::io::Result<bool> {
+    use keeper_ports::sealed::{open_folder, LinkedFolder};
+    open_folder(parent, LinkedFolder::Refused).map(|fd| fd.is_some())
+}
+
+#[cfg(not(unix))]
+fn check_parent(parent: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "live drafts folder is a symbolic link",
+        )),
+        Ok(meta) if meta.is_dir() => {
+            let _ = std::fs::read_dir(parent)?;
+            Ok(true)
+        }
+        Ok(_) => Err(std::io::Error::other(
+            "live drafts folder is not a directory",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut cur = parent.parent();
+            while let Some(path) = cur {
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.file_type().is_symlink() => match std::fs::metadata(path) {
+                        Ok(target) if target.is_dir() => {
+                            let _ = std::fs::read_dir(path)?;
+                            return Ok(false);
+                        }
+                        Ok(_) => {
+                            return Err(std::io::Error::other(
+                                "live drafts ancestor is not a directory",
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "live drafts ancestor is a broken symbolic link",
+                            ));
+                        }
+                    },
+                    Ok(meta) if meta.is_dir() => {
+                        let _ = std::fs::read_dir(path)?;
+                        return Ok(false);
+                    }
+                    Ok(_) => {
+                        return Err(std::io::Error::other(
+                            "live drafts ancestor is not a directory",
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        cur = path.parent();
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok(false)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn ensure_real_dir(dir: &Path) -> std::io::Result<()> {
+    use keeper_ports::sealed::{make_folder, LinkedFolder};
+    make_folder(dir, LinkedFolder::Refused).map(|_| ())
+}
+
+#[cfg(not(unix))]
+fn ensure_real_dir(dir: &Path) -> std::io::Result<()> {
+    if !check_parent(dir)? {
+        std::fs::create_dir_all(dir)?;
+        let _ = check_parent(dir)?;
+    }
+    Ok(())
+}
+
+fn open_staging_file(staging: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed());
+    }
+    opts.open(staging)
+}
+
+#[cfg(not(unix))]
+fn open_readonly_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).open(path)
+}
+
+#[cfg(unix)]
+fn has_sealed_companion_in(
+    dir_fd: &std::os::fd::OwnedFd,
+    plain_name: &std::ffi::OsStr,
+) -> std::io::Result<bool> {
+    use rustix::fs::{statat, AtFlags, Dir};
+    use rustix::io::Errno;
+
+    let mut sealed = plain_name.to_os_string();
+    sealed.push(keeper_ports::sealed::SEALED_ENDING);
+    match statat(dir_fd, sealed.as_os_str(), AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Ok(true),
+        Err(Errno::NOENT) => {}
+        Err(errno) => return Err(std::io::Error::from(errno)),
+    }
+    let Some(plain_str) = plain_name.to_str() else {
+        return Ok(false);
+    };
+    for entry in Dir::read_from(dir_fd)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_ok_and(|name| is_sealed_companion(name, plain_str))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(unix))]
+fn has_sealed_companion(path: &Path) -> std::io::Result<bool> {
+    let sealed = append_ending(path, keeper_ports::sealed::SEALED_ENDING);
+    match std::fs::symlink_metadata(&sealed) {
+        Ok(_) => return Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let (Some(parent), Some(plain_name)) = (
+        path.parent(),
+        path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Ok(false);
+    };
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| is_sealed_companion(name, plain_name))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `bytes` at `path` in `dir`, whole or not at all, and on the disk when this returns.
+/// On Unix, holds one verified directory descriptor (`O_NOFOLLOW | O_DIRECTORY`) across
+/// pre-publish verification, `openat(CREATE | EXCL | NOFOLLOW)`, `renameat`, and `sync_all`.
+#[cfg(unix)]
+fn write_whole(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), FilesError> {
+    use std::io::Write as _;
+
+    use keeper_ports::sealed::{make_folder, LinkedFolder};
+    use rustix::fs::{openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
+    let fail_errno = |errno: Errno| fail(std::io::Error::from(errno));
+    let Some(target_name) = path.file_name() else {
+        return Err(FilesError::Storage(
+            "live draft: target has no file name".to_owned(),
+        ));
+    };
+    // Unique per write so concurrent or interrupted writers never collide on one `.tmp` pathname.
+    let staging = path.with_added_extension(format!("{}.tmp", ulid::Ulid::new()));
+    let Some(staging_name) = staging.file_name() else {
+        return Err(FilesError::Storage(
+            "live draft: staging path has no file name".to_owned(),
+        ));
+    };
+    let mut dir_fd = make_folder(dir, LinkedFolder::Refused).map_err(fail)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    let file_fd = match openat(&dir_fd, staging_name, flags, mode) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            dir_fd = make_folder(dir, LinkedFolder::Refused).map_err(fail)?;
+            openat(&dir_fd, staging_name, flags, mode).map_err(fail_errno)?
+        }
+        Err(errno) => return Err(fail_errno(errno)),
+    };
+    let mut file = std::fs::File::from(file_fd);
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(fail);
+    if let Err(error) = write_res {
+        let _ = unlinkat(&dir_fd, staging_name, AtFlags::empty());
+        return Err(error);
+    }
+    drop(file);
+    let target_safe = match has_sealed_companion_in(&dir_fd, target_name) {
+        Ok(true) => Err(FilesError::Storage(
+            "live draft: a sealed companion stands here".to_owned(),
+        )),
+        Err(error) => Err(fail(error)),
+        Ok(false) => match statat(&dir_fd, target_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => Err(
+                FilesError::Storage("live draft: target is not a regular file".to_owned()),
+            ),
+            Ok(_) | Err(Errno::NOENT) => Ok(()),
+            Err(errno) => Err(fail_errno(errno)),
+        },
+    };
+    if let Err(error) = target_safe {
+        let _ = unlinkat(&dir_fd, staging_name, AtFlags::empty());
+        return Err(error);
+    }
+    if let Err(errno) = renameat(&dir_fd, staging_name, &dir_fd, target_name) {
+        let _ = unlinkat(&dir_fd, staging_name, AtFlags::empty());
+        return Err(fail_errno(errno));
+    }
+    std::fs::File::from(dir_fd).sync_all().map_err(fail)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn write_whole(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), FilesError> {
     use std::io::Write as _;
     let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
+    if has_sealed_companion(path).map_err(fail)? {
+        return Err(FilesError::Storage(
+            "live draft: a sealed companion stands here".to_owned(),
+        ));
+    }
     // Unique per write so concurrent or interrupted writers never collide on one `.tmp` pathname.
     let staging = path.with_added_extension(format!("{}.tmp", ulid::Ulid::new()));
     let write_staging = || -> Result<(), FilesError> {
-        std::fs::create_dir_all(dir).map_err(fail)?;
-        let mut file = match std::fs::File::create(&staging) {
+        ensure_real_dir(dir).map_err(fail)?;
+        let mut file = match open_staging_file(&staging) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(dir).map_err(fail)?;
-                std::fs::File::create(&staging).map_err(fail)?
+                ensure_real_dir(dir).map_err(fail)?;
+                open_staging_file(&staging).map_err(fail)?
             }
             Err(error) => return Err(fail(error)),
         };
@@ -1243,28 +1775,158 @@ fn write_whole(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), FilesError> 
         let _ = std::fs::remove_file(&staging);
         return Err(fail(error));
     }
-    #[cfg(unix)]
-    std::fs::File::open(dir)
-        .and_then(|dir| dir.sync_all())
-        .map_err(fail)?;
     Ok(())
 }
 
-fn read(path: &Path) -> Option<LiveDraft> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            tracing::warn!(%error, "files: a live draft could not be read");
-            return None;
-        }
+/// Inspect one draft file on disk, distinguishing absent from unreadable,
+/// symlinked, or sealed files so damaged drafts are never overwritten.
+pub(crate) fn read_state(path: &Path) -> DraftRead {
+    use std::io::Read as _;
+
+    let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) else {
+        return DraftRead::Unreadable;
     };
-    let draft = serde_json::from_slice(&bytes).ok();
-    if draft.is_none() {
-        // Never serde's own words: they may quote the page.
-        tracing::warn!("files: a live draft is not readable; it stays on this device");
+    #[cfg(unix)]
+    let mut file = {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        use rustix::fs::{fstat, openat, statat, AtFlags, FileType, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let dir_fd = match open_folder(parent, LinkedFolder::Refused) {
+            Ok(Some(fd)) => fd,
+            Ok(None) => return DraftRead::Absent,
+            Err(error) => {
+                tracing::warn!(%error, "files: live drafts folder could not be opened");
+                return DraftRead::Unreadable;
+            }
+        };
+        match has_sealed_companion_in(&dir_fd, file_name) {
+            Ok(true) => {
+                tracing::warn!("files: a sealed live draft stands on this device");
+                return DraftRead::Unreadable;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, "files: a live draft folder could not be checked");
+                return DraftRead::Unreadable;
+            }
+        }
+        let lstat = match statat(&dir_fd, file_name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return DraftRead::Absent,
+            Err(error) => {
+                tracing::warn!(%error, "files: a live draft could not be inspected");
+                return DraftRead::Unreadable;
+            }
+        };
+        if FileType::from_raw_mode(lstat.st_mode) != FileType::RegularFile {
+            tracing::warn!("files: a live draft is not a regular file; it stays on this device");
+            return DraftRead::Unreadable;
+        }
+        let fd = match openat(
+            &dir_fd,
+            file_name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return DraftRead::Absent,
+            Err(error) => {
+                tracing::warn!(%error, "files: a live draft could not be read");
+                return DraftRead::Unreadable;
+            }
+        };
+        let fst = match fstat(&fd) {
+            Ok(st) => st,
+            Err(error) => {
+                tracing::warn!(%error, "files: a live draft metadata could not be read");
+                return DraftRead::Unreadable;
+            }
+        };
+        if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile
+            || fst.st_dev != lstat.st_dev
+            || fst.st_ino != lstat.st_ino
+        {
+            tracing::warn!("files: a live draft changed while opening; it stays on this device");
+            return DraftRead::Unreadable;
+        }
+        std::fs::File::from(fd)
+    };
+    #[cfg(not(unix))]
+    let mut file = {
+        let _ = file_name;
+        match check_parent(parent) {
+            Ok(false) => return DraftRead::Absent,
+            Ok(true) => {}
+            Err(error) => {
+                tracing::warn!(%error, "files: live drafts folder could not be opened");
+                return DraftRead::Unreadable;
+            }
+        }
+        match has_sealed_companion(path) {
+            Ok(true) => {
+                tracing::warn!("files: a sealed live draft stands on this device");
+                return DraftRead::Unreadable;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(%error, "files: a live draft folder could not be checked");
+                return DraftRead::Unreadable;
+            }
+        }
+        let lmeta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DraftRead::Absent,
+            Err(error) => {
+                tracing::warn!(%error, "files: a live draft could not be inspected");
+                return DraftRead::Unreadable;
+            }
+        };
+        if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+            tracing::warn!("files: a live draft is not a regular file; it stays on this device");
+            return DraftRead::Unreadable;
+        }
+        let file = match open_readonly_nofollow(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return DraftRead::Absent,
+            Err(error) => {
+                tracing::warn!(%error, "files: a live draft could not be read");
+                return DraftRead::Unreadable;
+            }
+        };
+        let fmeta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(error) => {
+                tracing::warn!(%error, "files: a live draft metadata could not be read");
+                return DraftRead::Unreadable;
+            }
+        };
+        if !fmeta.file_type().is_file() {
+            tracing::warn!("files: a live draft is not a regular file; it stays on this device");
+            return DraftRead::Unreadable;
+        }
+        file
+    };
+    let mut bytes = Vec::new();
+    if let Err(error) = file.read_to_end(&mut bytes) {
+        tracing::warn!(%error, "files: a live draft could not be read");
+        return DraftRead::Unreadable;
     }
-    draft
+    match serde_json::from_slice::<LiveDraft>(&bytes) {
+        Ok(draft) => DraftRead::Open(Box::new(draft)),
+        Err(_) => {
+            // Never serde's own words: they may quote the page.
+            tracing::warn!("files: a live draft is not readable; it stays on this device");
+            DraftRead::Unreadable
+        }
+    }
+}
+
+fn read(path: &Path) -> Option<LiveDraft> {
+    match read_state(path) {
+        DraftRead::Open(draft) => Some(*draft),
+        DraftRead::Absent | DraftRead::Unreadable => None,
+    }
 }
 
 /// Where the drafts of the domain whose files state `layout` names are kept.
@@ -1281,6 +1943,7 @@ pub fn any_kept(layout: &Layout) -> bool {
             let path = item.path();
             path.extension()
                 .is_some_and(|ext| ext == "json" || ext == ASIDE)
+                || item.file_name().to_str().is_some_and(is_sealed_entry)
         })
     })
 }
@@ -1771,26 +2434,28 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let layout = Layout::under(&dir.path().join("state"));
         let mut drafts = drafts_of(&layout);
-        let place = drafts.claim_new_place("e").expect("claim");
+        let mut place = drafts.claim_new_place("e").expect("claim");
         assert_eq!(
-            drafts.save(&place, &draft("e")).expect("saved"),
+            drafts.save(&mut place, &draft("e")).expect("saved"),
             SavedDraft::Verified
         );
         crate::local::leave(&layout, "https://hq.example/", "alpha").expect("left");
-        assert!(drafts.save(&place, &draft("e")).is_err());
+        assert!(drafts.save(&mut place, &draft("e")).is_err());
         crate::local::clear_left(&layout, "https://hq.example/", "alpha").expect("cleared");
-        assert!(drafts.save(&place, &draft("e")).is_err());
+        assert!(drafts.save(&mut place, &draft("e")).is_err());
         assert!(!any_kept(&layout));
         // Rebinding a departed handle must never resurrect it into generation 1.
         drafts.held_again();
         assert!(drafts.left());
-        assert!(drafts.save(&place, &draft("e")).is_err());
+        assert!(drafts.save(&mut place, &draft("e")).is_err());
         assert!(!any_kept(&layout));
         // A fresh handle opened after rejoin owns generation 1 and writes cleanly.
         let fresh = drafts_of(&layout);
-        let fresh_place = fresh.claim_new_place("e").expect("claim fresh");
+        let mut fresh_place = fresh.claim_new_place("e").expect("claim fresh");
         assert_eq!(
-            fresh.save(&fresh_place, &draft("e")).expect("saved gen 1"),
+            fresh
+                .save(&mut fresh_place, &draft("e"))
+                .expect("saved gen 1"),
             SavedDraft::Verified
         );
         assert!(any_kept(&layout));
@@ -1821,10 +2486,10 @@ mod tests {
         rename("meta", "away");
         let mut unknown0 = LiveDrafts::new_unknown(&layout, &local_store);
         assert!(unknown0.still_unknown());
-        let place = unknown0.claim_new_place("e").expect("claim");
+        let mut place = unknown0.claim_new_place("e").expect("claim");
         assert_eq!(
             unknown0
-                .save(&place, &draft("e"))
+                .save(&mut place, &draft("e"))
                 .expect("saved unverified"),
             SavedDraft::Unverified
         );
@@ -1839,14 +2504,14 @@ mod tests {
         unknown0.held_again();
         assert!(!unknown0.still_unknown() && !unknown0.left());
         assert_eq!(
-            unknown0.save(&place, &draft("e")).expect("promoted"),
+            unknown0.save(&mut place, &draft("e")).expect("promoted"),
             SavedDraft::Verified
         );
         let promoted = read(place.path()).expect("promoted draft");
         assert!(!promoted.membership_unverified && promoted.membership == Some(0));
         let place_path = place.path().to_path_buf();
         drop(place);
-        assert_eq!(fresh.of_actor_claimed("e", "ana").len(), 1);
+        assert_eq!(fresh.of_actor_claimed("e", "ana").drafts.len(), 1);
 
         // Case 2: Known(0) handle when domain is left & rejoined (`departures == 1`) -> `held_again`
         // transitions it permanently to `Departed`, never adopting generation 1.
@@ -1855,8 +2520,8 @@ mod tests {
         assert!(!place_path.exists());
         unknown0.held_again();
         assert!(unknown0.left(), "Known(0) must depart after leave+rejoin");
-        let dead_place = unknown0.claim_new_place("e").expect("claim dead");
-        assert!(unknown0.save(&dead_place, &draft("e")).is_err());
+        let mut dead_place = unknown0.claim_new_place("e").expect("claim dead");
+        assert!(unknown0.save(&mut dead_place, &draft("e")).is_err());
         dead_place.remove();
         // Repeated `held_again` on `Departed` stays `Departed`.
         unknown0.held_again();
@@ -1866,17 +2531,17 @@ mod tests {
         // continuity and transitions permanently to `Departed`.
         rename("meta", "away");
         let mut unknown1 = LiveDrafts::new_unknown(&layout, &local_store);
-        let place2 = unknown1.claim_new_place("e").expect("claim 2");
+        let mut place2 = unknown1.claim_new_place("e").expect("claim 2");
         assert_eq!(
             unknown1
-                .save(&place2, &draft("e"))
+                .save(&mut place2, &draft("e"))
                 .expect("saved unverified"),
             SavedDraft::Unverified
         );
         rename("away", "meta");
         unknown1.held_again();
         assert!(unknown1.left(), "Unknown handle must refuse departures > 0");
-        assert!(unknown1.save(&place2, &draft("e")).is_err());
+        assert!(unknown1.save(&mut place2, &draft("e")).is_err());
         place2.remove();
     }
 
@@ -2117,27 +2782,27 @@ mod tests {
         assert!(drafts.all().is_empty());
 
         let hostile = "../../escape";
-        let place = drafts.claim_new_place(hostile).expect("claim");
+        let mut place = drafts.claim_new_place(hostile).expect("claim");
         let place_path = place.path().to_path_buf();
-        drafts.save(&place, &draft(hostile)).expect("saved");
+        drafts.save(&mut place, &draft(hostile)).expect("saved");
         assert!(any_kept(&layout));
         assert!(!dir.path().join("escape.json").exists());
         // While `place` holds the OS lock, `of_actor_claimed` skips it.
-        assert!(drafts.of_actor_claimed(hostile, "ana").is_empty());
+        assert!(drafts.of_actor_claimed(hostile, "ana").drafts.is_empty());
         assert!(drafts.has_actor_draft(hostile, "ana"));
         drop(place);
-        let claimed = drafts.of_actor_claimed(hostile, "ana");
+        let mut claimed = drafts.of_actor_claimed(hostile, "ana").drafts;
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].0.path(), place_path);
         assert!(claimed[0].1 == draft(hostile));
-        assert!(drafts.of_actor_claimed(hostile, "ben").is_empty());
+        assert!(drafts.of_actor_claimed(hostile, "ben").drafts.is_empty());
 
         let mut next = draft(hostile);
         next.text.push_str("three\n");
-        drafts.save(&claimed[0].0, &next).expect("replaced");
+        drafts.save(&mut claimed[0].0, &next).expect("replaced");
         assert_eq!(drafts.all().len(), 1);
         drop(claimed);
-        let claimed2 = drafts.of_actor_claimed(hostile, "ana");
+        let claimed2 = drafts.of_actor_claimed(hostile, "ana").drafts;
         assert_eq!(claimed2.len(), 1);
         assert!(claimed2[0].1 == next);
 
@@ -2154,18 +2819,21 @@ mod tests {
         let path = drafts.path("e");
         std::fs::create_dir_all(&drafts.dir).expect("dir");
         std::fs::write(&path, b"{\"entry_id\":").expect("damaged");
-        assert!(drafts.of_actor_claimed("e", "ana").is_empty());
+        let before = drafts.of_actor_claimed("e", "ana");
+        assert!(before.drafts.is_empty());
+        assert_eq!(before.unreadable, 1);
         assert!(path.is_file());
         // A new one goes beside it, and is found there once released.
-        let beside = drafts.claim_new_place("e").expect("claim");
+        let mut beside = drafts.claim_new_place("e").expect("claim");
         let beside_path = beside.path().to_path_buf();
         assert!(beside_path != path);
-        drafts.save(&beside, &draft("e")).expect("saved");
+        drafts.save(&mut beside, &draft("e")).expect("saved");
         drop(beside);
         let found = drafts.of_actor_claimed("e", "ana");
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0.path(), beside_path);
-        assert!(found[0].1 == draft("e"));
+        assert_eq!(found.drafts.len(), 1);
+        assert_eq!(found.unreadable, 1);
+        assert_eq!(found.drafts[0].0.path(), beside_path);
+        assert!(found.drafts[0].1 == draft("e"));
         assert_eq!(std::fs::read(&path).expect("there"), b"{\"entry_id\":");
     }
 
@@ -2178,14 +2846,14 @@ mod tests {
         let layout = Layout::under(&dir.path().join("state"));
         let at = "https://hq.example/";
         let old_drafts = drafts_of(&layout);
-        let place = old_drafts.claim_new_place("e").expect("claim");
+        let mut place = old_drafts.claim_new_place("e").expect("claim");
         let place_path = place.path().to_path_buf();
         crate::local::leave(&layout, at, "alpha").expect("left");
         let conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
         conn.execute_batch("ALTER TABLE meta RENAME TO away")
             .expect("hide meta");
         // Fallback writes with old_drafts's generation (0).
-        old_drafts.save(&place, &draft("e")).expect("fallback");
+        old_drafts.save(&mut place, &draft("e")).expect("fallback");
         let written = read(&place_path).expect("written");
         assert_eq!(written.membership, Some(0));
         drop(place);
@@ -2196,7 +2864,7 @@ mod tests {
         let store = Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("store"));
         let _ = store.clear_left().expect("clear");
         let rejoined = LiveDrafts::new(&layout, &store, Membership::now(&store).expect("gen 1"));
-        assert!(rejoined.of_actor_claimed("e", "ana").is_empty());
+        assert!(rejoined.of_actor_claimed("e", "ana").drafts.is_empty());
         assert!(rejoined.all().is_empty());
         assert!(
             !place_path.exists(),
@@ -2216,9 +2884,9 @@ mod tests {
         let layout = Layout::under(&dir.path().join("state"));
         let at = "https://hq.example/";
         let drafts = drafts_of(&layout);
-        let place = drafts.claim_new_place("e").expect("claim");
+        let mut place = drafts.claim_new_place("e").expect("claim");
         let place_path = place.path().to_path_buf();
-        drafts.save(&place, &draft("e")).expect("saved");
+        drafts.save(&mut place, &draft("e")).expect("saved");
         drop(place);
         std::fs::create_dir_all(&layout.plans_dir).expect("plans");
         let stuck = layout.plans_dir.join("part.plan");
@@ -2250,9 +2918,11 @@ mod tests {
         let layout = Layout::under(&dir.path().join("state"));
         let at = "https://hq.example/";
         let drafts0 = drafts_of(&layout);
-        let old_place = drafts0.claim_new_place("e").expect("claim 0");
+        let mut old_place = drafts0.claim_new_place("e").expect("claim 0");
         let old_path = old_place.path().to_path_buf();
-        drafts0.save(&old_place, &draft("e")).expect("save gen 0");
+        drafts0
+            .save(&mut old_place, &draft("e"))
+            .expect("save gen 0");
         drop(old_place);
 
         // Process A commits `mark_left_and_purge` (generation 1) and is delayed before purging.
@@ -2264,9 +2934,11 @@ mod tests {
         crate::local::clear_left(&layout, at, "alpha").expect("rejoin b");
         assert!(!old_path.exists(), "gen 0 draft purged on rejoin");
         let drafts1 = drafts_of(&layout);
-        let new_place = drafts1.claim_new_place("e").expect("claim 1");
+        let mut new_place = drafts1.claim_new_place("e").expect("claim 1");
         let new_path = new_place.path().to_path_buf();
-        drafts1.save(&new_place, &draft("e")).expect("save gen 1");
+        drafts1
+            .save(&mut new_place, &draft("e"))
+            .expect("save gen 1");
         let queue1 = crate::queue::Queue::new(layout.queue_file.clone()).of(Membership::now(
             &Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("s")),
         )
@@ -2617,12 +3289,12 @@ mod tests {
             .save(std::slice::from_ref(&alpha_entry))
             .expect("alpha save gen 0");
         let alpha_drafts0 = LiveDrafts::new(&layout, &alpha_store0, alpha_m0);
-        let alpha_place = alpha_drafts0
+        let mut alpha_place = alpha_drafts0
             .claim_new_place("e-alpha-gen0")
             .expect("claim");
         let alpha_draft_path = alpha_place.path().to_path_buf();
         alpha_drafts0
-            .save(&alpha_place, &draft("e-alpha-gen0"))
+            .save(&mut alpha_place, &draft("e-alpha-gen0"))
             .expect("save alpha draft");
         drop(alpha_place);
 
@@ -2670,12 +3342,12 @@ mod tests {
             .save(std::slice::from_ref(&beta_entry))
             .expect("beta save");
         let beta_drafts = LiveDrafts::new(&layout, &beta_store, beta_m);
-        let beta_place = beta_drafts
+        let mut beta_place = beta_drafts
             .claim_new_place("e-beta-live")
             .expect("beta claim");
         let beta_draft_path = beta_place.path().to_path_buf();
         beta_drafts
-            .save(&beta_place, &draft("e-beta-live"))
+            .save(&mut beta_place, &draft("e-beta-live"))
             .expect("save beta draft");
         drop(beta_place);
 
@@ -3528,9 +4200,9 @@ mod tests {
             Membership::now(&alpha_store).expect("alpha m"),
         );
         // Candidate 1: stamped modern draft under session ULID filename.
-        let stamped_place = alpha_drafts.claim_new_place("e-mixed").expect("claim");
+        let mut stamped_place = alpha_drafts.claim_new_place("e-mixed").expect("claim");
         alpha_drafts
-            .save(&stamped_place, &draft("e-mixed"))
+            .save(&mut stamped_place, &draft("e-mixed"))
             .expect("save stamped");
         drop(stamped_place);
         // Candidate 2: legacy unstamped draft under hash-only filename.
@@ -3555,6 +4227,7 @@ mod tests {
             // Beta's fence or skipped as ambiguous afterwards — never deadlocked!
             assert!(
                 claimed
+                    .drafts
                     .iter()
                     .any(|(_, d)| d.domain.as_deref() == Some("alpha")),
                 "stamped draft must be claimed cleanly"
@@ -3901,8 +4574,8 @@ mod tests {
         let layout = Layout::under(&dir.path().join("state"));
         let drafts = drafts_of(&layout);
         let d = draft("e-set-aside");
-        let place = drafts.claim_new_place("e-set-aside").expect("claim");
-        drafts.save(&place, &d).expect("save");
+        let mut place = drafts.claim_new_place("e-set-aside").expect("claim");
+        drafts.save(&mut place, &d).expect("save");
         let src_path = place.path().to_path_buf();
 
         let dest = drafts.copy_path_for(&d);
@@ -4124,11 +4797,11 @@ mod tests {
         let copy_path = drafts.copy_path_for(&copy_draft);
 
         // Two identical session drafts for `orig_id`.
-        let place1 = drafts.claim_new_place(&orig_id).expect("claim 1");
-        drafts.save(&place1, &copy_draft).expect("save 1");
+        let mut place1 = drafts.claim_new_place(&orig_id).expect("claim 1");
+        drafts.save(&mut place1, &copy_draft).expect("save 1");
         drop(place1);
-        let place2 = drafts.claim_new_place(&orig_id).expect("claim 2");
-        drafts.save(&place2, &copy_draft).expect("save 2");
+        let mut place2 = drafts.claim_new_place(&orig_id).expect("claim 2");
+        drafts.save(&mut place2, &copy_draft).expect("save 2");
         drop(place2);
 
         // Unrelated recoverable conflict copy for `second_id`.
@@ -4226,6 +4899,309 @@ mod tests {
             std::fs::read_to_string(&words).ok().as_deref(),
             Some("other unrecovered bytes"),
             "mismatched legacy .words must survive reopen orphan cleanup"
+        );
+    }
+
+    /// E01-REQ-22: If a session's own draft file becomes damaged on disk between saves, the next
+    /// save preserves the damaged bytes untouched byte-for-byte, writes the new draft beside it at
+    /// a fresh ULID path, updates the session handle, and leaves no orphan lock on the damaged
+    /// file.
+    #[test]
+    fn in_session_damaged_live_draft_survives_byte_for_byte_beside_new_save() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let drafts = drafts_of(&layout);
+
+        let mut place = drafts.claim_new_place("e-corrupt").expect("claim");
+        let damaged_path = place.path().to_path_buf();
+        let damaged_lock = draft_lock_path(&damaged_path);
+        drafts
+            .save(&mut place, &draft("e-corrupt"))
+            .expect("first save");
+
+        let damaged_bytes = b"{\"entry_id\":\"e-corrupt\",\"text\":\"half-written".to_vec();
+        std::fs::write(&damaged_path, &damaged_bytes).expect("corrupt file in place");
+        assert!(matches!(read_state(&damaged_path), DraftRead::Unreadable));
+
+        let mut v2 = draft("e-corrupt");
+        v2.text = "fresh words after corruption\n".to_owned();
+        drafts
+            .save(&mut place, &v2)
+            .expect("second save writes beside damaged file");
+
+        let beside_path = place.path().to_path_buf();
+        assert_ne!(
+            beside_path, damaged_path,
+            "second save must move to a fresh path beside the damaged file"
+        );
+        assert_eq!(
+            std::fs::read(&damaged_path).expect("damaged file still present"),
+            damaged_bytes,
+            "damaged live draft must survive byte-for-byte"
+        );
+        assert!(
+            !damaged_lock.exists(),
+            "old lock on preserved damaged draft must be released cleanly"
+        );
+        assert_eq!(
+            read(&beside_path).expect("new draft readable").text,
+            "fresh words after corruption\n"
+        );
+
+        drop(place);
+        let claimed = drafts.of_actor_claimed("e-corrupt", "ana");
+        assert_eq!(claimed.drafts.len(), 1);
+        assert_eq!(claimed.unreadable, 1);
+        assert_eq!(claimed.drafts[0].0.path(), beside_path);
+        assert_eq!(claimed.drafts[0].1.text, "fresh words after corruption\n");
+        assert!(
+            !damaged_lock.exists(),
+            "claiming readable drafts must not create an orphan lock on a damaged draft"
+        );
+    }
+
+    /// E01-REQ-22 + pre-1.8 sealed seam: A `.kseal` companion (in any case, e.g. `.kseal` or
+    /// `.KSEAL`) causes `read_state` to return `DraftRead::Unreadable`, `any_kept` to return
+    /// `true`, `of_actor_claimed` to count it as unreadable, and `save` to preserve it untouched
+    /// while writing new work beside it.
+    #[test]
+    fn sealed_kseal_companion_in_any_case_is_preserved_beside_new_save() {
+        for ending in [keeper_ports::sealed::SEALED_ENDING, ".KSEAL"] {
+            let dir = tempfile::tempdir().expect("dir");
+            let layout = Layout::under(&dir.path().join("state"));
+            let drafts = drafts_of(&layout);
+
+            // Case A: standalone `.json.kseal` with no plain `.json` sibling.
+            std::fs::create_dir_all(&drafts.dir).expect("mkdir");
+            let plain_standalone = drafts.path("e-sealed");
+            let sealed_standalone = append_ending(&plain_standalone, ending);
+            let sealed_bytes = b"sealed-ciphertext-placeholder";
+            std::fs::write(&sealed_standalone, sealed_bytes).expect("write standalone sealed");
+
+            assert!(any_kept(&layout), "any_kept must see {ending} drafts");
+            assert!(matches!(
+                read_state(&plain_standalone),
+                DraftRead::Unreadable
+            ));
+            let claimed_only_sealed = drafts.of_actor_claimed("e-sealed", "ana");
+            assert!(claimed_only_sealed.drafts.is_empty());
+            assert_eq!(claimed_only_sealed.unreadable, 1);
+
+            // Case B: active `OwnedDraft` whose path gets a `.kseal` companion before save.
+            let mut place = drafts.claim_new_place("e-sealed").expect("claim");
+            let orig_path = place.path().to_path_buf();
+            let companion = append_ending(&orig_path, ending);
+            std::fs::write(&companion, sealed_bytes).expect("write companion");
+
+            let mut next = draft("e-sealed");
+            next.text = "new plain draft beside sealed\n".to_owned();
+            drafts
+                .save(&mut place, &next)
+                .expect("save writes beside sealed companion");
+            assert_ne!(place.path(), orig_path);
+            assert_eq!(
+                std::fs::read(&companion).expect("companion intact"),
+                sealed_bytes
+            );
+            assert_eq!(
+                std::fs::read(&sealed_standalone).expect("standalone intact"),
+                sealed_bytes
+            );
+
+            drop(place);
+            let claimed = drafts.of_actor_claimed("e-sealed", "ana");
+            assert_eq!(claimed.drafts.len(), 1);
+            assert_eq!(claimed.unreadable, 2);
+            assert_eq!(claimed.drafts[0].1.text, "new plain draft beside sealed\n");
+        }
+    }
+
+    /// E01-REQ-22 + symlink safety: On Unix, a symlinked draft file is preserved untouched and new
+    /// saves land beside it, a symlinked `live-drafts/` directory fails closed, and newly saved
+    /// drafts are written with `0600` mode.
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_draft_and_folder_fail_closed_and_files_use_0600() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        // Case 1: Symlinked draft file at `owned.path()` -> treated as Unreadable, target untouched.
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let drafts = drafts_of(&layout);
+        let outside = dir.path().join("outside-secret.txt");
+        std::fs::write(&outside, b"outside data").expect("write outside");
+
+        let mut place = drafts.claim_new_place("e-link").expect("claim");
+        let link_path = place.path().to_path_buf();
+        symlink(&outside, &link_path).expect("symlink draft");
+        assert!(matches!(read_state(&link_path), DraftRead::Unreadable));
+
+        drafts
+            .save(&mut place, &draft("e-link"))
+            .expect("save beside symlink");
+        assert_ne!(place.path(), link_path);
+        assert_eq!(
+            std::fs::read(&outside).expect("outside untouched"),
+            b"outside data"
+        );
+        let mode = std::fs::symlink_metadata(place.path())
+            .expect("saved meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "live draft must be written 0600");
+
+        // Case 2: Symlinked `live-drafts/` directory -> fails closed on read and write.
+        let dir2 = tempfile::tempdir().expect("dir 2");
+        let layout2 = Layout::under(&dir2.path().join("state"));
+        let drafts2 = drafts_of(&layout2);
+        let decoy = dir2.path().join("decoy-dir");
+        std::fs::create_dir_all(&decoy).expect("mkdir decoy");
+        std::fs::create_dir_all(drafts2.dir.parent().expect("parent")).expect("mkdir files");
+        symlink(&decoy, &drafts2.dir).expect("symlink live-drafts");
+
+        assert!(matches!(
+            read_state(&drafts2.path("e-dirlink")),
+            DraftRead::Unreadable
+        ));
+        let claimed = drafts2.of_actor_claimed("e-dirlink", "ana");
+        assert!(claimed.drafts.is_empty());
+        assert_eq!(claimed.unreadable, 1);
+        assert!(
+            drafts2.claim_new_place("e-dirlink").is_err(),
+            "claim_new_place must refuse symlinked live-drafts directory"
+        );
+        assert!(
+            std::fs::read_dir(&decoy)
+                .expect("read decoy")
+                .next()
+                .is_none(),
+            "nothing may be written through symlinked live-drafts"
+        );
+    }
+
+    /// Bloker 1 (E01-REQ-22): `OwnedDraft::remove` (called when server arrivals complete, on
+    /// domain departure, or on save error cleanup) must NEVER unlink a damaged or `.kseal`/`.KSEAL`
+    /// protected draft file — it releases only `.lock` and preserves the draft byte-for-byte.
+    #[test]
+    fn owned_draft_remove_preserves_damaged_and_kseal_draft_byte_for_byte() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let drafts = drafts_of(&layout);
+
+        // Case 1: Draft becomes damaged in place, then session removes it (e.g. server arrival).
+        let mut place_damaged = drafts.claim_new_place("e-arrived-corrupt").expect("claim");
+        let damaged_path = place_damaged.path().to_path_buf();
+        let damaged_lock = draft_lock_path(&damaged_path);
+        drafts
+            .save(&mut place_damaged, &draft("e-arrived-corrupt"))
+            .expect("save");
+        let damaged_bytes = b"{\"entry_id\":\"e-arrived-corrupt\",\"text\":\"truncated".to_vec();
+        std::fs::write(&damaged_path, &damaged_bytes).expect("corrupt");
+        place_damaged.remove();
+        assert_eq!(
+            std::fs::read(&damaged_path).expect("damaged file survives remove"),
+            damaged_bytes
+        );
+        assert!(!damaged_lock.exists(), "lock released cleanly");
+
+        // Case 2: `.KSEAL` companion appears beside draft, then session removes it.
+        let mut place_sealed = drafts.claim_new_place("e-arrived-sealed").expect("claim");
+        let plain_path = place_sealed.path().to_path_buf();
+        let sealed_lock = draft_lock_path(&plain_path);
+        drafts
+            .save(&mut place_sealed, &draft("e-arrived-sealed"))
+            .expect("save");
+        let plain_bytes = std::fs::read(&plain_path).expect("plain bytes");
+        let companion = append_ending(&plain_path, ".KSEAL");
+        let sealed_bytes = b"sealed-ciphertext-bytes".to_vec();
+        std::fs::write(&companion, &sealed_bytes).expect("write .KSEAL");
+        place_sealed.remove();
+        assert_eq!(
+            std::fs::read(&plain_path).expect("plain file survives beside .KSEAL"),
+            plain_bytes
+        );
+        assert_eq!(
+            std::fs::read(&companion).expect(".KSEAL survives remove"),
+            sealed_bytes
+        );
+        assert!(!sealed_lock.exists(), "lock released cleanly");
+    }
+
+    /// Bloker 2 (E01-REQ-22): Single-domain departure cleanup (`local::leave`) must NEVER delete
+    /// standalone `.kseal`/`.KSEAL` drafts, drafts with a `.KSEAL` companion, or truncated JSON
+    /// drafts that contain only header fields (`{"domain":"alpha","membership":0}`).
+    #[test]
+    fn departure_cleanup_preserves_kseal_and_partial_live_drafts() {
+        // Case A: Standalone `.kseal` and `.KSEAL` survive single-domain leave.
+        for ending in [keeper_ports::sealed::SEALED_ENDING, ".KSEAL"] {
+            let dir = tempfile::tempdir().expect("dir");
+            let layout = Layout::under(&dir.path().join("state"));
+            let _ = drafts_of(&layout);
+            let folder = layout.live_drafts_dir();
+            std::fs::create_dir_all(&folder).expect("mkdir");
+            std::fs::create_dir_all(&layout.cache_dir).expect("mkdir cache");
+            std::fs::create_dir_all(&layout.plans_dir).expect("mkdir plans");
+            std::fs::write(layout.cache_dir.join("cached"), b"cache").expect("write cache");
+            std::fs::write(layout.plans_dir.join("plan"), b"plan").expect("write plan");
+            let sealed_path = folder.join(format!("deadbeef.json{ending}"));
+            let sealed_bytes = b"sealed-standalone";
+            std::fs::write(&sealed_path, sealed_bytes).expect("write sealed");
+
+            crate::local::leave(&layout, "https://hq.example/", "alpha").expect("leave ok");
+            assert_eq!(
+                std::fs::read(&sealed_path).expect("standalone sealed draft survives leave"),
+                sealed_bytes
+            );
+            assert!(
+                !layout.cache_dir.exists(),
+                "standalone {ending} must not block single-domain cache/ cleanup"
+            );
+            assert!(
+                !layout.plans_dir.exists(),
+                "standalone {ending} must not block single-domain plans/ cleanup"
+            );
+        }
+
+        // Case B: Partial JSON containing only header fields (`domain`, `membership`) is
+        // rejected as unreadable (never mistaken for a complete LiveDraft and never deleted).
+        let dir = tempfile::tempdir().expect("dir partial");
+        let layout = Layout::under(&dir.path().join("state"));
+        let _ = drafts_of(&layout);
+        let folder = layout.live_drafts_dir();
+        std::fs::create_dir_all(&folder).expect("mkdir");
+        let partial_path = folder.join("partial.json");
+        let partial_bytes = br#"{"domain":"alpha","membership":0}"#;
+        std::fs::write(&partial_path, partial_bytes).expect("write partial");
+        assert!(
+            crate::local::leave(&layout, "https://hq.example/", "alpha").is_err(),
+            "leave must fail closed on partial/truncated LiveDraft"
+        );
+        assert_eq!(
+            std::fs::read(&partial_path).expect("partial draft survives untouched"),
+            partial_bytes
+        );
+
+        // Case C: Valid JSON with a `.KSEAL` companion beside it is NOT deleted by leave.
+        let dir2 = tempfile::tempdir().expect("dir companion");
+        let layout2 = Layout::under(&dir2.path().join("state"));
+        let drafts2 = drafts_of(&layout2);
+        let mut place = drafts2.claim_new_place("e-companion-leave").expect("claim");
+        let plain = place.path().to_path_buf();
+        drafts2
+            .save(&mut place, &draft("e-companion-leave"))
+            .expect("save");
+        drop(place);
+        let companion = append_ending(&plain, ".KSEAL");
+        std::fs::write(&companion, b"sealed-twin").expect("write companion");
+        assert!(
+            crate::local::leave(&layout2, "https://hq.example/", "alpha").is_err(),
+            "leave must fail closed when a .KSEAL companion stands beside a draft"
+        );
+        assert!(plain.is_file(), "plain draft preserved beside .KSEAL");
+        assert_eq!(
+            std::fs::read(&companion).expect("companion intact"),
+            b"sealed-twin"
         );
     }
 }

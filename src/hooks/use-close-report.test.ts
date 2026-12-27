@@ -9,7 +9,12 @@ import {
   WORDS_AFTER_MS,
   WORDS_AT_LEAST_MS,
 } from "@/lib/close-report";
-import { saveDraft, writesWhenAsked } from "@/lib/draft-writes";
+import {
+  markChatDraftQueued,
+  resetDraftWritesForTest,
+  saveDraft,
+  writesWhenAsked,
+} from "@/lib/draft-writes";
 import * as core from "@/lib/ipc/client";
 import {
   type EditReport,
@@ -23,6 +28,7 @@ import {
 import type { ClaimedTextVm } from "@/lib/ipc/gen/ClaimedTextVm";
 import type { EditsWordVm } from "@/lib/ipc/gen/EditsWordVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
+import type { ReportEditsVm } from "@/lib/ipc/gen/ReportEditsVm";
 import {
   discardDraft,
   keepDraft,
@@ -43,6 +49,12 @@ import {
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { useCloseReport } from "./use-close-report";
 
+const okReport = (report?: Pick<EditReport, "texts">): ReportEditsVm => ({
+  confirmedIds: report ? report.texts.map((text) => text.id) : [],
+  failed: [],
+  removalError: null,
+});
+
 const toast = vi.hoisted(() => ({ error: vi.fn(), info: vi.fn(), dismiss: vi.fn() }));
 vi.mock("sonner", () => ({ toast }));
 vi.mock("@/lib/ipc/client", async (real) => ({
@@ -52,7 +64,11 @@ vi.mock("@/lib/ipc/client", async (real) => ({
   windowEditsLook: vi.fn(),
   windowEditsTold: vi.fn(async () => {}),
   saveDraft: vi.fn(async () => {}),
-  windowReportEdits: vi.fn(async () => {}),
+  windowReportEdits: vi.fn(async (report: EditReport) => ({
+    confirmedIds: report.texts.map((text) => text.id),
+    failed: [],
+    removalError: null,
+  })),
   windowUnclaimText: vi.fn(async () => {}),
 }));
 
@@ -97,11 +113,13 @@ beforeEach(() => {
   vi.stubGlobal("__TAURI_INTERNALS__", {});
   resetLeafDraftsForTest();
   resetKeptTextsForTest();
+  resetDraftWritesForTest();
   editors.clear();
   toast.error.mockClear();
   toast.info.mockClear();
   toast.dismiss.mockClear();
-  send.mockReset().mockResolvedValue(undefined);
+  send.mockReset().mockImplementation(async (report) => okReport(report));
+  vi.mocked(core.saveDraft).mockReset().mockResolvedValue(undefined);
   vi.mocked(windowEditsTold).mockClear();
   vi.mocked(windowEditsOpen)
     .mockReset()
@@ -164,7 +182,9 @@ it("reports counts, including comments and an initial zero, without repeating on
 
 it("has one report under way at a time, so none overtakes another", async () => {
   const answers: (() => void)[] = [];
-  send.mockImplementation(() => new Promise((done) => answers.push(done)));
+  send.mockImplementation(
+    (report) => new Promise((done) => answers.push(() => done(okReport(report)))),
+  );
   const { unmount } = renderHook(useCloseReport);
   await settle();
   await act(async () => write("a"));
@@ -210,19 +230,27 @@ it("says that the disk takes nothing while the person can act, and tries again",
   send.mockRejectedValue(full);
   await act(async () => write("w"));
   await settle();
-  expect(toast.error).toHaveBeenCalledWith(full.message, expect.anything());
-  expect(keptTextsStore.getState().failure).toBe(full.message);
+  expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('"private"'), expect.anything());
+  expect(toast.error).toHaveBeenCalledWith(
+    expect.stringContaining("this computer's disk is full"),
+    expect.anything(),
+  );
+  expect(keptTextsStore.getState().failure).toContain('"private"');
+  expect(keptTextsStore.getState().failedDrafts).toEqual([
+    expect.objectContaining({ name: "private", reason: full.message }),
+  ]);
   await act(() => vi.advanceTimersByTimeAsync(60_000));
   expect(toast.error).toHaveBeenCalledTimes(1);
   const tried = send.mock.calls.length;
   expect(tried).toBeLessThan(20);
   // Every try has the text with it, until one succeeds.
   expect(lastReport()?.texts).toMatchObject([{ text: "w" }]);
-  send.mockResolvedValue(undefined);
+  send.mockImplementation(async (report) => okReport(report));
   await act(() => vi.advanceTimersByTimeAsync(5_000));
   expect(send).toHaveBeenCalledTimes(tried + 1);
   expect(toast.dismiss).toHaveBeenCalled();
   expect(keptTextsStore.getState().failure).toBeNull();
+  expect(keptTextsStore.getState().failedDrafts).toEqual([]);
   await act(() => vi.advanceTimersByTimeAsync(60_000));
   expect(send).toHaveBeenCalledTimes(tried + 1);
   unmount();
@@ -237,7 +265,9 @@ it("says that it is ready only once the notes and the texts are written", async 
   await settle();
   await act(async () => write("the last word"));
   let onDisk = () => {};
-  send.mockImplementation(() => new Promise((done) => (onDisk = done)));
+  send.mockImplementation(
+    (report) => new Promise((done) => (onDisk = () => done(okReport(report)))),
+  );
   say({ kind: "quitting", page: 7, token: 3 });
   await settle();
   // The text does not wait for the note, and the answer waits for both.
@@ -247,7 +277,7 @@ it("says that it is ready only once the notes and the texts are written", async 
   expect(windowEditsTold).not.toHaveBeenCalled();
   onDisk();
   await settle();
-  expect(windowEditsTold).toHaveBeenCalledWith(7, 3, true);
+  expect(windowEditsTold).toHaveBeenCalledWith(7, 3, true, [expect.any(String)], undefined);
   forget();
   unmount();
 });
@@ -275,7 +305,9 @@ it("ends a discarded text before its window closes, and waits for no Rust that i
   await act(async () => write("w"));
   await settle();
   let taken = () => {};
-  send.mockImplementationOnce(() => new Promise((done) => (taken = done)));
+  send.mockImplementationOnce(
+    (report) => new Promise((done) => (taken = () => done(okReport(report)))),
+  );
   editor().discard();
   let told = false;
   void tellBeforeClosing().then(() => {
@@ -341,8 +373,11 @@ it("conceals the old turn synchronously on Look(BO) and still flushes its words 
   // A word that waits for its pause as somebody else comes is still sent under ANA.
   await act(async () => write("hers, on"));
   const order: string[] = [];
-  send.mockImplementation(async ({ turn, texts }) => {
-    for (const { text } of texts) order.push(`${turn} ${text}, ${keptTextsStore.getState().turn}`);
+  send.mockImplementation(async (report) => {
+    for (const { text } of report.texts) {
+      order.push(`${report.turn} ${text}, ${keptTextsStore.getState().turn}`);
+    }
+    return okReport(report);
   });
   // Before any await or timer, Look(BO) must synchronously flip turn, bump editors, and clear drafts!
   const beforeEditors = keptTextsStore.getState().editors;
@@ -548,7 +583,7 @@ it("submits synchronously rescued dirty notes on Quitting within one shared dead
 
   // The entire stop finishes within the single shared STOP_ANSWERED_WITHIN_MS (2 s) budget!
   await act(() => vi.advanceTimersByTimeAsync(STOP_ANSWERED_WITHIN_MS));
-  expect(windowEditsTold).toHaveBeenCalledWith(7, 15, false);
+  expect(windowEditsTold).toHaveBeenCalledWith(7, 15, false, [expect.any(String)], undefined);
   forget();
   unmount();
 });
@@ -567,7 +602,14 @@ it("bounds multi-turn shutdown reports by one shared STOP_ANSWERED_WITHIN_MS dea
   say({ kind: "quitting", page: 7, token: 16 });
   // Must complete within ONE shared 2 s deadline, NOT 2 * 2 s = 4 s!
   await act(() => vi.advanceTimersByTimeAsync(STOP_ANSWERED_WITHIN_MS + 50));
-  expect(windowEditsTold).toHaveBeenCalledWith(7, 16, false);
+  expect(windowEditsTold).toHaveBeenCalledWith(
+    7,
+    16,
+    false,
+    undefined,
+    [expect.objectContaining({ name: "private" })],
+    BO,
+  );
   unmount();
 });
 
@@ -587,7 +629,8 @@ it("flushes earlier turn Ana v2 in parallel on Quitting even when active turn Bo
 
   // During shutdown, Bo's report hangs while Ana's IPC succeeds immediately.
   send.mockImplementation(async (report) => {
-    if (report.turn === BO) return await new Promise<void>(() => {});
+    if (report.turn === BO) return await new Promise<ReportEditsVm>(() => {});
+    return okReport(report);
   });
   say({ kind: "quitting", page: 7, token: 17 });
   // Ana v2 MUST be sent immediately in parallel without being starved by hung Bo!
@@ -601,7 +644,14 @@ it("flushes earlier turn Ana v2 in parallel on Quitting even when active turn Bo
 
   // Entire stop still finishes within the single shared 2 s deadline.
   await act(() => vi.advanceTimersByTimeAsync(STOP_ANSWERED_WITHIN_MS));
-  expect(windowEditsTold).toHaveBeenCalledWith(7, 17, false);
+  expect(windowEditsTold).toHaveBeenCalledWith(
+    7,
+    17,
+    false,
+    undefined,
+    [expect.objectContaining({ name: "private" })],
+    BO,
+  );
   unmount();
 });
 
@@ -617,12 +667,12 @@ it("flushes latest words immediately on shutdown within 3 s even when an earlier
   await act(async () => write("one two"));
   await act(() => vi.advanceTimersByTimeAsync(1_500));
   // Shutdown send succeeds immediately when Rust receives it.
-  send.mockResolvedValue(undefined);
+  send.mockImplementation(async (report) => okReport(report));
   say({ kind: "quitting", page: 7, token: 9 });
   // Advance only 100 ms (well inside Rust's 3 s stop budget, NOT waiting for the 5 s timeout!).
   await act(() => vi.advanceTimersByTimeAsync(100));
   await settle();
-  expect(windowEditsTold).toHaveBeenCalledWith(7, 9, true);
+  expect(windowEditsTold).toHaveBeenCalledWith(7, 9, true, [expect.any(String)], undefined);
   expect(reports().some((r) => r.texts.some((t) => t.text === "one two" && t.version === 2))).toBe(
     true,
   );
@@ -668,7 +718,7 @@ it("goes down though the last turn's words cannot be written", async () => {
   // That report is never answered. What he types is told all the same, and hers once more: Rust takes the
   // same id and version twice as it takes them once.
   const [{ id, version }] = reports().flatMap(({ texts }) => texts);
-  send.mockResolvedValue(undefined);
+  send.mockImplementation(async (report) => okReport(report));
   editors.clear();
   await act(async () => write("his"));
   await act(() => vi.advanceTimersByTimeAsync(ANSWERED_WITHIN_MS));
@@ -749,8 +799,9 @@ it("tells everybody else's words though those of one turn are refused", async ()
   }
   expect(untold()).toHaveLength(3);
   // Then all but the first one's.
-  send.mockImplementation(async ({ turn, texts }) => {
-    if (turn === ANA && texts.length > 0) throw no;
+  send.mockImplementation(async (report) => {
+    if (report.turn === ANA && report.texts.length > 0) throw no;
+    return okReport(report);
   });
   await act(() => vi.advanceTimersByTimeAsync(ANSWERED_WITHIN_MS));
   expect(untold()).toMatchObject([{ turn: ANA, texts: [{ text: "hers" }] }]);
@@ -761,7 +812,9 @@ it("takes no report's late answer for that of newer words", async () => {
   const { unmount } = renderHook(useCloseReport);
   await settle();
   let late = () => {};
-  send.mockImplementationOnce(() => new Promise((done) => (late = () => done(undefined))));
+  send.mockImplementationOnce(
+    (report) => new Promise((done) => (late = () => done(okReport(report)))),
+  );
   await act(async () => write("one"));
   await act(() => vi.advanceTimersByTimeAsync(100));
   send.mockRejectedValue({ code: "internal", message: "the disk is full" });
@@ -770,7 +823,7 @@ it("takes no report's late answer for that of newer words", async () => {
   late();
   await settle();
   expect(untold()).toMatchObject([{ turn: ANA, texts: [{ text: "one two", version: 2 }] }]);
-  send.mockResolvedValue(undefined);
+  send.mockImplementation(async (report) => okReport(report));
   await act(() => vi.advanceTimersByTimeAsync(ANSWERED_WITHIN_MS));
   expect(untold()).toEqual([]);
   unmount();
@@ -871,15 +924,29 @@ it("says that not all is written where a write is refused, and that it waits now
   await act(async () => write("w"));
   say({ kind: "quitting", page: 7, token: 5 });
   await settle();
-  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 5, false);
+  expect(windowEditsTold).toHaveBeenLastCalledWith(
+    7,
+    5,
+    false,
+    undefined,
+    [expect.objectContaining({ name: "private", reason: "the disk is full" })],
+    ANA,
+  );
   // A chat's draft that Rust refuses is no other thing.
-  send.mockResolvedValue(undefined);
+  send.mockImplementation(async (report) => okReport(report));
   await act(() => vi.advanceTimersByTimeAsync(5_000));
   const chat = vi.mocked(core.saveDraft).mockRejectedValue(new Error("no"));
   await saveDraft("a", "r", "words").catch(() => {});
   say({ kind: "quitting", page: 7, token: 6 });
   await settle();
-  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 6, false);
+  expect(windowEditsTold).toHaveBeenLastCalledWith(
+    7,
+    6,
+    false,
+    undefined,
+    [expect.objectContaining({ id: "chat:a\u0000r", name: "Chat draft (r)", reason: "no" })],
+    ANA,
+  );
   // It was tried once more, with the same words, and is again.
   expect(chat).toHaveBeenCalledTimes(2);
   chat.mockResolvedValue(undefined);
@@ -900,11 +967,364 @@ it("keeps the words of a note that takes none as keeper ends, until it has them"
   const text = { name: "Note: Pier", text: "# Pier\nthe last word" };
   const [told] = reports().flatMap(({ texts }) => texts);
   expect(told).toMatchObject(text);
-  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 8, true);
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 8, true, [told.id], undefined);
   // The person stayed, and the next save went through.
   note.saved(2);
   await settle();
   expect(lastReport()?.ended).toEqual([{ id: told.id, version: 2 }]);
+  forget();
+  unmount();
+});
+
+it("flushes with reason 'lock' on EditsWordVm::Locking and confirms or names failed drafts (E01-REQ-23, E01-REQ-24)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  const reasons: string[] = [];
+  const note = new HeldWords("note:vault", "n-lock", () => "Note: Lock Draft");
+  const forget = writesWhenAsked((reason) => {
+    reasons.push(reason);
+    note.rescue("typed right before lock", 1, true, "old");
+  });
+
+  // Case 1: Lock succeeds and confirms via windowEditsTold with confirmedIds.
+  say({ kind: "locking", page: 7, token: 21 });
+  await settle();
+  expect(reasons).toEqual(["lock"]);
+  const confirmedText = reports()
+    .flatMap((r) => r.texts)
+    .find((t) => t.name === "Note: Lock Draft");
+  expect(confirmedText).toBeDefined();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 21, true, [confirmedText?.id], undefined);
+
+  // Case 2: Disk full during lock names the exact failed draft and never confirms.
+  note.rescue("second edit on full disk", 2, true, "old");
+  send.mockImplementation(async (report) => ({
+    confirmedIds: [],
+    failed: report.texts.map((t) => ({
+      id: t.id,
+      name: t.name,
+      reason: "this computer's disk is full",
+    })),
+    removalError: null,
+  }));
+  say({ kind: "locking", page: 7, token: 22 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(
+    7,
+    22,
+    false,
+    undefined,
+    [
+      expect.objectContaining({
+        id: confirmedText?.id,
+        name: "Note: Lock Draft",
+        reason: "this computer's disk is full",
+      }),
+    ],
+    ANA,
+  );
+  expect(keptTextsStore.getState().failedDrafts).toEqual([
+    expect.objectContaining({
+      name: "Note: Lock Draft",
+      reason: "this computer's disk is full",
+    }),
+  ]);
+  expect(untold()).toMatchObject([
+    { turn: ANA, texts: [expect.objectContaining({ text: "second edit on full disk" })] },
+  ]);
+  forget();
+  unmount();
+});
+
+it("confirms good drafts and keeps + names the failed draft on partial ENOSPC failure (E01-REQ-24)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  const good = new HeldWords("note:v", "good-id", () => "Good Note");
+  const bad = new HeldWords("note:v", "bad-id", () => "Full-Disk Note");
+  send.mockImplementation(async (report) => ({
+    confirmedIds: report.texts.filter((t) => t.name === "Good Note").map((t) => t.id),
+    failed: report.texts
+      .filter((t) => t.name === "Full-Disk Note")
+      .map((t) => ({
+        id: t.id,
+        name: t.name,
+        reason: "this computer's disk is full",
+      })),
+    removalError: null,
+  }));
+
+  await act(async () => {
+    good.rescue("saved cleanly", 1, true);
+    bad.rescue("stays in memory", 1, true);
+  });
+  await settle();
+
+  // Good Note is confirmed (removed from untold); Full-Disk Note stays in memory and is named!
+  expect(untold()).toMatchObject([
+    {
+      turn: ANA,
+      texts: [expect.objectContaining({ name: "Full-Disk Note", text: "stays in memory" })],
+    },
+  ]);
+  expect(keptTextsStore.getState().failedDrafts).toEqual([
+    expect.objectContaining({ name: "Full-Disk Note", reason: "this computer's disk is full" }),
+  ]);
+  expect(keptTextsStore.getState().failure).toContain('"Full-Disk Note"');
+
+  // Once space returns, retry confirms Full-Disk Note and clears failedDrafts.
+  send.mockImplementation(async (report) => okReport(report));
+  await act(() => vi.advanceTimersByTimeAsync(1_000));
+  expect(untold()).toEqual([]);
+  expect(keptTextsStore.getState().failedDrafts).toEqual([]);
+  expect(keptTextsStore.getState().failure).toBeNull();
+  unmount();
+});
+
+it("clears failedDrafts on turn switch and rejects late old-turn failures without leaking titles (Bloker 5)", async () => {
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: BO }));
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let rejectAna = (_err: unknown) => {};
+  send.mockImplementationOnce(
+    () =>
+      new Promise<ReportEditsVm>((_, reject) => {
+        rejectAna = reject;
+      }),
+  );
+  const anaSecret = new HeldWords("note:v", "ana-note", () => "Ana private note title");
+  await act(async () => anaSecret.rescue("ana private body", 1, true));
+  await settle();
+
+  // Also fail an immediate write first so Ana sees her own failure banner before switching.
+  send.mockRejectedValue({ code: "internal", message: "disk full" });
+  const anaChat = vi.mocked(core.saveDraft).mockRejectedValue(new Error("chat disk full"));
+  await saveDraft("a", "r-ana", "ana secret chat", "Chat: Ana Private").catch(() => {});
+  expect(keptTextsStore.getState().failedDrafts).toEqual(
+    expect.arrayContaining([expect.objectContaining({ name: "Chat: Ana Private" })]),
+  );
+
+  // Switch to Bo: failures AND the infinite-duration Sonner toast MUST clear immediately, and
+  // Ana's late rejection + retries MUST NOT leak!
+  toast.error.mockClear();
+  toast.dismiss.mockClear();
+  act(() => look(BO));
+  expect(keptTextsStore.getState().turn).toBe(BO);
+  expect(keptTextsStore.getState().failedDrafts).toEqual([]);
+  expect(keptTextsStore.getState().failure).toBeNull();
+  expect(toast.dismiss).toHaveBeenCalledWith("kept-text");
+
+  // Ana's late IPC failure arrives after turn switch, and retry timer fires.
+  rejectAna({ code: "internal", message: "disk full" });
+  await act(() => vi.advanceTimersByTimeAsync(6_000));
+  expect(keptTextsStore.getState().failedDrafts).toEqual([]);
+  expect(keptTextsStore.getState().failure).toBeNull();
+  expect(toast.error).not.toHaveBeenCalled();
+
+  // On Bo's lock, all is false (Ana still untold) yet Ana's titles NEVER appear in Bo's failed list!
+  say({ kind: "locking", page: 7, token: 30 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 30, false);
+  anaChat.mockResolvedValue(undefined);
+  unmount();
+});
+
+it("re-checks mounted useKeptDraft editors after async IPC so mid-flush edits are never missed (Bloker 7)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let typed = "first version";
+  let version = 1;
+  const words = new HeldWords("session", "sess-mid-ipc", () => "Agent session: Live");
+  const mounted = renderHook(() => {
+    useKeptDraft(() => ({
+      key: "sess-mid-ipc",
+      kind: "session",
+      text: typed,
+      name: "Agent session: Live",
+      words,
+      version,
+    }));
+  });
+
+  // First flush IPC pauses while the user types a newer version into the mounted editor!
+  let resolveFirst = () => {};
+  send.mockImplementationOnce(
+    (report) =>
+      new Promise<ReportEditsVm>((done) => {
+        resolveFirst = () => done(okReport(report));
+      }),
+  );
+
+  say({ kind: "locking", page: 7, token: 31 });
+  await settle();
+  expect(lastReport()?.texts).toMatchObject([{ text: "first version", version: 1 }]);
+  expect(windowEditsTold).not.toHaveBeenCalled();
+
+  // User types while IPC is still in flight.
+  typed = "second version typed mid-ipc";
+  version = 2;
+  resolveFirst();
+  await settle();
+
+  // Flush MUST detect the mid-IPC edit, rescue it, flush v2, and only then ACK `all = true`!
+  expect(
+    reports().some((r) =>
+      r.texts.some((t) => t.text === "second version typed mid-ipc" && t.version === 2),
+    ),
+  ).toBe(true);
+  expect(untold()).toEqual([]);
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 31, true, [expect.any(String)], undefined);
+  mounted.unmount();
+  unmount();
+});
+
+it("distinguishes two failed drafts sharing the same name by id in windowEditsTold (Bloker 8)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  const one = new HeldWords("note:v", "id-one", () => "Untitled");
+  const two = new HeldWords("note:v", "id-two", () => "Untitled");
+  send.mockImplementation(async (report) => ({
+    confirmedIds: [],
+    failed: report.texts.map((t) => ({
+      id: t.id,
+      name: t.name,
+      reason: "this computer's disk is full",
+    })),
+    removalError: null,
+  }));
+  await act(async () => {
+    one.rescue("first untitled", 1, true);
+    two.rescue("second untitled", 1, true);
+  });
+  await settle();
+  expect(keptTextsStore.getState().failedDrafts).toHaveLength(2);
+  const [firstFailed, secondFailed] = keptTextsStore.getState().failedDrafts;
+  expect(firstFailed.id).not.toBe(secondFailed.id);
+  expect(firstFailed.name).toBe("Untitled");
+  expect(secondFailed.name).toBe("Untitled");
+
+  say({ kind: "locking", page: 7, token: 32 });
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(
+    7,
+    32,
+    false,
+    undefined,
+    [
+      expect.objectContaining({ id: firstFailed.id, name: "Untitled" }),
+      expect.objectContaining({ id: secondFailed.id, name: "Untitled" }),
+    ],
+    ANA,
+  );
+  unmount();
+});
+
+it("surfaces failed chat draft writes in the shared failedDrafts alert and clears on recovery (Important 4)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  const chat = vi.mocked(core.saveDraft).mockRejectedValueOnce(new Error("ENOSPC"));
+  await saveDraft("a", "r-general", "hello room", "Chat: General").catch(() => {});
+  expect(keptTextsStore.getState().failedDrafts).toEqual([
+    { id: "chat:a\u0000r-general", name: "Chat: General", reason: "ENOSPC" },
+  ]);
+  expect(keptTextsStore.getState().failure).toContain('"Chat: General"');
+
+  chat.mockResolvedValueOnce(undefined);
+  await saveDraft("a", "r-general", "hello room", "Chat: General");
+  expect(keptTextsStore.getState().failedDrafts).toEqual([]);
+  expect(keptTextsStore.getState().failure).toBeNull();
+  unmount();
+});
+
+it("does not publish an earlier turn's failure collected before a turn switch in a multi-turn report (R2 Bloker 4)", async () => {
+  // Keep `windowEditsLook` returning ANA until we explicitly switch to BO so an automatic
+  // `lookLater(0)` refresh after UNKNOWN resolves cannot flip the turn prematurely.
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: ANA }));
+  // Seed an earlier UNKNOWN-turn draft before opening on ANA so `one()` iterates TWO turns
+  // in a single run: ANA (sorted first, fails while ANA is active) and UNKNOWN (pauses across Look(BO)).
+  const pre = new HeldWords("note:v", "unknown-slow", () => "Pre-answer");
+  pre.rescue("pre-answer text", 1, true);
+  let resolveUnknown = () => {};
+  send.mockImplementation((report) => {
+    if (report.turn === ANA && report.texts.length > 0) {
+      return Promise.reject({ code: "internal", message: "disk full" });
+    }
+    if (report.turn === UNKNOWN && report.texts.length > 0) {
+      return new Promise<ReportEditsVm>((done) => {
+        resolveUnknown = () => done(okReport(report));
+      });
+    }
+    return Promise.resolve(okReport(report));
+  });
+
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  // First `one()` is now paused on UNKNOWN; complete it after adding ANA's failing text so the
+  // next `one()` runs BOTH turns in one loop: ANA fails immediately while active, then UNKNOWN pauses.
+  const anaNote = new HeldWords("note:v", "ana-slow", () => "Ana Secret In Multi-Turn");
+  await act(async () => {
+    anaNote.rescue("ana private", 1, true);
+    // Advance UNKNOWN to v2 so UNKNOWN stays in `untold()` for the next `one()` pass alongside ANA.
+    pre.rescue("pre-answer text v2", 2, true);
+  });
+  resolveUnknown();
+  await settle();
+
+  // Verify we are STILL on ANA while `one()` has failed ANA and is paused awaiting UNKNOWN v2.
+  expect(keptTextsStore.getState().turn).toBe(ANA);
+  // Switch to BO BEFORE UNKNOWN resolves: toast must dismiss unconditionally, and resolving UNKNOWN
+  // must NOT publish ANA's captured failure into BO's store or toast!
+  vi.mocked(windowEditsLook).mockResolvedValue(opened({ page: 7, turn: BO }));
+  toast.error.mockClear();
+  toast.dismiss.mockClear();
+  act(() => look(BO));
+  expect(keptTextsStore.getState().turn).toBe(BO);
+  expect(toast.dismiss).toHaveBeenCalledWith("kept-text");
+
+  resolveUnknown();
+  await settle();
+  expect(keptTextsStore.getState().failedDrafts).toEqual([]);
+  expect(keptTextsStore.getState().failure).toBeNull();
+  expect(toast.error).not.toHaveBeenCalled();
+  unmount();
+});
+
+it("re-flushes debounced chat edits queued mid-IPC before confirming all = true (R2 Uwaga 3)", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  let queuedChat: string | null = null;
+  const forget = writesWhenAsked(() => {
+    if (queuedChat === null) return;
+    const body = queuedChat;
+    queuedChat = null;
+    return saveDraft("a", "r-live", body, "Chat: Live");
+  });
+
+  // Settle initial write first so the follow-up edit stays in the debounce window (untold)
+  // and `locking` genuinely hits our paused `send` mock.
+  await act(async () => write("initial note"));
+  await settle();
+  await act(async () => write("note words"));
+  let resolveNote = () => {};
+  send.mockImplementationOnce(
+    (report) =>
+      new Promise<ReportEditsVm>((done) => {
+        resolveNote = () => done(okReport(report));
+      }),
+  );
+
+  say({ kind: "locking", page: 7, token: 33 });
+  await settle();
+  expect(windowEditsTold).not.toHaveBeenCalled();
+
+  // User types in a chat composer while IPC is in flight (`scheduleDraftSave` queues + marks revision).
+  queuedChat = "typed in chat mid-ipc";
+  markChatDraftQueued();
+  resolveNote();
+  await settle();
+
+  // Flush MUST detect the mid-IPC queued chat edit, run `writeAllNow` again, and save it before ACK!
+  expect(vi.mocked(core.saveDraft)).toHaveBeenCalledWith("a", "r-live", "typed in chat mid-ipc");
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 33, true, [expect.any(String)], undefined);
   forget();
   unmount();
 });

@@ -299,19 +299,23 @@ pub fn place_inside(rect: Rect, shown: bool) {
     crate::companion_process::inside::place(rect, shown);
 }
 
-/// keeper may quit now: wait until the page inside its window, if any, wrote
-/// down what the person typed a moment ago. Bounded, and the page goes on: the
-/// person may yet keep keeper open.
+/// keeper may quit or lock now: wait until the page inside its window, if any,
+/// wrote down what the person typed a moment ago. Returns `true` only when no
+/// companion page is open or the page confirmed within the bound; `false` on
+/// timeout, evaluation error, or a dropped GTK channel.
 #[cfg(target_os = "linux")]
-pub async fn write_down() {
+pub async fn write_down() -> bool {
     if !can_lay() {
-        return;
+        return true;
     }
     let (written, done) = oneshot::channel();
-    crate::companion_process::inside::write_down(move || {
-        let _ = written.send(());
+    crate::companion_process::inside::write_down(move |confirmed| {
+        let _ = written.send(confirmed);
     });
-    let _ = tokio::time::timeout(Duration::from_secs(2), done).await;
+    matches!(
+        tokio::time::timeout(Duration::from_secs(2), done).await,
+        Ok(Ok(true))
+    )
 }
 
 /// The keyboard goes into the page inside keeper's window.

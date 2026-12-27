@@ -1151,6 +1151,7 @@ export function LeafViewer({
   // live files (story 6.6, C6-REQ-14, -15). Probes `files.live_join` first so servers that do not
   // know live files load zero live chunks and offer nothing at all.
   const textEntryId = shown.kind === "text" ? shown.entryId : null;
+  const shownEntryId = "entryId" in shown ? shown.entryId : null;
   useEffect(() => {
     // Not in a window of its own: the core has one session of a file for all of keeper's windows, and
     // the first of them to leave would close it under the other. A page of Keeperbook joins again by
@@ -2205,11 +2206,13 @@ export function LeafViewer({
           )}
         </div>
       )}
-      {offered && textEntryId !== null && (
+      {offered && shownEntryId !== null && (
         <Suspense fallback={null}>
           <KeptOffer
             domain={domain.domain}
-            entryId={textEntryId}
+            entryId={shownEntryId}
+            fileLink={node.link}
+            showFileOffer={textEntryId !== null}
             current={savedText}
             live={!notLive || liveState?.active === true}
             busy={dirty || saving || !savable}

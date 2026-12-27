@@ -43,6 +43,7 @@ interface MountedDraft {
   };
   readonly words: HeldWords;
   readonly meta: { current: Partial<Pick<Unsaved, "kind" | "key" | "name">> };
+  readonly version: { current: { n: number; text: string | null } };
 }
 
 const kept = new Map<string, KeptDraft>();
@@ -99,12 +100,21 @@ const domainFor = (kind?: Unsaved["kind"]) =>
  * with `always` however it goes. Returns `bind()` to lock this editor's turn synchronously on the
  * first dirty edit so a pre-answer identity transition can never misattribute words typed early.
  */
+function nextMountedVersion(entry: MountedDraft, text: string, explicit?: number): number {
+  if (explicit !== undefined) return explicit;
+  if (entry.version.current.n === 0 || entry.version.current.text !== text) {
+    entry.version.current = { n: entry.version.current.n + 1, text };
+  }
+  return entry.version.current.n;
+}
+
 export function useKeptDraft(
   unsaved: () => (Unsaved & { words?: HeldWords; version?: number }) | null,
   always = false,
 ): () => void {
   const latest = useRef(unsaved);
   const meta = useRef<Partial<Pick<Unsaved, "kind" | "key" | "name">>>({});
+  const versionRef = useRef<{ n: number; text: string | null }>({ n: 0, text: null });
   // Of whoever works here as this editor begins, however late it speaks.
   const words = useRef<HeldWords>(null);
   words.current ??= new HeldWords(
@@ -120,18 +130,23 @@ export function useKeptDraft(
   useLayoutEffect(() => {
     const owned = words.current;
     if (owned === null) return;
-    const entry: MountedDraft = { latest, words: owned, meta };
+    const entry: MountedDraft = { latest, words: owned, meta, version: versionRef };
     mounted.add(entry);
     return () => {
       mounted.delete(entry);
       const left = always || leaving ? latest.current() : null;
       if (left !== null) {
         const { words: own, version, ...rest } = left;
+        const ver = nextMountedVersion(entry, rest.text, version);
         if (own === undefined) {
           meta.current = rest;
           owned.entryId = rest.key;
         }
-        keepDraft(rest, own ?? owned, version);
+        keepDraft(rest, own ?? owned, ver);
+      } else if (versionRef.current.n > 0) {
+        // Never implicitly settle/delete a previously rescued draft on unmount: loosen it so
+        // only confirmed save/send or explicit user discard ends its recovery copy.
+        owned.loosen();
       }
     };
   }, [always]);
@@ -181,20 +196,71 @@ export function keepDraft(
     displaced.words.loosen();
   }
   kept.set(unsaved.key, entry);
-  // Device drafts (recording notes) and files must survive a kill even within the same turn:
-  // persist to disk as held so they are not duplicated in `offers` while shown in `drafts`.
-  if (unsaved.device === true || unsaved.kind === "file") {
-    rescue(entry, true);
-  }
+  // Every kept draft kind (session, node, note, file) persists to Rust recovery storage so it
+  // survives a window kill within the same turn while staying held (not duplicated in `offers`).
+  rescue(entry, true);
   keptDraftsChanged(kept.values());
   return entry;
 }
 
-/** Persist a draft to Rust recovery storage: same-turn held writes cover device/file drafts, while
- *  eviction on turn end (`held === false`) rescues ALL kinds so pre-answer/old-turn edits survive. */
-function rescue({ text, base, device, kind, words, version }: KeptDraft, held: boolean) {
-  if (held && device !== true && kind !== "file") return;
+/** Persist a draft to Rust recovery storage so it survives lock, quit, or window kill. */
+function rescue({ text, base, words, version }: KeptDraft, held: boolean) {
   words.rescue(text, version, held, base ?? "");
+}
+
+/** Opaque fingerprint of every mounted dirty `useKeptDraft` editor at one point in time. */
+export type MountedDraftSnapshot = Map<MountedDraft, string>;
+
+/**
+ * Snapshot every currently dirty mounted `useKeptDraft` editor so a flush can detect edits typed
+ * while async IPC is in flight before confirming `all = true`.
+ */
+export function mountedDraftSnapshot(): MountedDraftSnapshot {
+  const snap: MountedDraftSnapshot = new Map();
+  for (const entry of mounted) {
+    const left = entry.latest.current();
+    if (left !== null) {
+      snap.set(entry, `${left.key}\u0000${left.version ?? ""}\u0000${left.text}`);
+    }
+  }
+  return snap;
+}
+
+/** Whether any mounted `useKeptDraft` editor became dirty or changed text/version since `before`. */
+export function hasNewMountedEdits(
+  before: MountedDraftSnapshot,
+  after: MountedDraftSnapshot,
+): boolean {
+  for (const [entry, value] of after) {
+    if (before.get(entry) !== value) return true;
+  }
+  return false;
+}
+
+/**
+ * Synchronously snapshot every mounted dirty `useKeptDraft` editor and every kept draft into
+ * Rust's recovery store without clearing in-memory state (E01-REQ-23).
+ */
+export function rescueAllKeptDrafts(): void {
+  for (const entry of mounted) {
+    const left = entry.latest.current();
+    if (left === null) {
+      // Never call `saved()` when `latest()` returns `null` (e.g. transient `sending` or `busy`):
+      // only confirmed send/save or explicit discard ends a rescued draft.
+      continue;
+    }
+    const { words: own, version, ...rest } = left;
+    const ver = nextMountedVersion(entry, rest.text, version);
+    const holder = own ?? entry.words;
+    if (own === undefined) {
+      entry.meta.current = rest;
+      holder.entryId = rest.key;
+    }
+    holder.rescue(rest.text, ver, true, rest.base ?? "");
+  }
+  for (const draft of kept.values()) {
+    rescue(draft, draft.turn === turnNow());
+  }
 }
 
 /** Somebody else may work here from now on: rescue mounted & kept drafts under their own turn
@@ -203,13 +269,14 @@ export function turnIsOver(): void {
   for (const entry of mounted) {
     const left = entry.latest.current();
     if (left === null) continue;
-    const { words: own, version = 1, ...rest } = left;
+    const { words: own, version, ...rest } = left;
+    const ver = nextMountedVersion(entry, rest.text, version);
     const holder = own ?? entry.words;
     if (own === undefined) {
       entry.meta.current = rest;
       holder.entryId = rest.key;
     }
-    holder.rescue(rest.text, version, false, rest.base ?? "");
+    holder.rescue(rest.text, ver, false, rest.base ?? "");
   }
   for (const draft of kept.values()) rescue(draft, false);
   kept.clear();
@@ -269,7 +336,7 @@ export function discardDraft(draft: KeptDraft): void {
 export function purgeDrafts(): void {
   for (const draft of kept.values()) {
     if (draft.device !== true) {
-      if (draft.kind === "file") draft.words.loosen();
+      draft.words.loosen();
       kept.delete(draft.key);
     }
   }
