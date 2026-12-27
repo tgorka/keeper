@@ -27,11 +27,14 @@
 //!
 //! # Exit codes
 //!
-//! keeper-syncd's five, followed without depending on it: `0` success · `1`
-//! operational failure · `2` configuration error · `3` a prerequisite is
-//! missing · `4` the work did not run, and that is not a failure. `2` and `3`
-//! will never succeed on retry, `1` might, `4` has nothing to alert about.
-//! Each module says which of its answers earns which code.
+//! keeper-syncd's five, followed without depending on it, plus two closed
+//! protection states (D-118, E02-REQ-17, INV-6): `0` success · `1` operational
+//! failure · `2` configuration error · `3` a prerequisite is missing · `4` the
+//! work did not run, and that is not a failure · `5` keeper's data is locked ·
+//! `6` keeper's data needs recovery before opening. `2`, `3` and `6` will
+//! never succeed on plain retry, `1` or `5` might (after unlocking for `5`),
+//! `4` has nothing to alert about. Each module says which of its answers earns
+//! which code.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod accounts;
@@ -95,6 +98,12 @@ const EXIT_PREREQUISITE: u8 = 3;
 /// The work did not run, and that is not a failure (it waits for an approval).
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 const EXIT_DEFERRED: u8 = 4;
+/// keeper's data on this device is locked (D-118, E02-REQ-17).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const EXIT_LOCKED: u8 = 5;
+/// keeper's data on this device needs recovery before opening (D-118, INV-6).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+const EXIT_RECOVERY: u8 = 6;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod cli {
@@ -337,6 +346,9 @@ fn linked_verb(args: &[std::ffi::OsString]) -> Option<grammar::Verb> {
 async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
     if let Some(state) = scan.state.as_deref().filter(|_| !scan.help) {
         if linked_verb(args).is_some_and(|v| KEPT_READS.contains(&v.id.as_str())) {
+            if let Some(refusal) = modes::Refusal::protection(state::closed(state)) {
+                return refusal.print(printer);
+            }
             return local(state, args, printer).await;
         }
     }

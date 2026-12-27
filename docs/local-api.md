@@ -142,6 +142,17 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   agent panels under `wire.surfaces`) and still accepts `open_window`. A switch either way closes the connections of
   the other mode (`UNAVAILABLE`, `switched_off` / `switched_on`); the next connection meets the new state within one
   poll, and the socket stays bound.
+- **Locked and recovery starts** (D-118, story 2.3): when local encryption at rest stands on the data directory and
+  `keeperd` has no key yet, it inspects protection before opening any database, replica, or network connection. It
+  still takes `keeper.lock` and binds `wire.sock` as a small closed service with no catalogue: `hello` carries
+  `"state": "locked"` (healthy protection awaiting unlock) or `"state": "recovery"` (damaged, unreadable, rolled-back,
+  or incomplete protection files; never falls back to plain) and an empty `catalogue_digest`. Every `call`, `watch` and
+  `describe` is answered `UNAVAILABLE` with reason `"locked"` (`retryable: true`, "keeper is locked: open keeper to
+  unlock this device") or `"recovery"` (`retryable: false`, "keeper's data on this device needs recovery before it can
+  open"), and `open_window` answers cleanly on the same socket without falling back to embedding. `keeper-cli` exits
+  `5` for `locked` and `6` for `recovery` (both over the socket and when inspecting a protected directory with no
+  listener; `--json` carries `"reason": "locked"` or `"reason": "recovery"`). When the data directory itself is missing
+  while a sibling `.latch` survives, neither `keeperd` nor `keeper-cli` creates the directory.
 - **No window**: `keeperd` runs modules `app`, `wire` and `a2ui` itself; every other module runs in keeper's window and is listed in
   `describe` with `"hosted": "shell"`. With no window attached, such an operation answers `UNAVAILABLE` "keeper's
   window is not open" (`window_closed`; `keeper-cli` exits `1`) after every rule of the dispatcher and before the
@@ -173,11 +184,11 @@ switch changed in keeper's window reaches a `keeperd --service` started later.
   read nor written: it serves whatever `daemon.mode` says. The lock still comes first, so a running embedded keeper
   makes it exit `3`.
 - **Readiness**: under systemd (`$NOTIFY_SOCKET` set, a path or an `@abstract` name; Linux only) `keeperd` sends one
-  datagram `READY=1` with `STATUS=launcher` or `STATUS=catalogue` once it holds the lock and `wire.sock` is bound, and
-  `STOPPING=1` when a signal stops it. A held lock exits `3` before any `READY=1`. A send that fails is logged and
-  `keeperd` keeps serving. It reads `$NOTIFY_SOCKET` once at start, before any thread exists, and removes it from its
-  environment, so nothing it starts inherits it; it sends non-blocking from an unbound socket and listens on nothing
-  new (an empty `@` name is refused).
+  datagram `READY=1` with `STATUS=launcher`, `STATUS=catalogue`, `STATUS=locked`, or `STATUS=recovery` once it holds
+  the lock and `wire.sock` is bound, and `STOPPING=1` when a signal stops it. A held lock exits `3` before any
+  `READY=1`. A send that fails is logged and `keeperd` keeps serving. It reads `$NOTIFY_SOCKET` once at start, before
+  any thread exists, and removes it from its environment, so nothing it starts inherits it; it sends non-blocking from
+  an unbound socket and listens on nothing new (an empty `@` name is refused).
 - **At login on macOS** (story E03 S2): the bundle carries `Contents/MacOS/keeperd` and the agent template
   `Contents/Library/LaunchAgents/dev.tgorka.keeperd.plist` (`deploy/macos/dev.tgorka.keeperd.plist`). Settings ›
   Background & dock › Background service renders it for the `keeperd` beside the running `keeper`, writes it to

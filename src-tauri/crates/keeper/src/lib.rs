@@ -463,7 +463,7 @@ pub fn run() {
 pub(crate) fn tell_how_the_data_stands(
     untold: Result<keeper_keyed::Untold, keeper_keyed::Failed>,
     data_dir: Option<std::path::PathBuf>,
-) {
+) -> keeper_keyed::ProtectionStanding {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     const CORE: &[&str] = keeper_daemon::state::CORE;
     // A phone has no socket and no store beside it.
@@ -471,16 +471,24 @@ pub(crate) fn tell_how_the_data_stands(
     const CORE: &[&str] = &["keeper.db"];
     // Without a data directory no store of keeper's opens at all.
     let device = data_dir.map(|dir| keeper_keyed::Device::new(dir, CORE));
-    let Err(error) = untold.and_then(|untold| untold.without_a_key(device.as_slice())) else {
-        return;
-    };
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        launch::say(|| tracing::error!("{error}"));
-        std::process::exit(1);
+    match untold.and_then(|untold| untold.without_a_key(device.as_slice())) {
+        Ok(keeper_keyed::Standing::Nothing) => keeper_keyed::ProtectionStanding::Never,
+        Ok(_) => match device.as_ref().map(keeper_keyed::inspect) {
+            Some(keeper_keyed::ProtectionStanding::Locked) => {
+                keeper_keyed::ProtectionStanding::Locked
+            }
+            _ => keeper_keyed::ProtectionStanding::Recovery,
+        },
+        Err(error) => {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                launch::say(|| tracing::error!("{error}"));
+                std::process::exit(1);
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            panic!("{error}");
+        }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    panic!("{error}");
 }
 
 /// How this process was started (story E02 S3, KD/AD-7).
@@ -537,9 +545,11 @@ fn embed_launch(
 
 /// Decide who hosts keeper's core, before anything opens the data
 /// directory: `keeperd`'s window takes `shell.lock`; a launch runs the
-/// launcher path (`launch::decide`).
+/// launcher path (`launch::decide_for`). When protection stands (`Locked` or
+/// `Recovery`), neither path embeds or opens a protected store without a key
+/// (D-118, E02-REQ-14, E02-REQ-15, INV-6).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn hosting(mode: Mode) -> Hosted {
+fn hosting(mode: Mode, standing: keeper_keyed::ProtectionStanding) -> Hosted {
     use keeper_core::platform::Platform as _;
     let Ok(data_dir) = ipc::DesktopPlatform.data_dir() else {
         // A window keeperd started never becomes the core's host.
@@ -550,18 +560,36 @@ fn hosting(mode: Mode) -> Hosted {
         return Hosted::Build;
     };
     match mode {
-        Mode::Shell(pair) => match shell_mode::enter(&data_dir, pair) {
-            Ok(()) => Hosted::Build,
-            Err(shell_mode::EnterError::Held(sentence)) => {
-                launch::say(|| tracing::error!("keeper's window is open already: {sentence}"));
-                Hosted::Exit(3)
+        Mode::Shell(pair) => {
+            if standing != keeper_keyed::ProtectionStanding::Never {
+                let reason = match standing {
+                    keeper_keyed::ProtectionStanding::Locked => keeper_wire_api::STATE_LOCKED,
+                    keeper_keyed::ProtectionStanding::Recovery => keeper_wire_api::STATE_RECOVERY,
+                    keeper_keyed::ProtectionStanding::Never => keeper_wire_api::STATE_LOCKED,
+                };
+                let sentence =
+                    keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, reason);
+                launch::say(|| {
+                    tracing::error!(
+                        reason,
+                        "keeper's window cannot open without a key: {sentence}"
+                    );
+                });
+                return Hosted::Exit(1);
             }
-            Err(shell_mode::EnterError::Other(sentence)) => {
-                launch::say(|| tracing::error!("keeper's window cannot open: {sentence}"));
-                Hosted::Exit(1)
+            match shell_mode::enter(&data_dir, pair) {
+                Ok(()) => Hosted::Build,
+                Err(shell_mode::EnterError::Held(sentence)) => {
+                    launch::say(|| tracing::error!("keeper's window is open already: {sentence}"));
+                    Hosted::Exit(3)
+                }
+                Err(shell_mode::EnterError::Other(sentence)) => {
+                    launch::say(|| tracing::error!("keeper's window cannot open: {sentence}"));
+                    Hosted::Exit(1)
+                }
             }
-        },
-        Mode::Launch => match launch::decide(&data_dir) {
+        }
+        Mode::Launch => match launch::decide_for(&data_dir, standing) {
             launch::Launch::Embed(host, lock) => match embed_launch(&data_dir, host, lock) {
                 Ok(()) => Hosted::Build,
                 Err(sentence) => {
@@ -584,31 +612,23 @@ pub fn run_with(mode: Mode) {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let untold = keeper_keyed::begin();
     let context = tauri::generate_context!();
-    // The data directory's lock, before anything opens the data (story 123.3,
-    // A-2, SR-4): before `ipc::AppState::new` opens `archive.db` and the
-    // settings, and before Tauri builds the config windows, whose webviews
-    // start (and may call IPC) ahead of `setup`. Held for the whole run,
-    // whether the local socket is on or off. Held elsewhere: run a keeper with
-    // no window, no webview and no app state that only names the holder and
-    // offers to try again.
-    //
-    // Linux asks for the lock later, in `setup` (`wire::start`), but its data
-    // directory is made private here, before anything creates it under the
-    // process's umask: the lock refuses one others may write (E02.2).
-    // macOS too since story E02 S3 (security review MED 3): a fresh
-    // install's directory exists, private, before the launcher asks for its
-    // locks.
+    // Protection first (D-118, E02-REQ-14, INV-6): inspect latch, envelope and
+    // core databases BEFORE creating or chmodding the data directory, reading
+    // `wire/state.db`, or building `AppState`. When unprotected (`Never`),
+    // `prepare_data_dir()` runs identically to before (`INV-2`).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        wire::prepare_data_dir();
-        // Before the launcher reads `wire/state.db`, and before `AppState`.
+    let standing = {
         let data_dir = keeper_core::platform::Platform::data_dir(&ipc::DesktopPlatform).ok();
-        tell_how_the_data_stands(untold, data_dir);
-    }
+        let standing = tell_how_the_data_stands(untold, data_dir);
+        if standing == keeper_keyed::ProtectionStanding::Never {
+            wire::prepare_data_dir();
+        }
+        standing
+    };
     // Daemon mode (story E02 S3): keeperd's window, or a launch keeperd
     // answers, never takes `keeper.lock`.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    match hosting(mode) {
+    match hosting(mode, standing) {
         Hosted::Build => {}
         Hosted::Exit(code) => std::process::exit(code),
         Hosted::Unavailable(sentence) => {

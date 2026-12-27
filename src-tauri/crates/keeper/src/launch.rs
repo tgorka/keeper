@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use keeper_daemon::state::StateStore;
 use keeper_daemon::HostState;
 use keeper_daemon_api::DaemonMode;
+use keeper_keyed::ProtectionStanding;
 use keeper_wire_api::client::Client;
 use keeper_wire_api::{Code, DataLock, LockError};
 #[cfg(desktop)]
@@ -103,8 +104,8 @@ pub(crate) fn say<T>(f: impl FnOnce() -> T) -> T {
     tracing::subscriber::with_default(subscriber, f)
 }
 
-/// Decide, for `data_dir`, before anything opens it.
-pub(crate) fn decide(data_dir: &Path) -> Launch {
+/// Decide, for `data_dir` with pre-inspected `standing`, before anything opens it.
+pub(crate) fn decide_for(data_dir: &Path, standing: ProtectionStanding) -> Launch {
     say(|| {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -112,12 +113,121 @@ pub(crate) fn decide(data_dir: &Path) -> Launch {
         {
             Ok(runtime) => runtime,
             Err(error) => {
+                if standing != ProtectionStanding::Never {
+                    let reason = match standing {
+                        ProtectionStanding::Locked => keeper_wire_api::STATE_LOCKED,
+                        ProtectionStanding::Recovery => keeper_wire_api::STATE_RECOVERY,
+                        ProtectionStanding::Never => keeper_wire_api::STATE_LOCKED,
+                    };
+                    let sentence = keeper_wire_api::sentence(Code::Unavailable, reason);
+                    tracing::error!(%error, reason, "the launcher's runtime did not start on protected data; keeper does not embed");
+                    return Launch::Unavailable(sentence);
+                }
                 tracing::warn!(%error, "the launcher's runtime did not start; keeper embeds");
                 return Launch::Embed(HostState::Embedded, LaunchLock::NotHeld);
             }
         };
-        runtime.block_on(decide_in(data_dir))
+        runtime.block_on(decide_in_for(data_dir, standing))
     })
+}
+
+async fn decide_in_for(data_dir: &Path, standing: ProtectionStanding) -> Launch {
+    decide_in_with(data_dir, standing, START_WAIT, || {
+        crate::shell_mode::service_manager(false);
+    })
+    .await
+}
+
+async fn decide_in_with(
+    data_dir: &Path,
+    standing: ProtectionStanding,
+    start_wait: Duration,
+    start_daemon: impl FnOnce(),
+) -> Launch {
+    match standing {
+        ProtectionStanding::Never => decide_in(data_dir).await,
+        ProtectionStanding::Recovery => {
+            if data_dir.exists() {
+                if let Some(answer) = open_window(data_dir, HELD_WAIT).await {
+                    return answered(answer);
+                }
+            }
+            let sentence =
+                keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_RECOVERY);
+            tracing::error!(reason = keeper_wire_api::STATE_RECOVERY, "{sentence}");
+            Launch::Unavailable(sentence)
+        }
+        ProtectionStanding::Locked => {
+            decide_protected_locked(data_dir, start_wait, start_daemon).await
+        }
+    }
+}
+
+/// Protected and locked (`E02-REQ-14`, `E02-REQ-15`, AD-12, AD-13): never
+/// reads `wire/state.db` and never falls back to embedding. On Linux asks the
+/// service manager for `keeperd` when the lock is free and forwards
+/// `open_window`; on macOS answers from a running `keeperd` or shows the
+/// locked notice.
+async fn decide_protected_locked(
+    data_dir: &Path,
+    start_wait: Duration,
+    start_daemon: impl FnOnce(),
+) -> Launch {
+    match acquire_past_launchers(data_dir).await {
+        Ok(lock) => {
+            drop(lock);
+            start_service_protected(data_dir, start_wait, start_daemon).await
+        }
+        Err(LockError::Held { holder, .. }) if held_by_daemon(&holder) => {
+            held_by_keeperd(data_dir).await
+        }
+        Err(error) => {
+            let sentence =
+                keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_LOCKED);
+            tracing::error!(
+                %error,
+                reason = keeper_wire_api::STATE_LOCKED,
+                "protected data directory is unavailable; keeper does not embed"
+            );
+            Launch::Unavailable(sentence)
+        }
+    }
+}
+
+async fn start_service_protected(
+    data_dir: &Path,
+    start_wait: Duration,
+    start_daemon: impl FnOnce(),
+) -> Launch {
+    #[cfg(target_os = "linux")]
+    {
+        start_daemon();
+        let until = Instant::now() + start_wait;
+        while Instant::now() < until {
+            if let Some(answer) = open_window(data_dir, RETRY.max(Duration::from_millis(500))).await
+            {
+                return answered(answer);
+            }
+            tokio::time::sleep(RETRY).await;
+        }
+        if let Some(answer) = open_window(data_dir, RETRY).await {
+            return answered(answer);
+        }
+        tracing::warn!(
+            "{NOT_ANSWERING} keeper's data is protected and does not open without its background service"
+        );
+        Launch::NotAnswering
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (start_wait, start_daemon);
+        if let Some(answer) = open_window(data_dir, HELD_WAIT).await {
+            return answered(answer);
+        }
+        let sentence = keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_LOCKED);
+        tracing::error!(reason = keeper_wire_api::STATE_LOCKED, "{sentence}");
+        Launch::Unavailable(sentence)
+    }
 }
 
 async fn decide_in(data_dir: &Path) -> Launch {
@@ -307,7 +417,10 @@ pub(crate) fn run_dialog(mut context: tauri::Context<tauri::Wry>, message: &'sta
         .build(context);
     match app {
         Ok(app) => app.run(|_, _| {}),
-        Err(error) => tracing::error!(%error, "keeper could not say why it did not open"),
+        Err(error) => {
+            tracing::error!(%error, "keeper could not say why it did not open");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -335,7 +448,10 @@ pub(crate) fn run_notice(mut context: tauri::Context<tauri::Wry>, message: &'sta
         .build(context);
     match app {
         Ok(app) => app.run(|_, _| {}),
-        Err(error) => tracing::error!(%error, "keeper could not say why it did not open"),
+        Err(error) => {
+            tracing::error!(%error, "keeper could not say why it did not open");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -574,5 +690,88 @@ mod tests {
             ),
             "{decided:?}"
         );
+    }
+
+    /// E02-REQ-14, E02-REQ-15: a protected directory with no `keeperd`
+    /// answering never embeds (`Embedded` or `EmbeddedFallback`) and opens no
+    /// `wire/state.db`.
+    #[tokio::test]
+    async fn protected_locked_never_embeds_without_keeperd() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&started);
+        let decided = decide_in_with(
+            dir.path(),
+            ProtectionStanding::Locked,
+            Duration::from_millis(250),
+            move || flag.store(true, std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+        assert!(
+            !matches!(decided, Launch::Embed(..)),
+            "protected launch must never embed: {decided:?}"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(started.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(matches!(decided, Launch::NotAnswering), "{decided:?}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(matches!(decided, Launch::Unavailable(_)), "{decided:?}");
+        }
+        assert!(
+            !dir.path().join("wire/state.db").exists(),
+            "protected launcher must not create wire/state.db"
+        );
+    }
+
+    /// E02-REQ-14, E02-REQ-16: a protected directory with a locked `keeperd`
+    /// answering `UNAVAILABLE` (`locked`) shows keeper's fixed locked notice
+    /// and never embeds.
+    #[tokio::test]
+    async fn protected_locked_shows_fixed_notice_from_locked_keeperd() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = std::sync::Arc::new(DataLock::acquire(dir.path(), "keeperd, pid 7").unwrap());
+        let locked = keeper_daemon::LockedHeadless::start(lock, keeper_daemon::LockedState::Locked)
+            .expect("locked headless");
+        let decided = decide_in_with(
+            dir.path(),
+            ProtectionStanding::Locked,
+            Duration::from_millis(250),
+            || {},
+        )
+        .await;
+        let expected = keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_LOCKED);
+        assert!(
+            matches!(decided, Launch::Unavailable(s) if s == expected),
+            "{decided:?}"
+        );
+        drop(locked.stop().await);
+    }
+
+    /// INV-6: recovery standing never embeds and never creates a missing data
+    /// directory.
+    #[tokio::test]
+    async fn recovery_standing_never_embeds_or_creates_missing_dir() {
+        let parent = tempfile::tempdir().unwrap();
+        let missing = parent.path().join("dev.tgorka.keeper");
+        let decided = decide_in_with(
+            &missing,
+            ProtectionStanding::Recovery,
+            Duration::from_millis(250),
+            || {},
+        )
+        .await;
+        let expected =
+            keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_RECOVERY);
+        assert!(
+            matches!(decided, Launch::Unavailable(s) if s == expected),
+            "{decided:?}"
+        );
+        assert!(!missing.exists(), "missing data dir must not be created");
     }
 }

@@ -37,6 +37,29 @@ pub fn tell(args: &[std::ffi::OsString]) -> Result<(), keeper_keyed::Failed> {
     untold.without_a_key(&places(args)).map(drop)
 }
 
+/// Whether a directory stands closed under protection (`D-118`, `E02-REQ-14`,
+/// `INV-6`), kept inside `state` so no other module of `keeper-cli` names
+/// `keeper_keyed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedState {
+    /// Protected and locked; opening keeper unlocks this device.
+    Locked,
+    /// Protected but damaged or incomplete; recovery is needed before opening.
+    Recovery,
+}
+
+/// How protection stands on `dir`, looking at vault filenames only and never
+/// opening any database (`D-118`, `E02-REQ-14`, `INV-6`). Returns `None` when
+/// unprotected (`INV-2`).
+#[must_use]
+pub fn closed(dir: &Path) -> Option<ClosedState> {
+    match keeper_keyed::inspect(&keeper_keyed::Device::new(dir, &[])) {
+        keeper_keyed::ProtectionStanding::Never => None,
+        keeper_keyed::ProtectionStanding::Locked => Some(ClosedState::Locked),
+        keeper_keyed::ProtectionStanding::Recovery => Some(ClosedState::Recovery),
+    }
+}
+
 /// Root-directory flags whose value must be checked even when the directory
 /// itself does not exist yet (a surviving `<dir>.latch` sibling still locks it).
 const ROOT_FLAGS: [&[u8]; 3] = [b"--state", b"--data-dir", b"--data"];

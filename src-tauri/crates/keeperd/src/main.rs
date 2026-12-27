@@ -107,11 +107,13 @@ fn run() -> u8 {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod desktop {
-    use std::path::PathBuf;
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use keeper_daemon::daemon_hq::{install_layers, DaemonHq};
-    use keeper_daemon::{Headless, HeadlessError};
+    use keeper_daemon::{Headless, HeadlessError, LockedHeadless, LockedState};
     use keeper_wire_api::{DataLock, LockError};
 
     use super::{EXIT_FAILURE, EXIT_OK, EXIT_PREREQUISITE, EXIT_USAGE};
@@ -191,19 +193,170 @@ mod desktop {
         })
     }
 
+    /// Read-only view of a protection folder that may not exist on disk yet.
+    /// Every write method refuses with `Unsupported` so pre-unlock inspection
+    /// can never mutate a byte (`INV-6`).
+    struct ReadOnlyFolder(Option<keeper_vault::Dir>);
+
+    impl ReadOnlyFolder {
+        fn open(path: &Path) -> io::Result<Self> {
+            match keeper_vault::Dir::open(path) {
+                Ok(dir) => Ok(Self(Some(dir))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match std::fs::symlink_metadata(path) {
+                        Err(meta) if meta.kind() == io::ErrorKind::NotFound => Ok(Self(None)),
+                        Ok(_) => Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "protection folder is not a real directory",
+                        )),
+                        Err(meta) => Err(meta),
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
+    }
+
+    impl keeper_vault::Folder for ReadOnlyFolder {
+        type New = ();
+
+        fn names(&self) -> io::Result<Vec<OsString>> {
+            match &self.0 {
+                Some(dir) => dir.names(),
+                None => Ok(Vec::new()),
+            }
+        }
+
+        fn read(&self, name: &str, most: usize) -> io::Result<Option<Vec<u8>>> {
+            match &self.0 {
+                Some(dir) => dir.read(name, most),
+                None => Ok(None),
+            }
+        }
+
+        fn create(&self, _: &str) -> io::Result<Self::New> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only protection inspection",
+            ))
+        }
+
+        fn write(&self, _: &mut Self::New, _: &[u8]) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only protection inspection",
+            ))
+        }
+
+        fn sync(&self, _: Self::New) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only protection inspection",
+            ))
+        }
+
+        fn sync_file(&self, _: &str) -> io::Result<bool> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only protection inspection",
+            ))
+        }
+
+        fn rename(&self, _: &str, _: &str) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only protection inspection",
+            ))
+        }
+
+        fn remove(&self, _: &str) -> io::Result<bool> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only protection inspection",
+            ))
+        }
+
+        fn sync_folder(&self) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "read-only protection inspection",
+            ))
+        }
+    }
+
+    /// Validates both envelope and latch (if present) through `keeper-vault`
+    /// without a key and without writing a byte (vault format §48, §73, §75).
+    fn verify_vault_unopened(dir: &Path) -> LockedState {
+        #[cfg(target_os = "linux")]
+        let platform = keeper_vault::Platform::Linux;
+        #[cfg(target_os = "macos")]
+        let platform = keeper_vault::Platform::MacOs;
+
+        let env_path = keeper_paths::protection::envelope_folder(dir);
+        let envelopes = match ReadOnlyFolder::open(&env_path) {
+            Ok(folder) => folder,
+            Err(error) => {
+                tracing::warn!(%error, "protection envelope folder cannot be read; recovery needed");
+                return LockedState::Recovery;
+            }
+        };
+        let latch_path = match keeper_paths::protection::latch_folder(dir) {
+            Ok(path) => path,
+            Err(error) => {
+                tracing::warn!(%error, "protection latch location cannot be resolved; recovery needed");
+                return LockedState::Recovery;
+            }
+        };
+        let latches = match ReadOnlyFolder::open(&latch_path) {
+            Ok(folder) => folder,
+            Err(error) => {
+                tracing::warn!(%error, "protection latch folder cannot be read; recovery needed");
+                return LockedState::Recovery;
+            }
+        };
+        let protection =
+            keeper_vault::Protection::new(platform, keeper_vault::Folders { envelopes, latches });
+        // `encrypted_store_found: true`: `keeper-keyed` already confirmed
+        // protection stands here, so any race that drops the envelope never
+        // degrades to `Never`.
+        match protection.check_unopened(true) {
+            Ok(keeper_vault::Standing::Protected) => LockedState::Locked,
+            Ok(keeper_vault::Standing::Recovery | keeper_vault::Standing::Never) => {
+                LockedState::Recovery
+            }
+            Err(error) => {
+                tracing::warn!(%error, "protection check requires recovery");
+                LockedState::Recovery
+            }
+        }
+    }
+
     /// Whether anything of protection stands in `dir` (D-118), asked before a
-    /// database opens. keeperd has no key yet: what is closed stays closed.
-    fn tell(untold: keeper_keyed::Untold, dir: &std::path::Path) -> Result<(), u8> {
+    /// database opens. Returns `None` when unprotected (`INV-2`), else the
+    /// closed state (`Locked` or `Recovery`) for the small locked service.
+    fn tell(untold: keeper_keyed::Untold, dir: &Path) -> Result<Option<LockedState>, u8> {
         let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE);
-        match untold.without_a_key(&[device]) {
-            Ok(keeper_keyed::Standing::Nothing) => {}
-            Ok(standing) => tracing::warn!(?standing, "keeper's data on this device is locked"),
+        let standing = match untold.without_a_key(std::slice::from_ref(&device)) {
+            Ok(standing) => standing,
             Err(error) => {
                 tracing::error!("{error}");
                 return Err(EXIT_FAILURE);
             }
+        };
+        if standing == keeper_keyed::Standing::Nothing {
+            return Ok(None);
         }
-        Ok(())
+        let state = match keeper_keyed::inspect(&device) {
+            // `without_a_key` already saw something/unknown; fail closed.
+            keeper_keyed::ProtectionStanding::Never
+            | keeper_keyed::ProtectionStanding::Recovery => LockedState::Recovery,
+            keeper_keyed::ProtectionStanding::Locked => verify_vault_unopened(dir),
+        };
+        tracing::warn!(
+            state = state.as_str(),
+            "keeper's data on this device is closed"
+        );
+        Ok(Some(state))
     }
 
     pub(super) fn run() -> u8 {
@@ -222,6 +375,19 @@ mod desktop {
             Ok(args) => args,
             Err(code) => return code,
         };
+        // E02-REQ-14, INV-6: look for protection before creating a missing
+        // data directory (a deleted data directory with a surviving `.latch`
+        // sibling must refuse without creating anything).
+        let precheck = keeper_keyed::Device::new(&dir, keeper_daemon::state::CORE);
+        if !dir.exists()
+            && keeper_keyed::inspect(&precheck) != keeper_keyed::ProtectionStanding::Never
+        {
+            tracing::error!(
+                dir = %dir.display(),
+                "keeper's data directory is missing while protection stands; recovery is needed and nothing was created"
+            );
+            return EXIT_FAILURE;
+        }
         if let Err(code) = ensure(&dir) {
             return code;
         }
@@ -229,9 +395,10 @@ mod desktop {
             Ok(lock) => Arc::new(lock),
             Err(code) => return code,
         };
-        if let Err(code) = tell(untold, &dir) {
-            return code;
-        }
+        let locked = match tell(untold, &dir) {
+            Ok(locked) => locked,
+            Err(code) => return code,
+        };
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -242,7 +409,10 @@ mod desktop {
                 return EXIT_FAILURE;
             }
         };
-        let (code, held) = runtime.block_on(serve(lock, service, notifier.as_ref()));
+        let (code, held) = match locked {
+            Some(state) => runtime.block_on(serve_closed(lock, state, notifier.as_ref())),
+            None => runtime.block_on(serve(lock, service, notifier.as_ref())),
+        };
         let lock_kept = held.as_ref().is_some_and(|stopped| stopped.lock_kept);
         let ended = finish(runtime);
         if let Some(stopped) = held {
@@ -256,6 +426,49 @@ mod desktop {
             tracing::info!(target: "keeper::daemon", lock_kept, "keeperd stopped");
         }
         code
+    }
+
+    /// Serve the small locked service until a signal: holds `keeper.lock`,
+    /// binds `wire.sock` answering only `open_window` and `"locked"` /
+    /// `"recovery"`, and opens zero databases or network connections
+    /// (D-118, AD-13, E02-REQ-16, INV-6).
+    async fn serve_closed(
+        lock: Arc<DataLock>,
+        state: LockedState,
+        notifier: Option<&crate::notify::Notifier>,
+    ) -> (u8, Option<keeper_daemon::Stopped>) {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut interrupt), Ok(mut terminate)) = (
+            signal(SignalKind::interrupt()),
+            signal(SignalKind::terminate()),
+        ) else {
+            tracing::error!("keeperd could not install its signal handlers");
+            return (EXIT_FAILURE, None);
+        };
+        let headless = match LockedHeadless::start(lock, state) {
+            Ok(headless) => headless,
+            Err(error) => {
+                tracing::error!("{error}");
+                return (EXIT_FAILURE, None);
+            }
+        };
+        if let Some(notifier) = notifier {
+            notifier.notify(&format!("READY=1\nSTATUS={}", state.as_str()));
+        }
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+        if let Some(notifier) = notifier {
+            notifier.notify("STOPPING=1");
+        }
+        tracing::info!(
+            target: "keeper::daemon",
+            state = state.as_str(),
+            "locked keeperd is stopping"
+        );
+        let stopped = headless.stop_reporting().await;
+        (EXIT_OK, Some(stopped))
     }
 
     /// How long keeperd waits for its runtime's threads after its stop (the

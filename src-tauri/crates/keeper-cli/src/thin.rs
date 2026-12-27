@@ -16,7 +16,10 @@ use serde_json::{json, Map, Value};
 
 use crate::grammar::{self, Verb};
 use crate::output::Printer;
-use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK, EXIT_PREREQUISITE};
+use crate::{
+    EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_LOCKED, EXIT_OK, EXIT_PREREQUISITE,
+    EXIT_RECOVERY,
+};
 
 /// `graph decide`'s sentence as a thin client (XR-4).
 pub const DECIDE_ELSEWHERE: &str = "a proposal is decided in keeper's Settings, or, with keeper quit, by a `keeper-cli` state of your own — never over the socket";
@@ -34,14 +37,20 @@ pub fn unlisted_sentence(id: &str, effect: &str) -> &'static str {
     }
 }
 
-/// The exit code a wire error earns (MA/AD-7 *exit codes*): decided on the
-/// code and keeper's `reason`, never on the sentence.
+/// The exit code a wire error earns (MA/AD-7 *exit codes*, D-118 E02-REQ-17):
+/// decided on the code and keeper's `reason`, never on the sentence.
 #[must_use]
 pub fn exit_for(error: &WireError) -> u8 {
     match error.code {
         Code::NotFound | Code::InvalidArgument => EXIT_CONFIG,
         Code::Refused => EXIT_PREREQUISITE,
         Code::Cancelled if error.reason.as_deref() == Some("not_started") => EXIT_DEFERRED,
+        Code::Unavailable if error.reason.as_deref() == Some(keeper_wire_api::STATE_LOCKED) => {
+            EXIT_LOCKED
+        }
+        Code::Unavailable if error.reason.as_deref() == Some(keeper_wire_api::STATE_RECOVERY) => {
+            EXIT_RECOVERY
+        }
         Code::Unavailable
         | Code::Conflict
         | Code::DeadlineExceeded
@@ -60,6 +69,9 @@ pub fn error_document(error: &WireError, detail: &str) -> Value {
         "detail": detail,
         "retryable": error.retryable,
     });
+    if let Some(reason) = &error.reason {
+        document["reason"] = json!(reason);
+    }
     if let Some(field) = &error.field {
         document["field"] = json!(field);
     }
@@ -84,8 +96,36 @@ fn cli() -> CallOptions {
     }
 }
 
+fn asks_for_help(args: &[OsString]) -> bool {
+    let mut first = None;
+    for arg in args.iter().skip(1) {
+        let text = arg.to_string_lossy();
+        if matches!(text.as_ref(), "-h" | "--help") {
+            return true;
+        }
+        if !text.starts_with('-') && first.is_none() {
+            first = Some(text == "help");
+        }
+    }
+    first.unwrap_or(true)
+}
+
 /// Serve one invocation through `client`.
 pub async fn run(client: Box<Client>, args: &[OsString], printer: &Printer) -> u8 {
+    if matches!(
+        client.server_hello().state.as_deref(),
+        Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+    ) && asks_for_help(args)
+    {
+        let verbs: Vec<Verb> = crate::compose::linked()
+            .into_iter()
+            .map(Verb::linked)
+            .collect();
+        return match crate::root(&verbs).try_get_matches_from(args) {
+            Ok(_) => EXIT_CONFIG,
+            Err(error) => crate::usage(printer, &error),
+        };
+    }
     let request = Describe {
         detail: Some(Detail::Full),
         door: Some(Door::Cli),
@@ -375,5 +415,21 @@ mod tests {
         let unnamed = WireError::fixed(Code::Cancelled, "a module's own words");
         assert_eq!(unnamed.reason, None);
         assert_eq!(exit_for(&unnamed), EXIT_FAILURE);
+    }
+
+    #[test]
+    fn locked_and_recovery_have_their_own_exit_codes_and_json_reason() {
+        let locked = WireError::fixed(Code::Unavailable, keeper_wire_api::STATE_LOCKED);
+        assert_eq!(exit_for(&locked), EXIT_LOCKED);
+        let doc = error_document(&locked, &locked.message);
+        assert_eq!(doc["reason"], "locked");
+        assert_eq!(doc["retryable"], true);
+
+        let recovery =
+            WireError::fixed(Code::Unavailable, keeper_wire_api::STATE_RECOVERY).retryable(false);
+        assert_eq!(exit_for(&recovery), EXIT_RECOVERY);
+        let doc = error_document(&recovery, &recovery.message);
+        assert_eq!(doc["reason"], "recovery");
+        assert_eq!(doc["retryable"], false);
     }
 }
