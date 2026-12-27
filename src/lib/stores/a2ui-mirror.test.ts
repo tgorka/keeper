@@ -20,6 +20,7 @@ import {
   type A2uiListener,
   type A2uiMirror,
   createA2uiMirror,
+  draftContainerKindsOf,
   draftToTyped,
   isSecretA2uiComponent,
   mixedDraftContainersOf,
@@ -4127,6 +4128,424 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       await vi.advanceTimersByTimeAsync(2_100);
       expect(mirror.draft(ID)).toEqual({ a: "beta-only" });
       expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "beta-only" });
+      mirror.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("enforces Round 8 cross-account sweeps, version-bound retirements, hidden unbound intents, stale lock seqs, omitted detachment, bidirectional nested containers, and failed-write rearm (R801-R823)", async () => {
+    const twoFieldForm = [
+      { id: "root", component: "Column", children: ["first", "second", "send"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+      { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/b" } },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "send", context: { a: { "@path": "/draft/a" } } } },
+      },
+    ];
+    const noBindings = [{ id: "root", component: "Text", text: "no form" }];
+    const sendA = (a: string) => ({ sourceComponentId: "send", event: "send", context: { a } });
+    const deferred = () => {
+      let release!: () => void;
+      const wait = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { release, wait };
+    };
+    const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+    // 1. Group 1 (R801, R802, R823): A -> B (held sibling read) -> C hides B; locked B on sibling
+    //    hides A; draftless peer retains lastObservedTurn and sweeps sibling on B.
+    {
+      // R801
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "A" });
+      const g = deferred();
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            const ans = await fake.transport.call(op, input);
+            if (n === 3) await g.wait;
+            return ans;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      fake.agent.upsert("side", { components: twoFieldForm });
+      await flush();
+      fake.setOwner("B");
+      fake.seedTyped("side", { "/draft/a": "B-only" });
+      fake.agent.patch("side", [{ path: "/state/n", value: 1 }]);
+      await flush();
+      expect(mirror.draft("side")).toEqual({ a: "B-only" });
+      fake.setOwner("C");
+      fake.seedTyped(ID, { "/draft/a": "C" });
+      fake.agent.patch(ID, [{ path: "/state/n", value: 1 }]);
+      await flush();
+      g.release();
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "C" });
+      expect(mirror.draft("side")).toBeUndefined();
+      mirror.dispose();
+    }
+    {
+      // R802
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "A-only" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      fake.agent.upsert("side", { components: twoFieldForm });
+      await flush();
+      fake.setOwner("B");
+      fake.setLocked(true);
+      fake.agent.patch("side", [{ path: "/state/n", value: 1 }]);
+      await flush();
+      expect(mirror.draft("side")).toBeUndefined();
+      expect(mirror.draft(ID)).toBeUndefined();
+      mirror.dispose();
+    }
+    {
+      // R823
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "A-only" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      fake.agent.upsert("side", { components: noBindings });
+      await flush();
+      fake.setOwner("B");
+      fake.agent.patch("side", [{ path: "/state/n", value: 1 }]);
+      await flush();
+      expect(mirror.draft(ID)).toBeUndefined();
+      mirror.dispose();
+    }
+
+    // 2. Group 3 (R803): failed retirement + clear + equal retype converges in 2 writes total.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "sent" });
+      let writes = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            if (op === "a2ui.typed_keep") {
+              writes += 1;
+              if (writes === 1) throw new Error("first retirement failed");
+              if (writes > 6) throw new Error("runaway writer");
+            }
+            return fake.transport.call(op, input);
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      expect(mirror.emitAction(ID, sendA("sent"))).toBe(true);
+      await flush();
+      expect(writes).toBe(1);
+      mirror.rememberDraft(ID, { a: "" });
+      mirror.rememberDraft(ID, { a: "sent" });
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(writes).toBe(2);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "sent" });
+      mirror.dispose();
+    }
+
+    // 3. Group 4 (R804): edit + temporary unbinding + same-owner invalidateAccount preserves draft.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "saved" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { a: "fresh" });
+      fake.agent.upsert(ID, { components: noBindings });
+      await flush();
+      mirror.invalidateAccount();
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "fresh" });
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "fresh" });
+      mirror.dispose();
+    }
+
+    // 4. Group 5 (R814): unscoped edit dropped during same-owner revalidation makes flush return false.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "old" });
+      const g = deferred();
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            const ans = await fake.transport.call(op, input);
+            if (n === 2) await g.wait;
+            return ans;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.invalidateAccount();
+      await flush();
+      mirror.rememberDraft(ID, { a: "new" });
+      const pending = mirror.flushTyped(ID);
+      g.release();
+      await flush();
+      expect(await pending).toBe(false);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "old" });
+      mirror.dispose();
+    }
+
+    // 5. Group 6 (R807, R808): stale lock errors from action preflight or authoritative definition
+    //    reads cannot blank a panel after a newer same-turn observation.
+    for (const mode of ["preflight", "definition"] as const) {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "old" });
+      const g = deferred();
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            await Promise.resolve();
+            try {
+              return await fake.transport.call(op, input);
+            } finally {
+              if (n === 2) await g.wait;
+            }
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      mirror.rememberDraft(ID, { a: "fresh" });
+      if (mode === "preflight") {
+        fake.setLocked(true);
+        expect(mirror.emitAction(ID, sendA("fresh"))).toBe(true);
+      } else {
+        fake.agent.upsert(ID, { components: twoFieldForm });
+        fake.setLocked(true);
+      }
+      await flush();
+      fake.setLocked(false);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      await flush();
+      g.release();
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "fresh" });
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "fresh" });
+      mirror.dispose();
+    }
+
+    // 6. Group 7 (R812, R813): version-bound sent markers allow equal retype after unlock, and
+    //    unscoped locked typing never vetoes delayed action retirement.
+    {
+      // R812
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "sent" });
+      const g = deferred();
+      let reads = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_get" ? ++reads : 0;
+            const ans = await fake.transport.call(op, input);
+            if (n === 4) await g.wait;
+            return ans;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await flush();
+      expect(mirror.emitAction(ID, sendA("sent"))).toBe(true);
+      await flush();
+      expect(fake.peekTyped(ID)).toBeNull();
+      fake.setLocked(true);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      await flush();
+      fake.setLocked(false);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 2 }]);
+      await flush();
+      mirror.rememberDraft(ID, { a: "sent" });
+      g.release();
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(mirror.draft(ID)).toEqual({ a: "sent" });
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "sent" });
+      mirror.dispose();
+    }
+    {
+      // R813
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "sent" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      mirror.start();
+      await flush();
+      fake.setHoldActions(true);
+      expect(mirror.emitAction(ID, sendA("sent"))).toBe(true);
+      await flush();
+      fake.setLocked(true);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      await flush();
+      mirror.rememberDraft(ID, { a: "unscoped" });
+      fake.releaseActions();
+      await flush();
+      fake.setLocked(false);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 2 }]);
+      await flush();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toBeNull();
+      mirror.dispose();
+    }
+
+    // 7. Group 8 (R815, R820): stop/restart with empty opening detaches omitted surface so edits
+    //    are refused until a fresh createSurface arrives.
+    {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      fake.seedTyped(ID, { "/draft/a": "A-only" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      const stopSub = mirror.start();
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ a: "A-only" });
+      stopSub();
+      fake.agent.remove(ID);
+      fake.setOwner("B");
+      mirror.start();
+      await flush();
+      expect(mirror.draft(ID)).toBeUndefined();
+      expect(mirror.store.getState().surfaces[ID]).toBeUndefined();
+      mirror.rememberDraft(ID, { a: "private-after-omit" });
+      expect(mirror.draft(ID)).toBeUndefined();
+      mirror.dispose();
+    }
+
+    // 8. Group 9 (R809, R810, R822): bidirectional recursive container classification & normalization.
+    {
+      const nestedMixed = [
+        { id: "root", component: "Column", children: ["f1", "f2"] },
+        { id: "f1", component: "TextField", label: "A", value: { "@path": "/draft/rows/0" } },
+        { id: "f2", component: "TextField", label: "B", value: { "@path": "/draft/rows/name" } },
+      ];
+      const nestedNumeric = [
+        { id: "root", component: "Column", children: ["f1", "f2"] },
+        { id: "f1", component: "TextField", label: "A", value: { "@path": "/draft/rows/0" } },
+        { id: "f2", component: "TextField", label: "B", value: { "@path": "/draft/rows/1" } },
+      ];
+      const namedOnlyRoot = [
+        { id: "root", component: "Column", children: ["f1", "f2"] },
+        { id: "f1", component: "TextField", label: "A", value: { "@path": "/draft/name" } },
+        { id: "f2", component: "TextField", label: "B", value: { "@path": "/draft/other" } },
+      ];
+      expect(
+        prepareSurfaceDraft(
+          { rows: { "0": "old" } },
+          mixedDraftContainersOf(nestedNumeric),
+          false,
+          draftContainerKindsOf(nestedNumeric),
+        ),
+      ).toEqual({ rows: ["old"] });
+      expect(
+        prepareSurfaceDraft(
+          ["old"],
+          mixedDraftContainersOf(namedOnlyRoot),
+          false,
+          draftContainerKindsOf(namedOnlyRoot),
+        ),
+      ).toEqual({ "0": "old" });
+      expect(
+        prepareSurfaceDraft(
+          { rows: { "0": "old", name: "keep" } },
+          mixedDraftContainersOf(nestedNumeric),
+          false,
+          draftContainerKindsOf(nestedNumeric),
+        ),
+      ).toEqual({ rows: { "0": "old", name: "keep" } });
+      expect(draftContainerKindsOf(nestedMixed).get("/draft/rows")).toBe("object");
+    }
+
+    // 9. Group 10 (R821): failed automatic write re-arms debounce for a newer dirty version
+    //    without retrying an unchanged failing version indefinitely.
+    vi.useFakeTimers();
+    try {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("A");
+      fake.agent.upsert(ID, { components: twoFieldForm });
+      const g = deferred();
+      let writes = 0;
+      const mirror = createA2uiMirror(
+        {
+          subscribe: fake.transport.subscribe,
+          call: async (op, input) => {
+            const n = op === "a2ui.typed_keep" ? ++writes : 0;
+            const ans = await fake.transport.call(op, input);
+            if (n === 1) {
+              await g.wait;
+              throw new Error("reply lost");
+            }
+            return ans;
+          },
+        },
+        { report: vi.fn(), onPaint: vi.fn() },
+      );
+      mirror.start();
+      await vi.advanceTimersByTimeAsync(0);
+      mirror.rememberDraft(ID, { a: "one" });
+      await vi.advanceTimersByTimeAsync(2_100);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "one" });
+      mirror.rememberDraft(ID, { a: "two" });
+      fake.setLocked(true);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 1 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      fake.setLocked(false);
+      fake.agent.patch(ID, [{ path: "/state/item", value: 2 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mirror.draft(ID)).toEqual({ a: "two" });
+      g.release();
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a": "two" });
+      expect(writes).toBe(2);
       mirror.dispose();
     } finally {
       vi.useRealTimers();

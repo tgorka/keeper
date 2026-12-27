@@ -435,10 +435,16 @@ pub(crate) fn parse_kept_json_state(text: &str) -> Option<Map<String, Value>> {
 
 /// Parse and validate a stored `typed` / `kept_typed` JSON column through the
 /// exact rules live reads, `state_check`, `surface_restore`, and
-/// `sqlite::kept::trim` enforce: non-empty, lossless RFC 8259 numeric literals,
-/// valid non-empty JSON object, and passing [`validate::typed_map_stored`].
+/// `sqlite::kept::trim` enforce: non-empty, physical length within
+/// [`validate::STORED_TYPED_RAW_MAX_BYTES`], lossless RFC 8259 numeric
+/// literals, valid non-empty JSON object, passing [`validate::typed_map_stored`],
+/// and physical [`validate::effective_typed_bytes`] within `a2uiTypedMaxBytes`.
 pub(crate) fn parse_kept_typed(text: &str) -> Option<Map<String, Value>> {
-    if text.is_empty() || !raw_json_numbers_supported(text) {
+    let raw_bytes = u64::try_from(text.len()).ok()?;
+    if text.is_empty()
+        || raw_bytes > validate::STORED_TYPED_RAW_MAX_BYTES
+        || !raw_json_numbers_supported(text)
+    {
         return None;
     }
     let typed = serde_json::from_str::<Map<String, Value>>(text).ok()?;
@@ -446,6 +452,9 @@ pub(crate) fn parse_kept_typed(text: &str) -> Option<Map<String, Value>> {
         return None;
     }
     validate::typed_map_stored(&typed).ok()?;
+    if validate::effective_typed_bytes(raw_bytes, &typed) > LIMITS.typed_max_bytes {
+        return None;
+    }
     Some(typed)
 }
 

@@ -20,7 +20,13 @@
 import { writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
-import type { OrgAccountVm, PanelTargetVm } from "@/lib/ipc/client";
+import {
+  type HqStatusVm,
+  hqStatusSubscribe,
+  hqStatusUnsubscribe,
+  type OrgAccountVm,
+  type PanelTargetVm,
+} from "@/lib/ipc/client";
 import { createCoreA2uiTransport } from "@/lib/stores/a2ui-core-transport";
 import {
   type A2uiMirror,
@@ -67,6 +73,7 @@ let mirror: A2uiMirror | null = null;
 let started = false;
 let unregisterFlush: (() => void) | null = null;
 let unsubscribeAccount: (() => void) | null = null;
+let unsubscribeHqStatus: (() => void) | null = null;
 let removeUnloadListeners: (() => void) | null = null;
 
 function accountOwnerKey(vm: OrgAccountVm): string {
@@ -74,6 +81,19 @@ function accountOwnerKey(vm: OrgAccountVm): string {
     return "";
   }
   return `${vm.id ?? ""}\0${vm.issuerHost ?? ""}\0${vm.identity?.login ?? ""}`;
+}
+
+/**
+ * Authoritative pairing/device owner key from {@link HqStatusVm}: detects pairing, device removal,
+ * server changes, re-pairing (`device.clientId`), and sign-in transitions even when the optional
+ * organization account does not change.
+ */
+function hqOwnerKey(vm: HqStatusVm): string {
+  const phase = vm.phase ?? "";
+  const server = vm.server ?? "";
+  const clientId = vm.device?.clientId ?? "";
+  const signInState = vm.signIn?.state ?? "";
+  return `${phase}\0${server}\0${clientId}\0${signInState}`;
 }
 
 /** The document's transport: the Core API's, unless a test installed another. */
@@ -116,6 +136,49 @@ export function startA2uiSurfaces(): void {
       app.invalidateAccount();
     }
   });
+  let lastHqKey: string | null = null;
+  let hqCancelled = false;
+  let hqSubscriptionId: string | null = null;
+  unsubscribeHqStatus = () => {
+    hqCancelled = true;
+    const sid = hqSubscriptionId;
+    hqSubscriptionId = null;
+    if (sid !== null) {
+      Promise.resolve(hqStatusUnsubscribe(sid)).catch(() => undefined);
+    }
+  };
+  try {
+    Promise.resolve(
+      hqStatusSubscribe((status) => {
+        if (hqCancelled || status === undefined || status === null) {
+          return;
+        }
+        const nextKey = hqOwnerKey(status);
+        if (lastHqKey === null) {
+          lastHqKey = nextKey;
+          return;
+        }
+        if (nextKey !== lastHqKey) {
+          lastHqKey = nextKey;
+          app.invalidateAccount();
+        }
+      }),
+    ).then(
+      (sid) => {
+        if (typeof sid !== "string") {
+          return;
+        }
+        if (hqCancelled) {
+          Promise.resolve(hqStatusUnsubscribe(sid)).catch(() => undefined);
+        } else {
+          hqSubscriptionId = sid;
+        }
+      },
+      () => undefined,
+    );
+  } catch {
+    // Ignore when running outside the shell IPC runtime (e.g., unit tests).
+  }
   if (typeof window !== "undefined") {
     const onHide = () => {
       void app.flushTyped();
@@ -236,6 +299,8 @@ export function resetA2uiAppForTest(next?: A2uiTransport): void {
   unregisterFlush = null;
   unsubscribeAccount?.();
   unsubscribeAccount = null;
+  unsubscribeHqStatus?.();
+  unsubscribeHqStatus = null;
   removeUnloadListeners?.();
   removeUnloadListeners = null;
   mirror?.dispose();

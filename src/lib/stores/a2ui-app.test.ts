@@ -7,9 +7,24 @@ vi.mock("@/lib/failure", () => ({
     logged.push({ source, raw });
   },
 }));
+vi.mock("@/lib/ipc/client", async (real) => ({
+  ...(await real<typeof import("@/lib/ipc/client")>()),
+  hqStatusSubscribe: vi.fn(),
+  hqStatusUnsubscribe: vi.fn(async () => {}),
+  windowEndFollow: vi.fn(),
+  windowEndSaid: vi.fn(async () => {}),
+}));
 
-import { writeAllNow } from "@/lib/draft-writes";
-import type { PanelTargetVm } from "@/lib/ipc/client";
+import { writeAllNow, writesWhenAsked } from "@/lib/draft-writes";
+import {
+  type HqStatusVm,
+  hqStatusSubscribe,
+  type PanelTargetVm,
+  windowEndFollow,
+  windowEndSaid,
+} from "@/lib/ipc/client";
+import type { EndingVm } from "@/lib/ipc/gen/EndingVm";
+import { followEnd } from "@/lib/last-words";
 import {
   a2uiApp,
   boundedPaintLog,
@@ -732,6 +747,131 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
       expect(a2uiApp().draft("idle_panel")).toEqual({ a: "beta-saved" });
     } finally {
       accountStore.setState({ vm: NO_ACCOUNT });
+    }
+  });
+
+  it("hides idle drafts on pairing/device removal changes without org-account changes (R811)", async () => {
+    const status: HqStatusVm = {
+      server: "https://hq.example.test",
+      phase: "paired",
+      device: { name: "desktop", clientId: "dev-1" },
+      databases: [],
+      devices: [],
+      waitingHere: 0,
+      sentence: "",
+      offer: null,
+      signIn: { state: "unavailable", namePending: false, sentence: null },
+    };
+    const listeners = new Set<(next: HqStatusVm) => void>();
+    vi.mocked(hqStatusSubscribe).mockImplementation(async (cb) => {
+      listeners.add(cb);
+      cb(status);
+      return "hq-sub-1";
+    });
+    const base = createMemoryA2uiTransport();
+    base.setOwner("paired-alpha");
+    base.agent.upsert("paired_panel", { components: FORM });
+    base.seedTyped("paired_panel", { "/draft/note": "paired-secret" });
+    resetA2uiAppForTest(base.transport);
+    startA2uiSurfaces();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(a2uiApp().draft("paired_panel")).toEqual({ note: "paired-secret" });
+
+    // Device removed without changing optional org accountStore.
+    base.setOwner("local");
+    for (const listener of listeners) {
+      listener({ ...status, phase: "removed", device: null });
+    }
+    expect(a2uiApp().draft("paired_panel")).toBeUndefined();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(a2uiApp().draft("paired_panel")).toBeUndefined();
+
+    // Re-pairing to a new server/clientId also revalidates idle drafts.
+    base.seedTyped("paired_panel", { "/draft/note": "local-draft" });
+    for (const listener of listeners) {
+      listener({ ...status, phase: "notPaired", device: null });
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(a2uiApp().draft("paired_panel")).toEqual({ note: "local-draft" });
+
+    base.setOwner("paired-beta");
+    for (const listener of listeners) {
+      listener({ ...status, phase: "paired", device: { name: "desktop", clientId: "dev-2" } });
+    }
+    expect(a2uiApp().draft("paired_panel")).toBeUndefined();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(a2uiApp().draft("paired_panel")).toBeUndefined();
+  });
+
+  it("revalidates hidden scoped intents on unbound dismiss and withholds windowEndSaid when unscoped edits are discarded (R806, R818)", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. R818: temporary unbinding + same-owner invalidateAccount + dismiss persists new text.
+      const base = createMemoryA2uiTransport();
+      base.setOwner("alpha");
+      base.agent.upsert("unbound_dismiss", { components: FORM });
+      base.seedTyped("unbound_dismiss", { "/draft/note": "old" });
+      resetA2uiAppForTest(base.transport);
+      startA2uiSurfaces();
+      await vi.advanceTimersByTimeAsync(0);
+
+      a2uiApp().rememberDraft("unbound_dismiss", { note: "new" });
+      base.agent.upsert("unbound_dismiss", {
+        components: [{ id: "root", component: "Text", text: "unbound" }],
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      a2uiApp().invalidateAccount();
+      await vi.advanceTimersByTimeAsync(0);
+
+      const dismissed = await dismissA2uiSurface("unbound_dismiss");
+      expect(dismissed).toBe(true);
+      expect(base.calls.find((c) => c.operation === "a2ui.typed_keep")?.input).toMatchObject({
+        typed: { "/draft/note": "new" },
+      });
+
+      // 2. R806: shutdown while an unscoped locked edit is discarded must not call windowEndSaid.
+      let say!: (word: EndingVm) => void;
+      vi.mocked(windowEndFollow).mockImplementation(async (callback) => {
+        say = callback;
+        return 11;
+      });
+      vi.mocked(windowEndSaid).mockClear();
+
+      const lockedBase = createMemoryA2uiTransport();
+      lockedBase.setOwner("alpha");
+      lockedBase.agent.upsert("locked_shutdown", { components: FORM });
+      lockedBase.setLocked(true);
+      resetA2uiAppForTest(lockedBase.transport);
+      startA2uiSurfaces();
+      await vi.advanceTimersByTimeAsync(0);
+
+      let releaseOther!: () => void;
+      const otherGate = new Promise<void>((resolve) => {
+        releaseOther = resolve;
+      });
+      const unregisterOther = writesWhenAsked(() => otherGate);
+      const stopEnd = followEnd();
+      try {
+        say({ page: 11, token: 12, keep: false });
+        await vi.advanceTimersByTimeAsync(0);
+        a2uiApp().rememberDraft("locked_shutdown", { note: "late-unscoped" });
+        expect(a2uiApp().hasPendingTyped("locked_shutdown")).toBe(true);
+        lockedBase.agent.patch("locked_shutdown", [{ path: "/state/item", value: 1 }]);
+        await vi.advanceTimersByTimeAsync(0);
+        releaseOther();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(lockedBase.peekTyped("locked_shutdown")).toBeNull();
+        expect(windowEndSaid).not.toHaveBeenCalled();
+      } finally {
+        stopEnd();
+        unregisterOther();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

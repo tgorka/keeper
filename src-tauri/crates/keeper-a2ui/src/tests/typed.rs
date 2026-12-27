@@ -4464,14 +4464,26 @@ fn secret_array_filtering_never_overflows_typed_max_bytes_on_keep_or_reclassific
                 .is_none()
         );
 
-        // Tampered payload > 131,072 raw bytes (even filled with array nulls) must be rejected.
-        let huge_nulls: Vec<Value> = std::iter::repeat_n(Value::Null, 27_000).collect();
+        // Tampered payload > STORED_TYPED_RAW_MAX_BYTES (163,840 bytes, even filled with array
+        // nulls) and whitespace-padded payloads exceeding 65,536 effective bytes below the raw cap
+        // must both be rejected.
+        let huge_nulls: Vec<Value> = std::iter::repeat_n(Value::Null, 32_765).collect();
         let mut raw_over = Map::new();
         raw_over.insert("/draft/items".to_owned(), Value::Array(huge_nulls));
         let raw_over_json = serde_json::to_string(&raw_over).expect("json");
-        assert!(raw_over_json.len() > max_bytes * 2);
+        assert!(
+            u64::try_from(raw_over_json.len()).expect("u64") > validate::STORED_TYPED_RAW_MAX_BYTES
+        );
         assert!(validate::typed_map_stored(&raw_over).is_err());
         assert!(crate::store::parse_kept_typed(&raw_over_json).is_none());
+
+        let compact_small = serde_json::to_string(&object(json!({"/draft/a": 1}))).expect("json");
+        let padded_below_raw = format!("{compact_small}{}", " ".repeat(70_000));
+        assert!(
+            u64::try_from(padded_below_raw.len()).expect("u64")
+                < validate::STORED_TYPED_RAW_MAX_BYTES
+        );
+        assert!(crate::store::parse_kept_typed(&padded_below_raw).is_none());
     }
 }
 
@@ -5041,4 +5053,316 @@ fn malformed_null_owner_kept_typed_row_is_evicted_before_readable_draft_during_t
         "all surviving kept states must be readable drafts"
     );
     assert_eq!(after.typed_dropped, 0);
+}
+
+/// Round 8b blockers:
+/// 1. Dense 32,759-element / 21,846-slot secret reclassification across live `typed` and
+///    historical `kept_typed` (reaching 131,074 raw bytes with 65,536 effective bytes) preserves
+///    every public value under the exact mathematical cap (`STORED_TYPED_RAW_MAX_BYTES = 163,840`)
+///    and round-trips through `typed_get`, `state_export`, `state_check`, `surface_restore`, and
+///    reopen without ever turning valid rows into `[damaged]`.
+/// 2. `parse_kept_typed` enforces BOTH the physical raw cap (`163,840`) and physical effective
+///    size (`<= 65,536`), rejecting whitespace-padded SQLite `typed` / `kept_typed` columns in
+///    live `typed_get`, `state_check`, `surface_restore`, and evicting them first during `trim()`.
+#[test]
+fn round8_dense_reclassification_and_physical_stored_limits() {
+    let max_bytes = usize::try_from(LIMITS.typed_max_bytes).expect("usize");
+
+    // 1. Dense 32,759-element / 21,846-slot reclassification across live & kept.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+        let db = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+        let id = "dense_panel";
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert(id))
+            .expect("upsert")
+            .owner_token;
+
+        let positions: Vec<usize> = (0..32_759).filter(|v| v % 4 != 3).take(21_846).collect();
+        let mut arr = vec![json!(1); 32_759];
+        for &i in &positions {
+            arr[i] = json!(0);
+        }
+        let mut expected = object(json!({"/draft/items": arr}));
+        assert_eq!(serde_json::to_vec(&expected).expect("len").len(), max_bytes);
+
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: id.to_owned(),
+                turn: turn_for(&store, id),
+                typed: expected.clone(),
+            })
+            .expect("keep");
+
+        // Trigger a kept backup holding the exact 65,536-byte array too.
+        let mut backup_upsert = form_upsert(id);
+        backup_upsert.owner_token = token.clone();
+        backup_upsert.title = Some("backup".to_owned());
+        backup_upsert.state = None;
+        store
+            .surface_upsert(Caller::Agent, backup_upsert)
+            .expect("backup");
+        let kept_id = store
+            .kept_list(&KeptListInput::default())
+            .expect("kept list")
+            .kept[0]
+            .kept_id
+            .clone();
+
+        let epoch: i64 = db
+            .query_row(
+                "SELECT epoch FROM surface WHERE surface_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("epoch");
+        let epoch = u64::try_from(epoch).expect("u64");
+        for (rev, chunk) in (3_u64..).zip(
+            positions[..positions.len() - 1]
+                .chunks(2_000)
+                .chain(std::iter::once(&positions[positions.len() - 1..])),
+        ) {
+            let paths: Vec<Value> = chunk
+                .iter()
+                .map(|i| json!({"@path": format!("/draft/items/{i}")}))
+                .collect();
+            let def = json!({
+                "catalog_id": "keeper:a2ui/v2",
+                "components": [{"component": "TextField", "id": "root", "secret": true, "value": paths}],
+            })
+            .to_string();
+            assert_eq!(
+                store.arrive(Arrival {
+                    surface_id: id.to_owned(),
+                    remote: Remote::Surface {
+                        epoch,
+                        definition_rev: rev,
+                        title: Some("reclassified".to_owned()),
+                        definition: Some(def),
+                    },
+                }),
+                Receipt::Applied
+            );
+            for &i in chunk {
+                expected["/draft/items"][i] = Value::Null;
+            }
+        }
+
+        let wanted = serde_json::to_string(&expected).expect("wanted");
+        assert_eq!(wanted.len(), 131_074);
+        assert_eq!(
+            validate::effective_typed_bytes(u64::try_from(wanted.len()).expect("u64"), &expected),
+            LIMITS.typed_max_bytes
+        );
+
+        let live_raw: String = db
+            .query_row("SELECT typed FROM typed WHERE surface_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .expect("live raw");
+        let kept_raw: String = db
+            .query_row("SELECT typed FROM kept_typed LIMIT 1", [], |r| r.get(0))
+            .expect("kept raw");
+        assert_eq!(live_raw, wanted);
+        assert_eq!(kept_raw, wanted);
+
+        let live_read = store
+            .typed_get(TypedGetInput {
+                surface_id: id.to_owned(),
+            })
+            .expect("live read");
+        assert_eq!(live_read.typed, expected);
+
+        // Return to drawable v1 definition so export/check/restore can validate and draw it.
+        let mut drawable = form_upsert(id);
+        drawable.owner_token = token;
+        drawable.state = None;
+        store
+            .surface_upsert(Caller::Agent, drawable)
+            .expect("drawable");
+
+        let exported = store
+            .state_export(
+                Caller::Person,
+                StateExportInput {
+                    surface_id: id.to_owned(),
+                    owner_token: None,
+                    tags: None,
+                    include_typed: Some(true),
+                },
+            )
+            .expect("export")
+            .text;
+
+        for (file, kid) in [(None, Some(kept_id)), (Some(exported), None)] {
+            let checked = store
+                .state_check(&StateCheckInput {
+                    text: file.clone(),
+                    kept_id: kid.clone(),
+                })
+                .expect("check");
+            assert!(checked.drawable && checked.parts.is_none());
+            assert_eq!(
+                checked.saved.expect("saved").typed.as_ref(),
+                Some(&expected)
+            );
+            let restored = store
+                .surface_restore(&SurfaceRestoreInput {
+                    text: file,
+                    kept_id: kid,
+                    here: None,
+                })
+                .expect("restore");
+            let restored_typed = store
+                .typed_get(TypedGetInput {
+                    surface_id: restored.surface_id,
+                })
+                .expect("restored typed");
+            assert_eq!(restored_typed.typed, expected);
+        }
+
+        drop(store);
+        let reopened = Store::open_local(dir.path(), ManualClock::at(T0)).expect("reopen");
+        assert_eq!(
+            reopened
+                .typed_get(TypedGetInput {
+                    surface_id: id.to_owned(),
+                })
+                .expect("reopened typed")
+                .typed,
+            expected
+        );
+    }
+
+    // 2. Physical raw & effective size enforcement on whitespace-padded live and kept rows.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+        let db = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+        let id = "padded_panel";
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert(id))
+            .expect("create")
+            .owner_token;
+
+        // Live whitespace-padded column (131,073 bytes, 0 nulls) must fail typed_get.
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: id.to_owned(),
+                turn: turn_for(&store, id),
+                typed: object(json!({"/draft/a": 1})),
+            })
+            .expect("write");
+        let good: String = db
+            .query_row("SELECT typed FROM typed WHERE surface_id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .expect("good");
+        let padded_live = format!("{good}{}", " ".repeat(131_073 - good.len()));
+        db.execute(
+            "UPDATE typed SET typed = ?1, bytes = 131073 WHERE surface_id = ?2",
+            rusqlite::params![padded_live, id],
+        )
+        .expect("pad live");
+        let err = store
+            .typed_get(TypedGetInput {
+                surface_id: id.to_owned(),
+            })
+            .expect_err("whitespace-padded live typed must fail");
+        assert_eq!(err.reason(), Some(reason::SAVED_DAMAGED));
+        db.execute(
+            "UPDATE typed SET typed = ?1, bytes = ?2 WHERE surface_id = ?3",
+            rusqlite::params![good, i64::try_from(good.len()).expect("i64"), id],
+        )
+        .expect("restore valid live row");
+
+        // 1-null 65,539-byte map padded by even 1 space (65,540 bytes -> effective 65,537) fails.
+        let mut one_null = object(json!({"/draft/items": [null, "a", "b"]}));
+        let cur = serde_json::to_vec(&one_null).expect("len").len();
+        let diff = 65_539 - cur;
+        let k = diff.div_ceil(7_000);
+        let mut chars = diff;
+        for i in 0..k {
+            let key = format!("/draft/p{i}");
+            chars -= key.len() + 6;
+            one_null.insert(key, json!(""));
+        }
+        for i in 0..k {
+            let count = chars.div_ceil(k - i);
+            one_null.insert(format!("/draft/p{i}"), json!("p".repeat(count)));
+            chars -= count;
+        }
+        let compact_one_null = serde_json::to_string(&one_null).expect("compact");
+        assert_eq!(compact_one_null.len(), 65_539);
+        assert!(crate::store::parse_kept_typed(&compact_one_null).is_some());
+        assert!(crate::store::parse_kept_typed(&format!("{compact_one_null} ")).is_none());
+
+        // Oversized whitespace-padded kept_typed row is rejected by state_check and evicted first
+        // by trim() without displacing older valid drafts.
+        let max_states = usize::try_from(LIMITS.kept_max_states).expect("usize");
+        let add_kept = |i: usize| {
+            store
+                .typed_keep(TypedKeepInput {
+                    surface_id: id.to_owned(),
+                    turn: turn_for(&store, id),
+                    typed: object(json!({"/draft/name": format!("entry-{i}")})),
+                })
+                .expect("write");
+            let mut u = form_upsert(id);
+            u.owner_token = token.clone();
+            u.title = Some(format!("title-{i}"));
+            store.surface_upsert(Caller::Person, u).expect("backup");
+        };
+        for i in 0..max_states {
+            add_kept(i);
+        }
+        let padded_kept = format!(
+            "{compact_one_null}{}",
+            " ".repeat(131_073 - compact_one_null.len())
+        );
+        assert_eq!(padded_kept.len(), 131_073);
+        let newest_seq: i64 = db
+            .query_row("SELECT max(seq) FROM kept", [], |r| r.get(0))
+            .expect("max seq");
+        let oldest_seq: i64 = db
+            .query_row("SELECT min(seq) FROM kept", [], |r| r.get(0))
+            .expect("min seq");
+        db.execute(
+            "UPDATE kept_typed SET typed = ?1, bytes = 131073 WHERE kept_seq = ?2",
+            rusqlite::params![padded_kept, newest_seq],
+        )
+        .expect("tamper kept");
+        let tampered_id: String = db
+            .query_row(
+                "SELECT kept_id FROM kept WHERE seq = ?1",
+                [newest_seq],
+                |r| r.get(0),
+            )
+            .expect("kept_id");
+        let report = store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(tampered_id),
+            })
+            .expect("check");
+        assert!(!report.drawable);
+
+        add_kept(max_states);
+        let oldest_left: i64 = db
+            .query_row(
+                "SELECT count(*) FROM kept WHERE seq = ?1",
+                [oldest_seq],
+                |r| r.get(0),
+            )
+            .expect("oldest");
+        let tampered_left: i64 = db
+            .query_row(
+                "SELECT count(*) FROM kept WHERE seq = ?1",
+                [newest_seq],
+                |r| r.get(0),
+            )
+            .expect("tampered");
+        assert_eq!((oldest_left, tampered_left), (1, 0));
+    }
 }

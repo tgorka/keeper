@@ -816,17 +816,11 @@ fn strip_live_typed_secrets(
         } else {
             let ordered = crate::store::keys_in_order(map);
             let json = serde_json::to_string(&ordered).map_err(storage)?;
-            let (stored_json, stored_bytes) = if crate::validate::typed_map_stored(&ordered).is_ok()
-            {
-                let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
-                (json, bytes)
-            } else {
-                let bytes = u64::try_from(DAMAGED_TYPED_SENTINEL.len()).unwrap_or(u64::MAX);
-                (DAMAGED_TYPED_SENTINEL.to_owned(), bytes)
-            };
+            crate::validate::typed_map_stored(&ordered).map_err(storage)?;
+            let stored_bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
             tx.execute(
                 "UPDATE typed SET typed = ?2, bytes = ?3 WHERE rowid = ?1",
-                params![rowid, stored_json, to_sql(stored_bytes)],
+                params![rowid, json, to_sql(stored_bytes)],
             )
             .map_err(storage)?;
         }
@@ -910,18 +904,11 @@ fn strip_kept_typed_secrets(
                 } else {
                     let ordered = crate::store::keys_in_order(map);
                     let json = serde_json::to_string(&ordered).map_err(storage)?;
-                    let (stored_json, stored_bytes) = if crate::validate::typed_map_stored(&ordered)
-                        .is_ok()
-                    {
-                        let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
-                        (json, bytes)
-                    } else {
-                        let bytes = u64::try_from(DAMAGED_TYPED_SENTINEL.len()).unwrap_or(u64::MAX);
-                        (DAMAGED_TYPED_SENTINEL.to_owned(), bytes)
-                    };
+                    crate::validate::typed_map_stored(&ordered).map_err(storage)?;
+                    let stored_bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
                     tx.execute(
                         "UPDATE kept_typed SET typed = ?2, bytes = ?3 WHERE rowid = ?1",
-                        params![rowid, stored_json, to_sql(stored_bytes)],
+                        params![rowid, json, to_sql(stored_bytes)],
                     )
                     .map_err(storage)?;
                     stored_bytes

@@ -28,6 +28,7 @@ import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import {
   type A2uiListenMeta,
   type A2uiMirror,
+  draftContainerKindsOf,
   isNumericDraftRoot,
   mixedDraftContainersOf,
   prepareSurfaceDraft,
@@ -178,8 +179,15 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const mixed =
         entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
       const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
+      const containerKinds =
+        entry !== undefined ? draftContainerKindsOf(entry.components) : undefined;
       appliedDraftGen = mirror.draftGeneration?.(surfaceId) ?? 0;
-      const draft = prepareSurfaceDraft(mirror.draft(surfaceId), mixed, numericRoot);
+      const draft = prepareSurfaceDraft(
+        mirror.draft(surfaceId),
+        mixed,
+        numericRoot,
+        containerKinds,
+      );
       if (draft !== undefined && processor.getSurface(surfaceId) !== undefined) {
         applyingHydratedDraft = true;
         try {
@@ -263,8 +271,11 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const mixed =
         entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
       const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
+      const containerKinds =
+        entry !== undefined ? draftContainerKindsOf(entry.components) : undefined;
       const nextDraft =
-        prepareSurfaceDraft(hydrated, mixed, numericRoot) ?? (numericRoot ? [] : {});
+        prepareSurfaceDraft(hydrated, mixed, numericRoot, containerKinds) ??
+        (numericRoot ? [] : {});
       applyingHydratedDraft = true;
       try {
         process([

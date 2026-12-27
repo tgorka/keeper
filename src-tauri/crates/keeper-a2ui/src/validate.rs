@@ -966,14 +966,24 @@ pub(crate) fn typed_map(typed: &Map<String, Value>) -> Result<(), A2uiError> {
     Ok(())
 }
 
+/// Hard raw-byte cap for a stored or post-strip typed map: `(5 * a2uiTypedMaxBytes) / 2`
+/// (163,840 bytes).
+///
+/// Proof: in any compact JSON typed map originally `<= 65,536` bytes, each stripped 1-byte array
+/// element (`0` -> `null`) expands by +3 bytes while occupying at least 2 bytes originally
+/// (`raw >= 5*N + 8` and `effective = raw - 3*N >= 2*N + 8 <= 65,536`, so `N <= 32,764` and
+/// `raw <= 163,828 < 163,840`).
+pub(crate) const STORED_TYPED_RAW_MAX_BYTES: u64 = (LIMITS.typed_max_bytes * 5) / 2;
+
 /// Validate a stored or post-strip unsent typed map: enforces all structural,
 /// depth, pointer, and lossless checks, `effective_typed_bytes <= a2uiTypedMaxBytes`
 /// (accounting for interior `null` placeholders left by secret-slot stripping in
-/// arrays), and a hard raw cap of `2 * a2uiTypedMaxBytes`.
+/// arrays), and the exact mathematical raw cap [`STORED_TYPED_RAW_MAX_BYTES`].
 pub(crate) fn typed_map_stored(typed: &Map<String, Value>) -> Result<(), A2uiError> {
     let raw_bytes = typed_map_structure(typed)?;
-    let max_raw = LIMITS.typed_max_bytes.saturating_mul(2);
-    if raw_bytes > max_raw || effective_typed_bytes(raw_bytes, typed) > LIMITS.typed_max_bytes {
+    if raw_bytes > STORED_TYPED_RAW_MAX_BYTES
+        || effective_typed_bytes(raw_bytes, typed) > LIMITS.typed_max_bytes
+    {
         return Err(refuse(
             reason::TYPED_BYTES,
             "unsent typed text is larger than a2uiTypedMaxBytes",
