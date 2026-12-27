@@ -3,7 +3,12 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { type OpenedPage, openPageSession, PageOpenFailure } from "@/lib/keeperbook/session";
-import { onPrincipal, principalNow } from "@/lib/keeperbook/session/principal";
+import {
+  onPrincipal,
+  onPrincipalMirror,
+  principalNow,
+  principalSettled,
+} from "@/lib/keeperbook/session/principal";
 import { OPEN_SENTENCE } from "@/lib/keeperbook/session/sentences";
 import type { PageDoc, PageSession, PageSessionState } from "@/lib/keeperbook/types";
 import type { PagePlace } from "@/lib/stores/keeperbook";
@@ -26,10 +31,15 @@ export function usePageSession(
   const [attempt, setAttempt] = useState(0);
   const { server, domain, entryId, title } = location ?? {};
   const principal = useSyncExternalStore(onPrincipal, principalNow);
+  const settled = useSyncExternalStore(onPrincipalMirror, principalSettled);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` opens the same page again, and another `principal` what is theirs; a new title does not.
   useEffect(() => {
     if (server === undefined || domain === undefined || entryId === undefined) return;
+    if (!settled && principal === null) {
+      setOpening({ kind: "opening" });
+      return;
+    }
     let live = true;
     let mine: OpenedPage | null = null;
     const close = (session: OpenedPage) =>
@@ -60,7 +70,7 @@ export function usePageSession(
       live = false;
       if (mine !== null) close(mine);
     };
-  }, [server, domain, entryId, readOnly, principal, attempt]);
+  }, [server, domain, entryId, readOnly, principal, settled, attempt]);
 
   return { opening, retry: () => setAttempt((n) => n + 1) };
 }

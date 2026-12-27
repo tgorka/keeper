@@ -4779,6 +4779,7 @@ const hqNone: HqStatusVm = {
   devices: [],
   offer: null,
   signIn: HQ_SIGN_IN_UNAVAILABLE,
+  holder: { kind: "nobody" },
 };
 function hqPairedStatus(
   beta: HqStatusVm["databases"][number]["state"],
@@ -4789,6 +4790,12 @@ function hqPairedStatus(
     phase: "paired",
     sentence: `Paired with ${HQ_HOST}.`,
     device: HQ_DEVICE,
+    holder: {
+      kind: "person",
+      server: HQ_SERVER,
+      actorId: "mock-actor",
+      clientId: HQ_DEVICE.clientId,
+    },
     databases: [hqDb("alpha", "connected"), hqDb("beta", beta)],
     waitingHere: 0,
     devices: hqDevices,

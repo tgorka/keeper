@@ -1,18 +1,19 @@
 /**
  * Whose work the journals of this device are (KB/AD-11). A journal is read, shown and sent only for the
- * account that wrote it: signed out there is nothing, another account sees nothing of it, and the same
- * account finds it again.
+ * account and paired HQ actor that wrote it: signed out or unpaired there is nothing, another account or
+ * another paired HQ actor sees nothing of it, and the same person finds it again.
  *
- * The app's window hears of the account from Rust; a file's own window is not told, so the last answer is left
- * where both can read it.
+ * Every window mirrors both `accountStore` and `hqHolderStore` directly from Rust. Before both have
+ * answered, the principal fails closed (`null`) rather than falling back to a fixed device constant or a
+ * stale `localStorage` entry from a previous run.
  */
 import type { OrgAccountVm } from "@/lib/ipc/client";
+import type { HqHolderVm } from "@/lib/ipc/gen/HqHolderVm";
 import { accountStore } from "@/lib/stores/account";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
 
 const KEY = "keeperbook.principal";
 const SIGNED_OUT = "";
-/** A device paired by itself, without an account: one person's. */
-const DEVICE = "device";
 
 function remembered(): string | null {
   try {
@@ -28,29 +29,51 @@ function remember(principal: string): void {
       window.localStorage.setItem(KEY, principal);
     }
   } catch {
-    // Without it a file's own window reads as the device's person.
+    // Storage unavailable; live mirrors still supply the principal.
   }
 }
 
-/** `null`: nobody is signed in. */
-function named(vm: OrgAccountVm): string | null {
-  // Rust has not answered yet.
-  if (vm.revision === 0) return remembered() ?? DEVICE;
-  if (vm.state === "signedOut" || vm.state === "blocked") return SIGNED_OUT;
-  if (!vm.configured || vm.state === "none") return DEVICE;
-  const account = `account:${vm.id ?? ""}`;
-  if (vm.identity !== null) return `${account}:${vm.identity.login}`;
-  // Signing in, or offline at the start: who it was last, if it is the same account.
-  const last = remembered();
-  return last?.startsWith(`${account}:`) === true ? last : SIGNED_OUT;
+function hqPrincipal(holder: HqHolderVm | undefined): string | null {
+  if (holder?.kind !== "person") return null;
+  return `hq:${encodeURIComponent(holder.server)}:${encodeURIComponent(holder.actorId)}`;
 }
 
-/** The account at work, `null` while nobody is signed in. */
+function holderKey(holder: HqHolderVm | undefined): string {
+  if (holder === undefined) return "pending";
+  if (holder.kind === "nobody") return "nobody";
+  return `${holder.server}\0${holder.actorId}\0${holder.clientId}`;
+}
+
+/** Whether both Rust mirrors (`accountStore` and `hqHolderStore`) have delivered an answer. */
+export function principalSettled(): boolean {
+  return accountStore.getState().vm.revision > 0 && hqHolderStore.getState().holder !== undefined;
+}
+
+/** `null`: nobody is signed in/paired, or Rust has not answered yet. */
+function named(vm: OrgAccountVm, holder: HqHolderVm | undefined): string | null {
+  // Fail closed until both Rust mirrors have answered.
+  if (vm.revision === 0 || holder === undefined) return null;
+  if (vm.state === "signedOut" || vm.state === "blocked") return null;
+  const hq = hqPrincipal(holder);
+  if (hq === null) return null;
+  if (!vm.configured || vm.state === "none") return hq;
+  const account = `account:${encodeURIComponent(vm.id ?? "")}`;
+  if (vm.identity !== null) return `${account}:${encodeURIComponent(vm.identity.login)}|${hq}`;
+  // Signing in, or offline at the start: resume only if BOTH the org account and the live
+  // disk-backed HQ actor match what was last remembered.
+  const last = remembered();
+  return last?.startsWith(`${account}:`) && last.endsWith(`|${hq}`) ? last : null;
+}
+
+/** The person at work, `null` while nobody is signed in/paired or before Rust answers. */
 export function principalNow(): string | null {
   const { vm } = accountStore.getState();
-  const name = named(vm) ?? SIGNED_OUT;
-  if (vm.revision > 0) remember(name);
-  return name === SIGNED_OUT ? null : name;
+  const { holder } = hqHolderStore.getState();
+  const name = named(vm, holder);
+  if (vm.revision > 0 && holder !== undefined) {
+    remember(name ?? SIGNED_OUT);
+  }
+  return name;
 }
 
 /** Told when somebody else is at work, or nobody. */
@@ -62,15 +85,21 @@ export function onPrincipal(changed: (principal: string | null) => void): () => 
     last = now;
     changed(now);
   };
-  const stop = accountStore.subscribe(look);
-  // Another window of keeper told it.
-  const heard = (event: StorageEvent) => {
-    if (event.key === KEY) look();
-  };
-  window.addEventListener("storage", heard);
+  const stopAccount = accountStore.subscribe(look);
+  const stopHolder = hqHolderStore.subscribe(look);
   return () => {
-    stop();
-    window.removeEventListener("storage", heard);
+    stopAccount();
+    stopHolder();
+  };
+}
+
+/** Told whenever either Rust identity mirror updates (including initial settlement). */
+export function onPrincipalMirror(changed: () => void): () => void {
+  const stopAccount = accountStore.subscribe(changed);
+  const stopHolder = hqHolderStore.subscribe(changed);
+  return () => {
+    stopAccount();
+    stopHolder();
   };
 }
 
@@ -78,20 +107,29 @@ export function onPrincipal(changed: (principal: string | null) => void): () => 
 export interface Owner {
   /** `null` for nobody. */
   readonly principal: string | null;
-  /** Whether they are at work still, without having left meanwhile: another sign-in finishes nothing of an earlier one. */
+  /** Whether they are at work still, without having left meanwhile: another sign-in or pairing finishes nothing of an earlier one. */
   still(): boolean;
 }
 
 let changes = 0;
 let counting = false;
 
-/** Who is at work now. `whose` tells the account, unless it is the app's own. */
+/** Who is at work now. `whose` tells the person, unless it is the app's own. */
 export function ownerNow(whose: () => string | null = principalNow): Owner {
   if (!counting) {
     counting = true;
-    onPrincipal(() => {
+    let lastPrincipal = principalNow();
+    let lastHolder = holderKey(hqHolderStore.getState().holder);
+    const bump = () => {
+      const nowPrincipal = principalNow();
+      const nowHolder = holderKey(hqHolderStore.getState().holder);
+      if (nowPrincipal === lastPrincipal && nowHolder === lastHolder) return;
+      lastPrincipal = nowPrincipal;
+      lastHolder = nowHolder;
       changes += 1;
-    });
+    };
+    accountStore.subscribe(bump);
+    hqHolderStore.subscribe(bump);
   }
   const [principal, since] = [whose(), changes];
   return { principal, still: () => changes === since && whose() === principal };

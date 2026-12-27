@@ -15,7 +15,8 @@ vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
 const FOLDER = "wiki/notebooks/Work";
 const PLACE = { ...TARGET, drive: "main" };
-const ANA = "account:org:ana";
+const HQ_ANA = `hq:${encodeURIComponent(TARGET.server)}:ana`;
+const ANA = `account:org:ana|${HQ_ANA}`;
 const small: PictureTools = {
   size: async () => ({ width: 1, height: 1, transparent: false }),
   encode: async (blob) => blob,
@@ -41,11 +42,19 @@ beforeEach(async () => {
   drive.file("p1", `${FOLDER}/One.page.html`, page([band("b1", stroke("s1"))], "One"));
   window = await device.window();
   const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+  const { hqHolderStore } = await import("@/lib/stores/hq-holder");
   let revision = 0;
   signedIn = (login) => {
     revision += 1;
     const who = login === null ? { state: "signedOut" } : { state: "syncing", identity: { login } };
     const vm = { ...NO_ACCOUNT, id: "org", configured: true, revision, ...who };
+    hqHolderStore
+      .getState()
+      .setHolder(
+        login === null
+          ? { kind: "nobody" }
+          : { kind: "person", server: TARGET.server, actorId: login, clientId: `client-${login}` },
+      );
     accountStore.getState().setVm(vm as OrgAccountVm);
   };
   signedIn("ana");
@@ -211,4 +220,67 @@ it("a copy goes to no other server that has a domain of the same name", async ()
   await pass(0);
   const elsewhere = { ...PLACE, server: "https://other.example" };
   expect(await shelf().saveCopy(session, elsewhere, "Copy")).toBeNull();
+});
+
+describe("without an organisation account, another HQ actor pairs to the same server and domain", () => {
+  it("never recovers or sends person A's unsent IndexedDB edits after keeper restarts as person B", async () => {
+    const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+
+    // Person A has no org account and is paired to TARGET.server as actor "alice".
+    accountStore.setState({
+      vm: { ...NO_ACCOUNT, configured: false, state: "none", revision: 10 },
+    });
+    hqHolderStore.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "alice",
+      clientId: "c-alice",
+    });
+
+    drive.offline = true;
+    const sessionA = await mine();
+    await pass(0);
+    write(sessionA, "alice-secret");
+    await pass(10);
+    expect(written()).toContain(pid("alice-secret"));
+
+    // Keeper stops; a fresh window starts with Person B paired via Hq::redeem to the same server/domain.
+    window.kill();
+    window = await device.window();
+    const { accountStore: nextAccount, NO_ACCOUNT: NEXT_NONE } = await import(
+      "@/lib/stores/account"
+    );
+    const { hqHolderStore: nextHolder } = await import("@/lib/stores/hq-holder");
+    nextAccount.setState({ vm: { ...NEXT_NONE, configured: false, state: "none", revision: 1 } });
+    nextHolder.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "bob",
+      clientId: "c-bob",
+    });
+
+    drive.offline = false;
+    window.sender({ principal: undefined });
+    const sessionB = await mine();
+    await pass(ROUND_MS + 1_000);
+
+    // Person B's model and the server receive ZERO of Person A's unsent words.
+    expect(sessionB.model.text).not.toContain(pid("alice-secret"));
+    expect(drive.files.get("p1")?.text).not.toContain(pid("alice-secret"));
+    const closingB = sessionB.close();
+    await pass(5_000);
+    await closingB;
+
+    // Person A pairs back and recovers + sends their own words cleanly.
+    nextHolder.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "alice",
+      clientId: "c-alice-2",
+    });
+    const sessionABack = await mine();
+    await pass(ROUND_MS + 1_000);
+    expect(sessionABack.model.text).toContain(pid("alice-secret"));
+  });
 });

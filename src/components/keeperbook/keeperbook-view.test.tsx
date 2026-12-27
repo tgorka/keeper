@@ -33,7 +33,14 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     filesDriveOf: async () => ({ domain: "alpha", drive: "main" }),
     notesWidget: async () => [{ path: "Diary.md" }],
     hqStatusSubscribe: async (told: (vm: unknown) => void) => {
-      told({ phase: shell.phase, databases: [] });
+      told({
+        phase: shell.phase,
+        databases: [],
+        holder:
+          shell.phase === "paired"
+            ? { kind: "person", server: TARGET.server, actorId: "me", clientId: "c1" }
+            : { kind: "nobody" },
+      });
       return "s1";
     },
     hqStatusUnsubscribe: async () => {},
@@ -86,6 +93,16 @@ async function show() {
   KeeperbookView = (await import("./keeperbook-view")).default;
   const stores = await import("@/lib/stores/keeperbook");
   const views = await import("@/lib/stores/primary-view");
+  const { accountStore, NO_ACCOUNT } = await import("@/lib/stores/account");
+  const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+  accountStore.setState({ vm: { ...NO_ACCOUNT, configured: false, state: "none", revision: 1 } });
+  hqHolderStore
+    .getState()
+    .setHolder(
+      shell.phase === "paired"
+        ? { kind: "person", server: TARGET.server, actorId: "me", clientId: "c1" }
+        : { kind: "nobody" },
+    );
   act(() => stores.keeperbookStore.getState().closePage());
   const { ThemeProvider } = await import("next-themes");
   render(
