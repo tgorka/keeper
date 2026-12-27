@@ -1130,3 +1130,502 @@ fn recording_manifest_and_saved_panel_and_htm_are_filtered_in_replica() {
     assert!(!world.sees("htmpriv"));
     assert!(world.sees("htmopen"));
 }
+
+/// Replica wrapper serving contract-accurate `files.history` pages (`scanned_through =
+/// max(after, head_seq)` on short pages) with switches to simulate server rollback,
+/// divergent event IDs at the same sequence, and an empty/missing refresh response.
+struct ScriptedHistoryReplica {
+    tables: Arc<Tables>,
+    events: Mutex<Vec<Value>>,
+    head_seq: Mutex<u128>,
+    /// When `true`, refresh queries (`limit == 100` with `entity_id` filter) return `Ok(vec![])`.
+    empty_refresh: Mutex<bool>,
+}
+
+impl keeper_ports::Replica for ScriptedHistoryReplica {
+    fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, keeper_ports::ReplicaError> {
+        self.tables.mutate(ops)
+    }
+
+    fn query(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<Map<String, Value>>, keeper_ports::ReplicaError> {
+        self.tables.query(sql, params)
+    }
+
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &keeper_ports::WindowBase,
+        units: &[String],
+    ) -> Result<keeper_ports::Covered, keeper_ports::ReplicaError> {
+        self.tables.query_covered(sql, params, base, units)
+    }
+
+    fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), keeper_ports::ReplicaError> {
+        self.tables.subscribe(unit)
+    }
+
+    fn set_window(
+        &self,
+        base: &keeper_ports::WindowBase,
+        units: &[String],
+    ) -> Result<(), keeper_ports::ReplicaError> {
+        self.tables.set_window(base, units)
+    }
+
+    fn window_state(
+        &self,
+        base: &keeper_ports::WindowBase,
+    ) -> Result<keeper_ports::WindowState, keeper_ports::ReplicaError> {
+        self.tables.window_state(base)
+    }
+
+    fn set_presence(
+        &self,
+        scope_key: &str,
+        doc: Option<Value>,
+    ) -> Result<(), keeper_ports::ReplicaError> {
+        self.tables.set_presence(scope_key, doc)
+    }
+
+    fn presence(
+        &self,
+        scope_key: &str,
+    ) -> Result<Vec<keeper_ports::Peer>, keeper_ports::ReplicaError> {
+        self.tables.presence(scope_key)
+    }
+
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<keeper_ports::BlobBody>,
+        ops: Vec<keeper_ports::RowOp>,
+    ) -> Result<String, keeper_ports::ReplicaError> {
+        self.tables.commit_with_blobs(blobs, ops)
+    }
+
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+        self.tables.fetch_blob(blob)
+    }
+
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+        self.tables.cached_blob(blob)
+    }
+
+    fn delivery(
+        &self,
+        commit_id: &str,
+    ) -> Result<keeper_ports::Delivery, keeper_ports::ReplicaError> {
+        self.tables.delivery(commit_id)
+    }
+
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<keeper_ports::RowWrites, keeper_ports::ReplicaError> {
+        self.tables.row_writes(table, row_id, field)
+    }
+
+    fn refused_commits(
+        &self,
+        table: &str,
+    ) -> Result<Vec<keeper_ports::RefusedCommit>, keeper_ports::ReplicaError> {
+        self.tables.refused_commits(table)
+    }
+
+    fn granted(
+        &self,
+        table: &str,
+        variable: &str,
+    ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+        self.tables.granted(table, variable)
+    }
+
+    fn revoked_units(
+        &self,
+        base: &keeper_ports::WindowBase,
+    ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+        self.tables.revoked_units(base)
+    }
+
+    fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+        self.tables.upload_refusals()
+    }
+
+    fn blob_cache_bytes(&self) -> Result<u64, keeper_ports::ReplicaError> {
+        self.tables.blob_cache_bytes()
+    }
+
+    fn mutate_superseding(
+        &self,
+        ops: Vec<keeper_ports::RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, keeper_ports::ReplicaError> {
+        self.tables.mutate_superseding(ops, earlier)
+    }
+
+    fn remote_query(
+        &self,
+        name: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, keeper_ports::ReplicaError> {
+        if name != "files.history" {
+            return self.tables.remote_query(name, params);
+        }
+        let after = params
+            .get("after")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(0);
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(100);
+        let entity_filter = params
+            .get("filter")
+            .and_then(|f| f.get("entity_id"))
+            .and_then(Value::as_str);
+        if *self.empty_refresh.lock().expect("empty") && limit == 100 && entity_filter.is_some() {
+            return Ok(Vec::new());
+        }
+        let all = self.events.lock().expect("events").clone();
+        let mut matched: Vec<Value> = all
+            .into_iter()
+            .filter(|item| {
+                let seq = item["event"]["seq"]
+                    .as_str()
+                    .and_then(|s| s.parse::<u128>().ok())
+                    .unwrap_or(0);
+                if seq <= after {
+                    return false;
+                }
+                entity_filter.is_none_or(|eid| {
+                    item["ops"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|op| op["entity_id"].as_str() == Some(eid))
+                })
+            })
+            .collect();
+        matched.truncate(limit);
+        let head = *self.head_seq.lock().expect("head");
+        let scanned_through = if matched.len() == limit {
+            matched
+                .last()
+                .and_then(|i| i["event"]["seq"].as_str())
+                .map_or_else(|| after.to_string(), str::to_owned)
+        } else {
+            after.max(head).to_string()
+        };
+        let mut row = Map::new();
+        row.insert("events".to_owned(), Value::Array(matched));
+        row.insert("scanned_through".to_owned(), Value::String(scanned_through));
+        Ok(vec![row])
+    }
+
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<keeper_ports::CommandResult, keeper_ports::ReplicaError> {
+        self.tables.remote_command(operation_id, request_id, params)
+    }
+
+    fn sync_now(&self) {
+        self.tables.sync_now();
+    }
+
+    fn state(&self) -> keeper_ports::ReplicaState {
+        self.tables.state()
+    }
+
+    fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+        self.tables.watch()
+    }
+
+    fn close(&self) {
+        self.tables.close();
+    }
+
+    fn join(&self) -> bool {
+        self.tables.join()
+    }
+}
+
+#[test]
+fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh() {
+    let tables = Arc::new(Tables::new());
+    let shelf = Arc::new(Shelf::default());
+    let door = Door::new(None, shelf.clone());
+
+    let root = id("root");
+    let eid = id("restored");
+    let priv_bytes = b"Secret after restore #private\n";
+    let open_bin = b"\x89PNG\r\n\x1a\nopen";
+    let priv_cid = content_id(priv_bytes);
+    let open_cid = content_id(open_bin);
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(priv_cid.clone(), priv_bytes.to_vec());
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(open_cid.clone(), open_bin.to_vec());
+
+    tables.put(
+        "files_entries",
+        json!({"id": root, "parent_id": root, "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": eid, "parent_id": root, "name": "a.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": open_cid, "size": open_bin.len()}),
+    );
+
+    let ev = |seq: u128, event_id: &str, ops: Value| {
+        json!({
+            "event": {"id": event_id, "seq": seq.to_string()},
+            "ops": ops
+        })
+    };
+
+    // Phase 1: server is at seq 99 where `eid` only ever had binary name `a.bin`.
+    let replica = Arc::new(ScriptedHistoryReplica {
+        tables: tables.clone(),
+        events: Mutex::new(vec![
+            ev(
+                10,
+                "01EV0000000000000000000010",
+                json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
+                    "after_revision": "1", "after_content_id": priv_cid,
+                    "after_value": {"name": "a.bin", "size": priv_bytes.len()}}]),
+            ),
+            ev(
+                99,
+                "01EV0000000000000000000099",
+                json!([{"entity_type": "entry", "entity_id": eid, "operation": "replace",
+                    "before_revision": "1", "after_revision": "2",
+                    "before_content_id": priv_cid, "after_content_id": open_cid,
+                    "before_value": {"size": priv_bytes.len()},
+                    "after_value": {"size": open_bin.len()}}]),
+            ),
+        ]),
+        head_seq: Mutex::new(99),
+        empty_refresh: Mutex::new(false),
+    });
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: replica.clone(),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let lesser = door.source(SERVER, &source);
+
+    // Warm the history cache at seq 99 (`a.bin` only -> rev 1 visible).
+    let warm = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": eid}}),
+        )
+        .expect("warm");
+    assert!(
+        Value::Array(warm.into_iter().map(Value::Object).collect())
+            .to_string()
+            .contains(&priv_cid),
+        "before restore, binary-only history shows rev 1"
+    );
+
+    // Phase 2: simulate server restore to head_seq = 4 where `priv_cid` WAS named `a.md`
+    // at seq 2 before being renamed to `a.bin` (seq 3) and replaced with `open_cid` (seq 4).
+    // Under the contract (`scanned_through = max(after, head_seq)`), querying `after: "99"`
+    // would return `events: [], scanned_through: "99"`. Anchor check must detect rollback.
+    *replica.events.lock().expect("events") = vec![
+        ev(
+            1,
+            "01RS0000000000000000000001",
+            json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
+                "after_revision": "1", "after_content_id": priv_cid,
+                "after_value": {"name": "a.bin", "size": priv_bytes.len()}}]),
+        ),
+        ev(
+            2,
+            "01RS0000000000000000000002",
+            json!([{"entity_type": "entry", "entity_id": eid, "operation": "move",
+                "before_revision": "1", "after_revision": "2",
+                "before_value": {"name": "a.bin"}, "after_value": {"name": "a.md"}}]),
+        ),
+        ev(
+            3,
+            "01RS0000000000000000000003",
+            json!([{"entity_type": "entry", "entity_id": eid, "operation": "move",
+                "before_revision": "2", "after_revision": "3",
+                "before_value": {"name": "a.md"}, "after_value": {"name": "a.bin"}}]),
+        ),
+        ev(
+            4,
+            "01RS0000000000000000000004",
+            json!([{"entity_type": "entry", "entity_id": eid, "operation": "replace",
+                "before_revision": "3", "after_revision": "4",
+                "before_content_id": priv_cid, "after_content_id": open_cid,
+                "before_value": {"size": priv_bytes.len()},
+                "after_value": {"size": open_bin.len()}}]),
+        ),
+    ];
+    *replica.head_seq.lock().expect("head") = 4;
+
+    // Ask for an early paginated slice (`limit: 2`), forcing cache refresh.
+    let after_rollback = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 2, "filter": {"entity_id": eid}}),
+        )
+        .expect("after rollback");
+    let rolled_json = Value::Array(after_rollback.into_iter().map(Value::Object).collect());
+    assert!(
+        !rolled_json.to_string().contains(&priv_cid),
+        "restored history with seq 4 < cached seq 99 must rebuild and hide private content: {rolled_json}"
+    );
+    assert!(
+        rolled_json[0]["events"]
+            .as_array()
+            .expect("events")
+            .is_empty(),
+        "events 1 and 2 of restored history both carry private content and must be omitted: {rolled_json}"
+    );
+
+    // Phase 3: simulate divergent event ID at the exact same sequence 4 (restored + regrown).
+    let fresh_priv = b"Divergent secret #private\n";
+    let fresh_priv_cid = content_id(fresh_priv);
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(fresh_priv_cid.clone(), fresh_priv.to_vec());
+    *replica.events.lock().expect("events") = vec![
+        ev(
+            1,
+            "01DV0000000000000000000001",
+            json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
+                "after_revision": "1", "after_content_id": fresh_priv_cid,
+                "after_value": {"name": "a.md", "size": fresh_priv.len()}}]),
+        ),
+        ev(
+            2,
+            "01DV0000000000000000000002",
+            json!([{"entity_type": "entry", "entity_id": eid, "operation": "move",
+                "before_revision": "1", "after_revision": "2",
+                "before_value": {"name": "a.md"}, "after_value": {"name": "a.bin"}}]),
+        ),
+        ev(
+            4,
+            "01DV0000000000000000000004",
+            json!([{"entity_type": "entry", "entity_id": eid, "operation": "replace",
+                "before_revision": "2", "after_revision": "3",
+                "before_content_id": fresh_priv_cid, "after_content_id": open_cid,
+                "before_value": {"size": fresh_priv.len()},
+                "after_value": {"size": open_bin.len()}}]),
+        ),
+    ];
+    let after_diverge = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 1, "filter": {"entity_id": eid}}),
+        )
+        .expect("after diverge");
+    let diverge_json = Value::Array(after_diverge.into_iter().map(Value::Object).collect());
+    assert!(
+        !diverge_json.to_string().contains(&fresh_priv_cid),
+        "divergent event ID at same seq 4 must trigger rebuild and hide private content: {diverge_json}"
+    );
+
+    // Phase 4: warm cache with an open binary entry, then make refresh return `Ok(vec![])`.
+    // Must fail closed (`incomplete = true`) and withhold ops rather than serving stale cache.
+    let open_only = id("openonly");
+    let open_only_bin = b"\x89PNG\r\n\x1a\nb-open";
+    let open_only_cid = content_id(open_only_bin);
+    shelf
+        .here
+        .lock()
+        .expect("here")
+        .insert(open_only_cid.clone(), open_only_bin.to_vec());
+    tables.put(
+        "files_entries",
+        json!({"id": open_only, "parent_id": root, "name": "b.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": open_only_cid, "size": open_only_bin.len()}),
+    );
+    *replica.events.lock().expect("events") = vec![
+        ev(
+            1,
+            "01OP0000000000000000000001",
+            json!([{"entity_type": "entry", "entity_id": open_only, "operation": "create",
+                "after_revision": "1", "after_content_id": open_only_cid,
+                "after_value": {"name": "b.bin", "size": open_only_bin.len()}}]),
+        ),
+        ev(
+            2,
+            "01OP0000000000000000000002",
+            json!([{"entity_type": "entry", "entity_id": open_only, "operation": "replace",
+                "before_revision": "1", "after_revision": "2",
+                "before_content_id": open_only_cid, "after_content_id": open_only_cid,
+                "before_value": {"size": open_only_bin.len()},
+                "after_value": {"size": open_only_bin.len()}}]),
+        ),
+    ];
+    *replica.head_seq.lock().expect("head") = 2;
+    let open_warm = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 50, "filter": {"entity_id": open_only}}),
+        )
+        .expect("open warm");
+    assert_eq!(open_warm[0]["events"].as_array().expect("events").len(), 2);
+
+    *replica.empty_refresh.lock().expect("empty") = true;
+    let empty_refresh = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 1, "filter": {"entity_id": open_only}}),
+        )
+        .expect("empty refresh");
+    assert!(
+        empty_refresh[0]["events"]
+            .as_array()
+            .expect("events")
+            .is_empty(),
+        "empty refresh page must mark replay incomplete and withhold history: {empty_refresh:?}"
+    );
+
+    // Once valid pages return again, the evicted entry recovers cleanly.
+    *replica.empty_refresh.lock().expect("empty") = false;
+    let recovered = lesser
+        .replica
+        .remote_query(
+            "files.history",
+            json!({"version": 1, "after": "0", "limit": 1, "filter": {"entity_id": open_only}}),
+        )
+        .expect("recovered");
+    assert_eq!(
+        recovered[0]["events"].as_array().expect("events").len(),
+        1,
+        "valid refresh after empty response must recover open history"
+    );
+}

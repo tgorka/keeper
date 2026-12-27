@@ -88,13 +88,30 @@ struct Kept {
     hidden: Arc<Hidden>,
 }
 
-/// Cached chronological replay for one entry up through `scanned_through`.
-/// Always refreshed incrementally from `after: scanned_through` against the
-/// live server before reuse so lagging local replicas never serve stale roles.
+/// Cached chronological replay for one entry together with the continuity anchor
+/// `(seq, event_id)` of the last event applied to `replay`. On refresh we query
+/// from `after = seq - 1` and verify the first returned event has the exact same
+/// `(seq, event_id)`; if not (e.g. the server was restored to an earlier sequence
+/// or replaced history), we discard the cache and replay cleanly from `"0"`.
 #[derive(Clone)]
 struct CachedHistory {
     replay: HistoryReplay,
-    scanned_through: String,
+    last_event: (u128, String),
+}
+
+/// Extracts `(seq, event_id)` from one `files.history` event item when valid
+/// (`seq >= 1` and non-empty `id`), used to prove continuity on incremental refresh.
+fn event_anchor(item: &Value) -> Option<(u128, String)> {
+    let event = item.get("event")?;
+    let seq = event.get("seq")?.as_str()?.parse::<u128>().ok()?;
+    if seq == 0 {
+        return None;
+    }
+    let id = event.get("id")?.as_str()?;
+    if id.is_empty() {
+        return None;
+    }
+    Some((seq, id.to_owned()))
 }
 
 type Held = Arc<Mutex<Option<Kept>>>;
@@ -1023,6 +1040,16 @@ impl Lesser {
         Err(moves())
     }
 
+    /// Remove any cached replay for `entity_id` (for example after an error,
+    /// empty refresh page, or restore where the entry has no events).
+    fn evict_history(&self, entity_id: &str) {
+        lock(&self.door.history_roles).remove(&(
+            self.server.clone(),
+            self.domain.clone(),
+            entity_id.to_owned(),
+        ));
+    }
+
     /// Store or overwrite one entry's replay in the bounded history cache.
     fn cache_history(&self, entity_id: &str, entry: CachedHistory) {
         let mut cache = lock(&self.door.history_roles);
@@ -1039,23 +1066,27 @@ impl Lesser {
 
     /// Reconstruct or incrementally advance chronological filename-role history
     /// for `entity_id` through the live server's head via the raw inner replica.
-    /// When `base` is provided, starts at `after = base.scanned_through` and
-    /// replays any newer ops (restarting from `"0"` if the server sequence ever
-    /// went backwards). Marks `incomplete` on error or pagination cap so
-    /// filtering fails closed.
+    /// When `base` is provided, starts at `after = base.last_event.0 - 1` and
+    /// requires the first returned event to match `base.last_event` exactly
+    /// (`(seq, event_id)`), restarting cleanly from `"0"` if continuity cannot
+    /// be proved (for example after a server restore where `scanned_through` is
+    /// `max(after, head.seq)`). Marks `incomplete` on transport/malformed/empty
+    /// page errors or pagination caps so filtering fails closed.
     fn fetch_entry_history(
         &self,
         entity_id: &str,
         base: Option<CachedHistory>,
-    ) -> (HistoryReplay, Option<String>) {
+    ) -> (HistoryReplay, Option<(u128, String)>) {
         let mut attempt = base;
         for _ in 0..2 {
-            let had_base = attempt.is_some();
-            let (mut replay, mut after) = match attempt.take() {
-                Some(cached) if !cached.replay.is_incomplete() => {
-                    (cached.replay, cached.scanned_through)
+            let (mut replay, mut after, mut expected_anchor, mut last_event) = match attempt.take()
+            {
+                Some(cached) if !cached.replay.is_incomplete() && cached.last_event.0 >= 1 => {
+                    let after = (cached.last_event.0 - 1).to_string();
+                    let anchor = cached.last_event.clone();
+                    (cached.replay, after, Some(anchor.clone()), Some(anchor))
                 }
-                _ => (HistoryReplay::default(), "0".to_owned()),
+                _ => (HistoryReplay::default(), "0".to_owned(), None, None),
             };
             let mut complete = false;
             let mut restarted = false;
@@ -1071,8 +1102,10 @@ impl Lesser {
                     return (replay, None);
                 };
                 let Some(page) = pages.first() else {
-                    complete = true;
-                    break;
+                    // Empty row collection is a malformed response (matches `keeper-files`),
+                    // never proof of completion; fail closed.
+                    replay.mark_incomplete();
+                    return (replay, None);
                 };
                 let Some(events) = page.get("events").and_then(Value::as_array) else {
                     replay.mark_incomplete();
@@ -1082,15 +1115,49 @@ impl Lesser {
                     replay.mark_incomplete();
                     return (replay, None);
                 };
-                if had_base {
-                    let after_seq = after.parse::<u128>().ok();
-                    let scanned_seq = scanned.parse::<u128>().ok();
-                    if matches!((after_seq, scanned_seq), (Some(a), Some(s)) if s < a) {
+                let Ok(scanned_seq) = scanned.parse::<u128>() else {
+                    replay.mark_incomplete();
+                    return (replay, None);
+                };
+                let after_seq = after.parse::<u128>().ok().unwrap_or(0);
+                if scanned_seq < after_seq {
+                    if expected_anchor.is_some() {
                         restarted = true;
                         break;
                     }
+                    replay.mark_incomplete();
+                    return (replay, None);
                 }
+
+                let mut max_item_seq = 0_u128;
                 for item in events {
+                    if let Some(seq) = item
+                        .get("event")
+                        .and_then(|e| e.get("seq"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<u128>().ok())
+                    {
+                        max_item_seq = max_item_seq.max(seq);
+                    }
+                }
+                if scanned_seq < max_item_seq {
+                    replay.mark_incomplete();
+                    return (replay, None);
+                }
+
+                let mut start_idx = 0;
+                if let Some(anchor) = expected_anchor.take() {
+                    if events.first().and_then(event_anchor).as_ref() != Some(&anchor) {
+                        // Continuity could not be proved (server restored to an earlier
+                        // head or diverged at `anchor.0`): rebuild cleanly from `"0"`.
+                        restarted = true;
+                        break;
+                    }
+                    start_idx = 1;
+                }
+
+                for item in &events[start_idx..] {
+                    let mut matched = false;
                     for op in item
                         .get("ops")
                         .and_then(Value::as_array)
@@ -1105,13 +1172,21 @@ impl Lesser {
                         }
                         if map.get("entity_id").and_then(Value::as_str) == Some(entity_id) {
                             replay.add_op(map);
+                            matched = true;
                         }
                     }
+                    if matched {
+                        last_event = event_anchor(item);
+                    }
                 }
-                if events.len() < HISTORY_LIMIT || scanned == after {
-                    after = scanned.to_owned();
+                if events.len() < HISTORY_LIMIT {
                     complete = true;
                     break;
+                }
+                if scanned_seq <= after_seq {
+                    // Full page did not advance cursor: cannot prove completion.
+                    replay.mark_incomplete();
+                    return (replay, None);
                 }
                 after = scanned.to_owned();
             }
@@ -1122,7 +1197,7 @@ impl Lesser {
                 replay.mark_incomplete();
                 return (replay, None);
             }
-            return (replay, Some(after));
+            return (replay, last_event);
         }
         let mut replay = HistoryReplay::default();
         replay.mark_incomplete();
@@ -1178,12 +1253,12 @@ impl Lesser {
             .get("limit")
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(HISTORY_LIMIT);
+            .filter(|n| (1..=HISTORY_LIMIT).contains(n));
         let filter = params.get("filter");
-        let has_narrow_filter = filter.is_some_and(|f| {
-            f.get("actor_id").is_some_and(|v| !v.is_null())
-                || f.get("origin_class").is_some_and(|v| !v.is_null())
-                || f.get("change_set_id").is_some_and(|v| !v.is_null())
+        let has_narrow_filter = filter.is_some_and(|f| match f {
+            Value::Null => false,
+            Value::Object(map) => map.iter().any(|(k, v)| k != "entity_id" && !v.is_null()),
+            _ => true,
         });
         let single_entity = filter
             .and_then(|f| f.get("entity_id"))
@@ -1192,21 +1267,19 @@ impl Lesser {
             .first()
             .and_then(|row| row.get("events"))
             .and_then(Value::as_array);
-        let first_scanned = rows
-            .first()
-            .and_then(|row| row.get("scanned_through"))
-            .and_then(Value::as_str)
-            .filter(|s| s.parse::<u128>().is_ok())
-            .map(str::to_owned);
         let page_is_complete = rows.len() == 1
             && after_is_zero
             && !has_narrow_filter
-            && first_events.is_some_and(|events| events.len() < limit);
+            && limit
+                .zip(first_events)
+                .is_some_and(|(lim, events)| events.len() < lim);
 
         let mut histories: HashMap<String, Arc<EntryHistory>> = HashMap::new();
         if page_is_complete && single_entity.is_none() {
             let mut replays: HashMap<String, HistoryReplay> = HashMap::new();
+            let mut anchors: HashMap<String, Option<(u128, String)>> = HashMap::new();
             for item in first_events.into_iter().flatten() {
+                let item_anchor = event_anchor(item);
                 for op in item
                     .get("ops")
                     .and_then(Value::as_array)
@@ -1224,19 +1297,14 @@ impl Lesser {
                     };
                     if observed.contains(eid) {
                         replays.entry(eid.to_owned()).or_default().add_op(map);
+                        anchors.insert(eid.to_owned(), item_anchor.clone());
                     }
                 }
             }
             for (eid, replay) in replays {
                 let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(&eid)));
-                if let Some(scanned) = &first_scanned {
-                    self.cache_history(
-                        &eid,
-                        CachedHistory {
-                            replay,
-                            scanned_through: scanned.clone(),
-                        },
-                    );
+                if let Some(Some(last_event)) = anchors.remove(&eid) {
+                    self.cache_history(&eid, CachedHistory { replay, last_event });
                 }
                 histories.insert(eid, snap);
             }
@@ -1244,7 +1312,9 @@ impl Lesser {
             for eid in &observed {
                 if page_is_complete && single_entity == Some(eid.as_str()) {
                     let mut replay = HistoryReplay::default();
+                    let mut last_event = None;
                     for item in first_events.into_iter().flatten() {
+                        let mut matched = false;
                         for op in item
                             .get("ops")
                             .and_then(Value::as_array)
@@ -1257,39 +1327,34 @@ impl Lesser {
                                         == Some(eid.as_str())
                                 {
                                     replay.add_op(map);
+                                    matched = true;
                                 }
                             }
                         }
+                        if matched {
+                            last_event = event_anchor(item);
+                        }
                     }
                     let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(eid)));
-                    if let Some(scanned) = &first_scanned {
-                        self.cache_history(
-                            eid,
-                            CachedHistory {
-                                replay,
-                                scanned_through: scanned.clone(),
-                            },
-                        );
+                    if let Some(last_event) = last_event {
+                        self.cache_history(eid, CachedHistory { replay, last_event });
                     }
                     histories.insert(eid.clone(), snap);
                     continue;
                 }
 
-                // Always advance any cached prefix incrementally against the live
-                // server head so a lagging local replica never reuses stale roles.
+                // Always prove continuity against the live server head before
+                // reusing any cached replay so lagging replicas and restored
+                // servers never retain stale roles.
                 let cached = lock(&self.door.history_roles)
                     .get(&(self.server.clone(), self.domain.clone(), eid.clone()))
                     .cloned();
-                let (replay, scanned) = self.fetch_entry_history(eid, cached);
+                let (replay, last_event) = self.fetch_entry_history(eid, cached);
                 let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(eid)));
-                if let (Some(scanned_through), false) = (scanned, replay.is_incomplete()) {
-                    self.cache_history(
-                        eid,
-                        CachedHistory {
-                            replay,
-                            scanned_through,
-                        },
-                    );
+                if let (Some(last_event), false) = (last_event, replay.is_incomplete()) {
+                    self.cache_history(eid, CachedHistory { replay, last_event });
+                } else {
+                    self.evict_history(eid);
                 }
                 histories.insert(eid.clone(), snap);
             }
