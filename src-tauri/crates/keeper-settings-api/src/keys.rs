@@ -731,10 +731,12 @@ pub const KEYS: &[KeySpec] = &[
         family: false,
         scope: Scope::UserGlobal,
         travel: TravelClass::EveryDevice,
-        settable: Settable::Never("the model is chosen from the configured providers in Settings"),
+        settable: Settable::Never(
+            "Notes currently searches by words only; any saved embedding model is retained inactive",
+        ),
         shape: Shape::Json,
         default: "",
-        summary: "The provider and model chosen for meaning search; blank keeps search words-only.",
+        summary: "Retained inactive provider and model entry from earlier meaning search; Notes currently searches by words only.",
         example: "",
     },
     KeySpec {
