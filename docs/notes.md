@@ -416,17 +416,19 @@ from that list. The marks go when the query goes, when you switch notes, or on `
 editor. Folding is keeper's own, so `łódź` finds `Łódź` and `notatke` finds `notatkę`; the
 last word you typed matches as a prefix, so the list narrows as you type.
 
-**Meaning, if you have a model.** Settings → Notes search lets you pick an embedding model
-from a provider you already configured (Ollama today; a model that advertises `embedding`).
-With one chosen, every chunk is embedded through that provider's `/v1/embeddings` — paced in
-the background, never blocking the list — and a query is answered by words and by meaning
-together: a note that says *taxes* can answer `podatki`. Such a row says *matched by meaning*
-and carries no marks, because there is no word to mark. With no model chosen search is words
-only and the bar says so. keeper ships no model and downloads none (D-4, D-21).
+**Words only — meaning search is off.** Notes currently runs lexical (word) search only and
+sends no note text and no search queries to any embedding provider, even if a provider or
+embedding model was previously saved in Settings (saved settings are kept inactive). When
+`.keeper/search.db` is opened, keeper enables `PRAGMA secure_delete = ON` and scrubs any
+previously stored vectors, SQLite free pages (`VACUUM`), and pre-scrub WAL frames
+(`PRAGMA wal_checkpoint(TRUNCATE)`, persisted and retried on subsequent opens and writes if a
+concurrent reader holds a snapshot) while keeping FTS5 word search intact. keeper ships no model
+and downloads none (D-4, D-21).
 
 **What a drive leaves out of the search is left out here too** (D-60,
-[search.md](search.md#what-is-left-out)): a note in such a folder, or with such a tag, is found by its
-words alone or by its title alone, and is given to no model. It stays in the list and in its spaces.
+[search.md](search.md#what-is-left-out)): a note in such a folder, or with such a tag, is found by
+its words alone or by its title alone, and is given to no model. It stays in the list and in its
+spaces.
 
 **Service files.** The eye toggle in the bar hides `index.md`, `agents.md`, `claude.md` and
 `log.md` from the list, and the space definitions in each drive's spaces folder

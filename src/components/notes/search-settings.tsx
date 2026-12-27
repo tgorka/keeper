@@ -11,34 +11,28 @@ import {
 } from "@/components/ui/select";
 import { logFailure } from "@/lib/failure";
 import {
-  type BotModelVm,
   type EmbeddingModelVm,
   notesEmbeddingModelGet,
-  notesEmbeddingModelSet,
   notesServiceFileNamesGet,
   notesServiceFileNamesSet,
-  providerModels,
-  providersList,
 } from "@/lib/ipc/client";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useSettingLocked } from "@/lib/stores/config-layers";
 import { useNotesSearchState } from "@/lib/stores/notes-search-state";
 
 export const NOTES_SEARCH_SETTINGS_TITLE = "Notes search";
-export const EMBEDDING_UNKNOWN = "This model has not reported whether it supports embeddings.";
+export const NOTES_MEANING_OFF_NOTICE =
+  "Notes currently searches by words only and does not send notes or search queries to an embedding model.";
 const NONE = "none";
-type Choice = { provider: string; providerName: string; model: BotModelVm };
 
 export function SearchSettingsSection({ open }: { open: boolean }) {
   const [names, setNames] = useState("");
   const [savedNames, setSavedNames] = useState("");
   const [model, setModel] = useState<EmbeddingModelVm | null>(null);
-  const [choices, setChoices] = useState<Choice[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const serviceFilesLocked = useSettingLocked("notes.service_file_names");
   const [error, setError] = useState<string | null>(null);
-  const [providerErrors, setProviderErrors] = useState<string[]>([]);
   const hydrated = useCapabilitiesStore((state) => state.hydrated);
   const phone = useIsReducedCapabilityPlatform();
   const showEmbedding = hydrated && !phone;
@@ -48,7 +42,6 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
     let live = true;
     setLoaded(false);
     setError(null);
-    setProviderErrors([]);
     void Promise.all([notesServiceFileNamesGet(), notesEmbeddingModelGet()])
       .then(([files, value]) => {
         if (!live) return;
@@ -61,42 +54,10 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
         logFailure("notes.searchSettingsRead")(raw);
         if (live) setError("Notes search settings could not be read.");
       });
-    if (showEmbedding)
-      void providersList()
-        .then(async (providers) => {
-          const rows = await Promise.allSettled(
-            providers.map(async (provider) => {
-              const models = await providerModels(provider.id);
-              return models
-                .filter((each) => each.embedding !== false)
-                .map((each) => ({
-                  provider: provider.id,
-                  providerName: provider.name,
-                  model: each,
-                }));
-            }),
-          );
-          if (live) {
-            setChoices(rows.flatMap((row) => (row.status === "fulfilled" ? row.value : [])));
-            setProviderErrors(
-              rows.flatMap((row, index) =>
-                row.status === "rejected"
-                  ? [
-                      `Embedding models from ${providers[index].name} could not be read. Check the provider in Settings.`,
-                    ]
-                  : [],
-              ),
-            );
-          }
-        })
-        .catch((raw: unknown) => {
-          logFailure("notes.embeddingModels")(raw);
-          if (live) setError("Embedding models could not be read. Check the provider in Settings.");
-        });
     return () => {
       live = false;
     };
-  }, [open, showEmbedding]);
+  }, [open]);
 
   const saveNames = async () => {
     if (!loaded || saving || names === savedNames) return;
@@ -119,9 +80,6 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
     }
   };
   const selected = model ? JSON.stringify([model.provider, model.model]) : NONE;
-  const current = choices.find(
-    (each) => each.provider === model?.provider && each.model.id === model?.model,
-  );
   const refusals = [
     ...new Set(
       Object.values(states)
@@ -161,59 +119,24 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
       {showEmbedding && (
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="notes-embedding-model">Embedding model</Label>
-          <Select
-            value={selected}
-            disabled={!loaded || saving}
-            onValueChange={(value) => {
-              const choice = choices.find(
-                (each) => JSON.stringify([each.provider, each.model.id]) === value,
-              );
-              const next =
-                value === NONE
-                  ? null
-                  : choice
-                    ? { provider: choice.provider, model: choice.model.id }
-                    : undefined;
-              if (next === undefined) return;
-              setSaving(true);
-              setError(null);
-              void notesEmbeddingModelSet(next)
-                .then(() => setModel(next))
-                .catch((raw: unknown) => {
-                  logFailure("notes.embeddingModelSet")(raw);
-                  setError("The embedding model could not be saved.");
-                })
-                .finally(() => setSaving(false));
-            }}
-          >
+          <Select value={selected} disabled>
             <SelectTrigger id="notes-embedding-model">
-              <SelectValue placeholder="Choose an embedding model" />
+              <SelectValue placeholder="None — search by words only" />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={NONE}>None — search by words only</SelectItem>
-              {choices.map((each) => (
-                <SelectItem
-                  key={JSON.stringify([each.provider, each.model.id])}
-                  value={JSON.stringify([each.provider, each.model.id])}
-                >
-                  {each.providerName} · {each.model.id}
-                  {each.model.embedding == null ? " — capability unknown" : ""}
+              {model && (
+                <SelectItem value={selected}>
+                  {model.provider} · {model.model} (inactive)
                 </SelectItem>
-              ))}
+              )}
             </SelectContent>
           </Select>
-          {model && !current && (
+          <p className="text-muted-foreground text-sm">{NOTES_MEANING_OFF_NOTICE}</p>
+          {model && (
             <p role="status" className="text-muted-foreground text-sm">
-              Configured embedding model {model.provider} · {model.model} is unavailable.
+              Saved model {model.provider} · {model.model} is kept in settings but not used.
             </p>
-          )}
-          {providerErrors.map((sentence) => (
-            <p key={sentence} role="status" className="text-destructive text-sm">
-              {sentence}
-            </p>
-          ))}
-          {current?.model.embedding == null && current && (
-            <p className="text-muted-foreground text-sm">{EMBEDDING_UNKNOWN}</p>
           )}
           {refusals.map((sentence) => (
             <p key={sentence} role="status" className="text-destructive text-sm">

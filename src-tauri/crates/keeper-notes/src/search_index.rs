@@ -212,8 +212,22 @@ pub struct NoteDoc<'a> {
     pub body: &'a str,
     pub stat: Option<&'a str>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrubState {
+    /// Existing vectors, free pages, and pre-scrub WAL frames are clean.
+    Clean,
+    /// Vector deletion and/or `VACUUM` failed (e.g. disk full or DB busy) and
+    /// must be retried before advancing `user_version`.
+    NeedsFullScrub,
+    /// `DELETE FROM vectors` and `VACUUM` succeeded, while
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` hit `busy != 0`; retry on subsequent
+    /// opens and writes until `busy == 0`.
+    WalTruncatePending,
+}
+
 pub struct SearchIndex {
     pub(super) conn: Connection,
+    scrub: ScrubState,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingChunk {
@@ -283,11 +297,30 @@ impl SearchIndex {
         vault_id: &str,
         unreadable: Unreadable,
     ) -> Result<Self, SearchIndexError> {
+        Self::open_inner(path, vault_id, unreadable, true)
+    }
+
+    /// Internal opener for [`crate::derivation::Index`], which manages its own
+    /// on-device/reconciled vector projections separately from Notes'
+    /// `.keeper/search.db`. Still enables `PRAGMA secure_delete = ON`.
+    pub(super) fn open_for_derivation(
+        path: &Path,
+        vault_id: &str,
+    ) -> Result<Self, SearchIndexError> {
+        Self::open_inner(path, vault_id, Unreadable::default(), false)
+    }
+
+    fn open_inner(
+        path: &Path,
+        vault_id: &str,
+        unreadable: Unreadable,
+        scrub_existing: bool,
+    ) -> Result<Self, SearchIndexError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         if !path.exists() {
-            return Self::fresh(path, vault_id);
+            return Self::fresh(path, vault_id, scrub_existing);
         }
         if unreadable == Unreadable::Stays {
             if std::fs::metadata(path)?.len() == 0 {
@@ -296,14 +329,20 @@ impl SearchIndex {
             readable(path, BUSY, &mut || false)?;
         }
         match existing(path, vault_id) {
-            Ok(Some(conn)) => Self::initialize(conn, vault_id),
+            Ok(Some(conn)) => {
+                let mut index = Self::initialize(conn, vault_id)?;
+                if scrub_existing {
+                    index.scrub_existing_vectors();
+                }
+                Ok(index)
+            }
             Ok(None) => {
                 tracing::warn!("discarding a notes search index of another schema or vault");
-                Self::make_anew(path, vault_id)
+                Self::make_anew_inner(path, vault_id, scrub_existing)
             }
             Err(error) if unreadable.gives_way(&error) => {
                 tracing::warn!("discarding a notes search index that cannot be read");
-                Self::make_anew(path, vault_id)
+                Self::make_anew_inner(path, vault_id, scrub_existing)
             }
             Err(error) => Err(error.into()),
         }
@@ -311,6 +350,14 @@ impl SearchIndex {
 
     /// The index made anew, whatever is there: for a person who said so.
     pub fn make_anew(path: &Path, vault_id: &str) -> Result<Self, SearchIndexError> {
+        Self::make_anew_inner(path, vault_id, true)
+    }
+
+    fn make_anew_inner(
+        path: &Path,
+        vault_id: &str,
+        mark_scrubbed: bool,
+    ) -> Result<Self, SearchIndexError> {
         // The file goes first: where this breaks off none is there, and SQLite
         // takes in no log whose file is new.
         for suffix in SIDES {
@@ -321,14 +368,22 @@ impl SearchIndex {
                 _ => {}
             }
         }
-        Self::fresh(path, vault_id)
+        Self::fresh(path, vault_id, mark_scrubbed)
     }
 
     /// The index at `path`, where none is.
-    fn fresh(path: &Path, vault_id: &str) -> Result<Self, SearchIndexError> {
+    fn fresh(path: &Path, vault_id: &str, mark_scrubbed: bool) -> Result<Self, SearchIndexError> {
         let made = writer(path)
             .map_err(SearchIndexError::from)
             .and_then(|conn| Self::initialize(conn, vault_id));
+        if mark_scrubbed {
+            if let Ok(index) = &made {
+                // If this fails, the next open runs a harmless one-time scrub.
+                let _ = index
+                    .conn
+                    .pragma_update(None, "user_version", VECTORS_SCRUBBED);
+            }
+        }
         // Nothing came into it: an empty file would be taken for one that was
         // here.
         if made.is_err() && std::fs::metadata(path).is_ok_and(|file| file.len() == 0) {
@@ -337,9 +392,136 @@ impl SearchIndex {
         made
     }
 
+    /// Scrub previously stored vectors, free pages, and pre-scrub WAL frames
+    /// from an existing Notes search index while preserving lexical FTS5 data.
+    ///
+    /// Failures during `VACUUM` (e.g. disk full or busy) log a warning and
+    /// allow opening to proceed, leaving `user_version` unset so a later open
+    /// or write retries. If `VACUUM` succeeds while a concurrent reader blocks
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` (`busy != 0`), `user_version` records
+    /// [`SCRUB_WAL_PENDING`] and both subsequent opens and writes retry
+    /// truncation until `busy == 0`.
+    fn scrub_existing_vectors(&mut self) {
+        let version = self
+            .conn
+            .query_row("PRAGMA user_version", [], whole)
+            .unwrap_or(0);
+        let has_vectors = self
+            .conn
+            .query_row("SELECT EXISTS(SELECT 1 FROM vectors)", [], |r| {
+                r.get::<_, bool>(0)
+            })
+            .unwrap_or(true);
+
+        if !has_vectors && version >= VECTORS_SCRUBBED {
+            self.scrub = ScrubState::Clean;
+            return;
+        }
+        if !has_vectors && version == SCRUB_WAL_PENDING {
+            self.scrub = ScrubState::WalTruncatePending;
+            self.try_finish_wal_truncate();
+            return;
+        }
+        self.run_full_scrub(has_vectors, version);
+    }
+
+    fn run_full_scrub(&mut self, has_vectors: bool, version: i64) {
+        if has_vectors || version != 0 {
+            let cleared = self.conn.transaction().and_then(|tx| {
+                if version != 0 {
+                    tx.pragma_update(None, "user_version", 0)?;
+                }
+                if has_vectors {
+                    tx.execute("DELETE FROM vectors", [])?;
+                }
+                tx.commit()
+            });
+            if let Err(error) = cleared {
+                tracing::warn!(%error, "notes search vector scrub could not clear vectors; will retry");
+                self.scrub = ScrubState::NeedsFullScrub;
+                return;
+            }
+        }
+        let began = Instant::now();
+        if let Err(error) = self.conn.execute_batch("VACUUM") {
+            tracing::warn!(%error, "notes search index VACUUM failed during vector scrub; will retry");
+            self.scrub = ScrubState::NeedsFullScrub;
+            return;
+        }
+        if let Err(error) = self
+            .conn
+            .pragma_update(None, "user_version", SCRUB_WAL_PENDING)
+        {
+            tracing::warn!(%error, "notes search index could not record pending WAL truncate; will retry");
+            self.scrub = ScrubState::NeedsFullScrub;
+            return;
+        }
+        let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(took, "notes search index vectors and free pages scrubbed");
+        self.scrub = ScrubState::WalTruncatePending;
+        self.try_finish_wal_truncate();
+    }
+
+    fn try_finish_wal_truncate(&mut self) {
+        // Non-blocking checkpoint so a concurrent reader never stalls opening
+        // or writes for `BUSY`; any `busy != 0` result stays pending on disk.
+        let _ = self.conn.busy_timeout(Duration::ZERO);
+        let result = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], checkpoint_result);
+        let _ = self.conn.busy_timeout(BUSY);
+
+        match result {
+            Ok((0, log, _)) if log <= 0 => {
+                match self
+                    .conn
+                    .pragma_update(None, "user_version", VECTORS_SCRUBBED)
+                {
+                    Ok(()) => {
+                        let _ = self.conn.busy_timeout(Duration::ZERO);
+                        let _ = self.conn.query_row(
+                            "PRAGMA wal_checkpoint(TRUNCATE)",
+                            [],
+                            checkpoint_result,
+                        );
+                        let _ = self.conn.busy_timeout(BUSY);
+                        self.scrub = ScrubState::Clean;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "notes search index could not finalize scrubbed version; will retry");
+                        self.scrub = ScrubState::WalTruncatePending;
+                    }
+                }
+            }
+            Ok((busy, log, checkpointed)) => {
+                tracing::info!(
+                    busy,
+                    log,
+                    checkpointed,
+                    "notes search index WAL truncate deferred while reader holds snapshot"
+                );
+                self.scrub = ScrubState::WalTruncatePending;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "notes search index WAL truncate failed; will retry");
+                self.scrub = ScrubState::WalTruncatePending;
+            }
+        }
+    }
+
+    fn retry_pending_scrub(&mut self) {
+        match self.scrub {
+            ScrubState::Clean => {}
+            ScrubState::WalTruncatePending => self.try_finish_wal_truncate(),
+            ScrubState::NeedsFullScrub => self.scrub_existing_vectors(),
+        }
+    }
+
     pub(super) fn memory(vault_id: &str) -> Result<Self, SearchIndexError> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;",
+        )?;
         Self::initialize(conn, vault_id)
     }
 
@@ -351,7 +533,10 @@ impl SearchIndex {
             params![SEARCH_SCHEMA, vault_id],
         )?;
         tx.commit()?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            scrub: ScrubState::Clean,
+        })
     }
 
     pub fn open_read_only(path: &Path) -> Result<Self, SearchIndexError> {
@@ -392,7 +577,10 @@ impl SearchIndex {
         // Ranking and snippet reads share one revision even if the reconciler
         // replaces a note between them. Dropping this fresh reader ends the snapshot.
         conn.execute_batch("BEGIN DEFERRED")?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            scrub: ScrubState::Clean,
+        })
     }
 
     pub fn replace_note(&mut self, doc: &NoteDoc<'_>) -> Result<bool, SearchIndexError> {
@@ -409,6 +597,7 @@ impl SearchIndex {
                 "UPDATE notes SET stat=?2 WHERE id=?1 AND stat IS NOT ?2",
                 params![doc.id, doc.stat],
             )?;
+            self.retry_pending_scrub();
             return Ok(false);
         }
         let mut chunks = chunk::chunk_body(doc.body);
@@ -451,6 +640,7 @@ impl SearchIndex {
             }
         }
         tx.commit()?;
+        self.retry_pending_scrub();
         Ok(true)
     }
 
@@ -458,6 +648,7 @@ impl SearchIndex {
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM notes WHERE id=?1", [note_id])?;
         tx.commit()?;
+        self.retry_pending_scrub();
         Ok(())
     }
 
@@ -475,6 +666,7 @@ impl SearchIndex {
             tx.execute("DELETE FROM notes WHERE id=?1", [id])?;
         }
         tx.commit()?;
+        self.retry_pending_scrub();
         Ok(removed.len())
     }
     pub fn note_stats(&self) -> Result<HashMap<String, String>, SearchIndexError> {
@@ -590,6 +782,7 @@ impl SearchIndex {
             rows.collect::<Result<HashSet<_>, _>>()?
         };
         if held.len() == ids.len() && held.iter().all(|id| ids.contains(id.as_str())) {
+            self.retry_pending_scrub();
             return Ok(());
         }
         let tx = self.conn.transaction()?;
@@ -599,6 +792,7 @@ impl SearchIndex {
         }
         tx.execute("DELETE FROM vectors WHERE chunk_rowid IN (SELECT c.rowid FROM chunks c JOIN silent s ON s.note_id=c.note_id)", [])?;
         tx.commit()?;
+        self.retry_pending_scrub();
         Ok(())
     }
 
@@ -650,6 +844,7 @@ impl SearchIndex {
 
     pub fn clear_vectors(&mut self) -> Result<(), SearchIndexError> {
         self.conn.execute("DELETE FROM vectors", [])?;
+        self.retry_pending_scrub();
         Ok(())
     }
 
@@ -828,6 +1023,8 @@ fn writer(path: &Path) -> rusqlite::Result<Connection> {
     conn.busy_timeout(BUSY)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
+    // What is deleted is overwritten on page rather than merely unlinked.
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
 }
@@ -887,6 +1084,41 @@ fn readable(
         }
     }
 }
+
+/// The number a pragma column holds, which some builds of SQLite tell in words.
+/// Every pragma that tells a number is read through this.
+fn whole_at(row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<i64> {
+    match row.get(col)? {
+        rusqlite::types::Value::Integer(number) => Ok(number),
+        rusqlite::types::Value::Text(words) => words.trim().parse().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                col,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        }),
+        other => Err(rusqlite::Error::InvalidColumnType(
+            col,
+            "a number".to_owned(),
+            other.data_type(),
+        )),
+    }
+}
+
+fn whole(row: &rusqlite::Row<'_>) -> rusqlite::Result<i64> {
+    whole_at(row, 0)
+}
+
+fn checkpoint_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64)> {
+    Ok((whole_at(row, 0)?, whole_at(row, 1)?, whole_at(row, 2)?))
+}
+
+/// `user_version` after `DELETE FROM vectors` and `VACUUM` succeeded while
+/// `PRAGMA wal_checkpoint(TRUNCATE)` still had to wait for an active reader.
+const SCRUB_WAL_PENDING: i64 = 1;
+/// `user_version` once existing vectors, free pages, and pre-scrub WAL frames
+/// have all been cleared.
+const VECTORS_SCRUBBED: i64 = 2;
 
 /// How long another process that writes is waited for.
 const BUSY: Duration = Duration::from_secs(5);
@@ -1703,12 +1935,243 @@ mod tests {
         assert_eq!(index.put_vectors("m", &rows).expect("stored"), 2);
         add(&mut index, "out", "another needle");
         assert_eq!(vectors(&mut index).1, 0);
-        // It holds when the index is opened again, and ends with the rule.
+        // Existing vectors are scrubbed on reopen while the silent rule holds,
+        // and ends with the rule.
         drop(index);
         let mut index = scratch.index();
-        assert_eq!(vectors(&mut index).1, 0);
+        assert_eq!(index.stats().expect("stats").vectors, 0);
+        // Only "in" (2 chunks) is eligible; "out" remains silent across reopen.
+        assert_eq!(vectors(&mut index).1, 2);
+        let near = index.cosine_top_k("m", &[1.0, 0.0], 10).expect("nearest");
+        assert!(near.iter().all(|hit| hit.note_id == "in"));
         index.leave_meaning_out(&HashSet::new()).expect("let in");
         assert_eq!(vectors(&mut index).1, 2);
+    }
+
+    /// Count how many times `needle` occurs across the index's `.db`, `-wal`,
+    /// and `-shm` files on disk.
+    fn occurrences_on_disk(scratch: &Scratch, needle: &[u8]) -> (usize, usize, usize) {
+        let count = |suffix: &str| {
+            let Ok(bytes) = std::fs::read(beside(&scratch.path(), suffix)) else {
+                return 0;
+            };
+            bytes.windows(needle.len()).filter(|w| *w == needle).count()
+        };
+        (count(""), count("-wal"), count("-shm"))
+    }
+
+    fn distinctive_vector(seed: usize) -> Vec<f32> {
+        // 1536-dim (6144 bytes > 4096-byte page) so SQLite allocates overflow
+        // pages that become freelist pages on pre-`secure_delete` deletion.
+        (0..1536)
+            .map(|i| (((i * 13 + seed * 37) % 101) as f32) - 50.0)
+            .collect()
+    }
+
+    fn stored_vector_bytes(index: &SearchIndex, note_id: &str) -> Vec<u8> {
+        index
+            .conn
+            .query_row(
+                "SELECT v.vec FROM vectors v JOIN chunks c ON c.rowid=v.chunk_rowid \
+                 WHERE c.note_id=?1 LIMIT 1",
+                [note_id],
+                |r| r.get(0),
+            )
+            .expect("stored vector blob")
+    }
+
+    /// Reopening an existing search index scrubs all stored vectors, free pages
+    /// left behind by pre-`secure_delete` deletions, and `-wal`/`-shm`, while
+    /// keeping FTS5 word search intact and enabling `PRAGMA secure_delete = ON`.
+    #[test]
+    fn reopen_scrubs_existing_vectors_free_pages_and_wal_while_keeping_fts() {
+        let scratch = Scratch::new();
+        let mut index = scratch.index();
+        add(&mut index, "kept-a", "Harbour lighthouse in Gdansk");
+        add(&mut index, "kept-b", "Sourdough starter recipe");
+        add(
+            &mut index,
+            "deleted-c",
+            "Private draft deleted before scrub",
+        );
+
+        let pending = index.chunks_without_vectors("m", 50).expect("pending");
+        let rows: Vec<_> = pending
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.rowid, c.text_hash.clone(), distinctive_vector(i + 1)))
+            .collect();
+        index.put_vectors("m", &rows).expect("vectors");
+
+        let vec_a = stored_vector_bytes(&index, "kept-a");
+        let vec_b = stored_vector_bytes(&index, "kept-b");
+        let vec_c = stored_vector_bytes(&index, "deleted-c");
+        // Scan a 1 KiB interior slice (past SQLite's 4-byte freeblock/freelist
+        // header and spanning inside overflow-page payload) so even partial
+        // fragments on free pages or WAL frames are detected.
+        let frag_a = &vec_a[256..1280];
+        let frag_b = &vec_b[256..1280];
+        let frag_c = &vec_c[256..1280];
+        let overflow_c = &vec_c[4200..5224];
+
+        // Simulate a legacy pre-scrub database: deleted vectors sitting on free
+        // pages (`secure_delete = OFF`) and `user_version = 0`.
+        index
+            .conn
+            .execute_batch(
+                "PRAGMA secure_delete = OFF; PRAGMA user_version = 0; \
+                 DELETE FROM notes WHERE id = 'deleted-c';",
+            )
+            .expect("legacy state");
+        drop(index);
+
+        // Before reopen, live and free-page vector bytes are present on disk.
+        let before_a = occurrences_on_disk(&scratch, frag_a);
+        let before_b = occurrences_on_disk(&scratch, frag_b);
+        let before_c = occurrences_on_disk(&scratch, frag_c);
+        let before_c_ovf = occurrences_on_disk(&scratch, overflow_c);
+        assert!(before_a.0 + before_a.1 > 0, "vec_a present before scrub");
+        assert!(before_b.0 + before_b.1 > 0, "vec_b present before scrub");
+        assert!(
+            before_c.0 + before_c.1 > 0 || before_c_ovf.0 + before_c_ovf.1 > 0,
+            "deleted vec_c present on free page before scrub"
+        );
+
+        let index = scratch.index();
+        let secure_delete = index
+            .conn
+            .query_row("PRAGMA secure_delete", [], whole)
+            .expect("secure_delete");
+        assert_eq!(secure_delete, 1);
+        let user_version = index
+            .conn
+            .query_row("PRAGMA user_version", [], whole)
+            .expect("user_version");
+        assert_eq!(user_version, VECTORS_SCRUBBED);
+        let stats = index.stats().expect("stats");
+        assert_eq!(stats.vectors, 0);
+        assert_eq!(stats.model, None);
+        assert_eq!(stats.notes, 2);
+
+        // Zero vector bytes anywhere on disk (`.db`, `-wal`, `-shm`) while still open.
+        assert_eq!(occurrences_on_disk(&scratch, frag_a), (0, 0, 0));
+        assert_eq!(occurrences_on_disk(&scratch, frag_b), (0, 0, 0));
+        assert_eq!(occurrences_on_disk(&scratch, frag_c), (0, 0, 0));
+        assert_eq!(occurrences_on_disk(&scratch, overflow_c), (0, 0, 0));
+
+        // Lexical FTS5 search still returns surviving notes accurately.
+        let harbour = index.query("lighthouse", 10).expect("fts harbour");
+        assert_eq!(harbour.len(), 1);
+        assert_eq!(harbour[0].note_id, "kept-a");
+        let bread = index.query("sourdough", 10).expect("fts sourdough");
+        assert_eq!(bread.len(), 1);
+        assert_eq!(bread[0].note_id, "kept-b");
+        assert!(index
+            .query("Private draft", 10)
+            .expect("deleted")
+            .is_empty());
+
+        drop(index);
+        assert_eq!(occurrences_on_disk(&scratch, frag_a), (0, 0, 0));
+        assert_eq!(occurrences_on_disk(&scratch, frag_b), (0, 0, 0));
+        assert_eq!(occurrences_on_disk(&scratch, frag_c), (0, 0, 0));
+        assert_eq!(occurrences_on_disk(&scratch, overflow_c), (0, 0, 0));
+    }
+
+    /// Reproduces the busy-reader WAL persistence gap: when a second connection
+    /// holds an active read snapshot during `SearchIndex::open`, opening
+    /// succeeds, records `SCRUB_WAL_PENDING`, and automatically retries
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` on a subsequent write AND on a
+    /// subsequent reopen once the reader closes — leaving zero vector bytes in
+    /// `.db`, `-wal`, and `-shm`.
+    #[test]
+    fn busy_reader_defers_wal_truncate_and_retries_on_write_and_reopen() {
+        for retry_via_write in [true, false] {
+            let scratch = Scratch::new();
+            let mut setup = scratch.index();
+            add(&mut setup, "a", "Harbour anchor words");
+            let pending = setup.chunks_without_vectors("m", 50).expect("pending");
+            let rows: Vec<_> = pending
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.rowid, c.text_hash.clone(), distinctive_vector(i + 11)))
+                .collect();
+            setup.put_vectors("m", &rows).expect("vectors");
+            let vec_bytes = stored_vector_bytes(&setup, "a");
+            let frag = &vec_bytes[256..1280];
+            let overflow = &vec_bytes[4200..5224];
+            setup
+                .conn
+                .pragma_update(None, "user_version", 0)
+                .expect("pre-scrub version");
+
+            // Hold an open read transaction with an active WAL snapshot before
+            // the writer opens and runs the scrub.
+            let reader = SearchIndex::open_read_only(&scratch.path()).expect("reader");
+            assert_eq!(
+                reader.query("anchor", 10).expect("acquire read mark").len(),
+                1
+            );
+            // Drop setup while `reader` holds the snapshot so `-wal` keeps the
+            // distinctive vector frames un-truncated.
+            drop(setup);
+            let before = occurrences_on_disk(&scratch, frag);
+            assert!(before.0 + before.1 > 0, "vector bytes present before scrub");
+
+            // Opening succeeds even though `reader` blocks `wal_checkpoint(TRUNCATE)`.
+            let mut index = scratch.index();
+            assert_eq!(index.stats().expect("stats").vectors, 0);
+            assert_eq!(index.scrub, ScrubState::WalTruncatePending);
+            let version = index
+                .conn
+                .query_row("PRAGMA user_version", [], whole)
+                .expect("pending version");
+            assert_eq!(version, SCRUB_WAL_PENDING);
+            // Because `reader` still holds its snapshot, pre-scrub frames remain
+            // in `-wal` (and/or `.db`) until the reader releases it.
+            let while_held = occurrences_on_disk(&scratch, frag);
+            assert!(
+                while_held.0 + while_held.1 > 0,
+                "pre-scrub bytes still held by active reader snapshot"
+            );
+
+            if retry_via_write {
+                // Close reader, then perform a subsequent write without reopening.
+                drop(reader);
+                add(&mut index, "b", "Beacon lantern words");
+                assert_eq!(index.scrub, ScrubState::Clean);
+                let version = index
+                    .conn
+                    .query_row("PRAGMA user_version", [], whole)
+                    .expect("final version");
+                assert_eq!(version, VECTORS_SCRUBBED);
+                assert_eq!(occurrences_on_disk(&scratch, frag), (0, 0, 0));
+                assert_eq!(occurrences_on_disk(&scratch, overflow), (0, 0, 0));
+                assert_eq!(index.query("anchor", 10).expect("a").len(), 1);
+                assert_eq!(index.query("lantern", 10).expect("b").len(), 1);
+            } else {
+                // Close writer while `reader` is STILL open so close cannot
+                // silently truncate `-wal`, then close `reader` and reopen.
+                drop(index);
+                let still_held = occurrences_on_disk(&scratch, frag);
+                assert!(
+                    still_held.0 + still_held.1 > 0,
+                    "bytes still on disk before reader closes"
+                );
+                drop(reader);
+
+                let reopened = scratch.index();
+                assert_eq!(reopened.scrub, ScrubState::Clean);
+                let version = reopened
+                    .conn
+                    .query_row("PRAGMA user_version", [], whole)
+                    .expect("final version");
+                assert_eq!(version, VECTORS_SCRUBBED);
+                assert_eq!(occurrences_on_disk(&scratch, frag), (0, 0, 0));
+                assert_eq!(occurrences_on_disk(&scratch, overflow), (0, 0, 0));
+                assert_eq!(reopened.query("anchor", 10).expect("a").len(), 1);
+            }
+        }
     }
 
     #[test]
