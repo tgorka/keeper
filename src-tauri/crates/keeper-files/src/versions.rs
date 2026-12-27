@@ -892,7 +892,7 @@ impl Files {
 pub struct Waiting {
     puts: Vec<Pending>,
     #[cfg(feature = "module")]
-    drafts: HashSet<std::ffi::OsString>,
+    drafts: crate::live_draft::DraftIndex,
 }
 
 impl Waiting {

@@ -2863,9 +2863,27 @@ impl LiveSession {
             .push(self.doc_version, Change::Exact(scripts));
     }
 
+    fn is_departed_or_closed(&self) -> bool {
+        self.closed || self.drafts.as_ref().is_some_and(LiveDrafts::left)
+    }
+
+    fn close_departed(&mut self) {
+        if let Some(place) = self.draft_place.take() {
+            place.remove();
+        }
+        self.draft_kept = None;
+        self.closed = true;
+    }
+
     /// The app is being left and may be killed: everything typed goes into the outbox, and what
     /// the server has not taken is kept as a draft, both on the disk when this returns.
     pub fn suspend(&mut self) {
+        if self.is_departed_or_closed() {
+            if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+                self.close_departed();
+            }
+            return;
+        }
         let _ = self.push(Vec::new());
         self.keep_owed(Keep::Now);
     }
@@ -2873,6 +2891,12 @@ impl LiveSession {
     /// The app is in front again. The server may have closed the file meanwhile, and nobody
     /// sees this person's cursor any more.
     pub fn came_back(&mut self) {
+        if self.is_departed_or_closed() {
+            if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+                self.close_departed();
+            }
+            return;
+        }
         self.away = true;
         self.was_connected = false;
         // What was saved meanwhile is not here yet.
@@ -2881,22 +2905,21 @@ impl LiveSession {
     }
 
     /// Follow the same file on `source`: the domain's replica was opened anew over the same
-    /// file on this disk, with its outbox. If the domain was left and rejoined while this session
-    /// stayed open, closes the session and discards any draft instead of moving pre-departure
-    /// in-memory edits onto the rejoined domain.
+    /// file on this disk, with its outbox. If the session is already closed or the domain was
+    /// left and rejoined while this session stayed open, closes the session and discards any
+    /// draft BEFORE touching `self.source`, so pre-departure edits can never reach the new replica.
     pub fn move_to(&mut self, source: Source) {
-        self.source = source;
+        if self.closed {
+            return;
+        }
         if let Some(drafts) = &mut self.drafts {
             drafts.held_again();
             if drafts.left() {
-                if let Some(place) = self.draft_place.take() {
-                    place.remove();
-                }
-                self.draft_kept = None;
-                self.closed = true;
+                self.close_departed();
                 return;
             }
         }
+        self.source = source;
         self.came_back();
         self.open_window();
     }
@@ -2906,6 +2929,13 @@ impl LiveSession {
     /// written of a domain that may just have been left: the draft from before stays, or went
     /// with the domain.
     pub fn end(&mut self) {
+        if self.closed {
+            return;
+        }
+        if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+            self.close_departed();
+            return;
+        }
         self.keep_owed(Keep::Now);
         self.draft_place = None;
         self.closed = true;
@@ -2964,6 +2994,12 @@ impl LiveSession {
     /// Keep a draft of what the server has not taken, and let go of it once it has. `true`: nothing
     /// is owed, or a draft of this very text is on the disk.
     fn keep_owed(&mut self, when: Keep) -> bool {
+        if self.is_departed_or_closed() {
+            if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+                self.close_departed();
+            }
+            return false;
+        }
         let Some(drafts) = self.drafts.clone() else {
             return false;
         };
@@ -3291,7 +3327,11 @@ impl LiveSession {
         let lately = self
             .sent_again_at
             .is_some_and(|at| at.elapsed() < SEND_AGAIN_EVERY);
-        if lately || self.role != LiveRole::Editor || self.closed || self.refused_code.is_some() {
+        if lately
+            || self.role != LiveRole::Editor
+            || self.is_departed_or_closed()
+            || self.refused_code.is_some()
+        {
             return;
         }
         if self.everything_arrived() || self.pending_local_edits {
@@ -3515,19 +3555,11 @@ impl LiveSession {
         holds: &BTreeMap<String, u64>,
         flush: bool,
     ) -> LiveEditAnswer {
-        if !splices.is_empty() && self.role == LiveRole::Editor && self.has_all(holds) {
-            // An edit nobody waited for any longer, behind the one that brought the same acts:
-            // it is in the text, which the call below cannot know of an edit it does not see.
-            if !self.closed {
-                self.note_applied(writer, client_edit_id);
-            }
-            let mut answer =
-                self.edit_holding(writer, None, client_edit_id, &[], &BTreeMap::new(), flush);
-            answer.text = Some(self.doc.text());
-            return answer;
-        }
-        if self.role != LiveRole::Editor || self.closed {
+        if self.role != LiveRole::Editor || self.is_departed_or_closed() {
             // Closed is not forbidden: whoever hears of it may open the file again.
+            if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+                self.close_departed();
+            }
             let code = match (self.role, self.refused_code.as_deref()) {
                 (LiveRole::Reader, _) | (LiveRole::None, None) => "files_live.not_editor",
                 (_, Some(code)) => code,
@@ -3552,6 +3584,15 @@ impl LiveSession {
                 refused_code: Some(code.to_owned()),
                 message: Some(msg),
             };
+        }
+        if !splices.is_empty() && self.has_all(holds) {
+            // An edit nobody waited for any longer, behind the one that brought the same acts:
+            // it is in the text, which the call below cannot know of an edit it does not see.
+            self.note_applied(writer, client_edit_id);
+            let mut answer =
+                self.edit_holding(writer, None, client_edit_id, &[], &BTreeMap::new(), flush);
+            answer.text = Some(self.doc.text());
+            return answer;
         }
 
         let mut rebased_reply_text: Option<String> = None;
@@ -3883,7 +3924,10 @@ impl LiveSession {
 
     /// Flushes coalesced edits if the coalesce window has elapsed.
     pub fn flush_if_due(&mut self) -> bool {
-        if !self.pending_local_edits || self.role != LiveRole::Editor || self.closed {
+        if !self.pending_local_edits
+            || self.role != LiveRole::Editor
+            || self.is_departed_or_closed()
+        {
             return false;
         }
         let due = self.coalesce_window.is_zero()
@@ -3911,7 +3955,7 @@ impl LiveSession {
 
     /// [`Self::flush_now`], the new commit standing in for `earlier` ones.
     fn push(&mut self, earlier: Vec<String>) -> Result<usize, String> {
-        if self.role != LiveRole::Editor || self.closed {
+        if self.role != LiveRole::Editor || self.is_departed_or_closed() {
             return Ok(0);
         }
         let delta = self.doc.encode_delta_since(&self.pushed_sv);
@@ -4048,7 +4092,10 @@ impl LiveSession {
         if self.role != LiveRole::Editor {
             return Err(refusal_sentence("files_live.not_editor").to_owned());
         }
-        if self.closed {
+        if self.is_departed_or_closed() {
+            if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+                self.close_departed();
+            }
             return Err(refusal_sentence("files_live.not_open").to_owned());
         }
         let taken = self.deliver(DEFAULT_SYNC_WAIT);
@@ -4170,6 +4217,9 @@ impl LiveSession {
 
     /// Publishes or clears this client's ephemeral cursor/selection presence on `files_live:{live_key}`.
     pub fn set_presence(&mut self, anchor: Option<u32>, head: Option<u32>) -> bool {
+        if self.is_departed_or_closed() {
+            return false;
+        }
         self.last_presence = Some((anchor, head));
         let names = directory_names(self.source.replica.as_ref());
         let display_name = actor_display_name(&names, &self.source.actor, &self.source.actor);
@@ -4249,6 +4299,35 @@ impl LiveSession {
     /// Polls the SQLite replica for remote CRDT merges, outside-change merges, outbox refusals,
     /// role revocation, `no_eligible_writer`, and presence updates.
     pub fn sync_from_replica(&mut self, current_ms: i64) -> LiveSyncSnapshot {
+        if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+            self.close_departed();
+        }
+        if self.closed {
+            self.draft_place = None;
+            let current_text = self.doc.text();
+            let dirty = self.is_dirty_text(&current_text);
+            return LiveSyncSnapshot {
+                doc_version: self.doc_version,
+                last_applied_edit_id: self.last_applied_edit_id,
+                applied: self.applied.clone(),
+                text_changed: false,
+                text_seq: self.text_seq,
+                text: current_text,
+                base_revision: self.base_revision.clone(),
+                dirty,
+                role: self.role,
+                can_undo: self.doc.can_undo(),
+                can_redo: self.doc.can_redo(),
+                no_eligible_writer: self.no_eligible_writer,
+                link_state: link_state_word(self.source.replica.state().link).to_owned(),
+                outbox_pending: 0,
+                peers: Vec::new(),
+                refused_code: self.refused_code.clone(),
+                message: self.message.clone(),
+                closed: true,
+                role_lost: false,
+            };
+        }
         // Flush any due coalesced edits before reading state.
         let _ = self.flush_if_due();
 
@@ -4504,6 +4583,9 @@ impl LiveSession {
     /// merges the local diff `(last_synced_text -> local_text)` onto the reopened Yjs doc so zero
     /// letters are lost (C6-REQ-14).
     fn recover_reopened_row(&mut self, earlier_refused: Vec<String>) -> Result<bool, String> {
+        if self.is_departed_or_closed() {
+            return Ok(false);
+        }
         let req_id = Ulid::new().to_string();
         self.source
             .replica
@@ -4547,6 +4629,9 @@ impl LiveSession {
 
     /// Send whatever the server's row of this opening does not have.
     fn send_again(&mut self, row: &LiveRow, earlier: Vec<String>) -> Result<bool, String> {
+        if self.is_departed_or_closed() {
+            return Ok(false);
+        }
         let changed = self.doc.apply_remote_update(&row.crdt)?;
         if changed {
             self.text_moved();
@@ -4566,6 +4651,9 @@ impl LiveSession {
         reopened: LiveRow,
         earlier_refused: Vec<String>,
     ) -> Result<bool, String> {
+        if self.is_departed_or_closed() {
+            return Ok(false);
+        }
         let answered = if self.sent.is_empty() {
             None
         } else {
@@ -4701,6 +4789,23 @@ impl LiveSession {
         close_if_alone: bool,
         remaining_live_keys: &[String],
     ) -> LiveLeaveAnswer {
+        if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
+            self.close_departed();
+            let text = self.doc.text();
+            let dirty = self.is_dirty_text(&text);
+            let saved_text = if dirty {
+                self.last_checkpointed_text.clone()
+            } else {
+                text.clone()
+            };
+            return LiveLeaveAnswer {
+                text,
+                saved_text,
+                dirty,
+                closed: false,
+                message: None,
+            };
+        }
         let _ = self.flush_now();
         let scope_key = live_presence_scope_key(&self.live_key);
         let _ = self.source.replica.set_presence(&scope_key, None);

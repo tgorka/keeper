@@ -155,9 +155,57 @@ impl Pending {
     }
 }
 
+/// Whether `file`'s open descriptor still refers to the live directory entry at `path` on Unix.
+#[cfg(unix)]
+pub(crate) fn same_inode(file: &std::fs::File, path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    let Ok(path_meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn same_inode(_file: &std::fs::File, _path: &std::path::Path) -> bool {
+    true
+}
+
+/// Unlink an unused companion `.lock` file only while holding its exclusive non-blocking lock on
+/// the verified live inode and confirming `guard_path` does not exist.
+pub(crate) fn try_remove_unused_lock(lock_path: &std::path::Path, guard_path: &std::path::Path) {
+    let Ok(file) = std::fs::OpenOptions::new().write(true).open(lock_path) else {
+        return;
+    };
+    if file.try_lock().is_ok() && same_inode(&file, lock_path) && !guard_path.exists() {
+        let _ = std::fs::remove_file(lock_path);
+    }
+    drop(file);
+}
+
 /// Exclusive cross-process file lock for serializing queue read-modify-writes and domain
 /// departure/rejoin purges. The lock file itself is never unlinked so its inode stays stable.
 pub(crate) struct QueueLock(#[allow(dead_code)] Option<std::fs::File>);
+
+/// Exclusive cross-process file lock for serializing staging, handoff recovery, and destructive
+/// settlement of one queued `request_id`. Always acquired OUTSIDE [`QueueLock`].
+pub(crate) struct RequestLock {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+}
+
+impl RequestLock {
+    /// Remove the per-request lock file while holding its verified exclusive lock, after the
+    /// request has been removed from `files-queue.json` and its handoff has been released.
+    pub(crate) fn remove(self) {
+        let _ = std::fs::remove_file(&self.path);
+        drop(self.file);
+    }
+}
+
+const MAX_REQUEST_LOCK_RETRIES: usize = 16;
 
 /// Acquire the exclusive cross-process lifecycle lock beside `queue_file`.
 pub(crate) fn lock_queue_file(queue_file: &std::path::Path) -> Result<QueueLock, FilesError> {
@@ -209,6 +257,61 @@ impl Queue {
         lock_queue_file(&self.file)
     }
 
+    /// Cross-process lock file path for one queued `request_id`.
+    pub(crate) fn request_lock_path(&self, request_id: &str) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        self.file
+            .with_added_extension(format!("{:x}.lock", Sha256::digest(request_id.as_bytes())))
+    }
+
+    /// Acquire the exclusive cross-process lock for `request_id`, verifying on Unix that the
+    /// locked descriptor refers to the live directory entry inode. Must be acquired OUTSIDE
+    /// [`QueueLock`].
+    pub(crate) fn lock_request(&self, request_id: &str) -> Result<RequestLock, FilesError> {
+        let fail = |error: std::io::Error| FilesError::storage("request lock", &error);
+        if let Some(dir) = self.file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        let path = self.request_lock_path(request_id);
+        for _ in 0..MAX_REQUEST_LOCK_RETRIES {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(fail)?;
+            match file.lock() {
+                Ok(()) => {
+                    if same_inode(&file, &path) {
+                        return Ok(RequestLock {
+                            path,
+                            file: Some(file),
+                        });
+                    }
+                    drop(file);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                    tracing::warn!(%error, "files: request lock unsupported on this volume");
+                    return Ok(RequestLock { path, file: None });
+                }
+                Err(error) => return Err(fail(error)),
+            }
+        }
+        Err(FilesError::Storage(
+            "request lock: could not stabilize lock file inode".into(),
+        ))
+    }
+
+    /// Re-read the live queue entry for `request_id` (filtered by this queue's domain and
+    /// membership generation). Used under [`RequestLock`] to revalidate state before staging or
+    /// settlement.
+    pub(crate) fn find_current(&self, request_id: &str) -> Result<Option<Pending>, FilesError> {
+        Ok(self
+            .load()?
+            .into_iter()
+            .find(|pending| pending.request_id == request_id))
+    }
+
     /// Kept beside the queue, including offline, and isolated from other requests
     /// for the same bytes or target. A queue field is never a pathname component.
     pub(crate) fn handoff(&self, request_id: &str) -> PathBuf {
@@ -237,41 +340,106 @@ impl Queue {
         }
     }
 
+    fn layout_for_check(&self) -> crate::Layout {
+        let state_dir = self
+            .file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        crate::Layout::under(state_dir)
+    }
+
+    fn entry_owned_by(
+        &self,
+        pending: &Pending,
+        store: &crate::local::LocalStore,
+        is_shared: bool,
+    ) -> bool {
+        match pending.domain.as_deref() {
+            Some(entry_domain) => entry_domain == store.domain(),
+            None => {
+                let Some(state_dir) = self.file.parent() else {
+                    return !is_shared;
+                };
+                crate::local::classify_unstamped(
+                    state_dir,
+                    store,
+                    is_shared,
+                    Some(&pending.request_id),
+                    pending.entry_id(),
+                    Some(pending.place().0),
+                ) == crate::local::LegacyOwnership::Mine
+            }
+        }
+    }
+
     /// Every waiting put of this domain and membership generation, oldest first.
+    /// In shared layouts, unstamped (`domain: None`) entries without positive ownership evidence
+    /// for this domain are skipped untouched.
     pub fn load(&self) -> Result<Vec<Pending>, FilesError> {
         let all = self.load_raw()?;
         let Some(membership) = &self.membership else {
             return Ok(all);
         };
-        let domain = membership.domain();
         let current = membership.departures();
-        let state_dir = self.file.parent();
+        let has_unstamped = all.iter().any(|pending| pending.domain.is_none());
+        let is_shared = has_unstamped
+            && crate::local::is_shared_layout(&self.layout_for_check(), membership.local());
         Ok(all
             .into_iter()
             .filter(|pending| {
-                if pending
-                    .domain
-                    .as_deref()
-                    .is_some_and(|entry_domain| entry_domain != domain)
-                {
-                    return false;
-                }
-                if pending.domain.is_none()
-                    && state_dir.is_some_and(|dir| {
-                        crate::local::other_domain_owns_unstamped(
-                            dir,
-                            membership.local(),
-                            Some(&pending.request_id),
-                            pending.entry_id(),
-                            Some(pending.place().0),
-                        )
-                    })
-                {
-                    return false;
-                }
-                crate::membership_matches(pending.membership, false, current)
+                self.entry_owned_by(pending, membership.local(), is_shared)
+                    && crate::membership_matches(pending.membership, false, current)
             })
             .collect())
+    }
+
+    /// Purge entries owned by `store.domain()` while the caller already holds [`QueueLock`].
+    /// When `stale_before` is `Some(generation)`, removes only entries with
+    /// `membership_is_stale(entry.membership, generation)`; when `None` (during `fence_left`),
+    /// removes all entries positively owned by `store.domain()`. Sibling and ambiguous entries
+    /// stay untouched.
+    pub(crate) fn purge_domain_entries_locked(
+        &self,
+        store: &crate::local::LocalStore,
+        is_shared: bool,
+        stale_before: Option<i64>,
+        drafts_dir: &std::path::Path,
+    ) -> Result<usize, FilesError> {
+        let raw = self.load_raw()?;
+        if raw.is_empty() {
+            return Ok(0);
+        }
+        let mut keep = Vec::with_capacity(raw.len());
+        let mut removed = Vec::new();
+        for entry in raw {
+            let owned = self.entry_owned_by(&entry, store, is_shared);
+            let should_remove = owned
+                && match stale_before {
+                    Some(generation) => crate::membership_is_stale(entry.membership, generation),
+                    None => true,
+                };
+            if should_remove {
+                removed.push(entry);
+            } else {
+                keep.push(entry);
+            }
+        }
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        if keep.is_empty() && !is_shared {
+            match std::fs::remove_file(&self.file) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(FilesError::storage("queue", &error)),
+            }
+        } else {
+            self.write_atomic(keep.iter(), None)?;
+        }
+        let count = removed.len();
+        self.cleanup_stale(&removed, drafts_dir);
+        Ok(count)
     }
 
     /// Remove any entries belonging to an earlier departure generation of this domain (along with
@@ -280,23 +448,17 @@ impl Queue {
         let Some(membership) = &self.membership else {
             return Ok(0);
         };
-        let domain = membership.domain();
+        let raw = self.load_raw()?;
+        if raw.is_empty() {
+            return Ok(0);
+        }
         let current = membership.departures();
-        let state_dir = self.file.parent();
-        let has_stale = self.load_raw()?.iter().any(|pending| {
-            let belongs = match pending.domain.as_deref() {
-                Some(entry_domain) => entry_domain == domain,
-                None => !state_dir.is_some_and(|dir| {
-                    crate::local::other_domain_owns_unstamped(
-                        dir,
-                        membership.local(),
-                        Some(&pending.request_id),
-                        pending.entry_id(),
-                        Some(pending.place().0),
-                    )
-                }),
-            };
-            belongs && crate::membership_is_stale(pending.membership, current)
+        let has_unstamped = raw.iter().any(|pending| pending.domain.is_none());
+        let is_shared = has_unstamped
+            && crate::local::is_shared_layout(&self.layout_for_check(), membership.local());
+        let has_stale = raw.iter().any(|pending| {
+            self.entry_owned_by(pending, membership.local(), is_shared)
+                && crate::membership_is_stale(pending.membership, current)
         });
         if !has_stale {
             return Ok(0);
@@ -313,12 +475,18 @@ impl Queue {
         let Some(membership) = &self.membership else {
             return Ok(0);
         };
-        let (other_domains, newer, stale, mine) = self.partition_for(self.load_raw()?, membership);
+        let raw = self.load_raw()?;
+        if raw.is_empty() {
+            return Ok(0);
+        }
+        let is_shared =
+            crate::local::is_shared_layout(&self.layout_for_check(), membership.local());
+        let (other_domains, newer, stale, mine) = self.partition_for(raw, membership, is_shared);
         if stale.is_empty() {
             return Ok(0);
         }
         let combined: Vec<Pending> = other_domains.into_iter().chain(newer).chain(mine).collect();
-        if combined.is_empty() {
+        if combined.is_empty() && !is_shared {
             match std::fs::remove_file(&self.file) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -352,7 +520,8 @@ impl Queue {
     ///
     /// `edit` receives the current generation's waiting puts for this domain and returns
     /// `(changed, value)`. Stale entries from earlier departure generations are purged; entries
-    /// of other domains or newer generations are preserved untouched.
+    /// of other domains, ambiguous unstamped entries in shared layouts, or newer generations are
+    /// preserved untouched.
     pub(crate) fn mutate<T>(
         &self,
         edit: impl FnOnce(&mut Vec<Pending>) -> Result<(bool, T), FilesError>,
@@ -365,7 +534,12 @@ impl Queue {
         }
         let raw = self.load_raw()?;
         let (other_domains, newer, stale, mut mine) = match &self.membership {
-            Some(membership) => self.partition_for(raw, membership),
+            Some(membership) => {
+                let has_unstamped = raw.iter().any(|pending| pending.domain.is_none());
+                let is_shared = has_unstamped
+                    && crate::local::is_shared_layout(&self.layout_for_check(), membership.local());
+                self.partition_for(raw, membership, is_shared)
+            }
             None => (Vec::new(), Vec::new(), Vec::new(), raw),
         };
         let (changed, out) = edit(&mut mine)?;
@@ -393,30 +567,15 @@ impl Queue {
         &self,
         raw: Vec<Pending>,
         membership: &crate::Membership,
+        is_shared: bool,
     ) -> (Vec<Pending>, Vec<Pending>, Vec<Pending>, Vec<Pending>) {
-        let domain = membership.domain();
         let current = membership.departures();
-        let state_dir = self.file.parent();
         let mut other_domains = Vec::new();
         let mut newer = Vec::new();
         let mut stale = Vec::new();
         let mut mine = Vec::new();
         for entry in raw {
-            let belongs_to_other = entry
-                .domain
-                .as_deref()
-                .is_some_and(|entry_domain| entry_domain != domain)
-                || (entry.domain.is_none()
-                    && state_dir.is_some_and(|dir| {
-                        crate::local::other_domain_owns_unstamped(
-                            dir,
-                            membership.local(),
-                            Some(&entry.request_id),
-                            entry.entry_id(),
-                            Some(entry.place().0),
-                        )
-                    }));
-            if belongs_to_other {
+            if !self.entry_owned_by(&entry, membership.local(), is_shared) {
                 other_domains.push(entry);
             } else if crate::membership_is_stale(entry.membership, current) {
                 stale.push(entry);
@@ -432,7 +591,9 @@ impl Queue {
 
     fn cleanup_stale(&self, stale: &[Pending], drafts_dir: &std::path::Path) {
         for entry in stale {
-            let _ = Self::release_handoff(&self.handoff(&entry.request_id));
+            let handoff = self.handoff(&entry.request_id);
+            let _ = Self::release_handoff(&handoff);
+            try_remove_unused_lock(&self.request_lock_path(&entry.request_id), &handoff);
             if let Some(PendingBody::Source(path)) = &entry.body {
                 if path.starts_with(drafts_dir) {
                     let _ = std::fs::remove_file(path);
@@ -814,5 +975,48 @@ mod tests {
         assert_eq!(live[0].body, placed.body, "Placement record was lost");
         assert!(live[0].refused.is_none());
         assert!(handoff.exists(), "handoff must remain intact");
+    }
+
+    /// Blocker 4 (re-check #3): Per-request `flock` serializes two concurrent holders on the same
+    /// `request_id` and re-acquires the live inode if the previous holder unlinks the lock file
+    /// after settling the request.
+    #[cfg(unix)]
+    #[test]
+    fn request_lock_serializes_holders_and_recovers_after_unlink() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let queue = Queue::new(dir.path().join("files-queue.json"));
+        let req_id = "req-concurrent-1";
+
+        let first = queue.lock_request(req_id).expect("first lock");
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_child = Arc::clone(&entered);
+        let q_child = queue.clone();
+        let handle = std::thread::spawn(move || {
+            let second = q_child.lock_request(req_id).expect("second lock");
+            entered_child.store(true, Ordering::SeqCst);
+            let live_path = q_child.request_lock_path(req_id);
+            assert!(
+                same_inode(second.file.as_ref().expect("fd"), &live_path),
+                "second holder must verify it holds the live pathname inode after unlink"
+            );
+            second.remove();
+        });
+
+        // Give the waiter time to block on `flock`.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "second holder must stay blocked while first holds RequestLock"
+        );
+        // Unlink and release first lock (as `commit()` does when settling a request to `None`).
+        first.remove();
+        handle.join().expect("second thread");
+        assert!(entered.load(Ordering::SeqCst));
+        assert!(
+            !queue.request_lock_path(req_id).exists(),
+            "settled lock file cleaned up"
+        );
     }
 }

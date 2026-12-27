@@ -290,6 +290,16 @@ impl LiveRegistry {
         self.map().len()
     }
 
+    fn remove_if_same(&self, key: &SessionKey, session: &Arc<Mutex<LiveSession>>) {
+        let mut map = self.map();
+        if map
+            .get(key)
+            .is_some_and(|open| Arc::ptr_eq(&open.session, session))
+        {
+            map.remove(key);
+        }
+    }
+
     /// The device holds `held` on `server` from now on. A page whose domain was opened anew goes
     /// on over the new replica; one whose domain is gone, or is another person's by now, ends.
     /// Blocking.
@@ -305,13 +315,13 @@ impl LiveRegistry {
                     open.move_to(source.clone());
                     if open.is_closed() {
                         drop(open);
-                        self.map().remove(&key);
+                        self.remove_if_same(&key, &session);
                     }
                 }
                 _ => {
                     open.end();
                     drop(open);
-                    self.map().remove(&key);
+                    self.remove_if_same(&key, &session);
                 }
             }
         }
@@ -423,7 +433,8 @@ async fn follow(tx: &mpsc::Sender<Reply>, session_arc: &Arc<Mutex<LiveSession>>,
         let snap = match tokio::task::spawn_blocking(move || {
             let mut locked = session_clone.lock().unwrap_or_else(PoisonError::into_inner);
             let snap = locked.sync_from_replica(now_ms());
-            (snap, replica_ended.then(|| locked.source().replica.watch()))
+            let watch = (!snap.closed && replica_ended).then(|| locked.source().replica.watch());
+            (snap, watch)
         })
         .await
         {

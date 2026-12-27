@@ -36,6 +36,14 @@ use crate::local::LocalStore;
 use crate::queue::{Pending, PendingBody, PendingOp};
 use crate::{Files, FilesError, Layout, Membership};
 
+/// Lock-free index of `.json` live drafts under a layout, matching both filenames and parsed
+/// `entry_id` fields (including legacy actor-hashed `<actor_hex>-<n>.json` drafts).
+#[derive(Default)]
+pub(crate) struct DraftIndex {
+    names: HashSet<OsString>,
+    entry_ids: HashSet<String>,
+}
+
 /// One live file's unsent work.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LiveDraft {
@@ -105,11 +113,6 @@ impl LiveDraft {
     /// The text is the one both sides had: whatever was written was taken back.
     pub(crate) fn changes_nothing(&self) -> bool {
         self.ground_is_sure && self.text == self.synced_text
-    }
-
-    /// Whether this draft belongs to `domain` (or is a legacy draft without a domain stamp).
-    pub(crate) fn belongs_to_domain(&self, domain: &str) -> bool {
-        self.domain.as_deref().is_none_or(|d| d == domain)
     }
 
     /// Whether this draft belongs to `current_departures` and may be recovered.
@@ -515,6 +518,34 @@ impl LiveDrafts {
             .collect()
     }
 
+    fn is_shared(&self) -> bool {
+        let state_dir = self
+            .dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        crate::local::is_shared_layout(&Layout::under(state_dir), &self.store)
+    }
+
+    fn draft_owned_by_us(&self, draft: &LiveDraft, domain: &str, is_shared: bool) -> bool {
+        match draft.domain.as_deref() {
+            Some(d) => d == domain,
+            None => {
+                let Some(state_dir) = self.dir.parent() else {
+                    return !is_shared;
+                };
+                crate::local::classify_unstamped(
+                    state_dir,
+                    &self.store,
+                    is_shared,
+                    None,
+                    &draft.entry_id,
+                    None,
+                ) == crate::local::LegacyOwnership::Mine
+            }
+        }
+    }
+
     /// Claim and read every unlocked draft of `actor` for `entry_id` belonging to this domain and
     /// current membership generation, newest first. Active drafts locked by another live session
     /// are skipped untouched; stale drafts of this domain from departed generations are purged.
@@ -528,27 +559,19 @@ impl LiveDrafts {
         };
         let domain = membership.domain();
         let current = membership.departures();
-        let state_dir = self.dir.parent();
+        let mut shared: Option<bool> = None;
         let mut found: Vec<(OwnedDraft, LiveDraft)> = self
             .candidates(entry_id, actor)
             .into_iter()
             .filter_map(|path| {
                 let owned = self.try_claim(&path)?;
                 let draft = read(owned.path())?;
-                if !draft.belongs_to_domain(domain) {
-                    return None;
-                }
-                if draft.domain.is_none()
-                    && state_dir.is_some_and(|dir| {
-                        crate::local::other_domain_owns_unstamped(
-                            dir,
-                            &self.store,
-                            None,
-                            &draft.entry_id,
-                            None,
-                        )
-                    })
-                {
+                let is_shared = if draft.domain.is_none() {
+                    *shared.get_or_insert_with(|| self.is_shared())
+                } else {
+                    false
+                };
+                if !self.draft_owned_by_us(&draft, domain, is_shared) {
                     return None;
                 }
                 if draft.is_stale(current) {
@@ -573,9 +596,15 @@ impl LiveDrafts {
         };
         let domain = membership.domain();
         let current = membership.departures();
+        let mut shared: Option<bool> = None;
         self.candidates(entry_id, actor).into_iter().any(|path| {
             read(&path).is_some_and(|draft| {
-                draft.belongs_to_domain(domain)
+                let is_shared = if draft.domain.is_none() {
+                    *shared.get_or_insert_with(|| self.is_shared())
+                } else {
+                    false
+                };
+                self.draft_owned_by_us(&draft, domain, is_shared)
                     && draft.entry_id == entry_id
                     && draft.actor == actor
                     && draft.belongs_to(current)
@@ -618,25 +647,51 @@ impl LiveDrafts {
             .collect()
     }
 
-    /// The names of the drafts' files under `layout`, for whoever only looks without opening the
-    /// store or taking a lock. [`LiveDrafts::has_entry_in`] finds an entry's drafts in them.
-    pub(crate) fn draft_names_in(layout: &Layout) -> Result<HashSet<OsString>, FilesError> {
-        let failed = |error: std::io::Error| FilesError::storage("live drafts", &error);
-        match std::fs::read_dir(dir_of(layout)) {
-            Ok(found) => found
-                .map(|item| item.map(|item| item.file_name()).map_err(failed))
-                .collect(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
-            Err(error) => Err(failed(error)),
+    /// Lock-free index of the drafts under `layout`, for whoever only looks without opening the
+    /// store or taking a lock. [`LiveDrafts::has_entry_in`] finds an entry's drafts in it across
+    /// session-unique `<entry_hex>-<ulid>.json`, legacy `<entry_hex>.json`, and legacy
+    /// actor-hashed `<actor_hex>-<n>.json` filenames.
+    pub(crate) fn draft_names_in(layout: &Layout) -> Result<DraftIndex, FilesError> {
+        #[derive(Deserialize)]
+        struct EntryIdOnly {
+            entry_id: String,
         }
+        let failed = |error: std::io::Error| FilesError::storage("live drafts", &error);
+        let dir = dir_of(layout);
+        let found = match std::fs::read_dir(&dir) {
+            Ok(found) => found,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(DraftIndex::default());
+            }
+            Err(error) => return Err(failed(error)),
+        };
+        let mut names = HashSet::new();
+        let mut entry_ids = HashSet::new();
+        for item in found {
+            let item = item.map_err(failed)?;
+            let file_name = item.file_name();
+            let path = item.path();
+            if path.extension().is_some_and(|ext| ext == "json") {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Ok(parsed) = serde_json::from_slice::<EntryIdOnly>(&bytes) {
+                        entry_ids.insert(parsed.entry_id);
+                    }
+                }
+            }
+            names.insert(file_name);
+        }
+        Ok(DraftIndex { names, entry_ids })
     }
 
-    /// Whether `names` contains any `.json` draft file belonging to `entry_id` (either a
-    /// session-unique `<entry_hex>-<ulid>.json` or a legacy `<entry_hex>.json`).
-    pub(crate) fn has_entry_in(names: &HashSet<OsString>, entry_id: &str) -> bool {
+    /// Whether `index` contains any `.json` draft file belonging to `entry_id` (session-unique
+    /// `<entry_hex>-<ulid>.json`, legacy `<entry_hex>.json`, or legacy `<actor_hex>-<n>.json`).
+    pub(crate) fn has_entry_in(index: &DraftIndex, entry_id: &str) -> bool {
+        if index.entry_ids.contains(entry_id) {
+            return true;
+        }
         let entry_hex = format!("{:x}", Sha256::digest(entry_id.as_bytes()));
         let prefix = format!("{entry_hex}-");
-        names.iter().any(|name| {
+        index.names.iter().any(|name| {
             let path = Path::new(name);
             path.extension().is_some_and(|ext| ext == "json")
                 && path
@@ -686,25 +741,17 @@ impl LiveDrafts {
         };
         let domain = membership.domain();
         let current = membership.departures();
-        let state_dir = self.dir.parent();
+        let mut shared: Option<bool> = None;
         self.with_ending("json")
             .into_iter()
             .filter_map(|path| {
                 let draft = read(&path)?;
-                if !draft.belongs_to_domain(domain) {
-                    return None;
-                }
-                if draft.domain.is_none()
-                    && state_dir.is_some_and(|dir| {
-                        crate::local::other_domain_owns_unstamped(
-                            dir,
-                            &self.store,
-                            None,
-                            &draft.entry_id,
-                            None,
-                        )
-                    })
-                {
+                let is_shared = if draft.domain.is_none() {
+                    *shared.get_or_insert_with(|| self.is_shared())
+                } else {
+                    false
+                };
+                if !self.draft_owned_by_us(&draft, domain, is_shared) {
                     return None;
                 }
                 if draft.is_stale(current) {
@@ -719,34 +766,26 @@ impl LiveDrafts {
 
     /// Purge drafts and conflict copies belonging to this domain from earlier departure
     /// generations, orphan unlocked `.json.lock` files, plus orphaned `.words` files that belong
-    /// to neither a `.copy` nor any queued put. Preserves other domains' drafts in shared CLI
-    /// layouts. If reading the queue fails, `.words` cleanup is skipped so live `.words` files
-    /// are never accidentally deleted.
+    /// to neither a `.copy` nor any queued put. Preserves other domains' and ambiguous unstamped
+    /// drafts in shared CLI layouts. If reading the queue fails, `.words` cleanup is skipped so
+    /// live `.words` files are never accidentally deleted.
     pub(crate) fn purge_stale(&self, queue: &crate::queue::Queue) {
         let DraftMembership::Known(membership) = self.resolve_membership() else {
             return;
         };
         let domain = membership.domain();
         let current = membership.departures();
-        let state_dir = self.dir.parent();
-        let is_ours_and_stale = |draft: &LiveDraft| {
-            if !draft.belongs_to_domain(domain) || !draft.is_stale(current) {
+        let mut shared: Option<bool> = None;
+        let mut is_ours_and_stale = |draft: &LiveDraft| {
+            if !draft.is_stale(current) {
                 return false;
             }
-            if draft.domain.is_none()
-                && state_dir.is_some_and(|dir| {
-                    crate::local::other_domain_owns_unstamped(
-                        dir,
-                        &self.store,
-                        None,
-                        &draft.entry_id,
-                        None,
-                    )
-                })
-            {
-                return false;
-            }
-            true
+            let is_shared = if draft.domain.is_none() {
+                *shared.get_or_insert_with(|| self.is_shared())
+            } else {
+                false
+            };
+            self.draft_owned_by_us(draft, domain, is_shared)
         };
         for path in self.with_ending("json") {
             if read(&path).is_some_and(|draft| is_ours_and_stale(&draft)) {
@@ -1002,28 +1041,20 @@ impl Files {
         let drafts = LiveDrafts::of(self);
         let domain = self.membership.domain();
         let current = self.membership.departures();
-        let state_dir = drafts.dir.parent();
         let raw_aside = drafts.with_ending(ASIDE);
         if raw_aside.is_empty() {
             return Ok(0);
         }
+        let mut shared: Option<bool> = None;
         let mut aside = Vec::with_capacity(raw_aside.len());
         for mut path in raw_aside {
             if let Some(draft) = read(&path) {
-                if !draft.belongs_to_domain(domain) {
-                    continue;
-                }
-                if draft.domain.is_none()
-                    && state_dir.is_some_and(|dir| {
-                        crate::local::other_domain_owns_unstamped(
-                            dir,
-                            &self.local,
-                            None,
-                            &draft.entry_id,
-                            None,
-                        )
-                    })
-                {
+                let is_shared = if draft.domain.is_none() {
+                    *shared.get_or_insert_with(|| drafts.is_shared())
+                } else {
+                    false
+                };
+                if !drafts.draft_owned_by_us(&draft, domain, is_shared) {
                     continue;
                 }
                 if draft.is_stale(current) {
@@ -1120,7 +1151,8 @@ impl Files {
         let domain = self.membership.domain();
         let current = self.membership.departures();
         let Some(draft) = read(path).filter(|draft| {
-            draft.belongs_to_domain(domain)
+            let is_shared = draft.domain.is_none() && drafts.is_shared();
+            drafts.draft_owned_by_us(draft, domain, is_shared)
                 && draft.actor == self.source.actor
                 && draft.belongs_to(current)
         }) else {
@@ -1387,6 +1419,21 @@ mod tests {
             )
             .expect("seed beta entry");
         drop(beta_replica);
+        // Seed `alpha.sqlite` with `alpha`'s own entries so `alpha` has positive ownership
+        // evidence in this shared layout (Blocker 2 requires positive ownership for unstamped
+        // entries in shared layouts).
+        let alpha_replica =
+            rusqlite::Connection::open(state.join("alpha.sqlite")).expect("alpha db");
+        alpha_replica
+            .execute_batch("CREATE TABLE files_entries (id TEXT PRIMARY KEY);")
+            .expect("alpha schema");
+        alpha_replica
+            .execute(
+                "INSERT INTO files_entries (id) VALUES (?1), (?2)",
+                rusqlite::params!["alpha-entry", "alpha-draft-entry"],
+            )
+            .expect("seed alpha entries");
+        drop(alpha_replica);
 
         // Create shared cache body and shared upload plan.
         std::fs::create_dir_all(&layout.cache_dir).expect("cache dir");
@@ -1800,5 +1847,362 @@ mod tests {
         );
         assert!(store.left().expect("left").is_some());
         assert_eq!(store.purge_pending().expect("purge"), Some(2));
+    }
+
+    /// Blocker 2 (re-check #3): In a shared CLI layout, `fence_left` purges the departing
+    /// domain's unstamped legacy puts while its local ownership evidence still exists, AND even
+    /// if a pre-fix binary left an unstamped put behind with no ownership evidence, sibling `beta`
+    /// never adopts, sends, deletes, or restamps it.
+    #[test]
+    fn fence_left_purges_alpha_unstamped_put_and_beta_never_adopts_ambiguous_put() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica marker");
+        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica marker");
+
+        let alpha_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
+        let beta_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
+        alpha_store.pin("main", "e-alpha-1", 1).expect("alpha pin");
+        beta_store.pin("main", "e-beta-1", 1).expect("beta pin");
+
+        let make_put = |req: &str, entry: &str, parent: &str| Pending {
+            request_id: req.to_owned(),
+            drive: "main".to_owned(),
+            op: PendingOp::Create {
+                entry_id: entry.to_owned(),
+                parent_id: parent.to_owned(),
+                name: format!("{entry}.txt"),
+            },
+            content_id: format!("sha256:{req}"),
+            size: 4,
+            mtime_ms: None,
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: false,
+            domain: None,
+            membership: None,
+        };
+        let alpha_owned = make_put("req-alpha-owned", "e-alpha-1", "root-a");
+        let alpha_orphan = make_put("req-alpha-orphan", "e-orphan-1", "root-orphan");
+        let beta_owned = make_put("req-beta-owned", "e-beta-1", "root-b");
+        crate::queue::Queue::new(layout.queue_file.clone())
+            .save(&[
+                alpha_owned.clone(),
+                alpha_orphan.clone(),
+                beta_owned.clone(),
+            ])
+            .expect("seed legacy unstamped queue");
+
+        // `fence_left` purges `alpha`'s positively owned unstamped entry while leaving `beta`'s
+        // entry and the ambiguous entry (no ownership row) untouched.
+        crate::local::fence_left(&layout, at, "alpha").expect("fence_left alpha");
+        assert!(
+            layout.queue_file.is_file(),
+            "shared queue file must stay for beta"
+        );
+        let raw_after_fence = crate::queue::Queue::new(layout.queue_file.clone())
+            .load_raw()
+            .expect("raw after fence");
+        assert!(
+            !raw_after_fence
+                .iter()
+                .any(|p| p.request_id == alpha_owned.request_id),
+            "fence_left must purge alpha's positively owned unstamped put"
+        );
+        assert!(
+            raw_after_fence
+                .iter()
+                .any(|p| p.request_id == beta_owned.request_id),
+            "fence_left must preserve beta's put"
+        );
+        assert!(
+            raw_after_fence
+                .iter()
+                .any(|p| p.request_id == alpha_orphan.request_id),
+            "fence_left must not delete an ambiguous unstamped entry with no ownership evidence"
+        );
+
+        // Now remove `alpha.sqlite` (as CLI does) and let `beta` load & mutate the queue:
+        // `beta` MUST load ONLY `beta_owned` and MUST NOT adopt, send, delete, or restamp
+        // `alpha_orphan`.
+        std::fs::remove_file(state.join("alpha.sqlite")).expect("remove alpha replica");
+        let beta_q = crate::queue::Queue::new(layout.queue_file.clone())
+            .of(Membership::now(&beta_store).expect("beta membership"));
+        let beta_loaded = beta_q.load().expect("beta load");
+        assert_eq!(beta_loaded.len(), 1);
+        assert_eq!(beta_loaded[0].request_id, beta_owned.request_id);
+
+        let beta_new = make_put("req-beta-new", "e-beta-2", "root-b");
+        beta_q
+            .mutate(|mine| {
+                mine.push(beta_new.clone());
+                Ok((true, ()))
+            })
+            .expect("beta mutate");
+        let raw_after_beta = crate::queue::Queue::new(layout.queue_file.clone())
+            .load_raw()
+            .expect("raw after beta");
+        let orphan = raw_after_beta
+            .iter()
+            .find(|p| p.request_id == alpha_orphan.request_id)
+            .expect("ambiguous entry must stay untouched on disk");
+        assert_eq!(
+            orphan.domain, None,
+            "beta must never restamp an ambiguous unstamped entry"
+        );
+    }
+
+    /// Blocker 2 (re-check #3, direction b): In a shared layout, `alpha`'s legacy rejoin MUST NOT
+    /// delete (or recover) a sibling's unstamped draft that has no discoverable ownership row.
+    #[test]
+    fn shared_layout_legacy_rejoin_preserves_sibling_unstamped_draft_with_no_ownership_row() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica marker");
+
+        // Seed legacy `left` marker for `alpha` (`departures == 0`, no `purge_pending`), and a
+        // row for `beta` so `files.sqlite` is shared.
+        let alpha_store = LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store");
+        drop(alpha_store);
+        let beta_store = LocalStore::open(&layout.local_db, at, "beta").expect("beta store");
+        beta_store.pin("main", "e-beta-other", 1).expect("beta pin");
+        drop(beta_store);
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("raw sqlite");
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![format!("left:{at}:alpha"), "alpha"],
+        )
+        .expect("legacy left marker");
+        drop(conn);
+
+        // Write a sibling's unstamped draft with NO ownership row in `files.sqlite` or `beta.sqlite`,
+        // plus a stamped departed `alpha` draft.
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+        let sibling_draft_path =
+            drafts_dir.join(format!("{:x}.json", Sha256::digest(b"e-sibling-no-row")));
+        let mut sibling_draft = draft("e-sibling-no-row");
+        sibling_draft.domain = None;
+        sibling_draft.membership = None;
+        std::fs::write(
+            &sibling_draft_path,
+            serde_json::to_vec(&sibling_draft).expect("json"),
+        )
+        .expect("write sibling draft");
+
+        let alpha_draft_path =
+            drafts_dir.join(format!("{:x}.json", Sha256::digest(b"e-alpha-stamped")));
+        let mut alpha_draft = draft("e-alpha-stamped");
+        alpha_draft.domain = Some("alpha".to_owned());
+        alpha_draft.membership = Some(0);
+        std::fs::write(
+            &alpha_draft_path,
+            serde_json::to_vec(&alpha_draft).expect("json"),
+        )
+        .expect("write alpha draft");
+
+        // `alpha` rejoins from legacy `left`: `departures` bumps to 1, `alpha`'s own stamped draft
+        // is purged, and the sibling's ambiguous unstamped draft stays untouched on disk and is
+        // never recovered by `alpha`.
+        crate::local::clear_left(&layout, at, "alpha").expect("alpha legacy rejoin");
+        assert!(
+            !alpha_draft_path.exists(),
+            "alpha's own departed draft must be purged"
+        );
+        assert!(
+            sibling_draft_path.exists(),
+            "alpha's legacy rejoin must NOT delete a sibling's unstamped draft with no ownership row"
+        );
+        let alpha_drafts = drafts_of(&layout);
+        assert!(
+            alpha_drafts.all().is_empty(),
+            "alpha must not adopt an ambiguous unstamped draft"
+        );
+        assert!(
+            sibling_draft_path.exists(),
+            "reading drafts must keep ambiguous sibling draft untouched"
+        );
+    }
+
+    /// Blocker 3 (re-check #3): When `alpha`'s `leave()` fails mid-cleanup leaving
+    /// `purge_pending = Some(1)`, and `beta` subsequently opens the layout and queues stamped
+    /// work + drafts, `alpha`'s rejoin MUST revalidate layout sharing under `files-queue.json.lock`
+    /// and purge ONLY `alpha`'s departed work while keeping `beta`'s stamped queue, drafts, cache,
+    /// and plans intact.
+    #[cfg(unix)]
+    #[test]
+    fn failed_leave_purge_pending_revalidates_shared_layout_and_preserves_sibling_work() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+
+        // `alpha` writes stamped gen-0 queue + draft + plan, then `leave()` fails on `plans_dir`,
+        // leaving `purge_pending = Some(1)` committed in `files.sqlite`.
+        let alpha_store0 =
+            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store 0"));
+        let alpha_m0 = Membership::now(&alpha_store0).expect("alpha m0");
+        let alpha_q0 = crate::queue::Queue::new(layout.queue_file.clone()).of(alpha_m0.clone());
+        let alpha_entry = Pending {
+            request_id: "req-alpha-gen0".to_owned(),
+            drive: "main".to_owned(),
+            op: PendingOp::Create {
+                entry_id: "e-alpha-gen0".to_owned(),
+                parent_id: "root-a".to_owned(),
+                name: "old.txt".to_owned(),
+            },
+            content_id: "sha256:alpha0".to_owned(),
+            size: 3,
+            mtime_ms: None,
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: false,
+            domain: None,
+            membership: None,
+        };
+        alpha_q0
+            .save(std::slice::from_ref(&alpha_entry))
+            .expect("alpha save gen 0");
+        let alpha_drafts0 = LiveDrafts::new(&layout, &alpha_store0, alpha_m0);
+        let alpha_place = alpha_drafts0
+            .claim_new_place("e-alpha-gen0")
+            .expect("claim");
+        let alpha_draft_path = alpha_place.path().to_path_buf();
+        alpha_drafts0
+            .save(&alpha_place, &draft("e-alpha-gen0"))
+            .expect("save alpha draft");
+        drop(alpha_place);
+
+        std::fs::create_dir_all(&layout.plans_dir).expect("plans dir");
+        let plan_file = layout.plans_dir.join("shared.plan");
+        std::fs::write(&plan_file, b"plan").expect("write plan");
+        std::fs::set_permissions(&layout.plans_dir, std::fs::Permissions::from_mode(0o500))
+            .expect("chmod 500");
+        let failed = crate::local::leave(&layout, at, "alpha");
+        std::fs::set_permissions(&layout.plans_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700");
+        assert!(
+            failed.is_err(),
+            "leave must fail when plans_dir is unwritable"
+        );
+        assert_eq!(alpha_store0.purge_pending().expect("pending"), Some(1));
+
+        // Now sibling `beta` opens the layout and writes stamped work + a stamped draft.
+        let beta_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
+        let beta_m = Membership::now(&beta_store).expect("beta m");
+        let beta_q = crate::queue::Queue::new(layout.queue_file.clone()).of(beta_m.clone());
+        let beta_entry = Pending {
+            request_id: "req-beta-live".to_owned(),
+            drive: "main".to_owned(),
+            op: PendingOp::Create {
+                entry_id: "e-beta-live".to_owned(),
+                parent_id: "root-b".to_owned(),
+                name: "keep.txt".to_owned(),
+            },
+            content_id: "sha256:beta0".to_owned(),
+            size: 4,
+            mtime_ms: None,
+            body: None,
+            conflict_of: None,
+            recreates: false,
+            refused: None,
+            written: false,
+            landed: false,
+            domain: None,
+            membership: None,
+        };
+        beta_q
+            .save(std::slice::from_ref(&beta_entry))
+            .expect("beta save");
+        let beta_drafts = LiveDrafts::new(&layout, &beta_store, beta_m);
+        let beta_place = beta_drafts
+            .claim_new_place("e-beta-live")
+            .expect("beta claim");
+        let beta_draft_path = beta_place.path().to_path_buf();
+        beta_drafts
+            .save(&beta_place, &draft("e-beta-live"))
+            .expect("save beta draft");
+        drop(beta_place);
+
+        // `alpha` rejoins (`finish_rejoin` runs with `purge_pending == Some(1)`): MUST NOT run
+        // whole-directory `purge_layout` because `beta` now shares the layout!
+        crate::local::clear_left(&layout, at, "alpha").expect("alpha rejoin");
+        assert_eq!(alpha_store0.purge_pending().expect("cleared"), None);
+        assert_eq!(alpha_store0.left().expect("left cleared"), None);
+        assert!(
+            !alpha_draft_path.exists(),
+            "alpha's departed draft must be purged"
+        );
+        assert!(
+            beta_draft_path.exists(),
+            "beta's stamped draft must survive alpha's pending purge"
+        );
+        assert!(
+            plan_file.exists(),
+            "shared plans dir must survive when layout became shared"
+        );
+        let beta_loaded = beta_q.load().expect("beta queue after alpha rejoin");
+        assert_eq!(
+            beta_loaded.len(),
+            1,
+            "beta's stamped queue entry must survive alpha's pending purge"
+        );
+        assert_eq!(beta_loaded[0].request_id, beta_entry.request_id);
+        let alpha_m1 = Membership::now(&alpha_store0).expect("alpha m1");
+        let alpha_q1 = crate::queue::Queue::new(layout.queue_file.clone()).of(alpha_m1);
+        assert!(
+            alpha_q1.load().expect("alpha queue").is_empty(),
+            "alpha's departed queue entry must be purged"
+        );
+    }
+
+    /// Soon #2: `Waiting` (`LiveDrafts::draft_names_in` / `has_entry_in`) recognizes legacy
+    /// actor-hashed `<actor_hex>-<n>.json` draft filenames as well as entry-hashed ones.
+    #[test]
+    fn draft_names_in_recognizes_legacy_actor_hash_draft_filenames() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+
+        let entry_id = "01ACTORHASHLEGACY000000000";
+        let actor = "person-a";
+        let actor_hex = format!(
+            "{:x}",
+            Sha256::digest(format!("{entry_id}\0{actor}").as_bytes())
+        );
+        let legacy_path = drafts_dir.join(format!("{actor_hex}-0.json"));
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_vec(&draft(entry_id)).expect("json"),
+        )
+        .expect("write legacy actor-hash draft");
+
+        let index = LiveDrafts::draft_names_in(&layout).expect("index");
+        assert!(
+            LiveDrafts::has_entry_in(&index, entry_id),
+            "Waiting must recognize legacy <actor_hex>-<n>.json draft"
+        );
+        assert!(!LiveDrafts::has_entry_in(
+            &index,
+            "01OTHERENTRY00000000000000"
+        ));
     }
 }

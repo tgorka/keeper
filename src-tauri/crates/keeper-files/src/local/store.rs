@@ -410,57 +410,151 @@ impl LocalStore {
         Ok(removed > 0)
     }
 
-    /// Whether another domain in this shared `LocalStore` owns `request_id`, `entry_id`, or
-    /// `parent_id`.
-    pub(crate) fn other_domain_owns(
-        &self,
-        request_id: Option<&str>,
-        entry_id: &str,
-        parent_id: Option<&str>,
-    ) -> bool {
+    /// Whether any table or domain-scoped `meta` key in this SQLite file belongs to another
+    /// `(server, domain)`. Never swallows SQLite errors so callers treat unreadable stores
+    /// conservatively as potentially shared.
+    pub(crate) fn has_other_domain(&self) -> Result<bool, FilesError> {
         let conn = self.conn();
-        if let Some(req) = request_id {
-            if conn
+        for table in [
+            "drives",
+            "materialized",
+            "pins",
+            "pin_rules",
+            "pending",
+            "seen",
+            "brought",
+            "mark_cleanups",
+        ] {
+            let exists: bool = conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pending \
-                     WHERE (server != ?1 OR domain != ?2) AND request_id = ?3)",
-                    params![&self.server, &self.domain, req],
-                    |row| row.get::<_, bool>(0),
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} WHERE server != ?1 OR domain != ?2)"
+                    ),
+                    params![&self.server, &self.domain],
+                    |row| row.get(0),
                 )
-                .unwrap_or(false)
-            {
-                return true;
+                .map_err(db_err)?;
+            if exists {
+                return Ok(true);
             }
         }
-        for id in std::iter::once(entry_id).chain(parent_id) {
-            for table in ["materialized", "pins", "seen"] {
-                if conn
-                    .query_row(
-                        &format!(
-                            "SELECT EXISTS(SELECT 1 FROM {table} \
-                             WHERE (server != ?1 OR domain != ?2) AND entry_id = ?3)"
-                        ),
-                        params![&self.server, &self.domain, id],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .unwrap_or(false)
+        let mut stmt = conn.prepare("SELECT key FROM meta").map_err(db_err)?;
+        let keys = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(db_err)?;
+        let exact_tags = ["left", "departures", "purge_pending"];
+        let prefix_tags = [
+            "volume",
+            "pin_floor",
+            "split_move",
+            "blind",
+            "asides",
+            "zones",
+            "named",
+            "dirat",
+            "dirid",
+            "folder_gen",
+            "folder_marker",
+        ];
+        for key in keys {
+            let key = key.map_err(db_err)?;
+            for tag in exact_tags {
+                let tag_prefix = format!("{tag}:");
+                if key.starts_with(&tag_prefix)
+                    && key != format!("{tag}:{}:{}", self.server, self.domain)
                 {
-                    return true;
+                    return Ok(true);
                 }
             }
-            if conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pending \
-                     WHERE (server != ?1 OR domain != ?2) AND (entry_id = ?3 OR parent_id = ?3))",
-                    params![&self.server, &self.domain, id],
-                    |row| row.get::<_, bool>(0),
-                )
-                .unwrap_or(false)
-            {
-                return true;
+            for tag in prefix_tags {
+                let tag_prefix = format!("{tag}:");
+                if key.starts_with(&tag_prefix)
+                    && !key.starts_with(&format!("{tag}:{}:{}:", self.server, self.domain))
+                {
+                    return Ok(true);
+                }
             }
         }
-        false
+        Ok(false)
+    }
+
+    /// Whether this `(server, domain)` has a `pending` row for `request_id`.
+    pub(crate) fn own_domain_owns_request(&self, request_id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending \
+             WHERE server = ?1 AND domain = ?2 AND request_id = ?3)",
+            params![&self.server, &self.domain, request_id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Whether another `(server, domain)` in this store has a `pending` row for `request_id`.
+    pub(crate) fn other_domain_owns_request(&self, request_id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending \
+             WHERE (server != ?1 OR domain != ?2) AND request_id = ?3)",
+            params![&self.server, &self.domain, request_id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Whether this `(server, domain)` positively owns `id` in any domain-scoped local table.
+    pub(crate) fn own_domain_owns_id(&self, id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        for table in ["materialized", "pins", "seen"] {
+            let exists: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} \
+                         WHERE server = ?1 AND domain = ?2 AND entry_id = ?3)"
+                    ),
+                    params![&self.server, &self.domain, id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if exists {
+                return Ok(true);
+            }
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending \
+             WHERE server = ?1 AND domain = ?2 AND (entry_id = ?3 OR parent_id = ?3))",
+            params![&self.server, &self.domain, id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
+    }
+
+    /// Whether another `(server, domain)` in this store positively owns `id` in any domain-scoped
+    /// local table.
+    pub(crate) fn other_domain_owns_id(&self, id: &str) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        for table in ["materialized", "pins", "seen"] {
+            let exists: bool = conn
+                .query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} \
+                         WHERE (server != ?1 OR domain != ?2) AND entry_id = ?3)"
+                    ),
+                    params![&self.server, &self.domain, id],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if exists {
+                return Ok(true);
+            }
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending \
+             WHERE (server != ?1 OR domain != ?2) AND (entry_id = ?3 OR parent_id = ?3))",
+            params![&self.server, &self.domain, id],
+            |row| row.get(0),
+        )
+        .map_err(db_err)
     }
 
     /// Upgrade a legacy pre-generation `left` marker (`left` set, no `purge_pending`, and

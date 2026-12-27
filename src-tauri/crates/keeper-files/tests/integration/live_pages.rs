@@ -5360,9 +5360,13 @@ fn an_interrupted_departure_never_replays_old_queue_or_drafts() {
         serde_json::to_vec(&raw_q).expect("encode"),
     )
     .expect("rewrite queue");
-    // 4. Simulate interrupted departure: `fence_left` advances `departures` and marks `left`
-    //    without deleting files (same disk state as crash or failed `remove_dir_all`).
-    keeper_files::local::fence_left(&layout, SERVER, "alpha").expect("fence_left");
+    // 4. Simulate interrupted departure: commit `mark_left` in SQLite (advancing `departures`
+    //    and setting `left`) and crash BEFORE any filesystem cleanup runs, leaving old queue and
+    //    drafts on disk.
+    keeper_files::local::LocalStore::open(&layout.local_db, SERVER, "alpha")
+        .expect("store")
+        .mark_left()
+        .expect("mark_left");
     assert!(layout.queue_file.exists());
     assert!(!drive.drafts("json").is_empty());
     // 5. Rejoin directly via `Files::new` (generation 1): all stale queue & drafts are purged.
@@ -5610,12 +5614,27 @@ fn a_refused_parent_revival_keeps_the_copys_request_id_and_handoff() {
     drop(offline);
     let copy = drive.files.pending().expect("pending").remove(0);
     assert!(copy.conflict_of.is_some());
-    // Plant a staged handoff under the copy's request_id to prove it is not removed.
+    // Plant an in-progress handoff under the copy's request_id to prove a parent-revival refusal
+    // neither rotates the request_id nor removes its handoff.
     let handoff = layout.queue_file.with_added_extension(format!(
         "{:x}.handoff",
         sha2::Sha256::digest(copy.request_id.as_bytes())
     ));
-    std::fs::write(&handoff, b"staged-handoff").expect("plant handoff");
+    let incomplete_handoff = json!({
+        "phase": "uploading",
+        "contentId": copy.content_id,
+        "size": copy.size,
+        "partBytes": 65536,
+        "planId": "01INCOMPLETEPLAN0000000000",
+        "parts": ["part1"],
+        "fileLen": copy.size,
+        "fileModifiedMs": 0
+    });
+    std::fs::write(
+        &handoff,
+        serde_json::to_vec(&incomplete_handoff).expect("json"),
+    )
+    .expect("plant handoff");
     let reports = drive.files.flush().expect("flush");
     assert!(
         matches!(reports[0].outcome, PutOutcome::Refused { .. }),
@@ -6109,4 +6128,409 @@ fn stale_source_snapshot_cannot_discard_staged_placement_before_confirmation() {
         .entries()
         .iter()
         .any(|e| e.name == "staged-big.bin"));
+}
+
+/// Blocker 1 (re-check #3): When an existing follow / `Arc<Mutex<LiveSession>>` calls
+/// `sync_from_replica` after `move_to` on a departed+rejoined domain where the old opening was
+/// closed remotely, the closed session MUST NOT install the new replica or call `move_onto` /
+/// write departed edits into the rejoined domain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closed_session_after_move_to_never_writes_departed_edits_to_rejoined_replica() {
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let source0 = tablet.source(&server);
+    let files0 = tablet.over(source0.clone());
+    let session = open(&files0);
+
+    server.set_offline(&tablet.token, true);
+    tokio::task::block_in_place(|| {
+        until("replica is offline", || {
+            tick(&session);
+            source0.replica.state().link != LinkState::Connected
+        });
+    });
+    append(&session, "DEPARTED_PROBE");
+    session.lock().expect("session").suspend();
+
+    // Server closes the old opening while this device is offline, then opens a fresh one later.
+    reap(&server);
+
+    // Leave and rejoin `alpha` (`departures` becomes 1), wiping the old replica file.
+    tokio::task::block_in_place(|| {
+        source0.replica.close();
+        source0.replica.join();
+        files0.leave().expect("leave");
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
+        }
+        keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("rejoin");
+    });
+    server.set_offline(&tablet.token, false);
+
+    // Reopen a connected replica on the rejoined domain AND open the file remotely so a new
+    // opening row exists in the rejoined replica (`opened_at_ms` differs from the old opening!).
+    let peer = Tablet::new(&server, "person-b", "peer-1");
+    let peer_files = peer.start(&server);
+    let _peer_page = open(&peer_files);
+
+    let source1 = tablet.source(&server);
+    // An existing caller holding the old `Arc<Mutex<LiveSession>>` sees `move_to(&source1)` close
+    // the departed session BEFORE installing `source1`, then calls `sync_from_replica` again (as
+    // an existing `follow` stream does): zero mutations may reach `source1` or the server!
+    {
+        let mut locked = session.lock().expect("session");
+        locked.move_to(source1.clone());
+        assert!(locked.is_closed(), "move_to must close a departed session");
+        assert!(
+            !Arc::ptr_eq(&locked.source().replica, &source1.replica),
+            "move_to must not install the rejoined replica onto a departed session"
+        );
+        let snap = locked.sync_from_replica(now_ms());
+        assert!(snap.closed, "sync_from_replica must stay strictly terminal");
+        assert!(!snap.text_changed);
+        // Repeat once more to ensure no retry path wakes up.
+        let snap2 = locked.sync_from_replica(now_ms());
+        assert!(snap2.closed);
+    }
+
+    tokio::task::block_in_place(|| {
+        source1.replica.sync_now();
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    assert!(
+        server
+            .live_text(PAGE)
+            .is_some_and(|t| !t.contains("DEPARTED_PROBE")),
+        "departed edits reached the server's new opening: {:?}",
+        server.live_text(PAGE)
+    );
+    assert!(
+        !server.file_text(PAGE).contains("DEPARTED_PROBE"),
+        "departed edits reached the file"
+    );
+    assert_eq!(
+        source1.replica.state().outbox,
+        0,
+        "rejoined replica must receive zero outbox mutations from the closed session"
+    );
+}
+
+/// Blocker 4 (re-check #3): Two concurrent flushers (independent in-process `LayoutLocks` via a
+/// symlinked state path, serialized across processes by the per-request `flock`): Flusher A
+/// completes staging a 150 KB multipart upload into the handoff file while `files-queue.json`
+/// still says `Source`; Flusher B (stale `Source` + deleted local source) runs concurrently and
+/// MUST NOT drop the queue entry (`SourceGone`) or delete A's completed handoff — the 150 KB
+/// upload recovers cleanly and lands on the server.
+#[cfg(unix)]
+#[test]
+fn concurrent_flusher_cannot_drop_or_delete_completed_150kb_handoff_before_placement_publish() {
+    use keeper_ports::transfer::{
+        DownloadReference, Downloaded, PlacementPlan, Progress, ScopedFileTransfer, SignedUrl,
+        StagedPut, UploadTarget, Uploaded,
+    };
+    use std::sync::Barrier;
+
+    struct PauseAfterStage {
+        inner: Arc<dyn ScopedFileTransfer>,
+        after_stage_barrier: Arc<Barrier>,
+        fail_after_stage: AtomicBool,
+    }
+
+    impl ScopedFileTransfer for PauseAfterStage {
+        fn stage_put(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            handoff: Option<&std::path::Path>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<StagedPut, ReplicaError> {
+            let staged = self
+                .inner
+                .stage_put(file, media_type, target, handoff, progress)?;
+            // Wait until Flusher B has deleted the local source and is about to race `flush()`,
+            // while Flusher A still holds `RequestLock` and `files-queue.json` still says `Source`!
+            self.after_stage_barrier.wait();
+            std::thread::sleep(Duration::from_millis(60));
+            if self.fail_after_stage.swap(false, Ordering::SeqCst) {
+                // Simulate Flusher A stopping right after writing the completed handoff and BEFORE
+                // settling `files-queue.json` to `Placement`/`None`.
+                return Err(ReplicaError::NotSyncing);
+            }
+            Ok(staged)
+        }
+
+        fn recover_put(
+            &self,
+            handoff: &std::path::Path,
+            content_id: &str,
+            size: u64,
+        ) -> Result<Option<StagedPut>, ReplicaError> {
+            self.inner.recover_put(handoff, content_id, size)
+        }
+
+        fn confirm_put(
+            &self,
+            plan: &mut PlacementPlan,
+            content_id: &str,
+            size: u64,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner
+                .confirm_put(plan, content_id, size, media_type, target)
+        }
+
+        fn upload_proposal(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Uploaded, ReplicaError> {
+            self.inner
+                .upload_proposal(file, media_type, target, progress)
+        }
+
+        fn download_file(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_file(content_id, reference, size, dest, progress)
+        }
+
+        fn download_into(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            file: &mut std::fs::File,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_into(content_id, reference, size, file, progress)
+        }
+
+        fn grant_download(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<SignedUrl, ReplicaError> {
+            self.inner.grant_download(content_id, reference)
+        }
+
+        fn download_granted(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            granted: SignedUrl,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_granted(content_id, reference, granted, size, dest, progress)
+        }
+
+        fn prove_held(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner.prove_held(content_id, reference)
+        }
+    }
+
+    let drive = Drive::new();
+    let layout_a = Layout::under(drive.state.path());
+    // Symlinked path to the same directory gives Flusher B an independent in-process `LayoutLocks`
+    // while sharing the exact same kernel files and `flock` inodes (simulating a second process).
+    let alias_root = TempDir::new().expect("alias root");
+    let alias_state = alias_root.path().join("state-b");
+    std::os::unix::fs::symlink(drive.state.path(), &alias_state).expect("symlink state");
+    let layout_b = Layout::under(&alias_state);
+
+    let big = drive.state.path().join("race-150k.bin");
+    let bytes: Vec<u8> = (0..150_000).map(|i| ((i * 7 + 13) % 251) as u8).collect();
+    std::fs::write(&big, &bytes).expect("write 150k");
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout_a).expect("offline");
+    offline
+        .put(
+            &big,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "race-150k.bin".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue 150k");
+    drop(offline);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let flusher_a = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(Arc::new(PauseAfterStage {
+            inner: transfer(&drive.world, drive.state.path()),
+            after_stage_barrier: Arc::clone(&barrier),
+            fail_after_stage: AtomicBool::new(true),
+        })),
+        &layout_a,
+    )
+    .expect("flusher A");
+    let flusher_b = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(transfer(&drive.world, &alias_state)),
+        &layout_b,
+    )
+    .expect("flusher B");
+
+    let (reports_a, reports_b) = std::thread::scope(|scope| {
+        let ha = scope.spawn(|| flusher_a.flush().expect("flusher A"));
+        // Wait until Flusher A has completed `stage_put` (handoff written on disk, queue still
+        // says `Source`, Flusher A still holds `RequestLock`).
+        barrier.wait();
+        // Now delete the local source file and start Flusher B concurrently!
+        std::fs::remove_file(&big).expect("delete source");
+        let hb = scope.spawn(|| flusher_b.flush().expect("flusher B"));
+        (ha.join().expect("join A"), hb.join().expect("join B"))
+    });
+
+    assert_eq!(reports_a.len(), 1);
+    assert_eq!(reports_a[0].outcome, PutOutcome::Queued);
+    assert_eq!(reports_b.len(), 1);
+    assert_eq!(
+        reports_b[0].outcome,
+        PutOutcome::Accepted,
+        "Flusher B must recover A's completed handoff instead of dropping SourceGone: {reports_b:?}"
+    );
+    let landed = drive
+        .world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| e.name == "race-150k.bin")
+        .expect("150 KB file must land on server");
+    assert_eq!(
+        landed.content_id.as_deref(),
+        Some(sha256_content_id_bytes(&bytes).as_str())
+    );
+    assert!(drive.files.pending().expect("queue").is_empty());
+}
+
+fn sha256_content_id_bytes(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+/// Blocker 5 (re-check #3): When publication is interrupted after staging a 150 KB upload inside
+/// a subfolder (handoff on disk, queue still says `Source`), the local source file is removed,
+/// and the parent folder is deleted remotely on the server, the next `flush()` MUST recover the
+/// staged handoff BEFORE parent revival — reviving the deleted parent and landing the staged
+/// bytes cleanly instead of dropping `SourceGone`.
+#[test]
+fn staged_handoff_with_missing_source_and_deleted_parent_revives_parent_and_lands() {
+    use sha2::Digest as _;
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    let sub = drive
+        .world
+        .server
+        .mkdir("owner", &drive.world.root, "sub-revive");
+    drive.replica.pull();
+
+    let big = drive.state.path().join("in-deleted-parent.bin");
+    let bytes: Vec<u8> = (0..150_000).map(|i| ((i * 11 + 5) % 251) as u8).collect();
+    std::fs::write(&big, &bytes).expect("write 150k");
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    offline
+        .put(
+            &big,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "sub-revive/in-deleted-parent.bin".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue in subfolder");
+    drop(offline);
+    let req_id = drive.files.pending().expect("pending")[0]
+        .request_id
+        .clone();
+
+    // Block `files-queue.json.lock` so `stage_put` uploads all 150 KB and writes the completed
+    // `.handoff` on disk, then fails before updating `files-queue.json` (which stays `Source`).
+    let blocked = layout.queue_file.with_added_extension("lock");
+    let _ = std::fs::remove_file(&blocked);
+    std::fs::create_dir(&blocked).expect("block queue lock");
+    let first = drive.files.flush();
+    assert!(first.is_err(), "first flush fails while queue lock blocked");
+    std::fs::remove_dir(&blocked).expect("restore queue lock");
+
+    let waiting = drive.files.pending().expect("still source");
+    assert_eq!(waiting.len(), 1);
+    assert!(matches!(
+        waiting[0].body,
+        Some(keeper_files::queue::PendingBody::Source(_))
+    ));
+    let handoff = layout.queue_file.with_added_extension(format!(
+        "{:x}.handoff",
+        sha2::Sha256::digest(req_id.as_bytes())
+    ));
+    assert!(handoff.is_file(), "completed handoff must exist on disk");
+
+    // Delete the local source file AND delete the parent folder remotely!
+    std::fs::remove_file(&big).expect("delete local source");
+    drive.world.server.delete_entry("owner", &sub);
+    drive.replica.pull();
+
+    // Next flush MUST recover the staged bytes FIRST, revive `sub-revive`, and land the file!
+    let second = drive.files.flush().expect("recover and revive");
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        second[0].outcome,
+        PutOutcome::Accepted,
+        "staged bytes must not be dropped as SourceGone when parent was deleted: {second:?}"
+    );
+    let landed = drive
+        .world
+        .server
+        .entries()
+        .into_iter()
+        .find(|e| {
+            e.name == "in-deleted-parent.bin"
+                && e.lifecycle == keeper_files_api::rows::Lifecycle::Live
+        })
+        .expect("file must land inside revived parent");
+    assert_eq!(
+        landed.content_id.as_deref(),
+        Some(sha256_content_id_bytes(&bytes).as_str())
+    );
+    assert_ne!(
+        landed.parent_id, sub,
+        "file must live under the newly revived folder"
+    );
+    let revived_parent = drive
+        .world
+        .server
+        .entry(&landed.parent_id)
+        .expect("revived parent");
+    assert_eq!(revived_parent.name, "sub-revive");
+    assert_eq!(
+        revived_parent.lifecycle,
+        keeper_files_api::rows::Lifecycle::Live
+    );
+    assert!(drive.files.pending().expect("queue empty").is_empty());
+    assert!(
+        !handoff.exists(),
+        "handoff must be cleaned up after landing"
+    );
 }

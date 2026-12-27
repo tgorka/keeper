@@ -503,10 +503,24 @@ fn purge_live_drafts(dir: &Path) -> Result<(), FilesError> {
     Ok(())
 }
 
+/// Ownership classification of a legacy unstamped (`domain: None`) queue entry or live draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyOwnership {
+    /// Confirmed to belong to the current domain (either in a confirmed single-domain layout, or
+    /// by positive ownership evidence for this domain with confirmed absence of other-domain
+    /// ownership in a shared layout).
+    Mine,
+    /// Confirmed to belong to another domain sharing this layout.
+    Other,
+    /// Shared layout (or lookup error) without unambiguous positive ownership evidence: MUST NOT
+    /// be loaded, sent, deleted, or restamped.
+    Ambiguous,
+}
+
 /// Complete the filesystem purge for departure generation `expected` under the cross-process
 /// queue/lifecycle lock, only if `purge_pending == Some(expected)`, `departures == expected`, and
-/// `left` is still set. Returns `true` if this call performed the purge, `false` if another
-/// process already completed it or moved past `expected`.
+/// `left` is still set. Revalidates under the lock whether another domain now shares `layout`:
+/// if shared, restricts cleanup strictly to the departing domain instead of wiping the directory.
 pub(crate) fn complete_pending_purge(
     layout: &Layout,
     store: &LocalStore,
@@ -517,7 +531,7 @@ pub(crate) fn complete_pending_purge(
         && store.departures()? == expected
         && store.left()?.is_some()
     {
-        purge_layout(layout)?;
+        purge_for_departure_locked(layout, store, expected)?;
         store.clear_purge_pending(expected)?;
         Ok(true)
     } else {
@@ -525,65 +539,340 @@ pub(crate) fn complete_pending_purge(
     }
 }
 
-/// Return the paths of other domain replica SQLite files sitting beside `state_dir` (shared CLI
-/// layouts), excluding `files.sqlite`, this domain's own replica, and `*.blob-access.sqlite`.
-fn other_domain_replicas(state_dir: &Path, domain: &str) -> Vec<PathBuf> {
-    let own_replica = format!("{domain}.sqlite");
-    let Ok(read) = std::fs::read_dir(state_dir) else {
-        return Vec::new();
-    };
-    read.flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|name| {
-                        name.ends_with(".sqlite")
-                            && name != own_replica
-                            && name != "files.sqlite"
-                            && !name.ends_with(".blob-access.sqlite")
-                    })
-        })
-        .collect()
+/// Minimal header of a live draft or `.copy` file for domain/generation inspection without
+/// requiring the `module` feature.
+#[derive(serde::Deserialize)]
+struct DraftHeader {
+    #[serde(default)]
+    entry_id: Option<String>,
+    #[serde(default)]
+    domain: Option<String>,
+    #[serde(default)]
+    membership: Option<i64>,
 }
 
-fn replica_has_entry(db_path: &Path, entry_id: &str) -> bool {
+fn read_draft_header(path: &Path) -> Result<Option<DraftHeader>, FilesError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(FilesError::storage("live draft", &error)),
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| FilesError::Storage("live draft: unreadable header".to_owned()))
+}
+
+/// Whether `db_path`'s `_syncular_units` proves it is solely a replica of `domain` (e.g. a
+/// per-client test replica like `tab-1.sqlite` whose only subscribed units belong to `domain`).
+fn replica_belongs_solely_to_domain(db_path: &Path, domain: &str) -> bool {
     let Ok(conn) = rusqlite::Connection::open_with_flags(
         db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
         return false;
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+    let Ok(mut stmt) = conn.prepare("SELECT scopes FROM _syncular_units") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) else {
+        return false;
+    };
+    let prefix = format!("{domain}/");
+    let mut saw_own = false;
+    for row in rows {
+        let Ok(raw) = row else {
+            return false;
+        };
+        let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw)
+        else {
+            return false;
+        };
+        for (key, value) in &map {
+            let Some(text) = value.as_str() else {
+                continue;
+            };
+            match key.as_str() {
+                "dir" => {
+                    if text == domain {
+                        saw_own = true;
+                    } else {
+                        return false;
+                    }
+                }
+                "files_drive" | "files_live" => {
+                    if text.starts_with(&prefix) {
+                        saw_own = true;
+                    } else {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    saw_own
+}
+
+/// Partition sibling `.sqlite` replica files beside `state_dir` into `(own_replicas, other_replicas)`.
+/// Returns `Err` if `state_dir` cannot be read so callers treat unreadable directories conservatively.
+fn split_domain_replicas(
+    state_dir: &Path,
+    domain: &str,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), FilesError> {
+    let own_name = format!("{domain}.sqlite");
+    let read = match std::fs::read_dir(state_dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Err(error) => return Err(FilesError::storage("state dir", &error)),
+    };
+    let mut own = Vec::new();
+    let mut other = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(|error| FilesError::storage("state dir", &error))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".sqlite")
+            || name == "files.sqlite"
+            || name.ends_with(".blob-access.sqlite")
+        {
+            continue;
+        }
+        if name == own_name || replica_belongs_solely_to_domain(&path, domain) {
+            own.push(path);
+        } else {
+            other.push(path);
+        }
+    }
+    Ok((own, other))
+}
+
+fn replica_has_entry(db_path: &Path, entry_id: &str) -> Result<bool, FilesError> {
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| FilesError::Storage(format!("replica: {error}")))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(500));
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'files_entries')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| FilesError::Storage(format!("replica: {error}")))?;
+    if !has_table {
+        return Ok(false);
+    }
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM files_entries WHERE id = ?1)",
         rusqlite::params![entry_id],
-        |row| row.get::<_, bool>(0),
+        |row| row.get(0),
     )
-    .unwrap_or(false)
+    .map_err(|error| FilesError::Storage(format!("replica: {error}")))
 }
 
-/// Whether a legacy unstamped (`domain: None`) queue entry or draft in `state_dir` provably
-/// belongs to another domain sharing `store` / `state_dir`.
-pub(crate) fn other_domain_owns_unstamped(
+fn any_replica_has_entry(replicas: &[PathBuf], entry_id: &str) -> Result<bool, FilesError> {
+    for replica in replicas {
+        if replica_has_entry(replica, entry_id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `layout` is (or may be) shared with another domain besides `store.domain()`.
+/// Returns `true` conservatively on any SQLite, directory, queue, or draft read failure so a
+/// single-domain purge never runs when sibling work might exist.
+pub(crate) fn is_shared_layout(layout: &Layout, store: &LocalStore) -> bool {
+    let domain = store.domain();
+    if !matches!(store.has_other_domain(), Ok(false)) {
+        return true;
+    }
+    if let Some(state_dir) = layout.local_db.parent() {
+        match split_domain_replicas(state_dir, domain) {
+            Ok((_, other)) if !other.is_empty() => return true,
+            Err(_) => return true,
+            Ok(_) => {}
+        }
+    }
+    match crate::queue::Queue::new(layout.queue_file.clone()).load_raw() {
+        Ok(entries) => {
+            if entries
+                .iter()
+                .any(|entry| entry.domain.as_deref().is_some_and(|d| d != domain))
+            {
+                return true;
+            }
+        }
+        Err(_) => return true,
+    }
+    let drafts_dir = layout.live_drafts_dir();
+    match std::fs::read_dir(&drafts_dir) {
+        Ok(read) => {
+            for item in read {
+                let Ok(item) = item else {
+                    return true;
+                };
+                let path = item.path();
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext == "json" || ext == "copy")
+                {
+                    continue;
+                }
+                match read_draft_header(&path) {
+                    Ok(Some(header)) if header.domain.as_deref().is_some_and(|d| d != domain) => {
+                        return true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => return true,
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return true,
+    }
+    false
+}
+
+/// Classify a legacy unstamped (`domain: None`) queue entry or draft in `state_dir`.
+///
+/// In a confirmed single-domain layout (`!is_shared`), unstamped entries belong to `store.domain()`.
+/// In a shared layout (or whenever any lookup fails), positive ownership evidence for `store.domain()`
+/// AND confirmed absence of other-domain ownership is required; missing evidence or lookup errors
+/// return [`LegacyOwnership::Ambiguous`] so ambiguous sibling records are never sent, deleted, or
+/// restamped.
+pub(crate) fn classify_unstamped(
     state_dir: &Path,
     store: &LocalStore,
+    is_shared: bool,
     request_id: Option<&str>,
     entry_id: &str,
     parent_id: Option<&str>,
-) -> bool {
-    if store.other_domain_owns(request_id, entry_id, parent_id) {
-        return true;
+) -> LegacyOwnership {
+    if !is_shared {
+        return LegacyOwnership::Mine;
     }
-    for replica in other_domain_replicas(state_dir, store.domain()) {
-        if replica_has_entry(&replica, entry_id)
-            || parent_id.is_some_and(|parent| replica_has_entry(&replica, parent))
-        {
-            return true;
+    let Ok((own_replicas, other_replicas)) = split_domain_replicas(state_dir, store.domain())
+    else {
+        return LegacyOwnership::Ambiguous;
+    };
+    if let Some(req) = request_id {
+        let (Ok(own), Ok(other)) = (
+            store.own_domain_owns_request(req),
+            store.other_domain_owns_request(req),
+        ) else {
+            return LegacyOwnership::Ambiguous;
+        };
+        match (own, other) {
+            (true, false) => return LegacyOwnership::Mine,
+            (false, true) => return LegacyOwnership::Other,
+            (true, true) => return LegacyOwnership::Ambiguous,
+            (false, false) => {}
         }
     }
-    false
+    for id in std::iter::once(entry_id).chain(parent_id) {
+        let (Ok(own_store), Ok(other_store), Ok(own_rep), Ok(other_rep)) = (
+            store.own_domain_owns_id(id),
+            store.other_domain_owns_id(id),
+            any_replica_has_entry(&own_replicas, id),
+            any_replica_has_entry(&other_replicas, id),
+        ) else {
+            return LegacyOwnership::Ambiguous;
+        };
+        let own = own_store || own_rep;
+        let other = other_store || other_rep;
+        match (own, other) {
+            (true, false) => return LegacyOwnership::Mine,
+            (false, true) => return LegacyOwnership::Other,
+            (true, true) => return LegacyOwnership::Ambiguous,
+            (false, false) => {}
+        }
+    }
+    LegacyOwnership::Ambiguous
+}
+
+/// Remove drafts/copies belonging to `store.domain()` from `layout.live_drafts_dir()`.
+/// When `stale_before` is `Some(generation)`, only drafts with `membership_is_stale(membership, generation)`
+/// are removed; when `None` (during `fence_left`), all drafts owned by `store.domain()` are removed.
+/// Sibling and ambiguous unstamped drafts are preserved untouched.
+fn purge_domain_drafts(
+    layout: &Layout,
+    store: &LocalStore,
+    is_shared: bool,
+    stale_before: Option<i64>,
+) -> Result<(), FilesError> {
+    let drafts_dir = layout.live_drafts_dir();
+    let read = match std::fs::read_dir(&drafts_dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(FilesError::storage("live drafts", &error)),
+    };
+    let domain = store.domain();
+    let state_dir = layout.local_db.parent().unwrap_or_else(|| Path::new("."));
+    for item in read {
+        let item = item.map_err(|error| FilesError::storage("live drafts", &error))?;
+        let path = item.path();
+        let is_json = path.extension().is_some_and(|ext| ext == "json");
+        let is_copy = path.extension().is_some_and(|ext| ext == "copy");
+        if !is_json && !is_copy {
+            continue;
+        }
+        let Ok(Some(header)) = read_draft_header(&path) else {
+            continue;
+        };
+        let owned_by_us = match header.domain.as_deref() {
+            Some(d) => d == domain,
+            None => match header.entry_id.as_deref() {
+                Some(entry_id) => {
+                    classify_unstamped(state_dir, store, is_shared, None, entry_id, None)
+                        == LegacyOwnership::Mine
+                }
+                None => !is_shared,
+            },
+        };
+        if !owned_by_us {
+            continue;
+        }
+        if let Some(generation) = stale_before {
+            if !crate::membership_is_stale(header.membership, generation) {
+                continue;
+            }
+        }
+        if is_copy {
+            remove_file(&path.with_extension("words"))?;
+            remove_file(&path)?;
+        } else {
+            remove_file(&path)?;
+            crate::queue::try_remove_unused_lock(&path.with_added_extension("lock"), &path);
+        }
+    }
+    Ok(())
+}
+
+/// Purge departed state for `store.domain()` at departure `generation` while holding
+/// `files-queue.json.lock`. Runs whole-directory `purge_layout` only when confirmed unshared;
+/// when another domain shares `layout`, purges strictly `store.domain()`'s departed entries.
+fn purge_for_departure_locked(
+    layout: &Layout,
+    store: &LocalStore,
+    generation: i64,
+) -> Result<(), FilesError> {
+    if !is_shared_layout(layout, store) {
+        return purge_layout(layout);
+    }
+    let queue = crate::queue::Queue::new(layout.queue_file.clone());
+    queue.purge_domain_entries_locked(store, true, Some(generation), &layout.live_drafts_dir())?;
+    purge_domain_drafts(layout, store, true, Some(generation))?;
+    Ok(())
 }
 
 /// Finish any pending or legacy interrupted departure purge and clear the `left` marker under the
@@ -598,7 +887,7 @@ pub(crate) fn finish_rejoin(
     let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
     let generation = if let Some(d) = store.purge_pending()? {
         let current = store.departures()?;
-        purge_layout(layout)?;
+        purge_for_departure_locked(layout, store, current)?;
         store.clear_purge_pending(d)?;
         current
     } else if let Some(d) = store.upgrade_legacy_left()? {
@@ -643,17 +932,26 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
 }
 
 /// Record that this device left `domain` and drop only its rows in the local
-/// store (`mark_left`), keeping shared directory state (`cache/`, `plans/`,
-/// `files-queue.json`) intact when another domain shares `layout`.
+/// store (`mark_left`) plus its own queued puts and live drafts, keeping shared
+/// directory state (`cache/`, `plans/`, `files-queue.json`, and sibling domains'
+/// entries) intact when another domain shares `layout`.
 ///
 /// # Errors
 ///
-/// Returns [`FilesError::Storage`] on SQLite failure.
+/// Returns [`FilesError::Storage`] on SQLite or filesystem failure.
 pub fn fence_left(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesError> {
     if !layout.local_db.parent().is_some_and(Path::is_dir) {
         return Ok(());
     }
     let store = LocalStore::open(&layout.local_db, server, domain)?;
+    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+    // Purge this domain's owned queue entries and drafts BEFORE `mark_left` removes its
+    // local ownership rows (and before the caller removes `<domain>.sqlite`), while sibling
+    // and ambiguous unstamped entries stay untouched.
+    let is_shared = is_shared_layout(layout, &store);
+    let queue = crate::queue::Queue::new(layout.queue_file.clone());
+    queue.purge_domain_entries_locked(&store, is_shared, None, &layout.live_drafts_dir())?;
+    purge_domain_drafts(layout, &store, is_shared, None)?;
     store.mark_left()
 }
 

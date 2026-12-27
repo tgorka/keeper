@@ -961,6 +961,9 @@ impl Files {
                 if !self.queue.settle(&before, Some(pending))? {
                     return Ok(Recovered::Held);
                 }
+                // The successor state (`Placement` or `None`) is now durably persisted in the
+                // queue, so retiring the original handoff is safe even if a later step waits.
+                crate::queue::Queue::release_handoff(&handoff)?;
                 Ok(Recovered::Done)
             }
             Ok(None) => Ok(Recovered::Done),
@@ -1000,17 +1003,57 @@ impl Files {
             revision: None,
         };
         self.membership.still()?;
-        if pending.landed {
-            return self.settle_landed(&pending, report);
-        }
         let mut unmarked = unmarked;
         for _ in 0..COPY_ATTEMPTS {
-            // A replace whose entry was deleted elsewhere before its bytes
-            // went up has nothing to upload against (the server refuses the
-            // grant's target): the matrix decides it now, from what the
-            // manifest holds, and the bytes go up for what it decided.
-            if matches!(pending.op, PendingOp::Replace { .. })
-                && matches!(pending.body, Some(PendingBody::Source(_)))
+            // Serialize staging, handoff recovery, and destructive settlement per request across
+            // processes, and revalidate the live queue entry before touching its handoff or state.
+            let req_lock = self.queue.lock_request(&pending.request_id)?;
+            match self.queue.find_current(&pending.request_id)? {
+                None => {
+                    req_lock.remove();
+                    report.held = true;
+                    return Ok(report);
+                }
+                Some(live) => {
+                    if !live.same_state(&pending) {
+                        pending = live;
+                    }
+                }
+            }
+            if pending.landed {
+                return self.settle_landed(&pending, report, req_lock);
+            }
+            let handoff = self.queue.handoff(&pending.request_id);
+
+            // Recover any completed staged handoff FIRST — before replacement conversion, temp
+            // drop, parent revival, or local source checks — so staged bytes are never discarded
+            // when the local source file disappeared or the parent/entry was deleted remotely.
+            if matches!(pending.body, Some(PendingBody::Source(_))) {
+                if self.transfer.is_some() {
+                    match self.recover_staged(&mut pending)? {
+                        Recovered::Done => {}
+                        Recovered::Unreached => return Ok(report),
+                        Recovered::Held => {
+                            report.held = true;
+                            return Ok(report);
+                        }
+                    }
+                } else if !matches!(handoff.try_exists(), Ok(false)) {
+                    // Offline while a handoff file exists (or cannot be confirmed absent): wait
+                    // for online recovery rather than converting or dropping staged bytes.
+                    return Ok(report);
+                }
+            }
+
+            // A replace whose entry was deleted elsewhere before its bytes went up (or while
+            // confirming placement) has nothing live to upload against: the matrix decides it now
+            // from what the manifest holds, carrying forward either Source or recovered Placement.
+            if relies == Relies::Nothing
+                && matches!(pending.op, PendingOp::Replace { .. })
+                && matches!(
+                    pending.body,
+                    Some(PendingBody::Source(_) | PendingBody::Placement { .. })
+                )
                 && self
                     .entry(pending.entry_id())?
                     .is_some_and(|entry| entry.lifecycle != Lifecycle::Live)
@@ -1022,34 +1065,28 @@ impl Files {
                     report.held = true;
                     return Ok(report);
                 }
-                crate::queue::Queue::release_handoff(&self.queue.handoff(&before.request_id))?;
+                crate::queue::Queue::release_handoff(&handoff)?;
+                req_lock.remove();
                 pending = copy;
+                continue;
             }
             // Asked before a folder is brought back for it: nothing is made
-            // in `temp` for bytes that stay here. Bytes already stored are
-            // finished: their source may be gone.
+            // in `temp` for bytes that stay here. Bytes already stored were
+            // recovered above and are finished even if their source is gone.
             if matches!(pending.body, Some(PendingBody::Source(_)))
                 && self.goes_into_temp(&pending)?
             {
-                match self.recover_staged(&mut pending)? {
-                    Recovered::Done => {}
-                    Recovered::Unreached => return Ok(report),
-                    Recovered::Held => {
-                        report.held = true;
-                        return Ok(report);
-                    }
-                }
-                if matches!(pending.body, Some(PendingBody::Source(_))) {
-                    if self.queue.settle(&pending, None)? {
-                        crate::queue::Queue::release_handoff(
-                            &self.queue.handoff(&pending.request_id),
-                        )?;
-                        report.outcome = PutOutcome::Dropped(Dropped::StaysHere);
-                    } else {
-                        report.held = true;
-                    }
+                if self.transfer.is_none() {
                     return Ok(report);
                 }
+                if self.queue.settle(&pending, None)? {
+                    crate::queue::Queue::release_handoff(&handoff)?;
+                    req_lock.remove();
+                    report.outcome = PutOutcome::Dropped(Dropped::StaysHere);
+                } else {
+                    report.held = true;
+                }
+                return Ok(report);
             }
             match self.revive_parent(&mut pending)? {
                 Parent::Ready => {}
@@ -1059,13 +1096,12 @@ impl Files {
                     return Ok(report);
                 }
                 Parent::Refused(reason) => {
-                    return self.keep_refused(pending, report, reason, false);
+                    return self.keep_refused(pending, report, reason, false, req_lock);
                 }
                 Parent::Dropped(why) => {
                     if self.queue.settle(&pending, None)? {
-                        crate::queue::Queue::release_handoff(
-                            &self.queue.handoff(&pending.request_id),
-                        )?;
+                        crate::queue::Queue::release_handoff(&handoff)?;
+                        req_lock.remove();
                         report.outcome = PutOutcome::Dropped(why);
                     } else {
                         report.held = true;
@@ -1073,7 +1109,6 @@ impl Files {
                     return Ok(report);
                 }
             }
-            let handoff = self.queue.handoff(&pending.request_id);
             if !std::mem::take(&mut unmarked) {
                 match self.unmark_for(&pending) {
                     Ok(Unmarked::Done) => {}
@@ -1083,19 +1118,9 @@ impl Files {
                     }
                     // The file keeps what it has, and the person their bytes.
                     Err(FilesError::Marked(why)) => {
-                        return self.keep_refused(pending, report, why, false);
+                        return self.keep_refused(pending, report, why, false, req_lock);
                     }
                     Err(error) => return Err(error),
-                }
-            }
-            if matches!(pending.body, Some(PendingBody::Source(_))) {
-                match self.recover_staged(&mut pending)? {
-                    Recovered::Done => {}
-                    Recovered::Unreached => return Ok(report),
-                    Recovered::Held => {
-                        report.held = true;
-                        return Ok(report);
-                    }
                 }
             }
             if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
@@ -1107,6 +1132,7 @@ impl Files {
                     Ok(_) => {
                         if self.queue.settle(&pending, None)? {
                             crate::queue::Queue::release_handoff(&handoff)?;
+                            req_lock.remove();
                             report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
                         } else {
                             report.held = true;
@@ -1116,6 +1142,7 @@ impl Files {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         if self.queue.settle(&pending, None)? {
                             crate::queue::Queue::release_handoff(&handoff)?;
+                            req_lock.remove();
                             report.outcome = PutOutcome::Dropped(Dropped::SourceGone);
                         } else {
                             report.held = true;
@@ -1135,6 +1162,7 @@ impl Files {
                         if stage.upload.content_id != pending.content_id {
                             if self.queue.settle(&pending, None)? {
                                 crate::queue::Queue::release_handoff(&handoff)?;
+                                req_lock.remove();
                                 report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
                             } else {
                                 report.held = true;
@@ -1160,7 +1188,13 @@ impl Files {
                         }
                         StoreSays::PlacementPending(_) => return Ok(report),
                         StoreSays::Refused(why) if pending.conflict_of.is_some() => {
-                            return self.keep_refused(pending, report, why.to_string(), false);
+                            return self.keep_refused(
+                                pending,
+                                report,
+                                why.to_string(),
+                                false,
+                                req_lock,
+                            );
                         }
                         StoreSays::Refused(error) | StoreSays::Uncertain(error) => {
                             return Err(error.into());
@@ -1210,7 +1244,7 @@ impl Files {
                             }
                             StoreSays::PlacementPending(_) => Ok(report),
                             StoreSays::Refused(why) if pending.conflict_of.is_some() => {
-                                self.keep_refused(pending, report, why.to_string(), false)
+                                self.keep_refused(pending, report, why.to_string(), false, req_lock)
                             }
                             StoreSays::Refused(error) | StoreSays::Uncertain(error) => {
                                 Err(error.into())
@@ -1239,7 +1273,9 @@ impl Files {
                             report.outcome = PutOutcome::Sent;
                             return Ok(report);
                         }
-                        let _ = self.queue.settle(&pending, None)?;
+                        if self.queue.settle(&pending, None)? {
+                            req_lock.remove();
+                        }
                         report.request_id.clone_from(&pending.request_id);
                         report.entry_id = pending.entry_id().to_owned();
                         report.revision = self
@@ -1270,14 +1306,18 @@ impl Files {
                     // away, only named and sent again.
                     Outcome::Rejected if pending.conflict_of.is_some() => {
                         let reason = receipt.reason.unwrap_or_else(|| "rejected".to_owned());
-                        return self.keep_refused(pending, report, reason, true);
+                        return self.keep_refused(pending, report, reason, true, req_lock);
                     }
                     Outcome::Rejected => {
-                        let _ = self.queue.settle(&pending, None)?;
+                        if self.queue.settle(&pending, None)? {
+                            req_lock.remove();
+                        }
                         return Err(refusal(receipt.reason.as_deref(), receipt.detail));
                     }
                     Outcome::Conflict if relies != Relies::Nothing => {
-                        let _ = self.queue.settle(&pending, None)?;
+                        if self.queue.settle(&pending, None)? {
+                            req_lock.remove();
+                        }
                         return Err(match relies {
                             Relies::On(expected) => self.changed_there(
                                 pending.entry_id(),
@@ -1290,7 +1330,9 @@ impl Files {
                     // Somebody edits the file live: the bytes go into what
                     // they edit, and the file they conflict with is no more.
                     Outcome::Conflict if self.merged_live(&pending) => {
-                        let _ = self.queue.settle(&pending, None)?;
+                        if self.queue.settle(&pending, None)? {
+                            req_lock.remove();
+                        }
                         report.outcome = PutOutcome::Accepted;
                         return Ok(report);
                     }
@@ -1301,6 +1343,7 @@ impl Files {
                             report.held = true;
                             return Ok(report);
                         }
+                        req_lock.remove();
                         pending = copy;
                     }
                     Outcome::Proposed => {
@@ -1324,10 +1367,13 @@ impl Files {
         &self,
         pending: &Pending,
         mut report: PutReport,
+        req_lock: crate::queue::RequestLock,
     ) -> Result<PutReport, FilesError> {
         report.outcome = match self.unmark_for(pending) {
             Ok(Unmarked::Done) => {
-                let _ = self.queue.settle(pending, None)?;
+                if self.queue.settle(pending, None)? {
+                    req_lock.remove();
+                }
                 PutOutcome::Accepted
             }
             Ok(Unmarked::Waiting) | Err(_) => PutOutcome::Sent,
@@ -1534,6 +1580,7 @@ impl Files {
         mut report: PutReport,
         reason: String,
         rotate_request: bool,
+        req_lock: crate::queue::RequestLock,
     ) -> Result<PutReport, FilesError> {
         tracing::warn!(%reason, "files: a put that keeps a person's bytes was refused; it waits");
         let before = pending.clone();
@@ -1544,6 +1591,7 @@ impl Files {
         let settled = self.queue.settle(&before, Some(&pending))?;
         if rotate_request && settled {
             crate::queue::Queue::release_handoff(&self.queue.handoff(&before.request_id))?;
+            req_lock.remove();
         }
         if !settled {
             report.outcome = PutOutcome::Queued;
