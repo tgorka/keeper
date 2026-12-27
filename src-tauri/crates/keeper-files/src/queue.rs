@@ -1735,4 +1735,237 @@ mod tests {
             );
         }
     }
+
+    /// Blocker 1 (re-check #9): If Beta gains ownership evidence and runs `fence_left()` or
+    /// `leave()` between `find_current()` and `settle_landed()` on an unstamped landed
+    /// replacement, atomic `claim_legacy_put()` MUST observe `ambiguous_owner = true` BEFORE
+    /// `settle_landed()` runs, NEVER call `unmark_for()`, and remove the request lock cleanly.
+    #[test]
+    fn quarantined_landed_put_never_calls_unmark_for_and_cleans_lock() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::written::{MarkStays, WrittenMarks};
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        struct CountingMarks(Arc<AtomicUsize>);
+        impl WrittenMarks for CountingMarks {
+            fn take_away(&self, _entry_id: &str) -> Result<(), MarkStays> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        for use_full_leave in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let state = dir.path().join("state");
+            let layout = crate::Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let entry_id = server.create_file(
+                "owner",
+                &root,
+                "marked.md",
+                &format!("sha256:{}", "c".repeat(64)),
+                4,
+            );
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let unmark_calls = Arc::new(AtomicUsize::new(0));
+            let files = crate::Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_marks(Arc::new(CountingMarks(Arc::clone(&unmark_calls))))
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            let alpha_store = Arc::new(
+                crate::local::LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"),
+            );
+            let beta_store = Arc::new(
+                crate::local::LocalStore::open(&layout.local_db, at, "beta").expect("beta store"),
+            );
+            alpha_store.pin("notes", &entry_id, 1).expect("alpha pin");
+
+            let req_id = "01J0000000000000000000KB21";
+            let landed_unstamped = Pending {
+                request_id: req_id.to_owned(),
+                drive: "notes".to_owned(),
+                op: PendingOp::Replace {
+                    entry_id: entry_id.clone(),
+                    expected_revision: "1".to_owned(),
+                    parent_id: root.clone(),
+                    name: "marked.md".to_owned(),
+                },
+                content_id: format!("sha256:{}", "d".repeat(64)),
+                size: 4,
+                mtime_ms: None,
+                body: None,
+                conflict_of: None,
+                recreates: false,
+                refused: None,
+                written: false,
+                landed: true,
+                domain: None,
+                membership: None,
+                ambiguous_owner: false,
+            };
+            Queue::new(layout.queue_file.clone())
+                .save(std::slice::from_ref(&landed_unstamped))
+                .expect("seed landed queue");
+
+            // Fire right after `find_current()` succeeded and before `claim_legacy_put()` in the
+            // `if pending.landed` branch acquires `files-queue.json.lock`.
+            let hook_layout = layout.clone();
+            let hook_beta = Arc::clone(&beta_store);
+            let hook_entry = entry_id.clone();
+            let _hook = ClaimLegacyHookGuard::on(&layout.queue_file, move || {
+                hook_beta
+                    .pin("notes", &hook_entry, 1)
+                    .expect("beta gains evidence");
+                if use_full_leave {
+                    crate::local::leave(&hook_layout, at, "beta").expect("beta leave");
+                } else {
+                    crate::local::fence_left(&hook_layout, at, "beta").expect("beta fence");
+                }
+            });
+
+            let reports = files.flush().expect("flush completes held");
+            assert_eq!(reports.len(), 1);
+            assert!(
+                reports[0].held,
+                "quarantined landed put must be held (full_leave={use_full_leave})"
+            );
+            assert_eq!(
+                unmark_calls.load(Ordering::SeqCst),
+                0,
+                "unmark_for MUST NOT be called for a quarantined landed put (full_leave={use_full_leave})"
+            );
+            let queue = Queue::new(layout.queue_file.clone());
+            let raw = queue.load_raw().expect("load_raw");
+            assert_eq!(raw.len(), 1);
+            assert!(raw[0].ambiguous_owner);
+            assert!(beta_store.pins("notes").expect("beta pins").is_empty());
+            assert!(
+                !queue.request_lock_path(req_id).exists(),
+                "request lock must be cleaned up (full_leave={use_full_leave})"
+            );
+        }
+    }
+
+    /// Soon #1 (re-check #9): Departure (`leave()` or `fence_left()`) completing during
+    /// `unmark_for()` before returning `Unmarked::Waiting` MUST fail closed and clean up BOTH the
+    /// handoff AND the per-request `.lock` file instead of leaving an orphan lock behind.
+    #[test]
+    fn departure_during_unmark_waiting_cleans_up_request_lock() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::written::{MarkStays, WrittenMarks};
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
+
+        struct DepartThenWait {
+            layout: crate::Layout,
+            use_full_leave: bool,
+        }
+        impl WrittenMarks for DepartThenWait {
+            fn take_away(&self, _entry_id: &str) -> Result<(), MarkStays> {
+                if self.use_full_leave {
+                    crate::local::leave(&self.layout, "https://hq.example/", "alpha")
+                        .expect("leave during unmark");
+                } else {
+                    crate::local::fence_left(&self.layout, "https://hq.example/", "alpha")
+                        .expect("fence during unmark");
+                }
+                Err(MarkStays::Waiting)
+            }
+        }
+
+        for use_full_leave in [false, true] {
+            let dir = tempfile::tempdir().expect("dir");
+            let state = dir.path().join("state");
+            let layout = crate::Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let entry_id = server.create_file(
+                "owner",
+                &root,
+                "wait-unmark.md",
+                &format!("sha256:{}", "e".repeat(64)),
+                4,
+            );
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let files = crate::Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_marks(Arc::new(DepartThenWait {
+                    layout: layout.clone(),
+                    use_full_leave,
+                }))
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            let req_id = "01J0000000000000000000KB22";
+            let queued = Pending {
+                request_id: req_id.to_owned(),
+                drive: "notes".to_owned(),
+                op: PendingOp::Replace {
+                    entry_id,
+                    expected_revision: "1".to_owned(),
+                    parent_id: root.clone(),
+                    name: "wait-unmark.md".to_owned(),
+                },
+                content_id: format!("sha256:{}", "f".repeat(64)),
+                size: 4,
+                mtime_ms: None,
+                body: None,
+                conflict_of: None,
+                recreates: false,
+                refused: None,
+                written: false,
+                landed: false,
+                domain: Some("alpha".to_owned()),
+                membership: Some(0),
+                ambiguous_owner: false,
+            };
+            let queue = Queue::new(layout.queue_file.clone());
+            queue.save(std::slice::from_ref(&queued)).expect("seed");
+            let handoff = queue.handoff(req_id);
+            std::fs::write(&handoff, b"{}").expect("seed handoff");
+
+            let result = files.flush();
+            assert!(
+                result.is_err(),
+                "flush must fail closed after departure during unmark_for (full_leave={use_full_leave})"
+            );
+            assert!(
+                !queue.request_lock_path(req_id).exists(),
+                "request lock must be cleaned up on Unmarked::Waiting after departure (full_leave={use_full_leave})"
+            );
+            assert!(
+                !handoff.exists(),
+                "handoff must be cleaned up on Unmarked::Waiting after departure (full_leave={use_full_leave})"
+            );
+        }
+    }
 }

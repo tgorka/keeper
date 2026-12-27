@@ -4728,13 +4728,13 @@ fn words_wait_until_the_queue_can_be_written() {
     std::fs::write(&path, &bytes).expect("saved");
     drive.saved(&format!("{TEXT}new text\n"));
     drive.another_opening(&replica);
-    let lock = drive.state.path().join("files-queue.json.lock");
-    let _ = std::fs::remove_file(&lock);
-    std::fs::create_dir(&lock).expect("block save");
+    let queue = drive.state.path().join("files-queue.json");
+    let _ = std::fs::remove_file(&queue);
+    std::fs::create_dir(&queue).expect("block save");
     drop(joined(&drive));
     let aside = drive.drafts("copy").pop().expect("aside remains");
     assert_eq!(std::fs::read(&aside).expect("read"), bytes);
-    std::fs::remove_dir(&lock).expect("save ok");
+    std::fs::remove_dir(&queue).expect("save ok");
     drive.files.settle_live_drafts().expect("resume");
     drive.files.flush().expect("sent");
     assert_eq!(

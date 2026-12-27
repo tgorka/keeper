@@ -1072,22 +1072,45 @@ impl Files {
             // Serialize staging, handoff recovery, and destructive settlement per request across
             // processes, and revalidate the live queue entry before touching its handoff or state.
             let mut req_lock = self.queue.lock_request(&pending.request_id)?;
-            match self.queue.find_current(&pending.request_id)? {
-                None => {
+            let handoff = self.queue.handoff(&pending.request_id);
+            match self.queue.find_current(&pending.request_id) {
+                Ok(None) => {
                     req_lock.remove();
                     report.held = true;
                     return Ok(report);
                 }
-                Some(live) => {
+                Ok(Some(live)) => {
                     if !live.same_state(&pending) {
                         pending = live;
                     }
                 }
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
+                }
             }
             if pending.landed {
+                // Atomically claim & persist legacy unstamped ownership under
+                // `files-queue.json.lock` BEFORE `settle_landed` can call `unmark_for`, so a
+                // quarantined landed replacement never removes writing marks.
+                if pending.domain.is_none() {
+                    match self.queue.claim_legacy_put(&pending.request_id) {
+                        Ok(Some(claimed)) => pending = claimed,
+                        Ok(None) => {
+                            req_lock.remove();
+                            report.held = true;
+                            return Ok(report);
+                        }
+                        Err(error) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            return Err(error);
+                        }
+                    }
+                } else {
+                    req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                }
                 return self.settle_landed(&pending, report, req_lock);
             }
-            let handoff = self.queue.handoff(&pending.request_id);
 
             // Recover any completed staged handoff FIRST — before replacement conversion, temp
             // drop, parent revival, or local source checks — so staged bytes are never discarded
@@ -1142,71 +1165,128 @@ impl Files {
             // A replace whose entry was deleted elsewhere before its bytes went up (or while
             // confirming placement) has nothing live to upload against: the matrix decides it now
             // from what the manifest holds, carrying forward either Source or recovered Placement.
-            if relies == Relies::Nothing
+            let replace_not_live = if relies == Relies::Nothing
                 && matches!(pending.op, PendingOp::Replace { .. })
                 && matches!(
                     pending.body,
                     Some(PendingBody::Source(_) | PendingBody::Placement { .. })
-                )
-                && self
-                    .entry(pending.entry_id())?
-                    .is_some_and(|entry| entry.lifecycle != Lifecycle::Live)
-            {
-                let before = pending.clone();
-                let mut copy = self.conflict_copy(&pending)?;
-                copy.body = pending.body.take();
-                if !self.queue.settle(&before, Some(&copy))? {
-                    report.held = true;
-                    return Ok(report);
+                ) {
+                match self.entry(pending.entry_id()) {
+                    Ok(entry) => entry.is_some_and(|entry| entry.lifecycle != Lifecycle::Live),
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(error);
+                    }
                 }
-                crate::queue::Queue::release_handoff(&handoff)?;
-                req_lock.remove();
-                pending = copy;
-                continue;
+            } else {
+                false
+            };
+            if replace_not_live {
+                let before = pending.clone();
+                let mut copy = match self.conflict_copy(&pending) {
+                    Ok(copy) => copy,
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(error);
+                    }
+                };
+                copy.body = pending.body.take();
+                match self.queue.settle(&before, Some(&copy)) {
+                    Ok(true) => {
+                        crate::queue::Queue::release_handoff(&handoff)?;
+                        req_lock.remove();
+                        pending = copy;
+                        continue;
+                    }
+                    Ok(false) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        report.held = true;
+                        return Ok(report);
+                    }
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(error);
+                    }
+                }
             }
             // Asked before a folder is brought back for it: nothing is made
             // in `temp` for bytes that stay here. Bytes already stored were
             // recovered above and are finished even if their source is gone.
-            if matches!(pending.body, Some(PendingBody::Source(_)))
-                && self.goes_into_temp(&pending)?
-            {
+            let stays_in_temp = if matches!(pending.body, Some(PendingBody::Source(_))) {
+                match self.goes_into_temp(&pending) {
+                    Ok(stays) => stays,
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(error);
+                    }
+                }
+            } else {
+                false
+            };
+            if stays_in_temp {
                 if self.transfer.is_none() {
+                    let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
                     return Ok(report);
                 }
-                if self.queue.settle(&pending, None)? {
-                    crate::queue::Queue::release_handoff(&handoff)?;
-                    req_lock.remove();
-                    report.outcome = PutOutcome::Dropped(Dropped::StaysHere);
-                } else {
-                    report.held = true;
+                match self.queue.settle(&pending, None) {
+                    Ok(true) => {
+                        crate::queue::Queue::release_handoff(&handoff)?;
+                        req_lock.remove();
+                        report.outcome = PutOutcome::Dropped(Dropped::StaysHere);
+                    }
+                    Ok(false) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        report.held = true;
+                    }
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(error);
+                    }
                 }
                 return Ok(report);
             }
-            match self.revive_parent(&mut pending)? {
-                Parent::Ready => {}
-                Parent::Waiting => return Ok(report),
-                Parent::Held => {
+            match self.revive_parent(&mut pending) {
+                Ok(Parent::Ready) => {}
+                Ok(Parent::Waiting) => {
+                    let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
+                    return Ok(report);
+                }
+                Ok(Parent::Held) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
                     report.held = true;
                     return Ok(report);
                 }
-                Parent::Refused(reason) => {
+                Ok(Parent::Refused(reason)) => {
                     return self.keep_refused(pending, report, reason, false, req_lock);
                 }
-                Parent::Dropped(why) => {
-                    if self.queue.settle(&pending, None)? {
-                        crate::queue::Queue::release_handoff(&handoff)?;
-                        req_lock.remove();
-                        report.outcome = PutOutcome::Dropped(why);
-                    } else {
-                        report.held = true;
+                Ok(Parent::Dropped(why)) => {
+                    match self.queue.settle(&pending, None) {
+                        Ok(true) => {
+                            crate::queue::Queue::release_handoff(&handoff)?;
+                            req_lock.remove();
+                            report.outcome = PutOutcome::Dropped(why);
+                        }
+                        Ok(false) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            report.held = true;
+                        }
+                        Err(error) => {
+                            self.cleanup_if_departed(&handoff, req_lock);
+                            return Err(error);
+                        }
                     }
                     return Ok(report);
+                }
+                Err(error) => {
+                    self.cleanup_if_departed(&handoff, req_lock);
+                    return Err(error);
                 }
             }
             if !std::mem::take(&mut unmarked) {
                 match self.unmark_for(&pending) {
                     Ok(Unmarked::Done) => {}
                     Ok(Unmarked::Waiting) => {
+                        let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
                         report.held = true;
                         return Ok(report);
                     }
@@ -1214,7 +1294,10 @@ impl Files {
                     Err(FilesError::Marked(why)) => {
                         return self.keep_refused(pending, report, why, false, req_lock);
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(error);
+                    }
                 }
             }
             if let Some(body) = match pending.body.as_ref() {
@@ -1222,31 +1305,51 @@ impl Files {
                 _ => None,
             } {
                 let Some(transfer) = &self.transfer else {
+                    let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
                     return Ok(report);
                 };
                 match crate::cache::digest_file(&body) {
                     Ok((hex, _)) if format!("sha256:{hex}") == pending.content_id => {}
                     Ok(_) => {
-                        if self.queue.settle(&pending, None)? {
-                            crate::queue::Queue::release_handoff(&handoff)?;
-                            req_lock.remove();
-                            report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
-                        } else {
-                            report.held = true;
+                        match self.queue.settle(&pending, None) {
+                            Ok(true) => {
+                                crate::queue::Queue::release_handoff(&handoff)?;
+                                req_lock.remove();
+                                report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
+                            }
+                            Ok(false) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                report.held = true;
+                            }
+                            Err(error) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                return Err(error);
+                            }
                         }
                         return Ok(report);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        if self.queue.settle(&pending, None)? {
-                            crate::queue::Queue::release_handoff(&handoff)?;
-                            req_lock.remove();
-                            report.outcome = PutOutcome::Dropped(Dropped::SourceGone);
-                        } else {
-                            report.held = true;
+                        match self.queue.settle(&pending, None) {
+                            Ok(true) => {
+                                crate::queue::Queue::release_handoff(&handoff)?;
+                                req_lock.remove();
+                                report.outcome = PutOutcome::Dropped(Dropped::SourceGone);
+                            }
+                            Ok(false) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                report.held = true;
+                            }
+                            Err(error) => {
+                                self.cleanup_if_departed(&handoff, req_lock);
+                                return Err(error);
+                            }
                         }
                         return Ok(report);
                     }
-                    Err(error) => return Err(FilesError::storage("put", &error)),
+                    Err(error) => {
+                        self.cleanup_if_departed(&handoff, req_lock);
+                        return Err(FilesError::storage("put", &error));
+                    }
                 }
                 req_lock = self.ensure_still_held(&handoff, req_lock)?;
                 if pending.domain.is_none() {
@@ -1341,6 +1444,7 @@ impl Files {
             if matches!(pending.body, Some(PendingBody::Placement { .. })) {
                 let before = pending.clone();
                 let Some(transfer) = &self.transfer else {
+                    let _req_lock = self.ensure_still_held(&handoff, req_lock)?;
                     return Ok(report);
                 };
                 req_lock = self.ensure_still_held(&handoff, req_lock)?;
@@ -2114,7 +2218,7 @@ fn identity(path: &Path) -> Option<(u64, u64, u64, i128)> {
 
 /// `from` renamed to `to`, refused when anything is at `to`.
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::fs::{renameat_with, RenameFlags, CWD};
     renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
     Ok(())
@@ -2122,7 +2226,7 @@ fn rename_no_clobber(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// No rename here can refuse a name that is taken.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-fn rename_no_clobber(_from: &Path, _to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_no_clobber(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 

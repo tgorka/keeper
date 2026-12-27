@@ -769,12 +769,22 @@ impl LiveDrafts {
     }
 
     /// Set aside an exclusively claimed draft (`owned`) as a conflict copy and remove its lock.
+    /// Serializes with copy normalization/pruning under `files-queue.json.lock` and uses atomic
+    /// no-clobber publication so an existing destination (such as a quarantined `.copy`) is never
+    /// overwritten.
     pub(crate) fn set_aside_owned(
         &self,
         owned: OwnedDraft,
         draft: &LiveDraft,
     ) -> Result<PathBuf, FilesError> {
+        let _queue_lock = crate::queue::lock_queue_file(&self.queue_file())?;
+        if matches!(self.resolve_membership(), DraftMembership::Departed) {
+            return Err(FilesError::Storage(
+                "live draft: the domain was left".to_owned(),
+            ));
+        }
         let aside = self.set_aside_path(owned.path(), draft)?;
+        crate::local::sync_dir(&self.dir)?;
         Self::remove(&draft_lock_path(owned.path()));
         drop(owned.lock);
         Ok(aside)
@@ -785,7 +795,10 @@ impl LiveDrafts {
         self.dir.join(copy_id(draft)).with_extension(ASIDE)
     }
 
-    /// Move `from` to `to` without overwriting an existing destination. Returns `Ok(true)` if
+    /// Atomically move `from` to `to` without ever overwriting an existing destination.
+    /// Uses kernel `RENAME_NOREPLACE` (`crate::put::rename_no_clobber`), falling back only to
+    /// atomic `hard_link` + `unlink` where `RENAME_NOREPLACE` is unsupported, and failing closed
+    /// when neither atomic primitive is available (never check-then-rename). Returns `Ok(true)` if
     /// moved (or already at `to`), or `Ok(false)` if `to` already exists (leaving both files
     /// untouched).
     fn rename_no_replace(from: &Path, to: &Path) -> Result<bool, FilesError> {
@@ -793,46 +806,26 @@ impl LiveDrafts {
             return Ok(true);
         }
         let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
-        match std::fs::symlink_metadata(to) {
-            Ok(_) => return Ok(false),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(fail(error)),
-        }
-        #[cfg(unix)]
-        {
-            match std::fs::hard_link(from, to) {
-                Ok(()) => {
-                    match std::fs::remove_file(from) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => return Err(fail(error)),
+        match crate::put::rename_no_clobber(from, to) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                // Atomic fallback where `RENAME_NOREPLACE` is unsupported: hard_link refuses an
+                // existing target atomically in the kernel; any unsupported error fails closed.
+                match std::fs::hard_link(from, to) {
+                    Ok(()) => {
+                        match std::fs::remove_file(from) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(fail(err)),
+                        }
+                        Ok(true)
                     }
-                    Ok(true)
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Err(err) => Err(fail(err)),
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    // Fallback when hard links are disallowed on this filesystem: recheck absent
-                    // right before rename (callers hold `files-queue.json.lock`).
-                    match std::fs::symlink_metadata(to) {
-                        Ok(_) => return Ok(false),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(fail(err)),
-                    }
-                    std::fs::rename(from, to).map_err(fail)?;
-                    Ok(true)
-                }
-                Err(error) => Err(fail(error)),
             }
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::rename(from, to).map_err(fail)?;
-            Ok(true)
+            Err(error) => Err(fail(error)),
         }
     }
 
@@ -1270,6 +1263,48 @@ fn first_request(copy: &str) -> String {
     ulid::Ulid::from_parts(id.timestamp_ms(), !id.random()).to_string()
 }
 
+/// Compute every `.copy` path (both colliding sources and occupied deterministic destinations)
+/// that participates in a destination collision across `drafts`. Independent of `read_dir` order.
+fn collided_copy_paths(drafts: &LiveDrafts) -> std::collections::HashSet<PathBuf> {
+    let raw = drafts.with_ending(ASIDE);
+    let existing: std::collections::HashSet<&Path> = raw.iter().map(PathBuf::as_path).collect();
+    let mut by_dest: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    for path in &raw {
+        let Some(draft) = read(path) else {
+            continue;
+        };
+        let dest = drafts.copy_path_for(&draft);
+        if *path != dest {
+            by_dest.entry(dest).or_default().push(path.clone());
+        }
+    }
+    let mut collided = std::collections::HashSet::new();
+    for (dest, sources) in by_dest {
+        let occupied = existing.contains(dest.as_path())
+            || !matches!(
+                std::fs::symlink_metadata(&dest),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            );
+        if occupied || sources.len() > 1 {
+            collided.insert(dest);
+            collided.extend(sources);
+        }
+    }
+    collided
+}
+
+/// Whether `copy_path`'s companion `.words` file is absent or matches `draft.text` byte-for-byte.
+/// Fails closed on any non-`NotFound` read error or content mismatch.
+fn words_match_draft(copy_path: &Path, draft: &LiveDraft) -> bool {
+    let words_path = copy_path.with_extension(WORDS);
+    match std::fs::read(&words_path) {
+        Ok(bytes) => bytes == draft.text.as_bytes(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
 struct AsideSnapshot {
     path: PathBuf,
     original_entry_id: String,
@@ -1307,17 +1342,23 @@ impl Files {
         if raw_aside.is_empty() {
             return Ok(0);
         }
+        // Pre-scan all `.copy` files before normalizing or publishing anything so EVERY colliding
+        // source AND occupied deterministic destination is excluded regardless of directory order.
+        let mut collided = collided_copy_paths(&drafts);
         let mut aside: Vec<AsideSnapshot> = Vec::with_capacity(raw_aside.len());
         for path in raw_aside {
+            if collided.contains(&path) {
+                continue;
+            }
             let Some(draft) = read(&path) else {
                 continue;
             };
             let stem = path.file_stem().and_then(|stem| stem.to_str());
             let needs_rename = stem.is_none_or(|stem| ulid::Ulid::from_string(stem).is_err());
             if needs_rename {
-                // Keep non-ULID classification + destination check + non-overwriting publish
-                // atomic under `files-queue.json.lock` so an existing or quarantined destination
-                // `.copy` is NEVER overwritten.
+                // Keep non-ULID classification + destination check + atomic no-clobber publish
+                // under `files-queue.json.lock` so an existing or quarantined destination `.copy`
+                // is NEVER overwritten.
                 let Ok(_lock) = crate::queue::lock_queue_file(&drafts.queue_file()) else {
                     continue;
                 };
@@ -1337,9 +1378,11 @@ impl Files {
                     continue;
                 }
                 let dest = drafts.copy_path_for(&fresh);
-                if !LiveDrafts::rename_no_replace(&path, &dest)? {
-                    // Destination already exists (possibly quarantined or incompatible): preserve
-                    // both files untouched and skip publication.
+                if collided.contains(&dest) || !LiveDrafts::rename_no_replace(&path, &dest)? {
+                    // Destination already exists (possibly quarantined, identical, or differing):
+                    // preserve both files untouched and exclude BOTH from publication/cleanup.
+                    collided.insert(path);
+                    collided.insert(dest);
                     continue;
                 }
                 aside.push(AsideSnapshot {
@@ -1361,6 +1404,8 @@ impl Files {
                 content_id: crate::live_editor::sha256_content_id(&draft.text),
             });
         }
+        // Drop any destination that collided mid-loop after it was already scanned.
+        aside.retain(|snapshot| !collided.contains(&snapshot.path));
         if aside.is_empty() {
             return Ok(0);
         }
@@ -1379,20 +1424,25 @@ impl Files {
                 continue;
             }
             if self.entry(id)?.is_some() {
-                // Revalidate membership, ownership, quarantine, AND content identity under
-                // `files-queue.json.lock` before destructively removing the `.copy` and `.words`.
+                // Revalidate membership, ownership, quarantine, collision state, deterministic
+                // `copy_id` identity, in-pass snapshot, AND `.words` content under
+                // `files-queue.json.lock` before destructively removing `.copy` and `.words`.
                 before_phase1_remove(path);
                 let _lock = crate::queue::lock_queue_file(&drafts.queue_file())?;
-                if matches!(self.membership.is_held(), Ok(true))
+                let collided_now = collided_copy_paths(&drafts);
+                if !collided_now.contains(path)
+                    && matches!(self.membership.is_held(), Ok(true))
                     && read(path).is_some_and(|fresh| {
                         let is_shared = fresh.domain.is_none() && drafts.is_shared();
                         drafts.draft_owned_by_us(&fresh, domain, is_shared)
                             && fresh.actor == self.source.actor
                             && fresh.belongs_to(current)
+                            && copy_id(&fresh) == id
                             && fresh.entry_id == snapshot.original_entry_id
                             && fresh.text.len() as u64 == snapshot.size
                             && crate::live_editor::sha256_content_id(&fresh.text)
                                 == snapshot.content_id
+                            && words_match_draft(path, &fresh)
                     })
                 {
                     LiveDrafts::remove(&path.with_extension(WORDS));
@@ -1417,10 +1467,11 @@ impl Files {
         }
         before_phase2();
         // Phase 2 (inside `files-queue.json.lock`): re-read the queue, revalidate EVERY staged
-        // `.copy` under the lock (membership, ownership, quarantine, content identity), resolve
-        // any name collision from a concurrent process, and publish once.
+        // `.copy` under the lock (collisions, membership, ownership, quarantine, content
+        // identity), resolve any name collision from a concurrent process, and publish once.
         self.queue.mutate(|queue| {
             let raw_queue = self.queue.load_raw().unwrap_or_default();
+            let collided_now = collided_copy_paths(&drafts);
             let cleanup_unused_words = |words_path: &Path, created_words: bool, queue: &[Pending]| {
                 if !created_words {
                     return;
@@ -1440,16 +1491,17 @@ impl Files {
                 if queue.iter().any(|one| one.entry_id() == item.copy.entry_id()) {
                     continue;
                 }
-                let valid = read(&item.path).is_some_and(|fresh| {
-                    let is_shared = fresh.domain.is_none() && drafts.is_shared();
-                    drafts.draft_owned_by_us(&fresh, domain, is_shared)
-                        && fresh.actor == self.source.actor
-                        && fresh.belongs_to(current)
-                        && fresh.entry_id == item.original_entry_id
-                        && fresh.text.len() as u64 == item.copy.size
-                        && crate::live_editor::sha256_content_id(&fresh.text)
-                            == item.copy.content_id
-                });
+                let valid = !collided_now.contains(&item.path)
+                    && read(&item.path).is_some_and(|fresh| {
+                        let is_shared = fresh.domain.is_none() && drafts.is_shared();
+                        drafts.draft_owned_by_us(&fresh, domain, is_shared)
+                            && fresh.actor == self.source.actor
+                            && fresh.belongs_to(current)
+                            && fresh.entry_id == item.original_entry_id
+                            && fresh.text.len() as u64 == item.copy.size
+                            && crate::live_editor::sha256_content_id(&fresh.text)
+                                == item.copy.content_id
+                    });
                 if !valid {
                     cleanup_unused_words(&item.words_path, item.created_words, queue);
                     continue;
@@ -3242,7 +3294,8 @@ mod tests {
         }
 
         // Interleaving B: `self.entry(id)?.is_some()` branch in Phase 1 pauses before destructive
-        // removal while Beta gains evidence and runs `fence_left()`, quarantining the `.copy`.
+        // removal of a genuine landed copy (`copy_id(&copy_draft) == id` and matching `.words`)
+        // while Beta gains evidence and runs `fence_left()`, quarantining the `.copy`.
         {
             let dir = tempfile::tempdir().expect("dir b");
             let state = dir.path().join("state");
@@ -3254,10 +3307,10 @@ mod tests {
 
             let server = FilesServer::new("alpha");
             let root = server.create_drive("owner", "notes");
-            let landed_copy_id = server.create_file(
+            let orig_id = server.create_file(
                 "owner",
                 &root,
-                "page (conflict).md",
+                "page.md",
                 &format!("sha256:{}", "2".repeat(64)),
                 4,
             );
@@ -3277,22 +3330,37 @@ mod tests {
                 Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
             let beta_store =
                 Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
-            alpha_store
-                .pin("notes", "e-orig-landed", 1)
-                .expect("alpha pin");
+            alpha_store.pin("notes", &orig_id, 1).expect("alpha pin");
 
             let drafts_dir = layout.live_drafts_dir();
             std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
-            let mut copy_draft = draft("e-orig-landed");
+            let mut copy_draft = draft(&orig_id);
             copy_draft.domain = None;
             copy_draft.membership = None;
-            // Name the `.copy` with the already-landed ULID entry id so Phase 1 hits the
-            // `self.entry(id)?.is_some()` destructive-removal branch!
+            let landed_copy_id = copy_id(&copy_draft);
+            let cid = crate::live_editor::sha256_content_id(&copy_draft.text);
+            server.add_object(&cid);
             let copy_path = drafts_dir.join(format!("{landed_copy_id}.{ASIDE}"));
             let words_path = copy_path.with_extension(WORDS);
             std::fs::write(&copy_path, serde_json::to_vec(&copy_draft).expect("json"))
-                .expect("write copy");
-            std::fs::write(&words_path, b"existing words").expect("write words");
+                .expect("write genuine copy");
+            // Land the genuine conflict copy under its real deterministic `copy_id`.
+            files.place_copies().expect("stage genuine copy");
+            let mut queued = crate::queue::Queue::new(layout.queue_file.clone())
+                .load_raw()
+                .expect("raw queue");
+            assert_eq!(queued.len(), 1);
+            queued[0].body = None;
+            crate::queue::Queue::new(layout.queue_file.clone())
+                .save(queued.iter())
+                .expect("mark body uploaded");
+            files.flush().expect("land genuine copy");
+            replica.pull();
+
+            // Restore the genuine unstamped `.copy` and matching `.words` (kill before unlink).
+            std::fs::write(&copy_path, serde_json::to_vec(&copy_draft).expect("json"))
+                .expect("restore copy");
+            std::fs::write(&words_path, copy_draft.text.as_bytes()).expect("restore words");
 
             let mut hooked = false;
             files
@@ -3300,7 +3368,7 @@ mod tests {
                     |_| {
                         hooked = true;
                         beta_store
-                            .pin("notes", "e-orig-landed", 1)
+                            .pin("notes", &orig_id, 1)
                             .expect("beta gains evidence");
                         crate::local::fence_left(&layout, at, "beta").expect("beta fence");
                     },
@@ -3466,9 +3534,11 @@ mod tests {
         assert!(legacy_path.is_file());
     }
 
-    /// Blocker 4 (re-check #8): If a `.copy` file's content changes before Phase 1's locked
-    /// destructive removal (`self.entry(id)?.is_some()`), Phase 1 MUST verify content identity
-    /// under `files-queue.json.lock` and preserve the replacement `.copy` and its `.words`.
+    /// Blocker 4 (re-check #8) & Blocker 2 (re-check #9): If a `.copy` file's content OR its
+    /// `.words` file changes before Phase 1's locked removal (`self.entry(id)?.is_some()`), Phase
+    /// 1 MUST verify durable `copy_id` identity AND `.words` content and preserve both `.copy` and
+    /// `.words` across Pass 1, Pass 2, and Pass 3 — while a genuine copy (including one whose
+    /// server entry was deleted/tombstoned after landing) still cleans up properly.
     #[test]
     fn changed_copy_content_before_phase1_removal_is_preserved() {
         use keeper_accounts_api::Role;
@@ -3476,77 +3546,261 @@ mod tests {
         use keeper_testkit::files::{FilesReplica, FilesServer};
         use std::time::Duration;
 
-        let dir = tempfile::tempdir().expect("dir");
-        let state = dir.path().join("state");
-        let layout = Layout::under(&state);
-        let at = "https://hq.example/";
-        std::fs::create_dir_all(&state).expect("state dir");
-        std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
-        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+        let setup_landed_copy = |dir: &tempfile::TempDir, delete_after_landing: bool| {
+            let state = dir.path().join("state");
+            let layout = Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
 
-        let server = FilesServer::new("alpha");
-        let root = server.create_drive("owner", "notes");
-        let landed_copy_id = server.create_file(
-            "owner",
-            &root,
-            "page (conflict).md",
-            &format!("sha256:{}", "2".repeat(64)),
-            4,
-        );
-        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
-        for unit in crate::units("alpha", "ana", "ana.1") {
-            replica.subscribe(unit).expect("subscribe");
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let orig_id = server.create_file(
+                "owner",
+                &root,
+                "page.md",
+                &format!("sha256:{}", "2".repeat(64)),
+                4,
+            );
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let files = Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            let copy_draft = draft(&orig_id);
+            let landed_id = copy_id(&copy_draft);
+            let cid = crate::live_editor::sha256_content_id(&copy_draft.text);
+            server.add_object(&cid);
+
+            // Land the genuine conflict copy under its real deterministic `copy_id`!
+            let drafts_dir = layout.live_drafts_dir();
+            std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+            let copy_path = drafts_dir.join(format!("{landed_id}.{ASIDE}"));
+            let words_path = copy_path.with_extension(WORDS);
+            std::fs::write(&copy_path, serde_json::to_vec(&copy_draft).expect("json"))
+                .expect("write genuine copy");
+            files.place_copies().expect("stage genuine copy");
+            let mut queued = crate::queue::Queue::new(layout.queue_file.clone())
+                .load_raw()
+                .expect("raw queue");
+            assert_eq!(queued.len(), 1);
+            queued[0].body = None;
+            crate::queue::Queue::new(layout.queue_file.clone())
+                .save(queued.iter())
+                .expect("mark body uploaded");
+            let flushed = files.flush().expect("land genuine copy");
+            assert_eq!(flushed.len(), 1);
+            replica.pull();
+            if delete_after_landing {
+                server.delete_entry("owner", &landed_id);
+                replica.pull();
+            }
+            // Restore `.copy` + `.words` to simulate crash after landing and before unlink.
+            std::fs::write(&copy_path, serde_json::to_vec(&copy_draft).expect("json"))
+                .expect("restore copy");
+            std::fs::write(&words_path, copy_draft.text.as_bytes()).expect("restore words");
+            (files, copy_draft, copy_path, words_path)
+        };
+
+        // Case 1: `.copy` content replaced before Phase 1 removal -> survives Pass 1, Pass 2, Pass 3!
+        {
+            let dir = tempfile::tempdir().expect("dir 1");
+            let (files, mut copy_draft, copy_path, words_path) = setup_landed_copy(&dir, false);
+            let mut hooked = false;
+            files
+                .place_copies_with_hooks(
+                    |_| {
+                        hooked = true;
+                        copy_draft.text = "different unsaved words".to_owned();
+                        std::fs::write(
+                            &copy_path,
+                            serde_json::to_vec(&copy_draft).expect("serialize replacement"),
+                        )
+                        .expect("replace copy");
+                    },
+                    || {},
+                )
+                .expect("pass 1");
+            assert!(hooked);
+            for pass in 1..=3 {
+                if pass > 1 {
+                    files.place_copies().expect("repeated recovery pass");
+                }
+                assert!(
+                    copy_path.is_file(),
+                    "replacement .copy must survive recovery pass {pass}"
+                );
+                assert_eq!(
+                    read(&copy_path).expect("read replacement").text,
+                    "different unsaved words"
+                );
+                assert!(
+                    words_path.is_file(),
+                    ".words must survive recovery pass {pass}"
+                );
+            }
         }
-        replica.pull();
 
-        let files = Files::new(at, replica.source("alpha"), None, &layout)
-            .expect("files")
-            .with_receipt_wait(Duration::from_millis(500));
-        files.subscribe_drives().expect("drives");
-        replica.pull();
+        // Case 2: `.words` content modified while `.copy` stays unchanged -> survives Pass 1..3!
+        {
+            let dir = tempfile::tempdir().expect("dir 2");
+            let (files, _copy_draft, copy_path, words_path) = setup_landed_copy(&dir, false);
+            std::fs::write(&words_path, b"different words bytes on disk").expect("tamper words");
+            for pass in 1..=3 {
+                files.place_copies().expect("pass with mismatched words");
+                assert!(
+                    copy_path.is_file(),
+                    ".copy must survive when .words content mismatches (pass {pass})"
+                );
+                assert!(
+                    words_path.is_file(),
+                    "mismatched .words must survive recovery pass {pass}"
+                );
+            }
+        }
 
-        let alpha_store =
-            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
-        alpha_store
-            .pin("notes", "e-orig-changed", 1)
-            .expect("alpha pin");
+        // Case 3: Genuine copy whose server entry was tombstoned (deleted after landing) STILL
+        // cleans up both `.copy` and `.words` cleanly!
+        {
+            let dir = tempfile::tempdir().expect("dir 3");
+            let (files, _copy_draft, copy_path, words_path) = setup_landed_copy(&dir, true);
+            files
+                .place_copies()
+                .expect("clean up genuine tombstoned copy");
+            assert!(
+                !copy_path.exists(),
+                "genuine tombstoned copy must still clean up .copy"
+            );
+            assert!(
+                !words_path.exists(),
+                "genuine tombstoned copy must still clean up .words"
+            );
+        }
+    }
 
-        let drafts_dir = layout.live_drafts_dir();
-        std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
-        let mut copy_draft = draft("e-orig-changed");
-        copy_draft.domain = None;
-        copy_draft.membership = None;
-        let copy_path = drafts_dir.join(format!("{landed_copy_id}.{ASIDE}"));
-        let words_path = copy_path.with_extension(WORDS);
-        std::fs::write(&copy_path, serde_json::to_vec(&copy_draft).expect("json"))
-            .expect("write copy");
-        std::fs::write(&words_path, b"existing words").expect("write words");
+    /// Blocker 3 (re-check #9): When a non-ULID `.copy` targets an already-occupied deterministic
+    /// `<id>.copy` (whether the destination has identical content, differing content, or is
+    /// quarantined, and regardless of directory enumeration order), BOTH the colliding source AND
+    /// the occupied destination MUST be excluded from publication and destructive cleanup across
+    /// both Pass 1 and Pass 2.
+    #[test]
+    fn occupied_deterministic_destination_blocks_both_source_and_destination() {
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use std::time::Duration;
 
-        let mut hooked = false;
-        files
-            .place_copies_with_hooks(
-                |_| {
-                    hooked = true;
-                    copy_draft.text = "different unsaved words".to_owned();
-                    std::fs::write(
-                        &copy_path,
-                        serde_json::to_vec(&copy_draft).expect("serialize replacement"),
-                    )
-                    .expect("replace copy");
-                },
-                || {},
+        for (legacy_name, differing_dest) in [
+            ("00-legacy.copy", false),
+            ("zz-legacy.copy", false),
+            ("00-legacy.copy", true),
+            ("zz-legacy.copy", true),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let state = dir.path().join("state");
+            let layout = Layout::under(&state);
+            let at = "https://hq.example/";
+            std::fs::create_dir_all(&state).expect("state dir");
+            std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+            std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+            let server = FilesServer::new("alpha");
+            let root = server.create_drive("owner", "notes");
+            let orig_id = server.create_file(
+                "owner",
+                &root,
+                "page.md",
+                &format!("sha256:{}", "3".repeat(64)),
+                4,
+            );
+            let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+            for unit in crate::units("alpha", "ana", "ana.1") {
+                replica.subscribe(unit).expect("subscribe");
+            }
+            replica.pull();
+
+            let files = Files::new(at, replica.source("alpha"), None, &layout)
+                .expect("files")
+                .with_receipt_wait(Duration::from_millis(500));
+            files.subscribe_drives().expect("drives");
+            replica.pull();
+
+            let drafts_dir = layout.live_drafts_dir();
+            std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+
+            let source_draft = draft(&orig_id);
+            let ulid_name = copy_id(&source_draft);
+            let dest_path = drafts_dir.join(format!("{ulid_name}.{ASIDE}"));
+            let legacy_path = drafts_dir.join(legacy_name);
+
+            let mut dest_draft = source_draft.clone();
+            if differing_dest {
+                dest_draft.text = "differing eligible destination text\n".to_owned();
+            }
+            std::fs::write(&dest_path, serde_json::to_vec(&dest_draft).expect("json"))
+                .expect("write eligible destination");
+            std::fs::write(
+                &legacy_path,
+                serde_json::to_vec(&source_draft).expect("json"),
             )
-            .expect("place_copies");
+            .expect("write legacy source");
 
-        assert!(hooked);
+            for pass in 1..=2 {
+                files.place_copies().expect("place_copies");
+                assert!(
+                    files.pending().expect("pending").is_empty(),
+                    "neither source nor occupied destination may be published (legacy={legacy_name}, differing={differing_dest}, pass={pass})"
+                );
+                assert!(
+                    legacy_path.is_file() && dest_path.is_file(),
+                    "both colliding files must stay preserved (legacy={legacy_name}, differing={differing_dest}, pass={pass})"
+                );
+                assert_eq!(
+                    read(&dest_path).expect("dest readable").text,
+                    dest_draft.text,
+                    "destination content must remain untouched"
+                );
+                assert_eq!(
+                    read(&legacy_path).expect("source readable").text,
+                    source_draft.text,
+                    "source content must remain untouched"
+                );
+            }
+        }
+    }
+
+    /// Soon #2 (re-check #9): `set_aside_owned` serializes under `files-queue.json.lock` and uses
+    /// atomic no-clobber publication so an existing destination `.copy` is never overwritten and
+    /// both files remain preserved.
+    #[test]
+    fn set_aside_owned_preserves_existing_destination_under_queue_lock() {
+        let dir = tempfile::tempdir().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let drafts = drafts_of(&layout);
+        let d = draft("e-set-aside");
+        let place = drafts.claim_new_place("e-set-aside").expect("claim");
+        drafts.save(&place, &d).expect("save");
+        let src_path = place.path().to_path_buf();
+
+        let dest = drafts.copy_path_for(&d);
+        let mut quarantined = d.clone();
+        quarantined.ambiguous_owner = true;
+        std::fs::write(&dest, serde_json::to_vec(&quarantined).expect("json"))
+            .expect("seed existing dest");
+
         assert!(
-            copy_path.is_file(),
-            "replacement .copy with changed content must NOT be deleted"
+            drafts.set_aside_owned(place, &d).is_err(),
+            "set_aside_owned must fail closed when destination already exists"
         );
-        assert_eq!(
-            read(&copy_path).expect("read replacement").text,
-            "different unsaved words"
-        );
-        assert!(words_path.is_file());
+        assert!(read(&dest).expect("dest preserved").ambiguous_owner);
+        assert!(src_path.is_file(), "source draft stays preserved on error");
     }
 }
