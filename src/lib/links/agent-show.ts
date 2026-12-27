@@ -233,6 +233,8 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
       openPathTarget(event, commitActive, token);
     } else if (canShowView(RIVER_VIEW)) {
       switchViewKeepingDrafts(RIVER_VIEW, commitActive);
+    } else if (!hasViewDoor() && mountedRiver() !== null) {
+      commitActive();
     }
   },
 
