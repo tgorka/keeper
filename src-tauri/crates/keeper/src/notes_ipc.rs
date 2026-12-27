@@ -5719,6 +5719,7 @@ impl FilePicker for NativePicker {
                 picked
                     .into_iter()
                     .filter_map(|path| path.into_path().ok())
+                    .map(crate::picked_ipc::take)
                     .collect(),
             )
         })
@@ -5764,7 +5765,13 @@ pub(crate) async fn attach_picked(
     tokio::task::spawn_blocking(move || {
         chosen
             .iter()
-            .map(|source| resolve_attach_source(&vault, source))
+            .map(|source| {
+                let attached = resolve_attach_source(&vault, source);
+                if let (true, Some(rel)) = (attached.copied, &attached.rel_path) {
+                    crate::picked_ipc::kept_at(source, &vault.root.join(rel));
+                }
+                attached
+            })
             .collect()
     })
     .await

@@ -196,6 +196,8 @@ fn run_phone_rounds(app: &tauri::AppHandle, when: &'static str) -> Vec<String> {
     }
     crate::notes_vault::refresh(app);
     crate::sessions_root::refresh(app);
+    // What an earlier run waited to send may have gone now.
+    let _ = crate::picked_ipc::settle();
     sentences
 }
 

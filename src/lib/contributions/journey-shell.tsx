@@ -54,6 +54,7 @@ import {
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
 import { openKeeperLink } from "@/lib/links/open-link";
+import { pickedFiles } from "@/lib/picked-files";
 import { companionElsewhere } from "@/lib/places/companion-elsewhere";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
@@ -172,10 +173,7 @@ async function pickFolder(): Promise<string | null> {
 /** The system's own chooser, for files or folders to upload by path; `null` when none chosen. */
 async function pickSources(folders: boolean): Promise<string[] | null> {
   const { open } = await import("@tauri-apps/plugin-dialog");
-  const picked = await open({ multiple: true, directory: folders });
-  if (picked === null) return null;
-  const list = Array.isArray(picked) ? picked : [picked];
-  return list.length === 0 ? null : list;
+  return await pickedFiles(await open({ multiple: true, directory: folders }));
 }
 
 /** Subscribe to OS file/folder drag-and-drop events on the current desktop webview. */

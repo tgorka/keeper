@@ -3455,8 +3455,13 @@ impl AccountManager {
             .await
             .map_err(|e| SendError::Upload(format!("could not hold the attached file: {e}")))?;
         let path = dir.join(filename);
-        tokio::fs::write(&path, bytes)
-            .await
+        // On the disk before anybody is told it is held: the file it was made from may be a phone's
+        // copy, which goes then.
+        let held = async {
+            tokio::fs::write(&path, bytes).await?;
+            tokio::fs::File::open(&path).await?.sync_all().await
+        };
+        held.await
             .map_err(|e| SendError::Upload(format!("could not hold the attached file: {e}")))?;
         Ok(registry::HeldAttachment {
             path: path.to_string_lossy().into_owned(),

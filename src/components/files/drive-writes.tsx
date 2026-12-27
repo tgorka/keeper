@@ -43,6 +43,7 @@ import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import type { UploadRunVm } from "@/lib/ipc/gen/UploadRunVm";
 import { renamedPage } from "@/lib/keeperbook/page-naming";
+import { pickedFiles } from "@/lib/picked-files";
 import { REVEAL_LABEL as PLATFORM_REVEAL_LABEL } from "@/lib/stores/platform";
 import { syncErrorMessage } from "@/lib/stores/sync";
 
@@ -342,10 +343,7 @@ function RunningUpload({
 
 /** The paths a person picks with the system's chooser; `null` when they picked nothing. */
 export async function pickUploadSources(folders: boolean): Promise<string[] | null> {
-  const picked = await openDialog({ multiple: true, directory: folders });
-  if (picked === null) return null;
-  const list = Array.isArray(picked) ? picked : [picked];
-  return list.length === 0 ? null : list;
+  return await pickedFiles(await openDialog({ multiple: true, directory: folders }));
 }
 
 /**
