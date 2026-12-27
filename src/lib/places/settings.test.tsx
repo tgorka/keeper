@@ -494,16 +494,18 @@ describe("the Settings feed", () => {
     fireEvent.click(restoredButton as HTMLElement);
     expect(settingsStoneStore.getState().category).toBe("account");
     unmount();
+    await Promise.resolve();
     expect(settingsStoneStore.getState().category).toBeNull();
     expect(settingsStoneStore.getState().returnRow).toBeNull();
   });
 
-  it("resets settingsStoneStore when SettingsPlace unmounts", () => {
+  it("resets settingsStoneStore when SettingsPlace unmounts", async () => {
     const { unmount } = render(<SettingsPlace />);
     const syncRow = place()?.face.rows.find(({ title }) => title === "Sync & drives");
     act(() => syncRow?.target?.to === "elsewhere" && syncRow.target.run());
     expect(settingsStoneStore.getState().category).toBe("sync");
     unmount();
+    await Promise.resolve();
     expect(settingsStoneStore.getState().category).toBeNull();
   });
 

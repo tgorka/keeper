@@ -680,7 +680,7 @@ function StoneBody({
     const cached = BODY_CACHE.get(load);
     if (cached !== undefined) {
       setLoaded({ loader: load, Component: cached });
-      setFailedLoader(null);
+      setFailedLoader((prev) => (prev === load ? null : prev));
       return;
     }
     if (failed) return;
@@ -690,7 +690,7 @@ function StoneBody({
         BODY_CACHE.set(load, Component);
         if (live) {
           setLoaded({ loader: load, Component });
-          setFailedLoader(null);
+          setFailedLoader((prev) => (prev === load ? null : prev));
         }
       },
       (raw: unknown) => {
@@ -1103,7 +1103,18 @@ function Stone({
   const body = useRef<HTMLDivElement>(null);
   const latestFace = useRef(face);
   latestFace.current = face;
-  useEffect(() => () => latestFace.current.onLeave?.(), []);
+  // Defer onLeave by one microtask so React StrictMode's synchronous mount→cleanup→remount
+  // never wipes a pre-selected state (e.g. direct reveal onto a Settings stone category).
+  const stoneMounted = useRef(true);
+  useEffect(() => {
+    stoneMounted.current = true;
+    return () => {
+      stoneMounted.current = false;
+      queueMicrotask(() => {
+        if (!stoneMounted.current) latestFace.current.onLeave?.();
+      });
+    };
+  }, []);
   const wasCrumb = useRef<string | undefined>(undefined);
   const appliedReturnSeq = useRef<number>(face.returnTo?.seq ?? 0);
   const [announcement, setAnnouncement] = useState("");

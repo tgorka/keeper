@@ -1297,9 +1297,10 @@ describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-0
     expect(cancel).toHaveBeenCalledTimes(3);
     dialog.remove();
 
-    // Unmounting Stone calls onLeave once.
+    // Unmounting Stone calls onLeave once (after the StrictMode-safe microtask).
     expect(onLeave).not.toHaveBeenCalled();
     unmount();
+    await Promise.resolve();
     expect(onLeave).toHaveBeenCalledTimes(1);
   });
 

@@ -7,7 +7,7 @@
  *
  * Kept strictly free of static Settings UI imports so `journey lazy JS` stays within budget.
  */
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type {
   PlaceIcon,
   PlaceReturn,
@@ -332,12 +332,16 @@ function SettingsHere() {
     [registry, capabilities, home, folders, homeView, category, returnTo],
   );
   useEffect(() => publishPlace(ID, vm), [vm]);
-  useEffect(
-    () => () => {
-      settingsStoneStore.getState().reset();
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
       publishPlace(ID, null);
-    },
-    [],
-  );
+      queueMicrotask(() => {
+        if (!mounted.current) settingsStoneStore.getState().reset();
+      });
+    };
+  }, []);
   return null;
 }
