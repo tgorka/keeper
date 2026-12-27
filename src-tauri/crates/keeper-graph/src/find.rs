@@ -51,8 +51,8 @@ use crate::ui::{self, Graph};
 
 /// The longest text searched for, in characters, once trimmed.
 pub const MAX_TEXT: usize = 200;
-/// The most entries each list filter (`tags`, `priorities`, `incoming`,
-/// `outgoing`, `properties`) takes.
+/// The most entries each list filter (`tags`, `excluded_tags`, `priorities`,
+/// `incoming`, `outgoing`, `properties`) takes.
 pub const MAX_FILTERS: usize = 16;
 
 /// A `graph.find` input checked: what the query binds.
@@ -63,6 +63,7 @@ pub struct Parsed {
     direct: bool,
     kind: Option<String>,
     tags: Vec<String>,
+    excluded_tags: Vec<String>,
     bands: Vec<i64>,
     incoming: Vec<String>,
     outgoing: Vec<String>,
@@ -91,6 +92,7 @@ impl Parsed {
             && self.text.is_none()
             && self.kind.is_none()
             && self.tags.is_empty()
+            && self.excluded_tags.is_empty()
             && self.bands.is_empty()
             && self.incoming.is_empty()
             && self.outgoing.is_empty()
@@ -107,14 +109,21 @@ impl Parsed {
             || !self.outgoing.is_empty()
             || !self.properties.is_empty()
     }
+
+    /// Whether any filter narrows what an index ranked (including tag exclusions,
+    /// which drop matching nodes after ranking without excluding un-noded files).
+    pub(crate) fn has_filters(&self) -> bool {
+        self.of_nodes() || !self.excluded_tags.is_empty()
+    }
 }
 
 /// `input` checked, or the member it is refused at (`InvalidArgument`).
 ///
 /// # Errors
 ///
-/// The first member out of its bounds: `/text`, `/limit`, `/sort`,
-/// `/after`, `/kind`, `/tags`, `/incoming`, `/outgoing` or `/properties`.
+/// The first member out of its bounds: `/text`, `/limit`, `/sort`, `/after`,
+/// `/kind`, `/tags`, `/excluded_tags`, `/priorities`, `/incoming`, `/outgoing`
+/// or `/properties`.
 pub fn parse(input: &Find) -> Result<Parsed, OpError> {
     let text = match input.text.as_deref().map(str::trim) {
         None => None,
@@ -128,6 +137,7 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
     };
     for (pointer, len) in [
         ("/tags", input.tags.len()),
+        ("/excluded_tags", input.excluded_tags.len()),
         ("/priorities", input.priorities.len()),
         ("/incoming", input.incoming.len()),
         ("/outgoing", input.outgoing.len()),
@@ -168,6 +178,13 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
         .iter()
         .map(|tag| normalise(tag).ok_or_else(|| OpError::invalid_argument("/tags", "not a tag")))
         .collect::<Result<Vec<_>, _>>()?;
+    let excluded_tags = input
+        .excluded_tags
+        .iter()
+        .map(|tag| {
+            normalise(tag).ok_or_else(|| OpError::invalid_argument("/excluded_tags", "not a tag"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     for (pointer, relations) in [
         ("/incoming", &input.incoming),
         ("/outgoing", &input.outgoing),
@@ -195,6 +212,7 @@ pub fn parse(input: &Find) -> Result<Parsed, OpError> {
         direct,
         kind: input.kind.clone(),
         tags,
+        excluded_tags,
         bands,
         incoming: input.incoming.iter().map(|r| r.trim().to_owned()).collect(),
         outgoing: input.outgoing.iter().map(|r| r.trim().to_owned()).collect(),
@@ -337,6 +355,13 @@ fn body(reader: &Reader<'_>, parsed: &Parsed, scope: Option<&Scope>) -> Sql {
         let (carrying, bound) = river::carrying(domain, tag);
         from.push(
             &format!(" AND n.id IN (SELECT nt.node_id {carrying})"),
+            bound,
+        );
+    }
+    for tag in &parsed.excluded_tags {
+        let (carrying, bound) = river::carrying(domain, tag);
+        from.push(
+            &format!(" AND NOT EXISTS (SELECT 1 {carrying} AND nt.node_id = n.id)"),
             bound,
         );
     }

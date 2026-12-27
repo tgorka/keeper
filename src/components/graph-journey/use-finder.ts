@@ -16,8 +16,16 @@
 import { useMemo, useRef, useState } from "react";
 import type { GraphRiverPriority, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
-import type { Atlas, AtlasQuestion, FinderHit } from "./atlas";
-import { type Added, characters, MAX_TEXT, withNamedProperty, withTag } from "./find-rules";
+import type { Atlas, AtlasQuestion, FinderHit, TagOption } from "./atlas";
+import {
+  type Added,
+  addTagFilter,
+  characters,
+  MAX_TEXT,
+  removeTagFilter,
+  toggleTagFilter,
+  withNamedProperty,
+} from "./find-rules";
 import { LINKS_TO } from "./river-edges";
 import { type Results, usePages } from "./use-pages";
 import type { RiverTick } from "./use-river";
@@ -38,6 +46,8 @@ export interface Filters {
   incoming: boolean;
   priorities: GraphRiverPriority[];
   tags: string[];
+  /** Tags excluded from matches (and any tags below them). */
+  excludedTags: string[];
   kind: string | null;
   /** `key=value` pairs. */
   properties: string[];
@@ -47,6 +57,7 @@ export const NO_FILTERS: Filters = {
   incoming: false,
   priorities: [],
   tags: [],
+  excludedTags: [],
   kind: null,
   properties: [],
 };
@@ -56,6 +67,7 @@ export function filtered(filters: Filters): boolean {
     filters.incoming ||
     filters.priorities.length > 0 ||
     filters.tags.length > 0 ||
+    (filters.excludedTags?.length ?? 0) > 0 ||
     filters.kind !== null ||
     filters.properties.length > 0
   );
@@ -87,8 +99,14 @@ export interface Finder {
   setText(text: string): void;
   setScope(scope: SearchScope): void;
   setFilters(filters: Filters): void;
-  /** Add a `#tag` filter, in its canonical form; say why when it is not one. */
-  addTag(raw: string): boolean;
+  /** Add a `#tag` (or `-tag` / `!tag`) filter, in its canonical form; say why when it is not one. */
+  addTag(raw: string, exclude?: boolean): boolean;
+  /** Toggle a tag filter between included (`#tag`) and excluded (`−#tag`). Returns true if moved. */
+  toggleTag(tag: string, fromExcluded: boolean): boolean;
+  /** Remove an included or excluded tag filter. */
+  removeTag(tag: string, fromExcluded: boolean): void;
+  /** Available tags across the active (non-hidden) drives, most used first (when vocabulary is bound). */
+  loadTags?: () => Promise<readonly TagOption[]>;
   /** Add a `key=value` filter; say why when it is not one. */
   addProperty(raw: string): boolean | Promise<boolean>;
   setSort(sort: string): void;
@@ -123,6 +141,13 @@ export function useFinder(
   const [notice, setNotice] = useState<string | null>(null);
   const latest = useRef(filters.properties);
   latest.current = filters.properties;
+  const loadTags = useMemo(
+    () => (atlas === null || !atlas.queries ? undefined : () => atlas.tags(hidden)),
+    [atlas, hidden],
+  );
+  const excludedTags = filters.excludedTags ?? [];
+  const latestTags = useRef({ tags: filters.tags, excludedTags });
+  latestTags.current = { tags: filters.tags, excludedTags };
   // A sort saved on the stone replaces the one picked; an unchosen stone stays `updated`.
   const orderKey = JSON.stringify([stone?.node.id, stone?.view.sort_chosen && stone.view.sort]);
   // Until one is picked here, the stone's: its drives list their members by it.
@@ -152,6 +177,7 @@ export function useFinder(
     if (filters.incoming) question.incoming = [LINKS_TO];
     if (filters.priorities.length > 0) question.priorities = filters.priorities;
     if (filters.tags.length > 0) question.tags = filters.tags;
+    if (excludedTags.length > 0) question.excluded_tags = excludedTags;
     if (filters.kind !== null) question.kind = filters.kind;
     if (filters.properties.length > 0) question.properties = filters.properties;
   }
@@ -186,14 +212,39 @@ export function useFinder(
     setScope,
     setFilters: (next) => {
       setNotice(null);
-      setFilters(next);
+      const merged = { ...NO_FILTERS, ...next };
+      latestTags.current = { tags: merged.tags, excludedTags: merged.excludedTags };
+      setFilters(merged);
     },
-    addTag: (raw) => {
-      const { list, notice } = withTag(filters.tags, raw);
-      setNotice(notice);
-      if (list !== filters.tags) setFilters({ ...filters, tags: list });
-      return notice === null;
+    addTag: (raw, exclude) => {
+      const current = latestTags.current;
+      const next = addTagFilter(current, raw, exclude);
+      setNotice(next.notice);
+      if (next.tags !== current.tags || next.excludedTags !== current.excludedTags) {
+        latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
+        setFilters((now) => ({ ...now, tags: next.tags, excludedTags: next.excludedTags }));
+      }
+      return next.notice === null;
     },
+    toggleTag: (tag, fromExcluded) => {
+      const current = latestTags.current;
+      const next = toggleTagFilter(current, tag, fromExcluded);
+      setNotice(next.notice);
+      if (next.tags !== current.tags || next.excludedTags !== current.excludedTags) {
+        latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
+        setFilters((now) => ({ ...now, tags: next.tags, excludedTags: next.excludedTags }));
+        return true;
+      }
+      return false;
+    },
+    removeTag: (tag, fromExcluded) => {
+      setNotice(null);
+      const current = latestTags.current;
+      const next = removeTagFilter(current, tag, fromExcluded);
+      latestTags.current = { tags: next.tags, excludedTags: next.excludedTags };
+      setFilters((now) => ({ ...now, tags: next.tags, excludedTags: next.excludedTags }));
+    },
+    loadTags,
     addProperty: (raw) => {
       const take = ({ list, notice }: Added) => {
         setNotice(notice);
@@ -208,12 +259,14 @@ export function useFinder(
     setSort: (sort) => (mode === "entries" ? setOrder({ [orderKey]: sort }) : setSearchSort(sort)),
     reset: () => {
       setNotice(null);
+      latestTags.current = { tags: [], excludedTags: [] };
       setFilters(NO_FILTERS);
     },
     clearSearch: () => {
       setScope(null);
       setNotice(null);
       setTextState("");
+      latestTags.current = { tags: [], excludedTags: [] };
       setFilters(NO_FILTERS);
     },
   };

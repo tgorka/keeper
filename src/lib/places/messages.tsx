@@ -31,9 +31,10 @@ import { useNetworksStore } from "@/lib/stores/networks";
 import { usePinsRoomsStore } from "@/lib/stores/pins-rooms";
 import { effectiveIsUnread, unreadOverrideKey, useRoomsStore } from "@/lib/stores/rooms";
 import { useSpacesStore } from "@/lib/stores/spaces";
+import { loadingPlace, MESSAGES_SIGN } from "./later";
 import { publishedStore, publishPlace } from "./published";
 
-const ID = "messages";
+const ID = MESSAGES_SIGN.id;
 const ALERTS = "notifications";
 const COMPANION = "companion";
 
@@ -112,7 +113,10 @@ function lead(clauses: readonly string[]): string {
   return `${said[0].toUpperCase()}${said.slice(1)}.`;
 }
 
-/** What Messages is on the map now; `null` with no chat account and no agent conversation. */
+/**
+ * What Messages is on the map now; `null` with no chat account and no agent conversation. Until it is known whether
+ * there is one, the place says that it is loading.
+ */
 export function messagesVm({
   chats,
   agents,
@@ -128,7 +132,9 @@ export function messagesVm({
     if (!rooms.has(key)) rooms.set(key, room);
   }
   const sessions = (agents?.rows ?? []).filter(({ archived }) => !archived);
-  if (chats === null && sessions.length === 0) return null;
+  if (chats === null && sessions.length === 0) {
+    return agents?.read === "reading" ? loadingPlace(MESSAGES_SIGN) : null;
+  }
 
   const marked = chats?.marked ?? new Map<string, boolean>();
   // A muted room counts, as it does on the dock's badge (`badge.rs`): muting silences, it hides
@@ -225,10 +231,7 @@ export function messagesVm({
   ].filter((part) => part !== null);
 
   return {
-    id: ID,
-    title: "Messages",
-    icon: "mail",
-    cloth: "blue",
+    ...MESSAGES_SIGN,
     folders: [],
     reading,
     face: {

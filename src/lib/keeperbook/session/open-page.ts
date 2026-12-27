@@ -1,5 +1,7 @@
 /** The pages open in this window: one session for each, found again by whoever opens the page once more. */
+import { writesWhenAsked } from "@/lib/draft-writes";
 import { parsePage } from "../format";
+import { finishAll } from "../in-hand";
 import type { PageSessionState } from "../types";
 import { type Orphan, orphansOf } from "./journal";
 import { type JournalHead, journalLocks, journalStore, ownerOf } from "./journal-store";
@@ -104,6 +106,8 @@ async function openPage(
   options: PageSessionOptions & { readonly still: () => boolean },
   principal: string,
   onEntry: (entryId: string) => void,
+  /** Told in the very step in which the page takes over what was set aside. */
+  onOpen: (page: Page) => void,
 ): Promise<Page> {
   const { client, target, entryId } = options;
   const { store = journalStore(), locks = journalLocks() } = options;
@@ -115,11 +119,15 @@ async function openPage(
   let orphans: Orphan[] = [];
   /** Work of theirs that no disk took: it goes with the others, or is among them by now. */
   let left: Orphan | null = null;
+  const owner = ownerOf(principal, target.server, target.domain, entryId);
+  const waits = aside.get(owner);
   try {
-    const owner = ownerOf(principal, target.server, target.domain, entryId);
     let unread = false;
-    const waits = aside.get(owner);
-    if (waits !== undefined && !(await waits.keep())) ({ left } = waits);
+    if (waits !== undefined) {
+      takenUp.add(waits);
+      if (await waits.keep()) isOver(owner, waits);
+      else ({ left } = waits);
+    }
     orphans = await orphansOf(store, locks, owner, principal).catch((error: unknown): Orphan[] => {
       logPage(error);
       // Shown without it, and said so; the page looks for it again by itself.
@@ -189,18 +197,26 @@ async function openPage(
     if (!options.still()) throw new PageOpenFailure("not_held");
     const parts = { principal, store, locks, files, writer, release };
     const page = new Page(options, parts, opening, onEntry);
-    aside.delete(owner);
+    onOpen(page);
+    if (waits !== undefined) isOver(owner, waits);
     return page;
   } catch (error: unknown) {
     // What waits in memory stays with its page there.
     for (const one of orphans) if (one.release !== left?.release) one.release();
     release();
     throw error;
+  } finally {
+    if (waits !== undefined) takenUp.delete(waits);
   }
 }
 
 /** Pages whose person left before any disk took their work: in memory, for the same person alone (INV-1, INV-2). */
 const aside = new Map<string, Page>();
+/**
+ * Those of them that somebody opens this moment. Their work is in that one's hands: written down by itself now, its name would be
+ * let go, and another window would take up the same work.
+ */
+const takenUp = new Set<Page>();
 /** In-flight retirements by page key so a replacement opener waits for old orphan locks to release. */
 const retiring = new Map<string, Promise<void>>();
 
@@ -208,11 +224,22 @@ function setAside(page: Page): void {
   const { owner } = page.journal.head;
   aside.set(owner, page);
   const look = async (): Promise<void> => {
-    if (aside.get(owner) !== page) return;
-    if (await page.keep()) aside.delete(owner);
-    else setTimeout(() => void look().catch(logPage), HELD_MS);
+    if (!(await isAsideNoMore(owner, page))) setTimeout(() => void look().catch(logPage), HELD_MS);
   };
   void look().catch(logPage);
+}
+
+/** The disk or an open page has all of `page`: it is set aside no more. */
+function isOver(owner: string, page: Page): void {
+  if (aside.get(owner) === page) aside.delete(owner);
+}
+
+/** Has the disk take a page that was set aside, unless somebody takes it up; whether it is over with it. */
+async function isAsideNoMore(owner: string, page: Page): Promise<boolean> {
+  if (aside.get(owner) !== page) return true;
+  if (takenUp.has(page) || !(await page.keep())) return false;
+  isOver(owner, page);
+  return true;
 }
 
 function retireShared(key: string, shared: Shared): void {
@@ -259,6 +286,7 @@ let watching = false;
 function watchPrincipal(): void {
   if (watching) return;
   watching = true;
+  writesWhenAsked(keepAll);
   onOwnerChange(() => {
     const principal = principalNow();
     const epoch = principalEpoch();
@@ -295,7 +323,9 @@ function begin(
     epoch,
     still: options.still,
     target: options.target,
-    opening: openPage(options, principal, moved),
+    opening: openPage(options, principal, moved, (page) => {
+      mine.page = page;
+    }),
     page: null,
     users: 0,
     ending: null,
@@ -303,13 +333,8 @@ function begin(
     retired: false,
   };
   open.set(key, mine);
-  mine.opening.then(
-    (page) => {
-      mine.page = page;
-    },
-    // Whoever asked for it is told.
-    () => forget(mine),
-  );
+  // Whoever asked for it is told.
+  mine.opening.catch(() => forget(mine));
   return mine;
 }
 
@@ -487,6 +512,24 @@ export function unsentHere(principal: string | null = principalNow()): JournalHe
 export const mayGo = (): boolean =>
   aside.size === 0 &&
   [...open.values()].every(({ page }) => page === null || !page.hasUnsent || page.journal.kept);
+
+/**
+ * keeper quits or locks: what is in hand goes on its page, and every page of this window on the device's disk, also what the disk
+ * refused before. Whether nothing would be lost if the window went now.
+ */
+export async function keepAll(): Promise<boolean> {
+  const finished = finishAll();
+  const written = () =>
+    Promise.all([
+      ...[...open.values()].map(({ page }) => page?.written()),
+      ...[...aside].map(([owner, page]) => isAsideNoMore(owner, page)),
+    ]);
+  // Not after what is in hand: a picture takes its time, and the ink is safe without it.
+  await written();
+  const had = await finished;
+  await written();
+  return had && mayGo();
+}
 
 /** The pages open here whose work is with the others, though a journal may still wait for the file to have it. */
 export function sentHere(principal: string | null = principalNow()): Set<string> {
