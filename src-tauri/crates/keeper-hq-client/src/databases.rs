@@ -372,9 +372,32 @@ impl Authorization {
         std::fs::create_dir_all(server_dir(data_dir, server))?;
         let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         let staged = path.with_extension("json.new");
-        let written = std::fs::File::create(&staged)
-            .and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all()))
-            .and_then(|()| std::fs::rename(&staged, path));
+        let written = match std::fs::symlink_metadata(&staged) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "staged authorization path is a symlink",
+            )),
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => std::fs::File::create(&staged)
+                .and_then(|mut file| {
+                    if !file.metadata()?.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged authorization path is not a regular file",
+                        ));
+                    }
+                    file.write_all(&bytes).and_then(|()| file.sync_all())
+                })
+                .and_then(|()| {
+                    if !std::fs::symlink_metadata(&staged)?.file_type().is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "staged authorization path is not a regular file",
+                        ));
+                    }
+                    std::fs::rename(&staged, path)
+                }),
+        };
         if written.is_err() {
             let _ = std::fs::remove_file(&staged);
         }
@@ -565,5 +588,62 @@ mod tests {
             Authorization::load(dir.path(), &a),
             Authorization::default()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_a_fifo_and_removes_it_without_replacing_authorization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = server("https://hq.example.org");
+        let before = Authorization {
+            open: vec!["alpha".to_owned()],
+            ..Authorization::default()
+        };
+        before.save(dir.path(), &a).expect("initial save");
+        let path = authorization_file(dir.path(), &a);
+        let staged = path.with_extension("json.new");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&staged)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        let pipe = staged.clone();
+        let reader = std::thread::spawn(move || std::fs::read(pipe));
+        let err = Authorization::default()
+            .save(dir.path(), &a)
+            .expect_err("fifo must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        reader.join().expect("reader joins").expect("reader reads");
+        assert!(!staged.exists(), "fifo must be removed after refusal");
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .expect("authorization exists")
+                .file_type()
+                .is_file(),
+            "authorization.json must remain a regular file"
+        );
+        assert_eq!(Authorization::load(dir.path(), &a), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_refuses_a_symlink_without_truncating_its_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = server("https://hq.example.org");
+        let target = dir.path().join("other.txt");
+        std::fs::write(&target, b"keep me").expect("write target");
+        let path = authorization_file(dir.path(), &a);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        let staged = path.with_extension("json.new");
+        std::os::unix::fs::symlink(&target, &staged).expect("symlink");
+        let err = Authorization::default()
+            .save(dir.path(), &a)
+            .expect_err("symlink must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(
+            std::fs::symlink_metadata(&staged).is_err(),
+            "symlink must be removed after refusal"
+        );
+        assert_eq!(std::fs::read(&target).expect("read target"), b"keep me");
     }
 }
