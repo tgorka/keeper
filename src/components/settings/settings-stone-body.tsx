@@ -235,20 +235,21 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
   // `view.focusRiver("place")` in `use-walk.ts` and `PlaceStone`'s subhead focus cannot steal
   // focus back; clears only matching `focusSeq` once landed so StrictMode double-effects and
   // delayed `LateSettingsPlace` / async section hydration survive intact (all-in-river E02-REQ-05).
+  // Bounded by a 3 s timeout and cancelled immediately on user pointer/keyboard input so an empty
+  // section or permanently disabled target never leaks the observer or hijacks focus/scroll.
   useEffect(() => {
     const root = containerRef.current;
     if (focusSection === null || root === null || !stoneIds.includes(focusSection)) {
       return;
     }
     let cancelled = false;
+    let scrolledSection = false;
     let raf: number | null = null;
     const seq = focusSeq;
 
     const resolveTarget = (sectionEl: HTMLElement): HTMLElement | null => {
       if (focusId !== null) {
-        const named =
-          sectionEl.querySelector<HTMLElement>(`#${CSS.escape(focusId)}`) ??
-          root.ownerDocument.getElementById(focusId);
+        const named = sectionEl.querySelector<HTMLElement>(`#${CSS.escape(focusId)}`);
         if (named === null) return null;
         if (/^H[1-6]$/.test(named.tagName) && !named.hasAttribute("tabindex")) {
           named.tabIndex = -1;
@@ -274,6 +275,24 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
       return sectionEl;
     };
 
+    const detach = () => {
+      cancelled = true;
+      if (raf !== null) {
+        cancelAnimationFrame(raf);
+        raf = null;
+      }
+      clearTimeout(timer);
+      observer.disconnect();
+      root.removeEventListener("pointerdown", abort, true);
+      root.removeEventListener("keydown", abort, true);
+    };
+
+    const abort = () => {
+      if (cancelled) return;
+      detach();
+      settingsStoneStore.getState().clearFocus(seq);
+    };
+
     const tryLand = (): boolean => {
       if (cancelled) return false;
       const sectionEl = root.querySelector<HTMLElement>(
@@ -286,12 +305,16 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
       if (target === null) {
         return false;
       }
-      sectionEl.scrollIntoView?.({ block: "nearest" });
+      if (!scrolledSection) {
+        scrolledSection = true;
+        sectionEl.scrollIntoView?.({ block: "nearest" });
+      }
       target.focus();
       if (target.ownerDocument.activeElement !== target) {
         return false;
       }
       target.scrollIntoView?.({ block: "nearest" });
+      detach();
       settingsStoneStore.getState().clearFocus(seq);
       return true;
     };
@@ -300,15 +323,16 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
       if (cancelled || raf !== null) return;
       raf = requestAnimationFrame(() => {
         raf = null;
-        if (tryLand()) {
-          observer.disconnect();
-        }
+        tryLand();
       });
     };
 
     const observer = new MutationObserver(() => {
       schedule();
     });
+    const timer = setTimeout(abort, 3_000);
+    root.addEventListener("pointerdown", abort, true);
+    root.addEventListener("keydown", abort, true);
     observer.observe(root, {
       childList: true,
       subtree: true,
@@ -318,9 +342,7 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
     schedule();
 
     return () => {
-      cancelled = true;
-      if (raf !== null) cancelAnimationFrame(raf);
-      observer.disconnect();
+      detach();
     };
   }, [focusSection, focusId, focusSeq, stoneIds]);
 

@@ -25,7 +25,7 @@ vi.mock("@/lib/ipc/client", async (original) => ({
 import { NO_TOPS, RiverStoneFace } from "@/components/graph-journey/river-stone-face";
 import type { Finder } from "@/components/graph-journey/use-finder";
 import { FolderTextsStone } from "@/components/settings/folder-texts-stone";
-import { resetTextsForTest } from "@/components/settings/proposed-texts";
+import { FolderTexts, resetTextsForTest, TEXTS_NONE } from "@/components/settings/proposed-texts";
 import type { GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import {
   proposedTextFate,
@@ -238,6 +238,24 @@ describe("FolderTextsStone (E02-REQ-06)", () => {
     fireEvent.keyDown(approveBtn, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("resets open proposals when FolderTexts switches folders and shows TEXTS_NONE for an empty folder", async () => {
+    const first = { ...studyFixture(), texts: [textFixture("one")] };
+    const second = { ...studyFixture(), id: "m-empty", title: "empty", texts: [] };
+    answerWith([first, second]);
+
+    const { rerender } = render(<FolderTexts at={AT} />);
+    expect(await screen.findByRole("list", { name: "Texts of study" })).toBeInTheDocument();
+
+    // Switching to another folder resets the prior list immediately and shows TEXTS_NONE when empty.
+    rerender(
+      <FolderTexts
+        at={{ server: AT.server, domain: AT.domain, folder: "m-empty", title: "empty" }}
+      />,
+    );
+    expect(await screen.findByText(TEXTS_NONE)).toBeInTheDocument();
+    expect(screen.queryByRole("list", { name: "Texts of study" })).toBeNull();
+  });
 });
 
 describe("RiverStoneFace coexistence with PlaceStrip and inline proposed texts", () => {
@@ -330,12 +348,15 @@ describe("RiverStoneFace coexistence with PlaceStrip and inline proposed texts",
       </ul>,
     );
 
-    // Both the waiting-texts bar and PlaceStrip coexist cleanly above the list.
+    // Both the waiting-texts bar and PlaceStrip coexist cleanly above the list, with Sort/Filter visible.
     expect(screen.getByRole("button", { name: "2 texts wait for you" })).toBeInTheDocument();
     expect(screen.getByText("Recordings strip")).toBeInTheDocument();
     expect(screen.getByText("study")).toBeInTheDocument();
+    expect(screen.getByLabelText("Sort files")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Filter in study" })).toBeInTheDocument();
 
-    // Opening the inline review swaps out the list for the review panel while keeping the stone header.
+    // Opening the inline review swaps out the list for the review panel while keeping the stone header
+    // and hiding Sort/Filter so an invisible filter never eats Escape.
     rerender(
       <ul>
         <RiverStoneFace
@@ -368,5 +389,7 @@ describe("RiverStoneFace coexistence with PlaceStrip and inline proposed texts",
     expect(screen.getByText("study")).toBeInTheDocument();
     expect(screen.getByTestId("inline-review")).toBeInTheDocument();
     expect(screen.queryByText("Recordings strip")).toBeNull();
+    expect(screen.queryByLabelText("Sort files")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Filter in study" })).toBeNull();
   });
 });

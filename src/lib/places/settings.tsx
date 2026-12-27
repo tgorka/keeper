@@ -319,10 +319,22 @@ function SettingsHere() {
   const general = home?.drives.find(({ kind }) => kind === "general")?.domain ?? null;
   const find = useCallback(() => findSettingsFolder(general ?? ""), [general]);
   const { folders } = useDriveFolders(general === null ? null : find);
+  const categories = useMemo(
+    () => settingsCategories(registry, capabilities),
+    [registry, capabilities],
+  );
+  const hasCategory =
+    category === null ||
+    categories.some((candidate) => candidate.id === category && candidate.sections.length > 0);
+  useEffect(() => {
+    if (!hasCategory) {
+      settingsStoneStore.getState().reset();
+    }
+  }, [hasCategory]);
   const vm = useMemo(
     () =>
       settingsVm({
-        categories: settingsCategories(registry, capabilities),
+        categories,
         home,
         folders,
         homeView,
@@ -330,7 +342,7 @@ function SettingsHere() {
         returnTo,
         go,
       }),
-    [registry, capabilities, home, folders, homeView, category, returnTo],
+    [categories, home, folders, homeView, category, returnTo],
   );
   useEffect(() => publishPlace(ID, vm), [vm]);
   const mounted = useRef(true);

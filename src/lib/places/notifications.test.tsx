@@ -281,6 +281,28 @@ describe("the texts a model proposed", () => {
     });
     expect(proposedTextsStoneStore.getState().folders).toEqual([folders[0], folders[1]]);
 
+    // An out-of-order slower poll never overwrites a newer refreshTexts() result.
+    let resolveStale:
+      | ((value: { folders: typeof folders; elsewhere: number; unread: string[] }) => void)
+      | null = null;
+    vi.mocked(proposedTextFolders).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStale = resolve;
+        }),
+    );
+    const staleCall = refreshTexts();
+    waiting(folders[0]);
+    await act(async () => {
+      await refreshTexts();
+    });
+    expect(proposedTextsStoneStore.getState().folders).toEqual([folders[0]]);
+    await act(async () => {
+      resolveStale?.({ folders: [folders[0], folders[1]], elsewhere: 0, unread: [] });
+      await staleCall;
+    });
+    expect(proposedTextsStoneStore.getState().folders).toEqual([folders[0]]);
+
     // Without the River: falls back cleanly to Settings › Local socket.
     riverFailureStore.getState().setFailed(true);
     primaryViewStore.setState({ view: "inbox" });

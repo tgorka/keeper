@@ -405,6 +405,8 @@ export interface PlaceTie {
   link: string;
   verb: string;
   inward?: boolean;
+  /** Optional kind for map-native rendering (e.g. `"texts"` rendered by triple on desktop folder stones). */
+  kind?: "texts";
   /** Said on the stone itself while a person stands there, and pressed for `run`. */
   says?: string;
   /** Go there: what the menu of that stone offers. */

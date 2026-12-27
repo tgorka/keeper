@@ -1053,4 +1053,23 @@ describe("RoomGround bridge for Back and Forward", () => {
     expect(map.room?.width).toBe(648);
     expect(map.room?.stones).toBe(NOTES_STONES);
   });
+
+  it("does not restore focus to the opener when leaving a room with an explicit commit callback (M4)", async () => {
+    render(<AppShell />);
+    go("journey");
+    const row = screen.getByRole("button", { name: "Open Sync" });
+    row.focus();
+    fireEvent.click(row);
+    await inRoom();
+    expect(view()).toBe("sync");
+
+    // Leaving via an explicit `onCommit` (as openSetting / openProposedTexts do) must NOT call
+    // `focusOpener` back onto `row`, so focus stays free for the newly opened stone destination.
+    const committed = vi.fn();
+    act(() => primaryViewStore.getState().setView(RIVER_VIEW, committed));
+    await act(async () => {});
+    expect(committed).toHaveBeenCalledTimes(1);
+    expect(view()).toBe("journey");
+    expect(row).not.toHaveFocus();
+  });
 });

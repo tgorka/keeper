@@ -436,6 +436,14 @@ export function FolderTexts({ at, onChanged }: { at: TextsFolder; onChanged?: ()
       if (mine === turn.current) setFailed(syncErrorMessage(raw, NOT_READ));
     }
   }, [server, domain, folder]);
+  const lastKey = useRef(key);
+  useEffect(() => {
+    if (lastKey.current !== key) {
+      lastKey.current = key;
+      setOpen(null);
+      setFailed(null);
+    }
+  }, [key]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a press that ended left another list.
   useEffect(() => {
     void read();
@@ -544,6 +552,9 @@ export function FolderTexts({ at, onChanged }: { at: TextsFolder; onChanged?: ()
           </div>
           <p className="text-muted-foreground text-xs">{TEXTS_REFUSING}</p>
         </div>
+      )}
+      {all === 0 && decided.length === 0 && failed === null && said === undefined && (
+        <p className="text-muted-foreground text-sm">{TEXTS_NONE}</p>
       )}
       {failed !== null && <NotRead sentence={failed} onAgain={() => void read()} />}
       {said !== undefined && (

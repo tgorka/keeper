@@ -149,6 +149,7 @@ function textTies({ texts }: NoticeSignals): PlaceTie[] {
     return {
       link,
       verb: "Tells of",
+      kind: "texts",
       says: several ? `${textsWait(count)} in ${domain}` : textsWait(count),
       run: target.to === "elsewhere" ? target.run : undefined,
     };

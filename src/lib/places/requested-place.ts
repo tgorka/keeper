@@ -69,9 +69,13 @@ export const requestedNodeStore = createStore<RequestedNodeState>()(() => ({
 
 let pendingPlaceMeta: { seq: number; own: boolean; onArrive?: () => void } | null = null;
 let pendingNodeMeta: { seq: number; onArrive?: (located: LocatedRiverNode) => void } | null = null;
+let inFlightPlaceSeq: number | null = null;
+let inFlightNodeSeq: number | null = null;
 
 /** Request that the river map stand on `placeId` as soon as that place is published. */
 export function requestRiverPlace(placeId: string, options?: RequestRiverPlaceOptions): void {
+  forgetNodeRequest();
+  inFlightPlaceSeq = null;
   requestedPlaceStore.setState((state) => {
     const seq = state.seq + 1;
     pendingPlaceMeta =
@@ -84,6 +88,8 @@ export function requestRiverPlace(placeId: string, options?: RequestRiverPlaceOp
 
 /** Request that the river map travel to a node link (`keeper://d/<domain>/node/<id>`). */
 export function requestRiverNode(link: string, options?: RequestRiverNodeOptions): void {
+  forgetRequest();
+  inFlightNodeSeq = null;
   requestedNodeStore.setState((state) => {
     const seq = state.seq + 1;
     pendingNodeMeta = options?.onArrive !== undefined ? { seq, onArrive: options.onArrive } : null;
@@ -94,15 +100,19 @@ export function requestRiverNode(link: string, options?: RequestRiverNodeOptions
 /** Nobody answers it any more: `seq` rises, so whoever asked can tell that from an answer. */
 function forgetRequest(): void {
   pendingPlaceMeta = null;
+  const activeInFlight = inFlightPlaceSeq !== null;
+  inFlightPlaceSeq = null;
   requestedPlaceStore.setState(({ placeId, seq }) =>
-    placeId === null ? { placeId, seq } : { placeId: null, seq: seq + 1 },
+    placeId === null && !activeInFlight ? { placeId, seq } : { placeId: null, seq: seq + 1 },
   );
 }
 
 function forgetNodeRequest(): void {
   pendingNodeMeta = null;
+  const activeInFlight = inFlightNodeSeq !== null;
+  inFlightNodeSeq = null;
   requestedNodeStore.setState(({ link, seq }) =>
-    link === null ? { link, seq } : { link: null, seq: seq + 1 },
+    link === null && !activeInFlight ? { link, seq } : { link: null, seq: seq + 1 },
   );
 }
 
@@ -270,19 +280,30 @@ export function useRequestedPlace(
       if (placeId === null || !placesById.has(placeId)) return;
       const meta = pendingPlaceMeta?.seq === seq ? pendingPlaceMeta : null;
       pendingPlaceMeta = null;
+      inFlightPlaceSeq = seq;
       requestedPlaceStore.setState({ placeId: null, seq });
       const going = meta?.own
         ? goPlaceRef.current(placeId, { own: true })
         : goPlaceRef.current(placeId);
-      void going.then((went) => {
-        if (went) {
-          if (requestedPlaceStore.getState().seq === seq) {
-            meta?.onArrive?.();
+      void going.then(
+        (went) => {
+          if (inFlightPlaceSeq === seq) inFlightPlaceSeq = null;
+          if (went) {
+            if (
+              requestedPlaceStore.getState().seq === seq &&
+              primaryViewStore.getState().view === RIVER_VIEW
+            ) {
+              meta?.onArrive?.();
+            }
+          } else if (requestedPlaceStore.getState().seq === seq) {
+            requestedPlaceStore.setState({ placeId: null, seq: seq + 1 });
           }
-        } else if (requestedPlaceStore.getState().seq === seq) {
-          requestedPlaceStore.setState({ placeId: null, seq: seq + 1 });
-        }
-      }, logFailure("places.requested"));
+        },
+        (error) => {
+          if (inFlightPlaceSeq === seq) inFlightPlaceSeq = null;
+          logFailure("places.requested")(error);
+        },
+      );
     };
     tryOpen();
     return requestedPlaceStore.subscribe(tryOpen);
@@ -320,16 +341,27 @@ export function useRequestedNode(
       if (link === null) return;
       const meta = pendingNodeMeta?.seq === seq ? pendingNodeMeta : null;
       pendingNodeMeta = null;
+      inFlightNodeSeq = seq;
       requestedNodeStore.setState({ link: null, seq });
-      void goNodeRef.current(link).then((located) => {
-        if (located !== null) {
-          if (requestedNodeStore.getState().seq === seq) {
-            meta?.onArrive?.(located);
+      void goNodeRef.current(link).then(
+        (located) => {
+          if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
+          if (located !== null) {
+            if (
+              requestedNodeStore.getState().seq === seq &&
+              primaryViewStore.getState().view === RIVER_VIEW
+            ) {
+              meta?.onArrive?.(located);
+            }
+          } else if (requestedNodeStore.getState().seq === seq) {
+            requestedNodeStore.setState({ link: null, seq: seq + 1 });
           }
-        } else if (requestedNodeStore.getState().seq === seq) {
-          requestedNodeStore.setState({ link: null, seq: seq + 1 });
-        }
-      }, logFailure("places.requestedNode"));
+        },
+        (error) => {
+          if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
+          logFailure("places.requestedNode")(error);
+        },
+      );
     };
     tryOpen();
     return requestedNodeStore.subscribe(tryOpen);
@@ -350,6 +382,8 @@ export function resetRequestedPlaceForTest(): void {
   clearPendingRiver();
   pendingPlaceMeta = null;
   pendingNodeMeta = null;
+  inFlightPlaceSeq = null;
+  inFlightNodeSeq = null;
   requestedPlaceStore.setState({ placeId: null, seq: 0 });
   requestedNodeStore.setState({ link: null, seq: 0 });
 }

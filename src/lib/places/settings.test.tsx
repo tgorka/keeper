@@ -373,6 +373,25 @@ describe("the Settings feed", () => {
     expect(place()?.face.crumb).toBeUndefined();
   });
 
+  it("resets stale category and focus when an active category disappears from capabilities", async () => {
+    render(<SettingsPlace />);
+    act(() => {
+      settingsStoneStore.getState().openSection("notes", "notes-search");
+    });
+    expect(place()?.face.crumb).toBe("Notes");
+
+    // Disable notes capability so the Notes category disappears.
+    act(() => {
+      capabilitiesStore.setState({
+        capabilities: { ...ALL, notes: false },
+        hydrated: true,
+      });
+    });
+    await waitFor(() => expect(settingsStoneStore.getState().category).toBeNull());
+    expect(settingsStoneStore.getState().focusSection).toBeNull();
+    expect(place()?.face.crumb).toBeUndefined();
+  });
+
   it("restores exact scrollTop and category focus on All settings and blurs typing fields on first Escape", async () => {
     const FakeBody = ({ bodyKey }: PlaceBodyProps) => (
       <div data-testid="fake-body" data-category={bodyKey}>

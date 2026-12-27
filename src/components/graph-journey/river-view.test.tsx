@@ -26,6 +26,8 @@ import type {
 } from "@/lib/core/gen/operations";
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
+import { openProposedTexts } from "@/lib/open-setting";
+import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { keepQuiet } from "@/lib/quiet";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
@@ -36,6 +38,7 @@ import { settingsUiStore } from "@/lib/stores/settings-ui";
 import {
   findNodes,
   RIVER_DOMAIN,
+  RIVER_DRIVES,
   RIVER_IDS,
   riverFrame,
   riverLeafText,
@@ -301,18 +304,129 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
       expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
         `Review ${RIVER_IDS.root} (${RIVER_DOMAIN.domain})`,
       );
+      // Sort and Filter controls stay hidden while inline review is open.
+      expect(screen.queryByLabelText("Sort files")).toBeNull();
       expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
       expect(settingsUiStore.getState().reveal).toBeNull();
 
       fireEvent.click(screen.getByRole("button", { name: "Trigger change" }));
       expect(onChangedSpy).toHaveBeenCalledTimes(1);
 
+      // Closing returns focus directly to the waiting-texts bar button (not the stone rim).
       fireEvent.click(screen.getByRole("button", { name: "Back to folder" }));
       expect(screen.queryByTestId("fake-folder-texts")).toBeNull();
-      expect(
-        await screen.findByRole("button", { name: "4 texts wait for you" }),
-      ).toBeInTheDocument();
+      const restoredBar = await screen.findByRole("button", { name: "4 texts wait for you" });
+      await waitFor(() => expect(restoredBar).toHaveFocus());
+
+      // Reopen, clear waiting folders so none wait, and close: focus falls back to the stone button.
+      fireEvent.click(restoredBar);
+      expect(await screen.findByTestId("fake-folder-texts")).toBeInTheDocument();
+      act(() => proposedTextsStoneStore.getState().setFolders([]));
+      fireEvent.click(screen.getByRole("button", { name: "Back to folder" }));
+      await waitFor(() => expect(button(RIVER_IDS.root)).toHaveFocus());
     } finally {
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("focuses Back to folder and closes on Escape when the lazy FolderTextsPanel chunk fails to load", async () => {
+    fakeClient();
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      folderTexts: async () => {
+        throw new Error("chunk unavailable");
+      },
+    };
+    proposedTextsStoneStore.getState().setFolders([
+      {
+        server: RIVER_DOMAIN.server,
+        domain: RIVER_DOMAIN.domain,
+        id: RIVER_IDS.root,
+        link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.root}`,
+        title: "Root",
+        count: 2,
+        newest: "j1",
+        newestAtMs: 1_000,
+      },
+    ]);
+    try {
+      render(<RiverView shell={shell} />);
+      fireEvent.click(await screen.findByRole("button", { name: "2 texts wait for you" }));
+      expect(await screen.findByText("This could not be loaded.")).toBeInTheDocument();
+      const backBtn = screen.getByRole("button", { name: "Back to folder" });
+      await waitFor(() => expect(backBtn).toHaveFocus());
+      fireEvent.keyDown(backBtn, { key: "Escape" });
+      expect(screen.queryByText("This could not be loaded.")).toBeNull();
+      const restoredBar = await screen.findByRole("button", { name: "2 texts wait for you" });
+      await waitFor(() => expect(restoredBar).toHaveFocus());
+    } finally {
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("uncovers a hidden drive before opening inline proposed texts and cleans up on travel failure", async () => {
+    resetRequestedPlaceForTest();
+    const fake = fakeClient(RIVER_DRIVES);
+    const secondDrive = RIVER_DRIVES[1];
+    const FakeFolderTexts: NonNullable<
+      Awaited<ReturnType<NonNullable<JourneyShell["folderTexts"]>>>
+    > = ({ at, onClose }) => (
+      <div data-testid="fake-folder-texts">
+        <span>{`Review ${at.folder} (${at.domain})`}</span>
+        <button type="button" onClick={onClose}>
+          Back to folder
+        </button>
+      </div>
+    );
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      folderTexts: async () => FakeFolderTexts,
+    };
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={shell} />);
+      await waitFor(() => expect(screen.getByText("All drives")).toBeInTheDocument());
+
+      // Hide the second drive via its drive toggle pill.
+      const toggle = screen.getByRole("button", { name: new RegExp(secondDrive.domain, "i") });
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle).toHaveAttribute("aria-pressed", "false"));
+
+      // Request proposed texts on a folder in the hidden second drive: River uncovers it and opens inline review.
+      const targetId = RIVER_IDS.notes;
+      openProposedTexts({
+        server: secondDrive.server,
+        domain: secondDrive.domain,
+        folder: targetId,
+        link: `keeper://d/${secondDrive.domain}/node/${targetId}`,
+        title: "Notes",
+      });
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
+        `Review ${targetId} (${secondDrive.domain})`,
+      );
+      expect(proposedTextsStoneStore.getState().openFolder).toMatchObject({
+        server: secondDrive.server,
+        domain: secondDrive.domain,
+        folder: targetId,
+      });
+
+      // Close and simulate travel failure on a subsequent request: openFolder stays null cleanly.
+      fireEvent.click(screen.getByRole("button", { name: "Back to folder" }));
+      expect(screen.queryByTestId("fake-folder-texts")).toBeNull();
+
+      fake.fail = STORAGE_FAILED;
+      openProposedTexts({
+        server: secondDrive.server,
+        domain: secondDrive.domain,
+        folder: RIVER_IDS.journal,
+        link: `keeper://d/${secondDrive.domain}/node/${RIVER_IDS.journal}`,
+        title: "Journal",
+      });
+      await screen.findByRole("alert");
+      expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
+    } finally {
+      fake.fail = null;
+      resetRequestedPlaceForTest();
       resetProposedTextsStoneForTest();
     }
   });

@@ -234,6 +234,7 @@ describe("useRequestedPlace", () => {
     ]);
 
     // 1. Committed arrival runs onArrive and passes { own: true }.
+    primaryViewStore.setState({ view: RIVER_VIEW });
     const onArrive = vi.fn();
     const goPlace = vi.fn(async () => true);
     requestRiverPlace("settings", { own: true, onArrive });
@@ -305,5 +306,73 @@ describe("useRequestedNode", () => {
     expect(refused).not.toHaveBeenCalled();
     expect(requestedNodeStore.getState().link).toBeNull();
     unmount();
+  });
+
+  it("cancels in-flight place and node onArrive callbacks when leaving the River before resolution, and cross-cancels superseding requests", async () => {
+    const places = new Map<string, PlaceVm>([
+      ["settings", { id: "settings", title: "Settings" } as PlaceVm],
+    ]);
+    let resolvePlace = (_: boolean) => {};
+    const goPlace = vi.fn(() => new Promise<boolean>((resolve) => (resolvePlace = resolve)));
+    let resolveNode = (_: LocatedRiverNode | null) => {};
+    const goNode = vi.fn(
+      () => new Promise<LocatedRiverNode | null>((resolve) => (resolveNode = resolve)),
+    );
+
+    const placeHook = renderHook(() => useRequestedPlace(places, goPlace, false));
+    const nodeHook = renderHook(() => useRequestedNode(goNode, false));
+
+    // 1. Leave River while goPlace is pending: seq bumps once and onArrive never fires even if returning to River.
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const placeArrive = vi.fn();
+    act(() => requestRiverPlace("settings", { own: true, onArrive: placeArrive }));
+    const seqAfterStart = requestedPlaceStore.getState().seq;
+    act(() => primaryViewStore.setState({ view: "files" as PrimaryView }));
+    expect(requestedPlaceStore.getState().seq).toBe(seqAfterStart + 1);
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await act(async () => resolvePlace(true));
+    expect(placeArrive).not.toHaveBeenCalled();
+
+    // 2. Leave River while goNode is pending: seq bumps once and onArrive never fires.
+    const nodeArrive = vi.fn();
+    act(() => requestRiverNode("keeper://d/alpha/node/m-study", { onArrive: nodeArrive }));
+    const nodeSeqAfterStart = requestedNodeStore.getState().seq;
+    act(() => primaryViewStore.setState({ view: "files" as PrimaryView }));
+    expect(requestedNodeStore.getState().seq).toBe(nodeSeqAfterStart + 1);
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await act(async () =>
+      resolveNode({
+        server: "https://hq.example",
+        domain: "alpha",
+        node: "m-study",
+        title: "study",
+      }),
+    );
+    expect(nodeArrive).not.toHaveBeenCalled();
+
+    // 3. Cross-cancellation: requestRiverNode cancels an in-flight requestRiverPlace, and vice versa.
+    const supersededPlace = vi.fn();
+    act(() => requestRiverPlace("settings", { own: true, onArrive: supersededPlace }));
+    const nextNodeArrive = vi.fn();
+    act(() => requestRiverNode("keeper://d/alpha/node/m-study", { onArrive: nextNodeArrive }));
+    await act(async () => resolvePlace(true));
+    expect(supersededPlace).not.toHaveBeenCalled();
+
+    const supersedingPlace = vi.fn();
+    act(() => requestRiverPlace("settings", { own: true, onArrive: supersedingPlace }));
+    await act(async () =>
+      resolveNode({
+        server: "https://hq.example",
+        domain: "alpha",
+        node: "m-study",
+        title: "study",
+      }),
+    );
+    expect(nextNodeArrive).not.toHaveBeenCalled();
+    await act(async () => resolvePlace(true));
+    expect(supersedingPlace).toHaveBeenCalledTimes(1);
+
+    placeHook.unmount();
+    nodeHook.unmount();
   });
 });

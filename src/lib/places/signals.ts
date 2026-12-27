@@ -457,30 +457,44 @@ const NO_TEXTS: ProposedFoldersVm = { folders: [], elsewhere: 0, unread: [] };
 export const textsSignal = shared<Heard<ProposedFoldersVm>>(
   { value: null, failed: null },
   (say) => {
+    let active = true;
+    let asked = 0;
+    let answered = 0;
     const ask = async () => {
+      if (!active) return;
+      asked += 1;
+      const mine = asked;
       // A phone has none of the commands that read and decide them.
       if (platformStore.getState().disclosure !== null) {
+        if (!active || mine < answered) return;
+        answered = mine;
         proposedTextsStoneStore.getState().setFolders([]);
         say({ value: NO_TEXTS, failed: null });
         return;
       }
       try {
         const next = await proposedTextFolders();
+        if (!active || mine < answered) return;
+        answered = mine;
         proposedTextsStoneStore.getState().setFolders(next.folders);
         say({ value: next, failed: null });
       } catch (raw: unknown) {
+        if (!active || mine < answered) return;
         if (isIpcError(raw) && raw.code === "unsupported") {
+          answered = mine;
           proposedTextsStoneStore.getState().setFolders([]);
           say({ value: NO_TEXTS, failed: null });
           return;
         }
         logFailure("places.texts")(raw);
+        answered = mine;
         say({ value: null, failed: syncErrorMessage(raw, "The proposed texts were not read.") });
       }
     };
     registerTextsRefresher(ask);
     const stop = polled(null, TEXTS_EVERY_MS, ask, () => {});
     return () => {
+      active = false;
       stop();
       registerTextsRefresher(null);
       proposedTextsStoneStore.getState().setFolders([]);

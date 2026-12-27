@@ -4,7 +4,7 @@
  * hydration/subscription, device notes, file-controlled badges, live IPC persistence, and read-only
  * update status for `Updates & about`.
  */
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { selfRestartNote } from "@/components/settings/about-section";
@@ -439,5 +439,76 @@ describe("SettingsStoneBody section scroll & focus (all-in-river E02-REQ-05)", (
       expect(voiceSection?.contains(document.activeElement)).toBe(true);
     });
     expect(settingsStoneStore.getState().focusSection).toBeNull();
+  });
+
+  it("scopes focusId strictly inside the targeted section (never jumping to an outside element with the same id)", async () => {
+    const outside = document.createElement("button");
+    outside.id = "shared-outside-id";
+    outside.textContent = "Outside control";
+    document.body.append(outside);
+    try {
+      settingsStoneStore.getState().openSection("account", "device-name", "shared-outside-id");
+      render(<SettingsStoneBody bodyKey="account" />);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(outside).not.toHaveFocus();
+      expect(settingsStoneStore.getState().focusSection).toBe("device-name");
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it("cancels pending focus on user pointer or keyboard interaction and clears after the 3 s bound on a missing or disabled target", async () => {
+    // 1. User pointerdown cancels pending focus immediately.
+    settingsStoneStore.getState().openSection("account", "device-name", "never-mounts");
+    const first = render(<SettingsStoneBody bodyKey="account" />);
+    const root = first.container.querySelector<HTMLElement>(
+      '[data-settings-stone-category="account"]',
+    );
+    expect(root).not.toBeNull();
+    fireEvent.pointerDown(root as HTMLElement);
+    expect(settingsStoneStore.getState().focusSection).toBeNull();
+    first.unmount();
+
+    // 2. Permanently disabled target scrolls the section at most once and clears after 3 s.
+    vi.useFakeTimers();
+    try {
+      const second = render(<SettingsStoneBody bodyKey="account" />);
+      const section = second.container.querySelector<HTMLElement>(
+        '[data-settings-section="device-name"]',
+      );
+      expect(section).not.toBeNull();
+      const disabledBtn = document.createElement("button");
+      disabledBtn.id = "permanently-disabled";
+      disabledBtn.disabled = true;
+      section?.append(disabledBtn);
+
+      const scrollSpy = vi.mocked(Element.prototype.scrollIntoView);
+      scrollSpy.mockClear();
+
+      act(() => {
+        settingsStoneStore.getState().openSection("account", "device-name", "permanently-disabled");
+      });
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      // Mutate the section while the target stays disabled: scroll must not hijack again.
+      act(() => {
+        const extra = document.createElement("span");
+        section?.append(extra);
+      });
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      expect(scrollSpy).toHaveBeenCalledTimes(1);
+      expect(settingsStoneStore.getState().focusSection).toBe("device-name");
+
+      act(() => {
+        vi.advanceTimersByTime(3_000);
+      });
+      expect(settingsStoneStore.getState().focusSection).toBeNull();
+      second.unmount();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

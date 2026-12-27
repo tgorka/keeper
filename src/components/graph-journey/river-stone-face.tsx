@@ -418,26 +418,28 @@ export function RiverStoneFace({
               <span className="journey-face-total">{countLabel}</span>
             </p>
             <div className="journey-face-controls">
-              <label className="journey-face-sort">
-                <span className="sr-only">Sort</span>
-                <span>
-                  {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find(
-                    (o) => o.id === finder.sort,
-                  )?.label ?? "Updated"}
-                </span>
-                <ChevronDown className="size-3.5" aria-hidden />
-                <select
-                  aria-label="Sort files"
-                  value={finder.sort}
-                  onChange={(event) => finder.setSort(event.target.value)}
-                >
-                  {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {review === null && (
+                <label className="journey-face-sort">
+                  <span className="sr-only">Sort</span>
+                  <span>
+                    {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find(
+                      (o) => o.id === finder.sort,
+                    )?.label ?? "Updated"}
+                  </span>
+                  <ChevronDown className="size-3.5" aria-hidden />
+                  <select
+                    aria-label="Sort files"
+                    value={finder.sort}
+                    onChange={(event) => finder.setSort(event.target.value)}
+                  >
+                    {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
               {pin}
               {onNewFile !== undefined && (
                 <button
@@ -461,16 +463,18 @@ export function RiverStoneFace({
                   <FolderPlus className="size-4" aria-hidden />
                 </button>
               )}
-              <button
-                type="button"
-                className="journey-face-minor"
-                data-filter-toggle=""
-                aria-expanded={showFilterBar}
-                aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
-                onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}
-              >
-                <Search className="size-4" aria-hidden />
-              </button>
+              {review === null && (
+                <button
+                  type="button"
+                  className="journey-face-minor"
+                  data-filter-toggle=""
+                  aria-expanded={showFilterBar}
+                  aria-label={showFilterBar ? "Close filters" : `Filter in ${stone.node.title}`}
+                  onClick={() => (showFilterBar ? clear() : onToggleFilter(true))}
+                >
+                  <Search className="size-4" aria-hidden />
+                </button>
+              )}
             </div>
           </div>
           <div className="journey-face-location">
