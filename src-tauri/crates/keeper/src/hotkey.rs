@@ -170,6 +170,10 @@ pub(crate) fn on_recording_shortcut_event<R: Runtime>(
     event: ShortcutEvent,
 ) {
     if event.state == ShortcutState::Pressed {
+        if crate::window_lock::is_locked() {
+            tracing::info!("hotkey: recording shortcut suppressed while window is locked");
+            return;
+        }
         if let Err(error) = app.emit(RECORDING_HOTKEY_EVENT, ()) {
             tracing::warn!(%error, "hotkey: could not emit recording-hotkey-toggled event");
         }
@@ -271,6 +275,10 @@ pub(crate) fn on_capture_shortcut_event<R: Runtime>(
     if event.state != ShortcutState::Pressed {
         return;
     }
+    if crate::window_lock::is_locked() {
+        tracing::info!("hotkey: capture shortcut suppressed while window is locked");
+        return;
+    }
     if crate::notes_window::is_visible(app) {
         crate::notes_window::hide(app);
     } else {
@@ -364,6 +372,10 @@ pub(crate) fn on_voice_shortcut_event<R: Runtime>(
     event: ShortcutEvent,
 ) {
     if event.state == ShortcutState::Pressed {
+        if crate::window_lock::is_locked() {
+            tracing::info!("hotkey: voice shortcut suppressed while window is locked");
+            return;
+        }
         crate::voice_reach::reach(keeper_recordings::voice_reach::ReachAsk::Talk);
     }
 }
@@ -508,6 +520,10 @@ pub(crate) fn on_pinned_shortcut_event(
     event: ShortcutEvent,
 ) {
     if event.state == ShortcutState::Pressed {
+        if crate::window_lock::is_locked() {
+            tracing::info!("hotkey: pinned shortcut suppressed while window is locked");
+            return;
+        }
         crate::pinned_companion::open_from_shortcut(app.clone());
     }
 }
@@ -648,6 +664,10 @@ pub fn toggle_main_window<R: Runtime>(app: &AppHandle<R>) {
     }
     if let Err(error) = window.set_focus() {
         tracing::warn!(%error, "hotkey: could not focus main window");
+    }
+    if crate::window_lock::is_locked() {
+        tracing::info!("hotkey: summon activation event suppressed while window is locked");
+        return;
     }
     if let Err(error) = app.emit(HOTKEY_EVENT, ()) {
         tracing::warn!(%error, "hotkey: could not emit global-hotkey-activated event");

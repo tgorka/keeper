@@ -62,6 +62,8 @@ command_domain! {
         wet_ink_ipc::wet_ink,
         page_ipc::choices_keep,
         page_ipc::system_bars,
+        window_lock::lock_state_get,
+        window_lock::lock_window_unlock,
     ],
     desktop: [
         quitting::window_relaunch,

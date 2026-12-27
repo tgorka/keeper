@@ -782,40 +782,47 @@ fn build_tray(app: &AppHandle) -> Option<(TrayIcon, Sections)> {
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
         .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| match event.id().as_ref() {
-            // Story 18.4: "Show Recording" raises the same main window (the
-            // Recording view's banner carries the one-click Restart there).
-            SHOW_ID | SHOW_RECORDING_ID => show_main_window(app),
-            QUIT_ID => app.exit(0),
-            STOP_ID => stop_recording(app),
-            OPEN_FOLDER_ID => open_recordings_folder(app),
-            DISMISS_ERROR_ID => dismiss_recording_error(app),
-            // Story 46.16: the one tray item whose id is a REGISTRY id, because
-            // its click is forwarded verbatim into the registry's own dispatch.
-            RECORDING_START_ID => start_recording(app),
-            // The notes section (Story 36.7). Routed through the same single
-            // router, which is registered on the tray rather than on a menu and
-            // therefore survives every `set_menu` — so click routing needed no
-            // new mechanism.
-            NOTE_NEW_ID => crate::notes_ipc::tray_new_note(app),
-            NOTE_CAPTURE_ID => crate::notes_window::show(app),
-            NOTE_JOURNAL_ID => crate::notes_ipc::tray_journal_today(app),
-            NOTE_UNREAD_ID => crate::notes_ipc::tray_show_unread(app),
-            // The voice section (Story 63.5): the one tray verb that toggles,
-            // because its label names which of start / cancel / stop-the-
-            // answer it will do. Performed in Rust — no webview in the path —
-            // so it works with the window hidden.
-            VOICE_TALK_ID => {
-                crate::voice_reach::reach(keeper_recordings::voice_reach::ReachAsk::Toggle)
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            if crate::window_lock::is_locked() && !matches!(id, SHOW_ID | QUIT_ID) {
+                tracing::info!(id, "tray: menu action suppressed while window is locked");
+                return;
             }
-            // The listening switch (Epic 68, AD-218): the same command the
-            // palette, the native menu and the pane headers call, run off the
-            // event thread because switching on may ask the OS for the
-            // microphone. The label follows on the next tick.
-            VOICE_LISTENING_ID => toggle_listening(app),
-            id => {
-                if let Some(slot) = NOTE_RECENT_IDS.iter().position(|recent| *recent == id) {
-                    crate::notes_ipc::tray_open_recent(app, slot);
+            match id {
+                // Story 18.4: "Show Recording" raises the same main window (the
+                // Recording view's banner carries the one-click Restart there).
+                SHOW_ID | SHOW_RECORDING_ID => show_main_window(app),
+                QUIT_ID => app.exit(0),
+                STOP_ID => stop_recording(app),
+                OPEN_FOLDER_ID => open_recordings_folder(app),
+                DISMISS_ERROR_ID => dismiss_recording_error(app),
+                // Story 46.16: the one tray item whose id is a REGISTRY id, because
+                // its click is forwarded verbatim into the registry's own dispatch.
+                RECORDING_START_ID => start_recording(app),
+                // The notes section (Story 36.7). Routed through the same single
+                // router, which is registered on the tray rather than on a menu and
+                // therefore survives every `set_menu` — so click routing needed no
+                // new mechanism.
+                NOTE_NEW_ID => crate::notes_ipc::tray_new_note(app),
+                NOTE_CAPTURE_ID => crate::notes_window::show(app),
+                NOTE_JOURNAL_ID => crate::notes_ipc::tray_journal_today(app),
+                NOTE_UNREAD_ID => crate::notes_ipc::tray_show_unread(app),
+                // The voice section (Story 63.5): the one tray verb that toggles,
+                // because its label names which of start / cancel / stop-the-
+                // answer it will do. Performed in Rust — no webview in the path —
+                // so it works with the window hidden.
+                VOICE_TALK_ID => {
+                    crate::voice_reach::reach(keeper_recordings::voice_reach::ReachAsk::Toggle)
+                }
+                // The listening switch (Epic 68, AD-218): the same command the
+                // palette, the native menu and the pane headers call, run off the
+                // event thread because switching on may ask the OS for the
+                // microphone. The label follows on the next tick.
+                VOICE_LISTENING_ID => toggle_listening(app),
+                id => {
+                    if let Some(slot) = NOTE_RECENT_IDS.iter().position(|recent| *recent == id) {
+                        crate::notes_ipc::tray_open_recent(app, slot);
+                    }
                 }
             }
         });

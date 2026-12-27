@@ -157,6 +157,26 @@ async fn decide_in_with(
                 if let Some(answer) = open_window(data_dir, HELD_WAIT).await {
                     return answered(answer);
                 }
+                // On Linux, if `data_dir` exists and `keeper.lock` is free, ask
+                // the service manager to start `keeperd` so it can present the
+                // read-only Recovery diagnostic window (`screens.md` 53/58/59).
+                #[cfg(target_os = "linux")]
+                if let Ok(lock) = acquire_past_launchers(data_dir).await {
+                    drop(lock);
+                    start_daemon();
+                    let until = Instant::now() + start_wait;
+                    while Instant::now() < until {
+                        if let Some(answer) =
+                            open_window(data_dir, RETRY.max(Duration::from_millis(500))).await
+                        {
+                            return answered(answer);
+                        }
+                        tokio::time::sleep(RETRY).await;
+                    }
+                    if let Some(answer) = open_window(data_dir, RETRY).await {
+                        return answered(answer);
+                    }
+                }
             }
             let sentence =
                 keeper_wire_api::sentence(Code::Unavailable, keeper_wire_api::STATE_RECOVERY);

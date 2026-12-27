@@ -21,7 +21,7 @@ use keeper_graph::hand_in::note_approval;
 use keeper_graph::wire_host::{read_record, GRAPH};
 use keeper_graph::wire_list::{decide_input, decide_operation};
 use keeper_graph_api::{WireProposalStatus, WireProposalVm};
-use keeper_runtime::LocalDispatcher;
+use keeper_runtime::WeakLocalDispatcher;
 use keeper_runtime_api::{
     Bindings, Contributions, DomainRef, ErrorCode, Manifest, Module, OpError, WriteMode,
 };
@@ -140,9 +140,10 @@ pub struct HostView {
 pub struct WireModule {
     state: StateSource,
     host: HostState,
-    /// The composition's local dispatcher, set once it is built: a decision
-    /// runs the proposal's module's own `decide`.
-    local: Arc<OnceLock<LocalDispatcher>>,
+    /// The composition's local dispatcher (weak to avoid a strong cycle with
+    /// `RuntimeInner`), set once it is built: a decision runs the proposal's
+    /// module's own `decide`.
+    local: Arc<OnceLock<WeakLocalDispatcher>>,
     /// Where `wire.web`'s manifests go; `None` touches none (a test's
     /// composition).
     manifests: Option<Manifests>,
@@ -158,7 +159,7 @@ impl WireModule {
     pub fn new(
         state: StateSource,
         host: HostState,
-        local: Arc<OnceLock<LocalDispatcher>>,
+        local: Arc<OnceLock<WeakLocalDispatcher>>,
         manifests: Option<Manifests>,
     ) -> Self {
         Self {
@@ -336,7 +337,7 @@ fn ledger(data_dir: &Path) -> LedgerAnswer {
 /// naming the digest the person saw rendered.
 async fn decide(
     data_dir: PathBuf,
-    local: Arc<OnceLock<LocalDispatcher>>,
+    local: Arc<OnceLock<WeakLocalDispatcher>>,
     input: ProposalDecideInput,
 ) -> Result<ProposalDecided, OpError> {
     let Some(entry) = ledger(&data_dir)
@@ -373,6 +374,7 @@ async fn decide(
     let operation = decide_operation(&rendered);
     let local = local
         .get()
+        .and_then(WeakLocalDispatcher::upgrade)
         .ok_or_else(|| OpError::new(ErrorCode::Unavailable, "starting", "keeper is starting"))?;
     // Noted first, so that a stop of keeper after the decision does not lose
     // what the person approved with the file (D-80). The graph's sender ties it.

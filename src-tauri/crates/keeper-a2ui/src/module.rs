@@ -95,6 +95,39 @@ fn declared(slots: &Slots) -> Vec<&'static str> {
     slots.read().map(|slots| slots.clone()).unwrap_or_default()
 }
 
+/// Where a later-opened A2UI store lives (either a process-global static slot
+/// or a ref-counted slot owned by a restartable `Headless` instance).
+#[derive(Clone)]
+enum StoreSlot {
+    Static(&'static OnceLock<Arc<Store>>),
+    Shared(Arc<OnceLock<Arc<Store>>>),
+}
+
+impl StoreSlot {
+    fn get(&self) -> Option<Arc<Store>> {
+        match self {
+            Self::Static(slot) => slot.get().cloned(),
+            Self::Shared(slot) => slot.get().cloned(),
+        }
+    }
+}
+
+/// Failure flag paired with [`StoreSlot`].
+#[derive(Clone)]
+enum FailFlag {
+    Static(&'static AtomicBool),
+    Shared(Arc<AtomicBool>),
+}
+
+impl FailFlag {
+    fn is_set(&self) -> bool {
+        match self {
+            Self::Static(flag) => flag.load(Ordering::Acquire),
+            Self::Shared(flag) => flag.load(Ordering::Acquire),
+        }
+    }
+}
+
 /// Where the module finds its store.
 #[derive(Clone)]
 enum Source {
@@ -102,15 +135,15 @@ enum Source {
     Open(Arc<Store>),
     /// Put in this slot by the composition root once it opens; the flag,
     /// when given, is set once its opening has ended without a store.
-    Later(&'static OnceLock<Arc<Store>>, Option<&'static AtomicBool>),
+    Later(StoreSlot, Option<FailFlag>),
 }
 
 impl Source {
     fn get(&self) -> Result<Arc<Store>, OpError> {
         match self {
             Self::Open(store) => Ok(Arc::clone(store)),
-            Self::Later(slot, failed) => slot.get().cloned().ok_or_else(|| {
-                if failed.is_some_and(|failed| failed.load(Ordering::Acquire)) {
+            Self::Later(slot, failed) => slot.get().ok_or_else(|| {
+                if failed.as_ref().is_some_and(FailFlag::is_set) {
                     OpError::new(
                         ErrorCode::Unavailable,
                         FAILED_REASON,
@@ -151,7 +184,18 @@ impl A2uiModule {
     #[must_use]
     pub fn opening(slot: &'static OnceLock<Arc<Store>>) -> Self {
         Self {
-            source: Source::Later(slot, None),
+            source: Source::Later(StoreSlot::Static(slot), None),
+            slots: Slots::default(),
+        }
+    }
+
+    /// Like [`Self::opening`], backed by a ref-counted slot owned by a
+    /// stoppable `Headless` instance so stopping drops the store and closes
+    /// `a2ui.db` cleanly without leaking memory or file descriptors.
+    #[must_use]
+    pub fn opening_shared(slot: Arc<OnceLock<Arc<Store>>>) -> Self {
+        Self {
+            source: Source::Later(StoreSlot::Shared(slot), None),
             slots: Slots::default(),
         }
     }
@@ -165,7 +209,19 @@ impl A2uiModule {
     pub fn with_failure(self, failed: &'static AtomicBool) -> Self {
         match self.source {
             Source::Later(slot, _) => Self {
-                source: Source::Later(slot, Some(failed)),
+                source: Source::Later(slot, Some(FailFlag::Static(failed))),
+                slots: self.slots,
+            },
+            Source::Open(_) => self,
+        }
+    }
+
+    /// Like [`Self::with_failure`], backed by a ref-counted flag.
+    #[must_use]
+    pub fn with_shared_failure(self, failed: Arc<AtomicBool>) -> Self {
+        match self.source {
+            Source::Later(slot, _) => Self {
+                source: Source::Later(slot, Some(FailFlag::Shared(failed))),
                 slots: self.slots,
             },
             Source::Open(_) => self,

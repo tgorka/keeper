@@ -1063,6 +1063,9 @@ import type { WetInkStateVm } from "./gen/WetInkStateVm";
 import type { WetInkStepVm } from "./gen/WetInkStepVm";
 import type { WidgetKind } from "./gen/WidgetKind";
 import type { WidgetRow } from "./gen/WidgetRow";
+import type { WindowLockReason } from "./gen/WindowLockReason";
+import type { WindowLockStateVm } from "./gen/WindowLockStateVm";
+import type { WindowUnlockAnswerVm } from "./gen/WindowUnlockAnswerVm";
 import type { WireDecisionVm } from "./gen/WireDecisionVm";
 import type { WireProposalsVm } from "./gen/WireProposalsVm";
 import type { WireSettingsVm } from "./gen/WireSettingsVm";
@@ -8422,4 +8425,28 @@ export const WET_INK_STATE_EVENT = "wet-ink://state";
 /** Subscribe to {@link WET_INK_STATE_EVENT}; resolves with an unlisten function. */
 export async function listenWetInk(onState: (state: WetInkStateVm) => void): Promise<() => void> {
   return await listen<WetInkStateVm>(WET_INK_STATE_EVENT, (event) => onState(event.payload));
+}
+
+export type { WindowLockReason, WindowLockStateVm, WindowUnlockAnswerVm };
+
+/** Event emitted when the main window's lock gate changes (`window_lock.rs`). */
+export const WINDOW_LOCK_CHANGED_EVENT = "keeper://window-lock-changed";
+
+/** Read the main window's current lock state. Admitted even while locked. */
+export async function lockStateGet(): Promise<WindowLockStateVm> {
+  return await invoke<WindowLockStateVm>("lock_state_get");
+}
+
+/** Request system unlock for a locked window (Story 2.6 polkit seam; honest refusal in 2.5). */
+export async function lockWindowUnlock(): Promise<WindowUnlockAnswerVm> {
+  return await invoke<WindowUnlockAnswerVm>("lock_window_unlock");
+}
+
+/** Subscribe to {@link WINDOW_LOCK_CHANGED_EVENT}; resolves with an unlisten function. */
+export async function listenWindowLockChanged(
+  onState: (state: WindowLockStateVm) => void,
+): Promise<() => void> {
+  return await listen<WindowLockStateVm>(WINDOW_LOCK_CHANGED_EVENT, (event) =>
+    onState(event.payload),
+  );
 }
