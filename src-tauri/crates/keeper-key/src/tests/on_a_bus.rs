@@ -2448,3 +2448,205 @@ async fn real_mounted_gocryptfs_cancels_cleanly_on_current_thread_runtime() {
         );
     }
 }
+
+/// Bloker 1: `stop` arriving while `OpeningSlot::Cancelling` is ALREADY in
+/// flight (e.g. triggered by `Ask::Lock`) MUST preserve `Cancelling`, wait for
+/// teardown to complete (`> FAREWELL`) before returning `Ended::Stopped`, AND
+/// still deliver `Tell::Done` to the waiting `Ask::Lock` caller!
+#[tokio::test(flavor = "current_thread")]
+async fn stop_during_existing_cancelling_waits_for_teardown_and_answers_lock_waiter() {
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::Notify;
+
+    let entered = Arc::new(Notify::new());
+    let cancel_seen = Arc::new(Notify::new());
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let (entered_h, cancel_h, cleaned_h) = (entered.clone(), cancel_seen.clone(), cleaned.clone());
+    let hooks = TestHooks {
+        during_open: Some(Arc::new(move |mut cancel| {
+            let entered = entered_h.clone();
+            let cancel_seen = cancel_h.clone();
+            let cleaned = cleaned_h.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                let _ = cancel.wait_for(|&v| v).await;
+                cancel_seen.notify_one();
+                // Exceed `FAREWELL` (1 s) so dropping `Cancelling` on `stop`
+                // would return `Stopped` early with `cleaned == false`!
+                sleep(Duration::from_millis(1_300)).await;
+                cleaned.store(true, Ordering::SeqCst);
+                Err(Refusal::Shutting)
+            })
+        })),
+        ..TestHooks::default()
+    };
+    let mut machine =
+        Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+    let line = machine.line().await.unwrap();
+    let root = machine.device.unlock().hand_over();
+    let lent = lend(&machine.socket).unwrap();
+    let mut handing = Handing::over_on(machine.system(), lent, "test")
+        .await
+        .unwrap();
+    let give_task = tokio::spawn(async move { handing.give(root).await });
+
+    timeout(SOON, entered.notified()).await.unwrap();
+    // 1. Transition `OpeningSlot` from `Running` -> `Cancelling` via `Ask::Lock`.
+    let lock_task = tokio::spawn(async move { line.lock_by_hand().await });
+    timeout(SOON, cancel_seen.notified()).await.unwrap();
+    // 2. Now send `stop` while ALREADY in `OpeningSlot::Cancelling`!
+    machine.stop.take().unwrap().send(()).unwrap();
+
+    assert_eq!(machine.ended().await, Ended::Stopped);
+    assert!(
+        cleaned.load(Ordering::SeqCst),
+        "stop abandoned existing Cancelling slot before teardown completed"
+    );
+    timeout(SOON, lock_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("Ask::Lock waiter must still receive Done once Cancelling completes");
+    let err = refused(timeout(SOON, give_task).await.unwrap().unwrap());
+    assert!(
+        matches!(
+            err,
+            LineError::Refused(Refusal::Shutting) | LineError::Ended
+        ),
+        "{err}"
+    );
+    assert_eq!(*machine.reported.borrow(), State::Locked);
+}
+
+/// Bloker 2: neither a worker panic (`JoinError`) nor a bare-folder relock
+/// failure (`RelockFailed`) during `Opening` or cancellation may EVER confirm
+/// `Tell::Done` for `Ask::Lock` or let `keep` stay silently `State::Locked`.
+#[tokio::test(flavor = "current_thread")]
+async fn worker_panic_and_relock_failure_during_opening_never_confirm_lock() {
+    use tokio::sync::Notify;
+
+    // 1. Worker panics (`JoinError`) while cancelling on `Ask::Lock`.
+    {
+        let entered = Arc::new(Notify::new());
+        let entered_h = entered.clone();
+        let hooks = TestHooks {
+            during_open: Some(Arc::new(move |mut cancel| {
+                let entered = entered_h.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    let _ = cancel.wait_for(|&v| v).await;
+                    panic!("simulated unlock worker panic during teardown");
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let mut machine =
+            Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+        let line = machine.line().await.unwrap();
+        let root = machine.device.unlock().hand_over();
+        let lent = lend(&machine.socket).unwrap();
+        let mut handing = Handing::over_on(machine.system(), lent, "test")
+            .await
+            .unwrap();
+        let _give_task = tokio::spawn(async move { handing.give(root).await });
+
+        timeout(SOON, entered.notified()).await.unwrap();
+        let lock_res = timeout(SOON, line.lock_by_hand()).await.unwrap();
+        assert!(
+            matches!(
+                lock_res,
+                Err(LineError::Refused(Refusal::FolderMount)) | Err(LineError::Ended)
+            ),
+            "Ask::Lock must NEVER receive Done after worker panic: {lock_res:?}"
+        );
+        let outcome = timeout(SOON, &mut machine.ends).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(KeepError::FolderClose(FolderError::UnmountFailed(_)))
+            ),
+            "keep must exit with FolderClose on worker panic, got {outcome:?}"
+        );
+    }
+
+    // 2. Relock failure (`FolderError::RelockFailed`) after `0300` mount window
+    //    during `Ask::Lock` cancellation -> MUST refuse lock & exit `FolderClose`!
+    {
+        let entered = Arc::new(Notify::new());
+        let entered_h = entered.clone();
+        let hooks = TestHooks {
+            during_open: Some(Arc::new(move |mut cancel| {
+                let entered = entered_h.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    let _ = cancel.wait_for(|&v| v).await;
+                    Ok(())
+                })
+            })),
+            fail_open_mount: Some(Arc::new(|| {
+                Some(FolderError::RelockFailed(
+                    "simulated 0000 relock failure".into(),
+                ))
+            })),
+            ..TestHooks::default()
+        };
+        let mut machine =
+            Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+        let line = machine.line().await.unwrap();
+        let root = machine.device.unlock().hand_over();
+        let lent = lend(&machine.socket).unwrap();
+        let mut handing = Handing::over_on(machine.system(), lent, "test")
+            .await
+            .unwrap();
+        let _give_task = tokio::spawn(async move { handing.give(root).await });
+
+        timeout(SOON, entered.notified()).await.unwrap();
+        let lock_res = timeout(SOON, line.lock_by_hand()).await.unwrap();
+        assert!(
+            matches!(
+                lock_res,
+                Err(LineError::Refused(Refusal::FolderMount)) | Err(LineError::Ended)
+            ),
+            "Ask::Lock must NEVER receive Done after RelockFailed: {lock_res:?}"
+        );
+        let outcome = timeout(SOON, &mut machine.ends).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(KeepError::FolderClose(FolderError::RelockFailed(_)))
+            ),
+            "keep must exit with FolderClose(RelockFailed), got {outcome:?}"
+        );
+    }
+
+    // 3. Uncancelled worker panic (`JoinError`) in `finish_opening` -> MUST exit
+    //    `FolderClose` instead of staying silently `State::Locked`!
+    {
+        let hooks = TestHooks {
+            during_open: Some(Arc::new(|_cancel| {
+                Box::pin(async move {
+                    panic!("simulated uncancelled unlock worker panic");
+                })
+            })),
+            ..TestHooks::default()
+        };
+        let mut machine =
+            Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+        let err = refused(machine.unlock().await);
+        assert!(
+            matches!(
+                err,
+                LineError::Refused(Refusal::FolderMount) | LineError::Ended
+            ),
+            "{err}"
+        );
+        let outcome = timeout(SOON, &mut machine.ends).await.unwrap().unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(KeepError::FolderClose(FolderError::UnmountFailed(_)))
+            ),
+            "keep must exit FolderClose on uncancelled worker panic, got {outcome:?}"
+        );
+    }
+}

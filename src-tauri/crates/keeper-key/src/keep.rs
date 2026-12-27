@@ -84,13 +84,16 @@ pub(crate) type DuringOpenHook =
     std::sync::Arc<dyn Fn(watch::Receiver<bool>) -> DuringOpenFuture + Send + Sync>;
 
 /// Test-only hooks for deterministic cancellation (before and after mounting a
-/// real `gocryptfs` child) and teardown-failure tests.
+/// real `gocryptfs` child) and teardown/relock-failure tests.
 #[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct TestHooks {
     pub during_open: Option<DuringOpenHook>,
     pub after_mount: Option<DuringOpenHook>,
     pub fail_close: Option<std::sync::Arc<dyn Fn() -> Option<FolderError> + Send + Sync>>,
+    /// Simulates a `FolderError` returned from `MountedFolder::mount` (e.g.
+    /// `RelockFailed` after the `0300` window) during `open_unlocked`.
+    pub fail_open_mount: Option<std::sync::Arc<dyn Fn() -> Option<FolderError> + Send + Sync>>,
 }
 
 /// Keeps the key until it has to end. `streams` are connections of this user's
@@ -385,12 +388,12 @@ impl Keeping {
             }
             self.tell(now, &mut report);
             if stopping && !self.holder.holds_key() && matches!(self.opening, OpeningSlot::Idle) {
-                self.farewell().await;
+                self.farewell(&mut heard).await;
                 return Ok(Ended::Stopped);
             }
             if let Some(reason) = locked {
                 tracing::info!(?reason, "everything is locked, and the key is wiped");
-                self.farewell().await;
+                self.farewell(&mut heard).await;
                 return Ok(Ended::Renew);
             }
             // A clock that cannot ring would keep the key for ever.
@@ -399,9 +402,10 @@ impl Keeping {
                 rang = self.timer.rings() => rang?,
                 () = &mut stop, if !stopping => {
                     stopping = true;
-                    if let OpeningSlot::Running(opening) =
-                        std::mem::replace(&mut self.opening, OpeningSlot::Idle)
-                    {
+                    // Bloker 1: only cancel an active `Running` open; NEVER
+                    // overwrite an already-active `Cancelling` slot (preserve
+                    // its cleanup `JoinHandle` and `lock_waiters` until done!).
+                    if let Some(opening) = self.take_running_opening() {
                         self.begin_cancel_opening(opening, Refusal::Shutting, None);
                     }
                     self.holder.stop(self.clock.now());
@@ -420,9 +424,7 @@ impl Keeping {
                 } => {
                     match opening_event {
                         OpeningEvent::CallerGone => {
-                            if let OpeningSlot::Running(opening) =
-                                std::mem::replace(&mut self.opening, OpeningSlot::Idle)
-                            {
+                            if let Some(opening) = self.take_running_opening() {
                                 tracing::info!(
                                     "unlock caller disconnected or timed out during open; cancelling"
                                 );
@@ -430,9 +432,7 @@ impl Keeping {
                             }
                         }
                         OpeningEvent::Finished(outcome) => {
-                            if let OpeningSlot::Running(opening) =
-                                std::mem::replace(&mut self.opening, OpeningSlot::Idle)
-                            {
+                            if let Some(opening) = self.take_running_opening() {
                                 self.finish_opening(opening, *outcome, stopping, &mut report)?;
                             }
                         }
@@ -462,7 +462,7 @@ impl Keeping {
                 }
                 Some(event) = heard.recv() => {
                     if self.hear(event, stopping, &mut report).await {
-                        self.farewell().await;
+                        self.farewell(&mut heard).await;
                         return Ok(Ended::Renew);
                     }
                 }
@@ -762,6 +762,20 @@ impl Keeping {
         });
     }
 
+    /// Extracts `OpeningSlot::Running`, leaving `OpeningSlot::Cancelling` and
+    /// `OpeningSlot::Idle` untouched (preventing `stop` from dropping an active
+    /// rollback `JoinHandle` or its `lock_waiters`).
+    fn take_running_opening(&mut self) -> Option<Opening> {
+        if matches!(self.opening, OpeningSlot::Running(_)) {
+            if let OpeningSlot::Running(opening) =
+                std::mem::replace(&mut self.opening, OpeningSlot::Idle)
+            {
+                return Some(opening);
+            }
+        }
+        None
+    }
+
     /// Cancels an active `Opening` on `Ask::Lock` (or attaches to an already
     /// running cancellation), answering `Tell::Done` only after confirmed
     /// rollback/unmount completes.
@@ -845,6 +859,8 @@ impl Keeping {
         let during_open = self.hooks.during_open.clone();
         #[cfg(test)]
         let after_mount = self.hooks.after_mount.clone();
+        #[cfg(test)]
+        let fail_open_mount = self.hooks.fail_open_mount.clone();
 
         let task = tokio::spawn(async move {
             open_unlocked(
@@ -858,6 +874,8 @@ impl Keeping {
                 during_open,
                 #[cfg(test)]
                 after_mount,
+                #[cfg(test)]
+                fail_open_mount,
             )
             .await
         });
@@ -896,7 +914,11 @@ impl Keeping {
                 }
                 Ok(Err(OpenFailure::Refused(_))) => Ok(()),
                 Ok(Err(OpenFailure::CloseFailed(_, err))) => Err(err),
-                Err(_) => Ok(()),
+                // Bloker 2: a worker panic/JoinError leaves teardown
+                // unconfirmed; NEVER turn it into `Ok(())` / `Tell::Done`!
+                Err(join_err) => Err(FolderError::UnmountFailed(format!(
+                    "unlock worker failed before teardown could be confirmed: {join_err}"
+                ))),
             }
         });
         let mut lock_waiters = Vec::new();
@@ -1007,12 +1029,15 @@ impl Keeping {
                 let _ = opening.answer.send(OpenReply::Refused(refusal));
                 return Err(KeepError::FolderClose(error));
             }
-            Err(_) => {
+            Err(join_err) => {
                 opening.session_watch.abort();
                 let _ = opening
                     .answer
                     .send(OpenReply::Refused(Refusal::FolderMount));
-                return Ok(());
+                // Bloker 2: worker panic leaves mount/relock state unconfirmed.
+                return Err(KeepError::FolderClose(FolderError::UnmountFailed(format!(
+                    "unlock worker panicked before commit: {join_err}"
+                ))));
             }
         };
 
@@ -1026,9 +1051,13 @@ impl Keeping {
             );
             return Ok(());
         }
+        // Bloker 3: pure non-blocking check (`child.try_wait` + procfs
+        // `/proc/self/mountinfo` only, NEVER FUSE `statfs` on `current_thread`);
+        // full blocking FUSE `statfs` verification already ran off-thread in
+        // `open_unlocked`.
         if open_folder
             .as_mut()
-            .is_some_and(|open| !open.mounted.is_alive())
+            .is_some_and(|open| !open.mounted.is_alive_nonblocking())
         {
             self.rollback_opening(
                 opening.session_watch,
@@ -1088,16 +1117,28 @@ impl Keeping {
                 None => Ok(()),
             };
         };
+        let mut pending_stop_io = None;
         if self.holder.closed_cleanly() {
             if let Some(vault) = self.holder.vault() {
-                if let Err(error) = self.seal_pair_on_stop(vault, &open).await {
-                    tracing::warn!(%error, "could not write clean pair stop before unmount");
+                match self.seal_pair_on_stop(vault, &open).await {
+                    Ok(pending) => pending_stop_io = pending,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not write clean pair stop before unmount");
+                    }
                 }
             }
         } else {
             tracing::warn!("stores did not close cleanly; leaving pair open for unclean recovery");
         }
-        let busy = open.mounted.unmount().await?;
+        let unmount_result = open.mounted.unmount().await;
+        // Bloker 3: if `pair::stop` timed out on a frozen FUSE mount,
+        // `unmount()` (`fusermount3 -u -z` + killing `gocryptfs`) unblocks its
+        // FUSE syscall with `ENOTCONN`; join it explicitly so `PairKey` is
+        // zeroized before returning instead of detaching the blocking worker.
+        if let Some(stop_io) = pending_stop_io {
+            let _ = stop_io.await;
+        }
+        let busy = unmount_result?;
         if !busy.holders.is_empty() || busy.is_incomplete() {
             tracing::warn!(
                 count = busy.holders.len(),
@@ -1111,14 +1152,19 @@ impl Keeping {
         }
     }
 
-    async fn seal_pair_on_stop(&self, vault: &Vault, open: &OpenFolder) -> Result<(), String> {
+    /// Writes clean `pair::stop` off the async runtime. If FUSE stalls beyond
+    /// [`PAIR_STOP_TIMEOUT`], returns `Ok(Some(handle))` so [`Self::close_folder`]
+    /// unmounts/kills `gocryptfs` first and then joins `handle` cleanly (never
+    /// abandoning the worker holding `PairKey`).
+    async fn seal_pair_on_stop(
+        &self,
+        vault: &Vault,
+        open: &OpenFolder,
+    ) -> Result<Option<JoinHandle<Result<(), String>>>, String> {
         let pair_key = vault.pair_key(open.folder_id).map_err(|e| e.to_string())?;
         let data_dir = self.place.data_dir.clone();
         let marker_dir_path = open.mounted.pair_marker_dir();
-        // Offload synchronous FUSE + disk pairing I/O off the `current_thread`
-        // runtime with a bounded timeout so a frozen FUSE mount never stalls
-        // unmount and SIGKILL escalation.
-        let stop_io = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut stop_io = tokio::task::spawn_blocking(move || -> Result<(), String> {
             let real_data = real(&data_dir).map_err(|e| e.to_string())?;
             let env_dir = Dir::open(&envelope_folder(&real_data)).map_err(|e| e.to_string())?;
             let mut sealed = SealedFiles::new(env_dir);
@@ -1138,10 +1184,17 @@ impl Keeping {
                 .map_err(|e| e.to_string())?;
             Ok(())
         });
-        timeout(PAIR_STOP_TIMEOUT, stop_io)
-            .await
-            .map_err(|_| "pair::stop timed out on closed folder".to_owned())?
-            .map_err(|e| e.to_string())??;
+        match timeout(PAIR_STOP_TIMEOUT, &mut stop_io).await {
+            Ok(joined) => {
+                joined.map_err(|e| e.to_string())??;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "pair::stop timed out on closed folder; proceeding to unmount before joining worker"
+                );
+                return Ok(Some(stop_io));
+            }
+        }
         durability::flush_ciphertext(
             open.mounted.cipher_dir(),
             Some(open.mounted.cipher_dev_ino()),
@@ -1150,7 +1203,7 @@ impl Keeping {
         )
         .await
         .map_err(|e| e.to_string())?;
-        Ok(())
+        Ok(None)
     }
 
     /// Binds the key to the session a person gave it in.
@@ -1171,7 +1224,13 @@ impl Keeping {
     }
 
     /// Lets the last word be read, but waits for nobody.
-    async fn farewell(&mut self) {
+    async fn farewell(&mut self, heard: &mut mpsc::Receiver<Event>) {
+        // Drop any queued-but-unprocessed events so connections waiting on an
+        // unhandled `Ask` release their writer handle immediately instead of
+        // waiting out `FAREWELL`, while already-answered `Ask`s still flush
+        // their reply frame before closing.
+        heard.close();
+        while heard.try_recv().is_ok() {}
         self.keeperd = None;
         let ended = async { while self.lines.join_next().await.is_some() {} };
         let _ = timeout(FAREWELL, ended).await;
@@ -1220,19 +1279,29 @@ async fn open_unlocked(
     mut cancel: watch::Receiver<bool>,
     #[cfg(test)] during_open: Option<DuringOpenHook>,
     #[cfg(test)] after_mount: Option<DuringOpenHook>,
+    #[cfg(test)] fail_open_mount: Option<
+        std::sync::Arc<dyn Fn() -> Option<FolderError> + Send + Sync>,
+    >,
 ) -> OpenOutcome {
     if *cancel.borrow() {
         return Err(OpenFailure::Refused(Refusal::Shutting));
     }
 
     // Offload envelope opening + latch write off the async worker thread.
+    // Bloker 3: keep & join `env_task` on cancel so `root` / `Vault` (holding
+    // `K`) is explicitly dropped & zeroized before cancellation completes.
     let dir_for_env = data_dir.clone();
-    let env_task = tokio::task::spawn_blocking(move || {
+    let mut env_task = tokio::task::spawn_blocking(move || {
         protection_for(&dir_for_env).and_then(|mut it| it.take_over(root))
     });
     let opened = tokio::select! {
-        res = env_task => res.map_err(|_| OpenFailure::Refused(Refusal::Envelope))?,
-        () = wait_cancelled(&mut cancel) => return Err(OpenFailure::Refused(Refusal::Shutting)),
+        res = &mut env_task => res.map_err(|_| OpenFailure::Refused(Refusal::Envelope))?,
+        () = wait_cancelled(&mut cancel) => {
+            if let Ok(Ok((vault, _latch))) = env_task.await {
+                drop(vault);
+            }
+            return Err(OpenFailure::Refused(Refusal::Shutting));
+        }
     };
     let (vault, latch) = opened.map_err(|error| {
         tracing::warn!(%error, "a key was given that opened nothing");
@@ -1248,19 +1317,27 @@ async fn open_unlocked(
         hook(cancel.clone()).await.map_err(OpenFailure::Refused)?;
     }
 
+    #[cfg(test)]
+    if let Some(error) = fail_open_mount.as_ref().and_then(|hook| hook()) {
+        return Err(classify_mount_error(error));
+    }
+
     if *cancel.borrow() {
         return Err(OpenFailure::Refused(Refusal::Shutting));
     }
     let dir_for_cfg = data_dir.clone();
-    let cfg_task = tokio::task::spawn_blocking(move || FolderConfig::load(&dir_for_cfg));
+    let mut cfg_task = tokio::task::spawn_blocking(move || FolderConfig::load(&dir_for_cfg));
     let folder_cfg = tokio::select! {
-        res = cfg_task => res
+        res = &mut cfg_task => res
             .map_err(|_| OpenFailure::Refused(Refusal::FolderMount))?
             .map_err(|error| {
                 tracing::warn!(%error, "closed folder configuration could not be read");
                 OpenFailure::Refused(map_folder_error(&error))
             })?,
-        () = wait_cancelled(&mut cancel) => return Err(OpenFailure::Refused(Refusal::Shutting)),
+        () = wait_cancelled(&mut cancel) => {
+            let _ = cfg_task.await;
+            return Err(OpenFailure::Refused(Refusal::Shutting));
+        }
     };
     let mut open_folder = match folder_cfg {
         Some(cfg) => Some(
@@ -1310,6 +1387,26 @@ async fn open_unlocked(
         return Err(OpenFailure::Refused(Refusal::NoSession));
     }
 
+    // Bloker 3: run the blocking FUSE `statfs` liveness check off-thread (raced
+    // with cancel) right before returning to synchronous `finish_opening`.
+    if let Some(open) = open_folder.as_mut() {
+        let alive = tokio::select! {
+            alive = open.mounted.is_alive_async() => alive,
+            () = wait_cancelled(&mut cancel) => {
+                if let Some(open) = open_folder {
+                    return Err(unmount_or_fail(open.mounted, Refusal::Shutting).await);
+                }
+                return Err(OpenFailure::Refused(Refusal::Shutting));
+            }
+        };
+        if !alive {
+            if let Some(open) = open_folder {
+                return Err(clean_death_or_fail(open.mounted).await);
+            }
+            return Err(OpenFailure::Refused(Refusal::FolderMount));
+        }
+    }
+
     if *cancel.borrow() {
         if let Some(open) = open_folder {
             return Err(unmount_or_fail(open.mounted, Refusal::Shutting).await);
@@ -1317,6 +1414,15 @@ async fn open_unlocked(
         return Err(OpenFailure::Refused(Refusal::Shutting));
     }
     Ok((vault, open_folder))
+}
+
+fn classify_mount_error(error: FolderError) -> OpenFailure {
+    let refusal = map_folder_error(&error);
+    if error.is_teardown_failure() {
+        OpenFailure::CloseFailed(refusal, error)
+    } else {
+        OpenFailure::Refused(refusal)
+    }
 }
 
 /// Opens the closed `gocryptfs` folder, verifies and advances both pair halves
@@ -1335,7 +1441,7 @@ async fn open_folder_cancellable(
         .sealing_key(Purpose::Pair)
         .map_err(|_| OpenFailure::Refused(Refusal::PairDamaged))?;
     let dir_for_pair = data_dir.to_path_buf();
-    let dir_half_task = tokio::task::spawn_blocking(move || {
+    let mut dir_half_task = tokio::task::spawn_blocking(move || {
         let real_data = real(&dir_for_pair).map_err(|_| Refusal::Envelope)?;
         let env_dir = Dir::open(&envelope_folder(&real_data)).map_err(|_| Refusal::Envelope)?;
         let sealed = SealedFiles::new(env_dir);
@@ -1349,10 +1455,13 @@ async fn open_folder_cancellable(
         Ok((real_data, dir_half.folder()))
     });
     let (real_data, folder_id) = tokio::select! {
-        res = dir_half_task => res
+        res = &mut dir_half_task => res
             .map_err(|_| OpenFailure::Refused(Refusal::PairDamaged))?
             .map_err(OpenFailure::Refused)?,
-        () = wait_cancelled(cancel) => return Err(OpenFailure::Refused(Refusal::Shutting)),
+        () = wait_cancelled(cancel) => {
+            let _ = dir_half_task.await;
+            return Err(OpenFailure::Refused(Refusal::Shutting));
+        }
     };
     let password = vault
         .folder_password(folder_id)
@@ -1366,12 +1475,7 @@ async fn open_folder_cancellable(
         .await
         .map_err(|error| {
             tracing::warn!(%error, "could not mount closed folder");
-            let refusal = map_folder_error(&error);
-            if matches!(error, FolderError::UnmountFailed(_)) {
-                OpenFailure::CloseFailed(refusal, error)
-            } else {
-                OpenFailure::Refused(refusal)
-            }
+            classify_mount_error(error)
         })?;
 
     if *cancel.borrow() {
@@ -1522,7 +1626,7 @@ async fn open_folder_cancellable(
     if *cancel.borrow() {
         return Err(unmount_or_fail(mounted, Refusal::Shutting).await);
     }
-    if !mounted.is_alive() {
+    if !mounted.is_alive_async().await {
         return Err(clean_death_or_fail(mounted).await);
     }
 
@@ -1704,15 +1808,38 @@ async fn reads(
                 if matches!(ask, Ask::Key(_) | Ask::Answered) {
                     let _ = check_session(system, active_session, events).await;
                 }
+                // Keep a strong sender across the in-flight `Ask` so a reply
+                // already sent right before `farewell()` (e.g. `Ask::Lock`
+                // completing `Cancelling` on `stop`) is never lost when
+                // `self.keeperd` is dropped before `reads` polls `said.await`.
+                let Some(say_now) = say.upgrade() else {
+                    return std::future::pending().await;
+                };
                 let (answer, said) = oneshot::channel();
-                let _ = events
+                if events
                     .send(Event::Asks {
                         id: tokio::task::id(),
                         ask,
                         answer,
                     })
-                    .await;
-                said.await.ok()
+                    .await
+                    .is_err()
+                {
+                    drop(say_now);
+                    return std::future::pending().await;
+                }
+                match said.await.ok() {
+                    Some(reply) => {
+                        if say_now.send(reply.frame()).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    None => {
+                        drop(say_now);
+                        return std::future::pending().await;
+                    }
+                }
             }
             _ => Some(Tell::Refused(Refusal::NotUnderstood)),
         };

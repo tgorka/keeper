@@ -39,11 +39,12 @@ use crate::durability::{
 use crate::folder::{
     assert_bare_locked_at, check_bare_entries, check_gocryptfs_version,
     check_sentinel_owner_and_type, classify_expected_fuse_mount, classify_mount_status,
-    clean_closed_folder, combine_mount_and_cleanup, drive_label, find_busy_holders, find_gocryptfs,
-    inspect_mountinfo, mount_status, parse_gocryptfs_version, parse_mountinfo, prepare_bare_folder,
-    recv_fuse_fd, recv_fuse_fd_async, scan_proc_root, sentinel_path, spawn_stderr_drain,
-    stage_non_dumpable_gocryptfs, validate_runtime_dir, verify_and_lock_bare, BusyScan,
-    FolderConfig, FolderError, HolderKind, MountStatus,
+    clean_closed_folder, combine_mount_and_cleanup, confirm_bare_relocked, drive_label,
+    find_busy_holders, find_gocryptfs, inspect_mountinfo, mount_status, parse_gocryptfs_version,
+    parse_mountinfo, prepare_bare_folder, recv_fuse_fd, recv_fuse_fd_async, scan_proc_root,
+    sentinel_path, spawn_stderr_drain, stage_non_dumpable_gocryptfs, validate_runtime_dir,
+    verify_and_lock_bare, verify_bare_sentinel_if_searchable, BusyScan, FolderConfig, FolderError,
+    HolderKind, MountStatus,
 };
 
 #[test]
@@ -111,6 +112,11 @@ fn mountinfo_parser_matches_exact_escaped_bind_and_nested_mounts() {
 111 110 0:27 /srv/bind /home/alice/stacked rw,relatime - ext4 /dev/vda2 rw
 112 32 0:63 / /home/alice/with-nested rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
 113 112 0:64 / /home/alice/with-nested/sub rw,nosuid,nodev - tmpfs tmpfs rw
+114 32 0:54 /sub /home/alice/fuse-sub-bind rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
+115 32 0:27 /srv/base /home/alice/stacked-keeper-on-top rw,relatime - ext4 /dev/vda2 rw
+116 115 0:65 / /home/alice/stacked-keeper-on-top rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
+117 32 0:66 / /home/alice/stacked-two-keepers rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
+118 117 0:67 / /home/alice/stacked-two-keepers rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
 ";
     assert!(parse_mountinfo(sample, Path::new("/home/alice/keeper")));
     assert!(!parse_mountinfo(sample, Path::new("/home/alice/keep")));
@@ -123,60 +129,110 @@ fn mountinfo_parser_matches_exact_escaped_bind_and_nested_mounts() {
         Path::new("/home/alice/my keeper\\dir")
     ));
 
-    // Exact keeper FUSE mount vs foreign FUSE, bind, stacked, and nested mounts (B4).
+    // Exact unstacked root keeper FUSE mount (`mount_id == 105`, `mount_root == "/"`).
     let (exact_fuse, nested_fuse) = inspect_mountinfo(sample, Path::new("/home/alice/keeper"));
-    assert!(exact_fuse.as_ref().is_some_and(|e| e.is_fuse()));
-    assert!(exact_fuse
-        .as_ref()
-        .is_some_and(|e| e.is_expected_keeper_fuse()));
+    assert_eq!(exact_fuse.len(), 1);
+    assert_eq!(exact_fuse[0].mount_id, 105);
+    assert_eq!(exact_fuse[0].mount_root.as_slice(), b"/");
+    assert!(exact_fuse[0].is_expected_keeper_fuse());
     assert!(!nested_fuse);
-    assert!(classify_expected_fuse_mount(exact_fuse.as_ref(), nested_fuse, Ok(true)).unwrap());
-    assert!(!classify_expected_fuse_mount(exact_fuse.as_ref(), nested_fuse, Ok(false)).unwrap());
-    assert!(
-        !classify_expected_fuse_mount(exact_fuse.as_ref(), nested_fuse, Err(Errno::NOTCONN))
-            .unwrap()
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_fuse, nested_fuse, None, Ok(true)).unwrap(),
+        Some(105)
+    );
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_fuse, nested_fuse, Some(105), Ok(true)).unwrap(),
+        Some(105)
+    );
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_fuse, nested_fuse, Some(999), Ok(true)).unwrap(),
+        None
+    );
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_fuse, nested_fuse, None, Ok(false)).unwrap(),
+        None
+    );
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_fuse, nested_fuse, None, Err(Errno::NOTCONN)).unwrap(),
+        None
     );
 
+    // Bloker 4: subdirectory bind-mount of the same keeper FUSE (`mount_root != "/"`):
+    // MUST be refused for both `expected_fuse_mount` AND `Dead` lazy-unmount!
+    let (exact_sub_bind, nested_sub_bind) =
+        inspect_mountinfo(sample, Path::new("/home/alice/fuse-sub-bind"));
+    assert_eq!(exact_sub_bind.len(), 1);
+    assert_eq!(exact_sub_bind[0].mount_root.as_slice(), b"/sub");
+    assert!(!exact_sub_bind[0].is_expected_keeper_fuse());
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_sub_bind, nested_sub_bind, None, Ok(true)).unwrap(),
+        None
+    );
+    assert!(classify_mount_status(&exact_sub_bind, false, Err(Errno::NOTCONN)).is_err());
+
+    // Foreign FUSE (`source != "keeper-folder"`): NOT expected AND NEVER `Dead`!
     let (exact_foreign, nested_foreign) =
         inspect_mountinfo(sample, Path::new("/home/alice/foreign-fuse"));
-    assert!(exact_foreign.as_ref().is_some_and(|e| e.is_fuse()));
-    assert!(!exact_foreign
-        .as_ref()
-        .is_some_and(|e| e.is_expected_keeper_fuse()));
-    assert!(
-        !classify_expected_fuse_mount(exact_foreign.as_ref(), nested_foreign, Ok(true)).unwrap()
+    assert_eq!(exact_foreign.len(), 1);
+    assert!(!exact_foreign[0].is_expected_keeper_fuse());
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_foreign, nested_foreign, None, Ok(true)).unwrap(),
+        None
     );
+    assert!(classify_mount_status(&exact_foreign, false, Err(Errno::NOTCONN)).is_err());
 
+    // Plain bind mount (`ext4`): NOT expected AND NEVER `Dead`!
     let (exact_bind, nested_bind) = inspect_mountinfo(sample, Path::new("/home/alice/bind-target"));
-    assert!(exact_bind.as_ref().is_some_and(|e| !e.is_fuse()));
+    assert_eq!(exact_bind.len(), 1);
     assert!(!nested_bind);
-    assert!(!classify_expected_fuse_mount(exact_bind.as_ref(), nested_bind, Ok(true)).unwrap());
-
-    let (exact_stacked, nested_stacked) =
-        inspect_mountinfo(sample, Path::new("/home/alice/stacked"));
-    assert!(
-        !classify_expected_fuse_mount(exact_stacked.as_ref(), nested_stacked, Ok(true)).unwrap()
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_bind, nested_bind, None, Ok(true)).unwrap(),
+        None
     );
+
+    // Bloker 4: stacked mounts (in ANY order — ext4 on top, keeper on top, or
+    // two keeper mounts stacked!) are ALL kept uncollapsed (`len == 2`) and
+    // REFUSED for both `expected_fuse_mount` AND `Dead`!
+    for stacked_path in [
+        "/home/alice/stacked",
+        "/home/alice/stacked-keeper-on-top",
+        "/home/alice/stacked-two-keepers",
+    ] {
+        let (exact_stacked, nested_stacked) = inspect_mountinfo(sample, Path::new(stacked_path));
+        assert_eq!(exact_stacked.len(), 2, "{stacked_path}");
+        assert_eq!(
+            classify_expected_fuse_mount(&exact_stacked, nested_stacked, None, Ok(true)).unwrap(),
+            None,
+            "{stacked_path} must not pass expected_fuse_mount"
+        );
+        assert!(
+            classify_mount_status(&exact_stacked, false, Err(Errno::NOTCONN)).is_err(),
+            "{stacked_path} must not classify as Dead"
+        );
+    }
 
     let (exact_wn, nested_wn) = inspect_mountinfo(sample, Path::new("/home/alice/with-nested"));
     assert!(nested_wn);
-    assert!(!classify_expected_fuse_mount(exact_wn.as_ref(), nested_wn, Ok(true)).unwrap());
+    assert_eq!(
+        classify_expected_fuse_mount(&exact_wn, nested_wn, None, Ok(true)).unwrap(),
+        None
+    );
 
     let (exact_parent, nested_parent) = inspect_mountinfo(sample, Path::new("/home/alice/parent"));
-    assert!(exact_parent.is_none());
+    assert!(exact_parent.is_empty());
     assert!(nested_parent);
 
-    // B4: ONLY `ENOTCONN` on an exact non-nested FUSE mount classifies as `Dead`;
-    // any other `statfs` error (EIO, ECONNABORTED, EACCES) propagates as `Err`!
+    // B4 + Bloker 4: ONLY `ENOTCONN` on a single unstacked root keeper FUSE mount
+    // classifies as `Dead`; any other `statfs` error propagates as `Err`!
     assert_eq!(
-        classify_mount_status(exact_fuse.as_ref(), false, Err(Errno::NOTCONN)).unwrap(),
+        classify_mount_status(&exact_fuse, false, Err(Errno::NOTCONN)).unwrap(),
         MountStatus::Dead
     );
-    assert!(classify_mount_status(exact_fuse.as_ref(), true, Err(Errno::NOTCONN)).is_err());
-    assert!(classify_mount_status(exact_bind.as_ref(), false, Err(Errno::NOTCONN)).is_err());
-    assert!(classify_mount_status(exact_fuse.as_ref(), false, Err(Errno::IO)).is_err());
-    assert!(classify_mount_status(exact_fuse.as_ref(), false, Err(Errno::CONNABORTED)).is_err());
-    assert!(classify_mount_status(exact_fuse.as_ref(), false, Err(Errno::ACCESS)).is_err());
+    assert!(classify_mount_status(&exact_fuse, true, Err(Errno::NOTCONN)).is_err());
+    assert!(classify_mount_status(&exact_bind, false, Err(Errno::NOTCONN)).is_err());
+    assert!(classify_mount_status(&exact_fuse, false, Err(Errno::IO)).is_err());
+    assert!(classify_mount_status(&exact_fuse, false, Err(Errno::CONNABORTED)).is_err());
+    assert!(classify_mount_status(&exact_fuse, false, Err(Errno::ACCESS)).is_err());
 
     // Non-canonical trailing slash / dot segments are refused by `mount_status` (B4).
     assert!(mount_status(Path::new("/home/alice/keeper/")).is_err());
@@ -234,6 +290,21 @@ fn assert_bare_locked_at_catches_swapped_visible_mount_point() {
     // Cleanup permissions so tempdir drops cleanly.
     fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Bloker 2: `confirm_bare_relocked` retries `0000` once and classifies
+    // teardown/relock errors via `is_teardown_failure()`.
+    let relock_fd = rfs::open(
+        &moved,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    confirm_bare_relocked(&relock_fd).unwrap();
+    assert_eq!(rfs::fstat(&relock_fd).unwrap().st_mode & 0o777, 0);
+    fs::set_permissions(&moved, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(FolderError::RelockFailed("x".into()).is_teardown_failure());
+    assert!(FolderError::UnmountFailed("x".into()).is_teardown_failure());
+    assert!(!FolderError::BareFolderNotEmpty.is_teardown_failure());
 
     // Important #9: `combine_mount_and_cleanup` propagates cleanup failures as
     // `UnmountFailed` instead of swallowing them behind `MountFailed`.
@@ -453,6 +524,44 @@ async fn bare_folder_requires_exact_sentinel_and_always_restores_0000() {
         check_sentinel_owner_and_type(link_mode, uid, uid),
         Err(FolderError::BareFolderDamaged(_))
     ));
+
+    // Important #7 (non-0000 searchable bare folder on start/`--clean`):
+    // - When `bare_fd` ALREADY has `+x` (e.g. `0700` fresh/tampered dir),
+    //   `verify_bare_sentinel_if_searchable` checks `.keeper-closed` type AND
+    //   `st_uid` BEFORE locking to `0000` (zero new `ENOENT` window).
+    // - When `bare_fd` was already `0000`, `verify_bare_sentinel_if_searchable`
+    //   does NOT raise `+x` or touch `statat` (zero `ENOENT` window).
+    let searchable = root.join("searchable-bare");
+    prepare_bare_folder(&searchable).unwrap();
+    fs::set_permissions(&searchable, fs::Permissions::from_mode(0o700)).unwrap();
+    let sfd = rfs::open(
+        &searchable,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let smode = rfs::fstat(&sfd).unwrap().st_mode;
+    verify_bare_sentinel_if_searchable(&sfd, smode, uid).unwrap();
+    assert!(
+        matches!(
+            verify_bare_sentinel_if_searchable(&sfd, smode, uid.wrapping_add(1)),
+            Err(FolderError::BareFolderDamaged(_))
+        ),
+        "non-0000 searchable bare folder must catch foreign-UID sentinel on start/--clean"
+    );
+    // Replace sentinel with symlink in `0700` dir -> refused AND `0000` restored!
+    fs::remove_file(sentinel_path(&searchable)).unwrap();
+    symlink(&decoy, sentinel_path(&searchable)).unwrap();
+    assert!(matches!(
+        verify_and_lock_bare(&searchable, None).await,
+        Err(FolderError::BareFolderDamaged(_))
+    ));
+    assert_eq!(fs::symlink_metadata(&searchable).unwrap().mode() & 0o777, 0);
+    // When already `0000`, `verify_bare_sentinel_if_searchable` is a strict no-op.
+    let locked_mode = rfs::fstat(&sfd).unwrap().st_mode;
+    assert_eq!(locked_mode & 0o100, 0);
+    verify_bare_sentinel_if_searchable(&sfd, locked_mode, uid.wrapping_add(1)).unwrap();
+    fs::set_permissions(&searchable, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 /// B5: because `verify_and_lock_bare` uses `0400` (read without search `x`),

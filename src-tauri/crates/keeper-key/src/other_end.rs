@@ -143,17 +143,18 @@ impl Line {
         let (say, seen) = watch::channel(Seen::State(state));
         let (asks, asked) = mpsc::channel(1);
         let speaking = tokio::spawn(async move {
-            let (answered, answers) = mpsc::channel(1);
+            let (answered, mut answers) = mpsc::channel(1);
+            let mut waiting: Option<oneshot::Sender<Answer>> = None;
             let hearing = hears(read, &say, answered);
             tokio::pin!(hearing);
             let (ended, drain) = tokio::select! {
                 () = holder.ends() => (Ok(()), true),
                 ended = &mut hearing => (ended, false),
-                ended = speaks(write, asked, answers) => (ended, true),
+                ended = speaks(write, asked, &mut answers, &mut waiting) => (ended, true),
             };
-            // The holder may have written `State::Locked` right before exiting:
-            // finish reading whatever is already buffered without cancelling
-            // `hearing` mid-frame.
+            // The holder may have written a final answer and/or `State::Locked`
+            // right before exiting: finish reading whatever is already buffered
+            // without cancelling `hearing` mid-frame.
             let ended = if drain {
                 match timeout(DRAIN, &mut hearing).await {
                     Ok(drained) => ended.and(drained),
@@ -162,6 +163,15 @@ impl Line {
             } else {
                 ended
             };
+            // If `hearing` delivered an answer and immediately hit EOF (or
+            // `holder.ends()` fired right after the holder flushed its reply),
+            // forward that buffered answer instead of dropping the waiter with
+            // `LineError::Ended`.
+            if ended.is_ok() {
+                if let (Some(answer), Ok(said)) = (waiting.take(), answers.try_recv()) {
+                    let _ = answer.send(said);
+                }
+            }
             if let Err(error) = ended {
                 tracing::warn!(%error, "the line to the keeper of the key broke");
             }
@@ -330,14 +340,18 @@ async fn hears(
 async fn speaks(
     mut to: OwnedWriteHalf,
     mut asked: mpsc::Receiver<Question>,
-    mut answers: mpsc::Receiver<Answer>,
+    answers: &mut mpsc::Receiver<Answer>,
+    waiting: &mut Option<oneshot::Sender<Answer>>,
 ) -> io::Result<()> {
     while let Some((ask, answer)) = asked.recv().await {
         to.write_all(&ask.frame()).await?;
+        *waiting = Some(answer);
         let Some(said) = answers.recv().await else {
             break;
         };
-        let _ = answer.send(said);
+        if let Some(answer) = waiting.take() {
+            let _ = answer.send(said);
+        }
     }
     Ok(())
 }
