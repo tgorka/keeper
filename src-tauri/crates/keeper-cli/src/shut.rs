@@ -752,6 +752,60 @@ mod tests {
             .expect_err("reversing update of holding collection must be refused");
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.reason, keeper_private::CODE);
+
+        // 3. A text of that collection is a word of it: its node is in no step of the plan.
+        let text = "01J00000000000000000TEXT01";
+        *tables_ref.remote.lock().expect("remote") = vec![json!({
+            "target_event_id": event_id,
+            "outcome": "ready",
+            "reason": null,
+            "detail": null,
+            "expected": [],
+            "plan": {
+                "target_event_id": event_id,
+                "target_delta_digest": "d",
+                "target_graph_seq": "2",
+                "retained": [],
+                "ops": [{"entity_type": "content", "entity_id": text, "operation": "update",
+                    "after_value": {"id": text, "owner_node_id": col, "body": {"inline_text": "x"}}}]
+            }
+        })
+        .as_object()
+        .expect("preview")
+        .clone()];
+        let err = shut
+            .admit(
+                &make_spec("graph.reverse"),
+                &source,
+                &json!({"event_id": event_id}),
+            )
+            .expect_err("reversing a text of a holding collection must be refused");
+        assert_eq!(err.reason, keeper_private::CODE);
+
+        // 4. An open folder goes back to its place, though the root over it holds something left out.
+        let open = "01J0000000000000000000PENF";
+        tables_ref.put(
+            "files_entries",
+            json!({"id": open, "parent_id": root, "name": "free", "kind": "dir",
+                "domain": "mine", "drive_key": "mine/notes", "lifecycle": "live"}),
+        );
+        *tables_ref.remote.lock().expect("remote") = vec![json!({
+            "target_event_id": event_id,
+            "status": "ready",
+            "plan": [{"op": "move", "id": open, "expected_revision": "2",
+                "parent_id": root, "name": "free-old"}],
+            "code": null,
+            "detail": null
+        })
+        .as_object()
+        .expect("preview")
+        .clone()];
+        shut.admit(
+            &make_spec("files.reverse"),
+            &source,
+            &json!({"event_id": event_id}),
+        )
+        .expect("an open folder below a holding root is reversible");
     }
 
     #[test]

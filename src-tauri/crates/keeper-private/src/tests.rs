@@ -4305,8 +4305,7 @@ fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
         .expect("cold open historical Replace must warm and pass");
     assert_eq!(rows.len(), 1);
 
-    // Case 3 (P0-3: empty or truncated/lagging files.history MUST fail closed instead of
-    // fabricating meta.content -> Roles::NONE via replay.snapshot(meta)).
+    // Case 3: a history that is empty, or ends before the plan's revision, proves nothing.
     let trunc_id = id("trncprv");
     let trunc_ev = id("evtrn2");
     tables.put(
@@ -4456,7 +4455,7 @@ fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() 
             "after_value": json!({"node_id": once_node, "tag_id": priv_tag}).to_string()}),
     );
 
-    // P0-1a: veiled folder's generated content in `plan.ops` / `plan.retained` (without `generated_by`)
+    // A veiled folder's generated content in `plan.ops` / `plan.retained` (without `generated_by`)
     assert_private(json!({
         "target_event_id": id("evv1"),
         "outcome": "ready",
@@ -4477,7 +4476,7 @@ fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() 
         }
     }));
 
-    // P0-1b: veiled folder's `description` / `okf:generated_title` in `before_value`/`after_value`
+    // A veiled folder's `description` / `okf:generated_title` in `before_value`/`after_value`
     assert_private(json!({
         "target_event_id": id("evv2"),
         "outcome": "ready",
@@ -4497,7 +4496,7 @@ fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() 
         }
     }));
 
-    // P0-2a: re-applying `#private` tag (`tag_id` in `hidden.marks`)
+    // Re-applying `#private` tag (`tag_id` in `hidden.marks`)
     assert_private(json!({
         "target_event_id": id("evt1"),
         "outcome": "ready",
@@ -4514,7 +4513,7 @@ fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() 
         }
     }));
 
-    // P0-2b: private-only tag in `plan.retained`
+    // A private-only tag in `plan.retained`
     assert_private(json!({
         "target_event_id": id("evt2"),
         "outcome": "ready",
@@ -4530,7 +4529,7 @@ fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() 
         }
     }));
 
-    // P0-2c: `once_marked` node history leak
+    // A node that had the mark once
     assert_private(json!({
         "target_event_id": id("evt3"),
         "outcome": "ready",
@@ -4546,7 +4545,7 @@ fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() 
         }
     }));
 
-    // P0-2d: unheard `tag_id`
+    // An unheard `tag_id`
     assert_private(json!({
         "target_event_id": id("evt4"),
         "outcome": "ready",
@@ -4563,7 +4562,7 @@ fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() 
         }
     }));
 
-    // P1-4: unheard `resource_node_id` in `kg_contents` reference body
+    // An unheard `resource_node_id` in `kg_contents` reference body
     assert_private(json!({
         "target_event_id": id("evr1"),
         "outcome": "ready",
@@ -4579,4 +4578,232 @@ fn graph_preview_reversal_blocks_veiled_tags_once_marked_and_resource_node_id() 
             "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
         }
     }));
+}
+
+/// One rule for every id of a graph reversal's preview, whichever field it stands in.
+#[test]
+fn a_graph_preview_passes_only_when_all_it_names_and_quotes_is_open() {
+    let world = World::five();
+    let ask = |plan: Value| {
+        let event = id("evrule");
+        let mut whole = json!({"target_event_id": event, "target_delta_digest": "d",
+            "target_graph_seq": "1", "retained": [], "ops": []});
+        for (key, value) in plan.as_object().expect("a plan") {
+            whole[key] = value.clone();
+        }
+        let row = json!({"target_event_id": event, "outcome": "ready", "reason": null,
+            "detail": null, "expected": [], "plan": whole});
+        *world.tables.remote.lock().expect("remote") =
+            vec![row.as_object().expect("a row").clone()];
+        let asked = json!({"version": 1, "context_id": null, "event_id": event});
+        let lesser = world.lesser();
+        lesser.replica.remote_query("graph.preview_reversal", asked)
+    };
+    let open = |what: &str, plan: Value| assert_eq!(ask(plan).expect(what).len(), 1, "{what}");
+    let shut = |what: &str, plan: Value| match ask(plan) {
+        Err(keeper_ports::ReplicaError::Rejected { code, .. }) => {
+            assert_eq!(code, crate::CODE, "{what}");
+        }
+        other => panic!("{what}: {other:?}"),
+    };
+    // A collection over something private, with no word a model wrote on it now.
+    let holding = id("hldcol");
+    world.tables.put(
+        "kg_nodes",
+        json!({"id": holding, "kind": "Collection", "title": "Folder", "lifecycle": "active",
+            "properties": "{}"}),
+    );
+    world.tables.put(
+        "kg_edges",
+        json!({"id": id("hldedg"), "from_id": holding, "to_id": id("nprops"),
+            "type": "contains", "lifecycle": "active"}),
+    );
+    world.tables.put(
+        "kg_contents",
+        json!({"id": id("hldtxt"), "owner_node_id": holding, "body": "{}"}),
+    );
+    world.tables.put(
+        "kg_contents",
+        json!({"id": id("opntxt"), "owner_node_id": id("nopen"), "body": "{}"}),
+    );
+    let node = |of: &str, image: Value| {
+        json!({"ops": [{"entity_type": "node", "entity_id": of, "operation": "update",
+            "after_value": image}]})
+    };
+
+    // What a describer wrote, put back over a folder whose node says no more that it was made.
+    shut(
+        "a holding collection's words",
+        node(
+            &holding,
+            json!({"id": holding, "title": "Folder", "description": "of the member",
+                "properties": {"okf:generator": "okf.describe"}}),
+        ),
+    );
+    shut(
+        "a holding collection's text",
+        json!({"ops": [{"entity_type": "content", "entity_id": id("hldtxt"), "operation": "update",
+            "after_value": {"id": id("hldtxt"), "owner_node_id": holding, "body": {"inline_text": "x"}}}]}),
+    );
+    for (what, properties) in [
+        (
+            "an unheard text",
+            json!({"okf:summary": {"$ref": {"entity_type": "content", "id": id("nheard")}}}),
+        ),
+        (
+            "a holding collection's text by its id",
+            json!({"okf:summary": {"$ref": {"entity_type": "content", "id": id("hldtxt")}}}),
+        ),
+        (
+            "an id in a field nobody knows",
+            json!({"later": [{"whose": id("nheard")}]}),
+        ),
+    ] {
+        shut(
+            what,
+            node(
+                &id("nopen"),
+                json!({"id": id("nopen"), "properties": properties}),
+            ),
+        );
+    }
+    shut(
+        "an unheard source of a description",
+        node(
+            &id("nopen"),
+            json!({"id": id("nopen"), "description_source_id": id("nheard")}),
+        ),
+    );
+    shut(
+        "a relation to something unheard",
+        json!({"ops": [{"entity_type": "edge", "entity_id": id("newedg"), "operation": "create",
+            "after_value": {"id": id("newedg"), "from_id": id("nopen"), "to_id": id("nheard")}}]}),
+    );
+
+    open(
+        "a person's own properties and an open text",
+        node(
+            &id("nopen"),
+            json!({"id": id("nopen"), "description_source_id": id("opntxt"),
+                "properties": {"citation": {"id": "c-1", "text": "hello"}}}),
+        ),
+    );
+    // The relation is in no row any more, or not yet. Its ends are, and a folder may be one.
+    open(
+        "a relation that comes back",
+        json!({"ops": [{"entity_type": "edge", "entity_id": id("oldedg"), "operation": "create",
+            "after_value": {"id": id("oldedg"), "from_id": holding, "to_id": id("nopen")}}]}),
+    );
+}
+
+/// The rows here may be older than the server's, and what a file was once is in no row at all.
+#[test]
+fn a_file_preview_asks_for_every_text_the_file_ever_held() {
+    let tables = Arc::new(Tables::new());
+    let shelf = Arc::new(Shelf::default());
+    let (root, file) = (id("root"), id("wasopn"));
+    let (open, private) = (b"hello\n".as_slice(), b"secret #private\n".as_slice());
+    let (open_cid, private_cid) = (content_id(open), content_id(private));
+    for (content, bytes) in [(&open_cid, open), (&private_cid, private)] {
+        let mut there = shelf.there.lock().expect("there");
+        there.insert(content.clone(), bytes.to_vec());
+    }
+    let entry = |id: &str, name: &str, kind: &str| {
+        json!({"id": id, "parent_id": root, "name": name, "kind": kind, "domain": DOMAIN,
+            "drive_key": "mine/notes", "lifecycle": "live"})
+    };
+    tables.put("files_entries", entry(&root, "notes", "dir"));
+    let mut row = entry(&file, "doc.md", "file");
+    row["content_id"] = json!(open_cid);
+    row["size"] = json!(open.len());
+    tables.put("files_entries", row);
+    let ask = |events: Vec<Value>, status: &str, step: Value| {
+        let seq = events.len() as u128;
+        let replica = Arc::new(ScriptedHistoryReplica {
+            tables: tables.clone(),
+            events: Mutex::new(events),
+            head_seq: Mutex::new(seq),
+            empty_refresh: Mutex::new(false),
+            trace: Mutex::new(Vec::new()),
+            restore_on_second_page: Mutex::new(None),
+            malformed_limit_49: Mutex::new(false),
+        });
+        let source = Source {
+            database: DOMAIN.to_owned(),
+            replica,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let event = id("evasked");
+        let row = json!({"target_event_id": event, "status": status, "plan": [step],
+            "code": null, "detail": null});
+        *tables.remote.lock().expect("remote") = vec![row.as_object().expect("a row").clone()];
+        let door = Door::new(None, shelf.clone());
+        let lesser = door.source(SERVER, &source);
+        let asked = json!({"version": 1, "event_id": event});
+        lesser.replica.remote_query("files.preview_reversal", asked)
+    };
+    let made = |name: &str, content: &str, size: usize| {
+        history_ev(
+            1,
+            &id("evone"),
+            json!([op_create_file(&file, &root, name, content, size)]),
+        )
+    };
+    let replaced = |seq: u128, event: &str, from: (&str, usize), to: (&str, usize)| {
+        let step = op_replace_file(&file, seq - 1, seq, from.0, from.1, to.0, to.1);
+        history_ev(seq, &id(event), json!([step]))
+    };
+    let (o, p) = (
+        (open_cid.as_str(), open.len()),
+        (private_cid.as_str(), private.len()),
+    );
+    let is_shut = |answer: Result<Vec<serde_json::Map<String, Value>>, _>| matches!(answer, Err(keeper_ports::ReplicaError::Rejected { code, .. }) if code == crate::CODE);
+
+    // The row here still has the open text; at the server the file is private since.
+    let back = json!({"op": "replace", "id": file, "expected_revision": "2",
+        "content_id": open_cid, "size": open.len()});
+    let events = vec![made("doc.md", o.0, o.1), replaced(2, "evtwo", o, p)];
+    assert!(is_shut(ask(events, "ready", back)));
+
+    // Open now under a name of its own; the plan would give it the one it had when it was private.
+    let renamed = json!({"op": "move", "id": file, "expected_revision": "2", "parent_id": root,
+        "name": "diagnosis.md"});
+    let events = vec![
+        made("diagnosis.md", p.0, p.1),
+        history_ev(
+            2,
+            &id("evtwo"),
+            json!([op_move_file(
+                &file,
+                &root,
+                1,
+                2,
+                "diagnosis.md",
+                "doc.md",
+                p.0
+            )]),
+        ),
+        replaced(3, "evthr", p, o),
+    ];
+    assert!(is_shut(ask(events, "conflict", renamed.clone())));
+
+    // The same of a file that was open all along.
+    let events = vec![
+        made("diagnosis.md", o.0, o.1),
+        history_ev(
+            2,
+            &id("evtwo"),
+            json!([op_move_file(
+                &file,
+                &root,
+                1,
+                2,
+                "diagnosis.md",
+                "doc.md",
+                o.0
+            )]),
+        ),
+    ];
+    assert_eq!(ask(events, "ready", renamed).expect("open").len(), 1);
 }
