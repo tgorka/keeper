@@ -5,7 +5,15 @@
  * `JourneyView` without it (`src/web/views.tsx`), so the extension page holds no shell command.
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Component, lazy, type ReactNode, Suspense, useEffect } from "react";
+import {
+  Component,
+  type ComponentType,
+  type LazyExoticComponent,
+  lazy,
+  type ReactNode,
+  Suspense,
+  useEffect,
+} from "react";
 import type { ListedFile } from "@/components/graph-journey/drive-icons";
 import type {
   JourneyConversationShell,
@@ -15,7 +23,11 @@ import type {
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
-import { JourneyView, type JourneyViewProps } from "@/lib/contributions/journey-view";
+import {
+  type JourneyRecovery,
+  JourneyView,
+  type JourneyViewProps,
+} from "@/lib/contributions/journey-view";
 import { logFailure } from "@/lib/failure";
 import { filesReadonlyListAll } from "@/lib/files-list-all";
 import {
@@ -53,6 +65,8 @@ import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
 import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
+import { primaryViewStore } from "@/lib/stores/primary-view";
+import { settingsUiStore } from "@/lib/stores/settings-ui";
 
 const LeafViewer = lazy(() =>
   import("@/components/graph-journey/leaf-viewer").then((module) => ({
@@ -81,11 +95,53 @@ async function readFile(domain: string, entryId: string): Promise<string> {
 /**
  * What each feature of keeper says on the map (epic-journey-places), read only while the map is on
  * screen and in a chunk of its own: neither keeper's first one nor the map's holds a feature.
+ * A failed import starts a fresh generation so a transient load failure never latches forever.
  */
-const PlaceFeeds = lazy(() => import("@/lib/places/feeds"));
-const PhonePlaceFeeds = lazy(async () => ({
+function feedsGeneration(
+  load: () => Promise<{ default: ComponentType }>,
+): () => LazyExoticComponent<ComponentType> {
+  let current = make();
+  function make(): LazyExoticComponent<ComponentType> {
+    const next: LazyExoticComponent<ComponentType> = lazy(() =>
+      load().catch((error: unknown) => {
+        if (next === current) current = make();
+        throw error;
+      }),
+    );
+    return next;
+  }
+  return () => current;
+}
+
+const placeFeeds = feedsGeneration(() => import("@/lib/places/feeds"));
+const phonePlaceFeeds = feedsGeneration(async () => ({
   default: (await import("@/lib/places/feeds")).PhonePlaceFeeds,
 }));
+
+/** Recovery actions beside Retry when the River map fails on mobile (no process-exit Quit). */
+const baseJourneyRecovery: JourneyRecovery = {
+  onSettings: () => {
+    primaryViewStore.getState().setView("settings");
+  },
+  onLogs: () => {
+    settingsUiStore.getState().revealSection("about", "debug-mode");
+    primaryViewStore.getState().setView("settings");
+  },
+  onUpdate: () => {
+    settingsUiStore.getState().revealSection("about");
+    primaryViewStore.getState().setView("settings");
+  },
+};
+
+/** Recovery actions beside Retry when the River map fails in the main desktop window (E01-REQ-11). */
+const desktopJourneyRecovery: JourneyRecovery = {
+  ...baseJourneyRecovery,
+  onQuit: () => {
+    void import("@tauri-apps/plugin-process")
+      .then(({ exit }) => exit(0))
+      .catch(logFailure("journey.quit"));
+  },
+};
 
 /** What features say on the map is less than the map: when it does not come the map stands without it, and so does a view over it. */
 class FeedsBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -345,12 +401,20 @@ export function DesktopJourneyView(props: Omit<JourneyViewProps, "shell">) {
         ? tabletJourneyShell
         : phoneJourneyShell
       : desktopJourneyShell;
+  const Feeds = phone ? phonePlaceFeeds() : placeFeeds();
+  const defaultRecovery = phone ? baseJourneyRecovery : desktopJourneyRecovery;
   return (
     <>
-      <JourneyView {...props} shell={shell} />
+      <JourneyView
+        {...props}
+        shell={shell}
+        recovery={props.detached ? undefined : (props.recovery ?? defaultRecovery)}
+      />
       {!props.detached && (
         <FeedsBoundary>
-          <Suspense fallback={null}>{phone ? <PhonePlaceFeeds /> : <PlaceFeeds />}</Suspense>
+          <Suspense fallback={null}>
+            <Feeds />
+          </Suspense>
         </FeedsBoundary>
       )}
     </>
