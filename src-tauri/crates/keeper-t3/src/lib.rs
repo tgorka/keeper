@@ -1213,6 +1213,8 @@ impl CompanionServer for T3Server {
         expected_environment_id: &str,
         thread_id: &str,
         expected_project_id: &str,
+        deadline: Duration,
+        still_eligible: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
         let expected_environment_id = expected_environment_id.to_owned();
         let thread_id = thread_id.to_owned();
@@ -1223,6 +1225,8 @@ impl CompanionServer for T3Server {
                 &expected_environment_id,
                 &thread_id,
                 &expected_project_id,
+                deadline,
+                still_eligible,
             )
             .await
         })

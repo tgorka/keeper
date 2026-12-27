@@ -10,7 +10,7 @@ use crate::moved::NamedPlaces;
 use crate::FilesError;
 
 const LOCAL_STORE_SCHEMA_VERSION: i64 = 3;
-const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
+pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
 /// How long between two looks at a store that another opener is creating.
 const BUSY_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
 
@@ -483,8 +483,12 @@ impl LocalStore {
         Ok(())
     }
 
+    pub(crate) fn volume_key_for(server: &str, domain: &str, drive: &str) -> String {
+        format!("volume:{server}:{domain}:{drive}")
+    }
+
     fn volume_key(&self, drive: &str) -> String {
-        format!("volume:{}:{}:{drive}", self.server, self.domain)
+        Self::volume_key_for(&self.server, &self.domain, drive)
     }
 
     /// `drive`'s size floor (119.6): a file smaller than it is pinned, as a
@@ -1217,12 +1221,24 @@ impl LocalStore {
         Ok(true)
     }
 
+    pub(crate) fn generation_key_for(server: &str, domain: &str, drive: &str) -> String {
+        format!("folder_gen:{server}:{domain}:{drive}")
+    }
+
+    pub(crate) fn marker_key_for(server: &str, domain: &str, drive: &str) -> String {
+        format!("folder_marker:{server}:{domain}:{drive}")
+    }
+
+    pub(crate) fn left_key_for(server: &str, domain: &str) -> String {
+        format!("left:{server}:{domain}")
+    }
+
     fn generation_key(&self, drive: &str) -> String {
-        format!("folder_gen:{}:{}:{drive}", self.server, self.domain)
+        Self::generation_key_for(&self.server, &self.domain, drive)
     }
 
     fn marker_key(&self, drive: &str) -> String {
-        format!("folder_marker:{}:{}:{drive}", self.server, self.domain)
+        Self::marker_key_for(&self.server, &self.domain, drive)
     }
 
     /// Clear the domain-left marker on rejoin; returns whether a marker was removed.
@@ -1240,7 +1256,7 @@ impl LocalStore {
 
     /// The `meta` key recording that this server's domain was left.
     fn left_key(&self) -> String {
-        format!("left:{}:{}", self.server, self.domain)
+        Self::left_key_for(&self.server, &self.domain)
     }
 
     /// Read a single `drives` row for `drive`.
@@ -2324,7 +2340,7 @@ fn is_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-fn db_err(e: rusqlite::Error) -> FilesError {
+pub(crate) fn db_err(e: rusqlite::Error) -> FilesError {
     FilesError::Storage(format!("local: {e}"))
 }
 

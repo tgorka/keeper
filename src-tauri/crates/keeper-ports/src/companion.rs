@@ -829,13 +829,34 @@ impl std::fmt::Debug for NeighbourNoteToken {
     }
 }
 
+/// Whether a conversation ran in an explicit worktree, no worktree, or an
+/// explicit worktree whose wire value was invalid/oversized (never falls back
+/// to the project's main checkout).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum WorktreeBase {
+    #[default]
+    Absent,
+    Explicit(String),
+    Invalid,
+}
+
+impl std::fmt::Debug for WorktreeBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("Absent"),
+            Self::Explicit(_) => f.write_str("Explicit(<path>)"),
+            Self::Invalid => f.write_str("Invalid"),
+        }
+    }
+}
+
 /// Typed, bounded neighbour evidence extracted from one opening snapshot of a
 /// local conversation (`CompanionServer::neighbour_facts`, Story 3.3). Never
 /// carries raw frames, message prose, diffs, authors or credentials.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct NeighbourFacts {
-    /// The thread's explicit worktree root, when it ran in a worktree.
-    pub worktree_path: Option<String>,
+    /// The thread's explicit worktree state (`Absent`, `Explicit(root)`, or `Invalid`).
+    pub worktree: WorktreeBase,
     /// Checkpoint file paths with their `root_run` scope `cwd`, newest first.
     pub checkpoint_files: Vec<NeighbourCheckpointFile>,
     /// Explicit pull-request associations (excluding `stack-dismissed`), newest first.
@@ -849,7 +870,7 @@ pub struct NeighbourFacts {
 impl std::fmt::Debug for NeighbourFacts {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NeighbourFacts")
-            .field("has_worktree", &self.worktree_path.is_some())
+            .field("worktree", &self.worktree)
             .field("checkpoint_files", &self.checkpoint_files.len())
             .field("pulls", &self.pulls.len())
             .field("note_tokens", &self.note_tokens.len())
@@ -1096,14 +1117,17 @@ pub trait CompanionServer: Send + Sync {
         Box::pin(async { Err(SpeechFault::Unsupported(None)) })
     }
     /// Read one opening snapshot of `thread_id` on this device's companion server,
-    /// verifying that the discovered server matches `expected_environment_id` before
-    /// subscribing and that the snapshot matches `(thread_id, expected_project_id)`,
-    /// then closing the socket immediately (Story 3.3).
+    /// verifying that the discovered server matches `expected_environment_id` and
+    /// `still_eligible()` holds immediately before subscribing, bounded by `deadline`,
+    /// and that the snapshot matches `(thread_id, expected_project_id)`, then closing
+    /// the socket immediately (Story 3.3).
     fn neighbour_facts(
         &self,
         _expected_environment_id: &str,
         _thread_id: &str,
         _expected_project_id: &str,
+        _deadline: std::time::Duration,
+        _still_eligible: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
         Box::pin(async { Ok(NeighbourFacts::default()) })
     }
@@ -1187,7 +1211,7 @@ mod tests {
     #[test]
     fn neighbour_facts_debug_omits_sensitive_fields() {
         let facts = NeighbourFacts {
-            worktree_path: Some("/SENTINEL/worktree".to_owned()),
+            worktree: WorktreeBase::Explicit("/SENTINEL/worktree".to_owned()),
             checkpoint_files: vec![NeighbourCheckpointFile {
                 scope_cwd: "/SENTINEL/cwd".to_owned(),
                 path: "SENTINEL/file.rs".to_owned(),

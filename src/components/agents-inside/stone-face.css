@@ -10,13 +10,14 @@
   align-items: center;
   gap: 8px;
   height: 46px;
+  overflow: hidden;
   border-radius: 10px 10px 0 0;
   padding-inline: 14px 8px;
   container-type: inline-size;
 }
 .stone-title {
-  flex: 0 1 auto;
-  min-width: 3ch;
+  flex: 0 4 auto;
+  min-width: 6ch;
   overflow: hidden;
   border-radius: 5px;
   font-size: 19px;
@@ -25,6 +26,9 @@
   white-space: nowrap;
   text-overflow: ellipsis;
   outline: none;
+}
+.stone-bar:focus-within .stone-title {
+  min-width: 3ch;
 }
 .stone-title:focus-visible {
   outline: 2px solid var(--river-lantern-pane);
@@ -39,7 +43,7 @@
   color: var(--river-lantern);
 }
 .stone-note {
-  flex: 0 1 auto;
+  flex: 0 1 28ch;
   min-width: 0;
   max-width: 28ch;
   margin: 0;
@@ -48,6 +52,14 @@
   font-size: 12px;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+/* Persistent live region: removed from flex flow while empty so buttons never shift or gain extra gap. */
+.stone-note:empty {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
 }
 /* In sight while keeper's bar has the keyboard: whole then, and the title gives way. It takes what room is
  * left at any time, so that no button moves under the hand that is about to press it. */
@@ -65,6 +77,17 @@
 .stone-bar:focus-within .stone-hint {
   flex: 1 0 auto;
   opacity: 1;
+}
+/* On narrow bars fold the note out of flex flow while focus shows the keyboard hint, keeping the live region mounted. */
+@container (max-width: 960px) {
+  .stone-bar:focus-within .stone-note {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    pointer-events: none;
+  }
 }
 /* The key is written where there is room for it beside the title; it is said either way. */
 @container (max-width: 860px) {

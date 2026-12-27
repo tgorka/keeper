@@ -18,6 +18,7 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import { PlaceGlyph } from "@/components/graph-journey/places/icons";
 import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
+import * as crashReport from "@/lib/crash-report";
 import {
   clearPendingPulls,
   requestPullConfirm,
@@ -44,6 +45,8 @@ vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn(async () => {}) }))
 
 const PR_ID = "pr:tgorka/keeper#42";
 const PR_URL = "https://github.com/tgorka/keeper/pull/42";
+const PR_41_ID = "pr:tgorka/keeper#41";
+const PR_41_URL = "https://github.com/tgorka/keeper/pull/41";
 const PR_LINK: PlaceLink = {
   id: PR_ID,
   verb: "Pull request",
@@ -51,6 +54,14 @@ const PR_LINK: PlaceLink = {
   detail: "Opens github.com",
   icon: "arrow",
   target: { to: "elsewhere", run: () => requestPullConfirm(PR_ID) },
+};
+const PR_41_LINK: PlaceLink = {
+  id: PR_41_ID,
+  verb: "Pull request",
+  title: "tgorka/keeper #41",
+  detail: "Opens github.com",
+  icon: "arrow",
+  target: { to: "elsewhere", run: () => requestPullConfirm(PR_41_ID) },
 };
 const LINKS: PlaceLink[] = [
   {
@@ -196,7 +207,15 @@ describe("the bar over the client", () => {
     const parts = [...bar().children].map((one) =>
       one.matches("button") ? "button" : one.className,
     );
-    expect(parts).toEqual(["stone-title", "stone-hint", "button", "button", "button", "button"]);
+    expect(parts).toEqual([
+      "stone-title",
+      "stone-hint",
+      "stone-note",
+      "button",
+      "button",
+      "button",
+      "button",
+    ]);
   });
 
   it("has no count where nothing is known, never a zero", async () => {
@@ -303,9 +322,11 @@ describe("what the conversation leads to", () => {
     expect(within(bar()).getByRole("status")).toHaveTextContent("Some links could not be checked.");
     fireEvent.click(button("2 links"));
     await waitFor(() => expect(shown()).toBe(false));
-    // Note moves quietly to the foot of the list instead of duplicating in the bar.
-    expect(within(bar()).queryByRole("status")).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent("Some links could not be checked.");
+    // Bar keeps its persistent live region empty while the note renders at the foot of the list.
+    expect(within(bar()).getByRole("status")).toHaveTextContent("");
+    expect(
+      within(document.querySelector(".stone-links") as HTMLElement).getByRole("status"),
+    ).toHaveTextContent("Some links could not be checked.");
     const lines = () => [...document.querySelectorAll<HTMLElement>(".stone-link")];
     expect(lines()[0]).toHaveFocus();
     expect(lines()[0]).toHaveTextContent("Back to conversation");
@@ -356,6 +377,7 @@ describe("pull request confirmation", () => {
 
     const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
     expect(dialog).toHaveAttribute("data-over-view");
+    expect(dialog).toHaveAttribute("aria-modal", "true");
     const address = within(dialog).getByText(PR_URL);
     expect(address).toHaveAttribute("dir", "ltr");
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
@@ -365,7 +387,7 @@ describe("pull request confirmation", () => {
     const { violations } = await axe.run(dialog, { rules: { region: { enabled: false } } });
     expect(violations).toEqual([]);
 
-    // Escape cancels without leaving the stone, restores the links list, and returns focus to the PR button.
+    // Capture-phase Escape intercepts before root or window bubble listeners, restoring list & PR button focus.
     const rootHeard = vi.fn();
     const windowHeard = vi.fn();
     document.getElementById("root")?.addEventListener("keydown", rootHeard);
@@ -375,11 +397,44 @@ describe("pull request confirmation", () => {
     } finally {
       window.removeEventListener("keydown", windowHeard);
     }
-    expect(rootHeard.mock.calls[0][0].defaultPrevented).toBe(true);
+    expect(rootHeard).not.toHaveBeenCalled();
     expect(windowHeard).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(prButton).toHaveFocus();
     expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("suppresses F6 and Shift+F11 while PullConfirm is open, and preserves client loads across confirm/cancel", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+    const loadsBefore = inside.loads();
+    const opensBefore = calls("open").length;
+
+    act(() => requestPullConfirm(PR_ID));
+    const dialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const cancelBtn = within(dialog).getByRole("button", { name: "Cancel" });
+    expect(cancelBtn).toHaveFocus();
+
+    // F6 and Shift+F11 are suppressed while dialog is open.
+    press("F6");
+    expect(cancelBtn).toHaveFocus();
+    expect(inside.focused()).toBe(false);
+    press("F11", { shiftKey: true });
+    expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
+
+    // Cancel and re-confirm without reloading or reopening the client (draft preservation).
+    fireEvent.click(cancelBtn);
+    await waitFor(() => expect(shown()).toBe(true));
+    act(() => requestPullConfirm(PR_ID));
+    const reopened = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    fireEvent.click(within(reopened).getByRole("button", { name: "Open in browser" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(shown()).toBe(true));
+
+    expect(inside.loads()).toBe(loadsBefore);
+    expect(calls("open")).toHaveLength(opensBefore);
   });
 
   it("confirms from the right bank: hides slot, Cancel returns slot and bank button focus", async () => {
@@ -406,6 +461,94 @@ describe("pull request confirmation", () => {
     await waitFor(() => expect(shown()).toBe(true));
   });
 
+  it("remounts PullConfirm and focuses Cancel when switching bank PR #42 to PR #41, and Escape restores PR #41's bank button", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+      { repository: "tgorka/keeper", number: 41 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK, PR_41_LINK], onTarget: dispatchTarget });
+
+    const bank42 = document.createElement("button");
+    bank42.type = "button";
+    bank42.dataset.placeLink = PR_ID;
+    bank42.textContent = "tgorka/keeper #42";
+    const bank41 = document.createElement("button");
+    bank41.type = "button";
+    bank41.dataset.placeLink = PR_41_ID;
+    bank41.textContent = "tgorka/keeper #41";
+    document.getElementById("root")?.append(bank42, bank41);
+
+    bank42.focus();
+    act(() => requestPullConfirm(PR_ID));
+    const firstDialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    const firstOpen = within(firstDialog).getByRole("button", { name: "Open in browser" });
+    firstOpen.focus();
+    expect(firstOpen).toHaveFocus();
+
+    // Replacing PR #42 with PR #41 while focus is still on Open in browser remounts and focuses Cancel.
+    act(() => requestPullConfirm(PR_41_ID));
+    const secondDialog = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    expect(within(secondDialog).getByText(PR_41_URL)).toBeInTheDocument();
+    expect(within(secondDialog).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    expect(within(secondDialog).getByRole("button", { name: "Open in browser" })).not.toHaveFocus();
+
+    press("Escape");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(bank41).toHaveFocus();
+  });
+
+  it("isolates a cancelled in-flight openUrl so neither late resolve nor late reject touches a newly reopened dialog for the same PR", async () => {
+    setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+      { repository: "tgorka/keeper", number: 42 },
+    ]);
+    await ready({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+
+    let resolveFirst!: () => void;
+    let rejectSecond!: (error: unknown) => void;
+    vi.mocked(openUrl)
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            rejectSecond = reject;
+          }),
+      );
+
+    // 1. Late resolve from cancelled attempt cannot close the reopened confirmation.
+    act(() => requestPullConfirm(PR_ID));
+    fireEvent.click(screen.getByRole("button", { name: "Open in browser" }));
+    expect(screen.getByRole("button", { name: "Opening…" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    act(() => requestPullConfirm(PR_ID));
+    const secondInstance = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    expect(within(secondInstance).getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await act(async () => {
+      resolveFirst();
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(within(secondInstance).getByRole("button", { name: "Open in browser" })).toBeEnabled();
+
+    // 2. Late reject from cancelled attempt cannot write a refusal into a reopened confirmation.
+    fireEvent.click(within(secondInstance).getByRole("button", { name: "Open in browser" }));
+    fireEvent.click(within(secondInstance).getByRole("button", { name: "Cancel" }));
+    act(() => requestPullConfirm(PR_ID));
+    const thirdInstance = screen.getByRole("dialog", { name: "Open pull request in browser?" });
+    await act(async () => {
+      rejectSecond(new Error(`boom ${PR_URL}`));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(within(thirdInstance).queryByRole("alert")).toBeNull();
+  });
+
   it("revalidates and opens the canonical URL in browser on confirmation", async () => {
     setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
       { repository: "tgorka/keeper", number: 42 },
@@ -422,8 +565,10 @@ describe("pull request confirmation", () => {
     await waitFor(() => expect(shown()).toBe(true));
   });
 
-  it("keeps an opener refusal inline until cancelled", async () => {
-    vi.mocked(openUrl).mockRejectedValueOnce(new Error("No browser is configured."));
+  it("keeps a fixed opener refusal inline until cancelled and logs fixed code only without URL sentinels", async () => {
+    const reportSpy = vi.spyOn(crashReport, "reportFrontendError");
+    const canary = "SECRET_URL_CANARY_999";
+    vi.mocked(openUrl).mockRejectedValueOnce(new Error(`xdg-open failed for ${PR_URL}?${canary}`));
     setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
       { repository: "tgorka/keeper", number: 42 },
     ]);
@@ -434,15 +579,30 @@ describe("pull request confirmation", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Open in browser" }));
 
     const alert = await within(dialog).findByRole("alert");
-    expect(alert).toHaveTextContent("No browser is configured.");
+    expect(alert).toHaveTextContent("keeper could not open this link in your browser.");
+    expect(alert.textContent).not.toContain(canary);
     expect(shown()).toBe(false);
+
+    expect(reportSpy).toHaveBeenCalledWith(
+      "companion.pullOpen",
+      expect.objectContaining({ message: "open_refused" }),
+      null,
+    );
+    const logged = JSON.stringify(
+      reportSpy.mock.calls.map(([source, err]) => [
+        source,
+        err instanceof Error ? err.message : String(err),
+      ]),
+    );
+    expect(logged).not.toContain(canary);
+    expect(logged).not.toContain("github.com");
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).toBeNull();
     await waitFor(() => expect(shown()).toBe(true));
   });
 
-  it("ignores stale IDs and clears pending confirmation on thread switch, lost access, cleared pulls, or unmount", async () => {
+  it("refuses and immediately clears PR confirmation on Starting, Failed, unknown status, pending switch, thread switch, lost access, cleared pulls, or unmount", async () => {
     setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
       { repository: "tgorka/keeper", number: 42 },
     ]);
@@ -452,6 +612,44 @@ describe("pull request confirmation", () => {
     act(() => requestPullConfirm("pr:tgorka/keeper#999"));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(shown()).toBe(true);
+
+    // Starting refuses and clears an open confirmation.
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => inside.say({ state: "starting" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Failed refuses and clears an open confirmation.
+    act(() => inside.say({ state: "ready" }));
+    await waitFor(() => expect(companionInsideStore.getState().vm.state).toBe("ready"));
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => inside.say({ state: "failed" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Unknown status refuses and clears an open confirmation.
+    act(() => inside.say({ state: "ready" }));
+    await waitFor(() => expect(companionInsideStore.getState().vm.state).toBe("ready"));
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => companionStore.setState({ status: null }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Pending switch (`opening !== null`) refuses and clears an open confirmation.
+    act(() => companionStore.setState({ status: companionStatus(null) }));
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => companionInsideStore.setState({ opening: { threadId: "t-b" } }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    act(() => companionInsideStore.setState({ opening: null }));
 
     // Switching threads clears open confirmation.
     act(() => requestPullConfirm(PR_ID));
@@ -546,7 +744,9 @@ describe("when there is no client to show", () => {
     await screen.findByRole("heading", { name: "There is no room for the conversation here" });
     expect(shown()).toBe(false);
     expect(inside.place()).toMatchObject({ width: 600 });
-    const says = screen.getByRole("status");
+    const says = within(
+      document.querySelector("[data-slot='companion-inside']") as HTMLElement,
+    ).getByRole("status");
     fireEvent.click(within(says).getByRole("button", { name: "Full screen" }));
     expect(primaryViewStore.getState().view).toBe(COMPANION_VIEW);
     // It was for want of room: no choice of the whole window for the next one.

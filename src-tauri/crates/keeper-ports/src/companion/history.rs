@@ -155,18 +155,27 @@ pub trait Drives: Send + Sync {
     fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile>;
     /// Resolve one conversation's changed files and explicitly named notes or
     /// people in memory against currently held, readable drives (Story 3.3).
-    /// Read-only: creates no nodes, writes no files, and returns positional
-    /// matches aligned 1-to-1 with `query.files` and `query.notes`.
-    fn resolve_neighbours(&self, query: &NeighbourDriveQuery) -> NeighbourDriveReply {
+    /// Strictly read-only: creates no files/stores/nodes, never adopts drive
+    /// bindings, honors `cancelled` cooperatively, and sets `stale = true` if
+    /// the binding or replica stamp differs from `expected_stamp` or moves
+    /// during resolution.
+    fn resolve_neighbours(
+        &self,
+        query: &NeighbourDriveQuery,
+        _expected_stamp: &str,
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> NeighbourDriveReply {
         NeighbourDriveReply {
             files: vec![None; query.files.len()],
             notes: vec![None; query.notes.len()],
             partial: false,
+            stale: false,
+            stamp_after: self.neighbours_stamp(),
         }
     }
-    /// A cheap stamp of the server binding, currently held drive roots/mounts,
-    /// and held domains' replica revisions: a change invalidates cached
-    /// neighbour resolutions immediately.
+    /// A cheap, strictly read-only stamp of the binding instance, server,
+    /// currently verified drive folders/generations, and held domains' replica
+    /// revisions: a change invalidates cached neighbour resolutions immediately.
     fn neighbours_stamp(&self) -> String {
         String::new()
     }
@@ -257,8 +266,14 @@ impl std::fmt::Debug for ResolvedNeighbourNode {
 pub struct NeighbourDriveReply {
     pub files: Vec<Option<ResolvedNeighbourNode>>,
     pub notes: Vec<Option<ResolvedNeighbourNode>>,
-    /// `true` when drives were not bound yet or any held domain/drive could not be read.
+    /// `true` when drives were not bound yet, any binding was incomplete, or any
+    /// held domain/drive could not be read.
     pub partial: bool,
+    /// `true` when resolution was cancelled or the drive/binding/replica stamp
+    /// changed before or during resolution (must not be published under the old stamp).
+    pub stale: bool,
+    /// The stamp observed at completion of resolution for post-check verification.
+    pub stamp_after: String,
 }
 
 /// One entry of a new session, relative to the session's folder and flat.

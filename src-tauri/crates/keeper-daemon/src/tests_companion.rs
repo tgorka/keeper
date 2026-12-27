@@ -714,7 +714,7 @@ async fn a_drive_is_opening_until_its_domain_is_linked() {
     assert!(!drives.opening("no drive's name"));
     let over = |hq: DaemonHq| {
         let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(Some(hq), ShellLink::new()));
-        *drives.0.write().unwrap() = Some(shell);
+        drives.set_shell(shell);
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -771,7 +771,7 @@ async fn the_drives_say_who_reads_them_and_what_is_kept_of_them() {
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
     ));
-    *drives.0.write().unwrap() = Some(shell);
+    drives.set_shell(shell);
 
     let reader = |id: &str, name: &str, agent| Reader {
         id: id.to_owned(),
@@ -1744,20 +1744,27 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     let drives = HqDrives::default();
 
     // Unbound: returns `"unbound"` stamp and `partial: true` with positional `None`s.
+    let not_cancelled = AtomicBool::new(false);
     assert_eq!(drives.neighbours_stamp(), "unbound");
-    let unbound = drives.resolve_neighbours(&NeighbourDriveQuery {
-        files: vec![NeighbourFileRequest {
-            base: "/tmp/anything".to_owned(),
-            relative_path: "a.rs".to_owned(),
-        }],
-        notes: vec![NeighbourNoteRequest {
-            domain: "work".to_owned(),
-            target: NeighbourNoteTarget::Node {
-                node_id: "n_note".to_owned(),
-            },
-        }],
-    });
+    let unbound = drives.resolve_neighbours(
+        &NeighbourDriveQuery {
+            files: vec![NeighbourFileRequest {
+                base: "/tmp/anything".to_owned(),
+                relative_path: "a.rs".to_owned(),
+            }],
+            notes: vec![NeighbourNoteRequest {
+                domain: "work".to_owned(),
+                target: NeighbourNoteTarget::Node {
+                    node_id: "n_note".to_owned(),
+                },
+            }],
+        },
+        "",
+        &not_cancelled,
+    );
     assert!(unbound.partial);
+    assert!(!unbound.stale);
+    assert_eq!(unbound.stamp_after, "unbound");
     assert_eq!(unbound.files, [None]);
     assert_eq!(unbound.notes, [None]);
 
@@ -1766,7 +1773,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
     ));
-    *drives.0.write().unwrap() = Some(shell);
+    drives.set_shell(Arc::clone(&shell));
 
     let stamp_unmounted = drives.neighbours_stamp();
     assert_ne!(stamp_unmounted, "unbound");
@@ -1812,72 +1819,78 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
         },
     };
 
-    let reply = drives.resolve_neighbours(&NeighbourDriveQuery {
-        files: vec![
-            // 0: exact file match (custom trimmed title)
-            file_req(&repo_base_str, "CaseFile.rs"),
-            // 1: exact file match with blank node title -> fallback to entry name
-            file_req(&repo_base_str, "blank-title.rs"),
-            // 2: folded-case filename mismatch -> rejected
-            file_req(&repo_base_str, "casefile.rs"),
-            // 3: folded-case directory mismatch -> rejected
-            file_req(&files_root_str, "repo/CaseFile.rs"),
-            // 4: string-prefix spoof (not whole component) -> rejected
-            file_req(&prefix_spoof_base, "CaseFile.rs"),
-            // 5: hostile traversal -> rejected
-            file_req(&repo_base_str, "../notes/design.md"),
-            // 6: unbound file -> rejected
-            file_req(&repo_base_str, "unbound.rs"),
-            // 7: multi-entry ambiguous kg_file_refs -> rejected
-            file_req(&repo_base_str, "ambig-a.rs"),
-            // 8: archived node -> rejected
-            file_req(&repo_base_str, "archived.rs"),
-            // 9: merged node -> rejected
-            file_req(&repo_base_str, "merged.rs"),
-            // 10: Collection node -> rejected
-            file_req(&repo_base_str, "collection.rs"),
-            // 11: deleted file -> rejected
-            file_req(&repo_base_str, "deleted.rs"),
-            // 12: labelled entry -> excluded
-            file_req(&repo_base_str, "labelled.rs"),
-            // 13: live file under deleted folder -> rejected
-            file_req(&files_root_str, "DeletedDir/inside.rs"),
-            // 14: reserved `.keeper-logs` drive -> excluded
-            file_req(&logs_root_str, "agent.md"),
-        ],
-        notes: vec![
-            // 0: live `.md` note by node ID
-            note_node("work", "n_note"),
-            // 1: live uppercase `.MD` note by node ID
-            note_node("work", "n_upper_md"),
-            // 2: person note by node ID (`okf:type = "Person"`)
-            note_node("work", "n_person"),
-            // 3: person note by unique drive-relative path
-            note_path("work", "notes/ada.md"),
-            // 4: live `.md` note by unique path
-            note_path("work", "notes/design.md"),
-            // 5: folded-case path collision -> rejected
-            note_path("work", "notes/Design.md"),
-            // 6: ambiguous path present in both `files` and `second` drives -> rejected
-            note_path("work", "notes/shared.md"),
-            // 7: non-markdown file by node ID -> rejected
-            note_node("work", "n_txt"),
-            // 8: non-markdown file by path -> rejected
-            note_path("work", "notes/plain.txt"),
-            // 9: reserved drive note by node ID -> excluded
-            note_node("work", "n_log_file"),
-            // 10: reserved drive note by path -> excluded
-            note_path("work", "agent.md"),
-            // 11: deleted `.md` note by node ID -> rejected
-            note_node("work", "n_del_note"),
-            // 12: ambiguous multi-entry binding by node ID -> rejected
-            note_node("work", "n_ambig"),
-            // 13: foreign/unheld domain -> rejected
-            note_node("other", "n_note"),
-        ],
-    });
+    let reply = drives.resolve_neighbours(
+        &NeighbourDriveQuery {
+            files: vec![
+                // 0: exact file match (custom trimmed title)
+                file_req(&repo_base_str, "CaseFile.rs"),
+                // 1: exact file match with blank node title -> fallback to entry name
+                file_req(&repo_base_str, "blank-title.rs"),
+                // 2: folded-case filename mismatch -> rejected
+                file_req(&repo_base_str, "casefile.rs"),
+                // 3: folded-case directory mismatch -> rejected
+                file_req(&files_root_str, "repo/CaseFile.rs"),
+                // 4: string-prefix spoof (not whole component) -> rejected
+                file_req(&prefix_spoof_base, "CaseFile.rs"),
+                // 5: hostile traversal -> rejected
+                file_req(&repo_base_str, "../notes/design.md"),
+                // 6: unbound file -> rejected
+                file_req(&repo_base_str, "unbound.rs"),
+                // 7: multi-entry ambiguous kg_file_refs -> rejected
+                file_req(&repo_base_str, "ambig-a.rs"),
+                // 8: archived node -> rejected
+                file_req(&repo_base_str, "archived.rs"),
+                // 9: merged node -> rejected
+                file_req(&repo_base_str, "merged.rs"),
+                // 10: Collection node -> rejected
+                file_req(&repo_base_str, "collection.rs"),
+                // 11: deleted file -> rejected
+                file_req(&repo_base_str, "deleted.rs"),
+                // 12: labelled entry -> excluded
+                file_req(&repo_base_str, "labelled.rs"),
+                // 13: live file under deleted folder -> rejected
+                file_req(&files_root_str, "DeletedDir/inside.rs"),
+                // 14: reserved `.keeper-logs` drive -> excluded
+                file_req(&logs_root_str, "agent.md"),
+            ],
+            notes: vec![
+                // 0: live `.md` note by node ID
+                note_node("work", "n_note"),
+                // 1: live uppercase `.MD` note by node ID
+                note_node("work", "n_upper_md"),
+                // 2: person note by node ID (`okf:type = "Person"`)
+                note_node("work", "n_person"),
+                // 3: person note by unique drive-relative path
+                note_path("work", "notes/ada.md"),
+                // 4: live `.md` note by unique path
+                note_path("work", "notes/design.md"),
+                // 5: folded-case path collision -> rejected
+                note_path("work", "notes/Design.md"),
+                // 6: ambiguous path present in both `files` and `second` drives -> rejected
+                note_path("work", "notes/shared.md"),
+                // 7: non-markdown file by node ID -> rejected
+                note_node("work", "n_txt"),
+                // 8: non-markdown file by path -> rejected
+                note_path("work", "notes/plain.txt"),
+                // 9: reserved drive note by node ID -> excluded
+                note_node("work", "n_log_file"),
+                // 10: reserved drive note by path -> excluded
+                note_path("work", "agent.md"),
+                // 11: deleted `.md` note by node ID -> rejected
+                note_node("work", "n_del_note"),
+                // 12: ambiguous multi-entry binding by node ID -> rejected
+                note_node("work", "n_ambig"),
+                // 13: foreign/unheld domain -> rejected
+                note_node("other", "n_note"),
+            ],
+        },
+        &stamp_mounted,
+        &not_cancelled,
+    );
 
     assert!(!reply.partial, "all readable drives should not be partial");
+    assert!(!reply.stale);
+    assert_eq!(reply.stamp_after, stamp_mounted);
     let server = crate::test_support::TEST_SERVER.to_owned();
     assert_eq!(
         reply.files[0],
@@ -1939,28 +1952,70 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
         assert_eq!(item, &None, "note case {idx} must be rejected");
     }
 
-    // Removed mount (`folder_is_here == false`): file resolution rejected and stamp changes.
+    // B2/S2: mismatched `expected_stamp` aborts immediately with `stale = true`,
+    // and cooperative cancellation aborts with `stale = true` and cleared nodes.
+    let single_query = NeighbourDriveQuery {
+        files: vec![file_req(&repo_base_str, "CaseFile.rs")],
+        notes: vec![note_node("work", "n_note")],
+    };
+    let mismatched = drives.resolve_neighbours(&single_query, "bound:stale", &not_cancelled);
+    assert!(mismatched.stale);
+    assert_eq!(mismatched.stamp_after, stamp_mounted);
+    assert_eq!(mismatched.files, [None]);
+    assert_eq!(mismatched.notes, [None]);
+
+    let cancelled = AtomicBool::new(true);
+    let aborted = drives.resolve_neighbours(&single_query, &stamp_mounted, &cancelled);
+    assert!(aborted.stale);
+    assert_eq!(aborted.files, [None]);
+    assert_eq!(aborted.notes, [None]);
+
+    // Removed mount (missing marker): file resolution rejected, partial coverage
+    // reported (B1), and stamp changes.
     let aside = dir.path().join("mount-files-aside");
     std::fs::rename(&mount_files, &aside).expect("unmount");
     std::fs::create_dir(&mount_files).expect("empty mount point");
     let stamp_removed = drives.neighbours_stamp();
     assert_ne!(stamp_removed, stamp_mounted, "unmounting changes stamp");
-    let unmounted_reply = drives.resolve_neighbours(&NeighbourDriveQuery {
-        files: vec![file_req(&repo_base_str, "CaseFile.rs")],
-        notes: Vec::new(),
-    });
-    assert!(!unmounted_reply.partial);
+    let unmounted_reply = drives.resolve_neighbours(
+        &NeighbourDriveQuery {
+            files: vec![file_req(&repo_base_str, "CaseFile.rs")],
+            notes: Vec::new(),
+        },
+        &stamp_removed,
+        &not_cancelled,
+    );
+    assert!(
+        unmounted_reply.partial,
+        "unavailable mount must report partial coverage"
+    );
+    assert!(!unmounted_reply.stale);
+    assert_eq!(unmounted_reply.stamp_after, stamp_removed);
     assert_eq!(unmounted_reply.files, [None]);
 
     // Restore mount: resolves again and stamp returns.
     std::fs::remove_dir(&mount_files).expect("remove placeholder");
     std::fs::rename(&aside, &mount_files).expect("remount");
     assert_eq!(drives.neighbours_stamp(), stamp_mounted);
-    let restored_reply = drives.resolve_neighbours(&NeighbourDriveQuery {
-        files: vec![file_req(&repo_base_str, "CaseFile.rs")],
-        notes: Vec::new(),
-    });
+    let restored_reply = drives.resolve_neighbours(
+        &NeighbourDriveQuery {
+            files: vec![file_req(&repo_base_str, "CaseFile.rs")],
+            notes: Vec::new(),
+        },
+        &stamp_mounted,
+        &not_cancelled,
+    );
+    assert!(!restored_reply.partial);
+    assert!(!restored_reply.stale);
     assert!(restored_reply.files[0].is_some());
+
+    // B2: rebinding the same shell/path bumps `binding_gen` and invalidates the stamp.
+    drives.set_shell(Arc::clone(&shell));
+    let stamp_rebound_same = drives.neighbours_stamp();
+    assert_ne!(
+        stamp_rebound_same, stamp_mounted,
+        "rebind to the same path must bump binding_gen and invalidate stamp"
+    );
 
     // Overlapping mounts: mount `second` inside `files`'s root at `<files_root>/nested`.
     let nested_mount = mount_files.join("nested");
@@ -1969,7 +2024,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
         .expect("overlapping mount");
     let stamp_overlap = drives.neighbours_stamp();
     assert_ne!(
-        stamp_overlap, stamp_mounted,
+        stamp_overlap, stamp_rebound_same,
         "moving mount root changes stamp"
     );
     let nested_base_str = nested_mount
@@ -1978,15 +2033,19 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
         .to_str()
         .unwrap()
         .to_owned();
-    let overlap_reply = drives.resolve_neighbours(&NeighbourDriveQuery {
-        files: vec![
-            // Matches BOTH `files` (suffix `nested`) and `second` (suffix ``) -> rejected!
-            file_req(&nested_base_str, "overlap.rs"),
-            // Still uniquely inside `files` alone -> resolves!
-            file_req(&repo_base_str, "CaseFile.rs"),
-        ],
-        notes: Vec::new(),
-    });
+    let overlap_reply = drives.resolve_neighbours(
+        &NeighbourDriveQuery {
+            files: vec![
+                // Matches BOTH `files` (suffix `nested`) and `second` (suffix ``) -> rejected!
+                file_req(&nested_base_str, "overlap.rs"),
+                // Still uniquely inside `files` alone -> resolves!
+                file_req(&repo_base_str, "CaseFile.rs"),
+            ],
+            notes: Vec::new(),
+        },
+        &stamp_overlap,
+        &not_cancelled,
+    );
     assert_eq!(
         overlap_reply.files[0], None,
         "overlapping mount must be rejected"
@@ -2072,28 +2131,33 @@ async fn neighbours_missing_graph_tables_do_not_crash_or_mark_partial() {
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
     ));
-    *drives.0.write().unwrap() = Some(shell);
+    drives.set_shell(shell);
 
-    let reply = drives.resolve_neighbours(&NeighbourDriveQuery {
-        files: vec![NeighbourFileRequest {
-            base: root_str.clone(),
-            relative_path: "plain.md".to_owned(),
-        }],
-        notes: vec![
-            NeighbourNoteRequest {
-                domain: "work".to_owned(),
-                target: NeighbourNoteTarget::Node {
-                    node_id: "n1".to_owned(),
+    let not_cancelled = AtomicBool::new(false);
+    let reply = drives.resolve_neighbours(
+        &NeighbourDriveQuery {
+            files: vec![NeighbourFileRequest {
+                base: root_str.clone(),
+                relative_path: "plain.md".to_owned(),
+            }],
+            notes: vec![
+                NeighbourNoteRequest {
+                    domain: "work".to_owned(),
+                    target: NeighbourNoteTarget::Node {
+                        node_id: "n1".to_owned(),
+                    },
                 },
-            },
-            NeighbourNoteRequest {
-                domain: "work".to_owned(),
-                target: NeighbourNoteTarget::Path {
-                    path: "plain.md".to_owned(),
+                NeighbourNoteRequest {
+                    domain: "work".to_owned(),
+                    target: NeighbourNoteTarget::Path {
+                        path: "plain.md".to_owned(),
+                    },
                 },
-            },
-        ],
-    });
+            ],
+        },
+        "",
+        &not_cancelled,
+    );
     assert!(
         !reply.partial,
         "missing graph tables should not mark partial"
@@ -2102,22 +2166,447 @@ async fn neighbours_missing_graph_tables_do_not_crash_or_mark_partial() {
     assert_eq!(reply.notes, [None, None]);
 
     // A real non-"no such table" replica query failure (e.g. corrupt schema on kg_file_refs)
-    // must mark `partial: true` without crashing.
+    // must mark `partial: true` without crashing, and S8 requires fixed-code logging ONLY
+    // (never domain, drive, raw SQLite error text, path, or title).
     let replica_db = rusqlite::Connection::open(&db_path).expect("open replica sqlite");
     replica_db
-        .execute("CREATE TABLE kg_file_refs (wrong_col TEXT)", [])
+        .execute("CREATE TABLE kg_file_refs (wrong_col_canary TEXT)", [])
         .expect("install broken kg_file_refs table");
     drop(replica_db);
 
-    let broken = drives.resolve_neighbours(&NeighbourDriveQuery {
-        files: vec![NeighbourFileRequest {
-            base: root_str,
-            relative_path: "plain.md".to_owned(),
-        }],
-        notes: Vec::new(),
+    struct LogCapture(Arc<std::sync::Mutex<Vec<String>>>);
+    impl tracing::field::Visit for LogCapture {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{}={value:?}", field.name()));
+        }
+    }
+    struct CaptureLayer(Arc<std::sync::Mutex<Vec<String>>>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLayer {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut visitor = LogCapture(Arc::clone(&self.0));
+            event.record(&mut visitor);
+        }
+    }
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let subscriber = tracing_subscriber::registry().with(CaptureLayer(Arc::clone(&captured)));
+    let broken = tracing::subscriber::with_default(subscriber, || {
+        drives.resolve_neighbours(
+            &NeighbourDriveQuery {
+                files: vec![NeighbourFileRequest {
+                    base: root_str,
+                    relative_path: "plain.md".to_owned(),
+                }],
+                notes: Vec::new(),
+            },
+            "",
+            &not_cancelled,
+        )
     });
     assert!(broken.partial, "replica failure must mark partial");
     assert_eq!(broken.files, [None]);
+    let logged = captured.lock().unwrap().join(" | ");
+    assert!(
+        logged.contains("code=\"neighbours_kg_refs_forward_error\""),
+        "expected fixed code log entry, got: {logged}"
+    );
+    for forbidden in [
+        "work",
+        "files",
+        "wrong_col_canary",
+        "plain.md",
+        "no such column",
+    ] {
+        assert!(
+            !logged.contains(forbidden),
+            "S8 violation: neighbour log leaked {forbidden:?} in: {logged}"
+        );
+    }
+}
+
+/// Story 3.3 · B1 Regression Proof:
+/// An incomplete / pre-generation drive binding (missing marker identity, with a
+/// sentinel `seen` row and markerless disk directory), a foreign/mismatched marker
+/// on disk, and a `left` domain flag are NEVER adopted, cleared, or mutated by
+/// `neighbours_stamp()`, ordinary `resolve_neighbours()`, or cached/busy
+/// `companion.neighbours` calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
+    use keeper_files::local::LocalStore;
+    use keeper_files::read_only::verified_drives;
+    use keeper_ports::companion::{
+        NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken, WorktreeBase,
+    };
+    use keeper_runtime::Runtime;
+    use keeper_testkit::companion::{FakeClock, ENVIRONMENT as FAKE_ENV};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+
+    let incomplete_dir = dir.path().join("drive-incomplete");
+    std::fs::create_dir_all(&incomplete_dir).expect("incomplete dir");
+    let mismatched_dir = dir.path().join("drive-mismatched");
+    std::fs::create_dir_all(&mismatched_dir).expect("mismatched dir");
+
+    // Bind `second` cleanly first, then overwrite its marker file with a foreign
+    // generation so verifying `second` hits the failed-marker path.
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("opens");
+        files
+            .set_folder("second", &mismatched_dir)
+            .expect("bind second");
+    }
+    let marker_dir = mismatched_dir.join(".keeper-sync");
+    let mut replaced_marker = false;
+    for entry in std::fs::read_dir(&marker_dir).expect("read marker dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            std::fs::write(&path, r#"{"generation":"foreign-wrong-generation"}"#)
+                .expect("corrupt marker");
+            replaced_marker = true;
+        }
+    }
+    assert!(replaced_marker, "second's marker file must exist");
+
+    // Seed an incomplete/pre-generation binding for `files` directly in `local_db`:
+    // `drives.folder` + `meta` `folder_gen:...` WITHOUT `folder_marker:...`, plus a
+    // sentinel row in `seen` that adoption would otherwise wipe!
+    let gen_key = format!("folder_gen:{server}:work:files");
+    let marker_key = format!("folder_marker:{server}:work:files");
+    {
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("open local_db");
+        conn.execute(
+            "INSERT OR REPLACE INTO drives (server, domain, drive, folder) \
+             VALUES (?1, 'work', 'files', ?2)",
+            rusqlite::params![&server, incomplete_dir.to_str().unwrap()],
+        )
+        .expect("insert incomplete drive");
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, 'pre-gen-0001')",
+            rusqlite::params![&gen_key],
+        )
+        .expect("insert pre-gen");
+        conn.execute(
+            "DELETE FROM meta WHERE key = ?1",
+            rusqlite::params![&marker_key],
+        )
+        .expect("ensure marker identity absent");
+        conn.execute(
+            "INSERT OR REPLACE INTO seen \
+             (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
+             VALUES (?1, 'work', 'e_case', 'files', 'Repo/CaseFile.rs', \
+                     'sha256:sentinel-seen-baseline', 16, '123456789', '424242')",
+            rusqlite::params![&server],
+        )
+        .expect("insert seen sentinel");
+    }
+
+    let local_tables = vec!["drives".to_owned(), "meta".to_owned(), "seen".to_owned()];
+    let snapshot_local = || {
+        let conn = rusqlite::Connection::open_with_flags(
+            &layout.local_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open local_db ro");
+        cv_ad2_snapshot_tables(&conn, &local_tables)
+    };
+    let before_local = snapshot_local();
+    let before_incomplete_tree = snapshot_dir_tree(&incomplete_dir);
+    let before_mismatched_tree = snapshot_dir_tree(&mismatched_dir);
+    assert!(
+        before_incomplete_tree.is_empty(),
+        "incomplete dir starts markerless"
+    );
+
+    let drives = Arc::new(HqDrives::default());
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell);
+
+    let incomplete_repo_str = incomplete_dir
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let mismatched_root_str = mismatched_dir
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let query = NeighbourDriveQuery {
+        files: vec![
+            NeighbourFileRequest {
+                base: incomplete_repo_str.clone(),
+                relative_path: "CaseFile.rs".to_owned(),
+            },
+            NeighbourFileRequest {
+                base: mismatched_root_str,
+                relative_path: "overlap.rs".to_owned(),
+            },
+        ],
+        notes: vec![NeighbourNoteRequest {
+            domain: "work".to_owned(),
+            target: NeighbourNoteTarget::Node {
+                node_id: "n_note".to_owned(),
+            },
+        }],
+    };
+
+    // 1. Direct read-only helper, `neighbours_stamp()`, and ordinary `resolve_neighbours()`.
+    let ro = verified_drives(&layout, &server, "work").expect("verified_drives");
+    assert!(ro.incomplete, "incomplete + foreign drives mark incomplete");
+    assert!(
+        ro.drives.is_empty(),
+        "neither incomplete nor foreign verifies"
+    );
+
+    let stamp = drives.neighbours_stamp();
+    assert_ne!(stamp, "unbound");
+    let reply = drives.resolve_neighbours(&query, &stamp, &AtomicBool::new(false));
+    assert!(reply.partial, "incomplete drive bindings must set partial");
+    assert!(!reply.stale);
+    assert_eq!(reply.files, [None, None]);
+    assert!(
+        reply.notes[0].is_some(),
+        "manifest note lookup still resolves while local drive bindings are incomplete"
+    );
+
+    // 2. Ordinary, cached hit, and busy/cooldown `companion.neighbours` calls through `Runtime`.
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let row1 = ThreadRecord {
+        id: "b1-thread-1".to_owned(),
+        project_id: "p1".to_owned(),
+        title: "B1 Incomplete Drive Check".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let row2 = ThreadRecord {
+        id: "b1-thread-2".to_owned(),
+        project_id: "p1".to_owned(),
+        title: "B1 Busy Cooldown Check".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let facts1 = NeighbourFacts {
+        worktree: WorktreeBase::Absent,
+        checkpoint_files: vec![NeighbourCheckpointFile {
+            scope_cwd: incomplete_repo_str,
+            path: "CaseFile.rs".to_owned(),
+            at_ms: 1_766_400_100_000,
+        }],
+        pulls: Vec::new(),
+        note_tokens: vec![NeighbourNoteToken {
+            token: "keeper://d/work/node/n_note".to_owned(),
+            at_ms: 1_766_400_100_200,
+        }],
+        partial: false,
+    };
+    let fake_server = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "B1 Workspace".to_owned(),
+            workspace_root: Some(
+                incomplete_dir
+                    .canonicalize()
+                    .unwrap()
+                    .join("Repo")
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            ),
+            pinned_at_ms: None,
+            archived: false,
+        }],
+        threads: vec![row1.clone(), row2.clone()],
+        neighbour_facts: std::collections::BTreeMap::from([
+            (row1.id.clone(), facts1),
+            (row2.id.clone(), NeighbourFacts::default()),
+        ]),
+        ..Script::connected()
+    });
+    let clock = FakeClock::at(1_766_400_500_000);
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(fake_server)),
+        switch: Arc::new(StateSwitch(Some(slot))),
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::new(clock),
+        history: Arc::new(StateHistory(Some(slot))),
+        drives: Arc::clone(&drives) as Arc<dyn Drives>,
+    });
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![
+            keeper_runtime::app_module(),
+            Arc::new(CompanionModule::new(Arc::clone(&companion))),
+        ],
+    )
+    .expect("runtime builds");
+
+    let (quit, mut watching) = tokio::sync::watch::channel(false);
+    let following = tokio::spawn({
+        let companion = Arc::clone(&companion);
+        async move {
+            companion
+                .follow(async move {
+                    let _ = watching.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    wait_until_live_indexed(&companion, &row1.id).await;
+
+    // Ordinary miss:
+    let first = dispatcher
+        .call(
+            keeper_companion_api::NEIGHBOURS,
+            json!({"environmentId": FAKE_ENV, "threadId": row1.id}),
+        )
+        .await
+        .expect("ordinary companion.neighbours");
+    assert_eq!(first["partial"], true, "{first}");
+    let nodes = first["nodes"].as_array().expect("nodes");
+    assert!(
+        nodes.iter().all(|n| n["kind"] != "changed"),
+        "incomplete drive must resolve no changed file: {first}"
+    );
+    // Cached hit:
+    let cached = dispatcher
+        .call(
+            keeper_companion_api::NEIGHBOURS,
+            json!({"environmentId": FAKE_ENV, "threadId": row1.id}),
+        )
+        .await
+        .expect("cached companion.neighbours");
+    assert_eq!(cached, first);
+    // Busy (global 5 s cooldown on second thread):
+    let busy = dispatcher
+        .call(
+            keeper_companion_api::NEIGHBOURS,
+            json!({"environmentId": FAKE_ENV, "threadId": row2.id}),
+        )
+        .await;
+    assert!(busy.is_err(), "second thread within cooldown must be busy");
+
+    quit.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), following)
+        .await
+        .expect("follower stopped")
+        .expect("no panic");
+
+    // Verify ZERO local DB or on-disk mutations occurred!
+    assert_eq!(
+        snapshot_local(),
+        before_local,
+        "local_db drives/meta/seen must be byte-for-byte identical"
+    );
+    assert_eq!(
+        snapshot_dir_tree(&incomplete_dir),
+        before_incomplete_tree,
+        "incomplete directory must remain markerless on disk"
+    );
+    assert_eq!(
+        snapshot_dir_tree(&mismatched_dir),
+        before_mismatched_tree,
+        "mismatched marker directory must remain untouched on disk"
+    );
+
+    // Explicitly verify sentinel `seen` row & pre-generation meta keys survived.
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            &layout.local_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open ro");
+        let seen_cid: String = conn
+            .query_row(
+                "SELECT content_id FROM seen WHERE server = ?1 AND domain = 'work' AND entry_id = 'e_case'",
+                rusqlite::params![&server],
+                |r| r.get(0),
+            )
+            .expect("sentinel seen row must survive");
+        assert_eq!(seen_cid, "sha256:sentinel-seen-baseline");
+        let gen: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                rusqlite::params![&gen_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("query gen");
+        assert_eq!(gen.as_deref(), Some("pre-gen-0001"));
+        let marker: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                rusqlite::params![&marker_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("query marker");
+        assert_eq!(marker, None);
+    }
+
+    // 3. Test a `left` domain flag: must NOT be cleared by read-only neighbours calls!
+    {
+        let local_store =
+            LocalStore::open(&layout.local_db, &server, "work").expect("open local store");
+        local_store.mark_left().expect("mark left");
+    }
+    let before_left_local = snapshot_local();
+    let left_ro = verified_drives(&layout, &server, "work").expect("verified_drives when left");
+    assert_eq!(left_ro.drives, Vec::new());
+    assert!(!left_ro.incomplete);
+
+    let left_stamp = drives.neighbours_stamp();
+    let left_reply = drives.resolve_neighbours(&query, &left_stamp, &AtomicBool::new(false));
+    assert!(!left_reply.stale);
+    assert_eq!(left_reply.files, [None, None]);
+    assert_eq!(
+        snapshot_local(),
+        before_left_local,
+        "left flag and local_db tables must remain byte-for-byte identical"
+    );
+    let left_key = format!("left:{server}:work");
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            &layout.local_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open ro");
+        let left_val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                rusqlite::params![&left_key],
+                |r| r.get(0),
+            )
+            .optional()
+            .expect("query left");
+        assert_eq!(
+            left_val.as_deref(),
+            Some("work"),
+            "left flag must never be cleared by neighbours"
+        );
+    }
+    assert_eq!(snapshot_dir_tree(&incomplete_dir), before_incomplete_tree);
+    assert_eq!(snapshot_dir_tree(&mismatched_dir), before_mismatched_tree);
 }
 
 /// Discover every synced domain table plus `_syncular_outbox` dynamically from
@@ -2249,7 +2738,7 @@ fn snapshot_dir_tree(root: &Path) -> Vec<(String, bool, Vec<u8>)> {
 }
 
 async fn wait_until_live_indexed(companion: &Companion, thread_id: &str) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let ready = companion.environment().is_some()
                 && companion.listing(|l| {
@@ -2268,27 +2757,699 @@ async fn wait_until_live_indexed(companion: &Companion, thread_id: &str) {
     .expect("companion live and indexed thread");
 }
 
-/// Story 3.3 · CV/AD-2 SQLite Trigger Regression Proof:
-/// With NO save consent, driving the real dispatcher through `companion.neighbours`
-/// (with nonempty changed file, note, person AND PR results), refresh after update,
-/// settle, disconnect, reconnect, and switch off/on reopen causes ZERO mutations to
-/// any synced table or `_syncular_outbox`, leaks ZERO unsaved canaries, leaves
-/// `companion_written` empty, and leaves the drive tree on disk untouched.
-/// A positive control pushing a known `kg_nodes` row through the live replica
-/// proves the SQLite trigger detector fires (including across write-then-delete).
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn hex_encode_lower(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Scan every `TEXT` and raw `BLOB` cell across `tables` for raw UTF-8 canary
+/// bytes AND lowercase hex-encoded canary strings (zero BLOB blind spot, S9).
+fn cv_ad2_assert_no_canaries(conn: &rusqlite::Connection, tables: &[String], canaries: &[&str]) {
+    let encoded: Vec<(&str, &[u8], String)> = canaries
+        .iter()
+        .map(|&c| (c, c.as_bytes(), hex_encode_lower(c.as_bytes())))
+        .collect();
+    for table in tables {
+        let quoted = table.replace('"', "\"\"");
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM \"{quoted}\""))
+            .unwrap_or_else(|err| panic!("prepare canary scan of {table}: {err}"));
+        let cols = stmt.column_count();
+        let mut rows = stmt.query([]).expect("query canary scan");
+        while let Some(row) = rows.next().expect("canary row") {
+            for idx in 0..cols {
+                match row.get_ref(idx).expect("cell ref") {
+                    rusqlite::types::ValueRef::Text(bytes) => {
+                        let lower_text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+                        for &(canary, raw, ref hex_needle) in &encoded {
+                            assert!(
+                                !contains_subslice(bytes, raw)
+                                    && !lower_text.contains(hex_needle.as_str()),
+                                "unsaved canary {canary:?} leaked into TEXT cell of {table}"
+                            );
+                        }
+                    }
+                    rusqlite::types::ValueRef::Blob(bytes) => {
+                        let blob_hex = hex_encode_lower(bytes);
+                        let lower_bytes = bytes.to_ascii_lowercase();
+                        for &(canary, raw, ref hex_needle) in &encoded {
+                            assert!(
+                                !contains_subslice(bytes, raw)
+                                    && !blob_hex.contains(hex_needle.as_str())
+                                    && !contains_subslice(&lower_bytes, hex_needle.as_bytes()),
+                                "unsaved canary {canary:?} leaked into BLOB cell of {table}"
+                            );
+                        }
+                    }
+                    rusqlite::types::ValueRef::Null
+                    | rusqlite::types::ValueRef::Integer(_)
+                    | rusqlite::types::ValueRef::Real(_) => {}
+                }
+            }
+        }
+    }
+}
+
+/// RFC 6455 §1.3 `Sec-WebSocket-Accept` computation (pure safe Rust SHA-1).
+fn ws_accept_key(client_key: &str) -> String {
+    use base64::Engine as _;
+
+    const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    let mut msg = Vec::with_capacity(client_key.len() + GUID.len());
+    msg.extend_from_slice(client_key.as_bytes());
+    msg.extend_from_slice(GUID);
+    let bit_len = (msg.len() as u64) * 8;
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (slot, word) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k): (u32, u32) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut digest = [0u8; 20];
+    digest[0..4].copy_from_slice(&h0.to_be_bytes());
+    digest[4..8].copy_from_slice(&h1.to_be_bytes());
+    digest[8..12].copy_from_slice(&h2.to_be_bytes());
+    digest[12..16].copy_from_slice(&h3.to_be_bytes());
+    digest[16..20].copy_from_slice(&h4.to_be_bytes());
+    base64::engine::general_purpose::STANDARD.encode(digest)
+}
+
+fn try_parse_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let opcode = buf[0] & 0x0F;
+    let masked = (buf[1] & 0x80) != 0;
+    let len7 = buf[1] & 0x7F;
+    let mut offset = 2usize;
+    let payload_len = match len7 {
+        0..=125 => usize::from(len7),
+        126 => {
+            if buf.len() < 4 {
+                return None;
+            }
+            offset = 4;
+            usize::from(u16::from_be_bytes([buf[2], buf[3]]))
+        }
+        127 => {
+            if buf.len() < 10 {
+                return None;
+            }
+            offset = 10;
+            let raw = u64::from_be_bytes([
+                buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9],
+            ]);
+            usize::try_from(raw).ok()?
+        }
+        _ => return None,
+    };
+    let mask = if masked {
+        if buf.len() < offset + 4 {
+            return None;
+        }
+        let m = [
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ];
+        offset += 4;
+        Some(m)
+    } else {
+        None
+    };
+    let total = offset.checked_add(payload_len)?;
+    if buf.len() < total {
+        return None;
+    }
+    let mut payload = buf[offset..total].to_vec();
+    if let Some(m) = mask {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= m[i % 4];
+        }
+    }
+    buf.drain(..total);
+    Some((opcode, payload))
+}
+
+async fn ws_next_frame(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+) -> Option<(u8, Vec<u8>)> {
+    use tokio::io::AsyncReadExt as _;
+    loop {
+        if let Some(frame) = try_parse_ws_frame(buf) {
+            return Some(frame);
+        }
+        let read = stream.read_buf(buf).await.ok()?;
+        if read == 0 {
+            return None;
+        }
+    }
+}
+
+async fn ws_write_frame(
+    stream: &mut tokio::net::TcpStream,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x80 | (opcode & 0x0F));
+    if payload.len() < 126 {
+        frame.push(u8::try_from(payload.len()).unwrap_or(0));
+    } else if payload.len() <= usize::from(u16::MAX) {
+        frame.push(126);
+        let len = u16::try_from(payload.len()).unwrap_or(u16::MAX);
+        frame.extend_from_slice(&len.to_be_bytes());
+    } else {
+        frame.push(127);
+        let len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        frame.extend_from_slice(&len.to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).await?;
+    stream.flush().await
+}
+
+fn iso_utc_ms(ms: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(ms).unwrap_or(0))
+        .expect("timestamp")
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+struct ScriptedThreadData {
+    sequence: u64,
+    updated_at_ms: u64,
+    settled: bool,
+    settled_at_ms: Option<u64>,
+}
+
+struct ScriptedT3State {
+    env_id: String,
+    thread_id: String,
+    title: String,
+    main_workspace: String,
+    worktree_root: String,
+    pr_repo: String,
+    pr_number: u64,
+    inner: std::sync::Mutex<ScriptedThreadData>,
+    events: tokio::sync::broadcast::Sender<Value>,
+    subscribe_thread_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedT3State {
+    fn thread_json(&self, data: &ScriptedThreadData) -> Value {
+        json!({
+            "id": self.thread_id,
+            "projectId": "p1",
+            "title": self.title,
+            "status": "idle",
+            "createdAt": iso_utc_ms(1_766_400_000_000),
+            "updatedAt": iso_utc_ms(data.updated_at_ms),
+            "archivedAt": null,
+            "settledOverride": if data.settled { Value::String("settled".to_owned()) } else { Value::Null },
+            "settledAt": data.settled_at_ms.map(iso_utc_ms),
+            "snoozedUntil": null,
+            "pinnedAt": null,
+            "worktreePath": self.worktree_root,
+            "lineage": { "parentThreadId": null, "relationshipToParent": null },
+        })
+    }
+
+    fn shell_snapshot(&self) -> Value {
+        let data = self.inner.lock().unwrap();
+        json!({
+            "snapshotSequence": data.sequence,
+            "projects": [{
+                "id": "p1",
+                "title": "Canary Workspace",
+                "workspaceRoot": self.main_workspace,
+                "pinnedAt": null,
+                "archivedAt": null,
+            }],
+            "threads": [self.thread_json(&data)],
+            "olderSettled": { "before": null, "counts": [] },
+        })
+    }
+
+    fn thread_snapshot(&self) -> Value {
+        let data = self.inner.lock().unwrap();
+        let pr_url = format!(
+            "https://github.com/{}/pull/{}",
+            self.pr_repo, self.pr_number
+        );
+        json!({
+            "kind": "snapshot",
+            "snapshotSequence": data.sequence,
+            "projection": {
+                "thread": {
+                    "id": self.thread_id,
+                    "projectId": "p1",
+                    "title": self.title,
+                    "worktreePath": self.worktree_root,
+                    "linkedPullRequest": null,
+                    "pullRequests": [{
+                        "host": "github.com",
+                        "repository": self.pr_repo,
+                        "number": self.pr_number,
+                        "url": pr_url,
+                        "source": "manual",
+                        "linkedAt": "2026-12-26T23:37:35.768Z",
+                        "snapshot": null,
+                    }],
+                },
+                "checkpointScopes": [{
+                    "id": "scope-root-1",
+                    "threadId": self.thread_id,
+                    "runId": "run-1",
+                    "kind": "root_run",
+                    "cwd": self.worktree_root,
+                }],
+                "checkpoints": [{
+                    "id": "cp-1",
+                    "threadId": self.thread_id,
+                    "scopeId": "scope-root-1",
+                    "runId": "run-1",
+                    "status": "ready",
+                    "capturedAt": "2026-12-26T23:37:35.385Z",
+                    "filesTotal": 1,
+                    "filesOmitted": false,
+                    "files": [{ "path": "src/engine.rs", "kind": "modified" }],
+                }],
+                "visibleTurnItems": [
+                    {
+                        "position": 0,
+                        "visibility": "local",
+                        "sourceThreadId": self.thread_id,
+                        "item": {
+                            "id": "ti-user-1",
+                            "threadId": self.thread_id,
+                            "runId": "run-1",
+                            "type": "user_message",
+                            "status": "completed",
+                            "createdBy": "user",
+                            "creationSource": "web",
+                            "createdAt": "2026-12-26T23:37:34.404Z",
+                            "completedAt": "2026-12-26T23:37:34.404Z",
+                            "text": "Review keeper://d/work/node/n-note and keeper://d/work/path/notes/ada.md",
+                        },
+                    },
+                    {
+                        "position": 1,
+                        "visibility": "local",
+                        "sourceThreadId": self.thread_id,
+                        "item": {
+                            "id": "ti-cp-1",
+                            "threadId": self.thread_id,
+                            "runId": "run-1",
+                            "type": "checkpoint",
+                            "status": "completed",
+                            "checkpointId": "cp-1",
+                            "scopeId": "scope-root-1",
+                            "createdAt": "2026-12-26T23:37:35.385Z",
+                            "completedAt": "2026-12-26T23:37:35.385Z",
+                            "filesTotal": 1,
+                            "filesOmitted": false,
+                            "files": [{ "path": "src/engine.rs", "kind": "modified" }],
+                        },
+                    },
+                ],
+            },
+        })
+    }
+
+    fn sequence(&self) -> u64 {
+        self.inner.lock().unwrap().sequence
+    }
+
+    fn bump_updated_at(&self, updated_at_ms: u64) {
+        let mut data = self.inner.lock().unwrap();
+        data.sequence += 1;
+        data.updated_at_ms = updated_at_ms;
+        let event = json!({
+            "kind": "thread.updated",
+            "location": "active",
+            "sequence": data.sequence,
+            "thread": self.thread_json(&data),
+        });
+        drop(data);
+        let _ = self.events.send(event);
+    }
+
+    fn apply_command(&self, payload: &Value) -> u64 {
+        let mut data = self.inner.lock().unwrap();
+        data.sequence += 1;
+        let seq = data.sequence;
+        if payload.get("type").and_then(Value::as_str) == Some("thread.settle") {
+            data.settled = true;
+            data.settled_at_ms = Some(1_766_400_300_000);
+            data.updated_at_ms = 1_766_400_300_000;
+            let event = json!({
+                "kind": "thread.updated",
+                "location": "active",
+                "sequence": seq,
+                "thread": self.thread_json(&data),
+            });
+            drop(data);
+            let _ = self.events.send(event);
+        }
+        seq
+    }
+}
+
+async fn write_http_json(stream: &mut tokio::net::TcpStream, status: u16, body: &Value) {
+    use tokio::io::AsyncWriteExt as _;
+    let bytes = body.to_string().into_bytes();
+    let reason = match status {
+        200 => "OK",
+        401 => "Unauthorized",
+        _ => "Not Found",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = stream.write_all(head.as_bytes()).await;
+    let _ = stream.write_all(&bytes).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_scripted_t3_conn(mut stream: tokio::net::TcpStream, state: Arc<ScriptedT3State>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut buf = Vec::with_capacity(4096);
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > 32 * 1024 {
+            return;
+        }
+        let Ok(n) = stream.read_buf(&mut buf).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut leftover = buf.split_off(head_end);
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let target = request_line.split(' ').nth(1).unwrap_or_default();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        .collect();
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    let authorized = header("authorization").is_some_and(|v| v.starts_with("Bearer "));
+
+    if header("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket")) {
+        if !authorized {
+            write_http_json(
+                &mut stream,
+                401,
+                &json!({"credentialFailureReason": "missing"}),
+            )
+            .await;
+            return;
+        }
+        let Some(ws_key) = header("sec-websocket-key") else {
+            return;
+        };
+        let accept = ws_accept_key(ws_key);
+        let upgrade_reply = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if stream.write_all(upgrade_reply.as_bytes()).await.is_err()
+            || stream.flush().await.is_err()
+        {
+            return;
+        }
+        let mut rx = state.events.subscribe();
+        let mut shell_sub_id: Option<String> = None;
+        loop {
+            tokio::select! {
+                biased;
+                event = rx.recv(), if shell_sub_id.is_some() => {
+                    match event {
+                        Ok(ev) => {
+                            if let Some(ref id) = shell_sub_id {
+                                let chunk = json!({
+                                    "_tag": "Chunk",
+                                    "requestId": id,
+                                    "values": [ev],
+                                });
+                                if ws_write_frame(&mut stream, 0x1, chunk.to_string().as_bytes()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                frame = ws_next_frame(&mut stream, &mut leftover) => {
+                    let Some((opcode, payload)) = frame else {
+                        break;
+                    };
+                    match opcode {
+                        0x8 => {
+                            let _ = ws_write_frame(&mut stream, 0x8, &[]).await;
+                            break;
+                        }
+                        0x9 => {
+                            if ws_write_frame(&mut stream, 0xA, &payload).await.is_err() {
+                                break;
+                            }
+                        }
+                        0x1 => {
+                            let Ok(req) = serde_json::from_slice::<Value>(&payload) else {
+                                continue;
+                            };
+                            if req.get("_tag").and_then(Value::as_str) != Some("Request") {
+                                continue;
+                            }
+                            let id = req.get("id").cloned().unwrap_or(Value::Null);
+                            let tag = req.get("tag").and_then(Value::as_str).unwrap_or_default();
+                            match tag {
+                                "orchestration.subscribeShell" => {
+                                    shell_sub_id = id.as_str().map(str::to_owned);
+                                    let chunk = json!({
+                                        "_tag": "Chunk",
+                                        "requestId": id,
+                                        "values": [{ "kind": "synchronized" }],
+                                    });
+                                    if ws_write_frame(&mut stream, 0x1, chunk.to_string().as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "orchestration.subscribeThread" => {
+                                    state.subscribe_thread_calls.fetch_add(1, Ordering::SeqCst);
+                                    let chunk = json!({
+                                        "_tag": "Chunk",
+                                        "requestId": id,
+                                        "values": [state.thread_snapshot()],
+                                    });
+                                    if ws_write_frame(&mut stream, 0x1, chunk.to_string().as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "orchestration.getArchivedShellSnapshot" => {
+                                    let exit = json!({
+                                        "_tag": "Exit",
+                                        "requestId": id,
+                                        "exit": {
+                                            "_tag": "Success",
+                                            "value": {
+                                                "snapshotSequence": state.sequence(),
+                                                "projects": [],
+                                                "threads": [],
+                                            }
+                                        }
+                                    });
+                                    if ws_write_frame(&mut stream, 0x1, exit.to_string().as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "orchestration.dispatchCommand" => {
+                                    let seq = state.apply_command(&req["payload"]);
+                                    let exit = json!({
+                                        "_tag": "Exit",
+                                        "requestId": id,
+                                        "exit": { "_tag": "Success", "value": { "sequence": seq } }
+                                    });
+                                    if ws_write_frame(&mut stream, 0x1, exit.to_string().as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                "peerLinks.names" => {
+                                    let exit = json!({
+                                        "_tag": "Exit",
+                                        "requestId": id,
+                                        "exit": { "_tag": "Success", "value": { "links": [] } }
+                                    });
+                                    if ws_write_frame(&mut stream, 0x1, exit.to_string().as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    let exit = json!({
+                                        "_tag": "Exit",
+                                        "requestId": id,
+                                        "exit": {
+                                            "_tag": "Failure",
+                                            "cause": [{ "_tag": "Die", "defect": "Unknown tag" }]
+                                        }
+                                    });
+                                    if ws_write_frame(&mut stream, 0x1, exit.to_string().as_bytes()).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let path = target.split('?').next().unwrap_or_default();
+    if path == "/.well-known/t3/environment" {
+        write_http_json(
+            &mut stream,
+            200,
+            &json!({
+                "environmentId": state.env_id,
+                "serverVersion": "0.1.17",
+                "orchestrationProtocolVersion": 2,
+                "capabilities": {
+                    "threadSettlement": true,
+                    "threadSnooze": true,
+                    "threadPinning": true,
+                    "shellOlderSettled": true,
+                },
+            }),
+        )
+        .await;
+        return;
+    }
+    if !authorized {
+        write_http_json(
+            &mut stream,
+            401,
+            &json!({"credentialFailureReason": "missing"}),
+        )
+        .await;
+        return;
+    }
+    if path == "/api/auth/session" {
+        write_http_json(
+            &mut stream,
+            200,
+            &json!({
+                "authenticated": true,
+                "expiresAt": "2030-01-01T00:00:00.000Z",
+            }),
+        )
+        .await;
+    } else if path == "/api/orchestration/shell" {
+        write_http_json(&mut stream, 200, &state.shell_snapshot()).await;
+    } else {
+        write_http_json(&mut stream, 404, &json!({})).await;
+    }
+}
+
+/// Story 3.3 · Upgraded CV/AD-2 SQLite Trigger & Real Isolated Wire Regression Proof:
+/// Seeds domain data and mounts the drive FIRST, arms every synced table plus
+/// `_syncular_outbox` with persistent SQLite audit triggers and snapshots the local
+/// `files.sqlite` ledger BEFORE starting `follow_companion`, drives a REAL isolated
+/// loopback scripted T3 server through `keeper_t3::server(...)` + `Companion` +
+/// `Runtime` + `LocalDispatcher` (initial `companion.neighbours` with nonempty
+/// changed file, note, person AND PR results, live `thread.updated` refresh,
+/// `organize(settle)`, `disconnect`, `connect`, and switch off/on reopen), shuts
+/// down `follow_companion` COMPLETELY before checking the negative audit (zero
+/// audit rows, byte-identical synced tables + outbox, text + raw BLOB + hex canary
+/// scan, empty `companion_written`, untouched `local_db` and disk tree), and finally
+/// runs an isolated positive control verifying triggers catch `Upsert` + `Delete`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouched() {
-    use keeper_ports::companion::{
-        Change, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken, NeighbourPull,
-    };
-    use keeper_runtime::Runtime;
-    use keeper_testkit::companion::{FakeClock, ENVIRONMENT as FAKE_ENV};
+    use std::os::unix::fs::PermissionsExt as _;
 
+    use keeper_runtime::Runtime;
+    use keeper_testkit::companion::{FakeClock, MemorySecrets};
+
+    // Sanity-check our pure-Rust RFC 6455 Sec-WebSocket-Accept key derivation.
+    assert_eq!(
+        ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+
+    const CV_AD2_ENV: &str = "20000000-0000-4000-8000-000000000099";
     const UNSAVED_TITLE_CANARY: &str = "CVAD2 unsaved title canary 9f3a";
     const UNSAVED_THREAD_CANARY: &str = "cvad2-unsaved-thread-canary-7c1d";
     const UNSAVED_PR_REPO_CANARY: &str = "canaryorg/cvad2-unsaved-pr-repo";
     const UNSAVED_PR_NUMBER: u64 = 4242;
 
+    // 1. Seed ALL domain data AND mount the drive cleanly BEFORE arming or starting follow.
     let dir = tempfile::tempdir().unwrap();
     let hq = crate::test_support::holding_linked(dir.path(), "work", |path| {
         seed_work(path);
@@ -2376,110 +3537,20 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
     })
     .await;
 
-    let files = crate::ports::open_files(&hq, "work").expect("opens");
     let drive_folder = dir.path().join("work-files");
-    files
-        .set_folder("files", &drive_folder)
-        .expect("mounts drive");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("opens");
+        files
+            .set_folder("files", &drive_folder)
+            .expect("mounts drive");
+    }
     let canonical_drive = drive_folder.canonicalize().unwrap();
-    let workspace_root_str = canonical_drive.join("repo").to_str().unwrap().to_owned();
+    let main_workspace_str = canonical_drive.join("main").to_str().unwrap().to_owned();
+    let worktree_root_str = canonical_drive.join("repo").to_str().unwrap().to_owned();
 
-    // Real `wire/state.db` with companion enabled and ZERO consent.
-    let slot = slot();
-    let (store, _lock) = fill(slot, dir.path());
-    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
-
-    let mut row = ThreadRecord {
-        id: UNSAVED_THREAD_CANARY.to_owned(),
-        project_id: "p1".to_owned(),
-        title: UNSAVED_TITLE_CANARY.to_owned(),
-        created_at_ms: 1_766_400_000_000,
-        updated_at_ms: 1_766_400_100_000,
-        ..ThreadRecord::default()
-    };
-    let facts = NeighbourFacts {
-        worktree_path: None,
-        checkpoint_files: vec![NeighbourCheckpointFile {
-            scope_cwd: workspace_root_str.clone(),
-            path: "src/engine.rs".to_owned(),
-            at_ms: 1_766_400_100_000,
-        }],
-        pulls: vec![NeighbourPull {
-            host: Some("github.com".to_owned()),
-            repository: UNSAVED_PR_REPO_CANARY.to_owned(),
-            number: UNSAVED_PR_NUMBER,
-            url: format!("https://github.com/{UNSAVED_PR_REPO_CANARY}/pull/{UNSAVED_PR_NUMBER}"),
-            at_ms: 1_766_400_100_100,
-        }],
-        note_tokens: vec![
-            NeighbourNoteToken {
-                token: "keeper://d/work/node/n-note".to_owned(),
-                at_ms: 1_766_400_100_200,
-            },
-            NeighbourNoteToken {
-                token: "keeper://d/work/path/notes/ada.md".to_owned(),
-                at_ms: 1_766_400_100_300,
-            },
-        ],
-        partial: false,
-    };
-    let server = FakeCompanionServer::new(Script {
-        projects: vec![ProjectRecord {
-            id: "p1".to_owned(),
-            title: "Canary Workspace".to_owned(),
-            workspace_root: Some(workspace_root_str),
-            pinned_at_ms: None,
-            archived: false,
-        }],
-        threads: vec![row.clone()],
-        neighbour_facts: std::collections::BTreeMap::from([(
-            UNSAVED_THREAD_CANARY.to_owned(),
-            facts,
-        )]),
-        ..Script::connected()
-    });
-
-    let clock = FakeClock::at(1_766_400_500_000);
-    let drives = Arc::new(HqDrives::default());
-    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
-        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
-        ShellLink::new(),
-    ));
-    *drives.0.write().unwrap() = Some(shell);
-
-    let companion = Companion::new(Lent {
-        server: Some(Arc::new(server.clone())),
-        switch: Arc::new(StateSwitch(Some(slot))),
-        redactor: Arc::new(KeeperRedactor),
-        clock: Arc::new(clock.clone()),
-        history: Arc::new(StateHistory(Some(slot))),
-        drives: Arc::clone(&drives) as Arc<dyn Drives>,
-    });
-    let (_, dispatcher) = Runtime::build(
-        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
-        vec![
-            keeper_runtime::app_module(),
-            Arc::new(CompanionModule::new(Arc::clone(&companion))),
-        ],
-    )
-    .expect("runtime builds");
-
-    let (quit, mut watching) = tokio::sync::watch::channel(false);
-    let following = tokio::spawn({
-        let companion = Arc::clone(&companion);
-        async move {
-            companion
-                .follow(async move {
-                    let _ = watching.wait_for(|done| *done).await;
-                })
-                .await;
-        }
-    });
-    wait_until_live_indexed(&companion, UNSAVED_THREAD_CANARY).await;
-
-    // Locate the real domain SQLite replica, snapshot every synced table +
-    // `_syncular_outbox`, and install persistent AFTER INSERT/UPDATE/DELETE
-    // triggers visible to every writer connection.
+    // 2. Snapshot EVERY synced table + `_syncular_outbox`, install persistent
+    //    `AFTER INSERT/UPDATE/DELETE` audit triggers, AND snapshot `local_db` and
+    //    the drive directory tree BEFORE starting `follow_companion`!
     let server_url = keeper_ports::server::ServerUrl::parse(crate::test_support::TEST_SERVER)
         .expect("url")
         .expect("server");
@@ -2509,6 +3580,195 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
     let before_drive_tree = snapshot_dir_tree(&canonical_drive);
     cv_ad2_install_triggers(&audit_conn, &tables);
     assert!(cv_ad2_audit_rows(&audit_conn).is_empty());
+
+    let (_, state_dir) = hq.files_state("work").expect("files_state");
+    let local_db_path = keeper_files::Layout::under(&state_dir).local_db;
+    let local_tables = vec!["drives".to_owned(), "meta".to_owned(), "seen".to_owned()];
+    let snapshot_local_db = || {
+        let conn = rusqlite::Connection::open_with_flags(
+            &local_db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open local_db ro");
+        cv_ad2_snapshot_tables(&conn, &local_tables)
+    };
+    let before_local_db = snapshot_local_db();
+
+    // 3. Start a real isolated loopback HTTP+WS scripted T3 server with a trusted
+    //    `T3_HOME` + fake CLI script (outside world-writable `/tmp`), wired into
+    //    real `keeper_t3::server(...)` with `MemorySecrets` holding the token and
+    //    ZERO consent.
+    let exe_dir = std::env::current_exe()
+        .expect("test exe")
+        .parent()
+        .expect("exe parent")
+        .canonicalize()
+        .expect("canonical exe dir");
+    let t3_dir = tempfile::Builder::new()
+        .prefix("keeper-daemon-t3-")
+        .tempdir_in(&exe_dir)
+        .expect("trusted t3 scratch dir");
+    let t3_home = t3_dir.path().join("home");
+    let t3_userdata = t3_home.join("userdata");
+    let t3_bin = t3_dir.path().join("bin");
+    std::fs::create_dir_all(&t3_userdata).expect("userdata");
+    std::fs::create_dir_all(&t3_bin).expect("bin");
+    let cli_path = t3_bin.join("t3");
+    let cli_script = r#"#!/bin/sh
+case "$1 $2 $3" in
+  "auth session issue")
+    printf '%s\n' '{"token":"cvad2-reconnected-token","sessionId":"20000000-0000-4000-8000-000000000044","scopes":["orchestration:read","orchestration:operate"],"expiresAt":"2030-01-01T00:00:00.000Z","client":{"label":"keeper"}}'
+    ;;
+  "auth session list")
+    printf '[]\n'
+    ;;
+  "auth session revoke")
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"#;
+    std::fs::write(&cli_path, cli_script).expect("write fake cli");
+    for path in [t3_dir.path(), &t3_home, &t3_userdata, &t3_bin, &cli_path] {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+    }
+
+    let (events_tx, _) = tokio::sync::broadcast::channel::<Value>(32);
+    let t3_state = Arc::new(ScriptedT3State {
+        env_id: CV_AD2_ENV.to_owned(),
+        thread_id: UNSAVED_THREAD_CANARY.to_owned(),
+        title: UNSAVED_TITLE_CANARY.to_owned(),
+        main_workspace: main_workspace_str,
+        worktree_root: worktree_root_str,
+        pr_repo: UNSAVED_PR_REPO_CANARY.to_owned(),
+        pr_number: UNSAVED_PR_NUMBER,
+        inner: std::sync::Mutex::new(ScriptedThreadData {
+            sequence: 10,
+            updated_at_ms: 1_766_400_100_000,
+            settled: false,
+            settled_at_ms: None,
+        }),
+        events: events_tx,
+        subscribe_thread_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback T3 listener");
+    let t3_port = listener.local_addr().expect("local addr").port();
+    let runtime_file = t3_userdata.join("server-runtime.json");
+    std::fs::write(
+        &runtime_file,
+        json!({
+            "pid": std::process::id(),
+            "host": "127.0.0.1",
+            "port": t3_port,
+            "origin": format!("http://127.0.0.1:{t3_port}"),
+        })
+        .to_string(),
+    )
+    .expect("write server-runtime.json");
+    std::fs::set_permissions(&runtime_file, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 600");
+
+    let (t3_stop_tx, mut t3_stop_rx) = tokio::sync::watch::channel(false);
+    let t3_server_task = tokio::spawn({
+        let state = Arc::clone(&t3_state);
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = t3_stop_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break; };
+                        let state = Arc::clone(&state);
+                        let mut conn_stop = t3_stop_rx.clone();
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                _ = conn_stop.changed() => {}
+                                _ = handle_scripted_t3_conn(stream, state) => {}
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets
+        .set(
+            &format!("companion/{CV_AD2_ENV}"),
+            &json!({
+                "token": "cvad2-initial-token",
+                "sessionId": "20000000-0000-4000-8000-000000000043",
+                "scopes": ["orchestration:read", "orchestration:operate"],
+                "expiresAtMs": 1_893_456_000_000_u64,
+                "window": null,
+                "revoked": false,
+                "owed": [],
+            })
+            .to_string(),
+        )
+        .expect("seed MemorySecrets");
+
+    let clock = FakeClock::at(1_766_400_500_000);
+    let t3_provider = keeper_t3::server(keeper_t3::Config {
+        environment: keeper_t3::Environment {
+            cli: Some(cli_path),
+            home: Some(t3_home),
+            t3_home: None,
+            user_home: None,
+            path: None,
+        },
+        secrets: Arc::clone(&secrets) as Arc<dyn Secrets>,
+        clock: Arc::new(clock.clone()),
+    });
+
+    // Real `wire/state.db` with companion enabled and ZERO consent.
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let drives = Arc::new(HqDrives::default());
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell);
+
+    let companion = Companion::new(Lent {
+        server: t3_provider,
+        switch: Arc::new(StateSwitch(Some(slot))),
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::new(clock.clone()),
+        history: Arc::new(StateHistory(Some(slot))),
+        drives: Arc::clone(&drives) as Arc<dyn Drives>,
+    });
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![
+            keeper_runtime::app_module(),
+            Arc::new(CompanionModule::new(Arc::clone(&companion))),
+        ],
+    )
+    .expect("runtime builds");
+
+    // 4. Start `follow_companion` AFTER triggers and snapshots are armed!
+    let (quit, mut watching) = tokio::sync::watch::channel(false);
+    let following = tokio::spawn({
+        let companion = Arc::clone(&companion);
+        async move {
+            companion
+                .follow(async move {
+                    let _ = watching.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    wait_until_live_indexed(&companion, UNSAVED_THREAD_CANARY).await;
 
     let assert_nonempty_neighbours = |reply: &Value| {
         assert_eq!(reply["partial"], false, "{reply}");
@@ -2545,22 +3805,25 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
 
     let neighbours_input = || {
         json!({
-            "environmentId": FAKE_ENV,
+            "environmentId": CV_AD2_ENV,
             "threadId": UNSAVED_THREAD_CANARY,
         })
     };
 
-    // 1. Initial read through the real dispatcher: nonempty changed, note, person & PR.
+    // 5a. Initial read through the real wire -> `keeper-t3` -> `Companion` -> `HqDrives`.
     let first = dispatcher
         .call(keeper_companion_api::NEIGHBOURS, neighbours_input())
         .await
         .expect("initial companion.neighbours");
     assert_nonempty_neighbours(&first);
-    assert_eq!(server.neighbour_calls().len(), 1);
+    assert_eq!(
+        t3_state.subscribe_thread_calls.load(Ordering::SeqCst),
+        1,
+        "opening wire subscribeThread snapshot must be read"
+    );
 
-    // 2. Refresh after `updatedAtMs` change and cooldown advance.
-    row.updated_at_ms = 1_766_400_200_000;
-    server.send(Change::Row(Box::new(row.clone())));
+    // 5b. Refresh after live `thread.updated` over WS and cooldown advance.
+    t3_state.bump_updated_at(1_766_400_200_000);
     tokio::time::timeout(Duration::from_secs(5), async {
         while companion.listing(|l| {
             l.thread(UNSAVED_THREAD_CANARY)
@@ -2570,7 +3833,7 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
         }
     })
     .await
-    .expect("updated row indexed");
+    .expect("updated row indexed over live WS");
     clock.advance(35_000);
     let refreshed = dispatcher
         .call(keeper_companion_api::NEIGHBOURS, neighbours_input())
@@ -2578,11 +3841,11 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
         .expect("refreshed companion.neighbours");
     assert_nonempty_neighbours(&refreshed);
     assert!(
-        server.neighbour_calls().len() >= 2,
-        "refresh triggered a second snapshot read"
+        t3_state.subscribe_thread_calls.load(Ordering::SeqCst) >= 2,
+        "refresh triggered a second wire subscribeThread snapshot read"
     );
 
-    // 3. Settle the conversation, then disconnect, reconnect, and cycle the switch off/on.
+    // 5c. Settle over real WS `orchestration.dispatchCommand`, then re-read neighbours.
     dispatcher
         .call(
             keeper_companion_api::ORGANIZE,
@@ -2604,6 +3867,7 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
         .expect("neighbours after settle");
     assert_nonempty_neighbours(&settled);
 
+    // 5d. Disconnect (real CLI revoke) -> refused -> reconnect (real CLI issue) -> resolves.
     dispatcher
         .call(keeper_companion_api::DISCONNECT, json!({}))
         .await
@@ -2635,7 +3899,7 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
         .expect("neighbours after reconnect");
     assert_nonempty_neighbours(&reconnected);
 
-    // Switch off -> reopen cycle.
+    // 5e. Switch off -> refused -> reopen -> resolves.
     store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while companion.environment().is_some() {
@@ -2660,7 +3924,14 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
         .expect("neighbours after switch reopen");
     assert_nonempty_neighbours(&reopened);
 
-    // ── CV/AD-2 assertions ─────────────────────────────────────────────────
+    // 6. Shut down `follow_companion` COMPLETELY BEFORE running negative CV/AD-2 assertions!
+    quit.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), following)
+        .await
+        .expect("companion follower stopped")
+        .expect("no panic");
+
+    // ── CV/AD-2 negative audit assertions ──────────────────────────────────
     assert_eq!(
         cv_ad2_audit_rows(&audit_conn),
         Vec::<(String, String)>::new(),
@@ -2671,28 +3942,26 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
         after_snapshot, before_snapshot,
         "every synced table and _syncular_outbox must be byte-for-byte identical"
     );
-    for (table, rows) in &after_snapshot {
-        for row_cells in rows {
-            for cell in row_cells {
-                for canary in [
-                    UNSAVED_TITLE_CANARY,
-                    UNSAVED_THREAD_CANARY,
-                    UNSAVED_PR_REPO_CANARY,
-                ] {
-                    assert!(
-                        !cell.contains(canary),
-                        "unsaved canary {canary:?} leaked into table {table}: {cell}"
-                    );
-                }
-            }
-        }
-    }
+    cv_ad2_assert_no_canaries(
+        &audit_conn,
+        &tables,
+        &[
+            UNSAVED_TITLE_CANARY,
+            UNSAVED_THREAD_CANARY,
+            UNSAVED_PR_REPO_CANARY,
+        ],
+    );
     assert!(
         StateHistory(Some(slot))
-            .all_written(FAKE_ENV)
+            .all_written(CV_AD2_ENV)
             .expect("reads companion_written")
             .is_empty(),
         "companion_written must remain empty with no consent"
+    );
+    assert_eq!(
+        snapshot_local_db(),
+        before_local_db,
+        "local files.sqlite (drives/meta/seen) must remain byte-for-byte identical"
     );
     assert_eq!(
         snapshot_dir_tree(&canonical_drive),
@@ -2700,7 +3969,8 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
         "drive tree on disk must remain unchanged"
     );
 
-    // ── Positive control: real replica write MUST fire the trigger detector ──
+    // ── Isolated positive control (AFTER negative audit): real replica write
+    //    MUST fire the trigger detector (including write-then-delete) ────────
     let mut ctrl = serde_json::Map::new();
     ctrl.insert("id".to_owned(), json!("n-cv-ad2-positive-control"));
     ctrl.insert("graph".to_owned(), json!("work"));
@@ -2725,7 +3995,6 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
             base_version: None,
         }])
         .expect("positive control mutate through live replica");
-    // Even if deleted afterward, the audit table keeps both INSERT and DELETE.
     hq.sources()[0]
         .replica
         .mutate(vec![keeper_ports::RowOp::Delete {
@@ -2755,11 +4024,8 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
         "trigger detector must catch _syncular_outbox INSERT: {fired:?}"
     );
 
-    quit.send_replace(true);
-    tokio::time::timeout(Duration::from_secs(5), following)
-        .await
-        .expect("companion follower stopped")
-        .expect("no panic");
+    t3_stop_tx.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), t3_server_task).await;
 }
 
 /// Explicit consented `companion.save` over real `HqDrives` + `StateHistory`
@@ -2830,7 +4096,7 @@ async fn explicit_companion_save_works_independently_over_real_hq_drives() {
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
     ));
-    *drives.0.write().unwrap() = Some(shell);
+    drives.set_shell(shell);
     let drive_id = format!("files:{}/work/files", crate::test_support::TEST_SERVER);
 
     let companion = Companion::new(Lent {

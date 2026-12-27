@@ -1528,6 +1528,8 @@ impl CompanionServer for FakeCompanionServer {
         expected_environment_id: &str,
         thread_id: &str,
         expected_project_id: &str,
+        _deadline: std::time::Duration,
+        still_eligible: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
         let env = expected_environment_id.to_owned();
         let tid = thread_id.to_owned();
@@ -1542,6 +1544,9 @@ impl CompanionServer for FakeCompanionServer {
                 .as_str();
             if actual_env != env {
                 return Err(CompanionError::Protocol);
+            }
+            if !still_eligible() {
+                return Err(CompanionError::ThreadNotFound);
             }
             if let Some(row) = script
                 .threads
@@ -1778,6 +1783,8 @@ impl History for MemoryHistory {
     }
 }
 
+type ResolveGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
 /// The drives a test says this device holds, and the folders of them it says
 /// this device keeps: none until [`FixedDrives::keep`].
 #[derive(Default)]
@@ -1790,12 +1797,29 @@ pub struct FixedDrives {
     neighbour_notes: Mutex<HashMap<NeighbourNoteRequest, ResolvedNeighbourNode>>,
     neighbours_partial: AtomicBool,
     neighbours_stamp: Mutex<String>,
+    resolve_gate: Mutex<Option<ResolveGate>>,
+    resolve_entered: Mutex<Option<Arc<Notify>>>,
 }
 
 impl FixedDrives {
     /// From now on this device holds `drives`.
     pub fn set(&self, drives: Vec<DriveFacts>) {
         *lock(&self.drives) = drives;
+    }
+
+    /// Block `resolve_neighbours` until the returned closure is invoked (for
+    /// testing concurrent invalidation / cancellation during blocking drive work).
+    pub fn hold_resolve_neighbours(&self) -> (Arc<Notify>, impl FnOnce()) {
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        *lock(&self.resolve_entered) = Some(Arc::clone(&entered));
+        *lock(&self.resolve_gate) = Some(Arc::clone(&gate));
+        let release = move || {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        };
+        (entered, release)
     }
 
     /// Map one `(base, relative_path)` lookup to `node` for `resolve_neighbours`.
@@ -1881,7 +1905,55 @@ impl Drives for FixedDrives {
         ]
     }
 
-    fn resolve_neighbours(&self, query: &NeighbourDriveQuery) -> NeighbourDriveReply {
+    fn resolve_neighbours(
+        &self,
+        query: &NeighbourDriveQuery,
+        expected_stamp: &str,
+        cancelled: &AtomicBool,
+    ) -> NeighbourDriveReply {
+        if cancelled.load(Ordering::Acquire) {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: self.neighbours_stamp(),
+            };
+        }
+        let stamp_before = self.neighbours_stamp();
+        if !expected_stamp.is_empty() && stamp_before != expected_stamp {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: stamp_before,
+            };
+        }
+        let entered = lock(&self.resolve_entered).take();
+        let gate = lock(&self.resolve_gate).take();
+        if let Some(entered) = entered {
+            entered.notify_waiters();
+        }
+        if let Some(gate) = gate {
+            let (m, cv) = &*gate;
+            let mut released = lock(m);
+            while !*released && !cancelled.load(Ordering::Acquire) {
+                let (next, _) = cv
+                    .wait_timeout(released, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(PoisonError::into_inner);
+                released = next;
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: false,
+                stale: true,
+                stamp_after: self.neighbours_stamp(),
+            };
+        }
         let files_map = lock(&self.neighbour_files);
         let notes_map = lock(&self.neighbour_notes);
         let files = query
@@ -1894,10 +1966,16 @@ impl Drives for FixedDrives {
             .iter()
             .map(|req| notes_map.get(req).cloned())
             .collect();
+        drop(files_map);
+        drop(notes_map);
+        let stamp_after = self.neighbours_stamp();
+        let stale = !expected_stamp.is_empty() && stamp_after != expected_stamp;
         NeighbourDriveReply {
             files,
             notes,
             partial: self.neighbours_partial.load(Ordering::SeqCst),
+            stale,
+            stamp_after,
         }
     }
 

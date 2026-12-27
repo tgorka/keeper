@@ -10,7 +10,7 @@
 //! The conversations of linked machines stand beside all that ([`linked`]), and
 //! are in a page only where it is asked for them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -74,6 +74,10 @@ struct Cached {
     /// The conversations that left the list since it was taken: a page asked
     /// for before one left may still name it.
     gone: HashSet<String>,
+    /// Conversations removed at `sequence` whose cached archive copy was
+    /// evicted synchronously; an archive response older than `sequence`
+    /// cannot resurrect them (B4).
+    archive_fenced: HashMap<String, u64>,
 }
 
 impl Cached {
@@ -155,21 +159,23 @@ impl Slot {
                 return Some((row.clone(), listing.project(&row.project_id).cloned()));
             }
         }
-        if let Some(row) = cached
-            .archive
-            .as_ref()
-            .filter(|archive| !archive.behind)
-            .and_then(|archive| archive.rows.iter().find(|row| row.id == thread_id))
-        {
-            if row.subagent_of.is_some() {
-                return None;
+        if !cached.archive_fenced.contains_key(thread_id) {
+            if let Some(row) = cached
+                .archive
+                .as_ref()
+                .filter(|archive| !archive.behind)
+                .and_then(|archive| archive.rows.iter().find(|row| row.id == thread_id))
+            {
+                if row.subagent_of.is_some() {
+                    return None;
+                }
+                return Some((row.clone(), listing.project(&row.project_id).cloned()));
             }
-            return Some((row.clone(), listing.project(&row.project_id).cloned()));
         }
         None
     }
 
-    fn epoch(&self) -> u64 {
+    pub(crate) fn epoch(&self) -> u64 {
         self.cached().epoch
     }
 
@@ -182,13 +188,27 @@ impl Slot {
 
     /// Keep the archive as read at `sequence`, unless a later one is kept;
     /// `false` when it was asked for before the list there is now.
-    fn set_archive(&self, epoch: u64, sequence: u64, rows: Vec<ThreadRecord>) -> bool {
+    pub(crate) fn set_archive(
+        &self,
+        epoch: u64,
+        sequence: u64,
+        mut rows: Vec<ThreadRecord>,
+    ) -> bool {
         let mut cached = self.cached();
         if cached.epoch != epoch {
             return false;
         }
         let later = |had: &Archive| !had.behind && had.sequence > sequence;
         if !cached.archive.as_ref().is_some_and(later) {
+            rows.retain(|row| {
+                cached
+                    .archive_fenced
+                    .get(&row.id)
+                    .is_none_or(|&fenced_seq| fenced_seq <= sequence)
+            });
+            cached
+                .archive_fenced
+                .retain(|_, fenced_seq| *fenced_seq > sequence);
             cached.archive = Some(Archive {
                 rows,
                 sequence,
@@ -210,6 +230,9 @@ impl Slot {
     #[must_use]
     pub fn archived(&self, id: &str) -> Option<ThreadRecord> {
         let cached = self.cached();
+        if cached.archive_fenced.contains_key(id) {
+            return None;
+        }
         let archive = cached.archive.as_ref().filter(|archive| !archive.behind)?;
         archive.rows.iter().find(|row| row.id == id).cloned()
     }
@@ -247,6 +270,7 @@ impl Slot {
     fn listed(&self, id: &str) -> Option<ThreadRecord> {
         let mut cached = self.cached();
         cached.gone.remove(id);
+        cached.archive_fenced.remove(id);
         let archived = cached
             .archive
             .as_mut()
@@ -254,12 +278,22 @@ impl Slot {
         take_out(&mut cached.older, id).or(archived)
     }
 
-    /// The row `id` left the server's list. What was known of it past the
-    /// snapshot.
-    fn gone(&self, id: &str) -> Option<ThreadRecord> {
+    /// The row `id` left the server's list at `sequence`. Evicts any cached
+    /// older-page or archive copy synchronously and fences `id` against
+    /// archive responses older than `sequence`.
+    pub(crate) fn gone(&self, id: &str, sequence: u64) -> Option<ThreadRecord> {
         let mut cached = self.cached();
         cached.gone.insert(id.to_owned());
-        take_out(&mut cached.older, id)
+        cached
+            .archive_fenced
+            .entry(id.to_owned())
+            .and_modify(|seq| *seq = (*seq).max(sequence))
+            .or_insert(sequence);
+        let archived = cached
+            .archive
+            .as_mut()
+            .and_then(|archive| take_out(&mut archive.rows, id));
+        take_out(&mut cached.older, id).or(archived)
     }
 
     fn renew(&self) {

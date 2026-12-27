@@ -12,10 +12,15 @@ pub async fn connect(companion: &Companion) -> Result<CompanionStatusVm, Fault> 
     let _gate = companion.access_gate.lock().await;
     let facts = companion.probe().await?;
     if facts.protocol != PROTOCOL {
+        companion
+            .neighbours()
+            .fence_and_clear(CompanionReason::WrongVersion);
+        companion.bump_connection_generation();
         return Err(Fault::Unavailable(CompanionReason::WrongVersion));
     }
     companion.ask(|server| server.issue()).await?;
     companion.bump_connection_generation();
+    companion.neighbours().unfence();
     companion.notices().connection_is(Connection::Connected);
     Ok(status(companion).await)
 }
@@ -26,6 +31,9 @@ pub async fn connect(companion: &Companion) -> Result<CompanionStatusVm, Fault> 
 pub async fn disconnect(companion: &Companion) -> Result<CompanionStatusVm, Fault> {
     let _gate = companion.access_gate.lock().await;
     companion.server().map_err(Fault::Unavailable)?;
+    let _hold = companion
+        .neighbours()
+        .hold_fence_and_clear(CompanionReason::NotConnected);
     companion.bump_connection_generation();
     let window = companion.ask(|server| server.window_revoke()).await;
     // Before keeper's first, which it is never used without.

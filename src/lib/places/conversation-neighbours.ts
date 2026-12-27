@@ -8,10 +8,14 @@
  * address before confirmation.
  */
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { type CoreClient, coreClient, isCoreError } from "@/lib/core";
+import { type CoreClient, type CoreWatch, coreClient, isCoreError } from "@/lib/core";
 import type { CompanionNeighboursVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import type { CompanionInsideVm, CompanionTarget } from "@/lib/ipc/companion-inside";
+import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
+import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
+import { sessionLinksStore } from "@/lib/people/sessions";
 import { accountsStore } from "@/lib/stores/accounts";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 
@@ -19,10 +23,14 @@ export type { CompanionNeighboursVm };
 export type NeighbourNodeVm = CompanionNeighboursVm["nodes"][number];
 export type NeighbourPullVm = CompanionNeighboursVm["pulls"][number];
 
-/** Coalesce rapid `updatedAtMs` / run-completion churn into one trailing refresh while seen. */
+/** Coalesce rapid `updatedAtMs` / run-completion / graph churn into one trailing refresh while seen. */
 export const NEIGHBOURS_COALESCE_MS = 250;
-/** Trailing retry delay after a `neighbours_busy` cooldown refusal while still seen. */
+/** First trailing retry delay after a `neighbours_busy` refusal (clears the 5 s global cooldown). */
 export const NEIGHBOURS_BUSY_RETRY_MS = 5_000;
+/** Second trailing retry delay if still busy (clears the 30 s per-identity cooldown; ~30.5 s total). */
+export const NEIGHBOURS_IDENTITY_RETRY_MS = 25_500;
+/** Minimum absence before a window focus triggers a fresh neighbour read when not partial. */
+export const NEIGHBOURS_RETURN_MS = 10_000;
 
 /** One validated pull request held in memory for the currently visible local conversation. */
 export interface PendingPull {
@@ -34,7 +42,58 @@ export interface PendingPull {
   readonly url: string;
 }
 
-const SLUG_OWNER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const INELIGIBLE_REASON_LIST: readonly CompanionReason[] = [
+  "off",
+  "not_connected",
+  "revoked",
+  "unavailable",
+  "no_cli",
+  "not_running",
+  "not_yours",
+  "wrong_version",
+];
+const INELIGIBLE_REASONS: ReadonlySet<string> = new Set(INELIGIBLE_REASON_LIST);
+
+/** Inputs shared by enrichment, pull-request confirmation, and browser dispatch eligibility checks. */
+export interface NeighboursEligibilityInput {
+  seen: boolean;
+  vm: Pick<CompanionInsideVm, "place" | "state">;
+  opening: CompanionTarget | null;
+  on: boolean | null;
+  status: Pick<CompanionStatusVm, "connected" | "reason"> | null;
+  /** When supplied (including `null`), additionally requires an unambiguous local row. */
+  row?: Pick<ThreadRowVm, "machine"> | null;
+}
+
+/**
+ * Shared strict eligibility check for local neighbour enrichment, pull-request confirmation, and
+ * browser dispatch (Astra S5 / Neon S4). Keeps the ordinary stone surface available for failure
+ * and recovery while gating enrichment and PR confirmation on a ready, connected, stable view.
+ */
+export function isNeighboursEligible({
+  seen,
+  vm,
+  opening,
+  on,
+  status,
+  row,
+}: NeighboursEligibilityInput): boolean {
+  if (!seen) return false;
+  if (vm.place !== "inside" || vm.state !== "ready") return false;
+  if (opening !== null) return false;
+  if (on !== true) return false;
+  if (status?.connected !== true) return false;
+  if (status.reason !== null && INELIGIBLE_REASONS.has(status.reason)) return false;
+  if (row !== undefined) {
+    if (row === null || row.machine.here !== true || row.machine.environmentId.trim() === "") {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Exact GitHub owner slug: 1..=39 ASCII alnum/hyphen, no leading/trailing `-`, no dots/underscores. */
+const SLUG_OWNER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const SLUG_REPO = /^[A-Za-z0-9._-]{1,100}$/;
 const ONLY_DOTS = /^\.+$/;
 
@@ -44,12 +103,13 @@ export const pullLinkId = (repository: string, number: number): string =>
 
 /**
  * Reconstruct and verify the exact canonical GitHub pull request address, or `null` when invalid.
- * Accepts only an ASCII `owner/repo` slug and a positive safe integer, rejecting dot segments,
- * credentials, ports, extra path segments, escapes, queries, fragments, controls and other hosts.
+ * Accepts only an ASCII `owner/repo` slug matching Rust's validator and a positive safe integer,
+ * rejecting dot segments, credentials, ports, extra path segments, escapes, queries, fragments,
+ * controls and other hosts.
  */
 export function canonicalGitHubPullUrl(repository: string, number: number): string | null {
   if (typeof number !== "number" || !Number.isSafeInteger(number) || number < 1) return null;
-  if (typeof repository !== "string" || repository.length === 0 || repository.length > 201) {
+  if (typeof repository !== "string" || repository.length === 0 || repository.length > 140) {
     return null;
   }
   const parts = repository.split("/");
@@ -60,7 +120,6 @@ export function canonicalGitHubPullUrl(repository: string, number: number): stri
     repo === undefined ||
     !SLUG_OWNER.test(owner) ||
     !SLUG_REPO.test(repo) ||
-    ONLY_DOTS.test(owner) ||
     ONLY_DOTS.test(repo)
   ) {
     return null;
@@ -191,19 +250,72 @@ const subscribeEnvVersion = (listener: () => void): (() => void) => {
 };
 const getEnvVersion = (): number => envVersion;
 
-// ── Fetch & coalesced refresh hook ───────────────────────────────────────────────────────────
+/** Rises whenever accounts or shell registry state changes, invalidating saved & neighbour caches. */
+export function useNeighboursEnvVersion(): number {
+  return useSyncExternalStore(subscribeEnvVersion, getEnvVersion);
+}
 
-function logCodeOnly(raw: unknown): void {
+// ── Fetch, live drive/graph watch & coalesced refresh hook ───────────────────────────────────
+
+function logCodeOnly(source: string, raw: unknown): void {
   const code =
     typeof raw === "object" && raw !== null && "code" in raw && typeof raw.code === "string"
       ? raw.code
       : "failed";
   const reason = isCoreError(raw) ? `/${raw.reason}` : "";
-  logFailure("places.conversation.neighbours")(new Error(`${code}${reason}`));
+  logFailure(source)(new Error(`${code}${reason}`));
 }
 
 function isBusyRefusal(raw: unknown): boolean {
   return isCoreError(raw) && raw.code === "REFUSED" && raw.reason === "neighbours_busy";
+}
+
+function isAuthorityLossError(raw: unknown): boolean {
+  if (!isCoreError(raw)) return false;
+  if (
+    (raw.code === "UNAVAILABLE" || raw.code === "REFUSED") &&
+    INELIGIBLE_REASONS.has(raw.reason)
+  ) {
+    return true;
+  }
+  if (raw.code === "REFUSED" && raw.reason === "other_machine") return true;
+  if (raw.code === "NOT_FOUND" && raw.reason === "unknown_thread") return true;
+  return false;
+}
+
+/**
+ * Watch every currently held domain's graph while the conversation stone is seen so drive/graph
+ * changes invalidate in-memory neighbours even on an otherwise idle stone (B2). Optional-safe when
+ * a test's Core client does not expose `watch` or `app.domains`.
+ */
+function watchConversationDrives(changed: () => void): () => void {
+  const client = coreClient();
+  if (typeof client.call !== "function" || typeof client.watch !== "function") {
+    return () => {};
+  }
+  let live = true;
+  const watches: CoreWatch[] = [];
+  void client.call("app.domains", {}).then(
+    (answer) => {
+      if (!live || !Array.isArray(answer?.domains)) return;
+      for (const target of answer.domains) {
+        if (!live) break;
+        const watch = client.watch("graph.watch", { target }, { onEvent: changed });
+        watch.started.catch((raw: unknown) => {
+          if (live) logCodeOnly("places.conversation.watch", raw);
+        });
+        watches.push(watch);
+      }
+    },
+    (raw: unknown) => {
+      if (live) logCodeOnly("places.conversation.domains", raw);
+    },
+  );
+  return () => {
+    live = false;
+    for (const watch of watches) watch.stop();
+    watches.length = 0;
+  };
 }
 
 /** One-shot read of local conversation neighbours from keeper's companion module. */
@@ -218,11 +330,10 @@ export async function fetchConversationNeighbours(
 export interface UseConversationNeighboursInput {
   row: ThreadRowVm | null;
   seen: boolean;
-  /** Inside view is ready (`vm.place === "inside" && vm.state !== "none"`). */
-  ready: boolean;
-  access: boolean;
-  /** False when the companion server is explicitly disconnected (`status.connected === false`). */
-  connected: boolean;
+  vm: Pick<CompanionInsideVm, "place" | "state">;
+  opening: CompanionTarget | null;
+  on: boolean | null;
+  status: Pick<CompanionStatusVm, "connected" | "reason"> | null;
 }
 
 export interface ConversationNeighboursState {
@@ -238,30 +349,25 @@ interface ActiveRunner {
 }
 
 /**
- * Read local neighbours for a seen, ready, accessible conversation stone on this device.
- * Never calls `companion.neighbours` for hidden stones, linked machines, or ambiguous rows.
+ * Read local neighbours for a seen, ready, connected, stable conversation stone on this device.
+ * Never calls `companion.neighbours` for hidden stones, linked machines, unready views, pending
+ * switches, or ambiguous rows.
  */
 export function useConversationNeighbours({
   row,
   seen,
-  ready,
-  access,
-  connected,
+  vm,
+  opening,
+  on,
+  status,
 }: UseConversationNeighboursInput): ConversationNeighboursState {
-  const env = useSyncExternalStore(subscribeEnvVersion, getEnvVersion);
-  const eligible =
-    seen &&
-    ready &&
-    access &&
-    connected &&
-    row !== null &&
-    row.machine.here === true &&
-    row.machine.environmentId.trim() !== "";
-  const environmentId = eligible ? row.machine.environmentId : null;
-  const threadId = eligible ? row.id : null;
-  const projectKey = eligible ? row.project.key : null;
-  const updatedAtMs = eligible ? row.updatedAtMs : null;
-  const working = eligible ? row.working : false;
+  const env = useNeighboursEnvVersion();
+  const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row });
+  const environmentId = eligible && row !== null ? row.machine.environmentId : null;
+  const threadId = eligible && row !== null ? row.id : null;
+  const projectKey = eligible && row !== null ? row.project.key : null;
+  const updatedAtMs = eligible && row !== null ? row.updatedAtMs : null;
+  const working = eligible && row !== null ? row.working : false;
   const identity =
     environmentId !== null && threadId !== null && projectKey !== null
       ? `${environmentId}\0${projectKey}\0${threadId}`
@@ -274,9 +380,12 @@ export function useConversationNeighbours({
     partial: boolean;
   } | null>(null);
   const runnerRef = useRef<ActiveRunner | null>(null);
-  const prevRowRef = useRef<{ identity: string; updatedAtMs: number; working: boolean } | null>(
-    null,
-  );
+  const prevRowRef = useRef<{
+    identity: string;
+    env: number;
+    updatedAtMs: number;
+    working: boolean;
+  } | null>(null);
 
   useEffect(() => {
     if (identity === null || environmentId === null || threadId === null) {
@@ -290,7 +399,8 @@ export function useConversationNeighbours({
     let live = true;
     let inFlight = false;
     let dirty = false;
-    let busyRetried = false;
+    let partialNow = false;
+    let lastFetchAtMs = 0;
     let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
     let busyTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -305,25 +415,29 @@ export function useConversationNeighbours({
       }
     };
 
+    const scheduleBusyRetry = (nextStep: 1 | 2, delayMs: number) => {
+      if (!live || busyTimer !== null) return;
+      busyTimer = setTimeout(() => {
+        busyTimer = null;
+        runFetch(nextStep);
+      }, delayMs);
+    };
+
     const scheduleRefresh = () => {
       if (!live) return;
-      busyRetried = false;
-      if (busyTimer !== null) {
-        clearTimeout(busyTimer);
-        busyTimer = null;
-      }
       if (inFlight) {
         dirty = true;
         return;
       }
-      if (coalesceTimer !== null) return;
+      // Keep any armed cooldown timer in place so churn during cooldown never hammers the backend.
+      if (busyTimer !== null || coalesceTimer !== null) return;
       coalesceTimer = setTimeout(() => {
         coalesceTimer = null;
-        runFetch(false);
+        runFetch(0);
       }, NEIGHBOURS_COALESCE_MS);
     };
 
-    const runFetch = (isBusyRetry: boolean) => {
+    const runFetch = (retryStep: 0 | 1 | 2) => {
       if (!live) return;
       if (inFlight) {
         dirty = true;
@@ -331,11 +445,12 @@ export function useConversationNeighbours({
       }
       inFlight = true;
       dirty = false;
+      lastFetchAtMs = Date.now();
       void fetchConversationNeighbours(environmentId, threadId).then(
         (answer) => {
           inFlight = false;
           if (!live) return;
-          busyRetried = false;
+          partialNow = answer.partial;
           setPendingPulls({ environmentId, threadId }, answer.pulls);
           setState({ of: identity, env, enriched: answer, partial: answer.partial });
           if (dirty) {
@@ -347,22 +462,34 @@ export function useConversationNeighbours({
           inFlight = false;
           if (!live) return;
           if (isBusyRefusal(raw)) {
+            partialNow = true;
             setState((prev) => ({
               of: identity,
               env,
               enriched: prev?.of === identity && prev.env === env ? prev.enriched : null,
               partial: true,
             }));
-            if (!isBusyRetry && !busyRetried && busyTimer === null) {
-              busyRetried = true;
-              busyTimer = setTimeout(() => {
-                busyTimer = null;
-                runFetch(true);
-              }, NEIGHBOURS_BUSY_RETRY_MS);
+            if (retryStep === 0) {
+              scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
+            } else if (retryStep === 1) {
+              scheduleBusyRetry(2, NEIGHBOURS_IDENTITY_RETRY_MS);
+            } else if (dirty) {
+              // Preserve dirty updates that arrived during the 30 s cooldown retry without tight-looping.
+              dirty = false;
+              scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
             }
             return;
           }
-          logCodeOnly(raw);
+          logCodeOnly("places.conversation.neighbours", raw);
+          if (isAuthorityLossError(raw)) {
+            clearTimers();
+            dirty = false;
+            partialNow = false;
+            clearPendingPulls();
+            setState(null);
+            return;
+          }
+          partialNow = true;
           setState((prev) => ({
             of: identity,
             env,
@@ -377,12 +504,38 @@ export function useConversationNeighbours({
       );
     };
 
+    const unsubSessions = sessionLinksStore.subscribe((now, before) => {
+      if (!live) return;
+      if (now.gone !== before.gone) {
+        clearPendingPulls();
+        setState(null);
+        scheduleRefresh();
+        return;
+      }
+      if (now.round !== before.round) {
+        scheduleRefresh();
+      }
+    });
+
+    const onFocus = () => {
+      if (!live || document.visibilityState === "hidden") return;
+      if (partialNow || Date.now() - lastFetchAtMs >= NEIGHBOURS_RETURN_MS) {
+        scheduleRefresh();
+      }
+    };
+    window.addEventListener("focus", onFocus);
+
+    const stopDrives = watchConversationDrives(scheduleRefresh);
+
     runnerRef.current = { identity, scheduleRefresh };
-    runFetch(false);
+    runFetch(0);
 
     return () => {
       live = false;
       clearTimers();
+      unsubSessions();
+      window.removeEventListener("focus", onFocus);
+      stopDrives();
       if (runnerRef.current?.identity === identity) runnerRef.current = null;
       clearPendingPulls();
     };
@@ -394,16 +547,22 @@ export function useConversationNeighbours({
       return;
     }
     const prev = prevRowRef.current;
-    prevRowRef.current = { identity, updatedAtMs, working };
-    if (prev === null || prev.identity !== identity) return;
+    prevRowRef.current = { identity, env, updatedAtMs, working };
+    if (prev === null || prev.identity !== identity || prev.env !== env) return;
     const updatedChanged = prev.updatedAtMs !== updatedAtMs;
     const runCompleted = prev.working === true && working === false;
     if (updatedChanged || runCompleted) {
       runnerRef.current?.scheduleRefresh();
     }
-  }, [identity, updatedAtMs, working]);
+  }, [identity, env, updatedAtMs, working]);
 
-  if (identity === null || state === null || state.of !== identity || state.env !== env) {
+  if (
+    !eligible ||
+    identity === null ||
+    state === null ||
+    state.of !== identity ||
+    state.env !== env
+  ) {
     return EMPTY;
   }
   return { enriched: state.enriched, partial: state.partial };

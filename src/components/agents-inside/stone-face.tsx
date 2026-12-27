@@ -27,6 +27,7 @@ import { underDialog } from "@/lib/chord";
 import { logFailure, sayFailure } from "@/lib/failure";
 import {
   canonicalGitHubPullUrl,
+  isNeighboursEligible,
   lookupPendingPull,
   type PendingPull,
   registerPullConfirm,
@@ -45,7 +46,6 @@ import {
   stoneAnew,
   useCompanionInside,
 } from "@/lib/stores/companion-inside";
-import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { CompanionSlot, type CompanionSlotHandle } from "./companion-slot";
 import { BAR_BUTTON, CompanionWays, NOT_DETACHED } from "./companion-ways";
@@ -65,16 +65,10 @@ const same = (a: ThreadAt, { threadId, environmentId }: ThreadAt) =>
 
 const linksWords = (count: number) => `${count} ${count === 1 ? "link" : "links"}`;
 
-const hasAccessNow = (): boolean => {
-  const { on, status } = companionStore.getState();
-  const reason = status?.reason ?? null;
-  return on !== false && reason !== "off" && reason !== "not_connected" && reason !== "revoked";
-};
+/** Fixed bounded refusal text shown when the OS browser opener fails (never echoes raw URLs/errors). */
+const PULL_OPEN_REFUSAL = "keeper could not open this link in your browser.";
 
-function openErrorSentence(raw: unknown): string {
-  if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
-  return syncErrorMessage(raw, "This pull request could not be opened in your browser.");
-}
+let nextConfirmId = 0;
 
 /** Every neighbour, by the keys of a list; Escape and its first line lead back to the conversation. */
 function Links({
@@ -143,7 +137,8 @@ function Links({
   );
 }
 
-interface ConfirmingPull {
+interface ConfirmState {
+  instanceId: number;
   pull: PendingPull;
   wasListing: boolean;
   invoker: HTMLElement | null;
@@ -166,33 +161,73 @@ function PullConfirm({
   onConfirm(): void;
 }) {
   const titleId = useId();
+  const cardRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const cancelActionRef = useRef(onCancel);
+  cancelActionRef.current = onCancel;
+
   useEffect(() => {
     cancelRef.current?.focus({ preventScroll: true });
   }, []);
+
+  // Capture-phase Escape intercepts confirmation even if focus moved onto the backdrop or elsewhere.
+  useEffect(() => {
+    const onWindowKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.shiftKey ||
+        event.isComposing
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      cancelActionRef.current();
+    };
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", onWindowKeyDown, true);
+  }, []);
+
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (
-      event.key !== "Escape" ||
-      event.ctrlKey ||
-      event.metaKey ||
-      event.altKey ||
-      event.nativeEvent.isComposing
-    ) {
+    if (event.nativeEvent.isComposing) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    // Plain keys belong to this dialog: on the map ArrowLeft closes the stone and ArrowRight jumps to the bank.
+    event.stopPropagation();
+    if (event.key === "Escape" && !event.shiftKey) {
+      event.preventDefault();
+      onCancel();
       return;
     }
+    if (event.key !== "Tab") return;
+    const buttons = [
+      ...(cardRef.current?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? []),
+    ];
+    if (buttons.length === 0) return;
     event.preventDefault();
-    event.stopPropagation();
-    onCancel();
+    const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (currentIndex === -1) {
+      (event.shiftKey ? buttons[buttons.length - 1] : buttons[0]).focus({ preventScroll: true });
+      return;
+    }
+    const nextIndex = event.shiftKey
+      ? (currentIndex - 1 + buttons.length) % buttons.length
+      : (currentIndex + 1) % buttons.length;
+    buttons[nextIndex]?.focus({ preventScroll: true });
   };
+
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-labelledby={titleId}
       className="stone-confirm"
       data-over-view=""
       onKeyDown={onKeyDown}
     >
-      <div className="stone-confirm-card">
+      <div ref={cardRef} className="stone-confirm-card">
         <h4 id={titleId} className="stone-confirm-title">
           Open pull request in browser?
         </h4>
@@ -234,7 +269,7 @@ const companionFlag = () =>
 export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }: DrawnFaceProps) {
   const hint = useId();
   const [listing, setListing] = useState(false);
-  const [confirming, setConfirming] = useState<ConfirmingPull | null>(null);
+  const [confirming, setConfirming] = useState<ConfirmState | null>(null);
   const slot = useRef<CompanionSlotHandle>(null);
   const slotHost = useRef<HTMLDivElement>(null);
   const bar = useRef<HTMLElement>(null);
@@ -262,23 +297,28 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   const vm = useCompanionInside((s) => s.vm);
   const opening = useCompanionInside((s) => s.opening);
   const on = useCompanion((s) => s.on);
-  const reason = useCompanion((s) => s.status?.reason ?? null);
-  const access =
-    on !== false && reason !== "off" && reason !== "not_connected" && reason !== "revoked";
+  const status = useCompanion((s) => s.status);
   const pullsVersion = usePendingPullsVersion();
   const { threadId, environmentId } = vm;
   // In its own window it is not here: a step back takes it from nobody.
   const there = vm.state !== "none" && vm.place === "inside";
+  const eligible = isNeighboursEligible({ seen: true, vm, opening, on, status });
+
   useEffect(() => {
     // Until the view is there nobody knows what stands in it.
     if (!there) return;
     const wanted = asks.current;
     asks.current = null;
-    const { vm: now, opening } = companionInsideStore.getState();
-    if (wanted === null || opening !== null) return;
+    const { vm: now, opening: nowOpening } = companionInsideStore.getState();
+    if (wanted === null || nowOpening !== null) return;
     if (now.threadId !== null && same(wanted, { ...now, threadId: now.threadId })) return;
-    const { threadId, environmentId } = wanted;
-    inView(standAgain({ threadId, ...(environmentId === null ? {} : { environmentId }) }));
+    const { threadId: wantedThreadId, environmentId: wantedEnvId } = wanted;
+    inView(
+      standAgain({
+        threadId: wantedThreadId,
+        ...(wantedEnvId === null ? {} : { environmentId: wantedEnvId }),
+      }),
+    );
   }, [there]);
   const keep = useRef(onKept);
   keep.current = onKept;
@@ -296,79 +336,113 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   linksRef.current = links;
   const listingRef = useRef(listing);
   listingRef.current = listing;
-  const vmRef = useRef(vm);
-  vmRef.current = vm;
-  const accessRef = useRef(access);
-  accessRef.current = access;
-  const confirmingRef = useRef(confirming);
-  confirmingRef.current = confirming;
+  const confirmRef = useRef<ConfirmState | null>(confirming);
+  confirmRef.current = confirming;
 
   const onRequestConfirm = useCallback((linkId: string) => {
-    if (!accessRef.current) return;
+    const { on: onNow, status: statusNow } = companionStore.getState();
+    const { vm: nowVm, opening: openingNow } = companionInsideStore.getState();
+    if (
+      !isNeighboursEligible({
+        seen: mounted.current,
+        vm: nowVm,
+        opening: openingNow,
+        on: onNow,
+        status: statusNow,
+      })
+    ) {
+      return;
+    }
     if (!linksRef.current.some((one) => one.id === linkId)) return;
     const pull = lookupPendingPull(linkId);
     if (pull === null) return;
-    const nowVm = vmRef.current;
-    if (nowVm.place !== "inside" || nowVm.state === "none") return;
     if (nowVm.threadId !== pull.threadId) return;
     if (nowVm.environmentId !== null && nowVm.environmentId !== pull.environmentId) return;
     const canonical = canonicalGitHubPullUrl(pull.repository, pull.number);
     if (canonical === null || canonical !== pull.url) return;
+
+    const previous = confirmRef.current;
     const active = document.activeElement;
-    const invoker = active instanceof HTMLElement && active !== document.body ? active : null;
+    const activeInsideConfirm =
+      active instanceof HTMLElement && active.closest(".stone-confirm") !== null;
+    const wasListing =
+      previous !== null && activeInsideConfirm ? previous.wasListing : listingRef.current;
+    const invoker = activeInsideConfirm
+      ? (previous?.invoker ?? null)
+      : active instanceof HTMLElement && active !== document.body
+        ? active
+        : null;
+
     restoreRef.current = null;
-    setConfirming({
+    nextConfirmId += 1;
+    const next: ConfirmState = {
+      instanceId: nextConfirmId,
       pull,
-      wasListing: listingRef.current,
+      wasListing,
       invoker,
       refusal: null,
       opening: false,
-    });
+    };
+    confirmRef.current = next;
+    setConfirming(next);
   }, []);
 
   useEffect(() => registerPullConfirm(onRequestConfirm), [onRequestConfirm]);
 
-  // Clear pending PR confirmation automatically when thread, environment, access, links, or pulls change.
+  // Clear pending PR confirmation automatically when eligibility, thread, environment, links, or pulls change.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `pullsVersion` signals in-memory pull map updates.
   useEffect(() => {
     if (confirming === null) return;
     const { pull } = confirming;
+    const latest = lookupPendingPull(pull.linkId);
     const stillValid =
-      there &&
-      access &&
+      eligible &&
       threadId === pull.threadId &&
       (environmentId === null || environmentId === pull.environmentId) &&
       links.some((one) => one.id === pull.linkId) &&
-      lookupPendingPull(pull.linkId)?.url === pull.url;
+      latest !== null &&
+      latest.threadId === pull.threadId &&
+      latest.environmentId === pull.environmentId &&
+      latest.repository === pull.repository &&
+      latest.number === pull.number &&
+      latest.url === pull.url;
     if (!stillValid) {
       restoreRef.current = null;
+      confirmRef.current = null;
       setConfirming(null);
     }
-  }, [confirming, there, access, threadId, environmentId, links, pullsVersion]);
+  }, [confirming, eligible, threadId, environmentId, links, pullsVersion]);
 
   const cancelConfirm = useCallback(() => {
-    const current = confirmingRef.current;
+    const current = confirmRef.current;
     if (current === null) return;
     restoreRef.current = {
       wasListing: current.wasListing,
       invoker: current.invoker,
       linkId: current.pull.linkId,
     };
+    confirmRef.current = null;
     setConfirming(null);
   }, []);
 
   const onConfirmOpen = useCallback(() => {
-    const current = confirmingRef.current;
-    if (current === null || current.opening) return;
-    const { pull } = current;
-    const nowVm = companionInsideStore.getState().vm;
+    const active = confirmRef.current;
+    if (active === null || active.opening) return;
+    const activeId = active.instanceId;
+    const { pull } = active;
+    const { on: onNow, status: statusNow } = companionStore.getState();
+    const { vm: nowVm, opening: openingNow } = companionInsideStore.getState();
     const latest = lookupPendingPull(pull.linkId);
     const canonical =
       latest === null ? null : canonicalGitHubPullUrl(latest.repository, latest.number);
     const valid =
-      hasAccessNow() &&
-      nowVm.place === "inside" &&
-      nowVm.state !== "none" &&
+      isNeighboursEligible({
+        seen: mounted.current,
+        vm: nowVm,
+        opening: openingNow,
+        on: onNow,
+        status: statusNow,
+      }) &&
       nowVm.threadId === pull.threadId &&
       (nowVm.environmentId === null || nowVm.environmentId === pull.environmentId) &&
       linksRef.current.some((one) => one.id === pull.linkId) &&
@@ -382,58 +456,57 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
       canonical === pull.url;
     if (!valid || canonical === null) {
       restoreRef.current = null;
+      confirmRef.current = null;
       setConfirming(null);
       return;
     }
+    confirmRef.current = { ...active, opening: true, refusal: null };
     setConfirming((prev) =>
-      prev !== null && prev.pull.linkId === pull.linkId
+      prev !== null && prev.instanceId === activeId
         ? { ...prev, opening: true, refusal: null }
         : prev,
     );
     void openUrl(canonical).then(
       () => {
         if (!mounted.current) return;
-        const still = confirmingRef.current;
-        if (still === null || still.pull.linkId !== pull.linkId) return;
+        const still = confirmRef.current;
+        if (still === null || still.instanceId !== activeId) return;
         restoreRef.current = {
           wasListing: still.wasListing,
           invoker: still.invoker,
           linkId: still.pull.linkId,
         };
+        confirmRef.current = null;
         setConfirming(null);
       },
-      (raw: unknown) => {
-        logFailure("stone.pull.open")(raw);
+      () => {
+        logFailure("companion.pullOpen")(new Error("open_refused"));
         if (!mounted.current) return;
-        const sentence = openErrorSentence(raw);
+        const still = confirmRef.current;
+        if (still === null || still.instanceId !== activeId) return;
+        confirmRef.current = { ...still, opening: false, refusal: PULL_OPEN_REFUSAL };
         setConfirming((prev) =>
-          prev !== null && prev.pull.linkId === pull.linkId
-            ? { ...prev, opening: false, refusal: sentence }
+          prev !== null && prev.instanceId === activeId
+            ? { ...prev, opening: false, refusal: PULL_OPEN_REFUSAL }
             : prev,
         );
       },
     );
   }, []);
 
-  // Restore focus to the invoking control once confirmation closes.
+  // Restore focus to the exact invoking link control first (fixes WebKit and outer-<li> clicks).
   useLayoutEffect(() => {
     if (confirming !== null || restoreRef.current === null) return;
     const { wasListing, invoker, linkId } = restoreRef.current;
     restoreRef.current = null;
-    if (invoker?.isConnected) {
-      invoker.focus({ preventScroll: true });
-      return;
-    }
-    const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(linkId) : linkId;
-    if (wasListing) {
-      const linkBtn =
-        slotHost.current?.querySelector<HTMLElement>(`[data-stone-link="${escaped}"]`) ??
-        count.current;
-      linkBtn?.focus({ preventScroll: true });
-      return;
-    }
-    const bankBtn = document.querySelector<HTMLElement>(`[data-place-link="${escaped}"]`);
-    (bankBtn ?? name.current)?.focus({ preventScroll: true });
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(linkId) : linkId;
+    const exactTarget = wasListing
+      ? slotHost.current?.querySelector<HTMLElement>(`.stone-links [data-stone-link="${escaped}"]`)
+      : document.querySelector<HTMLElement>(`[data-place-link="${escaped}"]`);
+    const fallback =
+      exactTarget ?? (invoker?.isConnected ? invoker : null) ?? count.current ?? name.current;
+    fallback?.focus({ preventScroll: true });
   }, [confirming]);
 
   // Its own flag it has none: Companion's brings it back, where that stands.
@@ -485,6 +558,7 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
   }, [regions]);
 
   const noteText = note?.trim() ? note.trim() : null;
+  const barNoteText = !listing && noteText !== null ? noteText : "";
 
   return (
     <>
@@ -507,11 +581,9 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
         >
           Esc: map · F6: back
         </p>
-        {noteText !== null && !listing && (
-          <p className="stone-note" role="status" title={noteText}>
-            {noteText}
-          </p>
-        )}
+        <span className="stone-note" role="status" title={barNoteText || undefined}>
+          {barNoteText}
+        </span>
         {links.length > 0 && (
           <button
             ref={count}
@@ -519,8 +591,9 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
             aria-expanded={listing}
             className={cn(BAR_BUTTON, "stone-count")}
             onClick={() => {
-              if (confirming !== null) {
+              if (confirmRef.current !== null) {
                 restoreRef.current = null;
+                confirmRef.current = null;
                 setConfirming(null);
               }
               setListing(!listing);
@@ -560,6 +633,7 @@ export function StoneFace({ title, links, note, Glyph, onTarget, kept, onKept }:
         )}
         {confirming !== null && (
           <PullConfirm
+            key={confirming.instanceId}
             pull={confirming.pull}
             refusal={confirming.refusal}
             opening={confirming.opening}

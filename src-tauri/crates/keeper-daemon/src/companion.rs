@@ -12,13 +12,15 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use keeper_companion::module::CompanionModule;
 use keeper_companion::{Companion, Lent, Notice};
+use keeper_files::read_only::{verified_drives, ManifestView, ReadOnlyDrives};
 use keeper_files::readers::HeldDriveRow;
-use keeper_files::{Files, FilesError};
+use keeper_files::{FilesError, Layout};
 use keeper_files_api::roles::{FilesRef, SESSIONS};
 use keeper_files_api::rows::{Entry as FileEntry, Kind as EntryKind, Lifecycle as EntryLifecycle};
 use keeper_hq_client::Hq;
@@ -82,11 +84,7 @@ impl CompanionHost {
     /// The core is bound to what `shell` holds now: history looks at its
     /// drives again.
     pub(crate) fn bound(&self, shell: &Arc<dyn Shell>) {
-        *self
-            .drives
-            .0
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(shell));
+        self.drives.set_shell(Arc::clone(shell));
         self.companion.notices().say(Notice::DrivesChanged);
     }
 
@@ -430,16 +428,29 @@ impl History for StateHistory {
 /// The drives of the `Hq` the core is bound to; none before the first
 /// binding.
 #[derive(Default)]
-struct HqDrives(RwLock<Option<Arc<dyn Shell>>>);
+struct HqDrives {
+    shell: RwLock<Option<Arc<dyn Shell>>>,
+    binding_gen: AtomicU64,
+}
 
 impl HqDrives {
-    fn bound(&self) -> Option<(Arc<dyn Shell>, Arc<Hq>)> {
-        let shell = self
-            .0
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+    fn set_shell(&self, shell: Arc<dyn Shell>) {
+        let mut guard = self.shell.write().unwrap_or_else(PoisonError::into_inner);
+        self.binding_gen.fetch_add(1, Ordering::AcqRel);
+        *guard = Some(shell);
+    }
+
+    fn bound_snapshot(&self) -> Option<(u64, Arc<dyn Shell>, Arc<Hq>)> {
+        let guard = self.shell.read().unwrap_or_else(PoisonError::into_inner);
+        let binding_gen = self.binding_gen.load(Ordering::Acquire);
+        let shell = guard.clone()?;
+        drop(guard);
         let hq = shell.hq()?;
+        Some((binding_gen, shell, hq))
+    }
+
+    fn bound(&self) -> Option<(Arc<dyn Shell>, Arc<Hq>)> {
+        let (_, shell, hq) = self.bound_snapshot()?;
         Some((shell, hq))
     }
 }
@@ -470,7 +481,7 @@ impl Drives for HqDrives {
         let Some(drive) = FilesRef::parse(id) else {
             return false;
         };
-        let bound = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let bound = self.shell.read().unwrap_or_else(PoisonError::into_inner);
         let Some(shell) = bound.as_ref().filter(|shell| shell.hq_ready()) else {
             return true;
         };
@@ -535,115 +546,241 @@ impl Drives for HqDrives {
         files
     }
 
-    /// Read-only batch resolution of a conversation's changed files and named
-    /// notes or people against currently held, readable drives (Story 3.3).
-    /// Never stats, canonicalizes or reads supplied paths, creates no graph
-    /// nodes and writes nothing to any replica or drive.
-    fn resolve_neighbours(&self, query: &NeighbourDriveQuery) -> NeighbourDriveReply {
-        let unbound = || NeighbourDriveReply {
-            files: vec![None; query.files.len()],
-            notes: vec![None; query.notes.len()],
-            partial: true,
+    /// Strictly read-only batch resolution of a conversation's changed files
+    /// and named notes or people against currently held, verified drives
+    /// (Story 3.3). Never opens read-write stores, adopts bindings, stats/reads
+    /// supplied paths, creates graph nodes, or mutates any replica or drive.
+    fn resolve_neighbours(
+        &self,
+        query: &NeighbourDriveQuery,
+        expected_stamp: &str,
+        cancelled: &AtomicBool,
+    ) -> NeighbourDriveReply {
+        if cancelled.load(Ordering::Acquire) {
+            return stale_neighbour_reply(query, false, String::new());
+        }
+        let Some((binding_gen, _shell, hq)) = self.bound_snapshot() else {
+            let stamp_after = "unbound".to_owned();
+            let stale = !expected_stamp.is_empty() && expected_stamp != stamp_after;
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: true,
+                stale,
+                stamp_after,
+            };
         };
-        let Some((shell, hq)) = self.bound() else {
-            return unbound();
+        let Some(snap) = snapshot_state(&hq, binding_gen, Some(cancelled)) else {
+            return stale_neighbour_reply(query, false, String::new());
         };
-        let Some(server) = hq
-            .status()
-            .borrow()
-            .server
-            .clone()
-            .filter(|server| !server.is_empty())
-        else {
-            return unbound();
-        };
+        let stamp_start = snap.stamp;
+        if !expected_stamp.is_empty() && stamp_start != expected_stamp {
+            return stale_neighbour_reply(query, false, stamp_start);
+        }
+        if snap.server.is_empty() {
+            return NeighbourDriveReply {
+                files: vec![None; query.files.len()],
+                notes: vec![None; query.notes.len()],
+                partial: true,
+                stale: false,
+                stamp_after: stamp_start,
+            };
+        }
         let mut partial = false;
-        let (domains, held_domain_counts) = open_domains_for_neighbours(&shell, &hq, &mut partial);
-        let files = query
-            .files
-            .iter()
-            .map(|req| resolve_file_request(&server, &domains, req, &mut partial))
-            .collect();
-        let notes = query
-            .notes
-            .iter()
-            .map(|req| {
-                resolve_note_request(&server, &domains, &held_domain_counts, req, &mut partial)
-            })
-            .collect();
+        let Some((domains, held_domain_counts)) =
+            open_domains_for_neighbours(snap.domains, cancelled, &mut partial)
+        else {
+            return stale_neighbour_reply(query, false, String::new());
+        };
+        let mut files = Vec::with_capacity(query.files.len());
+        for req in &query.files {
+            if cancelled.load(Ordering::Acquire) {
+                return stale_neighbour_reply(query, false, String::new());
+            }
+            files.push(resolve_file_request(
+                &snap.server,
+                &domains,
+                req,
+                &mut partial,
+            ));
+        }
+        let mut notes = Vec::with_capacity(query.notes.len());
+        for req in &query.notes {
+            if cancelled.load(Ordering::Acquire) {
+                return stale_neighbour_reply(query, false, String::new());
+            }
+            notes.push(resolve_note_request(
+                &snap.server,
+                &domains,
+                &held_domain_counts,
+                req,
+                &mut partial,
+            ));
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return stale_neighbour_reply(query, false, String::new());
+        }
+        let Some((gen_now, _shell_now, hq_now)) = self.bound_snapshot() else {
+            return stale_neighbour_reply(query, true, "unbound".to_owned());
+        };
+        let Some(snap_after) = snapshot_state(&hq_now, gen_now, Some(cancelled)) else {
+            return stale_neighbour_reply(query, false, String::new());
+        };
+        let stamp_after = snap_after.stamp;
+        if gen_now != binding_gen || !Arc::ptr_eq(&hq_now, &hq) || stamp_after != stamp_start {
+            return stale_neighbour_reply(query, false, stamp_after);
+        }
         NeighbourDriveReply {
             files,
             notes,
             partial,
+            stale: false,
+            stamp_after,
         }
     }
 
-    /// Cheap digest of the current server binding, held domains' replica row
-    /// counters, and held drives' `(drive, root, folder_is_here)` state so any
-    /// account switch, mount change or replica update invalidates cached
-    /// neighbour lookups immediately.
+    /// Cheap, strictly read-only digest of the binding generation, `Hq`
+    /// instance, server, held domains' replica revisions, and verified local
+    /// drive bindings so any rebind, mount change, or replica update
+    /// invalidates cached neighbour lookups immediately without mutating state.
     fn neighbours_stamp(&self) -> String {
-        let Some((shell, hq)) = self.bound() else {
+        let Some((binding_gen, _shell, hq)) = self.bound_snapshot() else {
             return "unbound".to_owned();
         };
-        let mut hasher = Sha256::new();
-        let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
-            hasher.update(tag);
-            hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-            hasher.update(bytes);
-        };
-        let server = hq.status().borrow().server.clone().unwrap_or_default();
-        feed(&mut hasher, b"S", server.as_bytes());
-        let mut sources = hq.sources();
-        sources.sort_by(|a, b| {
-            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
-        });
-        for source in &sources {
-            let state = source.replica.state();
-            feed(&mut hasher, b"D", source.database.as_bytes());
-            feed(&mut hasher, b"A", source.actor.as_bytes());
-            feed(&mut hasher, b"C", source.client.as_bytes());
-            hasher.update(b"R");
-            hasher.update(state.rows.to_le_bytes());
-            hasher.update(
-                u64::try_from(state.outbox)
-                    .unwrap_or(u64::MAX)
-                    .to_le_bytes(),
-            );
-            match shell.open_files_here(&hq, &source.database) {
-                Ok(files) => {
-                    let files = files.without_logs();
-                    match files.held_drives() {
-                        Ok(mut held) => {
-                            held.sort_by(|a, b| a.drive.cmp(&b.drive));
-                            for row in held {
-                                if is_reserved_drive(&row.drive) {
-                                    continue;
-                                }
-                                feed(&mut hasher, b"H", row.drive.as_bytes());
-                                feed(&mut hasher, b"P", row.folder.as_os_str().as_encoded_bytes());
-                                match files.folder_is_here(&row.drive) {
-                                    Ok(true) => hasher.update(b"1"),
-                                    Ok(false) => hasher.update(b"0"),
-                                    Err(_) => hasher.update(b"E"),
-                                }
-                            }
+        snapshot_state(&hq, binding_gen, None)
+            .map(|snap| snap.stamp)
+            .unwrap_or_else(|| "unbound".to_owned())
+    }
+}
+
+enum DomainDrivesState {
+    Ready(ReadOnlyDrives),
+    MissingState,
+    ReadError,
+}
+
+struct DomainSnapshot {
+    source: Source,
+    drives_state: DomainDrivesState,
+}
+
+struct NeighbourStateSnapshot {
+    server: String,
+    domains: Vec<DomainSnapshot>,
+    stamp: String,
+}
+
+fn stale_neighbour_reply(
+    query: &NeighbourDriveQuery,
+    partial: bool,
+    stamp_after: String,
+) -> NeighbourDriveReply {
+    NeighbourDriveReply {
+        files: vec![None; query.files.len()],
+        notes: vec![None; query.notes.len()],
+        partial,
+        stale: true,
+        stamp_after,
+    }
+}
+
+fn snapshot_state(
+    hq: &Arc<Hq>,
+    binding_gen: u64,
+    cancelled: Option<&AtomicBool>,
+) -> Option<NeighbourStateSnapshot> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
+        hasher.update(tag);
+        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+        hasher.update(bytes);
+    };
+    hasher.update(b"G");
+    hasher.update(binding_gen.to_le_bytes());
+    hasher.update(b"P");
+    hasher.update(
+        u64::try_from(Arc::as_ptr(hq) as usize)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
+    );
+    let server = hq.status().borrow().server.clone().unwrap_or_default();
+    feed(&mut hasher, b"S", server.as_bytes());
+    let mut sources = hq.sources();
+    sources.sort_by(|a, b| {
+        (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+    });
+    let mut domains = Vec::with_capacity(sources.len());
+    for source in sources {
+        if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return None;
+        }
+        let state = source.replica.state();
+        feed(&mut hasher, b"D", source.database.as_bytes());
+        feed(&mut hasher, b"A", source.actor.as_bytes());
+        feed(&mut hasher, b"C", source.client.as_bytes());
+        hasher.update(b"R");
+        hasher.update(state.rows.to_le_bytes());
+        hasher.update(
+            u64::try_from(state.outbox)
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        let drives_state = match hq.files_state(&source.database) {
+            Some((files_server, state_dir)) => {
+                match verified_drives(&Layout::under(&state_dir), &files_server, &source.database) {
+                    Ok(mut ro) => {
+                        ro.drives.sort_by(|a, b| {
+                            (&a.drive, &a.folder, &a.generation).cmp(&(
+                                &b.drive,
+                                &b.folder,
+                                &b.generation,
+                            ))
+                        });
+                        hasher.update(b"I");
+                        hasher.update([u8::from(ro.incomplete)]);
+                        for drive in &ro.drives {
+                            feed(&mut hasher, b"V", drive.drive.as_bytes());
+                            feed(
+                                &mut hasher,
+                                b"F",
+                                drive.folder.as_os_str().as_encoded_bytes(),
+                            );
+                            feed(&mut hasher, b"N", drive.generation.as_bytes());
                         }
-                        Err(_) => hasher.update(b"HE"),
+                        DomainDrivesState::Ready(ro)
+                    }
+                    Err(_) => {
+                        hasher.update(b"E");
+                        DomainDrivesState::ReadError
                     }
                 }
-                Err(_) => hasher.update(b"OE"),
             }
-        }
-        format!("bound:{:x}", hasher.finalize())
+            None => {
+                hasher.update(b"M");
+                DomainDrivesState::MissingState
+            }
+        };
+        domains.push(DomainSnapshot {
+            source,
+            drives_state,
+        });
     }
+    let stamp = format!("bound:{:x}", hasher.finalize());
+    Some(NeighbourStateSnapshot {
+        server,
+        domains,
+        stamp,
+    })
 }
 
 /// One held domain opened read-only for a single [`HqDrives::resolve_neighbours`] pass.
 struct OpenDomain {
     domain: String,
     source: Source,
-    files: Files,
+    manifest: ManifestView,
     labelled: HashSet<String>,
     /// Live non-reserved drives listed in `files_head`.
     drives: Vec<String>,
@@ -799,82 +936,93 @@ fn join_drive_relative(suffix: &Path, relative_path: &str) -> Option<String> {
 }
 
 fn open_domains_for_neighbours(
-    shell: &Arc<dyn Shell>,
-    hq: &Hq,
+    snapshots: Vec<DomainSnapshot>,
+    cancelled: &AtomicBool,
     partial: &mut bool,
-) -> (Vec<OpenDomain>, HashMap<String, usize>) {
-    let sources = hq.sources();
-    let mut held_domain_counts: HashMap<String, usize> = HashMap::with_capacity(sources.len());
-    for source in &sources {
+) -> Option<(Vec<OpenDomain>, HashMap<String, usize>)> {
+    let mut held_domain_counts: HashMap<String, usize> = HashMap::with_capacity(snapshots.len());
+    for snap in &snapshots {
         *held_domain_counts
-            .entry(source.database.clone())
+            .entry(snap.source.database.clone())
             .or_insert(0) += 1;
     }
-    let mut domains = Vec::with_capacity(sources.len());
-    for source in sources {
-        let domain = source.database.clone();
-        let files = match shell.open_files_here(hq, &domain) {
-            Ok(files) => files.without_logs(),
-            Err(error) => {
-                tracing::debug!(%domain, %error, "companion: domain files did not open for neighbours");
+    let mut domains = Vec::with_capacity(snapshots.len());
+    for snap in snapshots {
+        if cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let domain = snap.source.database.clone();
+        let verified = match snap.drives_state {
+            DomainDrivesState::Ready(ro) => {
+                if ro.incomplete {
+                    tracing::debug!(
+                        code = "neighbours_drive_incomplete",
+                        "companion: neighbour read skipped"
+                    );
+                    *partial = true;
+                }
+                ro.drives
+            }
+            DomainDrivesState::MissingState => {
+                tracing::debug!(
+                    code = "neighbours_state_missing",
+                    "companion: neighbour read skipped"
+                );
                 *partial = true;
-                continue;
+                Vec::new()
+            }
+            DomainDrivesState::ReadError => {
+                tracing::debug!(
+                    code = "neighbours_drive_unread",
+                    "companion: neighbour read skipped"
+                );
+                *partial = true;
+                Vec::new()
             }
         };
-        let labelled = match files.labelled_entries() {
+        let manifest = ManifestView::new(snap.source.clone()).without_logs();
+        let labelled = match manifest.labelled_entries() {
             Ok(labelled) => labelled,
-            Err(error) => {
-                tracing::debug!(%domain, %error, "companion: labelled entries unread for neighbours");
+            Err(_) => {
+                tracing::debug!(
+                    code = "neighbours_labelled_unread",
+                    "companion: neighbour read skipped"
+                );
                 *partial = true;
                 continue;
             }
         };
-        let drives: Vec<String> = match files.person_drives() {
+        let drives: Vec<String> = match manifest.person_drives() {
             Ok(drives) => drives
                 .into_iter()
-                .map(|drive| drive.name)
                 .filter(|name| !is_reserved_drive(name))
                 .collect(),
-            Err(error) => {
-                tracing::debug!(%domain, %error, "companion: drives unread for neighbours");
+            Err(_) => {
+                tracing::debug!(
+                    code = "neighbours_drives_unread",
+                    "companion: neighbour read skipped"
+                );
                 *partial = true;
                 continue;
             }
         };
-        let mut held_mounts = Vec::new();
-        match files.held_drives() {
-            Ok(held) => {
-                for row in held {
-                    if is_reserved_drive(&row.drive)
-                        || !drives.iter().any(|drive| drive == &row.drive)
-                    {
-                        continue;
-                    }
-                    match files.folder_is_here(&row.drive) {
-                        Ok(true) => held_mounts.push((row.drive, row.folder)),
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::debug!(%domain, drive = %row.drive, %error, "companion: drive folder check failed");
-                            *partial = true;
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::debug!(%domain, %error, "companion: held drives unread for neighbours");
-                *partial = true;
-            }
-        }
+        let held_mounts = verified
+            .into_iter()
+            .filter(|row| {
+                !is_reserved_drive(&row.drive) && drives.iter().any(|drive| drive == &row.drive)
+            })
+            .map(|row| (row.drive, row.folder))
+            .collect();
         domains.push(OpenDomain {
             domain,
-            source,
-            files,
+            source: snap.source,
+            manifest,
             labelled,
             drives,
             held_mounts,
         });
     }
-    (domains, held_domain_counts)
+    Some((domains, held_domain_counts))
 }
 
 fn active_resource_node(source: &Source, node_id: &str) -> GraphLookup<ActiveResourceNode> {
@@ -888,8 +1036,11 @@ fn active_resource_node(source: &Source, node_id: &str) -> GraphLookup<ActiveRes
     ) {
         Ok(rows) => rows,
         Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
-        Err(error) => {
-            tracing::debug!(domain = %source.database, %error, "companion: kg_nodes query failed");
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_nodes_error",
+                "companion: neighbour read skipped"
+            );
             return GraphLookup::Error;
         }
     };
@@ -921,8 +1072,11 @@ fn unique_resource_for_entry(source: &Source, entry_id: &str) -> GraphLookup<Act
     ) {
         Ok(rows) => rows,
         Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
-        Err(error) => {
-            tracing::debug!(domain = %source.database, %error, "companion: kg_file_refs forward query failed");
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_refs_forward_error",
+                "companion: neighbour read skipped"
+            );
             return GraphLookup::Error;
         }
     };
@@ -940,8 +1094,11 @@ fn unique_resource_for_entry(source: &Source, entry_id: &str) -> GraphLookup<Act
     ) {
         Ok(rows) => rows,
         Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
-        Err(error) => {
-            tracing::debug!(domain = %source.database, %error, "companion: kg_file_refs reverse query failed");
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_refs_reverse_error",
+                "companion: neighbour read skipped"
+            );
             return GraphLookup::Error;
         }
     };
@@ -969,8 +1126,11 @@ fn unique_entry_for_resource_node(
     ) {
         Ok(rows) => rows,
         Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
-        Err(error) => {
-            tracing::debug!(domain = %source.database, %error, "companion: kg_file_refs by-node query failed");
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_refs_node_error",
+                "companion: neighbour read skipped"
+            );
             return GraphLookup::Error;
         }
     };
@@ -987,8 +1147,11 @@ fn unique_entry_for_resource_node(
     ) {
         Ok(rows) => rows,
         Err(error) if absent_graph_table(&error) => return GraphLookup::Absent,
-        Err(error) => {
-            tracing::debug!(domain = %source.database, %error, "companion: kg_file_refs by-entry query failed");
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_kg_refs_entry_error",
+                "companion: neighbour read skipped"
+            );
             return GraphLookup::Error;
         }
     };
@@ -1017,7 +1180,7 @@ fn is_live_visible_file(domain: &OpenDomain, entry: &FileEntry) -> Result<bool, 
         if !visited.insert(parent_id.clone()) {
             return Ok(false);
         }
-        let Some(parent) = domain.files.entry(&parent_id)? else {
+        let Some(parent) = domain.manifest.entry(&parent_id)? else {
             return Ok(false);
         };
         if parent.domain != domain.domain
@@ -1060,13 +1223,16 @@ fn resolve_file_request(
     }
     let (domain, drive_name, suffix) = matched?;
     let drive_rel_path = join_drive_relative(&suffix, &req.relative_path)?;
-    let entry = match domain.files.resolve_path(drive_name, &drive_rel_path) {
+    let entry = match domain.manifest.resolve_path(drive_name, &drive_rel_path) {
         Ok(entry) => entry,
         Err(FilesError::NotFound(_) | FilesError::NotAFolder(_) | FilesError::PathRefused(_)) => {
             return None;
         }
-        Err(error) => {
-            tracing::debug!(domain = %domain.domain, %error, "companion: resolve_path failed");
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_file_resolve_error",
+                "companion: neighbour read skipped"
+            );
             *partial = true;
             return None;
         }
@@ -1074,17 +1240,23 @@ fn resolve_file_request(
     match is_live_visible_file(domain, &entry) {
         Ok(true) => {}
         Ok(false) => return None,
-        Err(error) => {
-            tracing::debug!(domain = %domain.domain, %error, "companion: file visibility check failed");
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_file_visibility_error",
+                "companion: neighbour read skipped"
+            );
             *partial = true;
             return None;
         }
     }
-    let (exact_drive, exact_path) = match domain.files.path_of(&entry) {
+    let (exact_drive, exact_path) = match domain.manifest.path_of(&entry) {
         Ok(exact) => exact,
         Err(FilesError::Row(_)) => return None,
-        Err(error) => {
-            tracing::debug!(domain = %domain.domain, %error, "companion: path_of failed");
+        Err(_) => {
+            tracing::debug!(
+                code = "neighbours_file_path_error",
+                "companion: neighbour read skipped"
+            );
             *partial = true;
             return None;
         }
@@ -1134,11 +1306,14 @@ fn resolve_note_request(
                     return None;
                 }
             };
-            let entry = match domain.files.entry(&entry_id) {
+            let entry = match domain.manifest.entry(&entry_id) {
                 Ok(Some(entry)) => entry,
                 Ok(None) => return None,
-                Err(error) => {
-                    tracing::debug!(domain = %domain.domain, %error, "companion: note entry lookup failed");
+                Err(_) => {
+                    tracing::debug!(
+                        code = "neighbours_note_entry_error",
+                        "companion: neighbour read skipped"
+                    );
                     *partial = true;
                     return None;
                 }
@@ -1149,8 +1324,11 @@ fn resolve_note_request(
             match is_live_visible_file(domain, &entry) {
                 Ok(true) => {}
                 Ok(false) => return None,
-                Err(error) => {
-                    tracing::debug!(domain = %domain.domain, %error, "companion: note visibility check failed");
+                Err(_) => {
+                    tracing::debug!(
+                        code = "neighbours_note_visibility_error",
+                        "companion: neighbour read skipped"
+                    );
                     *partial = true;
                     return None;
                 }
@@ -1170,15 +1348,18 @@ fn resolve_note_request(
                 if is_reserved_drive(drive_name) {
                     continue;
                 }
-                let entry = match domain.files.resolve_path(drive_name, &clean_path) {
+                let entry = match domain.manifest.resolve_path(drive_name, &clean_path) {
                     Ok(entry) => entry,
                     Err(
                         FilesError::NotFound(_)
                         | FilesError::NotAFolder(_)
                         | FilesError::PathRefused(_),
                     ) => continue,
-                    Err(error) => {
-                        tracing::debug!(domain = %domain.domain, %error, "companion: note resolve_path failed");
+                    Err(_) => {
+                        tracing::debug!(
+                            code = "neighbours_note_resolve_error",
+                            "companion: neighbour read skipped"
+                        );
                         *partial = true;
                         return None;
                     }
@@ -1186,11 +1367,14 @@ fn resolve_note_request(
                 if entry.lifecycle != EntryLifecycle::Live {
                     continue;
                 }
-                let (exact_drive, exact_path) = match domain.files.path_of(&entry) {
+                let (exact_drive, exact_path) = match domain.manifest.path_of(&entry) {
                     Ok(exact) => exact,
                     Err(FilesError::Row(_)) => continue,
-                    Err(error) => {
-                        tracing::debug!(domain = %domain.domain, %error, "companion: note path_of failed");
+                    Err(_) => {
+                        tracing::debug!(
+                            code = "neighbours_note_path_error",
+                            "companion: neighbour read skipped"
+                        );
                         *partial = true;
                         return None;
                     }
@@ -1210,8 +1394,11 @@ fn resolve_note_request(
             match is_live_visible_file(domain, &entry) {
                 Ok(true) => {}
                 Ok(false) => return None,
-                Err(error) => {
-                    tracing::debug!(domain = %domain.domain, %error, "companion: note visibility check failed");
+                Err(_) => {
+                    tracing::debug!(
+                        code = "neighbours_note_visibility_error",
+                        "companion: neighbour read skipped"
+                    );
                     *partial = true;
                     return None;
                 }

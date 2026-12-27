@@ -166,31 +166,163 @@ pub(crate) fn is_for_logs(drive: &str) -> bool {
     fold(drive) == fold(RESERVED_DRIVE)
 }
 
+/// Read the domain's drives from `files_head.drives`, sorted by name.
+pub(crate) fn query_drives(
+    source: &keeper_ports::Source,
+    domain: &str,
+) -> Result<Vec<Drive>, FilesError> {
+    let rows = source.replica.query(
+        "SELECT drives FROM files_head WHERE id = ?",
+        &[json!(domain)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(Vec::new());
+    };
+    let mut drives = match json_column(row.get("drives"))? {
+        Value::Null => Vec::new(),
+        value => {
+            Vec::<Drive>::deserialize(value).map_err(|error| FilesError::Row(error.to_string()))?
+        }
+    };
+    drives.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(drives)
+}
+
+/// Read a single `files_entries` row by `id`, whatever its lifecycle.
+pub(crate) fn query_entry(
+    source: &keeper_ports::Source,
+    id: &str,
+) -> Result<Option<Entry>, FilesError> {
+    let rows = source
+        .replica
+        .query("SELECT * FROM files_entries WHERE id = ?", &[json!(id)])?;
+    rows.first().map(entry_of).transpose()
+}
+
+/// Read the live child of `parent_id` whose stored fold is `fold`.
+pub(crate) fn query_child_by_fold(
+    source: &keeper_ports::Source,
+    parent_id: &str,
+    fold: &str,
+) -> Result<Option<Entry>, FilesError> {
+    let rows = source.replica.query(
+        "SELECT * FROM files_entries WHERE parent_id = ? AND id <> parent_id \
+         AND lifecycle = 'live' AND name_fold = ? ORDER BY id",
+        &[json!(parent_id), json!(fold)],
+    )?;
+    rows.first().map(entry_of).transpose()
+}
+
+/// Resolve a typed drive-relative path directly against `source`'s replica.
+pub(crate) fn resolve_path_in(
+    source: &keeper_ports::Source,
+    domain: &str,
+    logs_hidden: bool,
+    drive: &str,
+    path: &str,
+) -> Result<Entry, FilesError> {
+    let segments = keeper_paths::plain_segments(path)
+        .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
+    let names = segments
+        .iter()
+        .map(|segment| {
+            segment
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| FilesError::PathRefused(path.to_owned()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut drives = query_drives(source, domain)?;
+    if logs_hidden {
+        drives.retain(|candidate| !is_for_logs(&candidate.name));
+    }
+    let fold = keeper_paths::names::name_fold(drive);
+    let drive = drives
+        .iter()
+        .find(|candidate| candidate.name == drive)
+        .or_else(|| {
+            drives
+                .iter()
+                .find(|candidate| keeper_paths::names::name_fold(&candidate.name) == fold)
+        })
+        .ok_or_else(|| FilesError::NotFound(format!("drive {drive}")))?;
+    let mut current = query_entry(source, &drive.root_id)?
+        .filter(|root| root.lifecycle == Lifecycle::Live)
+        .ok_or_else(|| FilesError::NotFound(format!("drive {}", drive.name)))?;
+    for name in names {
+        if current.kind != Kind::Dir {
+            return Err(FilesError::NotFound(path.to_owned()));
+        }
+        current = query_child_by_fold(source, &current.id, &keeper_paths::names::name_fold(&name))?
+            .ok_or_else(|| FilesError::NotFound(path.to_owned()))?;
+    }
+    Ok(current)
+}
+
+/// Derive the drive name and drive-relative path of `entry` directly from
+/// `source`'s replica.
+pub(crate) fn path_through_in(
+    source: &keeper_ports::Source,
+    entry: &Entry,
+    known: &mut Folders,
+) -> Result<(String, String), FilesError> {
+    let too_deep = || {
+        let id = &entry.id;
+        FilesError::Row(format!("entry {id} is deeper than {MAX_DEPTH}"))
+    };
+    let mut below: Vec<Entry> = Vec::new();
+    let mut current = entry.clone();
+    let mut place = loop {
+        if let Some(place) = known.0.get(&current.id) {
+            break place.clone();
+        }
+        if current.is_root() {
+            let place = FolderPlace {
+                drive: current.name,
+                path: PathBuf::new(),
+                depth: 0,
+            };
+            known.0.insert(current.id, place.clone());
+            break place;
+        }
+        if below.len() == MAX_DEPTH {
+            return Err(too_deep());
+        }
+        let parent_id = current.parent_id.clone();
+        below.push(current);
+        current = query_entry(source, &parent_id)?
+            .ok_or_else(|| FilesError::Row(format!("entry {} has no root", entry.id)))?;
+    };
+    for step in below.into_iter().rev() {
+        place.path = keeper_paths::lexical_join(&place.path, &step.name)
+            .map_err(|refusal| FilesError::Row(format!("{refusal:?}")))?;
+        place.depth += 1;
+        if place.depth > MAX_DEPTH {
+            return Err(too_deep());
+        }
+        if step.kind == Kind::Dir {
+            known.0.insert(step.id, place.clone());
+        }
+    }
+    let path = place
+        .path
+        .to_str()
+        .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))?
+        .to_owned();
+    Ok((place.drive, path))
+}
+
 impl Files {
     /// The domain's drives, from `files_head.drives`, sorted by name.
     pub fn drives(&self) -> Result<Vec<DriveVm>, FilesError> {
-        let rows = self.source.replica.query(
-            "SELECT drives FROM files_head WHERE id = ?",
-            &[json!(self.at.domain)],
-        )?;
-        let Some(row) = rows.first() else {
-            return Ok(Vec::new());
-        };
-        let drives = match json_column(row.get("drives"))? {
-            Value::Null => Vec::new(),
-            value => Vec::<Drive>::deserialize(value)
-                .map_err(|error| FilesError::Row(error.to_string()))?,
-        };
-        let mut drives: Vec<DriveVm> = drives
+        Ok(query_drives(&self.source, &self.at.domain)?
             .into_iter()
             .map(|drive| DriveVm {
                 at: self.at.clone(),
                 name: drive.name,
                 root_id: drive.root_id,
             })
-            .collect();
-        drives.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(drives)
+            .collect())
     }
 
     /// The drives a person has files in: [`Files::drives`] without the one their
@@ -217,11 +349,7 @@ impl Files {
 
     /// The entry `id`, whatever its lifecycle.
     pub fn entry(&self, id: &str) -> Result<Option<Entry>, FilesError> {
-        let rows = self
-            .source
-            .replica
-            .query("SELECT * FROM files_entries WHERE id = ?", &[json!(id)])?;
-        rows.first().map(entry_of).transpose()
+        query_entry(&self.source, id)
     }
 
     /// Batch-read entries by id in chunks of 500, whatever their lifecycle.
@@ -352,12 +480,7 @@ impl Files {
         parent_id: &str,
         fold: &str,
     ) -> Result<Option<Entry>, FilesError> {
-        let rows = self.source.replica.query(
-            "SELECT * FROM files_entries WHERE parent_id = ? AND id <> parent_id \
-             AND lifecycle = 'live' AND name_fold = ? ORDER BY id",
-            &[json!(parent_id), json!(fold)],
-        )?;
-        rows.first().map(entry_of).transpose()
+        query_child_by_fold(&self.source, parent_id, fold)
     }
 
     /// Every child of `parent_id` whose stored fold is `fold`, whatever its
@@ -399,31 +522,7 @@ impl Files {
     /// matched under the fold, so `notes/Plan.MD` finds `Notes/plan.md`. A
     /// path `keeper-paths` refuses is refused before anything is read.
     pub fn resolve_path(&self, drive: &str, path: &str) -> Result<Entry, FilesError> {
-        let segments = keeper_paths::plain_segments(path)
-            .map_err(|refusal| FilesError::PathRefused(format!("{refusal:?}")))?;
-        let names = segments
-            .iter()
-            .map(|segment| {
-                segment
-                    .to_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| FilesError::PathRefused(path.to_owned()))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let drive = self.drive(drive)?;
-        let mut current = self
-            .entry(&drive.root_id)?
-            .filter(|root| root.lifecycle == Lifecycle::Live)
-            .ok_or_else(|| FilesError::NotFound(format!("drive {}", drive.name)))?;
-        for name in names {
-            if current.kind != Kind::Dir {
-                return Err(FilesError::NotFound(path.to_owned()));
-            }
-            current = self
-                .child_by_fold(&current.id, &keeper_paths::names::name_fold(&name))?
-                .ok_or_else(|| FilesError::NotFound(path.to_owned()))?;
-        }
-        Ok(current)
+        resolve_path_in(&self.source, &self.at.domain, self.logs_hidden, drive, path)
     }
 
     /// Whether whoever opened this may know of `entry` ([`Files::without_logs`]).
@@ -458,51 +557,7 @@ impl Files {
         entry: &Entry,
         known: &mut Folders,
     ) -> Result<(String, String), FilesError> {
-        let too_deep = || {
-            let id = &entry.id;
-            FilesError::Row(format!("entry {id} is deeper than {MAX_DEPTH}"))
-        };
-        let mut below: Vec<Entry> = Vec::new();
-        let mut current = entry.clone();
-        let mut place = loop {
-            if let Some(place) = known.0.get(&current.id) {
-                break place.clone();
-            }
-            if current.is_root() {
-                let place = FolderPlace {
-                    drive: current.name,
-                    path: PathBuf::new(),
-                    depth: 0,
-                };
-                known.0.insert(current.id, place.clone());
-                break place;
-            }
-            if below.len() == MAX_DEPTH {
-                return Err(too_deep());
-            }
-            let parent_id = current.parent_id.clone();
-            below.push(current);
-            current = self
-                .entry(&parent_id)?
-                .ok_or_else(|| FilesError::Row(format!("entry {} has no root", entry.id)))?;
-        };
-        for step in below.into_iter().rev() {
-            place.path = keeper_paths::lexical_join(&place.path, &step.name)
-                .map_err(|refusal| FilesError::Row(format!("{refusal:?}")))?;
-            place.depth += 1;
-            if place.depth > MAX_DEPTH {
-                return Err(too_deep());
-            }
-            if step.kind == Kind::Dir {
-                known.0.insert(step.id, place.clone());
-            }
-        }
-        let path = place
-            .path
-            .to_str()
-            .ok_or_else(|| FilesError::Row(format!("entry {}", entry.id)))?
-            .to_owned();
-        Ok((place.drive, path))
+        path_through_in(&self.source, entry, known)
     }
 
     /// `entry` as a listing shows it.

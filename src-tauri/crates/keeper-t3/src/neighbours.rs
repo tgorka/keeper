@@ -1,23 +1,28 @@
 //! One-shot neighbour snapshot read (`CompanionServer::neighbour_facts`,
-//! Story 3.3): discovers the local T3 server, verifies `environment_id` before
-//! subscribing, sends one `orchestration.subscribeThread` request, reads ONLY
-//! the matching opening `kind == "snapshot"` chunk, immediately drops the
-//! socket, verifies `projection.thread.{id,projectId}`, and extracts bounded,
-//! typed evidence ([`NeighbourFacts`]).
+//! Story 3.3): discovers the local T3 server, verifies `environment_id` and
+//! `still_eligible()` immediately before subscribing, sends one
+//! `orchestration.subscribeThread` request, reads ONLY the matching opening
+//! `kind == "snapshot"` chunk, immediately drops the socket, verifies
+//! `projection.thread.{id,projectId}`, and extracts bounded, typed evidence
+//! ([`NeighbourFacts`]) within a single shared deadline.
 //!
 //! No replay, no waiting for `synchronized`, no history paging, no HTTP
 //! transcript read, no git or forge calls, and no raw frames/prose forwarded.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
 
 use keeper_ports::companion::{
     CompanionError, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken, NeighbourPull,
+    WorktreeBase,
 };
 use serde_json::Value;
 
 use crate::socket::{chunks, exits};
 use crate::thread_watch::{subscribe_thread_exit, subscribe_thread_request};
-use crate::{bounded, decode, discover, limits, T3Server};
+use crate::{decode, discover, limits, T3Server};
 
 /// Boolean flags on a snapshot projection (or nested `history`/`pageInfo`
 /// object) that indicate omitted or truncated history.
@@ -41,14 +46,17 @@ const DISALLOWED_MESSAGE_PROVENANCE: [&str; 5] = [
 ];
 
 /// Open one WebSocket to the local T3 server, check that its discovered
-/// environment matches `expected_environment_id` BEFORE subscribing, read the
-/// opening snapshot for `thread_id`, immediately close the socket, and decode
-/// bounded [`NeighbourFacts`].
+/// environment matches `expected_environment_id` and `still_eligible()` holds
+/// IMMEDIATELY BEFORE subscribing, read the opening snapshot for `thread_id`,
+/// immediately close the socket, and decode bounded [`NeighbourFacts`] directly
+/// from the received frame within a single shared `deadline`.
 pub(crate) async fn read(
     server: &T3Server,
     expected_environment_id: &str,
     thread_id: &str,
     expected_project_id: &str,
+    deadline: Duration,
+    still_eligible: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<NeighbourFacts, CompanionError> {
     if !discover::thread_id(thread_id) {
         return Err(CompanionError::ThreadNotFound);
@@ -60,20 +68,34 @@ pub(crate) async fn read(
         return Err(CompanionError::Protocol);
     }
 
-    let limit = server
-        .inner()
-        .timing
-        .request
+    let limit = deadline
+        .min(server.inner().timing.request)
         .min(limits::NEIGHBOUR_DEADLINE);
-    bounded(limit, async {
+    if limit.is_zero() {
+        return Err(CompanionError::Unreachable);
+    }
+    if !still_eligible() {
+        return Err(CompanionError::ThreadNotFound);
+    }
+
+    let deadline_at = tokio::time::Instant::now() + limit;
+    tokio::time::timeout_at(deadline_at, async {
         let (discovered_env, mut socket) = server.open_with_env().await?;
         if discovered_env != expected_environment_id {
             drop(socket);
             return Err(CompanionError::Protocol);
         }
+        if tokio::time::Instant::now() >= deadline_at {
+            drop(socket);
+            return Err(CompanionError::Unreachable);
+        }
+        if !still_eligible() {
+            drop(socket);
+            return Err(CompanionError::ThreadNotFound);
+        }
 
         let id = subscribe_thread_request(&mut socket, thread_id, None, false)?;
-        let snapshot = loop {
+        loop {
             let frame = socket.next().await.ok_or(CompanionError::Unreachable)?;
             if exits(&frame, &id) {
                 drop(socket);
@@ -82,14 +104,13 @@ pub(crate) async fn read(
             if !chunks(&frame, &id) {
                 continue;
             }
-            let mut found_snapshot = None;
             let mut saw_synchronized = false;
             if let Some(items) = frame.get("values").and_then(Value::as_array) {
                 for item in items {
                     match decode::text(item, "kind") {
                         Some("snapshot") => {
-                            found_snapshot = Some(item.clone());
-                            break;
+                            drop(socket);
+                            return decode_snapshot(thread_id, expected_project_id, item);
                         }
                         Some("synchronized") => {
                             saw_synchronized = true;
@@ -98,18 +119,14 @@ pub(crate) async fn read(
                     }
                 }
             }
-            if let Some(snapshot) = found_snapshot {
-                break snapshot;
-            }
             if saw_synchronized {
                 drop(socket);
                 return Err(CompanionError::Protocol);
             }
-        };
-        drop(socket);
-        decode_snapshot(thread_id, expected_project_id, &snapshot)
+        }
     })
     .await
+    .unwrap_or(Err(CompanionError::Unreachable))
 }
 
 /// Decode one opening `kind == "snapshot"` chunk item from
@@ -152,19 +169,23 @@ pub(crate) fn decode_projection(
     }
 
     let mut partial = has_projection_truncation_flag(projection);
-    let worktree_path = extract_worktree_path(thread_obj, &mut partial);
+    let worktree = extract_worktree(thread_obj, &mut partial);
     let pulls = extract_pulls(thread_obj, expected_project_id, &mut partial);
     let recent_visible = select_recent_visible_items(projection, &mut partial);
-    let checkpoint_files = extract_checkpoint_files(
-        projection,
-        expected_thread_id,
-        &recent_visible,
-        &mut partial,
-    );
+    let checkpoint_files = if worktree == WorktreeBase::Invalid {
+        Vec::new()
+    } else {
+        extract_checkpoint_files(
+            projection,
+            expected_thread_id,
+            &recent_visible,
+            &mut partial,
+        )
+    };
     let note_tokens = extract_note_tokens(expected_thread_id, &recent_visible, &mut partial);
 
     Ok(NeighbourFacts {
-        worktree_path,
+        worktree,
         checkpoint_files,
         pulls,
         note_tokens,
@@ -176,35 +197,41 @@ fn nonempty_str<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     decode::text(value, field).filter(|s| !s.is_empty())
 }
 
+fn flag_indicates_partial(obj: &Value) -> bool {
+    PROJECTION_TRUNCATION_FLAGS.iter().any(|flag| {
+        !matches!(
+            obj.get(*flag),
+            None | Some(Value::Null | Value::Bool(false))
+        )
+    })
+}
+
 fn has_projection_truncation_flag(projection: &Value) -> bool {
-    if PROJECTION_TRUNCATION_FLAGS
-        .iter()
-        .any(|flag| projection.get(*flag).and_then(Value::as_bool) == Some(true))
-    {
+    if flag_indicates_partial(projection) {
         return true;
     }
     for container in ["history", "pageInfo"] {
-        let truncated = projection
-            .get(container)
-            .filter(|value| value.is_object())
-            .is_some_and(|obj| {
-                PROJECTION_TRUNCATION_FLAGS
-                    .iter()
-                    .any(|flag| obj.get(*flag).and_then(Value::as_bool) == Some(true))
-            });
-        if truncated {
-            return true;
+        match projection.get(container) {
+            None | Some(Value::Null) => {}
+            Some(obj) if obj.is_object() => {
+                if flag_indicates_partial(obj) {
+                    return true;
+                }
+            }
+            Some(_) => return true,
         }
     }
     false
 }
 
-fn path_within_bounds(path: &str) -> bool {
-    if path.len() > limits::NEIGHBOUR_VALUE_BYTES {
-        return false;
-    }
+fn segment_count(path: &str) -> usize {
     let body = path.strip_prefix('/').unwrap_or(path);
-    body.split('/').count() <= limits::NEIGHBOUR_PATH_SEGMENTS
+    body.split('/').count()
+}
+
+fn path_within_bounds(path: &str) -> bool {
+    path.len() <= limits::NEIGHBOUR_VALUE_BYTES
+        && segment_count(path) <= limits::NEIGHBOUR_PATH_SEGMENTS
 }
 
 fn value_within_bounds(value: &str) -> bool {
@@ -212,16 +239,22 @@ fn value_within_bounds(value: &str) -> bool {
         && value.split('/').count() <= limits::NEIGHBOUR_PATH_SEGMENTS
 }
 
-fn extract_worktree_path(thread_obj: &Value, partial: &mut bool) -> Option<String> {
-    let raw = decode::text(thread_obj, "worktreePath")?;
-    if raw.trim().is_empty() {
-        return None;
+fn extract_worktree(thread_obj: &Value, partial: &mut bool) -> WorktreeBase {
+    match thread_obj.get("worktreePath") {
+        None | Some(Value::Null) => WorktreeBase::Absent,
+        Some(Value::String(s))
+            if !s.is_empty()
+                && s.trim() == s
+                && !s.chars().any(char::is_control)
+                && path_within_bounds(s) =>
+        {
+            WorktreeBase::Explicit(s.clone())
+        }
+        Some(_) => {
+            *partial = true;
+            WorktreeBase::Invalid
+        }
     }
-    if !path_within_bounds(raw) {
-        *partial = true;
-        return None;
-    }
-    Some(raw.to_owned())
 }
 
 fn select_recent_visible_items<'a>(projection: &'a Value, partial: &mut bool) -> Vec<&'a Value> {
@@ -242,19 +275,42 @@ fn select_recent_visible_items<'a>(projection: &'a Value, partial: &mut bool) ->
             return Vec::new();
         }
     };
-    let mut sorted: Vec<&'a Value> = items.iter().collect();
-    sorted.sort_by_key(|entry| {
-        entry
-            .get("position")
-            .and_then(Value::as_u64)
-            .unwrap_or(u64::MAX)
-    });
-    if sorted.len() > limits::NEIGHBOUR_VISIBLE_ITEMS {
+    let slice = if items.len() > limits::NEIGHBOUR_VISIBLE_ITEMS {
         *partial = true;
-        let drop_count = sorted.len() - limits::NEIGHBOUR_VISIBLE_ITEMS;
-        sorted.drain(..drop_count);
+        &items[items.len() - limits::NEIGHBOUR_VISIBLE_ITEMS..]
+    } else {
+        items.as_slice()
+    };
+
+    let mut positioned: Vec<(u64, &'a Value)> = Vec::with_capacity(slice.len());
+    for entry in slice {
+        if !entry.is_object() {
+            *partial = true;
+            continue;
+        }
+        match entry.get("position").and_then(Value::as_u64) {
+            Some(pos) => positioned.push((pos, entry)),
+            None => {
+                // Missing or non-integer position must never sort as newest (`u64::MAX`).
+                *partial = true;
+            }
+        }
     }
-    sorted
+    positioned.sort_by_key(|(pos, _)| *pos);
+
+    if let Some(&(first_pos, _)) = positioned.first() {
+        if first_pos > 0 {
+            *partial = true;
+        }
+        for window in positioned.windows(2) {
+            if window[1].0 > window[0].0.saturating_add(1) {
+                *partial = true;
+                break;
+            }
+        }
+    }
+
+    positioned.into_iter().map(|(_, entry)| entry).collect()
 }
 
 fn index_recent_by_id<'a>(
@@ -278,19 +334,60 @@ fn index_recent_by_id<'a>(
         entries.as_slice()
     };
     let mut by_id = HashMap::with_capacity(slice.len());
+    let mut ambiguous = HashSet::new();
     for entry in slice {
-        if let Some(id) = nonempty_str(entry, "id") {
+        if !entry.is_object() {
+            *partial = true;
+            continue;
+        }
+        let Some(id) = nonempty_str(entry, "id") else {
+            *partial = true;
+            continue;
+        };
+        if ambiguous.contains(id) {
+            continue;
+        }
+        if by_id.remove(id).is_some() {
+            ambiguous.insert(id);
+            *partial = true;
+        } else {
             by_id.insert(id, entry);
         }
     }
     by_id
 }
 
-fn files_total(value: &Value) -> Option<u64> {
+fn parse_omitted_flag(value: &Value, field: &str, partial: &mut bool) -> bool {
+    match value.get(field) {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => {
+            *partial = true;
+            true
+        }
+        Some(_) => {
+            *partial = true;
+            false
+        }
+    }
+}
+
+fn parse_files_total(value: &Value, partial: &mut bool) -> Option<u64> {
     let field = value.get("filesTotal")?;
-    field
-        .as_u64()
-        .or_else(|| field.get("count").and_then(Value::as_u64))
+    if field.is_null() {
+        return None;
+    }
+    if let Some(count) = field.as_u64() {
+        return Some(count);
+    }
+    if let Some(count) = field
+        .as_object()
+        .and_then(|obj| obj.get("count"))
+        .and_then(Value::as_u64)
+    {
+        return Some(count);
+    }
+    *partial = true;
+    None
 }
 
 fn extract_checkpoint_files(
@@ -314,9 +411,10 @@ fn extract_checkpoint_files(
 
     let mut out = Vec::new();
     let mut seen_checkpoints = HashSet::new();
+    let mut examined_files: usize = 0;
 
     for entry in recent_visible.iter().rev() {
-        if out.len() >= limits::NEIGHBOUR_CHECKPOINT_FILES && *partial {
+        if examined_files >= limits::NEIGHBOUR_CHECKPOINT_FILES && *partial {
             break;
         }
         if decode::text(entry, "visibility") != Some("local")
@@ -336,26 +434,37 @@ fn extract_checkpoint_files(
         if item.get("conversationOnly").and_then(Value::as_bool) == Some(true) {
             continue;
         }
+        let _ = parse_omitted_flag(item, "filesOmitted", partial);
+        let item_files_total = parse_files_total(item, partial);
+
         let (Some(checkpoint_id), Some(scope_id), Some(run_id)) = (
             nonempty_str(item, "checkpointId"),
             nonempty_str(item, "scopeId"),
             nonempty_str(item, "runId"),
         ) else {
+            *partial = true;
             continue;
         };
         if !seen_checkpoints.insert(checkpoint_id) {
             continue;
         }
         let Some(checkpoint) = checkpoints.get(checkpoint_id).copied() else {
+            if item_files_total.is_some_and(|total| total > 0) {
+                *partial = true;
+            }
             continue;
         };
         if decode::text(checkpoint, "id") != Some(checkpoint_id)
             || decode::text(checkpoint, "threadId") != Some(thread_id)
             || decode::text(checkpoint, "scopeId") != Some(scope_id)
             || decode::text(checkpoint, "runId") != Some(run_id)
-            || decode::text(checkpoint, "status") != Some("ready")
             || checkpoint.get("conversationOnly").and_then(Value::as_bool) == Some(true)
         {
+            continue;
+        }
+        let _ = parse_omitted_flag(checkpoint, "filesOmitted", partial);
+        let checkpoint_files_total = parse_files_total(checkpoint, partial);
+        if decode::text(checkpoint, "status") != Some("ready") {
             continue;
         }
         let Some(scope) = scopes.get(scope_id).copied() else {
@@ -384,10 +493,8 @@ fn extract_checkpoint_files(
             }
         };
         let files_len = u64::try_from(files_slice.len()).unwrap_or(u64::MAX);
-        if item.get("filesOmitted").and_then(Value::as_bool) == Some(true)
-            || checkpoint.get("filesOmitted").and_then(Value::as_bool) == Some(true)
-            || files_total(checkpoint).is_some_and(|total| total > files_len)
-            || files_total(item).is_some_and(|total| total > files_len)
+        if checkpoint_files_total.is_some_and(|total| total > files_len)
+            || item_files_total.is_some_and(|total| total > files_len)
         {
             *partial = true;
         }
@@ -396,16 +503,18 @@ fn extract_checkpoint_files(
             decode::time(checkpoint, "capturedAt").unwrap_or_else(|| decode::item_time(item));
 
         for file in files_slice {
+            if examined_files >= limits::NEIGHBOUR_CHECKPOINT_FILES {
+                *partial = true;
+                break;
+            }
+            examined_files += 1;
             let Some(raw_path) = nonempty_str(file, "path") else {
+                *partial = true;
                 continue;
             };
             if !path_within_bounds(raw_path) {
                 *partial = true;
                 continue;
-            }
-            if out.len() >= limits::NEIGHBOUR_CHECKPOINT_FILES {
-                *partial = true;
-                break;
             }
             out.push(NeighbourCheckpointFile {
                 scope_cwd: scope_cwd.to_owned(),
@@ -418,10 +527,11 @@ fn extract_checkpoint_files(
     out
 }
 
-struct IndexedPull {
-    at_ms: u64,
-    idx: usize,
-    pull: NeighbourPull,
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
+    a.as_bytes()
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase))
 }
 
 fn parse_pull_entry(
@@ -432,7 +542,7 @@ fn parse_pull_entry(
     if !entry.is_object() {
         return None;
     }
-    if expected_project_id.is_none() && decode::text(entry, "source") == Some("stack-dismissed") {
+    if decode::text(entry, "source") == Some("stack-dismissed") {
         return None;
     }
     if expected_project_id
@@ -443,14 +553,14 @@ fn parse_pull_entry(
     let host = match entry.get("host") {
         None | Some(Value::Null) => None,
         Some(Value::String(raw)) => {
-            if raw.is_empty() {
-                None
-            } else if !value_within_bounds(raw) {
+            if raw.is_empty() || raw.trim() != raw || raw.chars().any(char::is_control) {
+                return None;
+            }
+            if !value_within_bounds(raw) {
                 *partial = true;
                 return None;
-            } else {
-                Some(raw.clone())
             }
+            Some(raw.clone())
         }
         Some(_) => return None,
     };
@@ -489,49 +599,41 @@ fn extract_pulls(
 ) -> Vec<NeighbourPull> {
     match thread_obj.get("pullRequests") {
         Some(Value::Array(entries)) => {
-            let mut top: Vec<IndexedPull> =
-                Vec::with_capacity(entries.len().min(limits::NEIGHBOUR_PULLS));
-            for (idx, entry) in entries.iter().enumerate() {
-                let Some(pull) = parse_pull_entry(entry, None, partial) else {
-                    continue;
-                };
-                let key = (pull.at_ms, idx);
-                if top.len() < limits::NEIGHBOUR_PULLS {
-                    top.push(IndexedPull {
-                        at_ms: key.0,
-                        idx: key.1,
-                        pull,
-                    });
-                } else {
-                    *partial = true;
-                    let oldest = top
-                        .iter()
-                        .enumerate()
-                        .map(|(pos, item)| (pos, (item.at_ms, item.idx)))
-                        .min_by_key(|&(_, item_key)| item_key);
-                    if let Some((min_pos, _)) = oldest.filter(|&(_, min_key)| key > min_key) {
-                        top[min_pos] = IndexedPull {
-                            at_ms: key.0,
-                            idx: key.1,
-                            pull,
-                        };
-                    }
+            let slice = if entries.len() > limits::NEIGHBOUR_PULLS {
+                *partial = true;
+                &entries[entries.len() - limits::NEIGHBOUR_PULLS..]
+            } else {
+                entries.as_slice()
+            };
+            let mut out: Vec<NeighbourPull> = Vec::with_capacity(slice.len());
+            for entry in slice {
+                if let Some(pull) = parse_pull_entry(entry, None, partial) {
+                    out.push(pull);
                 }
             }
-            top.sort_by(|a, b| b.at_ms.cmp(&a.at_ms).then_with(|| b.idx.cmp(&a.idx)));
-            top.into_iter().map(|entry| entry.pull).collect()
+            out.sort_by(|a, b| {
+                b.at_ms
+                    .cmp(&a.at_ms)
+                    .then_with(|| cmp_ascii_case_insensitive(&a.repository, &b.repository))
+                    .then_with(|| a.number.cmp(&b.number))
+                    .then_with(|| a.repository.cmp(&b.repository))
+                    .then_with(|| a.host.cmp(&b.host))
+                    .then_with(|| a.url.cmp(&b.url))
+            });
+            out
         }
-        None | Some(Value::Null) => {
-            let Some(linked) = thread_obj
-                .get("linkedPullRequest")
-                .filter(|value| value.is_object())
-            else {
-                return Vec::new();
-            };
-            parse_pull_entry(linked, Some(expected_project_id), partial)
-                .into_iter()
-                .collect()
-        }
+        None | Some(Value::Null) => match thread_obj.get("linkedPullRequest") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(linked) if linked.is_object() => {
+                parse_pull_entry(linked, Some(expected_project_id), partial)
+                    .into_iter()
+                    .collect()
+            }
+            Some(_) => {
+                *partial = true;
+                Vec::new()
+            }
+        },
         Some(_) => {
             *partial = true;
             Vec::new()
@@ -617,11 +719,11 @@ fn extract_note_tokens(
         {
             continue;
         }
-        if item.get("textOmitted").and_then(Value::as_bool) == Some(true) {
-            *partial = true;
+        if parse_omitted_flag(item, "textOmitted", partial) {
             continue;
         }
         let Some(msg_text) = decode::text(item, "text") else {
+            *partial = true;
             continue;
         };
         if msg_text.len() > limits::NEIGHBOUR_USER_MESSAGE_BYTES {

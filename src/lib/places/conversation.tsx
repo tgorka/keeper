@@ -12,7 +12,7 @@
  */
 import { useEffect, useMemo, useState } from "react";
 import type { PlaceLink, PlaceVm } from "@/components/graph-journey/places/contract";
-import { titleOf } from "@/lib/companion-rows";
+import { asOf, titleOf } from "@/lib/companion-rows";
 import { logFailure } from "@/lib/failure";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import { nodeLink, parseKeeperLink } from "@/lib/links/keeper-link";
@@ -33,9 +33,11 @@ import {
 import {
   type CompanionNeighboursVm,
   canonicalGitHubPullUrl,
+  isNeighboursEligible,
   pullLinkId,
   requestPullConfirm,
   useConversationNeighbours,
+  useNeighboursEnvVersion,
 } from "./conversation-neighbours";
 import { publishPlace } from "./published";
 import { CONVERSATION_PLACE_ID } from "./requested-place";
@@ -47,6 +49,9 @@ const drawFace = () =>
 
 /** Quiet note shown on the conversation stone when a neighbour read was cut short or failed. */
 export const PARTIAL_NEIGHBOURS_NOTE = "Some links could not be checked.";
+
+/** Fallback quiet note shown when a linked machine's row is stale (`machine.oldMs !== null`). */
+export const REMOTE_STALE_NOTE = "Last heard from this machine earlier; links may be out of date.";
 
 type NodeBucketKind = "saved" | "person" | "changed" | "note" | "session";
 
@@ -72,16 +77,52 @@ interface ResolvedNode {
   also: NodeBucketKind[];
 }
 
+interface UnresolvedEntry {
+  key: string;
+  baseId: string;
+  server: string | undefined;
+  link: PlaceLink;
+}
+
 const normServer = (value: string | null | undefined): string | undefined => {
   if (value === null || value === undefined) return undefined;
   const trimmed = value.trim();
   return trimmed === "" ? undefined : trimmed;
 };
 
+const safeTitle = (raw: string): string => plain(raw).trim() || "Untitled";
+
 function parseNodeTarget(link: string): { domain: string; nodeId: string } | null {
   const parsed = parseKeeperLink(link);
   if (parsed === null || parsed.kind !== "node" || !parsed.domain || !parsed.node) return null;
   return { domain: parsed.domain, nodeId: parsed.node };
+}
+
+/**
+ * Derive an order-independent, collision-safe link ID from `(baseId, server)`. When only one
+ * distinct target uses `baseId`, it keeps the bare `baseId`; when multiple targets share `baseId`
+ * across servers, every colliding target carries its `@server` suffix so encounter order never
+ * swaps IDs.
+ */
+function deterministicId(
+  baseId: string,
+  server: string | undefined,
+  counts: ReadonlyMap<string, number>,
+): string {
+  if ((counts.get(baseId) ?? 0) <= 1) return baseId;
+  return `${baseId}@${server ?? "other"}`;
+}
+
+function remoteFreshnessNote(
+  machine: Pick<ThreadRowVm["machine"], "here" | "oldMs">,
+  nowMs: number,
+): string | null {
+  if (machine.here || machine.oldMs === null) return null;
+  const formatted = asOf({ machine: { ...machine, environmentId: "", label: "" } }, nowMs)?.trim();
+  if (formatted !== undefined && formatted.length > "as of".length) {
+    return `Last heard from this machine (${formatted}); links may be out of date.`;
+  }
+  return REMOTE_STALE_NOTE;
 }
 
 /**
@@ -133,46 +174,83 @@ export function neighboursOf(
   const validEnrichedPulls =
     enriched?.pulls.filter((p) => canonicalGitHubPullUrl(p.repository, p.number) !== null) ?? [];
 
-  // Preserve the exact pre-enrichment order when no enriched facts are present.
+  // Preserve the exact pre-enrichment order when no enriched facts are present, while keeping
+  // multi-server identities distinct and order-independent (M1).
   if (enriched == null || (validEnrichedNodes.length === 0 && validEnrichedPulls.length === 0)) {
-    const links: PlaceLink[] = [];
+    const entries: UnresolvedEntry[] = [];
+    const seenKeys = new Set<string>();
+    const addEntry = (entry: UnresolvedEntry) => {
+      if (seenKeys.has(entry.key)) return;
+      seenKeys.add(entry.key);
+      entries.push(entry);
+    };
+
     if (saved?.kind === "node") {
       const server = normServer(saved.server);
-      links.push({
-        id: "saved",
-        verb: "Saved in",
-        title: plain(saved.title.trim() || titleOf(row)),
-        icon: "file",
-        drive: server !== undefined ? { domain: saved.domain, server } : { domain: saved.domain },
-        target: { to: "node", link: saved.link },
+      addEntry({
+        key: `saved\0${server ?? ""}\0${saved.domain}\0${saved.nodeId}`,
+        baseId: "saved",
+        server,
+        link: {
+          id: "saved",
+          verb: "Saved in",
+          title: safeTitle(saved.title.trim() || titleOf(row)),
+          icon: "file",
+          drive: server !== undefined ? { domain: saved.domain, server } : { domain: saved.domain },
+          target: { to: "node", link: saved.link },
+        },
       });
     }
     for (const one of session?.sessions ?? []) {
       const link = sessionLink(one);
       const server = normServer(one.server);
-      links.push({
-        ...link,
-        title: plain(link.title),
-        detail: link.detail && plain(link.detail),
-        drive: server !== undefined ? { domain: one.domain, server } : link.drive,
+      addEntry({
+        key: `session\0${server ?? ""}\0${one.domain}\0${one.node}\0${link.id}`,
+        baseId: link.id,
+        server,
+        link: {
+          ...link,
+          title: safeTitle(link.title),
+          detail: link.detail && plain(link.detail),
+          drive: server !== undefined ? { domain: one.domain, server } : link.drive,
+        },
       });
     }
     for (const person of session?.people ?? []) {
       if (person.state !== "here" || person.link === null) continue;
       const server = normServer(person.session.server);
-      links.push({
-        id: `person:${person.link}`,
-        verb: "Person",
-        title: plain(person.name),
-        icon: "person",
-        drive:
-          server !== undefined
-            ? { domain: person.session.domain, server }
-            : { domain: person.session.domain },
-        target: { to: "node", link: person.link },
+      const baseId = `person:${person.link}`;
+      addEntry({
+        key: `person\0${server ?? ""}\0${person.session.domain}\0${person.link}`,
+        baseId,
+        server,
+        link: {
+          id: baseId,
+          verb: "Person",
+          title: safeTitle(person.name),
+          icon: "person",
+          drive:
+            server !== undefined
+              ? { domain: person.session.domain, server }
+              : { domain: person.session.domain },
+          target: { to: "node", link: person.link },
+        },
       });
     }
-    return [...new Map(links.map((link) => [link.id, link])).values()];
+
+    const baseIdCounts = new Map<string, number>();
+    for (const entry of entries) {
+      baseIdCounts.set(entry.baseId, (baseIdCounts.get(entry.baseId) ?? 0) + 1);
+    }
+    const out: PlaceLink[] = [];
+    const seenIds = new Set<string>();
+    for (const entry of entries) {
+      const id = deterministicId(entry.baseId, entry.server, baseIdCounts);
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      out.push(id === entry.link.id ? entry.link : { ...entry.link, id });
+    }
+    return out;
   }
 
   const confirm = confirmPull ?? requestPullConfirm;
@@ -184,8 +262,9 @@ export function neighboursOf(
     note: [],
     session: [],
   };
-  const fallbackPeople: PlaceLink[] = [];
-  const fallbackSessions: PlaceLink[] = [];
+  const fallbackPeople: UnresolvedEntry[] = [];
+  const fallbackSessions: UnresolvedEntry[] = [];
+  const seenFallbacks = new Set<string>();
 
   const registerNode = (candidate: Omit<ResolvedNode, "also">) => {
     const key = `${candidate.domain}\0${candidate.nodeId}`;
@@ -200,7 +279,7 @@ export function neighboursOf(
       if (existing.server === undefined && candidate.server !== undefined) {
         existing.server = candidate.server;
       }
-      if (existing.title === "" && candidate.title !== "") {
+      if (plain(existing.title).trim() === "" && plain(candidate.title).trim() !== "") {
         existing.title = candidate.title;
       }
       if (candidate.kind !== existing.kind && !existing.also.includes(candidate.kind)) {
@@ -264,17 +343,27 @@ export function neighboursOf(
         icon: "person",
       });
     } else {
-      fallbackPeople.push({
-        id: `person:${person.link}`,
-        verb: "Person",
-        title: plain(person.name),
-        icon: "person",
-        drive:
-          server !== undefined
-            ? { domain: person.session.domain, server }
-            : { domain: person.session.domain },
-        target: { to: "node", link: person.link },
-      });
+      const baseId = `person:${person.link}`;
+      const key = `fallback-person\0${baseId}\0${server ?? ""}`;
+      if (!seenFallbacks.has(key)) {
+        seenFallbacks.add(key);
+        fallbackPeople.push({
+          key,
+          baseId,
+          server,
+          link: {
+            id: baseId,
+            verb: "Person",
+            title: safeTitle(person.name),
+            icon: "person",
+            drive:
+              server !== undefined
+                ? { domain: person.session.domain, server }
+                : { domain: person.session.domain },
+            target: { to: "node", link: person.link },
+          },
+        });
+      }
     }
   }
 
@@ -328,32 +417,39 @@ export function neighboursOf(
         icon: link.icon,
       });
     } else {
-      fallbackSessions.push({
-        ...link,
-        title: plain(link.title),
-        detail: link.detail && plain(link.detail),
-        drive: server !== undefined ? { domain: one.domain, server } : link.drive,
-      });
+      const key = `fallback-session\0${link.id}\0${server ?? ""}`;
+      if (!seenFallbacks.has(key)) {
+        seenFallbacks.add(key);
+        fallbackSessions.push({
+          key,
+          baseId: link.id,
+          server,
+          link: {
+            ...link,
+            title: safeTitle(link.title),
+            detail: link.detail && plain(link.detail),
+            drive: server !== undefined ? { domain: one.domain, server } : link.drive,
+          },
+        });
+      }
     }
   }
 
-  const usedIds = new Set<string>();
-  const uniqueId = (baseId: string, server: string | undefined): string => {
-    if (!usedIds.has(baseId)) {
-      usedIds.add(baseId);
-      return baseId;
+  const baseIdCounts = new Map<string, number>();
+  for (const bucket of [
+    buckets.saved,
+    buckets.person,
+    buckets.changed,
+    buckets.note,
+    buckets.session,
+  ]) {
+    for (const node of bucket) {
+      baseIdCounts.set(node.baseId, (baseIdCounts.get(node.baseId) ?? 0) + 1);
     }
-    const disambiguated = `${baseId}@${server ?? "other"}`;
-    if (!usedIds.has(disambiguated)) {
-      usedIds.add(disambiguated);
-      return disambiguated;
-    }
-    let n = 2;
-    while (usedIds.has(`${disambiguated}#${n}`)) n += 1;
-    const numbered = `${disambiguated}#${n}`;
-    usedIds.add(numbered);
-    return numbered;
-  };
+  }
+  for (const entry of [...fallbackPeople, ...fallbackSessions]) {
+    baseIdCounts.set(entry.baseId, (baseIdCounts.get(entry.baseId) ?? 0) + 1);
+  }
 
   const toPlaceLink = (node: ResolvedNode): PlaceLink => {
     const detailParts = [node.detail, ...node.also.map((k) => PROVENANCE_LABEL[k])].filter(
@@ -365,14 +461,26 @@ export function neighboursOf(
         ? { domain: node.domain, server: node.server }
         : { domain: node.domain };
     return {
-      id: uniqueId(node.baseId, node.server),
+      id: deterministicId(node.baseId, node.server, baseIdCounts),
       verb: node.verb,
-      title: plain(node.title || node.nodeId),
+      title: safeTitle(node.title),
       ...(detail !== null ? { detail } : {}),
       icon: node.icon,
       drive,
       target: { to: "node", link: node.link },
     };
+  };
+
+  const resolveFallbacks = (entries: readonly UnresolvedEntry[]): PlaceLink[] => {
+    const seenIds = new Set<string>();
+    const out: PlaceLink[] = [];
+    for (const entry of entries) {
+      const id = deterministicId(entry.baseId, entry.server, baseIdCounts);
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+      out.push(id === entry.link.id ? entry.link : { ...entry.link, id });
+    }
+    return out;
   };
 
   const pullBucket: PlaceLink[] = [];
@@ -381,7 +489,6 @@ export function neighboursOf(
     const id = pullLinkId(pull.repository, pull.number);
     if (seenPulls.has(id)) continue;
     seenPulls.add(id);
-    usedIds.add(id);
     pullBucket.push({
       id,
       verb: "Pull request",
@@ -397,8 +504,8 @@ export function neighboursOf(
     buckets.changed.map(toPlaceLink),
     pullBucket,
     buckets.note.map(toPlaceLink),
-    [...buckets.person.map(toPlaceLink), ...fallbackPeople],
-    [...buckets.session.map(toPlaceLink), ...fallbackSessions],
+    [...buckets.person.map(toPlaceLink), ...resolveFallbacks(fallbackPeople)],
+    [...buckets.session.map(toPlaceLink), ...resolveFallbacks(fallbackSessions)],
   ];
 
   // Emit one of each nonempty kind in table order, then round-robin the rest.
@@ -492,10 +599,14 @@ function useRiverMeasured(): void {
   }, []);
 }
 
-/** The file `row` is saved in, read when it is another one or was saved since. */
+/** The file `row` is saved in, read when it is another one, was saved since, or drives/accounts changed. */
 function useSaved(row: ThreadRowVm | null, seen: boolean): SavedNodeResolution | null {
+  const envVersion = useNeighboursEnvVersion();
   const [found, setFound] = useState<{ of: string; is: SavedNodeResolution } | null>(null);
-  const of = row?.saved == null ? null : `${row.id}\0${row.saved}`;
+  const of =
+    row?.saved == null
+      ? null
+      : `${row.machine.environmentId}\0${row.project.key}\0${row.id}\0${row.saved}\0${envVersion}`;
   // biome-ignore lint/correctness/useExhaustiveDependencies: a row that only works on is the same file.
   useEffect(() => {
     if (row === null || of === null || !seen) return;
@@ -516,8 +627,8 @@ export function ConversationPlace() {
   const opening = useCompanionInside((s) => s.opening);
   const refusal = useCompanionInside((s) => s.refusal);
   const on = useCompanion((s) => s.on);
-  const reason = useCompanion((s) => s.status?.reason ?? null);
-  const connected = useCompanion((s) => s.status?.connected ?? null);
+  const status = useCompanion((s) => s.status);
+  const reason = status?.reason ?? null;
   const active = useCompanion((s) => s.active);
   const other = useCompanion((s) => s.other?.page ?? null);
   // Signed out nothing of it stands on the map. T3 Code that only stopped says so itself, on its stone.
@@ -540,20 +651,24 @@ export function ConversationPlace() {
   const { found } = useSessionsRead(read, access);
   const session = project === null ? undefined : found?.of[project];
 
-  const ready = vm.place === "inside" && vm.state !== "none";
-  const neighbours = useConversationNeighbours({
-    row,
-    seen,
-    ready,
-    access,
-    connected: connected !== false,
-  });
+  const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row });
+  const neighbours = useConversationNeighbours({ row, seen, vm, opening, on, status });
 
   const links = useMemo(
-    () => (row === null ? [] : neighboursOf(row, saved, session, neighbours.enriched)),
-    [row, saved, session, neighbours.enriched],
+    () =>
+      row === null ? [] : neighboursOf(row, saved, session, eligible ? neighbours.enriched : null),
+    [row, saved, session, eligible, neighbours.enriched],
   );
-  const note = neighbours.partial ? PARTIAL_NEIGHBOURS_NOTE : null;
+  const remoteHere = row?.machine.here ?? true;
+  const remoteOldMs = row?.machine.oldMs ?? null;
+  const remoteNote = useMemo(
+    () =>
+      !remoteHere && remoteOldMs !== null
+        ? remoteFreshnessNote({ here: false, oldMs: remoteOldMs }, Date.now())
+        : null,
+    [remoteHere, remoteOldMs],
+  );
+  const note = eligible && neighbours.partial ? PARTIAL_NEIGHBOURS_NOTE : remoteNote;
   const place = useMemo(
     () => conversationVm({ vm, opening, refusal, access }, row, links, note),
     [vm, opening, refusal, access, row, links, note],

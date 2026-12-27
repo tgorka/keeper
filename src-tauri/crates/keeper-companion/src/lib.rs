@@ -140,16 +140,16 @@ pub struct Companion {
     /// a list switch-on between list and primary revocation (Core-B1).
     access_gate: tokio::sync::Mutex<()>,
     /// What the server said of itself last, since the switch went on.
-    facts: Mutex<Option<ServerFacts>>,
-    listing: Mutex<Listing>,
+    facts: Arc<Mutex<Option<ServerFacts>>>,
+    listing: Arc<Mutex<Listing>>,
     notices: Notices,
     health: Health,
-    index: index::Slot,
+    index: Arc<index::Slot>,
     history: history::Slot,
     transcripts: transcript::Slot,
     workflows: workflows::Slot,
-    neighbours: neighbours::Slot,
-    connection_gen: AtomicU64,
+    neighbours: Arc<neighbours::Slot>,
+    connection_gen: Arc<AtomicU64>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -162,16 +162,16 @@ impl Companion {
         Arc::new(Self {
             lent,
             access_gate: tokio::sync::Mutex::new(()),
-            facts: Mutex::default(),
-            listing: Mutex::default(),
+            facts: Arc::new(Mutex::default()),
+            listing: Arc::new(Mutex::default()),
             notices: Notices::default(),
             health: Health::default(),
-            index: index::Slot::default(),
+            index: Arc::new(index::Slot::default()),
             history: history::Slot::default(),
             transcripts: transcript::Slot::default(),
             workflows: workflows::Slot::default(),
-            neighbours: neighbours::Slot::default(),
-            connection_gen: AtomicU64::new(0),
+            neighbours: Arc::new(neighbours::Slot::default()),
+            connection_gen: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -185,14 +185,14 @@ impl Companion {
     /// remembers is kept under it.
     #[must_use]
     pub fn environment(&self) -> Option<String> {
-        lock(&self.facts)
+        lock(self.facts.as_ref())
             .as_ref()
             .map(|facts| facts.environment_id.clone())
     }
 
     /// `f` over what the server last listed. Never held across an await.
     pub fn listing<T>(&self, f: impl FnOnce(&mut Listing) -> T) -> T {
-        f(&mut lock(&self.listing))
+        f(&mut lock(self.listing.as_ref()))
     }
 
     /// Where the index and history tell each other, and the pages waiting,
@@ -211,7 +211,7 @@ impl Companion {
     /// The index's own state.
     #[must_use]
     pub fn index(&self) -> &index::Slot {
-        &self.index
+        self.index.as_ref()
     }
 
     /// History's own state.
@@ -235,7 +235,7 @@ impl Companion {
     /// Cached neighbour resolutions, in-flight coalescing, and cooldown state.
     #[must_use]
     pub fn neighbours(&self) -> &neighbours::Slot {
-        &self.neighbours
+        self.neighbours.as_ref()
     }
 
     /// Monotonic connection generation; bumped whenever the companion connects,

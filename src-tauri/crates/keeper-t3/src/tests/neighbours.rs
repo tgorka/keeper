@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use keeper_ports::companion::{
     CompanionError, CompanionServer, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken,
-    NeighbourPull,
+    NeighbourPull, WorktreeBase,
 };
 use serde_json::{json, Value};
 
@@ -20,6 +20,11 @@ const THREAD_ID: &str = "00000000-0000-4000-8000-000000000011";
 const PROJECT_ID: &str = "00000000-0000-4000-8000-000000000001";
 const SCOPE_ID: &str = "checkpoint-scope:synthetic:root";
 const SCOPE_CWD: &str = "/synthetic/workspace/demo";
+const DEFAULT_DEADLINE: Duration = Duration::from_secs(10);
+
+fn always_eligible() -> Arc<dyn Fn() -> bool + Send + Sync> {
+    Arc::new(|| true)
+}
 
 fn synthetic_scope(id: &str, thread_id: &str, kind: &str, cwd: &str) -> Value {
     json!({
@@ -181,7 +186,13 @@ async fn recorded_opening_snapshot_over_socket_closes_immediately_without_synchr
     });
 
     let facts = provider
-        .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+        .neighbour_facts(
+            ENVIRONMENT,
+            THREAD_ID,
+            PROJECT_ID,
+            DEFAULT_DEADLINE,
+            always_eligible(),
+        )
         .await
         .expect("opening snapshot decoded");
     assert_eq!(facts, NeighbourFacts::default());
@@ -226,7 +237,13 @@ async fn invalid_inputs_are_rejected_before_any_socket_or_http_request() {
     for bad_thread in ["", ".", "..", "bad\nthread", too_long_thread.as_str()] {
         assert_eq!(
             provider
-                .neighbour_facts(ENVIRONMENT, bad_thread, PROJECT_ID)
+                .neighbour_facts(
+                    ENVIRONMENT,
+                    bad_thread,
+                    PROJECT_ID,
+                    DEFAULT_DEADLINE,
+                    always_eligible(),
+                )
                 .await,
             Err(CompanionError::ThreadNotFound),
             "bad thread {bad_thread:?}"
@@ -236,7 +253,13 @@ async fn invalid_inputs_are_rejected_before_any_socket_or_http_request() {
     for bad_env in ["", "   ", "..", "env/slash", "env with spaces"] {
         assert_eq!(
             provider
-                .neighbour_facts(bad_env, THREAD_ID, PROJECT_ID)
+                .neighbour_facts(
+                    bad_env,
+                    THREAD_ID,
+                    PROJECT_ID,
+                    DEFAULT_DEADLINE,
+                    always_eligible(),
+                )
                 .await,
             Err(CompanionError::Protocol),
             "bad env {bad_env:?}"
@@ -246,7 +269,13 @@ async fn invalid_inputs_are_rejected_before_any_socket_or_http_request() {
     for bad_project in ["", "   ", ".", "..", "proj\x07bell"] {
         assert_eq!(
             provider
-                .neighbour_facts(ENVIRONMENT, THREAD_ID, bad_project)
+                .neighbour_facts(
+                    ENVIRONMENT,
+                    THREAD_ID,
+                    bad_project,
+                    DEFAULT_DEADLINE,
+                    always_eligible(),
+                )
                 .await,
             Err(CompanionError::Protocol),
             "bad project {bad_project:?}"
@@ -278,6 +307,8 @@ async fn discovered_environment_mismatch_aborts_before_subscribing() {
             "99999999-0000-4000-8000-000000000099",
             THREAD_ID,
             PROJECT_ID,
+            DEFAULT_DEADLINE,
+            always_eligible(),
         )
         .await
         .expect_err("environment mismatch must fail");
@@ -324,7 +355,13 @@ async fn mismatched_or_missing_snapshot_thread_or_project_id_returns_protocol() 
         });
         assert_eq!(
             provider
-                .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+                .neighbour_facts(
+                    ENVIRONMENT,
+                    THREAD_ID,
+                    PROJECT_ID,
+                    DEFAULT_DEADLINE,
+                    always_eligible(),
+                )
                 .await,
             Err(CompanionError::Protocol),
             "thread object {thread_obj}"
@@ -352,7 +389,13 @@ async fn exit_refusals_missing_snapshot_unrelated_frames_and_deadline() {
     });
     assert_eq!(
         provider
-            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .neighbour_facts(
+                ENVIRONMENT,
+                THREAD_ID,
+                PROJECT_ID,
+                DEFAULT_DEADLINE,
+                always_eligible(),
+            )
             .await,
         Err(CompanionError::ThreadNotFound)
     );
@@ -372,7 +415,13 @@ async fn exit_refusals_missing_snapshot_unrelated_frames_and_deadline() {
     });
     assert!(matches!(
         provider
-            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .neighbour_facts(
+                ENVIRONMENT,
+                THREAD_ID,
+                PROJECT_ID,
+                DEFAULT_DEADLINE,
+                always_eligible(),
+            )
             .await,
         Err(CompanionError::Refused(_))
     ));
@@ -386,7 +435,13 @@ async fn exit_refusals_missing_snapshot_unrelated_frames_and_deadline() {
     });
     assert_eq!(
         provider
-            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .neighbour_facts(
+                ENVIRONMENT,
+                THREAD_ID,
+                PROJECT_ID,
+                DEFAULT_DEADLINE,
+                always_eligible(),
+            )
             .await,
         Err(CompanionError::Protocol)
     );
@@ -413,7 +468,13 @@ async fn exit_refusals_missing_snapshot_unrelated_frames_and_deadline() {
     });
     assert_eq!(
         provider
-            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .neighbour_facts(
+                ENVIRONMENT,
+                THREAD_ID,
+                PROJECT_ID,
+                DEFAULT_DEADLINE,
+                always_eligible(),
+            )
             .await,
         Ok(NeighbourFacts::default())
     );
@@ -432,7 +493,13 @@ async fn exit_refusals_missing_snapshot_unrelated_frames_and_deadline() {
     let started = Instant::now();
     assert_eq!(
         timed
-            .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+            .neighbour_facts(
+                ENVIRONMENT,
+                THREAD_ID,
+                PROJECT_ID,
+                DEFAULT_DEADLINE,
+                always_eligible(),
+            )
             .await,
         Err(CompanionError::Unreachable)
     );
@@ -507,19 +574,19 @@ async fn synthetic_positive_snapshot_extracts_all_neighbour_facts_newest_first()
                 ]
             }
         ],
-        // Deliberately unsorted by `position` to verify sorting before reverse walk.
+        // Deliberately unsorted by `position` (contiguous 0..=3) to verify sorting before reverse walk.
         "visibleTurnItems": [
-            synthetic_checkpoint_item(5, THREAD_ID, "cp-2", SCOPE_ID, "run:2", "2026-12-22T10:04:00.000Z"),
+            synthetic_checkpoint_item(3, THREAD_ID, "cp-2", SCOPE_ID, "run:2", "2026-12-22T10:04:00.000Z"),
             synthetic_user_item(
-                1,
+                0,
                 THREAD_ID,
                 "web",
                 "About \"Design Doc\" (keeper://d/work/node/01JNODE01):\n\nCompare keeper://d/work/path/docs/spec(1).md and keeper://d/work/path/notes/v1.2",
                 "2026-12-22T10:00:30.000Z",
             ),
-            synthetic_checkpoint_item(2, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:01:00.000Z"),
+            synthetic_checkpoint_item(1, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:01:00.000Z"),
             synthetic_user_item(
-                4,
+                2,
                 THREAD_ID,
                 "mobile",
                 "Check (keeper://d/work/node/01JNODE02), (keeper://d/work/node/01JNODE03). Also (keeper://d/work/path/dir/file(2).md):",
@@ -541,13 +608,19 @@ async fn synthetic_positive_snapshot_extracts_all_neighbour_facts_newest_first()
     });
 
     let facts = provider
-        .neighbour_facts(ENVIRONMENT, THREAD_ID, PROJECT_ID)
+        .neighbour_facts(
+            ENVIRONMENT,
+            THREAD_ID,
+            PROJECT_ID,
+            DEFAULT_DEADLINE,
+            always_eligible(),
+        )
         .await
         .expect("synthetic positive snapshot");
 
     assert_eq!(
-        facts.worktree_path.as_deref(),
-        Some("/synthetic/worktrees/feature-a")
+        facts.worktree,
+        WorktreeBase::Explicit("/synthetic/worktrees/feature-a".to_owned())
     );
     assert!(!facts.partial);
 
@@ -602,7 +675,7 @@ async fn synthetic_positive_snapshot_extracts_all_neighbour_facts_newest_first()
     assert_eq!(
         facts.note_tokens,
         vec![
-            // Position 4 (newer mobile message) first:
+            // Position 2 (newer mobile message) first:
             NeighbourNoteToken {
                 token: "keeper://d/work/node/01JNODE02".to_owned(),
                 at_ms: at("2026-12-22T10:03:00.000Z"),
@@ -615,7 +688,7 @@ async fn synthetic_positive_snapshot_extracts_all_neighbour_facts_newest_first()
                 token: "keeper://d/work/path/dir/file(2).md".to_owned(),
                 at_ms: at("2026-12-22T10:03:00.000Z"),
             },
-            // Position 1 (older web message) next:
+            // Position 0 (older web message) next:
             NeighbourNoteToken {
                 token: "keeper://d/work/node/01JNODE01".to_owned(),
                 at_ms: at("2026-12-22T10:00:30.000Z"),
@@ -772,7 +845,7 @@ fn hostile_checkpoints_and_tool_diffs_are_filtered_out() {
 fn checkpoint_files_omitted_and_files_total_mark_partial() {
     let base = |item_extra: Value, cp_extra: Value| {
         let mut item = synthetic_checkpoint_item(
-            1,
+            0,
             THREAD_ID,
             "cp-1",
             SCOPE_ID,
@@ -1024,7 +1097,7 @@ fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() 
     };
 
     let mut allowed = synthetic_user_item(
-        20,
+        13,
         THREAD_ID,
         "web",
         "keeper://d/work/node/01JALLOWED keeper://view/river keeper://notes/1 prefix(keeper://d/work/node/embedded) (keeper://d/work/node/unclosed",
@@ -1042,7 +1115,7 @@ fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() 
         "visibleTurnItems": [
             // Assistant message ignored.
             {
-                "position": 1,
+                "position": 0,
                 "visibility": "local",
                 "sourceThreadId": THREAD_ID,
                 "item": {
@@ -1055,7 +1128,7 @@ fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() 
             },
             // Tool output ignored.
             {
-                "position": 2,
+                "position": 1,
                 "visibility": "local",
                 "sourceThreadId": THREAD_ID,
                 "item": {
@@ -1068,7 +1141,7 @@ fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() 
             },
             // Inherited visibility / foreign sourceThreadId / foreign item.threadId.
             {
-                "position": 3,
+                "position": 2,
                 "visibility": "inherited",
                 "sourceThreadId": THREAD_ID,
                 "item": {
@@ -1082,7 +1155,7 @@ fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() 
                 }
             },
             {
-                "position": 4,
+                "position": 3,
                 "visibility": "local",
                 "sourceThreadId": other_thread,
                 "item": {
@@ -1096,7 +1169,7 @@ fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() 
                 }
             },
             {
-                "position": 5,
+                "position": 4,
                 "visibility": "local",
                 "sourceThreadId": THREAD_ID,
                 "item": {
@@ -1110,15 +1183,15 @@ fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() 
                 }
             },
             // Non-completed, non-user, or non-web/mobile creationSource.
-            with_extra(6, "status", json!("running"), "keeper://d/work/node/running"),
-            with_extra(7, "createdBy", json!("agent"), "keeper://d/work/node/agent"),
-            with_extra(8, "creationSource", json!("provider"), "keeper://d/work/node/provider"),
+            with_extra(5, "status", json!("running"), "keeper://d/work/node/running"),
+            with_extra(6, "createdBy", json!("agent"), "keeper://d/work/node/agent"),
+            with_extra(7, "creationSource", json!("provider"), "keeper://d/work/node/provider"),
             // Disallowed provenance markers.
-            with_extra(9, "senderThreadId", json!("other-thread"), "keeper://d/work/node/sender"),
-            with_extra(10, "linkedSender", json!({ "environmentId": "env-2" }), "keeper://d/work/node/linked"),
-            with_extra(11, "scheduledTaskId", json!("sched-1"), "keeper://d/work/node/sched"),
-            with_extra(12, "idleCompaction", json!(true), "keeper://d/work/node/compact"),
-            with_extra(13, "workflowScript", json!("wf-1"), "keeper://d/work/node/wf"),
+            with_extra(8, "senderThreadId", json!("other-thread"), "keeper://d/work/node/sender"),
+            with_extra(9, "linkedSender", json!({ "environmentId": "env-2" }), "keeper://d/work/node/linked"),
+            with_extra(10, "scheduledTaskId", json!("sched-1"), "keeper://d/work/node/sched"),
+            with_extra(11, "idleCompaction", json!(true), "keeper://d/work/node/compact"),
+            with_extra(12, "workflowScript", json!("wf-1"), "keeper://d/work/node/wf"),
             allowed
         ]
     });
@@ -1135,7 +1208,7 @@ fn note_tokens_filter_provenance_roles_attachments_inherited_and_omitted_text() 
     let omitted_proj = json!({
         "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
         "visibleTurnItems": [
-            with_extra(1, "textOmitted", json!(true), "keeper://d/work/node/should-skip")
+            with_extra(0, "textOmitted", json!(true), "keeper://d/work/node/should-skip")
         ]
     });
     let omitted = decode_projection(THREAD_ID, PROJECT_ID, &omitted_proj).expect("omitted");
@@ -1192,9 +1265,9 @@ fn visible_turn_items_cap_512_keeps_newest_and_marks_partial() {
     assert_eq!(exact.note_tokens.len(), 1);
     assert_eq!(exact.note_tokens[0].token, "keeper://d/work/node/pos0");
 
-    // 520 items (reversed array order so sorting by `position` is exercised):
-    // pos 0 is dropped, pos 519 is kept, and partial == true.
-    let mut over_items: Vec<Value> = (0..520u64)
+    // 520 items in wire order: tail 512 are sliced BEFORE sorting so pos 0 is
+    // never inspected, pos 519 is kept, and partial == true.
+    let over_items: Vec<Value> = (0..520u64)
         .map(|pos| {
             let text = match pos {
                 0 => "keeper://d/work/node/oldest-dropped",
@@ -1204,7 +1277,6 @@ fn visible_turn_items_cap_512_keeps_newest_and_marks_partial() {
             synthetic_user_item(pos, THREAD_ID, "web", text, "2026-12-22T10:00:00.000Z")
         })
         .collect();
-    over_items.reverse();
     let over = decode_projection(
         THREAD_ID,
         PROJECT_ID,
@@ -1219,6 +1291,34 @@ fn visible_turn_items_cap_512_keeps_newest_and_marks_partial() {
     assert_eq!(
         over.note_tokens[0].token,
         "keeper://d/work/node/newest-kept"
+    );
+
+    // Unsorted entries within the 512 bound are still sorted by `position`.
+    let unsorted_small = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(2, THREAD_ID, "web", "keeper://d/work/node/p2", "2026-12-22T10:00:00.000Z"),
+                synthetic_user_item(0, THREAD_ID, "web", "keeper://d/work/node/p0", "2026-12-22T10:00:00.000Z"),
+                synthetic_user_item(1, THREAD_ID, "web", "keeper://d/work/node/p1", "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("unsorted within 512");
+    assert!(!unsorted_small.partial);
+    assert_eq!(
+        unsorted_small
+            .note_tokens
+            .iter()
+            .map(|t| t.token.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "keeper://d/work/node/p2",
+            "keeper://d/work/node/p1",
+            "keeper://d/work/node/p0",
+        ]
     );
 }
 
@@ -1297,7 +1397,7 @@ fn checkpoint_tables_and_file_candidates_caps_128_mark_partial() {
                 synthetic_checkpoint("cp-big", THREAD_ID, SCOPE_ID, "run:1", "ready", &file_refs, "2026-12-22T10:00:00.000Z")
             ],
             "visibleTurnItems": [
-                synthetic_checkpoint_item(1, THREAD_ID, "cp-big", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-big", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
             ]
         }),
     )
@@ -1446,7 +1546,7 @@ fn oversized_values_and_segment_depths_are_skipped_whole_and_mark_partial() {
             }),
         )
         .expect("bad worktree");
-        assert_eq!(facts.worktree_path, None);
+        assert_eq!(facts.worktree, WorktreeBase::Invalid);
         assert!(facts.partial);
     }
 
@@ -1461,7 +1561,7 @@ fn oversized_values_and_segment_depths_are_skipped_whole_and_mark_partial() {
                 synthetic_checkpoint("cp-1", THREAD_ID, SCOPE_ID, "run:1", "ready", &["src/a.rs"], "2026-12-22T10:00:00.000Z")
             ],
             "visibleTurnItems": [
-                synthetic_checkpoint_item(1, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
             ]
         }),
     )
@@ -1489,7 +1589,7 @@ fn oversized_values_and_segment_depths_are_skipped_whole_and_mark_partial() {
                 )
             ],
             "visibleTurnItems": [
-                synthetic_checkpoint_item(1, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
             ]
         }),
     )
@@ -1536,7 +1636,7 @@ fn oversized_values_and_segment_depths_are_skipped_whole_and_mark_partial() {
         &json!({
             "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
             "visibleTurnItems": [
-                synthetic_user_item(1, THREAD_ID, "web", &msg, "2026-12-22T10:00:00.000Z")
+                synthetic_user_item(0, THREAD_ID, "web", &msg, "2026-12-22T10:00:00.000Z")
             ]
         }),
     )
@@ -1558,8 +1658,10 @@ fn recorded_populated_t3_0_1_17_snapshot_decodes_worktree_checkpoint_note_and_pr
     .expect("captured snapshot decodes");
 
     assert_eq!(
-        facts.worktree_path.as_deref(),
-        Some("/home/user/.t3/worktrees/demo/t3-10f3b59a-ca2b2d2855e4fa5d")
+        facts.worktree,
+        WorktreeBase::Explicit(
+            "/home/user/.t3/worktrees/demo/t3-10f3b59a-ca2b2d2855e4fa5d".to_owned()
+        )
     );
     assert!(!facts.partial);
 
@@ -1587,5 +1689,946 @@ fn recorded_populated_t3_0_1_17_snapshot_decodes_worktree_checkpoint_note_and_pr
     assert_eq!(
         facts.note_tokens[0].token,
         "keeper://d/work/node/01JNOTE0000000000000000001"
+    );
+}
+
+// ---- B4: pre-subscribe eligibility revalidation after open_with_env --------
+
+/// If `still_eligible` turns `false` while `open_with_env` is delayed, the
+/// provider drops the newly opened socket cleanly and sends ZERO
+/// `orchestration.subscribeThread` frames; if already `false`, it opens nothing.
+#[tokio::test]
+async fn b4_ineligibility_during_delayed_open_sends_zero_subscribe_frames() {
+    // 1. Turns false during the WebSocket upgrade (inside `open_with_env`).
+    let (scene, provider) = connected().await;
+    let eligible = Arc::new(AtomicBool::new(true));
+    let eligible_in_upgrade = Arc::clone(&eligible);
+    let closed = Arc::new(AtomicBool::new(false));
+    let closed_ws = Arc::clone(&closed);
+
+    scene.server.on_upgrade(move |_req| {
+        std::thread::sleep(Duration::from_millis(25));
+        eligible_in_upgrade.store(false, Ordering::SeqCst);
+        None
+    });
+    scene.server.on_ws(move |ws| {
+        ws.hold();
+        closed_ws.store(true, Ordering::SeqCst);
+    });
+
+    let eligible_check = Arc::clone(&eligible);
+    let err = provider
+        .neighbour_facts(
+            ENVIRONMENT,
+            THREAD_ID,
+            PROJECT_ID,
+            DEFAULT_DEADLINE,
+            Arc::new(move || eligible_check.load(Ordering::SeqCst)),
+        )
+        .await
+        .expect_err("ineligibility after open_with_env must abort");
+    assert_eq!(err, CompanionError::ThreadNotFound);
+    assert!(
+        scene
+            .server
+            .requests()
+            .iter()
+            .any(|req| req.header("upgrade").is_some()),
+        "upgrade must have completed to exercise post-open revalidation"
+    );
+    assert!(
+        scene
+            .server
+            .requested("orchestration.subscribeThread")
+            .is_empty(),
+        "must send zero subscribeThread frames once ineligible"
+    );
+    assert!(
+        scene.server.received().is_empty(),
+        "must send zero WebSocket frames once ineligible"
+    );
+
+    let mut did_close = false;
+    for _ in 0..100 {
+        if closed.load(Ordering::SeqCst) {
+            did_close = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(did_close, "socket stayed open after pre-subscribe abort");
+
+    // 2. Already false before `neighbour_facts` starts: zero new HTTP/WS traffic.
+    let before = scene.server.requests().len();
+    let err = provider
+        .neighbour_facts(
+            ENVIRONMENT,
+            THREAD_ID,
+            PROJECT_ID,
+            DEFAULT_DEADLINE,
+            Arc::new(|| false),
+        )
+        .await
+        .expect_err("already ineligible must abort");
+    assert_eq!(err, CompanionError::ThreadNotFound);
+    assert_eq!(scene.server.requests().len(), before);
+    assert!(scene
+        .server
+        .requested("orchestration.subscribeThread")
+        .is_empty());
+}
+
+// ---- B5: invalid explicit worktrees & ambiguous duplicate join IDs ---------
+
+/// Invalid explicit `worktreePath` values yield `WorktreeBase::Invalid`,
+/// `partial = true`, and zero checkpoint files even when a `root_run` scope
+/// matches the project workspace, while preserving independent PRs and notes.
+#[test]
+fn b5_invalid_explicit_worktree_suppresses_checkpoint_files_while_keeping_prs_and_notes() {
+    let make_projection = |worktree_entry: Option<Value>| {
+        let mut thread = json!({
+            "id": THREAD_ID,
+            "projectId": PROJECT_ID,
+            "pullRequests": [
+                {
+                    "host": "github.com",
+                    "repository": "acme/repo",
+                    "number": 42,
+                    "url": "https://github.com/acme/repo/pull/42",
+                    "source": "linked",
+                    "linkedAt": "2026-12-22T10:01:00.000Z"
+                }
+            ]
+        });
+        if let Some(wt) = worktree_entry {
+            thread["worktreePath"] = wt;
+        }
+        json!({
+            "thread": thread,
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": [
+                synthetic_checkpoint(
+                    "cp-1",
+                    THREAD_ID,
+                    SCOPE_ID,
+                    "run:1",
+                    "ready",
+                    &["src/workspace_file.rs"],
+                    "2026-12-22T10:01:00.000Z",
+                )
+            ],
+            "visibleTurnItems": [
+                synthetic_user_item(
+                    0,
+                    THREAD_ID,
+                    "web",
+                    "See keeper://d/work/node/01JKEEP01",
+                    "2026-12-22T10:00:30.000Z",
+                ),
+                synthetic_checkpoint_item(
+                    1,
+                    THREAD_ID,
+                    "cp-1",
+                    SCOPE_ID,
+                    "run:1",
+                    "2026-12-22T10:01:00.000Z",
+                )
+            ]
+        })
+    };
+
+    // Control: absent or null `worktreePath` yields `WorktreeBase::Absent` and extracts the file.
+    for absent in [None, Some(Value::Null)] {
+        let facts =
+            decode_projection(THREAD_ID, PROJECT_ID, &make_projection(absent)).expect("absent");
+        assert_eq!(facts.worktree, WorktreeBase::Absent);
+        assert!(!facts.partial);
+        assert_eq!(facts.checkpoint_files.len(), 1);
+        assert_eq!(facts.checkpoint_files[0].path, "src/workspace_file.rs");
+    }
+
+    // Invalid present non-null values must suppress checkpoint files, mark partial,
+    // and preserve independent PRs and user note tokens.
+    let over_bytes = format!("/{}", "a".repeat(1024));
+    let over_segments = format!("/{}", vec!["d"; 65].join("/"));
+    let invalid_values = [
+        json!(over_bytes),
+        json!(over_segments),
+        json!(123),
+        json!(true),
+        json!({}),
+        json!([]),
+        json!(""),
+        json!("   "),
+        json!(" /a "),
+        json!("/a "),
+        json!(" /a"),
+        json!("/synthetic/wt\nbad"),
+        json!("/synthetic/wt\0bad"),
+    ];
+    for bad_wt in invalid_values {
+        let facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &make_projection(Some(bad_wt.clone())),
+        )
+        .expect("invalid worktree decodes");
+        assert_eq!(facts.worktree, WorktreeBase::Invalid, "worktree {bad_wt}");
+        assert!(facts.partial, "worktree {bad_wt} must mark partial");
+        assert!(
+            facts.checkpoint_files.is_empty(),
+            "worktree {bad_wt} must suppress all checkpoint files"
+        );
+        assert_eq!(facts.pulls.len(), 1, "worktree {bad_wt} must keep PRs");
+        assert_eq!(facts.pulls[0].number, 42);
+        assert_eq!(
+            facts.note_tokens.len(),
+            1,
+            "worktree {bad_wt} must keep notes"
+        );
+        assert_eq!(facts.note_tokens[0].token, "keeper://d/work/node/01JKEEP01");
+    }
+}
+
+/// Duplicate conflicting `checkpointScopes` or `checkpoints` IDs reject both
+/// copies regardless of arrival order, emit zero files for the ambiguous ID,
+/// and mark `partial = true`.
+#[test]
+fn b5_ambiguous_duplicate_scope_and_checkpoint_ids_reject_in_both_orders() {
+    let scope_a = synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", "/synthetic/workspace/a");
+    let scope_b = synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", "/synthetic/workspace/b");
+
+    for scopes in [
+        vec![scope_a.clone(), scope_b.clone()],
+        vec![scope_b.clone(), scope_a.clone()],
+        vec![scope_a.clone(), scope_b.clone(), scope_a.clone()],
+    ] {
+        let projection = json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": scopes,
+            "checkpoints": [
+                synthetic_checkpoint(
+                    "cp-1",
+                    THREAD_ID,
+                    SCOPE_ID,
+                    "run:1",
+                    "ready",
+                    &["src/a.rs"],
+                    "2026-12-22T10:00:00.000Z",
+                )
+            ],
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+            ]
+        });
+        let facts = decode_projection(THREAD_ID, PROJECT_ID, &projection).expect("dup scopes");
+        assert!(facts.checkpoint_files.is_empty());
+        assert!(facts.partial);
+    }
+
+    let cp_a = synthetic_checkpoint(
+        "cp-dup",
+        THREAD_ID,
+        SCOPE_ID,
+        "run:1",
+        "ready",
+        &["src/a.rs"],
+        "2026-12-22T10:00:00.000Z",
+    );
+    let cp_b = synthetic_checkpoint(
+        "cp-dup",
+        THREAD_ID,
+        SCOPE_ID,
+        "run:1",
+        "ready",
+        &["src/b.rs"],
+        "2026-12-22T10:01:00.000Z",
+    );
+    let cp_missing = synthetic_checkpoint(
+        "cp-dup",
+        THREAD_ID,
+        SCOPE_ID,
+        "run:1",
+        "missing",
+        &[],
+        "2026-12-22T10:02:00.000Z",
+    );
+
+    for checkpoints in [
+        vec![cp_a.clone(), cp_b.clone()],
+        vec![cp_b.clone(), cp_a.clone()],
+        vec![cp_a.clone(), cp_missing.clone()],
+        vec![cp_missing, cp_a],
+    ] {
+        let projection = json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": checkpoints,
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-dup", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+            ]
+        });
+        let facts = decode_projection(THREAD_ID, PROJECT_ID, &projection).expect("dup checkpoints");
+        assert!(facts.checkpoint_files.is_empty());
+        assert!(facts.partial);
+    }
+}
+
+// ---- S2: pre-parse array bounds, malformed-entry budgets & shared deadline -
+
+/// Oversized malformed arrays (`visibleTurnItems`, `pullRequests`, checkpoint
+/// `files`) are bounded BEFORE sorting/parsing and count malformed entries
+/// against the work budget while setting `partial = true`.
+#[test]
+fn s2_oversized_malformed_arrays_are_bounded_before_parsing_and_mark_partial() {
+    // 1. 600 visibleTurnItems: valid item at index 0 followed by 599 malformed
+    //    entries; tail 512 slice skips index 0 before parsing and marks partial.
+    let mut visible = Vec::with_capacity(600);
+    visible.push(synthetic_user_item(
+        0,
+        THREAD_ID,
+        "web",
+        "keeper://d/work/node/head-never-inspected",
+        "2026-12-22T10:00:00.000Z",
+    ));
+    for _ in 1..600 {
+        visible.push(json!({ "position": "bad" }));
+    }
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": visible
+        }),
+    )
+    .expect("600 malformed visible items");
+    assert!(facts.partial);
+    assert!(facts.note_tokens.is_empty());
+    assert!(facts.checkpoint_files.is_empty());
+
+    // 2. 100 pullRequests: valid PR at index 0 followed by 99 malformed entries;
+    //    tail 32 slice skips index 0 before parsing and marks partial.
+    let mut prs = Vec::with_capacity(100);
+    prs.push(json!({
+        "host": "github.com",
+        "repository": "acme/head",
+        "number": 1,
+        "url": "https://github.com/acme/head/pull/1",
+        "source": "linked",
+        "linkedAt": "2026-12-22T10:00:00.000Z"
+    }));
+    for _ in 1..100 {
+        prs.push(json!({ "number": 0 }));
+    }
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": {
+                "id": THREAD_ID,
+                "projectId": PROJECT_ID,
+                "pullRequests": prs
+            }
+        }),
+    )
+    .expect("100 malformed pulls");
+    assert!(facts.partial);
+    assert!(facts.pulls.is_empty());
+
+    // 3. 200 checkpoint file entries: 128 malformed followed by 72 valid;
+    //    counting examined entries stops at 128 before reaching the valid tail.
+    let mut files = Vec::with_capacity(200);
+    for _ in 0..128 {
+        files.push(json!({ "path": 123 }));
+    }
+    for i in 0..72 {
+        files.push(json!({ "path": format!("src/after_cap_{i}.rs") }));
+    }
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": [
+                {
+                    "id": "cp-malformed-files",
+                    "threadId": THREAD_ID,
+                    "scopeId": SCOPE_ID,
+                    "runId": "run:1",
+                    "status": "ready",
+                    "files": files,
+                    "capturedAt": "2026-12-22T10:00:00.000Z"
+                }
+            ],
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-malformed-files", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("200 malformed checkpoint files");
+    assert!(facts.partial);
+    assert!(facts.checkpoint_files.is_empty());
+
+    // 4. 127 malformed + 2 valid file entries: slot 128 takes the 1st valid file
+    //    and stops before the 2nd valid file.
+    let mut boundary_files = Vec::with_capacity(129);
+    for _ in 0..127 {
+        boundary_files.push(json!({}));
+    }
+    boundary_files.push(json!({ "path": "src/slot_128.rs" }));
+    boundary_files.push(json!({ "path": "src/slot_129_dropped.rs" }));
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": [
+                {
+                    "id": "cp-boundary",
+                    "threadId": THREAD_ID,
+                    "scopeId": SCOPE_ID,
+                    "runId": "run:1",
+                    "status": "ready",
+                    "files": boundary_files,
+                    "capturedAt": "2026-12-22T10:00:00.000Z"
+                }
+            ],
+            "visibleTurnItems": [
+                synthetic_checkpoint_item(0, THREAD_ID, "cp-boundary", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("127 malformed + 2 valid");
+    assert!(facts.partial);
+    assert_eq!(facts.checkpoint_files.len(), 1);
+    assert_eq!(facts.checkpoint_files[0].path, "src/slot_128.rs");
+}
+
+/// A caller-supplied short `deadline` bounds `open_with_env` and snapshot read
+/// under one shared budget (and `Duration::ZERO` fails immediately without I/O).
+#[tokio::test]
+async fn s2_short_passed_deadline_bounds_open_and_snapshot_read_together() {
+    // 1. Zero deadline rejects before any network I/O.
+    let (scene, provider) = connected().await;
+    let before = scene.server.requests().len();
+    assert_eq!(
+        provider
+            .neighbour_facts(
+                ENVIRONMENT,
+                THREAD_ID,
+                PROJECT_ID,
+                Duration::ZERO,
+                always_eligible(),
+            )
+            .await,
+        Err(CompanionError::Unreachable)
+    );
+    assert_eq!(scene.server.requests().len(), before);
+
+    // 2. Short deadline cancels a slow `open_with_env` upgrade promptly.
+    let (scene, provider) = connected().await;
+    scene.server.on_upgrade(|_req| {
+        std::thread::sleep(Duration::from_millis(250));
+        None
+    });
+    scene.server.on_ws(|ws| ws.hold());
+    let started = Instant::now();
+    assert_eq!(
+        provider
+            .neighbour_facts(
+                ENVIRONMENT,
+                THREAD_ID,
+                PROJECT_ID,
+                Duration::from_millis(80),
+                always_eligible(),
+            )
+            .await,
+        Err(CompanionError::Unreachable)
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // 3. Upgrade delay plus silent read share one remaining deadline budget.
+    let (scene, provider) = connected().await;
+    scene.server.on_upgrade(|_req| {
+        std::thread::sleep(Duration::from_millis(70));
+        None
+    });
+    scene.server.on_ws(|ws| {
+        if ws.request().is_none() {
+            return;
+        }
+        ws.hold();
+    });
+    let started = Instant::now();
+    assert_eq!(
+        provider
+            .neighbour_facts(
+                ENVIRONMENT,
+                THREAD_ID,
+                PROJECT_ID,
+                Duration::from_millis(160),
+                always_eligible(),
+            )
+            .await,
+        Err(CompanionError::Unreachable)
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+// ---- S3: individual omission indicators, invalid types & history gaps ------
+
+/// Every omission indicator, invalid field type, and wire position gap marks
+/// `partial = true` when tested in isolation (with no other cap triggered).
+#[test]
+fn s3_individual_omission_and_history_gap_cases_each_mark_partial_alone() {
+    // 1. `filesOmitted: true` on a completed local checkpoint item with a missing checkpoint record.
+    let mut missing_cp_item = synthetic_checkpoint_item(
+        0,
+        THREAD_ID,
+        "cp-not-in-table",
+        SCOPE_ID,
+        "run:1",
+        "2026-12-22T10:00:00.000Z",
+    );
+    missing_cp_item["item"]["filesOmitted"] = json!(true);
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": [],
+            "visibleTurnItems": [missing_cp_item]
+        }),
+    )
+    .expect("filesOmitted on missing checkpoint");
+    assert!(facts.checkpoint_files.is_empty());
+    assert!(facts.partial);
+
+    // 2. `filesOmitted: true` on a completed local checkpoint item whose checkpoint is `stale`.
+    let mut stale_cp_item = synthetic_checkpoint_item(
+        0,
+        THREAD_ID,
+        "cp-stale",
+        SCOPE_ID,
+        "run:1",
+        "2026-12-22T10:00:00.000Z",
+    );
+    stale_cp_item["item"]["filesOmitted"] = json!(true);
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+            "checkpoints": [
+                synthetic_checkpoint("cp-stale", THREAD_ID, SCOPE_ID, "run:1", "stale", &[], "2026-12-22T10:00:00.000Z")
+            ],
+            "visibleTurnItems": [stale_cp_item]
+        }),
+    )
+    .expect("filesOmitted on stale checkpoint");
+    assert!(facts.checkpoint_files.is_empty());
+    assert!(facts.partial);
+
+    // 3. Invalid `item.filesTotal` (before checkpoint lookup) marks partial.
+    for bad_total in [json!("bad"), json!({ "count": "bad" }), json!(-1)] {
+        let mut item = synthetic_checkpoint_item(
+            0,
+            THREAD_ID,
+            "cp-missing",
+            SCOPE_ID,
+            "run:1",
+            "2026-12-22T10:00:00.000Z",
+        );
+        item["item"]["filesTotal"] = bad_total.clone();
+        let facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "checkpointScopes": [],
+                "checkpoints": [],
+                "visibleTurnItems": [item]
+            }),
+        )
+        .expect("invalid item.filesTotal");
+        assert!(
+            facts.partial,
+            "item.filesTotal {bad_total} must mark partial"
+        );
+    }
+
+    // 4. Invalid `checkpoint.filesTotal` on a ready checkpoint marks partial.
+    for bad_total in [json!("bad"), json!({}), json!({ "count": null }), json!(-5)] {
+        let mut cp = synthetic_checkpoint(
+            "cp-1",
+            THREAD_ID,
+            SCOPE_ID,
+            "run:1",
+            "ready",
+            &["src/a.rs"],
+            "2026-12-22T10:00:00.000Z",
+        );
+        cp["filesTotal"] = bad_total.clone();
+        let facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "checkpointScopes": [synthetic_scope(SCOPE_ID, THREAD_ID, "root_run", SCOPE_CWD)],
+                "checkpoints": [cp],
+                "visibleTurnItems": [
+                    synthetic_checkpoint_item(0, THREAD_ID, "cp-1", SCOPE_ID, "run:1", "2026-12-22T10:00:00.000Z")
+                ]
+            }),
+        )
+        .expect("invalid checkpoint.filesTotal");
+        assert!(
+            facts.partial,
+            "checkpoint.filesTotal {bad_total} must mark partial"
+        );
+    }
+
+    // 5. Eligible local user message with missing or non-string `text` marks partial.
+    for bad_text in [None, Some(Value::Null), Some(json!(123))] {
+        let mut msg = synthetic_user_item(
+            0,
+            THREAD_ID,
+            "web",
+            "placeholder",
+            "2026-12-22T10:00:00.000Z",
+        );
+        let obj = msg["item"].as_object_mut().expect("item object");
+        match bad_text.clone() {
+            None => {
+                obj.remove("text");
+            }
+            Some(v) => {
+                obj.insert("text".to_owned(), v);
+            }
+        }
+        let facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [msg]
+            }),
+        )
+        .expect("missing or non-string user text");
+        assert!(facts.note_tokens.is_empty());
+        assert!(
+            facts.partial,
+            "bad user text {bad_text:?} must mark partial"
+        );
+    }
+
+    // 6. Wire `position` starting at 5 (earlier items pruned) marks partial.
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(5, THREAD_ID, "web", "plain text", "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("position starting at 5");
+    assert!(facts.partial);
+
+    // 7. Wire `position` gap `0 -> 3` marks partial.
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                synthetic_user_item(0, THREAD_ID, "web", "plain text", "2026-12-22T10:00:00.000Z"),
+                synthetic_user_item(3, THREAD_ID, "web", "plain text", "2026-12-22T10:01:00.000Z")
+            ]
+        }),
+    )
+    .expect("position gap 0 -> 3");
+    assert!(facts.partial);
+
+    // 8. Invalid `position: "x"` marks partial and is NOT sorted as newest (`u64::MAX`).
+    let mut bad_pos = synthetic_user_item(
+        0,
+        THREAD_ID,
+        "web",
+        "keeper://d/work/node/invalid-pos",
+        "2026-12-22T10:05:00.000Z",
+    );
+    bad_pos["position"] = json!("x");
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+            "visibleTurnItems": [
+                bad_pos,
+                synthetic_user_item(0, THREAD_ID, "web", "keeper://d/work/node/valid-pos0", "2026-12-22T10:00:00.000Z")
+            ]
+        }),
+    )
+    .expect("invalid position");
+    assert!(facts.partial);
+    assert_eq!(facts.note_tokens.len(), 1);
+    assert_eq!(
+        facts.note_tokens[0].token,
+        "keeper://d/work/node/valid-pos0"
+    );
+}
+
+// ---- S7: PR host validation & legacy linkedPullRequest precision -----------
+
+/// Explicit empty, whitespace-padded, control-containing, or non-string `host`
+/// values are rejected (never collapsed to `None`); `linkedPullRequest` rejects
+/// `stack-dismissed` and invalid hosts; malformed `pullRequests` sets `partial`
+/// without falling back to `linkedPullRequest`.
+#[test]
+fn s7_pr_host_validation_and_legacy_linked_pull_request_precision() {
+    // 1. Bad present non-null `host` values on `pullRequests[]` are rejected, not collapsed to `None`.
+    for bad_host in [
+        json!(""),
+        json!("   "),
+        json!(" github.com "),
+        json!("github.com\n"),
+        json!(123),
+        json!(true),
+        json!({}),
+    ] {
+        let facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": {
+                    "id": THREAD_ID,
+                    "projectId": PROJECT_ID,
+                    "pullRequests": [
+                        {
+                            "host": bad_host.clone(),
+                            "repository": "acme/repo",
+                            "number": 10,
+                            "url": "https://github.com/acme/repo/pull/10",
+                            "source": "linked"
+                        }
+                    ]
+                }
+            }),
+        )
+        .expect("bad host");
+        assert!(
+            facts.pulls.is_empty(),
+            "host {bad_host} must reject the PR entry instead of collapsing to None"
+        );
+    }
+
+    // 2. Absent or null `host` stays `None`.
+    let facts = decode_projection(
+        THREAD_ID,
+        PROJECT_ID,
+        &json!({
+            "thread": {
+                "id": THREAD_ID,
+                "projectId": PROJECT_ID,
+                "pullRequests": [
+                    {
+                        "repository": "acme/absent-host",
+                        "number": 1,
+                        "url": "https://github.com/acme/absent-host/pull/1",
+                        "linkedAt": "2026-12-22T10:02:00.000Z"
+                    },
+                    {
+                        "host": null,
+                        "repository": "acme/null-host",
+                        "number": 2,
+                        "url": "https://github.com/acme/null-host/pull/2",
+                        "linkedAt": "2026-12-22T10:01:00.000Z"
+                    }
+                ]
+            }
+        }),
+    )
+    .expect("absent and null host");
+    assert!(!facts.partial);
+    assert_eq!(facts.pulls.len(), 2);
+    assert_eq!(facts.pulls[0].host, None);
+    assert_eq!(facts.pulls[1].host, None);
+
+    // 3. Legacy `linkedPullRequest` rejects `source: "stack-dismissed"` and bad hosts.
+    for linked in [
+        json!({
+            "projectId": PROJECT_ID,
+            "host": "github.com",
+            "repository": "acme/legacy",
+            "number": 55,
+            "url": "https://github.com/acme/legacy/pull/55",
+            "source": "stack-dismissed"
+        }),
+        json!({
+            "projectId": PROJECT_ID,
+            "host": "",
+            "repository": "acme/legacy",
+            "number": 56,
+            "url": "https://github.com/acme/legacy/pull/56"
+        }),
+        json!({
+            "projectId": PROJECT_ID,
+            "host": 123,
+            "repository": "acme/legacy",
+            "number": 57,
+            "url": "https://github.com/acme/legacy/pull/57"
+        }),
+    ] {
+        for prs_field in [None, Some(Value::Null)] {
+            let mut thread = json!({
+                "id": THREAD_ID,
+                "projectId": PROJECT_ID,
+                "linkedPullRequest": linked.clone()
+            });
+            if let Some(v) = prs_field {
+                thread["pullRequests"] = v;
+            }
+            let facts = decode_projection(THREAD_ID, PROJECT_ID, &json!({ "thread": thread }))
+                .expect("legacy linkedPullRequest");
+            assert!(
+                facts.pulls.is_empty(),
+                "linkedPullRequest {linked} must be rejected"
+            );
+        }
+    }
+
+    // 4. Malformed `pullRequests` (`"bad"`, `{}`, `42`) sets `partial` and does NOT fall back.
+    for bad_list in [json!("bad"), json!({}), json!(42)] {
+        let facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": {
+                    "id": THREAD_ID,
+                    "projectId": PROJECT_ID,
+                    "pullRequests": bad_list.clone(),
+                    "linkedPullRequest": {
+                        "projectId": PROJECT_ID,
+                        "host": "github.com",
+                        "repository": "acme/legacy",
+                        "number": 99,
+                        "url": "https://github.com/acme/legacy/pull/99"
+                    }
+                }
+            }),
+        )
+        .expect("malformed pullRequests");
+        assert!(
+            facts.pulls.is_empty(),
+            "malformed pullRequests {bad_list} must not fall back"
+        );
+        assert!(
+            facts.partial,
+            "malformed pullRequests {bad_list} must mark partial"
+        );
+    }
+}
+
+// ---- M1: deterministic PR tiebreaking independent of arrival order ---------
+
+/// Equal-timestamp PRs sort deterministically by
+/// `(Reverse(at_ms), repository.to_ascii_lowercase(), number)`, yielding
+/// identical output when the wire order is reversed or rotated.
+#[test]
+fn m1_equal_timestamp_pulls_sort_deterministically_regardless_of_arrival_order() {
+    let entries = vec![
+        json!({
+            "host": "github.com",
+            "repository": "Acme/Beta",
+            "number": 2,
+            "url": "https://github.com/Acme/Beta/pull/2",
+            "linkedAt": "2026-12-22T10:05:00.000Z"
+        }),
+        json!({
+            "host": "github.com",
+            "repository": "acme/alpha",
+            "number": 10,
+            "url": "https://github.com/acme/alpha/pull/10",
+            "linkedAt": "2026-12-22T10:05:00.000Z"
+        }),
+        json!({
+            "host": "github.com",
+            "repository": "acme/older",
+            "number": 1,
+            "url": "https://github.com/acme/older/pull/1",
+            "linkedAt": "2026-12-22T10:01:00.000Z"
+        }),
+        json!({
+            "host": "github.com",
+            "repository": "Acme/Alpha",
+            "number": 2,
+            "url": "https://github.com/Acme/Alpha/pull/2",
+            "linkedAt": "2026-12-22T10:05:00.000Z"
+        }),
+        json!({
+            "host": "github.com",
+            "repository": "acme/newest",
+            "number": 99,
+            "url": "https://github.com/acme/newest/pull/99",
+            "linkedAt": "2026-12-22T10:09:00.000Z"
+        }),
+        json!({
+            "host": "github.com",
+            "repository": "acme/gamma",
+            "number": 1,
+            "url": "https://github.com/acme/gamma/pull/1",
+            "linkedAt": "2026-12-22T10:05:00.000Z"
+        }),
+    ];
+
+    let decode = |prs: Vec<Value>| {
+        decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": {
+                    "id": THREAD_ID,
+                    "projectId": PROJECT_ID,
+                    "pullRequests": prs
+                }
+            }),
+        )
+        .expect("decode pulls")
+    };
+
+    let forward = decode(entries.clone());
+    let mut reversed_entries = entries.clone();
+    reversed_entries.reverse();
+    let reversed = decode(reversed_entries);
+    let mut rotated_entries = entries;
+    rotated_entries.rotate_left(3);
+    let rotated = decode(rotated_entries);
+
+    assert!(!forward.partial);
+    assert_eq!(forward, reversed);
+    assert_eq!(forward, rotated);
+
+    let ordered: Vec<(&str, u64)> = forward
+        .pulls
+        .iter()
+        .map(|pr| (pr.repository.as_str(), pr.number))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("acme/newest", 99),
+            ("Acme/Alpha", 2),
+            ("acme/alpha", 10),
+            ("Acme/Beta", 2),
+            ("acme/gamma", 1),
+            ("acme/older", 1),
+        ]
     );
 }
