@@ -323,12 +323,12 @@ fn capture_coherent_snapshot(
     owner_epoch: u64,
     conn: &mut rusqlite::Connection,
 ) -> Option<(DbStat, RawFileBindings)> {
-    if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+    if keeper_private::deadline_over() || CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
         return None;
     }
     let guard = ZeroBusyTimeoutGuard::new(conn).ok()?;
     for _ in 0..2 {
-        if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+        if keeper_private::deadline_over() || CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
             return None;
         }
         // Reserve SQLite's `WAL_WRITE_LOCK` without blocking so no external
@@ -442,6 +442,14 @@ pub(crate) fn refresh_bindings_from_conn(
     let key = cache_path_key(path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if keeper_private::deadline_over() {
+        bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        bump_bindings_revision();
+        return;
+    }
     if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
         bindings_cache()
             .lock()
@@ -499,6 +507,16 @@ pub(crate) fn sync_bindings_on_close(
     let key = cache_path_key(path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+    if keeper_private::deadline_over() {
+        drop(conn);
+        bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        bump_bindings_revision();
+        return;
+    }
 
     if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
         drop(conn);
@@ -1810,5 +1828,60 @@ mod tests {
             let observed = task.await.expect("waiter task");
             assert!(observed > rev_before);
         });
+    }
+
+    #[test]
+    fn sync_bindings_on_close_runs_zero_sqlite_statements_when_deadline_over() {
+        use super::{current_cache_epoch, sync_bindings_on_close};
+        use rusqlite::hooks::Authorization;
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().expect("dir");
+        let layout = Layout::under(&dir.path().join("state"));
+        let store = crate::local::LocalStore::open(&layout.local_db, "https://hq.example", "mine")
+            .expect("open");
+        drop(store);
+
+        // Control: uncancelled close executes SQLite checkpoint + snapshot reads.
+        let control_stmts = Arc::new(AtomicUsize::new(0));
+        {
+            let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+            let counter = Arc::clone(&control_stmts);
+            conn.authorizer(Some(move |_ctx: rusqlite::hooks::AuthContext<'_>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Authorization::Allow
+            }))
+            .expect("authorizer");
+            sync_bindings_on_close(&layout.local_db, current_cache_epoch(), conn);
+        }
+        assert!(
+            control_stmts.load(Ordering::SeqCst) > 0,
+            "uncancelled sync_bindings_on_close control must execute SQLite statements"
+        );
+
+        // Cancelled close must execute ZERO SQLite statements and invalidate cache.
+        let cancelled_stmts = Arc::new(AtomicUsize::new(0));
+        {
+            let mut conn = rusqlite::Connection::open(&layout.local_db).expect("conn");
+            let counter = Arc::clone(&cancelled_stmts);
+            conn.authorizer(Some(move |_ctx: rusqlite::hooks::AuthContext<'_>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Authorization::Allow
+            }))
+            .expect("authorizer");
+            let expired = Arc::new(AtomicBool::new(true));
+            keeper_private::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                expired,
+                || {
+                    sync_bindings_on_close(&layout.local_db, current_cache_epoch(), conn);
+                },
+            );
+        }
+        assert_eq!(
+            cancelled_stmts.load(Ordering::SeqCst),
+            0,
+            "cancelled sync_bindings_on_close must execute ZERO SQLite statements"
+        );
     }
 }

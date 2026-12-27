@@ -36,6 +36,9 @@ static TRANSFERS: LazyLock<Mutex<HashMap<TransferKey, Arc<StoreTransfer>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn cached_transfer(link: &DomainLink) -> Result<Arc<StoreTransfer>, String> {
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let plan_dir = link.state_dir.join("plans");
     let key = TransferKey {
         base_url: link.base_url.clone(),
@@ -44,11 +47,17 @@ fn cached_transfer(link: &DomainLink) -> Result<Arc<StoreTransfer>, String> {
         store_origin: link.store.get().map(|origin| origin.as_str().to_owned()),
     };
     let mut cache = TRANSFERS.lock().unwrap_or_else(PoisonError::into_inner);
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     if let Some(existing) = cache.get(&key) {
         return Ok(Arc::clone(existing));
     }
     let grants = HttpGrants::new(&link.base_url, &link.token, REQUEST_TIMEOUT)
         .map_err(|error| error.to_string())?;
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let store = Arc::new(
         StoreTransfer::new(
             Arc::new(grants),
@@ -145,6 +154,9 @@ fn ensure_subscribed(source: &keeper_ports::Source, files: &Files) -> Result<(),
     let weak = Arc::downgrade(&source.replica);
     {
         let mut cache = SUBSCRIBED.lock().unwrap_or_else(PoisonError::into_inner);
+        if keeper_private::deadline_over() {
+            return Err("search_too_long".to_owned());
+        }
         cache.retain(|entry| entry.replica.strong_count() > 0);
         if cache.iter().any(|entry| {
             std::ptr::addr_eq(entry.replica.as_ptr(), weak.as_ptr())
@@ -171,8 +183,14 @@ fn ensure_subscribed(source: &keeper_ports::Source, files: &Files) -> Result<(),
     let subscribed = files
         .subscribe_drives()
         .map_err(|error| error.to_string())?;
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let subscribed_keys = sorted_drive_keys(&source.database, &subscribed);
     let mut cache = SUBSCRIBED.lock().unwrap_or_else(PoisonError::into_inner);
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     cache.retain(|entry| {
         entry.replica.strong_count() > 0
             && !(std::ptr::addr_eq(entry.replica.as_ptr(), weak.as_ptr())
@@ -217,6 +235,9 @@ pub fn open_files_with(
 /// `domain`'s files as this device holds them: no transfer, no subscription,
 /// and a domain held but not linked (the server not reached yet) opens too.
 pub fn open_files_here(hq: &Hq, domain: &str) -> Result<Files, String> {
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let held = hq.sources().into_iter().find(|s| s.database == domain);
     let (Some(source), Some((server, state_dir))) = (held, hq.files_state(domain)) else {
         return Err(format!("This device holds no copy of {domain}."));
@@ -235,6 +256,9 @@ pub fn marks(link: &DomainLink) -> Arc<dyn keeper_ports::written::WrittenMarks> 
 }
 
 fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), String> {
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let Some(link) = hq.domain_link(domain) else {
         // A domain the person left says so rather than "no copy" (119.1).
         let left = hq.files_state(domain).is_some_and(|(server, state_dir)| {
@@ -251,6 +275,9 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
     } else {
         None
     };
+    if keeper_private::deadline_over() {
+        return Err("search_too_long".to_owned());
+    }
     let files = Files::new(
         &link.server,
         link.source.clone(),
@@ -628,5 +655,111 @@ mod tests {
         ensure_subscribed(&reopened_source, &reopened_files).expect("reopened subscribe");
         assert_eq!(reopened.subscribes.load(Ordering::SeqCst), base_units + 2);
         assert_eq!(reopened.set_windows.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cached_transfer_and_ensure_subscribed_abort_after_mutex_wait_on_deadline() {
+        use super::{SUBSCRIBED, TRANSFERS};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::PoisonError;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().expect("dir");
+
+        // 1. Cancellation while waiting on `TRANSFERS` mutex aborts before
+        // constructing or caching a `StoreTransfer`.
+        {
+            let link = sample_link(
+                dir.path(),
+                "cancel-transfer",
+                "tok-cancel-transfer",
+                StoreSlot::default(),
+            );
+            let off = Arc::new(AtomicBool::new(false));
+            let entering = Arc::new(AtomicBool::new(false));
+
+            let guard = TRANSFERS.lock().unwrap_or_else(PoisonError::into_inner);
+            let worker_off = Arc::clone(&off);
+            let worker_entering = Arc::clone(&entering);
+            let handle = std::thread::spawn(move || {
+                keeper_private::with_deadline(
+                    Instant::now() + Duration::from_secs(60),
+                    worker_off,
+                    move || {
+                        worker_entering.store(true, Ordering::Release);
+                        cached_transfer(&link)
+                    },
+                )
+            });
+            while !entering.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            off.store(true, Ordering::SeqCst);
+            drop(guard);
+
+            let err = handle
+                .join()
+                .expect("joined")
+                .map(|_| ())
+                .expect_err("cancelled cached_transfer must fail");
+            assert_eq!(err, "search_too_long");
+        }
+
+        // 2. Cancellation while waiting on `SUBSCRIBED` mutex aborts before any
+        // `subscribe` or `set_window` RPC.
+        {
+            let head_row = |drives: Value| -> Map<String, Value> {
+                let mut row = Map::new();
+                row.insert("drives".to_owned(), drives);
+                row
+            };
+            let (counting, fake) = CountingReplica::new(dir.path(), "cancel-sub");
+            fake.replicate(vec![head_row(json!([{"name": "docs", "root_id": "r1"}]))]);
+            let source = Source {
+                database: "cancel-sub".to_owned(),
+                replica: Arc::clone(&counting) as Arc<dyn Replica>,
+                actor: "ana".to_owned(),
+                client: "c1".to_owned(),
+            };
+            let files = Files::new(
+                "https://hq.example.org",
+                source.clone(),
+                None,
+                &Layout::under(&dir.path().join("cancel-sub.files")),
+            )
+            .expect("files");
+
+            let off = Arc::new(AtomicBool::new(false));
+            let entering = Arc::new(AtomicBool::new(false));
+            let guard = SUBSCRIBED.lock().unwrap_or_else(PoisonError::into_inner);
+            let worker_off = Arc::clone(&off);
+            let worker_entering = Arc::clone(&entering);
+            let worker_source = source.clone();
+            let handle = std::thread::spawn(move || {
+                keeper_private::with_deadline(
+                    Instant::now() + Duration::from_secs(60),
+                    worker_off,
+                    move || {
+                        worker_entering.store(true, Ordering::Release);
+                        ensure_subscribed(&worker_source, &files)
+                    },
+                )
+            });
+            while !entering.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            off.store(true, Ordering::SeqCst);
+            drop(guard);
+
+            let err = handle
+                .join()
+                .expect("joined")
+                .expect_err("cancelled ensure_subscribed must fail");
+            assert_eq!(err, "search_too_long");
+            assert_eq!(counting.subscribes.load(Ordering::SeqCst), 0);
+            assert_eq!(counting.set_windows.load(Ordering::SeqCst), 0);
+        }
     }
 }

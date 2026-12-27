@@ -272,14 +272,29 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] if the parent directory cannot be created,
     /// the database cannot be opened, or schema initialization fails.
     pub fn open(path: &Path, server: &str, domain: &str) -> Result<Self, FilesError> {
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| FilesError::Storage(format!("local: {e}")))?;
             }
         }
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
         let owner_epoch = crate::read_only::current_cache_epoch();
         let mut conn = rusqlite::Connection::open(path).map_err(db_err)?;
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")
             .map_err(db_err)?;
@@ -289,11 +304,23 @@ impl LocalStore {
         let cache_path = crate::read_only::cache_path_key(path);
         let until = std::time::Instant::now() + BUSY_TIMEOUT;
         while let Err(error) = Self::prepare(&conn) {
+            if keeper_private::deadline_over() {
+                crate::read_only::invalidate_bindings_on_error(&cache_path);
+                return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                    "search_too_long".to_owned(),
+                )));
+            }
             if !is_busy(&error) || std::time::Instant::now() >= until {
                 crate::read_only::invalidate_bindings_on_error(&cache_path);
                 return Err(db_err(error));
             }
             std::thread::sleep(BUSY_AGAIN);
+        }
+        if keeper_private::deadline_over() {
+            crate::read_only::invalidate_bindings_on_error(&cache_path);
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
         }
         crate::read_only::refresh_bindings_from_conn(&cache_path, owner_epoch, &mut conn, false);
         Ok(Self {
@@ -2950,10 +2977,22 @@ impl LocalStore {
     }
 
     fn conn(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, FilesError> {
-        self.conn
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
+        let guard = self
+            .conn
             .as_ref()
             .map(|conn| conn.lock().unwrap_or_else(PoisonError::into_inner))
-            .ok_or_else(|| FilesError::Storage("local: store is closed".to_owned()))
+            .ok_or_else(|| FilesError::Storage("local: store is closed".to_owned()))?;
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
+        Ok(guard)
     }
 }
 
