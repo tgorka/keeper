@@ -150,8 +150,9 @@ pub fn projection(data_dir: &Path, server: &ServerUrl, database: &str, actor: &s
 }
 
 /// The databases of `server` this device already holds a replica of for
-/// `actor`, by name. Refuses symlinked server/database directories and
-/// symlinked replica files (never following links).
+/// `actor`, by name. Refuses symlinked server/database directories, symlinked
+/// replica files, and symlinked files-state / sidecar paths (never following
+/// links).
 pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {
     if reject_linked_server_dir(data_dir, server).is_err() {
         return Vec::new();
@@ -165,16 +166,11 @@ pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {
         .filter_map(|entry| entry.file_name().into_string().ok())
         .filter(|name| is_database_name(name))
         .filter(|name| {
-            let Ok(dmeta) = std::fs::symlink_metadata(sdir.join(name)) else {
-                return false;
-            };
-            if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
-                return false;
-            }
-            matches!(
-                std::fs::symlink_metadata(replica(data_dir, server, name, actor)),
-                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file()
-            )
+            is_safe_replica_path(data_dir, server, name, actor)
+                && matches!(
+                    std::fs::symlink_metadata(replica(data_dir, server, name, actor)),
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.is_file()
+                )
         })
         .collect();
     names.sort();
@@ -300,10 +296,22 @@ pub fn held_strict(
         };
         let has_waiting =
             match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "waiting settings path is a symbolic link",
+                    ));
+                }
                 Ok(_) => true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error),
             };
+        if !is_safe_replica_path(data_dir, server, &name, actor) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "database files state or sidecar path is symlinked or unreadable",
+            ));
+        }
         if has_replica || has_waiting {
             names.push(name);
         }
@@ -376,10 +384,20 @@ pub fn is_safe_replica_path(
     }
     let fstate = files_state(data_dir, server, database, actor);
     match std::fs::symlink_metadata(&fstate) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-        Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return false,
+        Ok(_) => {}
     }
+    for sidecar in beside_replica(data_dir, server, database, actor) {
+        match std::fs::symlink_metadata(&sidecar) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(_) => {}
+        }
+    }
+    true
 }
 
 /// Best-effort conservative inventory while metadata or a database directory is
@@ -437,10 +455,18 @@ pub fn held_or_unreadable(
         };
         let waiting_state =
             match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
+                Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "waiting settings path is a symbolic link",
+                )),
                 Ok(_) => Ok(true),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(error) => Err(error),
             };
+        if !is_safe_replica_path(data_dir, server, &name, actor) {
+            inv.uninspectable.push(name);
+            continue;
+        }
         match (replica_state, waiting_state) {
             (Err(_), _) | (_, Err(_)) => inv.uninspectable.push(name),
             (Ok(true), _) | (_, Ok(true)) => inv.held.push(name),

@@ -3609,6 +3609,73 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
                 .is_stale("crew", "ana"),
             "symlinked database directory still retains conservative internal marker"
         );
+        // Round-25 Finding #2 (`pair_redeem` must also exclude unsafe symlinked
+        // listed domains from `authorization.open` even with no stale marker):
+        std::fs::remove_file(databases::waiting_stale_file(&world.data_dir(), &address))
+            .expect("clear stale file to prove pair_redeem checks path directly");
+        *lock(&world.routes.redeem_discovery) = Some(described(&hers()));
+        server.online.store(true, Ordering::SeqCst);
+        hq2.pair_redeem("0123456789ABCDEFGHJKMNPQ")
+            .await
+            .expect("pair_redeem succeeds while deferring symlinked crew");
+        assert!(
+            !databases::Authorization::load(&world.data_dir(), &address)
+                .open
+                .contains(&"crew".to_owned()),
+            "pair_redeem must NOT persist symlinked crew in authorization.open"
+        );
+        assert!(
+            !hq2.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "pair_redeem must NOT admit symlinked crew into inner.dbs"
+        );
+        hq2.shutdown().await;
+
+        // 42b. Round-25 Finding #1 (real `crew/ana.sqlite` + symlinked
+        //      `crew/ana.files` -> external directory): offline startup MUST
+        //      NOT admit `crew`, `domain_here` MUST NOT expose the symlinked
+        //      files-state path, and departure MUST NOT run `local::leave` on
+        //      the symlink target!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        hq.shutdown().await;
+        let outside_files = tempfile::tempdir().expect("outside files target");
+        let outside_cache = outside_files.path().join("cache");
+        std::fs::create_dir_all(&outside_cache).expect("mkdir outside cache");
+        let outside_sentinel = outside_cache.join("sentinel");
+        std::fs::write(&outside_sentinel, b"keep-files").expect("seed outside sentinel");
+        let fstate = databases::files_state(&world.data_dir(), &address, "crew", "ana");
+        if fstate.exists() {
+            std::fs::remove_dir_all(&fstate).expect("remove real files dir");
+        }
+        symlink(outside_files.path(), &fstate).expect("symlink crew/ana.files -> outside_files");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        assert!(
+            !hq2.status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "offline startup must NOT admit crew when crew/ana.files is a symlink"
+        );
+        assert!(
+            hq2.domain_here("crew").is_none(),
+            "domain_here must NOT return a symlinked files-state path"
+        );
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("departure omitting crew with symlinked .files defers cleanup");
+        assert!(
+            outside_sentinel.exists(),
+            "departure MUST NOT run local::leave through a symlinked <actor>.files directory"
+        );
         hq2.shutdown().await;
 
         // 43. Round-24 Finding #1 (combine #22 + #41: corrupt `waiting-stale.json`

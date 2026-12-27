@@ -1967,7 +1967,14 @@ impl Hq {
                     }
                     for name in &omitted_held {
                         let (drop_ok, confirmed_actor_replica, replica_present_or_unreadable) =
-                            if databases::is_real_database_dir(&data_dir, &server, name) {
+                            if databases::is_real_database_dir(&data_dir, &server, name)
+                                && databases::is_safe_replica_path(
+                                    &data_dir,
+                                    &server,
+                                    name,
+                                    &pairing.actor_id,
+                                )
+                            {
                                 let state_dir = databases::files_state(
                                     &data_dir,
                                     &server,
@@ -2469,7 +2476,9 @@ impl Hq {
             // device's rows; pinned files stay in their folders (119.1,
             // DF/AD-13). The search index goes with it, as the text of the
             // same files is in it (JS/AD-2).
-            let left_files = if databases::is_real_database_dir(&data_dir, &server, name) {
+            let left_files = if databases::is_real_database_dir(&data_dir, &server, name)
+                && databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
+            {
                 let state_dir = databases::files_state(&data_dir, &server, name, &pairing.actor_id);
                 let index = databases::search_index(&data_dir, &server, name, &pairing.actor_id);
                 let (server_name, domain) = (server.as_str().to_owned(), name.clone());
@@ -2576,6 +2585,7 @@ impl Hq {
             let (drop_ok, confirmed_actor_replica, replica_present_or_unreadable) =
                 if !uninspectable_omitted.contains(name)
                     && databases::is_real_database_dir(&data_dir, &server, name)
+                    && databases::is_safe_replica_path(&data_dir, &server, name, &pairing.actor_id)
                 {
                     let state_dir =
                         databases::files_state(&data_dir, &server, name, &pairing.actor_id);
@@ -2888,6 +2898,15 @@ impl Hq {
         database: &str,
         actor: &str,
     ) -> bool {
+        if !databases::is_real_database_dir(data_dir, server, database)
+            || !databases::is_safe_replica_path(data_dir, server, database, actor)
+        {
+            tracing::warn!(
+                database,
+                "refusing to delete a domain copy through a symlinked or unreadable path"
+            );
+            return false;
+        }
         let replica = databases::replica(data_dir, server, database, actor);
         let beside = databases::beside_replica(data_dir, server, database, actor);
         let waiting = databases::settings_waiting(data_dir, server, database, actor);
@@ -4037,9 +4056,14 @@ impl Hq {
                 }
             }
         }
-        if !deferred.is_empty() {
-            authorization.open.retain(|open| !deferred.contains(open));
-        }
+        // Exclude BOTH deferred drains AND any listed domain whose server/db
+        // directory, replica file, files state, or sidecars are symlinked or
+        // unreadable so neither `pair_redeem` nor `signin::keep_enrolled` can
+        // persist unsafe domains into `authorization.json`.
+        authorization.open.retain(|open| {
+            !deferred.contains(open)
+                && databases::is_safe_replica_path(data_dir, server, open, actor_id)
+        });
         Ok(reset_guard)
     }
 }
