@@ -14,8 +14,10 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "zustand";
+import { workBegan } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { newElementId } from "@/lib/keeperbook/format";
+import { inHand } from "@/lib/keeperbook/in-hand";
 import { inkColor } from "@/lib/keeperbook/page-style";
 import { lampWords } from "@/lib/keeperbook/session/sentences";
 import { TEMPLATES } from "@/lib/keeperbook/templates";
@@ -313,8 +315,16 @@ function OpenPage(props: KeeperbookPageProps) {
   useEffect(() => steps.follow(), [steps]);
 
   const commitText = useRef<(() => void) | null>(null);
-  const { asked, stay, goAnyway, busyWith, leave, canLeave } = useLeaving(session, () =>
+  const { asked, stay, goAnyway, busyWith, putDown, leave, canLeave } = useLeaving(session, () =>
     commitText.current?.(),
+  );
+  useEffect(
+    () =>
+      inHand(() => {
+        surface.current?.finishGesture();
+        return putDown();
+      }),
+    [putDown],
   );
   /** Counts what the person did by hand; what ends later may ask whether they have gone on. */
   const doings = useRef(0);
@@ -411,10 +421,10 @@ function OpenPage(props: KeeperbookPageProps) {
     });
   }, []);
 
-  /** `at` in client coordinates, or `null` for the middle of what is on the screen. */
+  /** `at` in client coordinates, or `null` for the middle of what is on the screen. Answers whether the picture is on the page. */
   const addPicture = useCallback(
-    async (file: File, at: { readonly x: number; readonly y: number } | null) => {
-      if (!writable) return;
+    async (file: File, at: { readonly x: number; readonly y: number } | null): Promise<boolean> => {
+      if (!writable) return false;
       commitText.current?.();
       const area = root?.getBoundingClientRect();
       const from = at ?? {
@@ -433,7 +443,7 @@ function OpenPage(props: KeeperbookPageProps) {
       const before = doings.current;
       if (!isPicture(file)) {
         tell("Couldn’t open this picture.");
-        return;
+        return false;
       }
       let picture: Awaited<ReturnType<typeof openPicture>>;
       try {
@@ -441,18 +451,18 @@ function OpenPage(props: KeeperbookPageProps) {
       } catch (error) {
         logFailure("keeperbook.picture.open")(error);
         if (here.current) tell("Couldn’t open this picture.");
-        return;
+        return false;
       }
       if (!here.current) {
         URL.revokeObjectURL(picture.url);
-        return;
+        return false;
       }
       openedUrls.current.push(picture.url);
       const key = newElementId();
       setPending((all) => [...all, { key, box: boxNow(picture) }]);
       try {
         const src = await session.addImage(file, file.name);
-        if (!here.current) return;
+        if (!here.current) return false;
         const box = boxNow(picture);
         const element: ImageElement = {
           type: "image",
@@ -474,16 +484,18 @@ function OpenPage(props: KeeperbookPageProps) {
           : [];
         if (added.length === 0) {
           tell("Couldn’t add this picture.");
-          return;
+          return false;
         }
         touch(element.id);
         // Somebody who went on writing keeps the pen; the picture waits to be chosen.
-        if (doings.current !== before || commitText.current !== null) return;
+        if (doings.current !== before || commitText.current !== null) return true;
         tools.getState().choose("lasso");
         surface.current?.select([element.id]);
+        return true;
       } catch (error) {
         logFailure("keeperbook.picture.add")(error);
         if (here.current) tell("Couldn’t add this picture.");
+        return false;
       } finally {
         if (here.current) setPending((all) => all.filter((one) => one.key !== key));
       }
@@ -491,8 +503,21 @@ function OpenPage(props: KeeperbookPageProps) {
     [model, session, root, tools, touch, tell, writable],
   );
 
+  /** Pictures, and copies from another page, that are on their way here. */
+  const [coming, setComing] = useState(0);
+  const onComing = useCallback(
+    (all: Promise<boolean>) => {
+      setComing((n) => n + 1);
+      const ended = () => {
+        if (here.current) setComing((n) => n - 1);
+      };
+      busyWith(all, (came) => came).then(ended, ended);
+    },
+    [busyWith],
+  );
+
   /** What only this window has: ink its device refused to keep, a picture that is not stored yet. */
-  const unkept = state.notice === "device_failed" || pending.length > 0;
+  const unkept = state.notice === "device_failed" || coming > 0;
   const { onHolds } = props;
   useEffect(() => onHolds?.({ canLeave, unkept }), [onHolds, canLeave, unkept]);
   useEffect(() => () => onHolds?.(null), [onHolds]);
@@ -508,11 +533,11 @@ function OpenPage(props: KeeperbookPageProps) {
       if (isTyping(target) && event.clipboardData?.getData("text/plain")) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      void busyWith(addPicture(file, null));
+      onComing(addPicture(file, null));
     };
     window.addEventListener("paste", onPaste, true);
     return () => window.removeEventListener("paste", onPaste, true);
-  }, [isMine, addPicture, busyWith]);
+  }, [isMine, addPicture, onComing]);
 
   // --- menus and tools -------------------------------------------------------------------------------------------
 
@@ -635,6 +660,8 @@ function OpenPage(props: KeeperbookPageProps) {
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
       if (gesture !== null) {
+        // Who only looks around does nothing that could be lost.
+        if (gesture !== "pan" && gesture !== "zoom") workBegan();
         doings.current += 1;
         closeMenu();
       }
@@ -1176,7 +1203,7 @@ function OpenPage(props: KeeperbookPageProps) {
             event.preventDefault();
             event.stopPropagation();
             if (file !== undefined)
-              void busyWith(addPicture(file, { x: event.clientX, y: event.clientY }));
+              onComing(addPicture(file, { x: event.clientX, y: event.clientY }));
           }}
         >
           {header && (
@@ -1238,6 +1265,7 @@ function OpenPage(props: KeeperbookPageProps) {
                   onRoom={(rows) => say(rowsWords(rows))}
                   onView={setView}
                   onTouch={touch}
+                  onComing={onComing}
                   onPlaceText={placeText}
                   front={
                     <>
@@ -1434,7 +1462,7 @@ function OpenPage(props: KeeperbookPageProps) {
             onChange={(event) => {
               const file = event.target.files?.[0];
               event.target.value = "";
-              if (file !== undefined) void busyWith(addPicture(file, null));
+              if (file !== undefined) onComing(addPicture(file, null));
             }}
           />
 
@@ -1491,7 +1519,10 @@ function OpenPage(props: KeeperbookPageProps) {
                   title={doc.meta.title}
                   present={() => model.doc.meta.title}
                   onDone={closeMenu}
-                  onRename={(title, over) => busyWith(rename(title, over))}
+                  // Its answer is the newer name somebody else gave it: then this one was not taken.
+                  onRename={(title, over) =>
+                    busyWith(rename(title, over), (newer) => newer === null)
+                  }
                 />
               )}
               {menu === "more" && (
