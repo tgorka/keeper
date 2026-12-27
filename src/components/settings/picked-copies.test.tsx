@@ -7,7 +7,10 @@ const left = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/ipc/client", () => ({ pickedLeft: left }));
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
-beforeEach(() => left.mockReset());
+// In braces: a function that is returned here is called after the test.
+beforeEach(() => {
+  left.mockReset();
+});
 
 it("says what Rust says and names each copy, two of one name too", async () => {
   left.mockResolvedValue({ sentence: "2 copies are here.", files: ["a.pdf, 1 KB", "a.pdf, 1 KB"] });
