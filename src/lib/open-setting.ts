@@ -18,6 +18,7 @@ import { nodeLink } from "@/lib/links/keeper-link";
 import { landOnRiverNodeNow, landOnRiverNow } from "@/lib/places/requested-place";
 import { categoryOf, type SettingsSectionId } from "@/lib/settings-categories";
 import { settingsSurfaceOf } from "@/lib/settings-surface";
+import { hiddenViews } from "@/lib/stores/hidden-views";
 import { askForTexts, openFolderTexts } from "@/lib/stores/proposed-texts";
 import { settingsStoneStore } from "@/lib/stores/settings-stone";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
@@ -107,7 +108,8 @@ export function openProposedTexts({
           title: title ?? located.title,
         });
       },
-      onMissing: inSettings,
+      // With no Settings either, the map says itself that it is not there.
+      onMissing: hiddenViews().includes("settings") ? undefined : inSettings,
     });
     if (landed) {
       return true;

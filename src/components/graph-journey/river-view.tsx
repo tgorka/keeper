@@ -164,7 +164,7 @@ import {
   useKeptSearches,
 } from "./places/kept-search";
 import { type PlaceKey, placeKey, pointerStep } from "./places/keys";
-import { linksOf } from "./places/links";
+import { type Located, linksOf } from "./places/links";
 import { askingFirst, PINS_PLACE, pinsPlace, searchesPlace, withMapSettings } from "./places/own";
 import { PinnedLine } from "./places/pinned-line";
 import { flagOf, type Here, pinKey } from "./places/pins";
@@ -281,13 +281,10 @@ function Landscape({ id }: { id: LandscapeId }) {
   );
 }
 
-/**
- * Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. Not of
- * a drive in `hidden`, whose folder has to come back to the map first.
- */
-function isStone(map: Atlas | null, hidden: readonly string[], focus: string, to: string): boolean {
+/** Whether the stone `focus` is `to`: that node, or the root a drive's own folder is folded into. */
+function isStone(map: Atlas | null, focus: string, to: string): boolean {
   if (sameFocus(focus, to) || map === null) return sameFocus(focus, to);
-  const folders = map.foldersOf(focus).filter(({ drive }) => !hidden.includes(driveKey(drive)));
+  const folders = map.foldersOf(focus);
   return map
     .placesOf(to)
     .some((one) =>
@@ -2684,13 +2681,17 @@ export default function RiverView({
   const shownHiddenRef = useRef(shown.hidden);
   shownHiddenRef.current = shown.hidden;
 
-  /** Navigate to a node of the map once any open file has approved leaving. */
-  const navigateToNode = (hit: FinderHit, through: string | null = null) => {
+  /**
+   * Navigate to a node of the map once any open file has approved leaving. A drive that is hidden comes
+   * back with it, also where the stone stood on already is the one it lies on.
+   */
+  const navigateToNode = ({ hit, drive }: Located, through: string | null = null) => {
     const liveFrame = frameRef.current;
     if (liveFrame === null) return;
+    if (shownHiddenRef.current.includes(driveKey(drive))) river.toggleDrive(drive);
     const folder = hit.node.kind === "Collection";
     const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
-    const there = isStone(atlasRef.current, shownHiddenRef.current, liveFrame.focus, to);
+    const there = isStone(atlasRef.current, liveFrame.focus, to);
     // The stone's own name, where `to` is folded into it: the walk and the selection know it by that.
     const at = there ? liveFrame.focus : to;
     // To what one stands on already is no going: nothing is behind it, and what is ahead stays.
@@ -2721,7 +2722,7 @@ export default function RiverView({
     const state = await places.links.read(link);
     // They have gone on meanwhile: nobody is moved from where they are now.
     if (asked !== walk.ticket()) return;
-    if (typeof state !== "string") goNode(state.hit, through);
+    if (typeof state !== "string") goNode(state, through);
     else setRefusal(ASTRAY[state]);
   };
   const awaitingNodeArrival = useRef<{
@@ -2740,7 +2741,7 @@ export default function RiverView({
       return;
     }
     if (frame === null) return;
-    const here = isStone(atlasRef.current, shown.hidden, frame.focus, waiting.targetId);
+    const here = isStone(atlasRef.current, frame.focus, waiting.targetId);
     const visible = !shown.hidden.includes(waiting.driveKey);
     if (here && visible && onPlace === null && !standing) {
       awaitingNodeArrival.current = null;
@@ -2800,10 +2801,9 @@ export default function RiverView({
           const { hit, drive } = state;
           const targetDriveKey = driveKey(drive);
           const hiddenBefore = shownHiddenRef.current.includes(targetDriveKey);
-          if (hiddenBefore) river.toggleDrive(drive);
           const folder = hit.node.kind === "Collection";
           const to = folder ? hit.node.id : (hit.collection?.id ?? liveFrame.focus);
-          const there = isStone(atlasRef.current, shownHiddenRef.current, liveFrame.focus, to);
+          const there = isStone(atlasRef.current, liveFrame.focus, to);
           const rawPlace = atlasRef.current
             ?.placesOf(hit.node.id)
             .find((p) => p.drive.server === drive.server && p.drive.domain === drive.domain);
@@ -2813,7 +2813,7 @@ export default function RiverView({
             node: rawPlace?.id ?? hit.node.id,
             title: hit.node.title,
           };
-          navigateToNode(hit);
+          navigateToNode(state);
           if (there && !hiddenBefore && onPlaceRef.current === null && !standingRef.current) {
             resolve(located);
           } else {
@@ -2863,7 +2863,7 @@ export default function RiverView({
     const folder = own || onlyFresh ? null : await places.folderOf(place);
     if (asked !== walk.ticket()) return false;
     if (folder !== null) {
-      goNode(folder.hit, through);
+      goNode(folder, through);
       return true;
     }
     if (FEATURE_STONE.get() === null) {
@@ -4364,7 +4364,7 @@ export default function RiverView({
         nodeId === null ? "gone" : await places.links.read(nodeLink(drive.domain, nodeId));
       if (asked !== walk.ticket()) return;
       setTopics(null);
-      if (typeof state !== "string") goNode(state.hit);
+      if (typeof state !== "string") goNode(state);
       // One that waits on this device is not drawn yet.
       setRefusal(state === "gone" ? `${sentence} The map shows it once it was sent.` : sentence);
       return;
@@ -4671,7 +4671,8 @@ export default function RiverView({
   // The breadcrumb ends with the selected row when it is one of the focus's own (Flow A step 6). A
   // search travels nowhere: what is picked on its stone is not said here (INV-14).
   const row =
-    frame === null || selection === null || selection.holder !== frame.focus
+    // A stone reached by one drive's id is the whole stone's once its frame lands.
+    frame === null || selection === null || !sameFocus(selection.holder, frame.focus)
       ? null
       : (rowOf(frame, selection.id) ?? selection.node);
   // A feature's own stone is at the top of the map, beside the drives' folders.
