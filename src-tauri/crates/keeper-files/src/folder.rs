@@ -351,10 +351,17 @@ impl DirHandle {
             }
             match statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(stat) => {
-                    items.push(item_of(
-                        OsStr::from_bytes(name.to_bytes()).to_os_string(),
-                        &stat,
-                    ));
+                    #[cfg_attr(not(test), allow(unused_mut))]
+                    let mut item =
+                        item_of(OsStr::from_bytes(name.to_bytes()).to_os_string(), &stat);
+                    #[cfg(test)]
+                    {
+                        item.dev = crate::local::held::effective_dev(
+                            &self.path.join(&item.name),
+                            item.dev,
+                        );
+                    }
+                    items.push(item);
                 }
                 Err(_) => incomplete = true,
             }
@@ -369,7 +376,11 @@ impl DirHandle {
         use rustix::fs::{statat, AtFlags};
         let stat = statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
         let item = item_of(OsString::new(), &stat);
-        Ok(item.sample.map(|sample| (item.dev, sample)))
+        #[cfg(test)]
+        let dev = crate::local::held::effective_dev(&self.path.join(name), item.dev);
+        #[cfg(not(test))]
+        let dev = item.dev;
+        Ok(item.sample.map(|sample| (dev, sample)))
     }
 
     /// The file `name` in this directory, opened to read, never through a
@@ -458,7 +469,11 @@ impl DirHandle {
     /// This directory's device and inode.
     pub(crate) fn id(&self) -> io::Result<(u64, u64)> {
         let item = item_of(OsString::new(), &rustix::fs::fstat(&self.fd)?);
-        Ok((item.dev, item.ino))
+        #[cfg(test)]
+        let dev = crate::local::held::effective_dev(&self.path, item.dev);
+        #[cfg(not(test))]
+        let dev = item.dev;
+        Ok((dev, item.ino))
     }
 
     /// Remove the file `name` in this directory, never through a link
@@ -579,16 +594,24 @@ impl DirHandle {
         self.rename_no_clobber(name, to, to_name)
     }
 
-    /// Best-effort no-clobber rename for exFAT-only paths where neither
-    /// `RENAME_NOREPLACE` nor hard links exist (copy fallback in
-    /// [`Self::link_or_copy`] and directory recovery). Never used for regular
-    /// user-file moves or private temp publication.
-    pub(crate) fn rename_exfat_if_absent(
+    /// Move the directory `name` here to `to_name` in `to` only while nothing
+    /// holds `to_name` there: tries atomic `rename_no_clobber` first, and where
+    /// the volume has none, verifies `name` is a real directory (never a file or
+    /// symlink) and `to_name` is absent before `rename_over` (on POSIX, renaming
+    /// a directory onto a regular file or non-empty directory fails atomically
+    /// with `ENOTDIR`/`ENOTEMPTY`).
+    pub(crate) fn rename_dir_if_absent(
         &self,
         name: &OsStr,
         to: &DirHandle,
         to_name: &OsStr,
     ) -> io::Result<()> {
+        if self.stamp(name)?.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a directory",
+            ));
+        }
         match self.rename_no_clobber(name, to, to_name) {
             Err(error)
                 if no_clobber_unsupported(&error)
@@ -608,8 +631,8 @@ impl DirHandle {
     /// The regular file `name` here as `to_name` in `to` too, never over
     /// anything there: a hard link (`true`), or a copy where the volume
     /// cannot link (`false`). A copy is written under a name of keeper's
-    /// beside `to_name` and flushed, and only then takes `to_name`
-    /// ([`Self::rename_if_absent`]): nothing partial is ever at `to_name`.
+    /// beside `to_name` and flushed, and only then takes `to_name` atomically
+    /// ([`Self::publish_if_absent`]): nothing partial is ever at `to_name`.
     pub(crate) fn link_or_copy(
         &self,
         name: &OsStr,
@@ -654,7 +677,7 @@ impl DirHandle {
         if copied.is_ok() {
             seam::mid_copy(&to.path.join(to_name));
         }
-        let placed = copied.and_then(|()| to.rename_exfat_if_absent(&temp, to, to_name));
+        let placed = copied.and_then(|()| to.publish_if_absent(&temp, to, to_name));
         if let Err(error) = placed {
             let _ = rustix::fs::unlinkat(&to.fd, &temp, AtFlags::empty());
             return Err(error);
@@ -1014,37 +1037,47 @@ impl DirHandle {
         Ok(())
     }
 
-    /// Move `name` here to `to_name` in `to` right after a look finds
-    /// nothing holding `to_name` there.
+    /// Move `name` here to `to_name` in `to` atomically only while nothing
+    /// holds `to_name` there: requires an atomic no-clobber rename and refuses
+    /// cleanly where unavailable rather than doing a racy check-then-rename.
     pub(crate) fn rename_if_absent(
         &self,
         name: &OsStr,
         to: &DirHandle,
         to_name: &OsStr,
     ) -> io::Result<()> {
-        let target = to.path.join(to_name);
-        match std::fs::symlink_metadata(&target) {
-            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                std::fs::rename(self.path.join(name), target)
-            }
-            Err(error) => Err(error),
-        }
+        self.rename_no_clobber(name, to, to_name)
     }
 
-    pub(crate) fn rename_exfat_if_absent(
+    /// Move the directory `name` here to `to_name` in `to` only while nothing
+    /// holds `to_name` there: verifies `name` is a real directory (never a file
+    /// or symlink) before renaming; on Windows `MoveFileExW` on a directory
+    /// source never overwrites an existing file or directory.
+    pub(crate) fn rename_dir_if_absent(
         &self,
         name: &OsStr,
         to: &DirHandle,
         to_name: &OsStr,
     ) -> io::Result<()> {
-        self.rename_if_absent(name, to, to_name)
+        let from = self.path.join(name);
+        if !std::fs::symlink_metadata(&from)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a directory",
+            ));
+        }
+        let target = to.path.join(to_name);
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => std::fs::rename(from, target),
+            Err(error) => Err(error),
+        }
     }
 
     /// The regular file `name` here as `to_name` in `to` too, never over
     /// anything there: a hard link (`true`), or a copy (`false`), written
     /// under a name of keeper's beside `to_name`, flushed, and only then
-    /// moved to `to_name`: nothing partial is ever at `to_name`.
+    /// published atomically via [`Self::publish_if_absent`].
     pub(crate) fn link_or_copy(
         &self,
         name: &OsStr,
@@ -1068,7 +1101,7 @@ impl DirHandle {
             .open(to.path.join(&temp))?;
         let copied = io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
         drop(file);
-        let placed = copied.and_then(|()| to.rename_exfat_if_absent(&temp, to, to_name));
+        let placed = copied.and_then(|()| to.publish_if_absent(&temp, to, to_name));
         if let Err(error) = placed {
             let _ = std::fs::remove_file(to.path.join(&temp));
             return Err(error);
@@ -1381,13 +1414,13 @@ mod tests {
     use super::{marker_name, write_marker, DirHandle, ItemKind, Marker};
     use keeper_folder::volume::MARKER_DIR;
 
-    /// Where a volume cannot link (exFAT), the copy is written beside its
-    /// name and takes it only whole: a crash mid-copy never leaves a part of
-    /// the file at the name, and a name taken meanwhile is never written
-    /// over nor left with keeper's part beside it.
+    /// Where a volume cannot link (exFAT with `RENAME_NOREPLACE`), the copy is
+    /// written beside its name and takes it only whole: a crash mid-copy never
+    /// leaves a part of the file at the name, and a name taken meanwhile is
+    /// never written over nor left with keeper's part beside it.
     #[test]
     fn a_copy_reaches_its_name_only_whole() {
-        use super::seam::{MID_COPY, NO_CLOBBER, NO_LINK};
+        use super::seam::{MID_COPY, NO_LINK};
         let folder = tempfile::TempDir::new().expect("folder");
         std::fs::create_dir(folder.path().join("from")).expect("from");
         std::fs::create_dir(folder.path().join("to")).expect("to");
@@ -1395,7 +1428,6 @@ mod tests {
         let from = DirHandle::open(&folder.path().join("from")).expect("from");
         let to = DirHandle::open(&folder.path().join("to")).expect("to");
         NO_LINK.with(|on| on.set(true));
-        NO_CLOBBER.with(|on| on.set(true));
         let partial = std::rc::Rc::new(std::cell::Cell::new(None));
         let seen = std::rc::Rc::clone(&partial);
         MID_COPY.with(|hook| {
@@ -1414,6 +1446,7 @@ mod tests {
         );
         std::fs::write(folder.path().join("to/b.txt"), b"a save").expect("b");
         let taken = from.link_or_copy("a.txt".as_ref(), &to, "b.txt".as_ref());
+        NO_LINK.with(|on| on.set(false));
         assert!(taken.is_err_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists));
         assert_eq!(
             std::fs::read(folder.path().join("to/b.txt")).expect("b"),
@@ -1608,5 +1641,54 @@ mod tests {
             b"user file"
         );
         assert!(!folder.path().join("b.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_or_copy_refuses_without_atomic_no_clobber() {
+        use super::seam::{NO_CLOBBER, NO_LINK};
+        let folder = tempfile::TempDir::new().expect("folder");
+        std::fs::create_dir(folder.path().join("from")).expect("from");
+        std::fs::create_dir(folder.path().join("to")).expect("to");
+        std::fs::write(folder.path().join("from/a.txt"), b"copy body").expect("a");
+        let from = DirHandle::open(&folder.path().join("from")).expect("from");
+        let to = DirHandle::open(&folder.path().join("to")).expect("to");
+        NO_LINK.with(|on| on.set(true));
+        NO_CLOBBER.with(|on| on.set(true));
+        let res = from.link_or_copy("a.txt".as_ref(), &to, "c.txt".as_ref());
+        NO_CLOBBER.with(|on| on.set(false));
+        NO_LINK.with(|on| on.set(false));
+        assert!(
+            res.is_err(),
+            "link_or_copy must refuse rather than publishing via non-atomic statat+rename_over"
+        );
+        assert!(!folder.path().join("to/c.txt").exists());
+        let left: Vec<_> = std::fs::read_dir(folder.path().join("to"))
+            .expect("to")
+            .collect();
+        assert!(left.is_empty(), "temp copy must be cleaned up: {left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_dir_if_absent_refuses_regular_file_and_symlink() {
+        use super::seam::NO_CLOBBER;
+        let folder = tempfile::TempDir::new().expect("folder");
+        let dir = DirHandle::open(folder.path()).expect("open");
+        std::fs::write(folder.path().join("regular.txt"), b"user").expect("file");
+        std::fs::create_dir(folder.path().join("real_dir")).expect("dir");
+        std::os::unix::fs::symlink(
+            folder.path().join("real_dir"),
+            folder.path().join("dir_link"),
+        )
+        .expect("symlink");
+        NO_CLOBBER.with(|on| on.set(true));
+        let file_res = dir.rename_dir_if_absent("regular.txt".as_ref(), &dir, "out".as_ref());
+        let link_res = dir.rename_dir_if_absent("dir_link".as_ref(), &dir, "out2".as_ref());
+        NO_CLOBBER.with(|on| on.set(false));
+        assert!(file_res.is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
+        assert!(link_res.is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
+        assert!(!folder.path().join("out").exists());
+        assert!(!folder.path().join("out2").exists());
     }
 }

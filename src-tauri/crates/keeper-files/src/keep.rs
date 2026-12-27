@@ -314,15 +314,15 @@ impl Files {
         if bound.generation != generation {
             return Ok(());
         }
-        let drive_dev = bound.dir.id().map_or(0, |(dev, _)| dev);
         let mut clean: Vec<&str> = Vec::new();
         let mut seen_updates: Vec<Seen> = Vec::new();
         let mut displaced: Vec<(u64, u64, &str)> = Vec::new();
+        let mut verified_in_place: Vec<(u64, u64)> = Vec::new();
         for was in &unsure {
             let Some((dir, leaf)) = reach(&bound.dir, &was.path) else {
                 continue;
             };
-            let Ok(Some((_, sample))) = dir.file(&leaf) else {
+            let Ok(Some((sample_dev, sample))) = dir.file(&leaf) else {
                 continue;
             };
             let Ok(mut file) = dir.open_file(&leaf) else {
@@ -334,7 +334,7 @@ impl Files {
             let Ok(read) = digest(&mut file) else {
                 continue;
             };
-            let Ok(Some((_, after))) = dir.file(&leaf) else {
+            let Ok(Some((after_dev, after))) = dir.file(&leaf) else {
                 continue;
             };
             let unchanged = before.size == after.size
@@ -342,10 +342,15 @@ impl Files {
                 && before.inode == after.inode
                 && after.size == sample.size
                 && after.mtime_ns == sample.mtime_ns
-                && after.inode == sample.inode;
+                && after.inode == sample.inode
+                && after_dev == sample_dev;
             if read == was.content_id && unchanged {
                 if was.inode != 0 && after.inode != was.inode {
-                    displaced.push((drive_dev, was.inode, was.content_id.as_str()));
+                    // `unsure` does not store a per-file device id (the file may have lived on a
+                    // nested mount), so record conservative unknown device `0`.
+                    displaced.push((0, was.inode, was.content_id.as_str()));
+                } else if was.inode != 0 {
+                    verified_in_place.push((after_dev, after.inode));
                 }
                 if !identity_of(was, &after) {
                     seen_updates.push(Seen {
@@ -362,13 +367,12 @@ impl Files {
             let _ = self.local.looked_at_in(
                 drive,
                 generation,
-                drive_dev,
                 &[],
                 &clean,
                 &seen_updates,
                 &[],
                 &displaced,
-                &[],
+                &verified_in_place,
             )?;
         }
         Ok(())

@@ -268,8 +268,12 @@ fn is_file(entry: &Entry) -> bool {
     entry.lifecycle == Lifecycle::Live && entry.kind == Kind::File
 }
 
-/// The file at `path` below `root`, `None` where none is; an error when that cannot be told.
-fn sample_at(root: &DirHandle, path: &str) -> std::io::Result<Option<(DirHandle, FileSample)>> {
+/// The file at `path` below `root` with its own per-file device id, `None` where none is;
+/// an error when that cannot be told.
+fn sample_at(
+    root: &DirHandle,
+    path: &str,
+) -> std::io::Result<Option<(DirHandle, u64, FileSample)>> {
     let (parents, leaf) = path.rsplit_once('/').unwrap_or(("", path));
     // A folder or a link at a name on the way is no file either.
     let missing = |error: std::io::Error| match error.kind() {
@@ -282,7 +286,7 @@ fn sample_at(root: &DirHandle, path: &str) -> std::io::Result<Option<(DirHandle,
         Err(error) => return missing(error),
     };
     match dir.file(OsStr::new(leaf)) {
-        Ok(Some((_, sample))) => Ok(Some((dir, sample))),
+        Ok(Some((dev, sample))) => Ok(Some((dir, dev, sample))),
         Ok(None) => Ok(None),
         Err(error) => missing(error),
     }
@@ -352,7 +356,7 @@ fn place(drive: &str, path: &str, entry_id: &str) -> Seen {
     }
 }
 
-fn hold(file: &Seen, sample: &FileSample, content_id: String, why: HeldWhy) -> Hold {
+fn hold(file: &Seen, dev: u64, sample: &FileSample, content_id: String, why: HeldWhy) -> Hold {
     Hold {
         file: Seen {
             content_id,
@@ -361,8 +365,92 @@ fn hold(file: &Seen, sample: &FileSample, content_id: String, why: HeldWhy) -> H
             inode: sample.inode,
             ..file.clone()
         },
+        dev,
         why,
         failed: None,
+    }
+}
+
+/// Pre-stop missing, unsure, or remembered file inodes indexed by per-file device id.
+struct MissingFiles {
+    /// Inodes whose pre-stop device id is unknown (`0`, e.g. `unsure`, `Missing`, or legacy
+    /// `held_id:` rows), matched conservatively across devices.
+    any_dev: HashSet<u64>,
+    /// Inodes scoped to a known non-zero per-file device id.
+    by_dev: HashMap<u64, HashSet<u64>>,
+}
+
+impl MissingFiles {
+    fn contains(&self, dev: u64, inode: u64) -> bool {
+        self.any_dev.contains(&inode)
+            || (dev == 0 && self.by_dev.values().any(|inodes| inodes.contains(&inode)))
+            || self
+                .by_dev
+                .get(&dev)
+                .is_some_and(|inodes| inodes.contains(&inode))
+    }
+}
+
+/// Whether a stored `hold` row (which does not carry a `dev` column in SQLite) matches
+/// `file_dev`, using the file's actual on-disk `st_dev` when still in place or its recorded
+/// per-file `held_id:` entry when moved — never substituting the drive root's `st_dev`.
+fn hold_matches_dev(
+    hold: &Hold,
+    folder: Option<&std::path::Path>,
+    remembered: &[crate::local::held::HeldIdentity],
+    file_dev: u64,
+) -> bool {
+    if file_dev == 0 {
+        return true;
+    }
+    if hold.dev != 0 {
+        return hold.dev == file_dev;
+    }
+    if let Some(folder) = folder {
+        let abs = folder.join(&hold.file.path);
+        if let Ok(Some(sample)) = FileSample::of(&abs) {
+            if identity_of(&hold.file, &sample) {
+                let held_dev = crate::local::held::dev_of(&abs);
+                return held_dev == 0 || held_dev == file_dev;
+            }
+        }
+    }
+    let mut saw_remembered = false;
+    for rem in remembered {
+        if rem.inode == hold.file.inode
+            && (rem.mtime_ns == 0
+                || (rem.mtime_ns == hold.file.mtime_ns && rem.size == hold.file.size))
+        {
+            saw_remembered = true;
+            if rem.matches_dev(file_dev) {
+                return true;
+            }
+        }
+    }
+    !saw_remembered
+}
+
+/// Reject final symbolic links and resolve `file` to its canonical regular-file path together
+/// with its real per-file `(dev, FileSample)`.
+pub(crate) fn canonical_regular_file(
+    file: &std::path::Path,
+) -> Result<Option<(std::path::PathBuf, u64, FileSample)>, FilesError> {
+    if std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(FilesError::PathRefused(format!(
+            "{} is a symbolic link",
+            file.display()
+        )));
+    }
+    let target = file.canonicalize().unwrap_or_else(|_| file.to_owned());
+    match std::fs::metadata(&target) {
+        Ok(meta) if meta.is_file() => Ok(Some((
+            target.clone(),
+            crate::local::held::dev_of_metadata(&target, &meta),
+            FileSample::from_metadata(&meta),
+        ))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Ok(None),
     }
 }
 
@@ -427,7 +515,6 @@ impl Files {
         let Ok(bound) = self.bound_folder(drive, folder)? else {
             return Ok(false);
         };
-        let drive_dev = bound.dir.id().map_or(0, |(dev, _)| dev);
         let all = unsure.iter().chain(&flights);
         let ids: Vec<&str> = all.map(|was| was.entry_id.as_str()).collect();
         let entries = self.entries_by_ids(&ids)?;
@@ -438,6 +525,8 @@ impl Files {
         let (still, anew): (Vec<&Seen>, Vec<&Seen>) =
             (unsure.iter()).partition(|was| rows.get(&was.entry_id) == Some(was));
         let mut sure: Vec<&str> = anew.iter().map(|was| was.entry_id.as_str()).collect();
+        // `seen`/`unsure` rows do not store a per-file device id (the file may live on a
+        // nested mount), so displaced pre-stop inodes record conservative unknown device `0`.
         let mut displaced: Vec<(u64, u64, &str)> = anew
             .iter()
             .filter(|was| {
@@ -446,13 +535,13 @@ impl Files {
                         .get(&was.entry_id)
                         .is_none_or(|now| now.inode != was.inode)
             })
-            .map(|was| (drive_dev, was.inode, was.content_id.as_str()))
+            .map(|was| (0, was.inode, was.content_id.as_str()))
             .collect();
         let mut seen_updates: Vec<Seen> = Vec::new();
         let mut verified_in_place: Vec<(u64, u64)> = Vec::new();
         let mut spelled = Spelled::new(&bound.dir);
         let look_at = |at: &str| match sample_at(&bound.dir, at) {
-            Ok(there) => Ok(there.map(|(_, sample)| sample)),
+            Ok(there) => Ok(there.map(|(_, dev, sample)| (dev, sample))),
             Err(_) => Err(()),
         };
         let looks: Vec<_> = still
@@ -472,7 +561,7 @@ impl Files {
             hook(self);
         }
         let written = looks.iter().filter_map(|(was, _, there)| {
-            let sample = there.as_ref().ok()?.as_ref()?;
+            let (_, sample) = there.as_ref().ok()?.as_ref()?;
             identity_of(was, sample).then_some(sample.ctime_ns)
         });
         let lately = written
@@ -491,8 +580,9 @@ impl Files {
             let entry = entries.get(&was.entry_id).filter(|entry| is_file(entry));
             // A new file whose put still waits has none yet.
             let awaited = waiting.contains(was.entry_id.as_str());
-            let gone =
-                |sample: &FileSample| hold(was, sample, was.content_id.clone(), HeldWhy::Missing);
+            let gone = |dev: u64, sample: &FileSample| {
+                hold(was, dev, sample, was.content_id.clone(), HeldWhy::Missing)
+            };
             // It may lie here under another name.
             let nothing = FileSample {
                 size: 0,
@@ -511,41 +601,49 @@ impl Files {
                 }
                 lost.push(was.entry_id.as_str());
             }
-            let held_as = |sample: &FileSample, content: String, why: HeldWhy| {
-                let mut held = hold(was, sample, content, why);
+            let held_as = |dev: u64, sample: &FileSample, content: String, why: HeldWhy| {
+                let mut held = hold(was, dev, sample, content, why);
                 held.file.path = at.clone().into_owned();
                 if unknown {
                     held.file.entry_id = String::new();
                 }
                 held
             };
-            let unread =
-                |sample: &FileSample| held_as(sample, sample.ctime_ns.to_string(), HeldWhy::Unread);
+            let unread = |dev: u64, sample: &FileSample| {
+                held_as(dev, sample, sample.ctime_ns.to_string(), HeldWhy::Unread)
+            };
             match there {
                 Err(()) => {
                     if was.inode != 0 {
-                        displaced.push((drive_dev, was.inode, was.content_id.as_str()));
+                        displaced.push((0, was.inode, was.content_id.as_str()));
                     }
-                    holds.push(unread(&nothing));
+                    holds.push(unread(0, &nothing));
                 }
-                Ok(None) if entry.is_some() || awaited => holds.push(gone(&nothing)),
+                Ok(None) if entry.is_some() || awaited => holds.push(gone(0, &nothing)),
                 Ok(None) => {
                     if was.inode != 0 {
-                        displaced.push((drive_dev, was.inode, was.content_id.as_str()));
+                        displaced.push((0, was.inode, was.content_id.as_str()));
                     }
                 }
                 // No fetch goes on into what is somebody's.
-                Ok(Some(sample)) if start.is_before(&sample) => {
+                Ok(Some((_, sample))) if start.is_before(&sample) => {
                     self.local.end_flight(&was.entry_id)?;
                     if was.inode != 0 && sample.inode != was.inode {
-                        displaced.push((drive_dev, was.inode, was.content_id.as_str()));
+                        displaced.push((0, was.inode, was.content_id.as_str()));
                     }
                 }
-                Ok(Some(sample)) if identity_of(was, &sample) && sample.ctime_ns < lately => {
+                Ok(Some((file_dev, sample)))
+                    if identity_of(was, &sample) && sample.ctime_ns < lately =>
+                {
                     if unknown && self.server_has(was)? {
-                        holds.push(held_as(&sample, was.content_id.clone(), HeldWhy::Loose));
+                        holds.push(held_as(
+                            file_dev,
+                            &sample,
+                            was.content_id.clone(),
+                            HeldWhy::Loose,
+                        ));
                     } else if !unknown && was.inode != 0 {
-                        verified_in_place.push((drive_dev, was.inode));
+                        verified_in_place.push((file_dev, was.inode));
                     }
                 }
                 Ok(Some(_)) if any && started.elapsed() >= within => {
@@ -553,18 +651,18 @@ impl Files {
                     continue;
                 }
                 // The drive has another file there: that one's row speaks of it.
-                Ok(Some(sample)) if self.is_anothers(was) => {
+                Ok(Some((_, sample))) if self.is_anothers(was) => {
                     if was.inode != 0 && sample.inode != was.inode {
-                        displaced.push((drive_dev, was.inode, was.content_id.as_str()));
+                        displaced.push((0, was.inode, was.content_id.as_str()));
                     }
                 }
                 Ok(Some(_)) => {
                     any = true;
-                    let Ok(Some((dir, sample))) = sample_at(&bound.dir, &at) else {
+                    let Ok(Some((dir, file_dev, sample))) = sample_at(&bound.dir, &at) else {
                         continue;
                     };
                     if was.inode != 0 && sample.inode != was.inode {
-                        displaced.push((drive_dev, was.inode, was.content_id.as_str()));
+                        displaced.push((0, was.inode, was.content_id.as_str()));
                     }
                     // Saved while the others were looked at.
                     if start.is_before(&sample) {
@@ -576,9 +674,9 @@ impl Files {
                     match content_of(&abs, &sample) {
                         None => {
                             if was.inode != 0 {
-                                displaced.push((drive_dev, was.inode, was.content_id.as_str()));
+                                displaced.push((0, was.inode, was.content_id.as_str()));
                             }
-                            holds.push(unread(&sample));
+                            holds.push(unread(file_dev, &sample));
                         }
                         // It is as its row says, or has what the drive has.
                         // Its row updates in the same transaction as any displaced pre-stop inode.
@@ -589,12 +687,14 @@ impl Files {
                                 }) =>
                         {
                             if unknown && self.server_has(was)? {
-                                holds.push(held_as(&sample, content, HeldWhy::Loose));
+                                holds.push(held_as(file_dev, &sample, content, HeldWhy::Loose));
                             } else if was.inode != 0 && !unknown {
                                 if sample.inode == was.inode {
-                                    verified_in_place.push((drive_dev, sample.inode));
+                                    verified_in_place.push((file_dev, sample.inode));
                                 }
-                                seen_updates.push(held_as(&sample, content, HeldWhy::Differs).file);
+                                seen_updates.push(
+                                    held_as(file_dev, &sample, content, HeldWhy::Differs).file,
+                                );
                             }
                         }
                         Some(_)
@@ -604,7 +704,7 @@ impl Files {
                                 && self.server_has(was)?
                                 && self.take_empty(&dir, &at, &sample) =>
                         {
-                            holds.extend(entry.map(|_| gone(&sample)));
+                            holds.extend(entry.map(|_| gone(file_dev, &sample)));
                         }
                         Some(content) => {
                             self.local.end_flight(&was.entry_id)?;
@@ -612,7 +712,7 @@ impl Files {
                                 true => HeldWhy::Loose,
                                 false => HeldWhy::Differs,
                             };
-                            holds.push(held_as(&sample, content, why));
+                            holds.push(held_as(file_dev, &sample, content, why));
                         }
                     }
                 }
@@ -623,7 +723,6 @@ impl Files {
                 if !self.note_looks(
                     drive,
                     &bound.generation,
-                    drive_dev,
                     &mut lost,
                     &mut sure,
                     &mut seen_updates,
@@ -639,7 +738,6 @@ impl Files {
         if !self.note_looks(
             drive,
             &bound.generation,
-            drive_dev,
             &mut lost,
             &mut sure,
             &mut seen_updates,
@@ -657,7 +755,6 @@ impl Files {
         &self,
         drive: &str,
         generation: &str,
-        drive_dev: u64,
         lost: &mut Vec<&str>,
         sure: &mut Vec<&str>,
         seen_updates: &mut Vec<Seen>,
@@ -672,7 +769,6 @@ impl Files {
         let kept = self.local.looked_at_in(
             drive,
             generation,
-            drive_dev,
             lost,
             sure,
             seen_updates,
@@ -808,12 +904,14 @@ impl Files {
         Ok(None)
     }
 
-    fn drive_dev(&self, drive: &str) -> u64 {
+    fn held_file_dev(&self, hold: &Hold) -> u64 {
         self.local
-            .folder_binding(drive)
+            .folder_binding(&hold.file.drive)
             .ok()
             .and_then(|binding| binding.folder)
-            .map_or(0, |folder| crate::local::held::dev_of(&folder))
+            .map_or(0, |folder| {
+                crate::local::held::dev_of(&folder.join(&hold.file.path))
+            })
     }
 
     /// Clear remembered post-stop file identities for this domain once every bound drive
@@ -923,8 +1021,8 @@ impl Files {
                         continue;
                     }
                     // The person chose Theirs for this file while it still lies at its place.
-                    self.local
-                        .release_held_note(&hold.file, crate::local::held::dev_of(folder))?;
+                    let file_dev = crate::local::held::dev_of(&folder.join(&hold.file.path));
+                    self.local.release_held_note(&hold.file, file_dev)?;
                 }
                 self.local.rehold(&hold, None)?;
                 self.local.forget_seen(&hold.file.entry_id)?;
@@ -955,11 +1053,12 @@ impl Files {
         let Ok(bound) = self.bound_folder(drive, folder)? else {
             return Ok(false);
         };
-        let drive_dev = bound.dir.id().map_or(0, |(dev, _)| dev);
         let there =
             || sample_at(&bound.dir, path).map_err(|error| FilesError::storage("look", &error));
         let mut handled_here = false;
-        if let Some((dir, sample)) = there()? {
+        let mut file_dev = 0;
+        if let Some((dir, dev, sample)) = there()? {
+            file_dev = dev;
             if !identity_of(&hold.file, &sample) {
                 // The drive's by now, or somebody's.
                 return Ok(true);
@@ -995,22 +1094,22 @@ impl Files {
             handled_here = true;
         }
         match there()? {
-            Some((_, sample)) => {
+            Some((_, _, sample)) => {
                 let done = !identity_of(&hold.file, &sample);
                 if done && handled_here {
-                    self.local.release_held_note(&hold.file, drive_dev)?;
+                    self.local.release_held_note(&hold.file, file_dev)?;
                 }
                 Ok(done)
             }
             None => {
                 if handled_here {
-                    self.local.release_held_note(&hold.file, drive_dev)?;
+                    self.local.release_held_note(&hold.file, file_dev)?;
                 }
                 // One that lies at another place here comes from there by itself.
                 let row = self.local.seen(&entry.id)?;
                 let lies = |row: &Seen| {
                     let there = sample_at(&bound.dir, &row.path);
-                    matches!(there, Ok(Some((_, sample))) if identity_of(row, &sample))
+                    matches!(there, Ok(Some((_, _, sample))) if identity_of(row, &sample))
                 };
                 if !row.is_some_and(|row| fold_path(&row.path) != fold_path(path) && lies(&row)) {
                     let listed = self.listed(entry)?;
@@ -1091,15 +1190,13 @@ impl Files {
             return self.local.holds(drive);
         }
         let mut all = Vec::new();
-        let mut drive_devs: HashMap<String, u64> = HashMap::new();
+        let mut drive_folders: HashMap<String, std::path::PathBuf> = HashMap::new();
         for row in self.local.drives()? {
-            if let Some(folder) = row.folder.as_deref() {
-                drive_devs.insert(row.drive.clone(), crate::local::held::dev_of(folder));
+            if let Some(folder) = row.folder {
+                drive_folders.insert(row.drive.clone(), folder);
             }
             all.extend(self.local.holds(&row.drive)?);
         }
-        drive_devs.insert(drive.to_owned(), disk.dev);
-        let same_dev = |a: u64, b: u64| a == 0 || b == 0 || a == b;
         let unsure_all = self.local.unsure_all()?;
         let remembered = self.local.remembered_holds()?;
         let start = self.local.start()?;
@@ -1168,11 +1265,12 @@ impl Files {
             let Some(indices) = by_inode.get(&hold.file.inode) else {
                 continue;
             };
-            let hold_dev = drive_devs.get(&hold.file.drive).copied().unwrap_or(0);
+            let hold_folder = drive_folders
+                .get(&hold.file.drive)
+                .map(std::path::PathBuf::as_path);
             for &at in indices {
                 let found = &disk.files[at];
-                let file_dev = crate::local::held::dev_of(&found.abs);
-                if !same_dev(hold_dev, file_dev) {
+                if !hold_matches_dev(hold, hold_folder, &remembered, found.dev) {
                     continue;
                 }
                 let matches = if hold.file.mtime_ns != 0 {
@@ -1227,12 +1325,15 @@ impl Files {
                 queued_places.insert(place);
                 moved.push(Hold {
                     file,
+                    dev: found.dev,
                     why,
                     failed: None,
                 });
             }
         }
         // Pre-stop unsure files from any drive that moved before their own drive walked.
+        // `unsure` does not store a per-file device id (the file may live on a nested mount),
+        // so match conservatively across devices rather than substituting the drive root's dev.
         for was in &unsure_all {
             if was.inode == 0 {
                 continue;
@@ -1240,13 +1341,8 @@ impl Files {
             let Some(indices) = by_inode.get(&was.inode) else {
                 continue;
             };
-            let was_dev = drive_devs.get(&was.drive).copied().unwrap_or(0);
             for &at in indices {
                 let found = &disk.files[at];
-                let file_dev = crate::local::held::dev_of(&found.abs);
-                if !same_dev(was_dev, file_dev) {
-                    continue;
-                }
                 let place = fold_path(&found.rel);
                 if was.drive == drive && place == fold_path(&was.path) {
                     continue;
@@ -1272,6 +1368,7 @@ impl Files {
                 queued_places.insert(place);
                 moved.push(Hold {
                     file,
+                    dev: found.dev,
                     why,
                     failed: None,
                 });
@@ -1287,8 +1384,7 @@ impl Files {
             };
             for &at in indices {
                 let found = &disk.files[at];
-                let file_dev = crate::local::held::dev_of(&found.abs);
-                if !rem.matches_dev(file_dev) {
+                if !rem.matches_dev(found.dev) {
                     continue;
                 }
                 let matches = if rem.mtime_ns != 0 {
@@ -1321,6 +1417,7 @@ impl Files {
                 queued_places.insert(place);
                 moved.push(Hold {
                     file,
+                    dev: found.dev,
                     why,
                     failed: None,
                 });
@@ -1329,7 +1426,7 @@ impl Files {
         if moved.is_empty() && all.iter().all(|hold| !of_here(hold)) {
             return Ok(Vec::new());
         }
-        self.local.looked_at(disk.dev, &[], &moved)?;
+        self.local.looked_at(&[], &moved)?;
         self.local.holds(drive)
     }
 
@@ -1372,9 +1469,9 @@ impl Files {
                     continue;
                 }
                 hold.file.entry_id.clone_from(&owner.id);
+                hold.dev = disk.file_at(&hold.file.path).map_or(0, |f| f.dev);
                 hold.why = HeldWhy::Differs;
-                self.local
-                    .looked_at(disk.dev, &[], std::slice::from_ref(&hold))?;
+                self.local.looked_at(&[], std::slice::from_ref(&hold))?;
             }
             let file = &hold.file;
             let there = disk.file_at(&file.path);
@@ -1415,7 +1512,8 @@ impl Files {
                         .is_some_and(|one| one.content_id.as_ref() == Some(&file.content_id)) =>
                 {
                     self.local.rehold(&hold, None)?;
-                    self.local.release_held_note(file, disk.dev)?;
+                    let file_dev = there.map_or(0, |f| f.dev);
+                    self.local.release_held_note(file, file_dev)?;
                 }
                 HeldWhy::Back => {}
                 HeldWhy::Missing if there.is_none() && !taken => {
@@ -1537,7 +1635,7 @@ impl Files {
         let moved: HashSet<(u64, u64, i128)> = gone
             .map(|seen| (seen.inode, seen.size, seen.mtime_ns))
             .collect();
-        let (were, start) = (self.missing_files(disk.dev)?, self.local.start()?);
+        let (were, start) = (self.missing_files()?, self.local.start()?);
         // Folders keeper knew by their device and inode: pre-stop snapshots are kept untouched
         // by mkdir, pin, and materialize until the walk finishes, so a file inside a renamed
         // folder is still traced back to its former place.
@@ -1643,7 +1741,7 @@ impl Files {
             let awaited = (!awaited_list.is_empty()).then_some(awaited_list.as_slice());
             let at = self::place(drive, &file.rel, id);
             let known = (&were, awaited, former.as_deref());
-            match self.judge(&scan.tree, &at, &file.abs, sample, known)? {
+            match self.judge(&scan.tree, &at, &file.abs, file.dev, sample, known)? {
                 Judged::Goes => {
                     judged.insert(file.rel.clone(), *sample);
                 }
@@ -1676,12 +1774,17 @@ impl Files {
                 ..self::place(drive, rel, "")
             };
             let failed = None;
-            holds.push(Hold { file, why, failed });
+            holds.push(Hold {
+                file,
+                dev: 0,
+                why,
+                failed,
+            });
         }
         let done = looked == Looked::Whole;
         if !self
             .local
-            .finish_walk(drive, &scan.generation, disk.dev, &holds, done)?
+            .finish_walk(drive, &scan.generation, &holds, done)?
         {
             judged.clear();
             return Ok(Looked::Again);
@@ -1692,36 +1795,36 @@ impl Files {
         Ok(looked)
     }
 
-    /// The files across all drives of this domain on `target_dev`, by inode, of which a row
-    /// spoke and which are missing, unsure, or remembered as held since the stop.
-    fn missing_files(&self, target_dev: u64) -> Result<HashSet<u64>, FilesError> {
-        let mut inodes = HashSet::new();
-        let mut drive_devs: HashMap<String, u64> = HashMap::new();
-        let same_dev = |dev: u64| dev == 0 || target_dev == 0 || dev == target_dev;
+    /// The files across all drives of this domain, indexed by per-file device id (or `0`
+    /// where unknown), of which a row spoke and which are missing, unsure, or remembered
+    /// as held since the stop.
+    fn missing_files(&self) -> Result<MissingFiles, FilesError> {
+        let mut any_dev = HashSet::new();
+        let mut by_dev: HashMap<u64, HashSet<u64>> = HashMap::new();
         for row in self.local.drives()? {
-            let row_dev = row.folder.as_deref().map_or(0, crate::local::held::dev_of);
-            drive_devs.insert(row.drive.clone(), row_dev);
-            if !same_dev(row_dev) {
-                continue;
-            }
             for hold in self.local.holds(&row.drive)? {
                 if matches!(hold.why, HeldWhy::Missing | HeldWhy::Back) && hold.file.inode != 0 {
-                    inodes.insert(hold.file.inode);
+                    // `held` does not store a per-file device id; keep conservative.
+                    any_dev.insert(hold.file.inode);
                 }
             }
         }
         for was in self.local.unsure_all()? {
-            let was_dev = drive_devs.get(&was.drive).copied().unwrap_or(0);
-            if was.inode != 0 && same_dev(was_dev) {
-                inodes.insert(was.inode);
+            if was.inode != 0 {
+                any_dev.insert(was.inode);
             }
         }
         for rem in self.local.remembered_holds()? {
-            if rem.inode != 0 && rem.matches_dev(target_dev) {
-                inodes.insert(rem.inode);
+            if rem.inode == 0 {
+                continue;
+            }
+            if rem.dev == 0 {
+                any_dev.insert(rem.inode);
+            } else {
+                by_dev.entry(rem.dev).or_default().insert(rem.inode);
             }
         }
-        Ok(inodes)
+        Ok(MissingFiles { any_dev, by_dev })
     }
 
     /// What a file at `at`, of which no row speaks, is after a stop, where the files `were`
@@ -1732,12 +1835,19 @@ impl Files {
         tree: &LiveTree<'_>,
         at: &Seen,
         abs: &std::path::Path,
+        file_dev: u64,
         sample: &FileSample,
-        (were, awaited, former): (&HashSet<u64>, Option<&[&str]>, Option<&str>),
+        (were, awaited, former): (&MissingFiles, Option<&[&str]>, Option<&str>),
     ) -> Result<Judged, FilesError> {
         let Some(content) = content_of(abs, sample) else {
             let changed = sample.ctime_ns.to_string();
-            return Ok(Judged::Held(hold(at, sample, changed, HeldWhy::Unread)));
+            return Ok(Judged::Held(hold(
+                at,
+                file_dev,
+                sample,
+                changed,
+                HeldWhy::Unread,
+            )));
         };
         let why = match tree.at(&at.path)? {
             Some(entry) if entry.content_id.as_ref() == Some(&content) => return Ok(Judged::Goes),
@@ -1754,7 +1864,7 @@ impl Files {
                 // hold it so it is not sent by itself, and never unlink without a drive copy.
                 Known::Stored => HeldWhy::Loose,
                 // The stop took its name back, and may have taken of what is in it.
-                _ if were.contains(&sample.inode) => HeldWhy::Loose,
+                _ if were.contains(file_dev, sample.inode) => HeldWhy::Loose,
                 // The stop may have brought back what went with the drive's file there, or at
                 // its former place inside a folder renamed before the look.
                 Known::HasNot
@@ -1769,7 +1879,7 @@ impl Files {
                 Known::Refused => HeldWhy::Loose,
             },
         };
-        Ok(Judged::Held(hold(at, sample, content, why)))
+        Ok(Judged::Held(hold(at, file_dev, sample, content, why)))
     }
 
     /// Whether the drive has or had a file at `former` (inside a renamed drive folder).
@@ -1905,7 +2015,7 @@ impl Files {
             return Ok(false);
         };
         let there = sample_at(&bound.dir, path);
-        Ok(matches!(there, Ok(Some((_, sample))) if identity_of(&hold.file, &sample)))
+        Ok(matches!(there, Ok(Some((_, _, sample))) if identity_of(&hold.file, &sample)))
     }
 
     /// How far the look at `drive`'s files is, and what it waits for.
@@ -1951,7 +2061,6 @@ impl Files {
         if choice != HeldChoice::Read && self.is_looked_at(drive)? {
             return Ok(0);
         }
-        let drive_dev = self.drive_dev(drive);
         let mut done = 0;
         let holds = self.local.holds(drive)?;
         if path.is_none()
@@ -1965,6 +2074,7 @@ impl Files {
                 continue;
             }
             let is_file = !matches!(hold.why, HeldWhy::Folder | HeldWhy::Back);
+            let file_dev = self.held_file_dev(&hold);
             let (to, doubt) = match (choice, hold.why) {
                 (HeldChoice::Mine, HeldWhy::Copy) if path.is_none() => continue,
                 // Nothing of theirs lies there to be sent, and its absence is no deletion.
@@ -1995,7 +2105,7 @@ impl Files {
                     continue;
                 }
             }
-            let changed = self.local.choose_row(&hold, to, doubt, let_go, drive_dev)?;
+            let changed = self.local.choose_row(&hold, to, doubt, let_go, file_dev)?;
             done += u32::from(changed);
         }
         Ok(done)
@@ -2052,7 +2162,7 @@ impl Files {
         if hold.why == HeldWhy::Folder {
             return Ok(take_folders(path));
         }
-        let Ok(Some((dir, sample))) = sample_at(&bound.dir, path) else {
+        let Ok(Some((dir, file_dev, sample))) = sample_at(&bound.dir, path) else {
             return Ok(false);
         };
         // Never the file of another row, whatever was held here before.
@@ -2068,8 +2178,7 @@ impl Files {
             && content_of(&dir.path().join(leaf(path)), &sample).as_deref() == content
             && self.take_file(&dir, leaf(path), &sample, &closed, content);
         if gone {
-            let drive_dev = bound.dir.id().map_or(0, |(dev, _)| dev);
-            let _ = self.local.release_held_note(&hold.file, drive_dev);
+            let _ = self.local.release_held_note(&hold.file, file_dev);
             if hold.why == HeldWhy::Stray {
                 take_folders(parent_of(path));
             }
@@ -2084,58 +2193,90 @@ impl Files {
     }
 
     /// Whether the bytes of `file` may go to the store for `target` now. Asked before they
-    /// do, for they go before the request that names them ([`Files::deliver`]).
+    /// do, for they go before the request that names them ([`Files::deliver`]). Returns the
+    /// canonical symlink-free path to read from.
     pub(crate) fn may_leave(
         &self,
         file: &std::path::Path,
         target: UploadTarget<'_>,
-    ) -> Result<(), FilesError> {
-        self.refuse_held_file(file)?;
+    ) -> Result<std::path::PathBuf, FilesError> {
+        let checked = self.refuse_held_file(file)?;
         let (UploadTarget::Create { parent_id: id, .. } | UploadTarget::Replace { entry_id: id }) =
             target;
-        let waits = self.still_looked_at(&json!({ "id": id }))?;
-        waits.map_or(Ok(()), Err)
+        if let Some(waits) = self.still_looked_at(&json!({ "id": id }))? {
+            return Err(waits);
+        }
+        Ok(checked.map_or_else(|| file.to_owned(), |(path, _, _)| path))
     }
 
     /// Refuse to send `file` as it lies in a drive's folder while it is to check there, or
     /// may be what a stop left of it: also under another name, and through a link.
-    pub(crate) fn refuse_held_file(&self, file: &std::path::Path) -> Result<(), FilesError> {
+    pub(crate) fn refuse_held_file(
+        &self,
+        file: &std::path::Path,
+    ) -> Result<Option<(std::path::PathBuf, u64, FileSample)>, FilesError> {
         self.refuse_held_file_for(file, None)
     }
 
     /// As [`Self::refuse_held_file`], allowing only the conflict-copy upload of a `Copy` hold
-    /// in place when `copy_of_entry` names that hold's own entry.
+    /// in place when `copy_of_entry` names that hold's own entry. Refuses final symbolic links
+    /// and returns the canonical target path plus its per-file `(dev, FileSample)` so callers
+    /// upload the exact verified regular file rather than re-traversing any symlink.
     pub(crate) fn refuse_held_file_for(
         &self,
         file: &std::path::Path,
         copy_of_entry: Option<&str>,
-    ) -> Result<(), FilesError> {
-        // Resolve symlinks first and sample the actual target bytes that upload would read.
+    ) -> Result<Option<(std::path::PathBuf, u64, FileSample)>, FilesError> {
+        let is_final_symlink =
+            std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink());
+        // Resolve symlinks first and sample the actual target bytes so links to held/unsure
+        // files still report `ToCheck` / `Looking`.
         let real = |path: &std::path::Path| path.canonicalize().unwrap_or_else(|_| path.to_owned());
         let target = real(file);
         let (sample, file_dev) = match std::fs::metadata(&target) {
             Ok(meta) if meta.is_file() => (
                 FileSample::from_metadata(&meta),
-                crate::local::held::dev_of_metadata(&meta),
+                crate::local::held::dev_of_metadata(&target, &meta),
             ),
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) => match FileSample::of(file) {
-                Ok(Some(sample)) => (sample, crate::local::held::dev_of(file)),
-                _ => return Ok(()),
-            },
+            Ok(_) => {
+                if is_final_symlink {
+                    return Err(FilesError::PathRefused(format!(
+                        "{} is a symbolic link",
+                        file.display()
+                    )));
+                }
+                return Ok(None);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if is_final_symlink {
+                    return Err(FilesError::PathRefused(format!(
+                        "{} is a symbolic link",
+                        file.display()
+                    )));
+                }
+                return Ok(None);
+            }
+            Err(_) => {
+                if is_final_symlink {
+                    return Err(FilesError::PathRefused(format!(
+                        "{} is a symbolic link",
+                        file.display()
+                    )));
+                }
+                match FileSample::of(file) {
+                    Ok(Some(sample)) => (sample, crate::local::held::dev_of(file)),
+                    _ => return Ok(None),
+                }
+            }
         };
         let start = self.local.start()?;
+        let remembered = self.local.remembered_holds()?;
         let mut copy_in_place = false;
-        let mut drive_devs: HashMap<String, u64> = HashMap::new();
-        let same_dev = |dev: u64| dev == 0 || file_dev == 0 || dev == file_dev;
         for row in self.local.drives()? {
             let Some(folder) = row.folder else {
                 continue;
             };
             let real_folder = real(&folder);
-            let drive_dev = crate::local::held::dev_of(&real_folder);
-            drive_devs.insert(row.drive.clone(), drive_dev);
             let below = target.strip_prefix(&real_folder).ok();
             let below = below.and_then(|below| below.to_str());
             let place = below.map(fold_path);
@@ -2159,7 +2300,8 @@ impl Files {
                 !is_allowed_copy(hold)
                     && (hold.why.is_to_check()
                         || matches!(hold.why, HeldWhy::Unread | HeldWhy::Copy))
-                    && ((same_dev(drive_dev) && identity_of(&hold.file, &sample))
+                    && ((hold_matches_dev(hold, Some(&real_folder), &remembered, file_dev)
+                        && identity_of(&hold.file, &sample))
                         || place.as_ref() == Some(&fold_path(&hold.file.path)))
             };
             if holds.iter().any(is_it) {
@@ -2168,17 +2310,17 @@ impl Files {
             }
         }
         if !copy_in_place {
-            if self.local.unsure_all()?.iter().any(|was| {
-                let was_dev = drive_devs.get(&was.drive).copied().unwrap_or(0);
-                was.inode != 0
-                    && same_dev(was_dev)
-                    && was.inode == sample.inode
-                    && !start.is_before(&sample)
-            }) {
+            // `unsure` does not store a per-file device id (the file may live on a nested mount),
+            // so match conservatively across devices rather than substituting the drive root's dev.
+            if self
+                .local
+                .unsure_all()?
+                .iter()
+                .any(|was| was.inode != 0 && was.inode == sample.inode && !start.is_before(&sample))
+            {
                 let path = target.display().to_string();
                 return Err(FilesError::Local(LocalRefusal::ToCheck { path }));
             }
-            let remembered = self.local.remembered_holds()?;
             if remembered.iter().any(|rem| {
                 rem.inode == sample.inode
                     && rem.matches_dev(file_dev)
@@ -2192,7 +2334,13 @@ impl Files {
                 return Err(FilesError::Local(LocalRefusal::ToCheck { path }));
             }
         }
-        Ok(())
+        if is_final_symlink {
+            return Err(FilesError::PathRefused(format!(
+                "{} is a symbolic link",
+                file.display()
+            )));
+        }
+        Ok(Some((target, file_dev, sample)))
     }
 
     fn refuse_held_at(&self, drive: &str, path: &str) -> Result<(), FilesError> {

@@ -127,13 +127,13 @@ impl Files {
                     | Change::Move { target, .. }
                     | Change::Delete { target } => self.plan(target)?.1,
                 };
-                self.may_leave(file, op.upload_target())?;
+                let upload_file = self.may_leave(file, op.upload_target())?;
                 let transfer = self
                     .transfer
                     .as_ref()
                     .ok_or_else(|| FilesError::Offline("no transfer for upload".to_owned()))?;
                 let uploaded = match transfer.upload_proposal(
-                    file,
+                    &upload_file,
                     Some(keeper_files_api::names::media_type(place(&op).1)),
                     op.upload_target(),
                     &mut |_| {},
@@ -147,7 +147,7 @@ impl Files {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                let mtime = mtime_ms(file);
+                let mtime = mtime_ms(&upload_file);
                 match op {
                     PendingOp::Create {
                         entry_id,

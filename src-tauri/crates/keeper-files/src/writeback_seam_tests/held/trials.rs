@@ -2732,8 +2732,9 @@ fn remembered_holds_are_scoped_by_device_and_clear_only_when_settled() {
     h.passes(2);
     let intact_inode = h.dev.files.local.seen(&sub_id).unwrap().unwrap().inode;
 
-    // 1. Unread on an intact file records a device-scoped wildcard held_id:, and verifying it
-    // intact in place once permissions return clears that wildcard automatically.
+    // 1. Unread on an unreadable parent folder records conservative dev=0 wildcard held_id:
+    // (since an unreadable subdir may be a nested mount), and verifying it intact in place
+    // once permissions return clears that wildcard automatically.
     h.stop();
     fs::set_permissions(h.path("sub"), fs::Permissions::from_mode(0o000)).unwrap();
     h.passes(2);
@@ -2745,8 +2746,8 @@ fn remembered_holds_are_scoped_by_device_and_clear_only_when_settled() {
             .remembered_holds()
             .unwrap()
             .iter()
-            .any(|rem| rem.inode == intact_inode && rem.dev == real_dev),
-        "Unread must record device-scoped held_id:"
+            .any(|rem| rem.inode == intact_inode && rem.dev == 0),
+        "Unread when parent cannot be stat'd must record conservative dev=0 held_id:"
     );
     fs::set_permissions(h.path("sub"), fs::Permissions::from_mode(0o755)).unwrap();
     h.passes(4);
@@ -2870,4 +2871,287 @@ fn remembered_holds_are_scoped_by_device_and_clear_only_when_settled() {
         "expected remembered holds to be cleared: {cleared}"
     );
     assert!(h.dev.files.local.remembered_holds().unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn exdev_remote_delete_does_not_unlink_concurrent_save() {
+    let mut h = Here::new(false);
+    let id = h.file("a.md", WHOLE);
+    h.passes(2);
+    delete_on_server(&h.world, &id);
+
+    // Force EXDEV when moving a.md into .keeper/ (simulating a nested mount inside the drive).
+    let marker = h.folder.path().join(keeper_folder::volume::MARKER_DIR);
+    let target = h.path("a.md");
+    let fresh = b"fresh user save during exdev delete";
+    let fired = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&fired);
+    h.dev.files.seam.before_exdev_unlink = Some(Box::new(move |_| {
+        if !flag.swap(true, Ordering::SeqCst) {
+            save_by_rename(&target, fresh);
+        }
+    }));
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(marker));
+    h.passes(2);
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+
+    assert!(fired.load(Ordering::SeqCst), "exdev path must have run");
+    assert_eq!(
+        h.read("a.md").as_deref(),
+        Some(&fresh[..]),
+        "concurrent save arriving before exdev unlink must never be deleted"
+    );
+
+    // Same-size same-mtime edit arriving before EXDEV isolation must be put back intact.
+    let mut h2 = Here::new(false);
+    let orig = b"0123456789abcdef";
+    let edited = b"FEDCBA9876543210";
+    let id2 = h2.file("same.md", orig);
+    h2.passes(2);
+    delete_on_server(&h2.world, &id2);
+    let same_path = h2.path("same.md");
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(&same_path).unwrap();
+        let ts = rustix::fs::Timestamps {
+            last_access: rustix::fs::Timespec {
+                tv_sec: meta.atime(),
+                tv_nsec: meta.atime_nsec(),
+            },
+            last_modification: rustix::fs::Timespec {
+                tv_sec: meta.mtime(),
+                tv_nsec: meta.mtime_nsec(),
+            },
+        };
+        let mut f = fs::OpenOptions::new().write(true).open(&same_path).unwrap();
+        f.write_all(edited).unwrap();
+        f.sync_data().unwrap();
+        rustix::fs::futimens(&f, &ts).unwrap();
+    }
+    let marker2 = h2.folder.path().join(keeper_folder::volume::MARKER_DIR);
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(marker2));
+    h2.passes(2);
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+    assert_eq!(
+        h2.read("same.md").as_deref(),
+        Some(&edited[..]),
+        "same-size same-mtime edit must be restored on EXDEV path rather than deleted"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_put_refuses_final_symlink_and_swap_during_unmark() {
+    use keeper_ports::written::{MarkStays, WrittenMarks};
+
+    let half = &WHOLE[..WHOLE.len() / 2];
+    let mut h = Here::new(false);
+    let target_id = h.file("target.md", WHOLE);
+    h.file("torn.md", WHOLE);
+    h.passes(2);
+    fs::write(h.path("torn.md"), half).unwrap();
+    h.stop();
+    h.passes(4);
+    assert!(h.to_check().iter().any(|p| p == "torn.md"));
+
+    // (a) A final symlink (even targeting a clean file) must be refused by direct put.
+    let outside = TempDir::new().unwrap();
+    let benign = outside.path().join("benign.md");
+    let link = outside.path().join("link.md");
+    fs::write(&benign, b"benign text").unwrap();
+    std::os::unix::fs::symlink(&benign, &link).unwrap();
+    let link_err = h
+        .dev
+        .files
+        .put(&link, &at("via_benign_link.md"), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(link_err, crate::FilesError::PathRefused(_)),
+        "direct put on a final symlink must be refused: {link_err:?}"
+    );
+
+    // (b) Flipping an intermediate directory symlink during unmark must not let stage_put
+    // open the held file instead of the canonicalized benign file.
+    let dir_a = outside.path().join("dir_a");
+    let dir_b = outside.path().join("dir_b");
+    fs::create_dir(&dir_a).unwrap();
+    fs::create_dir(&dir_b).unwrap();
+    fs::write(dir_a.join("src.md"), b"clean replacement").unwrap();
+    fs::hard_link(h.path("torn.md"), dir_b.join("src.md")).unwrap();
+    let alias = outside.path().join("alias");
+    std::os::unix::fs::symlink(&dir_a, &alias).unwrap();
+
+    struct FlipDirMark {
+        alias: PathBuf,
+        to: PathBuf,
+    }
+    impl WrittenMarks for FlipDirMark {
+        fn take_away(&self, _entry_id: &str) -> Result<(), MarkStays> {
+            let _ = fs::remove_file(&self.alias);
+            std::os::unix::fs::symlink(&self.to, &self.alias).unwrap();
+            Ok(())
+        }
+    }
+    let with_flip = h.opened().with_marks(Arc::new(FlipDirMark {
+        alias: alias.clone(),
+        to: dir_b.clone(),
+    }));
+    let _ = with_flip.put(
+        &alias.join("src.md"),
+        &crate::Target::Entry(target_id.clone()),
+        &mut |_| {},
+    );
+    assert_eq!(
+        live_with(&h.world, half),
+        0,
+        "flipping directory symlink during unmark must never upload held bytes"
+    );
+
+    // (c) Swapping a held file onto a regular source path during unmark must be caught before upload.
+    let regular = outside.path().join("regular.md");
+    fs::write(&regular, b"clean again").unwrap();
+    let held_src = h.path("torn.md");
+    struct SwapFileMark {
+        from: PathBuf,
+        onto: PathBuf,
+    }
+    impl WrittenMarks for SwapFileMark {
+        fn take_away(&self, _entry_id: &str) -> Result<(), MarkStays> {
+            let tmp = self.onto.with_extension("swap");
+            fs::hard_link(&self.from, &tmp).unwrap();
+            fs::rename(&tmp, &self.onto).unwrap();
+            Ok(())
+        }
+    }
+    let with_swap = h.opened().with_marks(Arc::new(SwapFileMark {
+        from: held_src,
+        onto: regular.clone(),
+    }));
+    let swap_res = with_swap.put(&regular, &crate::Target::Entry(target_id), &mut |_| {});
+    assert!(
+        swap_res.is_err()
+            || matches!(
+                swap_res,
+                Ok(ref r) if matches!(r.outcome, crate::PutOutcome::Dropped(_))
+            ),
+        "swapping held file onto source path during unmark must refuse or drop: {swap_res:?}"
+    );
+    assert_eq!(
+        live_with(&h.world, half),
+        0,
+        "swapping held file during unmark must never upload held bytes"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_mount_holds_survive_move_and_direct_put() {
+    struct ResetDev;
+    impl Drop for ResetDev {
+        fn drop(&mut self) {
+            crate::local::held::DEV_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+        }
+    }
+
+    let half = &WHOLE[..WHOLE.len() / 2];
+    let mut h = Here::new(false);
+    let (_dir, _a_id) = h.file_in("nested", "a.md", WHOLE);
+    let c_id = h.world.server.create_file(
+        "owner",
+        &_dir,
+        "c.md",
+        &h.world.store.seed(WHOLE),
+        u64::try_from(WHOLE.len()).unwrap(),
+    );
+    h.fetch("nested/c.md");
+    h.passes(2);
+
+    let root_dev = crate::local::held::dev_of(h.folder.path());
+    let nested_dev = root_dev ^ 0x5555_0001;
+    let nested_dir = h.path("nested");
+    let nested_prefix = nested_dir.canonicalize().unwrap_or(nested_dir.clone());
+    let _reset = ResetDev;
+    crate::local::held::DEV_OVERRIDE.with(|ov| {
+        *ov.borrow_mut() = Some(Box::new(move |p: &Path| {
+            let p_real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            (p.starts_with(&nested_dir) || p_real.starts_with(&nested_prefix)).then_some(nested_dev)
+        }));
+    });
+
+    // (a) Differs hold on a nested mount moved within the same nested mount must stay blocked
+    // in held, held_id:, and direct put.
+    fs::write(h.path("nested/a.md"), half).unwrap();
+    h.stop();
+    h.passes(2);
+    assert!(h.to_check().iter().any(|p| p == "nested/a.md"));
+    fs::rename(h.path("nested/a.md"), h.path("nested/b.md")).unwrap();
+
+    let put_moved = h
+        .dev
+        .files
+        .put(&h.path("nested/b.md"), &at("direct_a.md"), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(
+            put_moved,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::ToCheck { .. })
+        ),
+        "direct put of moved nested-mount held file must refuse: {put_moved:?}"
+    );
+    h.passes(4);
+    assert!(
+        h.to_check().iter().any(|p| p == "nested/b.md"),
+        "moved nested-mount held file must be held at nested/b.md: {:?} {:?}",
+        h.lines(),
+        h.sent()
+    );
+    assert_eq!(live_with(&h.world, half), 0);
+
+    // (b) Pre-stop unsure file on a nested mount moved before first walk must be refused by
+    // direct put (both inside the unwalked drive and outside via unsure_all/held_id:), held
+    // at its new name, and keep blocking after Back confirmation.
+    let _ = c_id;
+    fs::write(h.path("nested/c.md"), half).unwrap();
+    h.stop();
+    fs::rename(h.path("nested/c.md"), h.path("nested/d.md")).unwrap();
+    let put_unsure = h
+        .dev
+        .files
+        .put(&h.path("nested/d.md"), &at("direct_c.md"), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(
+            put_unsure,
+            crate::FilesError::Local(
+                keeper_files_api::local::LocalRefusal::Looking { .. }
+                    | keeper_files_api::local::LocalRefusal::ToCheck { .. }
+            )
+        ),
+        "direct put of moved nested-mount unsure file must refuse: {put_unsure:?}"
+    );
+    h.passes(4);
+    assert!(
+        h.to_check().iter().any(|p| p == "nested/d.md"),
+        "moved nested-mount pre-stop file must be held at nested/d.md: {:?} {:?}",
+        h.lines(),
+        h.sent()
+    );
+    assert_eq!(live_with(&h.world, half), 0);
+    // Confirm Back on nested/c.md and verify nested/d.md still refuses direct put via held_id:.
+    assert!(h.choose(None, HeldChoice::Read) >= 1);
+    let put_after_back = h
+        .dev
+        .files
+        .put(&h.path("nested/d.md"), &at("direct_c2.md"), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(
+            put_after_back,
+            crate::FilesError::Local(keeper_files_api::local::LocalRefusal::ToCheck { .. })
+        ),
+        "direct put of nested-mount held file must keep refusing after Back confirmation: {put_after_back:?}"
+    );
+    assert_eq!(live_with(&h.world, half), 0);
 }

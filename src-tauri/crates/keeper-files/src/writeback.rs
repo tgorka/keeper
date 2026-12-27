@@ -553,6 +553,7 @@ pub(crate) enum TakeOut {
 pub(crate) struct DiskFile {
     pub(crate) rel: String,
     pub(crate) abs: PathBuf,
+    pub(crate) dev: u64,
     pub(crate) sample: FileSample,
 }
 
@@ -852,6 +853,7 @@ impl Disk {
                 self.files.push(DiskFile {
                     abs: dir.path().join(&item.name),
                     rel,
+                    dev: item.dev,
                     sample,
                 });
             } else {
@@ -1472,6 +1474,8 @@ pub(crate) struct Seam {
     pub(crate) before_note_looks: Option<Hook>,
     /// Runs in pull-only `keep` right after verifying pre-stop `unsure` rows, before `follow_drive`.
     pub(crate) after_keep_unsure: Option<Hook>,
+    /// Runs in `remove_as_seen`'s `CrossesDevices` branch right after hashing and before unlink.
+    pub(crate) before_exdev_unlink: Option<Hook>,
     /// Runs while a file that is taken away has no name of its own.
     pub(crate) aside: Option<Hook>,
     /// Runs after a folder's binding is proven, before it is walked.
@@ -1890,10 +1894,10 @@ impl AsideNote {
 }
 
 /// `aside` in `sync` moved to `name` in `dir`, never over anything there:
-/// a no-clobber rename, or where the volume has none, for a regular file a
-/// link or a whole copy (after which `aside` goes), and for anything else
-/// a plain rename right after a look finds `name` free — a folder or a
-/// link is never copied.
+/// a no-clobber rename, or where the volume has none, for a regular file an
+/// atomic link or whole copy via `publish_if_absent` (after which `aside` goes),
+/// and for a proven directory a directory-only rename onto a free path (never
+/// for a symlink or unknown entry).
 fn place_no_clobber(
     sync: &DirHandle,
     aside: &OsStr,
@@ -1902,14 +1906,17 @@ fn place_no_clobber(
 ) -> std::io::Result<()> {
     match sync.rename_no_clobber(aside, dir, name) {
         Err(error) if crate::folder::no_clobber_unsupported(&error) => {
-            if !matches!(sync.file(aside), Ok(Some(_))) {
-                return sync.rename_exfat_if_absent(aside, dir, name);
+            if matches!(sync.file(aside), Ok(Some(_))) {
+                sync.link_or_copy(aside, dir, name)?;
+                if let Err(error) = sync.remove_file(aside) {
+                    tracing::warn!(%error, "files: keeper's own copy of a file put back stayed");
+                }
+                return Ok(());
             }
-            sync.link_or_copy(aside, dir, name)?;
-            if let Err(error) = sync.remove_file(aside) {
-                tracing::warn!(%error, "files: keeper's own copy of a file put back stayed");
+            if matches!(sync.stamp(aside), Ok(Some(_))) {
+                return sync.rename_dir_if_absent(aside, dir, name);
             }
-            Ok(())
+            Err(error)
         }
         placed => placed,
     }
@@ -2691,15 +2698,30 @@ impl Files {
         match moved {
             Ok(()) => {}
             // keeper's own folder is on another volume than the file (one
-            // mounted inside the folder): removed in place, right after one
-            // more look and content verification.
+            // mounted inside the folder): isolate the file inside `dir` on
+            // the same volume first, verify its identity and content digest
+            // on the isolated name, and only unlink the isolated copy so a
+            // concurrent save at `leaf` is never unlinked.
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                 forget();
-                return matches!(dir.file(leaf), Ok(Some((_, sample)))
+                let local_aside_name = format!(".keeper.{id}.tmp");
+                let local_aside = OsStr::new(&local_aside_name);
+                if dir.rename_no_clobber(leaf, dir, local_aside).is_err() {
+                    return false;
+                }
+                let matches = matches!(dir.file(local_aside), Ok(Some((_, sample)))
                     if identity_of(seen, &sample)
-                        && content_of(&dir.path().join(leaf), &sample).as_deref()
-                            == Some(seen.content_id.as_str()))
-                    && dir.remove_file(leaf).is_ok();
+                        && content_of(&dir.path().join(local_aside), &sample).as_deref()
+                            == Some(seen.content_id.as_str()));
+                #[cfg(test)]
+                if let Some(hook) = &self.seam.before_exdev_unlink {
+                    hook(self);
+                }
+                if matches && dir.remove_file(local_aside).is_ok() {
+                    return true;
+                }
+                let _ = self.put_back(dir, local_aside, dir, leaf, true);
+                return false;
             }
             Err(error) => {
                 forget();

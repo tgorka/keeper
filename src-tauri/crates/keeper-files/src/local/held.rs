@@ -61,11 +61,25 @@ fn word(why: HeldWhy) -> String {
     serde_json::to_string(&why).unwrap_or_default()
 }
 
+#[cfg(test)]
+type DevProbe = Box<dyn Fn(&Path) -> Option<u64>>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DEV_OVERRIDE: std::cell::RefCell<Option<DevProbe>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn effective_dev(path: &Path, raw: u64) -> u64 {
+    DEV_OVERRIDE.with(|ov| ov.borrow().as_ref().and_then(|f| f(path)).unwrap_or(raw))
+}
+
 /// Volume device identifier of `path` (`st_dev` on Unix, `0` where unavailable).
 pub(crate) fn dev_of(path: &Path) -> u64 {
     #[cfg(unix)]
     {
-        std::fs::metadata(path).map_or(0, |meta| dev_of_metadata(&meta))
+        std::fs::metadata(path).map_or(0, |meta| dev_of_metadata(path, &meta))
     }
     #[cfg(not(unix))]
     {
@@ -75,15 +89,24 @@ pub(crate) fn dev_of(path: &Path) -> u64 {
 }
 
 /// Volume device identifier from already-read metadata (`st_dev` on Unix, `0` elsewhere).
-pub(crate) fn dev_of_metadata(meta: &std::fs::Metadata) -> u64 {
+pub(crate) fn dev_of_metadata(path: &Path, meta: &std::fs::Metadata) -> u64 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
-        meta.dev()
+        let raw = meta.dev();
+        #[cfg(test)]
+        {
+            effective_dev(path, raw)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = path;
+            raw
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = meta;
+        let _ = (path, meta);
         0
     }
 }
@@ -129,11 +152,14 @@ fn parse_held_id_suffix(rest: &str) -> Option<(u64, u64, i128, u64)> {
     }
 }
 
-/// One held place of a drive: `file.entry_id` is empty where no entry is named, and the
-/// rest of `file` is what lay there when it was looked at.
+/// One held place of a drive: `file.entry_id` is empty where no entry is named, `dev` is
+/// the file's own volume device id when observed on disk (`0` when unknown, e.g. loaded from
+/// SQLite or derived from a pre-stop `seen`/`unsure` row), and the rest of `file` is what lay
+/// there when it was looked at.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Hold {
     pub(crate) file: Seen,
+    pub(crate) dev: u64,
     pub(crate) why: HeldWhy,
     /// What went wrong last with fetching it, for a person.
     pub(crate) failed: Option<String>,
@@ -314,6 +340,34 @@ impl LocalStore {
         if inode == 0 {
             return Ok(());
         }
+        if dev == 0 {
+            let prefix = self.held_id_prefix();
+            let upper = prefix
+                .strip_suffix(':')
+                .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
+            let mut stmt = tx
+                .prepare("SELECT key FROM meta WHERE key >= ?1 AND key < ?2")
+                .map_err(db_err)?;
+            let keys: Vec<String> = stmt
+                .query_map(params![prefix, upper], |r| r.get::<_, String>(0))
+                .map_err(db_err)?
+                .collect::<Result<_, _>>()
+                .map_err(db_err)?;
+            drop(stmt);
+            for key in keys {
+                let Some(rest) = key.strip_prefix(prefix.as_str()) else {
+                    continue;
+                };
+                let Some((_, k_ino, k_mtime, k_size)) = parse_held_id_suffix(rest) else {
+                    continue;
+                };
+                if k_ino == inode && (k_mtime == 0 || (k_mtime == mtime_ns && k_size == size)) {
+                    tx.execute("DELETE FROM meta WHERE key = ?1", [key])
+                        .map_err(db_err)?;
+                }
+            }
+            return Ok(());
+        }
         tx.execute(
             "DELETE FROM meta WHERE key IN (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -431,7 +485,6 @@ impl LocalStore {
         &self,
         drive: &str,
         generation: &str,
-        drive_dev: u64,
         lost: &[&str],
         looked: &[&str],
         seen_updates: &[Seen],
@@ -482,28 +535,22 @@ impl LocalStore {
             })
             .map_err(db_err)?;
         }
-        self.write_looks(&tx, drive_dev, looked, holds, displaced, verified_in_place)?;
+        self.write_looks(&tx, looked, holds, displaced, verified_in_place)?;
         tx.commit().map_err(db_err)?;
         Ok(true)
     }
 
     /// The files of `looked` were looked at, and `holds` came of it.
-    pub(crate) fn looked_at(
-        &self,
-        drive_dev: u64,
-        looked: &[&str],
-        holds: &[Hold],
-    ) -> Result<(), FilesError> {
+    pub(crate) fn looked_at(&self, looked: &[&str], holds: &[Hold]) -> Result<(), FilesError> {
         let conn = self.conn();
         let tx = conn.unchecked_transaction().map_err(db_err)?;
-        self.write_looks(&tx, drive_dev, looked, holds, &[], &[])?;
+        self.write_looks(&tx, looked, holds, &[], &[])?;
         tx.commit().map_err(db_err)
     }
 
     fn write_looks(
         &self,
         tx: &rusqlite::Transaction<'_>,
-        drive_dev: u64,
         looked: &[&str],
         holds: &[Hold],
         displaced: &[(u64, u64, &str)],
@@ -558,7 +605,7 @@ impl LocalStore {
                 tx.prepare_cached("INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)")
                     .and_then(|mut row| {
                         row.execute(params![
-                            self.held_id_key(drive_dev, file.inode, mtime_ns, size),
+                            self.held_id_key(hold.dev, file.inode, mtime_ns, size),
                             &file.content_id,
                         ])
                     })
@@ -592,6 +639,7 @@ impl LocalStore {
             .query_map(params![self.server(), self.domain(), drive], |r| {
                 Ok(Hold {
                     file: map_seen(r)?,
+                    dev: 0,
                     why: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or(HeldWhy::Differs),
                     failed: r.get(8)?,
                 })
@@ -860,7 +908,6 @@ impl LocalStore {
         &self,
         drive: &str,
         generation: &str,
-        drive_dev: u64,
         holds: &[Hold],
         done: bool,
     ) -> Result<bool, FilesError> {
@@ -876,7 +923,7 @@ impl LocalStore {
         if !same {
             return Ok(false);
         }
-        self.write_looks(&tx, drive_dev, &[], holds, &[], &[])?;
+        self.write_looks(&tx, &[], holds, &[], &[])?;
         if done {
             tx.execute(
                 "DELETE FROM unwalked WHERE server = ?1 AND domain = ?2 AND drive = ?3",

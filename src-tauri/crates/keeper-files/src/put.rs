@@ -546,17 +546,20 @@ impl Files {
         allow_held: bool,
         allow_copy_of: bool,
     ) -> Result<PutReport, FilesError> {
-        if !allow_held {
-            let copy_of = match (&op, allow_copy_of) {
-                (PendingOp::Create { .. }, true) => conflict_of.as_deref(),
-                _ => None,
-            };
-            self.refuse_held_file_for(file, copy_of)?;
-        }
+        let copy_of = match (&op, allow_copy_of) {
+            (PendingOp::Create { .. }, true) => conflict_of.as_deref(),
+            _ => None,
+        };
+        let checked = if allow_held {
+            crate::after_stop::canonical_regular_file(file)?
+        } else {
+            self.refuse_held_file_for(file, copy_of)?
+        };
+        let upload_file: &Path = checked.as_ref().map_or(file, |(path, _, _)| path.as_path());
         // While the drive's files here are looked at the put waits, and its bytes with it.
         let looked_at = self.is_looked_at(&drive)?;
         let mut sent = (0, 0, 0);
-        let modified = mtime_ms(file);
+        let modified = mtime_ms(upload_file);
         let changed = |op: &PendingOp, content_id: String, size: u64| PutReport {
             request_id: String::new(),
             entry_id: match op {
@@ -589,9 +592,38 @@ impl Files {
             }
             _ => true,
         };
+        // Re-verify the canonical path right after unmark so a replacement or symlink swap
+        // in that window cannot send unverified or held bytes.
+        let same_target =
+            |path: &Path, expected_dev: u64, expected_inode: u64| -> Result<bool, FilesError> {
+                let meta = match std::fs::symlink_metadata(path) {
+                    Ok(meta) => meta,
+                    Err(_) => return Ok(false),
+                };
+                if meta.file_type().is_symlink() {
+                    return Err(FilesError::PathRefused(format!(
+                        "{} is a symbolic link",
+                        path.display()
+                    )));
+                }
+                if !meta.is_file() {
+                    return Ok(false);
+                }
+                let now_dev = crate::local::held::dev_of_metadata(path, &meta);
+                let now_sample = keeper_folder::stability::FileSample::from_metadata(&meta);
+                Ok(now_dev == expected_dev && now_sample.inode == expected_inode)
+            };
+        if let Some((ref target, checked_dev, checked_sample)) = checked {
+            if !same_target(target, checked_dev, checked_sample.inode)? {
+                if !allow_held {
+                    let _ = self.refuse_held_file_for(target, copy_of)?;
+                }
+                return Ok(changed(&op, String::new(), 0));
+            }
+        }
         let uploaded = match self.transfer.as_ref().filter(|_| may_go) {
             Some(transfer) => match transfer.stage_put(
-                file,
+                upload_file,
                 Some(keeper_files_api::names::media_type(place(&op).1)),
                 op.upload_target(),
                 None,
@@ -618,9 +650,9 @@ impl Files {
                 // cut upload left one) still matches it, so the next upload
                 // continues rather than starts over. A file changed before
                 // then no longer hashes to the queued id and is refused.
-                let (hex, size) = crate::cache::digest_file(file)
+                let (hex, size) = crate::cache::digest_file(upload_file)
                     .map_err(|error| FilesError::storage("put", &error))?;
-                let body = std::path::absolute(file)
+                let body = std::path::absolute(upload_file)
                     .map_err(|error| FilesError::storage("put", &error))?;
                 (
                     format!("sha256:{hex}"),
@@ -629,6 +661,26 @@ impl Files {
                 )
             }
         };
+        if let Some((ref target, checked_dev, checked_sample)) = checked {
+            // A caller may remove a temporary source file once its final byte has been
+            // staged; only reject if the path now points to a symlink or a different inode.
+            let replaced = match std::fs::symlink_metadata(target) {
+                Ok(meta) => {
+                    meta.file_type().is_symlink()
+                        || !meta.is_file()
+                        || crate::local::held::dev_of_metadata(target, &meta) != checked_dev
+                        || keeper_folder::stability::FileSample::from_metadata(&meta).inode
+                            != checked_sample.inode
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            };
+            if replaced {
+                let mut report = changed(&op, content_id, size);
+                (report.bytes_sent, report.parts_sent, report.parts_skipped) = sent;
+                return Ok(report);
+            }
+        }
         if !still() {
             let mut report = changed(&op, content_id, size);
             (report.bytes_sent, report.parts_sent, report.parts_skipped) = sent;
@@ -1070,6 +1122,12 @@ impl Files {
                         return Ok(report);
                     }
                     Err(error) => return Err(FilesError::storage("put", &error)),
+                }
+                if std::fs::symlink_metadata(body).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    self.queue.settle(&pending.request_id, None)?;
+                    crate::queue::Queue::release_handoff(&handoff)?;
+                    report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
+                    return Ok(report);
                 }
                 match transfer.stage_put(
                     body,
