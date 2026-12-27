@@ -1,14 +1,18 @@
-//! The a2ui module's catalogue (A2UI/AD-9; MA/AD-10, DR-14): eight
-//! device-scoped operations, none with a proposal form or a wire rule.
+//! The a2ui module's catalogue (A2UI/AD-9, D-125; MA/AD-10, DR-14): thirteen
+//! device-scoped operations, none with a proposal form, and one wire rule: a door
+//! may not name the tags of a saved state's file.
 //!
 //! - `surface_upsert`, `surface_delete` and `state_patch` are `present`:
 //!   they change only what an agent-authored surface shows on this device
 //!   (A2UI/AD-8). A door reaches them only while the person lets agents draw
 //!   surfaces (`wire.surfaces`); they run at once, never as a proposal.
-//! - `state_get`, `state_snapshot` and `action_poll` are reads, and
-//!   `state_watch` is a read stream (the shell and `keeper-cli --follow`; MCP
+//! - `state_get`, `state_snapshot`, `state_export` and `action_poll` are reads,
+//!   and `state_watch` is a read stream (the shell and `keeper-cli --follow`; MCP
 //!   exposes no stream).
-//! - `action_emit` is `decide`: a person's click, never on the wire.
+//! - `action_emit` is `decide`: a person's click, never on the wire. So are
+//!   `state_check` and `surface_restore`: only the person looks into a saved
+//!   state and draws it again; and `kept_list` and `kept_remove`: what keeper
+//!   kept by itself is theirs alone (D-125).
 //!
 //! Behind the `catalogue` feature, off by default. `keeper-a2ui`'s `module`
 //! feature binds it (`A2uiModule`), which only the shell composes; keeper-cli
@@ -20,9 +24,11 @@ use keeper_runtime_api::{
 };
 
 use crate::op::{
-    ActionEmitInput, ActionEmitOutput, ActionPollInput, ActionPollOutput, StateGetInput,
-    StateGetOutput, StatePatchInput, StatePatchOutput, StateSnapshotOutput, StateWatchInput,
-    SurfaceDeleteOutput, SurfaceInput, SurfaceUpsertInput, SurfaceUpsertOutput,
+    ActionEmitInput, ActionEmitOutput, ActionPollInput, ActionPollOutput, KeptListInput,
+    KeptListOutput, KeptRemoveInput, KeptRemoveOutput, StateCheckInput, StateCheckOutput,
+    StateExportInput, StateExportOutput, StateGetInput, StateGetOutput, StatePatchInput,
+    StatePatchOutput, StateSnapshotOutput, StateWatchInput, SurfaceDeleteOutput, SurfaceInput,
+    SurfaceRestoreInput, SurfaceRestoreOutput, SurfaceUpsertInput, SurfaceUpsertOutput,
 };
 use crate::A2uiBatchVm;
 
@@ -67,7 +73,8 @@ const fn op(
     }
 }
 
-/// The surface's pointer, every operation's first positional argument.
+/// The surface's pointer, the first positional argument of every operation on
+/// one surface.
 const SURFACE: &[&str] = &["/surface_id"];
 
 /// The module's operations.
@@ -86,7 +93,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
     op(
         "a2ui.surface_delete",
         (Kind::Command, Effect::Present),
-        "remove an agent surface, its state, its owner token and its action log",
+        "remove an agent surface, its state, its owner token and its action log; its last state is \
+         kept on this device for a while, for the person alone",
         (schema::<SurfaceInput>, schema::<SurfaceDeleteOutput>),
         None,
         &["a2ui", "delete"],
@@ -157,6 +165,69 @@ pub static OPERATIONS: &[OperationSpec] = &[
         &["a2ui", "emit"],
         SURFACE,
     ),
+    OperationSpec {
+        // Tags say who may read the file: no agent says that.
+        wire_forbid: &["/tags"],
+        ..op(
+            "a2ui.state_export",
+            (Kind::Query, Effect::Read),
+            "a panel as the text of one *.panel.json file, with the tags the person gives it; \
+             writes none, leaves out unsent typing",
+            (schema::<StateExportInput>, schema::<StateExportOutput>),
+            None,
+            &["a2ui", "export"],
+            SURFACE,
+        )
+        .treats(Private::CarriesNone)
+    },
+    op(
+        "a2ui.state_check",
+        (Kind::Query, Effect::Decide),
+        "for the person alone: whether the text of a *.panel.json file, or a state keeper kept by \
+         itself, may be drawn, what is in it and what differs now",
+        (schema::<StateCheckInput>, schema::<StateCheckOutput>),
+        None,
+        &["a2ui", "check"],
+        &[],
+    ),
+    op(
+        "a2ui.surface_restore",
+        (Kind::Command, Effect::Decide),
+        "for the person alone: draw the text of a *.panel.json file, or a state keeper kept by \
+         itself, as a new panel beside the others, which no agent listens to, or here, in the \
+         place of the same panel, whose present state is kept first; a kept state drawn here \
+         then leaves the list; it cannot yet give back what was typed",
+        (
+            schema::<SurfaceRestoreInput>,
+            schema::<SurfaceRestoreOutput>,
+        ),
+        None,
+        &["a2ui", "restore"],
+        &[],
+    ),
+    op(
+        "a2ui.kept_list",
+        (Kind::Query, Effect::Decide),
+        "for the person alone: the last states of panels that went or were replaced, which keeper \
+         keeps on this device for a while, without what is in them; and the panels it can neither \
+         draw nor keep",
+        (schema::<KeptListInput>, schema::<KeptListOutput>),
+        None,
+        &["a2ui", "kept"],
+        &[],
+    ),
+    op(
+        "a2ui.kept_remove",
+        (Kind::Command, Effect::Decide),
+        "for the person alone: remove one kept state, all of one panel, or a panel that can \
+         neither be drawn nor kept, from this device and its disk (answering erasure_pending \
+         when another reader delays the disk rewrite); a panel that is still there may hold the \
+         same values in its own history",
+        (schema::<KeptRemoveInput>, schema::<KeptRemoveOutput>),
+        None,
+        &["a2ui", "forget"],
+        &["/kept_id"],
+    ),
 ];
 
 #[cfg(test)]
@@ -164,9 +235,9 @@ mod tests {
     use super::*;
     use keeper_runtime_api::has_pointer;
 
-    /// E01-REQ-03: the eight ids with the kind and effect A2UI/AD-9 assigns.
+    /// E01-REQ-03: the ids with the kind and effect A2UI/AD-9 and D-125 assign.
     #[test]
-    fn the_eight_operations_have_their_kinds_and_effects() {
+    fn the_operations_have_their_kinds_and_effects() {
         let found: Vec<(&str, Kind, Effect)> = OPERATIONS
             .iter()
             .map(|spec| (spec.id, spec.kind, spec.effect))
@@ -182,17 +253,23 @@ mod tests {
                 ("a2ui.action_poll", Kind::Query, Effect::Read),
                 ("a2ui.state_watch", Kind::Stream, Effect::Read),
                 ("a2ui.action_emit", Kind::Command, Effect::Decide),
+                ("a2ui.state_export", Kind::Query, Effect::Read),
+                ("a2ui.state_check", Kind::Query, Effect::Decide),
+                ("a2ui.surface_restore", Kind::Command, Effect::Decide),
+                ("a2ui.kept_list", Kind::Query, Effect::Decide),
+                ("a2ui.kept_remove", Kind::Command, Effect::Decide),
             ]
         );
         for spec in OPERATIONS {
+            let forbidden: &[&str] = match spec.id {
+                "a2ui.state_export" => &["/tags"],
+                _ => &[],
+            };
+            assert_eq!(spec.wire_forbid, forbidden, "{}", spec.id);
             assert_eq!(spec.module(), MODULE, "{}", spec.id);
             assert_eq!(spec.scope, Scope::App, "{}", spec.id);
             assert_eq!(spec.proposal, ProposalForm::None, "{}", spec.id);
-            assert!(
-                spec.wire_forbid.is_empty() && spec.wire_fix.is_empty(),
-                "{}",
-                spec.id
-            );
+            assert!(spec.wire_fix.is_empty(), "{}", spec.id);
             assert!(
                 spec.wire_refuse.is_none()
                     && spec.wire_gate.is_none()
@@ -278,5 +355,21 @@ mod tests {
                 assert!(!text.contains(word), "{} names {word}", spec.id);
             }
         }
+    }
+
+    /// D-125: what saving and restoring cannot do yet is said where a caller
+    /// reads what the operation does.
+    #[test]
+    fn what_is_not_there_yet_is_said() {
+        let summary = |id: &str| {
+            OPERATIONS
+                .iter()
+                .find(|spec| spec.id == id)
+                .map(|spec| spec.summary)
+                .expect("an operation")
+        };
+        assert!(summary("a2ui.state_export").contains("leaves out unsent typing"));
+        assert!(summary("a2ui.surface_restore").contains("cannot yet"));
+        assert!(summary("a2ui.surface_restore").contains("then leaves the list"));
     }
 }

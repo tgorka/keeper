@@ -2,13 +2,14 @@
 //! for what does not come from the replica's rows, the server's answers and what
 //! an operation is asked and answers.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use keeper_graph_protocol::is_ulid;
 use keeper_graph_protocol::private::{is_private, judge, Judged};
 use serde_json::{Map, Value};
 
-use crate::hidden::Hidden;
+use crate::hidden::{EntryMeta, Hidden, Roles};
 use crate::judged::Judgements;
 
 /// Where a list goes on: an id there names nothing to a reader.
@@ -120,6 +121,18 @@ impl Sight<'_> {
         false
     }
 
+    /// The known entry's current filename when `fields` names an entry.
+    fn entry_name(&self, fields: &Map<String, Value>) -> Option<&str> {
+        let of = |key: &str| fields.get(key).and_then(Value::as_str);
+        let entry = of("entry_id")
+            .or_else(|| of("entity_id"))
+            .or_else(|| of("id"))?;
+        self.hidden
+            .entry_meta
+            .get(entry)
+            .map(|meta| meta.name.as_str())
+    }
+
     /// Whether `fields` names a known non-taggable entry on this device.
     fn entry_holds_none(&self, fields: &Map<String, Value>) -> bool {
         let of = |key: &str| fields.get(key).and_then(Value::as_str);
@@ -147,8 +160,8 @@ impl Sight<'_> {
             Some(name) if crate::hidden::can_hold_a_tag(name) => {
                 self.judged.open_for(name, content, size) != Some(true)
             }
-            Some(_) => self.judged.open(content) == Some(false),
-            None if holds_none => self.judged.open(content) == Some(false),
+            Some(_) => self.judged.is_all_private(content),
+            None if holds_none => self.judged.is_all_private(content),
             None => self.judged.open(content) != Some(true),
         }
     }
@@ -157,7 +170,7 @@ impl Sight<'_> {
     /// hold a tag.
     fn unread_version(&self, fields: &Map<String, Value>, inherited_holds_none: bool) -> bool {
         let of = |key: &str| fields.get(key).and_then(Value::as_str);
-        let name = of("name");
+        let name = of("name").or_else(|| self.entry_name(fields));
         let size = fields.get("size").and_then(Value::as_u64);
         let holds_none = inherited_holds_none || self.entry_holds_none(fields);
         ["content_id", "before_content_id", "after_content_id"]
@@ -185,10 +198,12 @@ impl Sight<'_> {
         if !is_replace {
             return;
         }
+        let fallback_name = self.entry_name(fields);
         let after_name = fields
             .get("after_value")
             .and_then(|v| v.get("name"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .or(fallback_name);
         let after_size = fields
             .get("after_value")
             .and_then(|v| v.get("size"))
@@ -199,7 +214,8 @@ impl Sight<'_> {
         let before_name = fields
             .get("before_value")
             .and_then(|v| v.get("name"))
-            .and_then(Value::as_str);
+            .and_then(Value::as_str)
+            .or(fallback_name);
         let before_size = fields
             .get("before_value")
             .and_then(|v| v.get("size"))
@@ -339,6 +355,295 @@ impl Sight<'_> {
         }
         Some(kept)
     }
+}
+
+/// Reconstructed historical filename-role decisions for one file entry.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct EntryHistory {
+    /// Every `content_id` held by this entry -> union of filename roles it
+    /// stood under and its maximum observed byte size.
+    pub(crate) content_roles: HashMap<String, (Roles, Option<u64>)>,
+    /// Every revision of this entry -> active `content_id` at that revision
+    /// (covering moves and mode changes whose ops omit `content_id`).
+    pub(crate) rev_content: HashMap<String, String>,
+    /// Every `after_revision` observed while building this history.
+    pub(crate) seen_revisions: HashSet<String>,
+    /// True if full history could not be read completely (fail closed).
+    pub(crate) incomplete: bool,
+}
+
+/// Chronological replayer that builds an [`EntryHistory`] from `files.history`
+/// ops without tainting unrelated revisions of the same entry.
+#[derive(Default)]
+pub(crate) struct HistoryReplay {
+    current_name: Option<String>,
+    current_content: Option<String>,
+    history: EntryHistory,
+}
+
+impl HistoryReplay {
+    fn record_content(&mut self, cid: &str, roles: Roles, size: Option<u64>) {
+        let slot = self
+            .history
+            .content_roles
+            .entry(cid.to_owned())
+            .or_insert((Roles::NONE, None));
+        slot.0.union(roles);
+        if let Some(bytes) = size {
+            slot.1 = Some(slot.1.map_or(bytes, |existing| existing.max(bytes)));
+        }
+    }
+
+    pub(crate) fn add_op(&mut self, op: &Map<String, Value>) {
+        let of = |key: &str| op.get(key).and_then(Value::as_str);
+        let val_str = |key: &str, field: &str| {
+            op.get(key)
+                .and_then(|v| v.get(field))
+                .and_then(Value::as_str)
+        };
+        let val_u64 = |key: &str, field: &str| {
+            op.get(key)
+                .and_then(|v| v.get(field))
+                .and_then(Value::as_u64)
+        };
+        let before_name = val_str("before_value", "name");
+        let after_name = val_str("after_value", "name");
+        let before_size = val_u64("before_value", "size");
+        let after_size = val_u64("after_value", "size");
+
+        if let Some(before_cid) = of("before_content_id") {
+            let roles = before_name
+                .or(self.current_name.as_deref())
+                .map_or(Roles::NONE, Roles::of_name);
+            self.record_content(before_cid, roles, before_size);
+            if let Some(brev) = of("before_revision") {
+                self.history
+                    .rev_content
+                    .entry(brev.to_owned())
+                    .or_insert_with(|| before_cid.to_owned());
+            }
+        }
+
+        if let Some(name) = after_name {
+            self.current_name = Some(name.to_owned());
+        } else if self.current_name.is_none() {
+            if let Some(name) = before_name {
+                self.current_name = Some(name.to_owned());
+            }
+        }
+
+        let had_after_cid = if let Some(after_cid) = of("after_content_id") {
+            self.current_content = Some(after_cid.to_owned());
+            true
+        } else {
+            false
+        };
+
+        if let Some(cid) = self.current_content.clone() {
+            let mut roles = self
+                .current_name
+                .as_deref()
+                .map_or(Roles::NONE, Roles::of_name);
+            if !had_after_cid {
+                if let Some(bname) = before_name {
+                    roles.union(Roles::of_name(bname));
+                }
+            }
+            self.record_content(&cid, roles, after_size);
+            if let Some(arev) = of("after_revision") {
+                self.history
+                    .rev_content
+                    .insert(arev.to_owned(), cid.clone());
+            }
+            if !had_after_cid {
+                if let Some(brev) = of("before_revision") {
+                    self.history
+                        .rev_content
+                        .entry(brev.to_owned())
+                        .or_insert(cid);
+                }
+            }
+        }
+
+        if let Some(arev) = of("after_revision") {
+            self.history.seen_revisions.insert(arev.to_owned());
+        }
+    }
+
+    pub(crate) fn mark_incomplete(&mut self) {
+        self.history.incomplete = true;
+    }
+
+    pub(crate) fn finish(mut self, meta: Option<&EntryMeta>) -> EntryHistory {
+        if let Some(meta) = meta.filter(|m| m.file) {
+            if let Some(cid) = &meta.content {
+                self.record_content(cid, Roles::of_name(&meta.name), meta.size);
+            }
+        }
+        self.history
+    }
+}
+
+/// Filter a `files.history` page using exact reconstructed per-entry historical
+/// filename-role decisions (`histories`): drops ops referencing private or
+/// unreadable contents/revisions (including move and mode-change ops whose
+/// active content is private), scrubs `before_*` fields on open `replace` ops,
+/// and keeps open saved-panel and pure-binary revisions accessible.
+pub(crate) fn filter_files_history(
+    mut row: Map<String, Value>,
+    hidden: &Hidden,
+    judged: &Judgements,
+    also: &HashSet<String>,
+    histories: &HashMap<String, Arc<EntryHistory>>,
+) -> Option<Map<String, Value>> {
+    let local_sight = Sight {
+        hidden,
+        judged,
+        also: also.clone(),
+        from_elsewhere: false,
+    };
+
+    let cid_blocked = |entity_id: &str, cid: &str, size: Option<u64>| -> bool {
+        if hidden.contents.contains(cid) {
+            return true;
+        }
+        if let Some((roles, hist_size)) = histories
+            .get(entity_id)
+            .and_then(|hist| hist.content_roles.get(cid))
+        {
+            if roles.is_none() {
+                return judged.is_all_private(cid);
+            }
+            return judged.open_for_roles(*roles, cid, size.or(*hist_size)) != Some(true);
+        }
+        if let Some(meta) = hidden.entry_meta.get(entity_id).filter(|m| m.file) {
+            let roles = Roles::of_name(&meta.name);
+            if roles.is_none() {
+                return judged.is_all_private(cid);
+            }
+            return judged.open_for_roles(roles, cid, size) != Some(true);
+        }
+        judged.open(cid) != Some(true)
+    };
+
+    let rev_blocked = |entity_id: &str, rev: &str| -> bool {
+        histories
+            .get(entity_id)
+            .and_then(|hist| hist.rev_content.get(rev))
+            .is_some_and(|cid| cid_blocked(entity_id, cid, None))
+    };
+
+    let Some(Value::Array(events)) = row.remove("events") else {
+        return match local_sight.without(Value::Object(row)) {
+            Some(Value::Object(row)) => Some(row),
+            _ => None,
+        };
+    };
+
+    let mut kept_events = Vec::with_capacity(events.len());
+    for event_val in events {
+        let Value::Object(mut item) = event_val else {
+            continue;
+        };
+        if item.get("event").is_some_and(|ev| local_sight.tells(ev)) {
+            continue;
+        }
+        let Some(Value::Array(ops)) = item.remove("ops") else {
+            kept_events.push(Value::Object(item));
+            continue;
+        };
+        let had = ops.len();
+        let mut kept_ops = Vec::with_capacity(had);
+        for op_val in ops {
+            let Value::Object(mut op) = op_val else {
+                continue;
+            };
+            if op.get("entity_type").and_then(Value::as_str) == Some("review") {
+                if !local_sight.tells(&Value::Object(op.clone())) {
+                    kept_ops.push(Value::Object(op));
+                }
+                continue;
+            }
+            let Some(entity_id) = op
+                .get("entity_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            if hidden.entries.contains(&entity_id)
+                || hidden.nodes.contains(&entity_id)
+                || also.contains(&entity_id)
+            {
+                continue;
+            }
+            if histories.get(&entity_id).is_some_and(|h| h.incomplete) {
+                continue;
+            }
+            let after_size = op
+                .get("after_value")
+                .and_then(|v| v.get("size"))
+                .and_then(Value::as_u64);
+            let after_cid_blocked = op
+                .get("after_content_id")
+                .and_then(Value::as_str)
+                .is_some_and(|cid| cid_blocked(&entity_id, cid, after_size));
+            let after_rev_blocked = op
+                .get("after_revision")
+                .and_then(Value::as_str)
+                .is_some_and(|rev| rev_blocked(&entity_id, rev));
+            let after_val_blocked = op
+                .get("after_value")
+                .is_some_and(|v| !v.is_null() && local_sight.tells(v));
+            if after_cid_blocked || after_rev_blocked || after_val_blocked {
+                continue;
+            }
+            let before_size = op
+                .get("before_value")
+                .and_then(|v| v.get("size"))
+                .and_then(Value::as_u64);
+            let before_cid_blocked = op
+                .get("before_content_id")
+                .and_then(Value::as_str)
+                .is_some_and(|cid| cid_blocked(&entity_id, cid, before_size));
+            let before_rev_blocked = op
+                .get("before_revision")
+                .and_then(Value::as_str)
+                .is_some_and(|rev| rev_blocked(&entity_id, rev));
+            let before_val_blocked = op
+                .get("before_value")
+                .is_some_and(|v| !v.is_null() && local_sight.tells(v));
+            if before_cid_blocked || before_rev_blocked || before_val_blocked {
+                if op.get("operation").and_then(Value::as_str) == Some("replace") {
+                    for key in ["before_revision", "before_content_id", "before_value"] {
+                        if op.contains_key(key) {
+                            op.insert(key.to_owned(), Value::Null);
+                        }
+                    }
+                } else {
+                    continue;
+                }
+            }
+            if local_sight.tells(&Value::Object(op.clone())) {
+                continue;
+            }
+            kept_ops.push(Value::Object(op));
+        }
+        if had > 0 && kept_ops.is_empty() {
+            continue;
+        }
+        if kept_ops.len() < had {
+            if let Some(Value::Object(ev)) = item.get_mut("event") {
+                if ev.contains_key("op_count") {
+                    ev.insert("op_count".to_owned(), Value::from(kept_ops.len()));
+                }
+            }
+        }
+        item.insert("ops".to_owned(), Value::Array(kept_ops));
+        kept_events.push(Value::Object(item));
+    }
+    row.insert("events".to_owned(), Value::Array(kept_events));
+    Some(row)
 }
 
 /// Filter a `context.evidence_snapshot` row consistently so private nodes,

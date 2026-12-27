@@ -536,7 +536,7 @@ impl App {
         }
         drop(settings);
         let mut child = Reaped(
-            std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+            crate::own_home::alone(std::process::Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
                 .args(["--json", "debug", "app-start", "--data"])
                 .arg(data.path())
                 .args(["--database", LISTED, "--database", UNLISTED])

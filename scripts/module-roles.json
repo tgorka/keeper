@@ -34,6 +34,7 @@
   "keeper-jobs-api": "contract",
   "keeper-jobs": "implementation",
   "keeper-kce": "implementation",
+  "keeper-keyed": "provider",
   "keeper-link-api": "contract",
   "keeper-core-adapter": "adapter",
   "keeper-daemon": "composition-root",

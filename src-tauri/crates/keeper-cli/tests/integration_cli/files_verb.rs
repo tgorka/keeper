@@ -189,7 +189,7 @@ fn parse_json(output: &Output) -> Value {
 }
 
 fn files_cmd(state: &Path, url: &str, token: &str) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args(["files", "--json", "--state"])
         .arg(state)
         .args([

@@ -103,7 +103,7 @@ fn transfer_live_put_then_get_matches_hashes() {
         let expected_hex = write_fixture(&src, size, (idx as u8).wrapping_add(1));
         let expected_id = format!("sha256:{expected_hex}");
 
-        let put_out = Command::new(BIN)
+        let put_out = crate::own_home::alone(Command::new(BIN))
             .args([
                 "debug",
                 "transfer",
@@ -130,7 +130,7 @@ fn transfer_live_put_then_get_matches_hashes() {
         assert_eq!(put_json["contentId"], expected_id);
         assert_eq!(put_json["size"], size);
 
-        let get_out = Command::new(BIN)
+        let get_out = crate::own_home::alone(Command::new(BIN))
             .args([
                 "debug",
                 "transfer",

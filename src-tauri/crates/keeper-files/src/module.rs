@@ -2887,4 +2887,565 @@ mod tests {
             .await
             .expect("cross-entry open revision admitted");
     }
+
+    #[tokio::test]
+    async fn unfiltered_and_filtered_history_and_versions_hide_private_moved_and_recording_revisions(
+    ) {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_files_api::caller::Caller as FilesCaller;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let bin_bytes: &[u8] = &[0xff, 0x00, 0xfe, 0x01];
+        let text_priv_bytes: &[u8] = b"Moved secret #private\n";
+        let rec_priv_bytes: &[u8] = br#"{"meta":{"tags":["private"]}}"#;
+        let open_bin_bytes: &[u8] = b"\x89PNG\r\n\x1a\nopen";
+        let b_priv_bytes: &[u8] = b"Second entry #private\n";
+        let b_open_bytes: &[u8] = b"Second entry open now\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (bin_cid, text_priv_cid, rec_priv_cid, open_bin_cid, b_priv_cid, b_open_cid) = (
+            cid(bin_bytes),
+            cid(text_priv_bytes),
+            cid(rec_priv_bytes),
+            cid(open_bin_bytes),
+            cid(b_priv_bytes),
+            cid(b_open_bytes),
+        );
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        let mode_change = |entry_id: &str, content_id: &str, size: u64| {
+            let rev = server.entry(entry_id).expect("entry").revision;
+            server
+                .apply(
+                    &FilesCaller::Person {
+                        actor_id: "ana".to_owned(),
+                        role: Role::Editor,
+                        domain_person: true,
+                    },
+                    "ana.1",
+                    "files.put",
+                    json!({
+                        "version": 1,
+                        "request_id": ulid::Ulid::new().to_string(),
+                        "context_id": null,
+                        "payload": {
+                            "operation": {
+                                "op": "replace",
+                                "id": entry_id,
+                                "expected_revision": rev,
+                                "content_id": content_id,
+                                "size": size,
+                                "mode": "executable"
+                            }
+                        }
+                    }),
+                )
+                .expect("mode change");
+        };
+
+        // Entry A: a.bin (pure binary) -> text_priv -> move a.md -> mode -> move a.bin -> open_bin.
+        let entry_a = server.create_file("ana", &root, "a.bin", &bin_cid, bin_bytes.len() as u64);
+        server.replace_file(
+            "ana",
+            &entry_a,
+            &text_priv_cid,
+            text_priv_bytes.len() as u64,
+        );
+        server.move_entry("ana", &entry_a, &root, "a.md");
+        mode_change(&entry_a, &text_priv_cid, text_priv_bytes.len() as u64);
+        server.move_entry("ana", &entry_a, &root, "a.bin");
+        server.replace_file("ana", &entry_a, &open_bin_cid, open_bin_bytes.len() as u64);
+
+        // Entry R: r.bin (pure binary) -> rec_priv (nested private tag, plain-text open) ->
+        // move manifest.json -> mode -> move r.bin -> open_bin.
+        let entry_r = server.create_file("ana", &root, "r.bin", &bin_cid, bin_bytes.len() as u64);
+        server.replace_file("ana", &entry_r, &rec_priv_cid, rec_priv_bytes.len() as u64);
+        server.move_entry("ana", &entry_r, &root, "manifest.json");
+        mode_change(&entry_r, &rec_priv_cid, rec_priv_bytes.len() as u64);
+        server.move_entry("ana", &entry_r, &root, "r.bin");
+        server.replace_file("ana", &entry_r, &open_bin_cid, open_bin_bytes.len() as u64);
+
+        // Entry B: b.md private rev 1 -> open rev 2.
+        let entry_b =
+            server.create_file("ana", &root, "b.md", &b_priv_cid, b_priv_bytes.len() as u64);
+        server.replace_file("ana", &entry_b, &b_open_cid, b_open_bytes.len() as u64);
+
+        let revisions_of = |id: &str| -> Vec<String> {
+            server
+                .events()
+                .into_iter()
+                .flat_map(|(_, ops)| ops)
+                .filter(|op| op.entity_id == id)
+                .filter_map(|op| op.after_revision)
+                .collect()
+        };
+        let a_revs = revisions_of(&entry_a);
+        let r_revs = revisions_of(&entry_r);
+        let b_revs = revisions_of(&entry_b);
+        assert_eq!(a_revs.len(), 6);
+        assert_eq!(r_revs.len(), 6);
+        assert_eq!(b_revs.len(), 2);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [
+            bin_bytes,
+            text_priv_bytes,
+            rec_priv_bytes,
+            open_bin_bytes,
+            b_priv_bytes,
+            b_open_bytes,
+        ] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+
+        let build_runtime = |db_name: &str| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            let module = module.behind(door);
+            let info = AppInfo {
+                version: "test".to_owned(),
+                build: "test".to_owned(),
+                snapshot_digest: String::new(),
+                module_digests: BTreeMap::new(),
+                domains: Vec::new(),
+                reserved_actions: Vec::new(),
+            };
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>])
+                .expect("runtime")
+                .1
+        };
+        let final_check = |db_name: &str, val: Value| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            door.without(server_url, &source, val)
+                .expect("answer")
+                .expect("open")
+        };
+
+        // Fresh empty caches on every call: unfiltered, paginated, filtered, and versions.
+        let all_hist = final_check(
+            "all.db",
+            build_runtime("all.db")
+                .relayed(wire, "files.history", json!({"target": target_json}))
+                .await
+                .expect("unfiltered history"),
+        );
+        // Paginated unfiltered history (`limit: 2` forces per-entity history walk).
+        let paged_rt = build_runtime("paged.db");
+        let mut paged_events = Vec::new();
+        let mut after = "0".to_owned();
+        for _ in 0..20 {
+            let page = final_check(
+                "paged.db",
+                paged_rt
+                    .relayed(
+                        wire,
+                        "files.history",
+                        json!({"target": target_json, "after": after, "limit": 2}),
+                    )
+                    .await
+                    .expect("paged history"),
+            );
+            if let Some(items) = page["events"].as_array() {
+                paged_events.extend(items.iter().cloned());
+            }
+            let scanned = page["scanned_through"].as_str().unwrap_or(&after);
+            if scanned == after {
+                break;
+            }
+            after = scanned.to_owned();
+        }
+        let paged_all = Value::Array(paged_events);
+
+        let a_hist = final_check(
+            "a-hist.db",
+            build_runtime("a-hist.db")
+                .relayed(
+                    wire,
+                    "files.history",
+                    json!({"target": target_json, "entity": entry_a}),
+                )
+                .await
+                .expect("entry_a history"),
+        );
+        let r_hist = final_check(
+            "r-hist.db",
+            build_runtime("r-hist.db")
+                .relayed(
+                    wire,
+                    "files.history",
+                    json!({"target": target_json, "entity": entry_r}),
+                )
+                .await
+                .expect("entry_r history"),
+        );
+        let a_versions = final_check(
+            "a-ver.db",
+            build_runtime("a-ver.db")
+                .relayed(
+                    wire,
+                    "files.versions",
+                    json!({"target": target_json, "entry": entry_a}),
+                )
+                .await
+                .expect("entry_a versions"),
+        );
+        let r_versions = final_check(
+            "r-ver.db",
+            build_runtime("r-ver.db")
+                .relayed(
+                    wire,
+                    "files.versions",
+                    json!({"target": target_json, "entry": entry_r}),
+                )
+                .await
+                .expect("entry_r versions"),
+        );
+
+        fn ops_of<'a>(val: &'a Value, entity_id: &str) -> Vec<(Option<&'a str>, Option<&'a str>)> {
+            let events = val
+                .get("events")
+                .and_then(Value::as_array)
+                .or_else(|| val.as_array());
+            events
+                .into_iter()
+                .flatten()
+                .flat_map(|ev| ev["ops"].as_array().into_iter().flatten())
+                .filter(|op| op["entity_id"].as_str() == Some(entity_id))
+                .map(|op| {
+                    (
+                        op["before_revision"].as_str(),
+                        op["after_revision"].as_str(),
+                    )
+                })
+                .collect()
+        }
+
+        for (label, val, cid) in [
+            ("all_hist (a)", &all_hist, &text_priv_cid),
+            ("all_hist (r)", &all_hist, &rec_priv_cid),
+            ("all_hist (b)", &all_hist, &b_priv_cid),
+            ("paged_hist (a)", &paged_all, &text_priv_cid),
+            ("paged_hist (r)", &paged_all, &rec_priv_cid),
+            ("paged_hist (b)", &paged_all, &b_priv_cid),
+            ("a_hist", &a_hist, &text_priv_cid),
+            ("r_hist", &r_hist, &rec_priv_cid),
+            ("a_versions", &a_versions, &text_priv_cid),
+            ("r_versions", &r_versions, &rec_priv_cid),
+        ] {
+            let text = val.to_string();
+            assert!(
+                !text.contains(cid),
+                "{label} must not contain private content_id {cid}: {text}"
+            );
+        }
+
+        // Exact op revision checks: private revisions (2..=5 for a/r, 1 for b)
+        // never appear in before_revision or after_revision; open revisions remain.
+        let expected_a_ops = vec![
+            (None, Some(a_revs[0].as_str())),
+            (None, Some(a_revs[5].as_str())),
+        ];
+        let expected_r_ops = vec![
+            (None, Some(r_revs[0].as_str())),
+            (None, Some(r_revs[5].as_str())),
+        ];
+        let expected_b_ops = vec![(None, Some(b_revs[1].as_str()))];
+        assert_eq!(ops_of(&all_hist, &entry_a), expected_a_ops, "all_hist a");
+        assert_eq!(ops_of(&all_hist, &entry_r), expected_r_ops, "all_hist r");
+        assert_eq!(ops_of(&all_hist, &entry_b), expected_b_ops, "all_hist b");
+        assert_eq!(ops_of(&paged_all, &entry_a), expected_a_ops, "paged a");
+        assert_eq!(ops_of(&paged_all, &entry_r), expected_r_ops, "paged r");
+        assert_eq!(ops_of(&paged_all, &entry_b), expected_b_ops, "paged b");
+        assert_eq!(ops_of(&a_hist, &entry_a), expected_a_ops, "a_hist");
+        assert_eq!(ops_of(&r_hist, &entry_r), expected_r_ops, "r_hist");
+
+        // Open pure-binary revisions remain visible in versions.
+        for (label, val, expected_revs) in [
+            ("a_versions", &a_versions, vec![&a_revs[5], &a_revs[0]]),
+            ("r_versions", &r_versions, vec![&r_revs[5], &r_revs[0]]),
+        ] {
+            let revs: Vec<&str> = val["versions"]
+                .as_array()
+                .expect("versions array")
+                .iter()
+                .filter_map(|v| v["revision"].as_str())
+                .collect();
+            assert_eq!(revs, expected_revs, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_panel_historical_revisions_respect_panel_role_in_get_versions_and_history() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let open_panel_v1: &[u8] =
+            br##"{"format":1,"panel_id":"p1","tags":["work"],"body":"#private"}"##;
+        let open_panel_v2: &[u8] = br##"{"format":1,"panel_id":"p1","tags":["work"]}"##;
+        let priv_panel_v1: &[u8] = br##"{"format":1,"panel_id":"p2","tags":["private"]}"##;
+        let priv_panel_v2: &[u8] = br##"{"format":1,"panel_id":"p2","tags":["work"]}"##;
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (x_v1_cid, x_v2_cid, y_v1_cid, y_v2_cid) = (
+            cid(open_panel_v1),
+            cid(open_panel_v2),
+            cid(priv_panel_v1),
+            cid(priv_panel_v2),
+        );
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        let entry_x = server.create_file(
+            "ana",
+            &root,
+            "x.panel.json",
+            &x_v1_cid,
+            open_panel_v1.len() as u64,
+        );
+        server.replace_file("ana", &entry_x, &x_v2_cid, open_panel_v2.len() as u64);
+
+        let entry_y = server.create_file(
+            "ana",
+            &root,
+            "y.panel.json",
+            &y_v1_cid,
+            priv_panel_v1.len() as u64,
+        );
+        server.replace_file("ana", &entry_y, &y_v2_cid, priv_panel_v2.len() as u64);
+
+        let revisions_of = |id: &str| -> Vec<String> {
+            server
+                .events()
+                .into_iter()
+                .flat_map(|(_, ops)| ops)
+                .filter(|op| op.entity_id == id)
+                .filter_map(|op| op.after_revision)
+                .collect()
+        };
+        let x_revs = revisions_of(&entry_x);
+        let y_revs = revisions_of(&entry_y);
+        assert_eq!(x_revs.len(), 2);
+        assert_eq!(y_revs.len(), 2);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [open_panel_v1, open_panel_v2, priv_panel_v1, priv_panel_v2] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+        let build_runtime = |db_name: &str| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            let module = module.behind(door);
+            let info = AppInfo {
+                version: "test".to_owned(),
+                build: "test".to_owned(),
+                snapshot_digest: String::new(),
+                module_digests: BTreeMap::new(),
+                domains: Vec::new(),
+                reserved_actions: Vec::new(),
+            };
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>])
+                .expect("runtime")
+                .1
+        };
+        let final_check = |db_name: &str, val: Value| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            door.without(server_url, &source, val)
+                .expect("answer")
+                .expect("open")
+        };
+
+        // Open saved panel whose state body contains `#private`: rev 1 stays
+        // readable under `files.get --revision`, `files.versions`, and `files.history`.
+        let got = build_runtime("x-get.db")
+            .relayed(
+                wire,
+                "files.get",
+                json!({"target": target_json, "entry": entry_x, "revision": x_revs[0]}),
+            )
+            .await
+            .expect("open saved panel revision must remain accessible");
+        let _ = final_check("x-get.db", got);
+
+        let x_versions = final_check(
+            "x-ver.db",
+            build_runtime("x-ver.db")
+                .relayed(
+                    wire,
+                    "files.versions",
+                    json!({"target": target_json, "entry": entry_x}),
+                )
+                .await
+                .expect("x versions"),
+        );
+        let listed_x: Vec<&str> = x_versions["versions"]
+            .as_array()
+            .expect("versions")
+            .iter()
+            .filter_map(|v| v["revision"].as_str())
+            .collect();
+        assert_eq!(listed_x, vec![x_revs[1].as_str(), x_revs[0].as_str()]);
+
+        fn hist_ops<'a>(
+            val: &'a Value,
+            entity_id: &str,
+        ) -> Vec<(Option<&'a str>, Option<&'a str>)> {
+            val["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|ev| ev["ops"].as_array().into_iter().flatten())
+                .filter(|op| op["entity_id"].as_str() == Some(entity_id))
+                .map(|op| {
+                    (
+                        op["before_revision"].as_str(),
+                        op["after_revision"].as_str(),
+                    )
+                })
+                .collect()
+        }
+
+        let x_hist = final_check(
+            "x-hist.db",
+            build_runtime("x-hist.db")
+                .relayed(
+                    wire,
+                    "files.history",
+                    json!({"target": target_json, "entity": entry_x}),
+                )
+                .await
+                .expect("x history"),
+        );
+        assert_eq!(
+            hist_ops(&x_hist, &entry_x),
+            vec![
+                (None, Some(x_revs[0].as_str())),
+                (Some(x_revs[0].as_str()), Some(x_revs[1].as_str())),
+            ]
+        );
+
+        // Private saved panel (`tags: ["private"]` at top level): rev 1 is
+        // refused with uniform `REFUSED` (`private`) and hidden from versions/history.
+        let err = build_runtime("y-get.db")
+            .relayed(
+                wire,
+                "files.get",
+                json!({"target": target_json, "entry": entry_y, "revision": y_revs[0]}),
+            )
+            .await
+            .expect_err("private saved panel revision must be refused");
+        assert_eq!(err.code, ErrorCode::Refused, "{err}");
+        assert_eq!(err.reason, keeper_private::CODE, "{err}");
+        assert_eq!(err.detail, keeper_private::SENTENCE, "{err}");
+        assert!(!err.detail.contains(&y_revs[0]));
+
+        let y_versions = final_check(
+            "y-ver.db",
+            build_runtime("y-ver.db")
+                .relayed(
+                    wire,
+                    "files.versions",
+                    json!({"target": target_json, "entry": entry_y}),
+                )
+                .await
+                .expect("y versions"),
+        );
+        let listed_y: Vec<&str> = y_versions["versions"]
+            .as_array()
+            .expect("versions")
+            .iter()
+            .filter_map(|v| v["revision"].as_str())
+            .collect();
+        assert_eq!(listed_y, vec![y_revs[1].as_str()]);
+        assert!(!y_versions.to_string().contains(&y_v1_cid));
+
+        let y_hist = final_check(
+            "y-hist.db",
+            build_runtime("y-hist.db")
+                .relayed(
+                    wire,
+                    "files.history",
+                    json!({"target": target_json, "entity": entry_y}),
+                )
+                .await
+                .expect("y history"),
+        );
+        assert!(!y_hist.to_string().contains(&y_v1_cid));
+        assert_eq!(
+            hist_ops(&y_hist, &entry_y),
+            vec![(None, Some(y_revs[1].as_str()))]
+        );
+    }
 }

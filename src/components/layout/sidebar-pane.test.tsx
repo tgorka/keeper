@@ -664,7 +664,7 @@ describe("SidebarPane fold (Story 45.20, FR-198, UX-DR81)", () => {
     // of unlabelled glyphs. Every button in the views list is checked, so an
     // entry added later without a name fails here rather than shipping mute.
     capabilitiesStore.setState({
-      capabilities: { ...DEFAULT_CAPABILITIES, recording: true, notes: true },
+      capabilities: { ...DEFAULT_CAPABILITIES, recording: true, notes: true, graphView: true },
       hydrated: true,
     });
     renderSidebar(true);
@@ -748,7 +748,7 @@ describe("SidebarPane glyphs", () => {
    *  cannot see a collision between the halves. */
   function seedEverything() {
     capabilitiesStore.setState({
-      capabilities: { ...DEFAULT_CAPABILITIES, recording: true, notes: true },
+      capabilities: { ...DEFAULT_CAPABILITIES, recording: true, notes: true, graphView: true },
       hydrated: true,
     });
     spacesStore.getState().applySnapshot({

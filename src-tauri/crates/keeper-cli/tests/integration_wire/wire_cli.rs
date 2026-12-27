@@ -314,7 +314,7 @@ fn state_dir() -> tempfile::TempDir {
 }
 
 fn cli(args: &[&str]) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args(args).env_remove("KEEPER_GRAPH_TOKEN");
     cmd
 }
@@ -342,7 +342,7 @@ fn state_arg(dir: &Path) -> String {
 
 fn spawn_serve(state: &Path) -> (Reaped, String) {
     let mut child = Reaped(
-        Command::new(BIN)
+        crate::own_home::alone(Command::new(BIN))
             .args(["--json", "serve", "--state"])
             .arg(state)
             .args([
@@ -538,7 +538,7 @@ async fn ac3_a_held_lock_with_nothing_listening_is_the_wire_off() {
     let dir = state_dir();
     let state = state_arg(dir.path());
     let mut first = Reaped(
-        Command::new(BIN)
+        crate::own_home::alone(Command::new(BIN))
             .args([
                 "--json",
                 "graph",
@@ -657,13 +657,13 @@ fn no_state_run(home: &Path, app: &Path) -> (Option<i32>, String, Duration, Opti
     let trace = home.join(format!("trace-{}", std::process::id()));
     let traced = strace_installed();
     let mut cmd = if traced {
-        let mut c = Command::new("strace");
+        let mut c = crate::own_home::alone(Command::new("strace"));
         c.args(["-f", "-qq", "-e", "trace=open,openat,openat2", "-o"])
             .arg(&trace)
             .arg(BIN);
         c
     } else {
-        Command::new(BIN)
+        crate::own_home::alone(Command::new(BIN))
     };
     cmd.args(["--json", "app", "modules"])
         .env("XDG_DATA_HOME", home)
@@ -741,7 +741,7 @@ async fn ac4_follow_prints_each_event_and_sigint_ends_the_stream() {
     assert_eq!(doc(&out)["error"], "usage");
 
     let mut child = Reaped(
-        Command::new(BIN)
+        crate::own_home::alone(Command::new(BIN))
             .args(["--json", "fixture", "ticks", "--follow", "--state", &state])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -872,7 +872,7 @@ async fn ac4_sigint_sends_cancel_for_the_stream_before_the_connection_ends() {
     })
     .await;
     let mut child = Reaped(
-        Command::new(BIN)
+        crate::own_home::alone(Command::new(BIN))
             .args(["--json", "fixture", "op", "--follow", "--state", &state])
             .stdout(Stdio::piped())
             .spawn()
@@ -1124,7 +1124,7 @@ async fn ac7_no_token_on_the_command_line_or_in_the_output() {
     let dir = state_dir();
     let state = state_arg(dir.path());
     let mut child = Reaped(
-        Command::new(BIN)
+        crate::own_home::alone(Command::new(BIN))
             .args([
                 "--json",
                 "graph",
@@ -1178,9 +1178,10 @@ async fn ac7_no_token_on_the_command_line_or_in_the_output() {
     let state = state_arg(dir.path());
     let listening = listen(dir.path(), FIXTURE_OPS, true, "fixture-digest");
     let mut child = Reaped(
-        Command::new(BIN)
+        crate::own_home::alone(Command::new(BIN))
             .args(["--json", "fixture", "ticks", "--follow", "--state", &state])
             .env_clear()
+            .envs(crate::own_home::vars())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .stdout(Stdio::piped())
             .spawn()

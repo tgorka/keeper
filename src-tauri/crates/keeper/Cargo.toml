@@ -63,6 +63,9 @@ keeper-link-api = { path = "../keeper-link-api" }
 # dispatch to what its `Core` holds. On every target: a phone embeds it with
 # no wire and no A2UI crate.
 keeper-daemon = { path = "../keeper-daemon" }
+# SQLCipher in place of plain SQLite, on every target, and how this device's
+# data stands (D-118).
+keeper-keyed = { path = "../keeper-keyed" }
 keeper-app-api = { path = "../keeper-app-api", features = ["catalogue"] }
 # What keeper already holds, by name (story 123.8): the adapter over the
 # frozen keeper-core. Its modules are composed only on macOS and Linux,

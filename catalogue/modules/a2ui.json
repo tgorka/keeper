@@ -220,6 +220,766 @@
     },
     {
       "cli": {
+        "positional": [],
+        "words": [
+          "a2ui",
+          "kept"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "a2ui.kept_list",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.kept_list`'s input.",
+        "properties": {
+          "panel_id": {
+            "description": "One panel's alone.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "KeptListInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "KeptPanel": {
+            "additionalProperties": false,
+            "description": "A state keeper kept by itself, on this device alone.",
+            "properties": {
+              "bytes": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "here": {
+                "description": "The surfaces of its `panel_id` it can be put in the place of, a dismissed\none that still has its row among them.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "kept_at_ms": {
+                "description": "When it was kept, in ms since the epoch.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kept_id": {
+                "type": "string"
+              },
+              "panel_id": {
+                "type": "string"
+              },
+              "raw": {
+                "description": "It was kept as it lay in the store, not as JSON. `a2ui.state_check` says\nwhether it can be drawn.",
+                "type": "boolean"
+              },
+              "surface_id": {
+                "description": "The surface it was.",
+                "type": "string"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "why": {
+                "$ref": "#/$defs/KeptWhy"
+              }
+            },
+            "required": [
+              "kept_id",
+              "panel_id",
+              "surface_id",
+              "why",
+              "kept_at_ms",
+              "bytes",
+              "raw",
+              "here"
+            ],
+            "type": "object"
+          },
+          "KeptWhy": {
+            "description": "Why keeper kept a panel's state by itself.",
+            "oneOf": [
+              {
+                "const": "evicted",
+                "description": "Another panel needed its place.",
+                "type": "string"
+              },
+              {
+                "const": "refused",
+                "description": "It did not pass keeper's check when keeper started, or could not be read.",
+                "type": "string"
+              },
+              {
+                "const": "removed_elsewhere",
+                "description": "It was removed on another device.",
+                "type": "string"
+              },
+              {
+                "const": "replaced_elsewhere",
+                "description": "A panel drawn anew on another device took its place.",
+                "type": "string"
+              },
+              {
+                "const": "changed_elsewhere",
+                "description": "Another device changed it. Kept at most once an hour for each panel.",
+                "type": "string"
+              },
+              {
+                "const": "replaced",
+                "description": "An agent replaced its components or its whole `/state` on this device.\nKept at most once an hour for each panel.",
+                "type": "string"
+              },
+              {
+                "const": "replaced_by_person",
+                "description": "The person replaced them.",
+                "type": "string"
+              },
+              {
+                "const": "restored_over",
+                "description": "The person put a saved state in its place.",
+                "type": "string"
+              },
+              {
+                "const": "dismissed",
+                "description": "The person dismissed it.",
+                "type": "string"
+              },
+              {
+                "const": "deleted",
+                "description": "Its agent deleted it.",
+                "type": "string"
+              }
+            ]
+          },
+          "LeftPanel": {
+            "additionalProperties": false,
+            "description": "A stored panel keeper can neither draw nor keep.",
+            "properties": {
+              "bytes": {
+                "description": "The bytes of its texts and its state.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "surface_id": {
+                "type": "string"
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "why": {
+                "$ref": "#/$defs/LeftWhy"
+              }
+            },
+            "required": [
+              "surface_id",
+              "bytes",
+              "why"
+            ],
+            "type": "object"
+          },
+          "LeftWhy": {
+            "description": "Why a panel that cannot be drawn was not kept.",
+            "oneOf": [
+              {
+                "const": "too_large",
+                "description": "It is larger than all kept states may be together.",
+                "type": "string"
+              },
+              {
+                "const": "not_written",
+                "description": "The store took nothing when keeper started: a full disk, say. The next\nstart tries again.",
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.kept_list`'s answer.",
+        "properties": {
+          "kept": {
+            "description": "Newest first.",
+            "items": {
+              "$ref": "#/$defs/KeptPanel"
+            },
+            "type": "array"
+          },
+          "left": {
+            "description": "Panels of this device that can neither be drawn nor kept, by their ids.\nEach stays where it lies, and its id with it, until it can be kept or the\nperson removes it.",
+            "items": {
+              "$ref": "#/$defs/LeftPanel"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kept",
+          "left"
+        ],
+        "title": "KeptListOutput",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "for the person alone: the last states of panels that went or were replaced, which keeper keeps on this device for a while, without what is in them; and the panels it can neither draw nor keep",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/kept_id"
+        ],
+        "words": [
+          "a2ui",
+          "forget"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "a2ui.kept_remove",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.kept_remove`'s input: one of the three.",
+        "properties": {
+          "kept_id": {
+            "description": "One kept state.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "panel_id": {
+            "description": "Every kept state of one panel, in one act.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "surface_id": {
+            "description": "A panel `a2ui.kept_list` names under `left`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "KeptRemoveInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.kept_remove`'s answer: what was named is gone, and nothing brings it back.\nA panel that is still there may hold the same values in its history.",
+        "properties": {
+          "erasure_pending": {
+            "description": "True when the removed bytes could not be rewritten off the disk yet\nbecause another reader held the database open; the rewrite stays owed\nand runs once readers release it. Omitted once disk erasure finishes.",
+            "type": "boolean"
+          },
+          "removed": {
+            "description": "How many there were.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "removed"
+        ],
+        "title": "KeptRemoveOutput",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "for the person alone: remove one kept state, all of one panel, or a panel that can neither be drawn nor kept, from this device and its disk (answering erasure_pending when another reader delays the disk rewrite); a panel that is still there may hold the same values in its own history",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "a2ui",
+          "check"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "a2ui.state_check",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.state_check`'s input: one of the two.",
+        "properties": {
+          "kept_id": {
+            "description": "A state keeper kept by itself, as `a2ui.kept_list` names it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The text of a `*.panel.json` file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "StateCheckInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$defs": {
+          "PanelNow": {
+            "additionalProperties": false,
+            "description": "A panel as it is now, beside a saved state of it.",
+            "properties": {
+              "drawing_differs": {
+                "description": "Its catalog or its components are others.",
+                "type": "boolean"
+              },
+              "restored": {
+                "description": "It is a restored copy.",
+                "type": "boolean"
+              },
+              "surface_id": {
+                "type": "string"
+              },
+              "title_differs": {
+                "type": "boolean"
+              },
+              "values": {
+                "description": "The first of them, in the order of their paths.",
+                "items": {
+                  "$ref": "#/$defs/ValueDifference"
+                },
+                "type": "array"
+              },
+              "values_differ": {
+                "description": "How many values under `/state` differ.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "surface_id",
+              "restored",
+              "title_differs",
+              "drawing_differs",
+              "values_differ",
+              "values"
+            ],
+            "type": "object"
+          },
+          "SavedPanel": {
+            "additionalProperties": false,
+            "description": "What a saved state holds, in the order the file has it. It never holds an\nowner token, an action, or a surface's id or counters on this device.",
+            "properties": {
+              "catalog_digest": {
+                "description": "The digest of the catalog it was drawn from; absent, that catalog's\nfirst.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "catalog_id": {
+                "type": "string"
+              },
+              "components": {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "digest": {
+                "description": "The SHA-256, lowercase hex, of the canonical JSON (keys sorted, no\nwhitespace) of every other member.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "format": {
+                "description": "The file's format, 1.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "origin": {
+                "additionalProperties": true,
+                "description": "Who drew the panel, as it was told. keeper writes none yet.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "panel_id": {
+                "description": "The panel's own id, 32 lowercase hex characters, which a copy restored\nfrom this file keeps. More than one panel may have it.",
+                "type": "string"
+              },
+              "saved_at_ms": {
+                "description": "When it was saved, in ms since the epoch.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "slot": {
+                "description": "The slot the panel stood in, if any.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "state": {
+                "additionalProperties": true,
+                "description": "The whole `/state`.",
+                "type": "object"
+              },
+              "tags": {
+                "description": "The tags the person gave the file, each in its canonical text; absent when\nthere are none. They are the file's and no panel's: a kept state has none,\nand a panel restored from the file gets none. What an agent writes under\n`/state/tags` is no tag.",
+                "items": {
+                  "type": "string"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "typed": {
+                "additionalProperties": true,
+                "description": "What the person had typed and not sent. keeper writes none yet.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "format",
+              "panel_id",
+              "saved_at_ms",
+              "catalog_id",
+              "components",
+              "state"
+            ],
+            "type": "object"
+          },
+          "SavedPart": {
+            "description": "A part of a kept state that cannot be read.",
+            "oneOf": [
+              {
+                "enum": [
+                  "title"
+                ],
+                "type": "string"
+              },
+              {
+                "const": "definition",
+                "description": "Its catalog and components.",
+                "type": "string"
+              },
+              {
+                "const": "state",
+                "description": "The whole `/state`.",
+                "type": "string"
+              },
+              {
+                "const": "last_changes",
+                "description": "The last changes of `/state`; what was there before them is read.",
+                "type": "string"
+              }
+            ]
+          },
+          "SavedParts": {
+            "additionalProperties": false,
+            "description": "The parts of a kept state something of is lost.",
+            "properties": {
+              "catalog_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "components": {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
+              },
+              "lost": {
+                "items": {
+                  "$ref": "#/$defs/SavedPart"
+                },
+                "type": "array"
+              },
+              "state": {
+                "additionalProperties": true,
+                "description": "`/state`, as far as it can be read.",
+                "type": [
+                  "object",
+                  "null"
+                ]
+              },
+              "title": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "lost"
+            ],
+            "type": "object"
+          },
+          "ValueChange": {
+            "description": "What became of a saved value since.",
+            "oneOf": [
+              {
+                "const": "added",
+                "description": "It was not there when the state was saved.",
+                "type": "string"
+              },
+              {
+                "const": "removed",
+                "description": "It is there no more.",
+                "type": "string"
+              },
+              {
+                "const": "changed",
+                "description": "It is another one.",
+                "type": "string"
+              }
+            ]
+          },
+          "ValueDifference": {
+            "additionalProperties": false,
+            "description": "One value that differs.",
+            "properties": {
+              "change": {
+                "$ref": "#/$defs/ValueChange"
+              },
+              "path": {
+                "description": "An RFC 6901 pointer under `/state`.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "path",
+              "change"
+            ],
+            "type": "object"
+          }
+        },
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.state_check`'s answer.",
+        "properties": {
+          "changed": {
+            "description": "The file is not as keeper wrote it. It may be drawn all the same.",
+            "type": "boolean"
+          },
+          "drawable": {
+            "description": "`a2ui.surface_restore` would draw it.",
+            "type": "boolean"
+          },
+          "here": {
+            "description": "The surfaces of its `panel_id` it can be put in the place of, a dismissed\none that still has its row among them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "now": {
+            "description": "How each panel of its `panel_id` that is shown now differs from it.",
+            "items": {
+              "$ref": "#/$defs/PanelNow"
+            },
+            "type": "array"
+          },
+          "parts": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SavedParts"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of a kept state that was damaged when it was kept: what of it can still\nbe read, and what cannot."
+          },
+          "reason": {
+            "description": "Why not: the reason it would be refused with.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "saved": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/SavedPanel"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What is in it, wherever that could be read."
+          }
+        },
+        "required": [
+          "drawable",
+          "changed",
+          "now",
+          "here"
+        ],
+        "title": "StateCheckOutput",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "for the person alone: whether the text of a *.panel.json file, or a state keeper kept by itself, may be drawn, what is in it and what differs now",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [
+          "/surface_id"
+        ],
+        "words": [
+          "a2ui",
+          "export"
+        ]
+      },
+      "concise": [],
+      "effect": "read",
+      "id": "a2ui.state_export",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.state_export`'s input.",
+        "properties": {
+          "owner_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "surface_id": {
+            "type": "string"
+          },
+          "tags": {
+            "description": "The tags the file gets, the person's alone to say: at most\n`a2uiKeptFileMaxTags`, each a tag as the drives have it. They are written in\ntheir canonical text, each once.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "surface_id"
+        ],
+        "title": "StateExportInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "query",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.state_export`'s answer.",
+        "properties": {
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "surface_id": {
+            "type": "string"
+          },
+          "text": {
+            "description": "The whole text of one `*.panel.json` file.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "surface_id",
+          "revision",
+          "text"
+        ],
+        "title": "StateExportOutput",
+        "type": "object"
+      },
+      "page": null,
+      "private": "carries_none",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [
+        "/tags"
+      ],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
         "positional": [
           "/surface_id"
         ],
@@ -771,7 +1531,95 @@
       "private": "carries_none",
       "proposal": "none",
       "scope": "app",
-      "summary": "remove an agent surface, its state, its owner token and its action log",
+      "summary": "remove an agent surface, its state, its owner token and its action log; its last state is kept on this device for a while, for the person alone",
+      "to_proposal": false,
+      "vectors": {},
+      "wire_fix": [],
+      "wire_forbid": [],
+      "wire_gate": false,
+      "wire_refuse": false
+    },
+    {
+      "cli": {
+        "positional": [],
+        "words": [
+          "a2ui",
+          "restore"
+        ]
+      },
+      "concise": [],
+      "effect": "decide",
+      "id": "a2ui.surface_restore",
+      "input": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.surface_restore`'s input: `text` or `kept_id`, and perhaps `here`.",
+        "properties": {
+          "here": {
+            "description": "The surface whose place it takes, of the same `panel_id`. Without it a\nnew surface is drawn beside the others.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kept_id": {
+            "description": "A state keeper kept by itself, as `a2ui.kept_list` names it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The text of a `*.panel.json` file.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "SurfaceRestoreInput",
+        "type": "object"
+      },
+      "input_enums": {},
+      "kind": "command",
+      "output": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "`a2ui.surface_restore`'s answer. There is no owner token: no agent reaches a\nnew surface, and one restored `here` keeps the token it had.",
+        "properties": {
+          "changed": {
+            "description": "The file is not as keeper wrote it.",
+            "type": "boolean"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "surface_id": {
+            "type": "string"
+          },
+          "undo": {
+            "description": "The state that stood `here` before, kept: restoring it `here` undoes this.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "surface_id",
+          "revision",
+          "changed"
+        ],
+        "title": "SurfaceRestoreOutput",
+        "type": "object"
+      },
+      "page": null,
+      "private": "not_reached",
+      "proposal": "none",
+      "scope": "app",
+      "summary": "for the person alone: draw the text of a *.panel.json file, or a state keeper kept by itself, as a new panel beside the others, which no agent listens to, or here, in the place of the same panel, whose present state is kept first; a kept state drawn here then leaves the list; it cannot yet give back what was typed",
       "to_proposal": false,
       "vectors": {},
       "wire_fix": [],

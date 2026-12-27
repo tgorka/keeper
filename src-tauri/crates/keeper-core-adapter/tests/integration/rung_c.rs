@@ -1058,7 +1058,7 @@ async fn embedded_create_refuses_initially_empty_private_role_folder_and_default
     );
 
     let world = world().await;
-    let host = TestHost::new(&[TGDRIVE]);
+    let host = TestHost::new(&["alpha"]);
     host.tick(&["priv_vault", "open_vault"]);
     host.set_writes(WriteMode::Apply);
     let vaults = Arc::new(DirVaults {

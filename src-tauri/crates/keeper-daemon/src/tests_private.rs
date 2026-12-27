@@ -1053,16 +1053,20 @@ fn the_state_of_the_judgements_holds_no_text_and_no_name() {
 
 /// Daemon hosting mode: the window holds no domain replicas (`NotesDoor` has
 /// empty `sources`), while `keeperd`'s `GraphWireHost` holds the replica and
-/// resolves the synced vault's `notes` role subfolder. Creating a note in an
+/// resolves both the synced vault's `notes` role subfolder and its configured
+/// `default_template` (via `ShellLink` / `WindowVaults`). Creating a note in an
 /// initially empty private role folder (with or without explicit `dest` or
-/// `template`) or with a private `default_template` is refused before reaching
-/// the vault.
+/// `template`) OR in an open role folder whose `default_template` is marked
+/// private only on its graph node is refused before reaching the vault.
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_create_in_initially_empty_private_role_folder_is_refused() {
-    struct RecordingVault(Arc<AtomicUsize>);
+    struct RecordingVault {
+        creates: Arc<AtomicUsize>,
+        vaults: Vec<String>,
+    }
     impl NotesVaults for RecordingVault {
         fn vaults(&self) -> Vec<String> {
-            vec![vault()]
+            self.vaults.clone()
         }
         fn search(&self, _: &str, _: &str, _: usize) -> Result<Vec<NoteHit>, VaultError> {
             Ok(Vec::new())
@@ -1092,7 +1096,7 @@ async fn daemon_create_in_initially_empty_private_role_folder_is_refused() {
             1
         }
         fn create(&self, _: &str, _: &CreateInput) -> Result<CreateAnswer, VaultError> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.creates.fetch_add(1, Ordering::SeqCst);
             Err(VaultError::Refused("must not reach vault".to_owned()))
         }
         fn trash(&self, _: &str, _: &str) -> Result<(), VaultError> {
@@ -1131,6 +1135,51 @@ async fn daemon_create_in_initially_empty_private_role_folder_is_refused() {
             "tag_id": id("tprivate")}),
     );
 
+    // A second synced vault rooted at an OPEN role folder (`OpenRole`) whose
+    // configured `default_template` (`node-tpl.md`) has clean open bytes on
+    // disk and carries the `private` tag ONLY on its graph node.
+    let open_tpl_body = b"Clean template without inline tag\n";
+    let open_tpl_cid = format!("sha256:{:x}", Sha256::digest(open_tpl_body));
+    tables.put(
+        "files_entries",
+        json!({"id": id("openrole"), "parent_id": id("root"), "name": "OpenRole",
+            "name_fold": "openrole", "domain": DOMAIN, "drive_key": "mine/notes",
+            "lifecycle": "live", "revision": "1", "updated_seq": "1", "mode": "normal",
+            "mtime_ms": 1, "kind": "dir"}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": id("opentpldir"), "parent_id": id("openrole"), "name": "templates",
+            "name_fold": "templates", "domain": DOMAIN, "drive_key": "mine/notes",
+            "lifecycle": "live", "revision": "1", "updated_seq": "1", "mode": "normal",
+            "mtime_ms": 1, "kind": "dir"}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": id("nodetpl"), "parent_id": id("opentpldir"), "name": "node-tpl.md",
+            "name_fold": "node-tpl.md", "domain": DOMAIN, "drive_key": "mine/notes",
+            "content_id": open_tpl_cid, "size": open_tpl_body.len(),
+            "lifecycle": "live", "revision": "1", "updated_seq": "1", "mode": "normal",
+            "mtime_ms": 1, "kind": "file"}),
+    );
+    tables.put(
+        "kg_nodes",
+        json!({"id": node("nodetpl"), "graph": DOMAIN, "kind": "Resource",
+            "title": "Node Private Template", "description": "",
+            "properties": {"$locator": {"locator": format!("files:{DOMAIN}/{}", id("nodetpl"))}},
+            "lifecycle": "active", "revision": "1", "lifecycle_revision": "1"}),
+    );
+    tables.put(
+        "kg_file_refs",
+        json!({"entry_id": id("nodetpl"), "graph": DOMAIN, "node_id": node("nodetpl"),
+            "node_kind": "Resource"}),
+    );
+    tables.put(
+        "kg_node_tags",
+        json!({"id": "nodetpl/private", "graph": DOMAIN, "node_id": node("nodetpl"),
+            "tag_id": id("tprivate")}),
+    );
+
     let source = Source {
         database: DOMAIN.to_owned(),
         replica: Arc::clone(&tables) as _,
@@ -1142,12 +1191,50 @@ async fn daemon_create_in_initially_empty_private_role_folder_is_refused() {
         let (source, layout) = (source.clone(), layout.clone());
         move || Files::new(URL, source.clone(), None, &layout).map_err(|e| e.to_string())
     };
+    open()
+        .expect("files")
+        .stage_bytes(open_tpl_body)
+        .expect("stage open template");
     let files = FilesModule::new(vec![FilesBinding {
         server: URL.to_owned(),
         domain: DOMAIN.to_owned(),
         open: Arc::new(open),
     }]);
     let door = files.door(Some(&dir.path().join("private.db")));
+
+    let open_vault = format!("{}-open-role", vault());
+    let all_vaults = vec![vault(), open_vault.clone()];
+
+    // Attach a real ShellLink with `vault_default_templates` so `WindowVaults`
+    // supplies the configured default template end to end.
+    let link = crate::shell::ShellLink::new();
+    let reservation = link.reserve().expect("reserve");
+    let (tx_in, rx_in) = tokio::sync::mpsc::unbounded_channel();
+    let (tx_out, _rx_out) = tokio::sync::mpsc::unbounded_channel();
+    let attach = json!({
+        "type": "attach",
+        "wire": keeper_wire_api::WIRE_V1,
+        "modules": ["notes"],
+        "domains": [],
+        "vaults": all_vaults,
+        "vault_default_templates": { open_vault.clone(): "node-tpl.md" },
+    });
+    tx_in
+        .send(serde_json::to_vec(&attach).expect("attach json"))
+        .expect("send attach");
+    link.attach_lines(
+        reservation,
+        rx_in,
+        tx_out,
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .expect("attach_lines");
+    let window_vaults: Arc<dyn NotesVaults> = Arc::new(crate::ports::WindowVaults(link));
+    assert_eq!(
+        window_vaults.default_template(&open_vault).as_deref(),
+        Some("node-tpl.md")
+    );
 
     let creates = Arc::new(AtomicUsize::new(0));
     // Replica-less window: `NotesDoor` has empty `sources`, matching daemon mode.
@@ -1158,8 +1245,14 @@ async fn daemon_create_in_initially_empty_private_role_folder_is_refused() {
         role_subfolder: None,
     });
     let notes = NotesModule::new(
-        Arc::new(RecordingVault(Arc::clone(&creates))),
-        Arc::new(|| vec![vault()]),
+        Arc::new(RecordingVault {
+            creates: Arc::clone(&creates),
+            vaults: all_vaults.clone(),
+        }),
+        {
+            let all_vaults = all_vaults.clone();
+            Arc::new(move || all_vaults.clone())
+        },
     )
     .behind(window_shut);
 
@@ -1179,14 +1272,22 @@ async fn daemon_create_in_initially_empty_private_role_folder_is_refused() {
         dir.path().to_path_buf(),
         Arc::new(keeper_runtime::system_now_ms),
     )
-    .with_vaults(|| vec![vault()])
-    .with_drives(move |_| {
-        Some(VaultPlace {
-            domain: domain.clone(),
-            drive: "notes".to_owned(),
-            subfolder: "SecretRole".to_owned(),
-            default_template: None,
-        })
+    .with_vaults(move || all_vaults.clone())
+    .with_drives({
+        let open_vault = open_vault.clone();
+        move |v| {
+            let subfolder = if v == open_vault {
+                "OpenRole"
+            } else {
+                "SecretRole"
+            };
+            Some(VaultPlace {
+                domain: domain.clone(),
+                drive: "notes".to_owned(),
+                subfolder: subfolder.to_owned(),
+                default_template: window_vaults.default_template(v),
+            })
+        }
     })
     .behind(door);
     let info = AppInfo {
@@ -1203,16 +1304,20 @@ async fn daemon_create_in_initially_empty_private_role_folder_is_refused() {
 
     for (i, (label, input)) in [
         (
-            "no dest or template",
+            "private role root without dest or template",
             json!({"vault": vault(), "title": "New Note"}),
         ),
         (
-            "explicit dest",
+            "private role root with explicit dest",
             json!({"vault": vault(), "title": "New Note", "dest": "sub/nested"}),
         ),
         (
-            "explicit template",
+            "private role root with explicit template",
             json!({"vault": vault(), "title": "New Note", "template": "open.md"}),
+        ),
+        (
+            "open role folder with graph-only private default_template",
+            json!({"vault": open_vault, "title": "From Default Template"}),
         ),
     ]
     .into_iter()

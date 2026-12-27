@@ -166,7 +166,7 @@ fn token_file(dir: &Path, store: &StandIn, mode: u32) -> PathBuf {
 }
 
 fn files_cmd(state: &Path, store: &StandIn, token: &Path) -> Command {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args(["files", "--json", "--state"])
         .arg(state)
         .args([
@@ -664,7 +664,10 @@ fn get_prints_the_cached_path_and_reports_a_labelled_entry_left_out() {
         .filter(|arg| *arg != "--json")
         .map(ToOwned::to_owned)
         .collect();
-    let printed = Command::new(BIN).args(&args).output().expect("run get");
+    let printed = crate::own_home::alone(Command::new(BIN))
+        .args(&args)
+        .output()
+        .expect("run get");
     assert_eq!(printed.status.code(), Some(0), "{printed:?}");
     let path = String::from_utf8(printed.stdout).expect("utf-8");
     let path = Path::new(path.trim_end_matches('\n'));

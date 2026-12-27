@@ -12,7 +12,7 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::hidden::{can_hold_a_tag, is_recording_document, is_saved_panel, max_bytes_for};
+use crate::hidden::{can_hold_a_tag, is_recording_document, is_saved_panel, max_bytes_for, Roles};
 
 /// The number of the rule ([`keeper_graph_protocol::private`]) the answers were
 /// made by. It rises when the rule's answers change.
@@ -215,6 +215,46 @@ impl Judgements {
             return Some(true);
         }
         self.known().get(content).map(|verdict| verdict.text)
+    }
+
+    /// Whether `content` is open under every role in `roles` with known `size`.
+    /// Returns `Some(true)` when `roles` is empty, `Some(false)` when oversized
+    /// or private under any active role, and `None` when not yet judged.
+    pub(crate) fn open_for_roles(
+        &self,
+        roles: Roles,
+        content: &str,
+        size: Option<u64>,
+    ) -> Option<bool> {
+        if roles.is_none() {
+            return Some(true);
+        }
+        if roles.panel && size.is_some_and(|bytes| bytes > PANEL_MAX_BYTES) {
+            return Some(false);
+        }
+        if (roles.text || roles.recording) && size.is_some_and(|bytes| bytes > MOST) {
+            return Some(false);
+        }
+        if content == EMPTY {
+            return Some(!roles.panel && !roles.recording);
+        }
+        let verdict = *self.known().get(content)?;
+        Some(
+            (!roles.text || verdict.text)
+                && (!roles.recording || verdict.recording)
+                && (!roles.panel || verdict.panel),
+        )
+    }
+
+    /// Whether `content` was already judged not open under every role (text,
+    /// recording JSON, and saved panel JSON).
+    pub(crate) fn is_all_private(&self, content: &str) -> bool {
+        if content == EMPTY {
+            return false;
+        }
+        self.known()
+            .get(content)
+            .is_some_and(|verdict| !verdict.text && !verdict.recording && !verdict.panel)
     }
 
     /// Every content judged to be open as plain text/markup.

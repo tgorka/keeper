@@ -67,6 +67,74 @@ pub fn can_hold_a_tag(name: &str) -> bool {
     READ.iter().any(|end| base.ends_with(end)) || is_json_document(&base)
 }
 
+/// The set of filename-derived classification roles a content held across an
+/// entry's history (plain text/markup, recording JSON, saved panel JSON).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Roles {
+    pub(crate) text: bool,
+    pub(crate) recording: bool,
+    pub(crate) panel: bool,
+}
+
+impl Roles {
+    pub(crate) const NONE: Self = Self {
+        text: false,
+        recording: false,
+        panel: false,
+    };
+
+    pub(crate) fn of_name(name: &str) -> Self {
+        if is_saved_panel(name) {
+            Self {
+                panel: true,
+                ..Self::NONE
+            }
+        } else if is_recording_document(name) {
+            Self {
+                recording: true,
+                ..Self::NONE
+            }
+        } else if can_hold_a_tag(name) {
+            Self {
+                text: true,
+                ..Self::NONE
+            }
+        } else {
+            Self::NONE
+        }
+    }
+
+    pub(crate) fn union(&mut self, other: Self) {
+        self.text |= other.text;
+        self.recording |= other.recording;
+        self.panel |= other.panel;
+    }
+
+    pub(crate) fn is_none(self) -> bool {
+        !self.text && !self.recording && !self.panel
+    }
+
+    pub(crate) fn max_bytes(self) -> u64 {
+        if self.text || self.recording {
+            MOST
+        } else if self.panel {
+            PANEL_MAX_BYTES
+        } else {
+            0
+        }
+    }
+}
+
+/// Lightweight metadata of one entry row kept for role-aware history filtering.
+#[derive(Clone, Debug)]
+pub(crate) struct EntryMeta {
+    pub(crate) name: String,
+    pub(crate) file: bool,
+    pub(crate) revision: Option<String>,
+    pub(crate) content: Option<String>,
+    pub(crate) size: Option<u64>,
+}
+
 /// A file that is left out for want of having been read.
 #[derive(Clone, Debug)]
 pub(crate) struct Unread {
@@ -101,6 +169,8 @@ pub(crate) struct Hidden {
     /// Every node and entry there is, and the entries that can hold a tag.
     pub(crate) known: HashSet<String>,
     pub(crate) readable: HashSet<String>,
+    /// Current name, kind, revision and content of every known entry.
+    pub(crate) entry_meta: HashMap<String, EntryMeta>,
     /// The nodes of each unread file.
     pub(crate) of_entry: HashMap<String, Vec<String>>,
     pub(crate) columns: HashMap<String, Vec<String>>,
@@ -277,6 +347,22 @@ impl Hidden {
                 .iter()
                 .filter(|entry| entry.file && can_hold_a_tag(&entry.name))
                 .map(|entry| entry.id.clone())
+                .collect(),
+            entry_meta: rows
+                .entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.id.clone(),
+                        EntryMeta {
+                            name: entry.name.clone(),
+                            file: entry.file,
+                            revision: entry.revision.clone(),
+                            content: entry.content.clone(),
+                            size: entry.size,
+                        },
+                    )
+                })
                 .collect(),
             tags: marks.clone(),
             marks,

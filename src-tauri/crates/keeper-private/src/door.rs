@@ -12,11 +12,13 @@ use keeper_ports::{
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
-use crate::hidden::{Hidden, Unread};
+use crate::hidden::{Hidden, Roles, Unread};
 use crate::judged::{Judgements, MOST};
 use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
-use crate::told::{all_ids, filter_evidence_snapshot, Sight};
+use crate::told::{
+    all_ids, filter_evidence_snapshot, filter_files_history, EntryHistory, HistoryReplay, Sight,
+};
 use crate::{let_in, Agreement};
 
 /// Reads texts of a domain's files, for judging them alone.
@@ -71,6 +73,11 @@ const AWAY: Duration = Duration::from_millis(200);
 /// How often a statement is read again when the rows moved under it.
 const AGAIN: usize = 5;
 
+/// Maximum pages walked when reconstructing one entry's full history.
+const HISTORY_PAGES: usize = 64;
+/// Maximum events requested per `files.history` page (`keeper-files-api::history::LIMIT_MAX`).
+const HISTORY_LIMIT: usize = 100;
+
 /// One reading of a domain's rows and what follows from it.
 struct Kept {
     revision: Option<String>,
@@ -80,11 +87,13 @@ struct Kept {
 }
 
 type Held = Arc<Mutex<Option<Kept>>>;
+type HistoryCacheKey = (String, String, String, String);
 
 struct Inner {
     judged: Judgements,
     texts: Arc<dyn Texts>,
     held: Mutex<HashMap<(String, String), Held>>,
+    history_roles: Mutex<HashMap<HistoryCacheKey, Arc<EntryHistory>>>,
     away: Mutex<HashMap<String, Instant>>,
     rests: Mutex<Option<Instant>>,
     /// Notes a person let into one conversation. Nothing fills it
@@ -117,6 +126,7 @@ impl Door {
                 judged: Judgements::at(kept),
                 texts,
                 held: Mutex::default(),
+                history_roles: Mutex::default(),
                 away: Mutex::default(),
                 rests: Mutex::default(),
                 agreed: Vec::new(),
@@ -151,6 +161,8 @@ impl Door {
                 });
                 // What was kept of another replica of this name says nothing of it.
                 lock(&self.inner.held).remove(&key);
+                lock(&self.inner.history_roles)
+                    .retain(|(s, d, _, _), _| !(s == &key.0 && d == &key.1));
                 all.insert(key, Arc::clone(&lesser));
                 lesser
             }
@@ -244,11 +256,11 @@ impl Door {
         self.inner.judged.open_for(name, content, size) == Some(true)
     }
 
-    /// Whether `content` was already judged not open under the shared rule,
-    /// regardless of its file's current name.
+    /// Whether `content` was already judged not open under every role (text,
+    /// recording JSON, and saved panel JSON), regardless of its file's current name.
     #[must_use]
     pub fn is_content_known_private(&self, content: &str) -> bool {
-        self.inner.judged.open(content) == Some(false)
+        self.inner.judged.is_all_private(content)
     }
 
     /// [`Door::names`] of a note of `vault` that `input` names by its `path`,
@@ -999,6 +1011,300 @@ impl Lesser {
         }
         Err(moves())
     }
+
+    /// Reconstruct full chronological filename-role history for `entity_id` via
+    /// the raw inner replica. Marks `incomplete` on error or pagination cap so
+    /// filtering fails closed.
+    fn fetch_entry_history(&self, entity_id: &str, hidden: &Hidden) -> EntryHistory {
+        let mut replay = HistoryReplay::default();
+        let mut after = "0".to_owned();
+        let mut complete = false;
+        for _ in 0..HISTORY_PAGES {
+            let params = json!({
+                "version": 1,
+                "after": after,
+                "limit": HISTORY_LIMIT,
+                "filter": { "entity_id": entity_id },
+            });
+            let Ok(pages) = self.inner.remote_query("files.history", params) else {
+                replay.mark_incomplete();
+                return replay.finish(hidden.entry_meta.get(entity_id));
+            };
+            let Some(page) = pages.first() else {
+                complete = true;
+                break;
+            };
+            let Some(events) = page.get("events").and_then(Value::as_array) else {
+                replay.mark_incomplete();
+                return replay.finish(hidden.entry_meta.get(entity_id));
+            };
+            for item in events {
+                for op in item
+                    .get("ops")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(map) = op.as_object() else {
+                        continue;
+                    };
+                    if map.get("entity_type").and_then(Value::as_str) == Some("review") {
+                        continue;
+                    }
+                    if map.get("entity_id").and_then(Value::as_str) == Some(entity_id) {
+                        replay.add_op(map);
+                    }
+                }
+            }
+            let scanned = page
+                .get("scanned_through")
+                .and_then(Value::as_str)
+                .unwrap_or(&after);
+            if events.len() < HISTORY_LIMIT || scanned == after {
+                complete = true;
+                break;
+            }
+            after = scanned.to_owned();
+        }
+        if !complete {
+            replay.mark_incomplete();
+        }
+        replay.finish(hidden.entry_meta.get(entity_id))
+    }
+
+    /// Reconstruct per-entry historical filename-role decisions for all file
+    /// entries in `rows`, warm any unclassified taggable historical contents,
+    /// and filter `rows` with exact role verdicts.
+    fn filter_history_rows(
+        &self,
+        rows: Vec<Map<String, Value>>,
+        params: &Value,
+        mut hidden: Arc<Hidden>,
+        also: &HashSet<String>,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        let mut observed: HashMap<String, Vec<String>> = HashMap::new();
+        for row in &rows {
+            for item in row
+                .get("events")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                for op in item
+                    .get("ops")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if op.get("entity_type").and_then(Value::as_str) == Some("review") {
+                        continue;
+                    }
+                    let Some(eid) = op.get("entity_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if hidden.entries.contains(eid)
+                        || hidden.nodes.contains(eid)
+                        || also.contains(eid)
+                    {
+                        continue;
+                    }
+                    if hidden.entry_meta.get(eid).is_some_and(|meta| !meta.file) {
+                        continue;
+                    }
+                    let revs = observed.entry(eid.to_owned()).or_default();
+                    if let Some(rev) = op.get("after_revision").and_then(Value::as_str) {
+                        revs.push(rev.to_owned());
+                    }
+                }
+            }
+        }
+
+        let after_is_zero = params.get("after").and_then(Value::as_str) == Some("0");
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(HISTORY_LIMIT);
+        let filter = params.get("filter");
+        let has_narrow_filter = filter.is_some_and(|f| {
+            f.get("actor_id").is_some_and(|v| !v.is_null())
+                || f.get("origin_class").is_some_and(|v| !v.is_null())
+                || f.get("change_set_id").is_some_and(|v| !v.is_null())
+        });
+        let single_entity = filter
+            .and_then(|f| f.get("entity_id"))
+            .and_then(Value::as_str);
+        let first_events = rows
+            .first()
+            .and_then(|row| row.get("events"))
+            .and_then(Value::as_array);
+        let page_is_complete = rows.len() == 1
+            && after_is_zero
+            && !has_narrow_filter
+            && first_events.is_some_and(|events| events.len() < limit);
+
+        let mut histories: HashMap<String, Arc<EntryHistory>> = HashMap::new();
+        if page_is_complete && single_entity.is_none() {
+            let mut replays: HashMap<String, HistoryReplay> = HashMap::new();
+            for item in first_events.into_iter().flatten() {
+                for op in item
+                    .get("ops")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(map) = op.as_object() else {
+                        continue;
+                    };
+                    if map.get("entity_type").and_then(Value::as_str) == Some("review") {
+                        continue;
+                    }
+                    let Some(eid) = map.get("entity_id").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if observed.contains_key(eid) {
+                        replays.entry(eid.to_owned()).or_default().add_op(map);
+                    }
+                }
+            }
+            let mut cache = lock(&self.door.history_roles);
+            for (eid, replay) in replays {
+                let meta = hidden.entry_meta.get(&eid);
+                let built = Arc::new(replay.finish(meta));
+                if let Some(rev) = meta.and_then(|m| m.revision.clone()) {
+                    cache.insert(
+                        (self.server.clone(), self.domain.clone(), eid.clone(), rev),
+                        Arc::clone(&built),
+                    );
+                }
+                histories.insert(eid, built);
+            }
+        } else {
+            for (eid, revs) in &observed {
+                if page_is_complete && single_entity == Some(eid.as_str()) {
+                    let mut replay = HistoryReplay::default();
+                    for item in first_events.into_iter().flatten() {
+                        for op in item
+                            .get("ops")
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                        {
+                            if let Some(map) = op.as_object() {
+                                if map.get("entity_type").and_then(Value::as_str) != Some("review")
+                                    && map.get("entity_id").and_then(Value::as_str)
+                                        == Some(eid.as_str())
+                                {
+                                    replay.add_op(map);
+                                }
+                            }
+                        }
+                    }
+                    let meta = hidden.entry_meta.get(eid);
+                    let built = Arc::new(replay.finish(meta));
+                    if let Some(rev) = meta.and_then(|m| m.revision.clone()) {
+                        lock(&self.door.history_roles).insert(
+                            (self.server.clone(), self.domain.clone(), eid.clone(), rev),
+                            Arc::clone(&built),
+                        );
+                    }
+                    histories.insert(eid.clone(), built);
+                    continue;
+                }
+
+                let cache_key = hidden
+                    .entry_meta
+                    .get(eid)
+                    .and_then(|meta| meta.revision.clone())
+                    .map(|rev| (self.server.clone(), self.domain.clone(), eid.clone(), rev));
+                if let Some(key) = &cache_key {
+                    let cached = lock(&self.door.history_roles).get(key).cloned();
+                    if let Some(hist) = cached.filter(|hist| {
+                        !hist.incomplete && revs.iter().all(|rev| hist.seen_revisions.contains(rev))
+                    }) {
+                        histories.insert(eid.clone(), hist);
+                        continue;
+                    }
+                }
+
+                let built = Arc::new(self.fetch_entry_history(eid, &hidden));
+                if let (Some(key), false) = (cache_key, built.incomplete) {
+                    lock(&self.door.history_roles).insert(key, Arc::clone(&built));
+                }
+                histories.insert(eid.clone(), built);
+            }
+        }
+
+        // Warm unclassified taggable historical contents: first locally on
+        // device (`read_here`), then within the fetch budget (`bring`).
+        let mut to_warm: Vec<(Unread, Roles)> = Vec::new();
+        let mut seen_cids: HashSet<String> = HashSet::new();
+        for (eid, hist) in &histories {
+            if hist.incomplete {
+                continue;
+            }
+            for (cid, (roles, size)) in &hist.content_roles {
+                if roles.is_none() || !seen_cids.insert(cid.clone()) {
+                    continue;
+                }
+                if self
+                    .door
+                    .judged
+                    .open_for_roles(*roles, cid, *size)
+                    .is_none()
+                {
+                    to_warm.push((
+                        Unread {
+                            entry: eid.clone(),
+                            drive: None,
+                            parent: None,
+                            content: cid.clone(),
+                            size: *size,
+                            max_bytes: roles.max_bytes(),
+                        },
+                        *roles,
+                    ));
+                }
+            }
+        }
+        if !to_warm.is_empty() {
+            let local_batch: Vec<Unread> = to_warm.iter().map(|(u, _)| u.clone()).collect();
+            let mut warmed = self
+                .door
+                .read_here(&self.server, &self.domain, &local_batch);
+            let still_unread: Vec<Unread> = to_warm
+                .into_iter()
+                .filter(|(u, roles)| {
+                    self.door
+                        .judged
+                        .open_for_roles(*roles, &u.content, u.size)
+                        .is_none()
+                })
+                .map(|(u, _)| u)
+                .collect();
+            if !still_unread.is_empty() {
+                warmed |= self.door.bring(
+                    &self.server,
+                    &self.domain,
+                    &still_unread,
+                    FETCH_MOST,
+                    FETCHES,
+                );
+            }
+            if warmed {
+                hidden = self
+                    .door
+                    .current(&self.server, &self.domain, self.inner.as_ref())?;
+            }
+        }
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| {
+                filter_files_history(row, &hidden, &self.door.judged, also, &histories)
+            })
+            .collect())
+    }
 }
 
 impl Replica for Lesser {
@@ -1129,7 +1435,7 @@ impl Replica for Lesser {
         operation_id: &str,
         params: Value,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
-        let rows = self.inner.remote_query(operation_id, params)?;
+        let rows = self.inner.remote_query(operation_id, params.clone())?;
         if rows.is_empty() {
             return Ok(rows);
         }
@@ -1146,6 +1452,15 @@ impl Replica for Lesser {
                 .into_iter()
                 .filter_map(|row| filter_evidence_snapshot(row, &hidden, &self.door.judged, &also))
                 .collect());
+        }
+        if operation_id == "files.history"
+            && rows
+                .first()
+                .and_then(|row| row.get("events"))
+                .and_then(Value::as_array)
+                .is_some()
+        {
+            return self.filter_history_rows(rows, &params, hidden, &also);
         }
         let sight = Sight {
             hidden: &hidden,

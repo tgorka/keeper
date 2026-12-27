@@ -210,7 +210,13 @@ impl Kept {
             embedder(),
             bringing.as_ref(),
         );
-        let indexes = Arc::new(Indexes::open(domains));
+        // Where the data is protected a refusal may mean another key: nothing is
+        // made anew then unless a person says so.
+        let unreadable = match keeper_keyed::is_protected() {
+            true => keeper_search::Unreadable::Stays,
+            false => keeper_search::Unreadable::default(),
+        };
+        let indexes = Arc::new(Indexes::open_as(domains, unreadable));
         let mut held = lock(&self.held);
         if !held.stopped && held.indexes.is_none() {
             Arc::clone(&indexes).follow();

@@ -29,7 +29,7 @@ describe("useKeeperLink", () => {
     resetAgentShowForTest();
     primaryViewStore.setState({ view: "inbox" });
     openedLinkStore.setState({ latest: null, count: 0, held: null });
-    capabilitiesStore.getState().applySnapshot(DEFAULT_CAPABILITIES);
+    capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, graphView: true });
   });
 
   it("delivers pending and streamed window.show events to agentShowStore", async () => {

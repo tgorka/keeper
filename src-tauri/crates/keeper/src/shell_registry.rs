@@ -284,6 +284,7 @@ fn flag_of(capabilities: &CapabilitiesVm, flag: CapabilityFlag) -> bool {
         CapabilityFlag::OverlayTitleBar => capabilities.overlay_title_bar,
         CapabilityFlag::Transcription => capabilities.transcription,
         CapabilityFlag::CompanionInside => capabilities.companion_inside,
+        CapabilityFlag::GraphView => capabilities.graph_view,
     }
 }
 
@@ -444,6 +445,7 @@ mod tests {
             overlay_title_bar: false,
             companion_inside: false,
             transcription: false,
+            graph_view: false,
         }
     }
 
@@ -474,5 +476,29 @@ mod tests {
         assert_eq!(row.category, "Fixture");
         assert_eq!(row.keywords, ["fixture"]);
         assert!(!row.requires_recording);
+    }
+
+    #[test]
+    fn graph_view_flag_gates_actions_and_maps_from_capabilities() {
+        let off = capabilities(false);
+        let on = CapabilitiesVm {
+            graph_view: true,
+            ..off.clone()
+        };
+        assert!(!flag_of(&off, CapabilityFlag::GraphView));
+        assert!(flag_of(&on, CapabilityFlag::GraphView));
+        static ON_GRAPH: ActionContribution = ActionContribution {
+            id: "fixture-on-graph",
+            condition: Condition::on(CapabilityFlag::GraphView),
+            ..FIXTURE
+        };
+        assert_eq!(
+            ids(&present(vec![&ON_GRAPH], &off, true)),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            ids(&present(vec![&ON_GRAPH], &on, true)),
+            ["fixture-on-graph"]
+        );
     }
 }

@@ -5,7 +5,7 @@ This file records third-party code linked into keeper that is not a cargo or
 npm package, and so is not covered by `cargo deny` or the JS licence gate; and
 the third-party data that numbers in keeper were made from.
 Vendored crates keep their own LICENSE and NOTICE files in their directories
-(`tools/fluidaudio-rs/`, `tools/tao/`).
+(`tools/fluidaudio-rs/`, `tools/libsqlite3-sys/`, `tools/tao/`).
 
 This file and the licence texts under `licenses/` travel inside the apps that
 link the code they name, as NOTICE and licenses/: on a Mac in
@@ -94,3 +94,56 @@ Source: https://github.com/facebookresearch/flores (FLORES-200, by the NLLB Team
 of Meta AI), licensed under the Creative Commons Attribution-ShareAlike 4.0
 International License (CC BY-SA 4.0,
 https://creativecommons.org/licenses/by-sa/4.0/).
+
+--------------------------------------------------------------------------------
+SQLCipher 4.21.0 — keeper, keeperd and keeper-cli, on every system
+--------------------------------------------------------------------------------
+
+What: the SQLite these programs hold is SQLCipher's (SQLite 3.54.1 with
+encryption), which the cargo package `sqlcipher-src` 421.0.0 carries as C source
+and `tools/libsqlite3-sys` compiles into keeper (docs/decisions, D-118). The
+SQLite inside is in the public domain. SQLCipher is under a BSD licence of three
+clauses, which asks to be reproduced with a program: its text is below and in
+`licenses/sqlcipher-4.21.0/LICENSE`. The package also carries libtomcrypt
+(WTFPL), which keeper's builds do not compile.
+
+Source: https://github.com/sqlcipher/sqlcipher, tag v4.21.0.
+
+LICENSE (sqlcipher/sqlcipher, v4.21.0):
+
+Copyright (c) 2025, ZETETIC LLC
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the ZETETIC LLC nor the
+      names of its contributors may be used to endorse or promote products
+      derived from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY ZETETIC LLC ''AS IS'' AND ANY
+EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL ZETETIC LLC BE LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+--------------------------------------------------------------------------------
+OpenSSL 4.1.0 — keeper, keeperd and keeper-cli, but not on a Mac or an iPhone
+--------------------------------------------------------------------------------
+
+What: the cryptography under SQLCipher, `libcrypto`, which the cargo package
+`openssl-src` 400.1.0 carries as C source and compiles. On Apple's systems
+SQLCipher uses CommonCrypto, which is Apple's own. keeper's connections do not
+use OpenSSL: their TLS is rustls. Licensed under the Apache License, Version 2.0,
+the text of keeper's own LICENSE.
+
+Source: https://github.com/openssl/openssl, tag openssl-4.1.0.

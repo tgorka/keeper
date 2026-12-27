@@ -520,16 +520,21 @@ impl Files {
         revisions: &[String],
     ) -> Result<RevisionHistory, FilesError> {
         let past = self.past(&entry.id)?;
+        let mut by_content: HashMap<&str, Vec<String>> = HashMap::new();
+        for stood in &past.versions {
+            let entry_names = by_content.entry(stood.content_id.as_str()).or_default();
+            for name in &stood.names_held {
+                push_unique_name(entry_names, name);
+            }
+        }
         let names_for_content = |content_id: &str, rev_name: Option<&str>| -> Vec<String> {
             let mut out = Vec::new();
             if let Some(name) = rev_name {
                 push_unique_name(&mut out, name);
             }
-            for stood in &past.versions {
-                if stood.content_id == content_id {
-                    for name in &stood.names_held {
-                        push_unique_name(&mut out, name);
-                    }
+            if let Some(names) = by_content.get(content_id) {
+                for name in names {
+                    push_unique_name(&mut out, name);
                 }
             }
             if entry.content_id.as_deref() == Some(content_id) || out.is_empty() {

@@ -318,13 +318,24 @@ fn hosted_modules(runtime: &keeper_runtime::Runtime) -> Vec<String> {
 /// `agents.server_url`, and the agents server's settings (story E05 S2). No domain: `keeperd` holds them since story E05 S1
 /// (D-1), and the window opens no replica.
 fn report(data_dir: &Path, runtime: &keeper_runtime::Runtime) -> AttachReport {
+    let all_vaults = crate::notes_vault::vaults();
+    let vault_default_templates = all_vaults
+        .iter()
+        .filter_map(|vault| {
+            let tpl = vault
+                .config
+                .default_template
+                .as_deref()
+                .map(str::trim)
+                .filter(|tpl| !tpl.is_empty())?;
+            Some((vault.id.clone(), tpl.to_owned()))
+        })
+        .collect();
     AttachReport {
         modules: hosted_modules(runtime),
         domains: Vec::new(),
-        vaults: crate::notes_vault::vaults()
-            .into_iter()
-            .map(|vault| vault.id)
-            .collect(),
+        vaults: all_vaults.into_iter().map(|vault| vault.id).collect(),
+        vault_default_templates,
         server_url: server_url(data_dir),
     }
 }

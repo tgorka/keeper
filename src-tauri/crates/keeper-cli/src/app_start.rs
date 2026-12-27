@@ -97,6 +97,15 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
+    // 0. Never touch the app's own data directory or a locked root.
+    if let Err(detail) = crate::state::check_debug_dir(&args.data) {
+        emit(
+            printer,
+            &json!({"ok": false, "error": "state_not_ours", "detail": detail}),
+        );
+        return EXIT_PREREQUISITE;
+    }
+
     // 1. Lock before opening any data.
     let holder = format!("keeper-cli debug app-start, pid {}", std::process::id());
     let lock =

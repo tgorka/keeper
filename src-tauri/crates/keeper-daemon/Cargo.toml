@@ -94,6 +94,8 @@ keeper-daemon-api = { path = "../keeper-daemon-api" }
 keeper-graph-api = { path = "../keeper-graph-api" }
 # The search index of the held domains (JS/AD-2), handed to the graph module.
 keeper-search = { path = "../keeper-search" }
+# Whether this device's data is protected, for its own stores and the indexes (D-118).
+keeper-keyed = { path = "../keeper-keyed" }
 keeper-files-api = { path = "../keeper-files-api", features = ["catalogue"] }
 keeper-accounts-api = { path = "../keeper-accounts-api", features = ["catalogue"] }
 keeper-jobs-api = { path = "../keeper-jobs-api", features = ["catalogue"] }

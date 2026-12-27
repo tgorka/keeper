@@ -3,6 +3,19 @@ import type { FlagBox } from "./places/slots";
 
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(n, max));
 
+export interface WritingLayout {
+  river: Rect;
+  parent: Rect;
+  side: Rect;
+  ask: Rect;
+  flags: (FlagBox | null)[];
+  pins: Rect | null;
+  shift: number;
+  house: { left: number; top: number };
+  /** Whether a room's rock leaves enough free water to its right for the Ask bar and conversation. */
+  askBeside?: boolean;
+}
+
 /** All positions are CSS pixels of the measured map, excluding the application menu. */
 export function writingLayout(
   size: { width: number; height: number },
@@ -10,7 +23,7 @@ export function writingLayout(
   inspector: number,
   filled: readonly boolean[],
   showPins = false,
-) {
+): WritingLayout | null {
   const { width, height } = size;
   if (width < 940 || height < 700) return null;
 
@@ -88,8 +101,6 @@ export function writingLayout(
   };
   return { river, parent, side, ask, flags, pins, shift, house };
 }
-
-export type WritingLayout = NonNullable<ReturnType<typeof writingLayout>>;
 
 /** A search answer, a place and incoming links have their own neighbours in the side column. */
 export function writingBounds(layout: WritingLayout, placed: readonly PlacedStone[]) {

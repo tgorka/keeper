@@ -44,6 +44,9 @@ sha2 = { workspace = true }
 keeper-accounts = { path = "../keeper-accounts", features = ["module"] }
 keeper-accounts-api = { path = "../keeper-accounts-api" }
 keeper-replica = { path = "../keeper-replica" }
+# SQLCipher in place of plain SQLite, and the question whether the data of a
+# directory is closed (D-118). It holds no key and links no vault.
+keeper-keyed = { path = "../keeper-keyed" }
 # `files` (stories 116.4, 116.6): drives, ls, get, put; proposals, decisions, reviews, history.
 # Since story 123.7 the module (`files.*` on the list; those verbs are generated).
 keeper-files = { path = "../keeper-files", features = ["module"] }
