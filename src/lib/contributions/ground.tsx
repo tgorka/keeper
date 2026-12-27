@@ -28,6 +28,7 @@ import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { keepQuiet } from "@/lib/quiet";
 import { type RoomDoor, type RoomOnRiver, roomOnStoneStore } from "@/lib/room/ground";
 import { findOpener, type Opener, openerNow } from "@/lib/room/opener";
+import { riverFailureStore } from "@/lib/room/river-state";
 import type { Rect, RoomSize } from "@/lib/room/room";
 import {
   ROOMS,
@@ -91,16 +92,54 @@ export interface GroundProps {
 export function Ground({ view, pane, under = UNDER_FULL_SCREEN }: GroundProps) {
   const [failed, setFailed] = useState(false);
   const id = view?.id ?? null;
+  const mounted = useRef(true);
+  const lastId = useRef(id);
+  const failedInThisVisit = useRef(false);
+  if (lastId.current !== id) {
+    lastId.current = id;
+    failedInThisVisit.current = false;
+  }
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   // On the map itself it says that it failed, with Retry; a view over it is not to wait for that.
   useEffect(() => {
-    if (id === null) setFailed(false);
+    if (id === null && !failedInThisVisit.current) {
+      setFailed(false);
+      riverFailureStore.getState().setFailed(false);
+    }
   }, [id]);
-  const onFailed = useCallback((now: boolean) => {
+  const onMapFailed = useCallback((now: boolean) => {
+    failedInThisVisit.current = now;
     // Not while React draws what failed: the view goes to another place in the page, and what is typed in it is kept.
-    queueMicrotask(() => leaveKeepingDrafts(() => setFailed(now)));
+    queueMicrotask(() => {
+      if (!mounted.current) return;
+      const latest = failedInThisVisit.current;
+      leaveKeepingDrafts(() => {
+        setFailed(latest);
+        riverFailureStore.getState().setFailed(latest);
+      });
+    });
+  }, []);
+  const onRoomFailed = useCallback(() => {
+    queueMicrotask(() => {
+      if (!mounted.current) return;
+      leaveKeepingDrafts(() => setFailed(true));
+    });
   }, []);
   if (failed && view !== null) return pane;
-  return <Standing view={view} pane={pane} under={under} onFailed={onFailed} />;
+  return (
+    <Standing
+      view={view}
+      pane={pane}
+      under={under}
+      onMapFailed={onMapFailed}
+      onRoomFailed={onRoomFailed}
+    />
+  );
 }
 
 const same = (a: Rect | null | undefined, b: Rect | null): boolean =>
@@ -116,8 +155,9 @@ function Standing({
   view,
   pane,
   under,
-  onFailed,
-}: Required<GroundProps> & { onFailed(failed: boolean): void }) {
+  onMapFailed,
+  onRoomFailed,
+}: Required<GroundProps> & { onMapFailed(failed: boolean): void; onRoomFailed(): void }) {
   const id = view?.id ?? null;
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
@@ -328,11 +368,11 @@ function Standing({
           inert={covered}
           data-covered={covered ? "" : undefined}
         >
-          <DesktopJourneyView room={onRiver} onFailed={onFailed} />
+          <DesktopJourneyView room={onRiver} onFailed={onMapFailed} />
         </div>
       )}
       {view !== null && (
-        <RoomBoundary key={view.id} onFailed={() => onFailed(true)}>
+        <RoomBoundary key={view.id} onFailed={onRoomFailed}>
           <Suspense fallback={null}>
             <Room
               view={view.id}
