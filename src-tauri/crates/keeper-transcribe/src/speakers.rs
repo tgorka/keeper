@@ -43,9 +43,11 @@ const FOUNDS: f32 = 1.5;
 const MAKES: f32 = 0.6;
 /// A group heard for less than this in all is a cough or a laugh. On longer
 /// recordings the floor scales with total heard speech up to [`MOST_LEAST`].
-const LEAST: f32 = 1.25;
-const LEAST_SHARE: f32 = 0.008;
-const MOST_LEAST: f32 = 8.0;
+const LEAST: f64 = 1.25;
+const LEAST_SHARE: f64 = 0.008;
+const MOST_LEAST: f64 = 8.0;
+/// Tolerance for summing frame-level coverage reciprocals at exact cutoffs.
+const DURATION_EPS: f64 = 1e-9;
 /// The most people told apart in one recording.
 const MOST: usize = 64;
 /// A voice less like everybody than this is left without a name of its own.
@@ -141,7 +143,7 @@ struct Group {
     sum: Vec<f32>,
     weighted: Vec<f32>,
     voices: f32,
-    heard: f32,
+    heard: f64,
 }
 
 impl Group {
@@ -218,23 +220,26 @@ fn consolidate(mut groups: Vec<Group>, same: f32) -> Vec<Group> {
 
 /// The people behind `vectors`, each with how long it was heard alone: one
 /// vector each, the longest heard first.
-fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
+fn people(vectors: &[(&[f32], f64)], same: f32) -> Vec<Vec<f32>> {
     // Compute total heard duration before any AT_ONCE truncation so long,
     // fragmented recordings never undercount the proportional duration floor.
-    let total_heard = vectors
+    let total_heard: f64 = vectors
         .iter()
-        .map(|(_, heard)| f64::from(*heard))
+        .map(|(_, heard)| *heard)
         .filter(|h| h.is_finite() && *h > 0.0)
-        .sum::<f64>() as f32;
+        .sum();
     let mut found: Vec<Group> = Vec::new();
     for piece in vectors.chunks(AT_ONCE) {
         let single: Vec<Group> = piece
             .iter()
-            .map(|(vector, heard)| Group {
-                sum: vector.to_vec(),
-                weighted: vector.iter().map(|v| v * heard).collect(),
-                voices: 1.0,
-                heard: *heard,
+            .map(|(vector, heard)| {
+                let weight = *heard as f32;
+                Group {
+                    sum: vector.to_vec(),
+                    weighted: vector.iter().map(|v| v * weight).collect(),
+                    voices: 1.0,
+                    heard: *heard,
+                }
             })
             .collect();
         found.extend(joined(&single, same));
@@ -261,7 +266,10 @@ fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
     found.sort_by(|a, b| b.heard.total_cmp(&a.heard));
     // `heard` is already coverage-normalized to real solo seconds.
     let least = LEAST.max(total_heard * LEAST_SHARE).min(MOST_LEAST);
-    let kept = found.iter().filter(|g| g.heard >= least).count();
+    let kept = found
+        .iter()
+        .filter(|g| g.heard + DURATION_EPS >= least)
+        .count();
     found.truncate(kept.clamp(1, MOST));
     found.into_iter().filter_map(|g| unit(g.weighted)).collect()
 }
@@ -270,7 +278,7 @@ fn people(vectors: &[(&[f32], f32)], same: f32) -> Vec<Vec<f32>> {
 /// solo frame by the number of eligible founding voices covering that frame so
 /// total solo duration is conserved regardless of placement at the beginning,
 /// middle, or end of a recording.
-fn founding_voices(windows: &[Window], least_alone: f32) -> Vec<(&[f32], f32)> {
+fn founding_voices(windows: &[Window], least_alone: f32) -> Vec<(&[f32], f64)> {
     let total_frames = windows
         .iter()
         .map(|w| w.start / FRAME + w.frames)
@@ -312,7 +320,7 @@ fn founding_voices(windows: &[Window], least_alone: f32) -> Vec<(&[f32], f32)> {
                 })
                 .sum();
             if normalized > 0.0 {
-                out.push((vector, normalized as f32));
+                out.push((vector, normalized));
             }
         }
     }
@@ -682,7 +690,7 @@ mod tests {
         let vectors: Vec<Vec<f32>> = (0..30)
             .map(|i| near(if i % 3 == 0 { 1 } else { 0 }, (i % 5) as f32 * 0.1))
             .collect();
-        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        let heard: Vec<(&[f32], f64)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
         let people = people(&heard, SAME);
         assert_eq!(people.len(), 2);
         assert!(likeness(&people[0], &near(0, 0.2)) > 0.95);
@@ -691,7 +699,7 @@ mod tests {
     #[test]
     fn a_long_talk_grouped_in_pieces_finds_the_same_people() {
         let vectors: Vec<Vec<f32>> = (0..2_300).map(|i| near(i % 3, 0.1)).collect();
-        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        let heard: Vec<(&[f32], f64)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
         assert_eq!(people(&heard, SAME).len(), 3);
     }
 
@@ -700,7 +708,7 @@ mod tests {
         let mut other = vec![0.0; 8];
         (other[0], other[1]) = (0.5, 0.866);
         let (a, b) = (near(0, 0.0), other);
-        let heard: Vec<(&[f32], f32)> = (0..20)
+        let heard: Vec<(&[f32], f64)> = (0..20)
             .map(|i| {
                 (
                     if i % 2 == 0 {
@@ -727,7 +735,7 @@ mod tests {
             unit(vector).expect("a length")
         };
         let vectors: Vec<Vec<f32>> = (0..2_400).map(|i| spread(i % 2, i / 2)).collect();
-        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        let heard: Vec<(&[f32], f64)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
         let found = people(&heard, SAME);
         assert_eq!(found.len(), 2);
         assert!(
@@ -759,7 +767,7 @@ mod tests {
             unit(vector).expect("a length")
         };
         let vectors: Vec<Vec<f32>> = (0..2_300).map(noise).collect();
-        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        let heard: Vec<(&[f32], f64)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
         assert!(people(&heard, SAME).len() <= MOST);
     }
 
@@ -833,7 +841,7 @@ mod tests {
         }
         // Total heard = 6.5 + 4.0 + 1998*0.375 = 759.75 s -> floor = 0.008 * 759.75 = 6.078 s (< 8.0 cap).
         // Truncating to AT_ONCE first would see only 384.75 s -> floor 3.078 s and wrongly keep 4.0 s.
-        let mut heard: Vec<(&[f32], f32)> = Vec::with_capacity(2_000);
+        let mut heard: Vec<(&[f32], f64)> = Vec::with_capacity(2_000);
         heard.push((vectors[0].as_slice(), 6.5));
         heard.push((vectors[1].as_slice(), 4.0));
         for v in &vectors[2..] {
@@ -894,13 +902,13 @@ mod tests {
         ] {
             let windows = build(range.clone());
             let founding = founding_voices(&windows, FOUNDS);
-            let s1_s: f32 = founding
+            let s1_s: f64 = founding
                 .iter()
                 .filter(|(v, _)| *v == v1.as_slice())
                 .map(|(_, s)| *s)
                 .sum();
             assert!(
-                (s1_s - (just_above_cap * FRAME) as f32 / RATE as f32).abs() < 1e-3,
+                (s1_s - (just_above_cap * FRAME) as f64 / RATE as f64).abs() < 1e-6,
                 "expected exact 8.201 s at {range:?}, got {s1_s}"
             );
             assert_eq!(
@@ -966,19 +974,92 @@ mod tests {
         for range in [0..n95, mid95..(mid95 + n95), (short_end - n95)..short_end] {
             let windows = build_short(range.clone());
             let founding = founding_voices(&windows, FOUNDS);
-            let s1_s: f32 = founding
+            let s1_s: f64 = founding
                 .iter()
                 .filter(|(v, _)| *v == v1.as_slice())
                 .map(|(_, s)| *s)
                 .sum();
             assert!(
-                (s1_s - (n95 * FRAME) as f32 / RATE as f32).abs() < 1e-3,
+                (s1_s - (n95 * FRAME) as f64 / RATE as f64).abs() < 1e-6,
                 "expected exact 1.603 s at {range:?}, got {s1_s}"
             );
             assert_eq!(
                 people(&founding, SAME).len(),
                 2,
                 "1.6 s speaker at {range:?}"
+            );
+        }
+
+        // Exact proportional cutoff (0.8%): 12,000 in-bounds frames (3,240,360 samples = 202.5 s)
+        // with a second speaker occupying exactly 96 frames (1.62 s == 0.8% of 202.5 s) must be
+        // retained identically at beginning, middle, and end (no float-rounding placement drift),
+        // while 95 frames (1.603125 s < 1.62 s) must be dropped at all three.
+        let exact_samples: usize = 3_240_360;
+        let exact_last = exact_samples.saturating_sub(WINDOW).div_ceil(STEP);
+        let exact_starts: Vec<usize> = (0..=exact_last).map(|i| i * STEP / FRAME * FRAME).collect();
+        let exact_end = (exact_samples - LATER).div_ceil(FRAME);
+        assert_eq!(exact_end, 12_000);
+        let build_exact = |s1_range: std::ops::Range<usize>| -> Vec<Window> {
+            exact_starts
+                .iter()
+                .map(|&start| {
+                    let first = start / FRAME;
+                    let mut voices = Vec::new();
+                    for (who, vec) in [(false, &v0), (true, &v1)] {
+                        let solo: Vec<bool> = (0..win_frames)
+                            .map(|at| {
+                                let g = first + at;
+                                g < exact_end && s1_range.contains(&g) == who
+                            })
+                            .collect();
+                        let count = solo.iter().filter(|&&on| on).count();
+                        if count == 0 {
+                            continue;
+                        }
+                        let alone = (count * FRAME) as f32 / RATE as f32;
+                        voices.push(Voice {
+                            active: solo.clone(),
+                            solo,
+                            alone,
+                            vector: (alone >= MAKES).then(|| vec.clone()),
+                        });
+                    }
+                    Window {
+                        start,
+                        frames: win_frames,
+                        voices,
+                    }
+                })
+                .collect()
+        };
+        let exact_96 = 96;
+        let mid_96 = exact_end / 2 - exact_96 / 2;
+        for range in [
+            0..exact_96,
+            mid_96..(mid_96 + exact_96),
+            (exact_end - exact_96)..exact_end,
+        ] {
+            let windows = build_exact(range.clone());
+            let founding = founding_voices(&windows, FOUNDS);
+            assert_eq!(
+                people(&founding, SAME).len(),
+                2,
+                "exact 0.8% (96 frames) speaker at {range:?}"
+            );
+        }
+        let below_95 = 95;
+        let mid_95 = exact_end / 2 - below_95 / 2;
+        for range in [
+            0..below_95,
+            mid_95..(mid_95 + below_95),
+            (exact_end - below_95)..exact_end,
+        ] {
+            let windows = build_exact(range.clone());
+            let founding = founding_voices(&windows, FOUNDS);
+            assert_eq!(
+                people(&founding, SAME).len(),
+                1,
+                "below 0.8% (95 frames) speaker at {range:?}"
             );
         }
     }
@@ -996,7 +1077,7 @@ mod tests {
             unit(v).expect("a length")
         };
         let vectors: Vec<Vec<f32>> = (0..120).map(|i| shard(i % 2, i / 2)).collect();
-        let heard: Vec<(&[f32], f32)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
+        let heard: Vec<(&[f32], f64)> = vectors.iter().map(|v| (v.as_slice(), 4.0)).collect();
         assert_eq!(people(&heard, SAME).len(), 1);
     }
 
@@ -1005,12 +1086,12 @@ mod tests {
         // Long talk (600 s of person 0, 2 s of a blip -> < 0.8% share = 4.8 s)
         let p0 = near(0, 0.0);
         let p1 = near(1, 0.0);
-        let mut long_heard: Vec<(&[f32], f32)> = vec![(p0.as_slice(), 5.0); 120];
+        let mut long_heard: Vec<(&[f32], f64)> = vec![(p0.as_slice(), 5.0); 120];
         long_heard.push((p1.as_slice(), 2.0));
         assert_eq!(people(&long_heard, SAME).len(), 1);
 
         // Short talk (50 s of person 0): same 2 s speaker is well above LEAST (1.25 s) -> kept.
-        let mut short_heard: Vec<(&[f32], f32)> = vec![(p0.as_slice(), 5.0); 10];
+        let mut short_heard: Vec<(&[f32], f64)> = vec![(p0.as_slice(), 5.0); 10];
         short_heard.push((p1.as_slice(), 2.0));
         assert_eq!(people(&short_heard, SAME).len(), 2);
     }
