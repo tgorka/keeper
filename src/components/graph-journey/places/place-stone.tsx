@@ -23,6 +23,7 @@ import {
   useState,
 } from "react";
 import { toast } from "sonner";
+import { underDialog } from "@/lib/chord";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import {
@@ -630,10 +631,18 @@ export interface KeptPlace {
 const isEscape = (event: KeyboardEvent) =>
   event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing;
 
-/** Whether `target` is a text/form field whose first Escape blurs it rather than leaving the view. */
-const isTypingField = (target: EventTarget | null): target is HTMLElement =>
-  target instanceof HTMLElement &&
-  (target.isContentEditable || target.matches("input, textarea, select"));
+const NON_TYPING_INPUT_TYPES = new Set(["checkbox", "radio", "button", "submit", "reset"]);
+
+/** Whether `target` is a typing/select field whose first Escape blurs it rather than leaving the view. */
+const isTypingField = (target: EventTarget | null): target is HTMLElement => {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target.matches("textarea, select")) return true;
+  if (target instanceof HTMLInputElement) {
+    return !NON_TYPING_INPUT_TYPES.has(target.type.toLowerCase());
+  }
+  return false;
+};
 
 /** A press on the rock or its words, on nothing that does something of its own. */
 const isBare = ({ target, currentTarget }: MouseEvent) =>
@@ -663,14 +672,15 @@ function StoneBody({
     const cached = BODY_CACHE.get(load);
     return cached === undefined ? null : { loader: load, Component: cached };
   });
-  const [failed, setFailed] = useState(false);
+  const [failedLoader, setFailedLoader] = useState<NonNullable<PlaceFace["body"]> | null>(null);
+  const failed = failedLoader === load;
 
   useEffect(() => {
     if (loaded?.loader === load) return;
     const cached = BODY_CACHE.get(load);
     if (cached !== undefined) {
       setLoaded({ loader: load, Component: cached });
-      setFailed(false);
+      setFailedLoader(null);
       return;
     }
     if (failed) return;
@@ -678,11 +688,14 @@ function StoneBody({
     load().then(
       (Component) => {
         BODY_CACHE.set(load, Component);
-        if (live) setLoaded({ loader: load, Component });
+        if (live) {
+          setLoaded({ loader: load, Component });
+          setFailedLoader(null);
+        }
       },
       (raw: unknown) => {
         logFailure("river.place-body")(raw);
-        if (live) setFailed(true);
+        if (live) setFailedLoader(() => load);
       },
     );
     return () => {
@@ -697,6 +710,8 @@ function StoneBody({
       <div
         className="dark room-river place-stone-surface"
         onKeyDown={(event) => {
+          if (!(event.target instanceof Node) || !event.currentTarget.contains(event.target))
+            return;
           if (event.key === "Escape" || event.key === "Tab") return;
           if (event.ctrlKey || event.metaKey || event.altKey) return;
           event.stopPropagation();
@@ -714,7 +729,7 @@ function StoneBody({
       </p>
       {failed && (
         <div className="place-stone-acts">
-          <button type="button" className="place-stone-act" onClick={() => setFailed(false)}>
+          <button type="button" className="place-stone-act" onClick={() => setFailedLoader(null)}>
             Try again
           </button>
         </div>
@@ -1086,6 +1101,9 @@ function Stone({
 
   const stone = useRef<HTMLLIElement>(null);
   const body = useRef<HTMLDivElement>(null);
+  const latestFace = useRef(face);
+  latestFace.current = face;
+  useEffect(() => () => latestFace.current.onLeave?.(), []);
   const wasCrumb = useRef<string | undefined>(undefined);
   const appliedReturnSeq = useRef<number>(face.returnTo?.seq ?? 0);
   const [announcement, setAnnouncement] = useState("");
@@ -1123,14 +1141,14 @@ function Stone({
       face.returnTo.seq !== appliedReturnSeq.current
     ) {
       appliedReturnSeq.current = face.returnTo.seq;
-      const { row: targetRow, top } = face.returnTo;
+      const { row: targetRow, top, bodyTop = 0 } = face.returnTo;
       at.current = { ...at.current, row: null, top };
       setChosen(null);
       setTouched(false);
       setRestoredRow(targetRow);
       const scroller = stone.current?.querySelector<HTMLElement>(".journey-face-scroller");
       if (scroller != null) scroller.scrollTop = top;
-      else if (body.current !== null) body.current.scrollTop = top;
+      if (body.current !== null) body.current.scrollTop = bodyTop;
       const by = CSS.escape(targetRow);
       const rowEl = stone.current?.querySelector<HTMLElement>(`[data-place-row="${by}"]`);
       if (rowEl != null) {
@@ -1171,7 +1189,23 @@ function Stone({
       style={bounds}
       onKeyDown={(event) => {
         if (!isEscape(event)) return;
-        if (isTypingField(event.target)) {
+        if (
+          !(event.target instanceof Node) ||
+          stone.current?.contains(event.target) !== true ||
+          underDialog()
+        ) {
+          return;
+        }
+        if (event.repeat) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        if (
+          event.target instanceof HTMLElement &&
+          event.target.closest(".place-stone-surface") !== null &&
+          isTypingField(event.target)
+        ) {
           event.preventDefault();
           event.stopPropagation();
           event.target.blur();
@@ -1266,7 +1300,7 @@ function Stone({
               </h3>
             </>
           )}
-          {face.lead && (
+          {!drilled && face.lead && (
             <p className="place-stone-lead" title={face.lead}>
               {face.lead}
             </p>

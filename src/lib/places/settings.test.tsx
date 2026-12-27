@@ -73,6 +73,7 @@ const go = () => ({
   section: vi.fn(),
   category: vi.fn(),
   back: vi.fn(),
+  leave: vi.fn(),
   home: vi.fn(),
 });
 
@@ -261,6 +262,10 @@ describe("what Settings says", () => {
     expect(
       here({ home: homeVm({ faults: [FAULT] }), homeView: false }).face.rows[0].target,
     ).toBeUndefined();
+    // Fault lead stays populated while drilled in so PlaceStrip on the org settings folder never loses it.
+    expect(
+      here({ home: homeVm({ drives: DRIVES, faults: [FAULT] }), category: "account" }).face.lead,
+    ).toBe(`makidrive: ${FAULT.sentence}`);
   });
 
   it("names each section as its own heading does", () => {
@@ -379,6 +384,7 @@ describe("the Settings feed", () => {
       const category = useSettingsStone((s) => s.category);
       const returnRow = useSettingsStone((s) => s.returnRow);
       const returnTop = useSettingsStone((s) => s.returnTop);
+      const returnBodyTop = useSettingsStone((s) => s.returnBodyTop);
       const returnSeq = useSettingsStone((s) => s.returnSeq);
       const vm = settingsVm({
         categories: allCategories(),
@@ -388,7 +394,7 @@ describe("the Settings feed", () => {
         category,
         returnTo:
           returnRow !== null && returnSeq > 0
-            ? { row: returnRow, top: returnTop, seq: returnSeq }
+            ? { row: returnRow, top: returnTop, bodyTop: returnBodyTop, seq: returnSeq }
             : null,
         go: {
           section: () => {},
@@ -396,11 +402,15 @@ describe("the Settings feed", () => {
             const scroller = document.querySelector<HTMLElement>(
               '[data-place-stone="settings"] .journey-face-scroller',
             );
+            const body = document.querySelector<HTMLElement>(
+              '[data-place-stone="settings"] .place-stone-body',
+            );
             settingsStoneStore
               .getState()
-              .openCategory(id, `category:${id}`, scroller?.scrollTop ?? 0);
+              .openCategory(id, `category:${id}`, scroller?.scrollTop ?? 0, body?.scrollTop ?? 0);
           },
           back: () => settingsStoneStore.getState().backToCategories(),
+          leave: () => settingsStoneStore.getState().reset(),
           home: () => {},
         },
       });
@@ -426,14 +436,22 @@ describe("the Settings feed", () => {
       );
     }
 
-    render(<Harness />);
+    const { unmount } = render(<Harness />);
     const scroller = document.querySelector<HTMLElement>(
       '[data-place-stone="settings"] .journey-face-scroller',
     );
+    const body = document.querySelector<HTMLElement>(
+      '[data-place-stone="settings"] .place-stone-body',
+    );
     expect(scroller).not.toBeNull();
+    expect(body).not.toBeNull();
     if (scroller !== null) {
       scroller.scrollTop = 140;
       fireEvent.scroll(scroller);
+    }
+    if (body !== null) {
+      body.scrollTop = 48;
+      fireEvent.scroll(body);
     }
 
     const accountButton = document.querySelector<HTMLElement>(
@@ -456,7 +474,7 @@ describe("the Settings feed", () => {
     expect(input).not.toHaveFocus();
     expect(settingsStoneStore.getState().category).toBe("account");
 
-    // Second Escape returns to All settings, restoring scrollTop and exact category row focus.
+    // Second Escape returns to All settings, restoring both scroll offsets and exact category row focus.
     fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
     expect(settingsStoneStore.getState().category).toBeNull();
     const restoredButton = document.querySelector<HTMLElement>(
@@ -466,7 +484,27 @@ describe("the Settings feed", () => {
     const restoredScroller = document.querySelector<HTMLElement>(
       '[data-place-stone="settings"] .journey-face-scroller',
     );
+    const restoredBody = document.querySelector<HTMLElement>(
+      '[data-place-stone="settings"] .place-stone-body',
+    );
     expect(restoredScroller?.scrollTop).toBe(140);
+    expect(restoredBody?.scrollTop).toBe(48);
+
+    // Leaving the Settings stone (unmounting PlaceStone) while drilled in resets settingsStoneStore.
+    fireEvent.click(restoredButton as HTMLElement);
+    expect(settingsStoneStore.getState().category).toBe("account");
+    unmount();
+    expect(settingsStoneStore.getState().category).toBeNull();
+    expect(settingsStoneStore.getState().returnRow).toBeNull();
+  });
+
+  it("resets settingsStoneStore when SettingsPlace unmounts", () => {
+    const { unmount } = render(<SettingsPlace />);
+    const syncRow = place()?.face.rows.find(({ title }) => title === "Sync & drives");
+    act(() => syncRow?.target?.to === "elsewhere" && syncRow.target.run());
+    expect(settingsStoneStore.getState().category).toBe("sync");
+    unmount();
+    expect(settingsStoneStore.getState().category).toBeNull();
   });
 
   it("is on a stone of its own without an organisation, and nowhere where hidden", async () => {

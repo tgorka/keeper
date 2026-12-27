@@ -3,9 +3,9 @@
  *
  * Renders a category's `"stone"` sections through the exact same `SETTINGS_SECTIONS` bindings as
  * `SettingsBody` (same live controls, IPC, file-controlled badges, confirmations, and this-device
- * notes), plus a read-only version and update status summary for `Updates & about`. Wrapped with
- * `.dark`, `.room-river`, and `.settings-stone-body` so every control is legible on the rock face
- * in both Light and Dark themes.
+ * notes), plus a read-only version and update status summary for `Updates & about`. Hydrates and
+ * subscribes `configLayersStore` on mount so `<FileControlled>` badges and `useSettingLocked` are
+ * live even before the Settings room has ever opened.
  *
  * Loaded ONLY through dynamic `import()` from `src/lib/places/settings.tsx` so zero Settings UI
  * components enter `journey lazy JS`.
@@ -18,7 +18,8 @@ import { selfRestartNote, updateStatusSentence } from "@/components/settings/abo
 import { type SettingsScope, settingsSectionSlot } from "@/lib/contributions/settings";
 import { logFailure } from "@/lib/failure";
 import { goToRootView } from "@/lib/go-to-view";
-import { buildCommit } from "@/lib/ipc/client";
+import { type AutoUpdateVm, autoUpdateGet, buildCommit } from "@/lib/ipc/client";
+import { listenConfigLayersChanged } from "@/lib/ipc/config-layers-events";
 import {
   DEVICE_FILE_TITLE,
   DEVICE_ONLY_TITLE,
@@ -27,9 +28,11 @@ import {
 } from "@/lib/settings-device-notes";
 import { categoryHasStoneSummary, stoneSectionsOf } from "@/lib/settings-surface";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
+import { refreshConfigLayers } from "@/lib/stores/config-layers";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { settingsCategories, useShellRegistry } from "@/lib/stores/shell-registry";
 import { useUpdateStore } from "@/lib/stores/update";
+import { cn } from "@/lib/utils";
 
 const NOTE_KINDS: readonly { kind: DeviceNoteKind; title: string }[] = [
   { kind: "account", title: DEVICE_FILE_TITLE },
@@ -48,6 +51,7 @@ function UpdateStatusSummary() {
   const restartHold = useUpdateStore((s) => s.restartHold);
   const [appVersion, setAppVersion] = useState<string | null | undefined>(undefined);
   const [commit, setCommit] = useState<string | null | undefined>(undefined);
+  const [autoPlan, setAutoPlan] = useState<AutoUpdateVm | undefined>(undefined);
 
   useEffect(() => {
     let live = true;
@@ -71,6 +75,22 @@ function UpdateStatusSummary() {
       live = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!inAppUpdater) {
+      setAutoPlan(undefined);
+      return;
+    }
+    let live = true;
+    void autoUpdateGet()
+      .then((plan) => {
+        if (live) setAutoPlan(plan);
+      })
+      .catch(logFailure("settingsStone.readAutoUpdate"));
+    return () => {
+      live = false;
+    };
+  }, [inAppUpdater]);
 
   const statusText = updateStatusSentence(phase);
 
@@ -105,7 +125,7 @@ function UpdateStatusSummary() {
           Open About to check for updates, inspect network destinations, or manage logs.
         </p>
       )}
-      {phase.kind === "installedNeedsRestart" && (
+      {phase.kind === "installedNeedsRestart" && autoPlan?.enabled === true && (
         <p className="text-muted-foreground text-xs">{selfRestartNote(restartHold)}</p>
       )}
     </div>
@@ -125,6 +145,35 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
     }),
     [deviceRevision],
   );
+
+  // Hydrate and subscribe `configLayersStore` on mount (mirroring `ConfigSourceSection`) so
+  // `<FileControlled>` badges and `useSettingLocked` work on the Settings stone even when the
+  // Settings room has never been opened.
+  useEffect(() => {
+    void refreshConfigLayers();
+    if (typeof listenConfigLayersChanged !== "function") {
+      return;
+    }
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listenConfigLayersChanged(() => {
+      if (active) {
+        void refreshConfigLayers();
+      }
+    })
+      .then((stop) => {
+        if (active) {
+          unlisten = stop;
+        } else {
+          stop();
+        }
+      })
+      .catch(logFailure("settingsStone.configLayers"));
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   const category = useMemo(
     () =>
@@ -186,17 +235,39 @@ export function SettingsStoneBody({ bodyKey }: PlaceBodyProps) {
     return null;
   }
 
+  const firstVisibleId =
+    rendered === null
+      ? (slots[0]?.id ?? null)
+      : (slots.find(({ id }) => rendered.has(id))?.id ?? null);
+  const sectionsEmpty = rendered !== null && rendered.size === 0;
+  const empty = sectionsEmpty && !showAboutSummary && notes.length === 0;
+
   return (
     <div
       ref={containerRef}
+      hidden={empty}
       data-settings-stone-category={bodyKey}
-      className="dark room-river settings-stone-body flex min-w-0 flex-col gap-4 text-foreground text-sm"
+      className={cn(
+        "dark room-river settings-stone-body flex min-w-0 flex-col gap-4 text-foreground text-sm",
+        empty && "hidden",
+      )}
     >
       {showAboutSummary && <UpdateStatusSummary />}
       {slots.length > 0 && (
-        <div className="settings-stone-sections flex min-w-0 flex-col gap-4 empty:hidden">
+        <div
+          hidden={sectionsEmpty}
+          className={cn(
+            "settings-stone-sections flex min-w-0 flex-col gap-4 empty:hidden",
+            sectionsEmpty && "hidden",
+          )}
+        >
           {slots.map(({ id, slot }) => (
-            <div key={id} data-settings-section={id} className="min-w-0 empty:hidden">
+            <div
+              key={id}
+              data-settings-section={id}
+              data-first-visible={id === firstVisibleId ? "" : undefined}
+              className="min-w-0 empty:hidden"
+            >
               {slot.node}
             </div>
           ))}

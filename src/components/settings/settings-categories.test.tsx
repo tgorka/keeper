@@ -401,11 +401,11 @@ describe("SettingsCategories this-device notes", () => {
 
 describe("SettingsCategories room within & layout preservation", () => {
   it("steps back on within only for in-room category drill-ins, not direct revealSection arrivals", () => {
-    let step: (() => boolean) | null = null;
+    const step = { current: null as (() => boolean) | null };
     const registerWithin = (fn: () => boolean) => {
-      step = fn;
+      step.current = fn;
       return () => {
-        if (step === fn) step = null;
+        if (step.current === fn) step.current = null;
       };
     };
 
@@ -414,7 +414,7 @@ describe("SettingsCategories room within & layout preservation", () => {
     render(<SettingsCategories layout="drill" sections={everySection()} within={registerWithin} />);
     expect(visibleSections()).toEqual(["sync", "connections", "jobs"]);
     // First Escape leaves the room directly (no double-Escape through an unvisited list).
-    expect(step?.()).toBe(false);
+    expect(step.current?.()).toBe(false);
 
     // If the person explicitly backs out to the category list and drills into a category inside the room:
     fireEvent.click(screen.getByRole("button", { name: SETTINGS_BACK_LABEL }));
@@ -425,21 +425,21 @@ describe("SettingsCategories room within & layout preservation", () => {
     // Now Escape/Back steps back to the category list and restores focus to that category button.
     let stepped = false;
     act(() => {
-      stepped = step?.() ?? false;
+      stepped = step.current?.() ?? false;
     });
     expect(stepped).toBe(true);
     expect(visibleSections()).toEqual([]);
     expect(screen.getByRole("button", { name: "Notifications & dock" })).toHaveFocus();
     // Second Escape leaves the room.
-    expect(step?.()).toBe(false);
+    expect(step.current?.()).toBe(false);
   });
 
   it("never consumes within in rail layout and keeps section instances mounted across drill <-> rail", () => {
-    let step: (() => boolean) | null = null;
+    const step = { current: null as (() => boolean) | null };
     const registerWithin = (fn: () => boolean) => {
-      step = fn;
+      step.current = fn;
       return () => {
-        if (step === fn) step = null;
+        if (step.current === fn) step.current = null;
       };
     };
     let mounts = 0;
@@ -461,7 +461,7 @@ describe("SettingsCategories room within & layout preservation", () => {
 
     rerender(<SettingsCategories layout="rail" sections={sections} within={registerWithin} />);
     expect(mounts).toBe(1);
-    expect(step?.()).toBe(false);
+    expect(step.current?.()).toBe(false);
     expect(visibleSections()).toEqual(["notifications", "background"]);
 
     rerender(<SettingsCategories layout="drill" sections={sections} within={registerWithin} />);

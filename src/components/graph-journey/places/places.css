@@ -947,6 +947,11 @@
   opacity: 1;
 }
 
+.place-stone-surface:empty,
+.place-stone-surface:has(> [hidden]:only-child) {
+  display: none;
+}
+
 .place-stone-body-state {
   display: flex;
   flex-direction: column;
@@ -1509,8 +1514,8 @@
   padding-inline: 0;
 }
 
-/* When an inline body stands above "Open …" rows, let the whole category scroll as one column. */
-.place-stone-body-drilled:has(.place-stone-surface) .place-rows {
+/* When a visible inline body stands above "Open …" rows, let the whole category scroll as one column. */
+.place-stone-body-drilled:has(.place-stone-surface > :not([hidden])) .place-rows {
   flex-shrink: 0;
 }
 

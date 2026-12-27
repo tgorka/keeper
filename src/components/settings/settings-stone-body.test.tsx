@@ -1,19 +1,30 @@
 /**
  * SettingsStoneBody (all-in-river Epic 2, Story 2.1): renders real `SETTINGS_SECTIONS` controls
- * inline on the Settings stone with dark `.room-river` surface tokens, device notes, file-controlled
- * badges, live IPC persistence, and read-only update status for `Updates & about`.
+ * inline on the Settings stone with dark `.room-river` surface tokens, automatic `configLayersStore`
+ * hydration/subscription, device notes, file-controlled badges, live IPC persistence, and read-only
+ * update status for `Updates & about`.
  */
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { selfRestartNote } from "@/components/settings/about-section";
 import { DEVICE_NAME_SAVE, DEVICE_NAME_TITLE } from "@/components/settings/device-name-section";
 import { SettingsStoneBody } from "@/components/settings/settings-stone-body";
 import { DEVICE_FILE_TITLE, DEVICE_ONLY_TITLE } from "@/lib/settings-device-notes";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { configLayersStore } from "@/lib/stores/config-layers";
+import { defaultAgentStore } from "@/lib/stores/default-agent";
 import { platformStore } from "@/lib/stores/platform";
 import { updateStore } from "@/lib/stores/update";
+import { voiceStore } from "@/lib/stores/voice";
 
 const ipc = vi.hoisted(() => ({
+  agentsDefaultGet: vi.fn(),
+  configLayers: vi.fn(),
+  autoUpdateGet: vi.fn(),
+  voiceAvailability: vi.fn(),
+  voiceWakeGet: vi.fn(),
+  voiceWatch: vi.fn(),
+  voiceUnwatch: vi.fn(),
   deviceNameGet: vi.fn(),
   deviceNameSet: vi.fn(),
   deviceNameReset: vi.fn(),
@@ -39,6 +50,11 @@ const ipc = vi.hoisted(() => ({
   buildCommit: vi.fn(),
 }));
 
+const configLayerEvents = vi.hoisted(() => ({
+  unlisten: vi.fn(),
+  listenConfigLayersChanged: vi.fn(),
+}));
+
 const appApi = vi.hoisted(() => ({
   getVersion: vi.fn(),
 }));
@@ -52,11 +68,16 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...ipc,
 }));
 
+vi.mock("@/lib/ipc/config-layers-events", () => ({
+  listenConfigLayersChanged: configLayerEvents.listenConfigLayersChanged,
+}));
+
 vi.mock("@tauri-apps/api/app", () => appApi);
 vi.mock("@tauri-apps/plugin-updater", () => updaterApi);
 
 beforeEach(() => {
   vi.clearAllMocks();
+  configLayersStore.setState({ layers: null, error: null });
   capabilitiesStore.setState({
     capabilities: {
       ...DEFAULT_CAPABILITIES,
@@ -68,6 +89,35 @@ beforeEach(() => {
       globalHotkey: true,
     },
     hydrated: true,
+  });
+  ipc.agentsDefaultGet.mockResolvedValue({
+    defaultAgent: null,
+    reason: null,
+    choices: [],
+    chooser: false,
+    fileSet: null,
+  });
+  ipc.voiceAvailability.mockResolvedValue({
+    kind: "unsupported",
+    message: "Voice is not supported on this device.",
+  });
+  ipc.voiceWakeGet.mockRejectedValue(new Error("unsupported"));
+  ipc.voiceWatch.mockResolvedValue(1);
+  ipc.voiceUnwatch.mockResolvedValue(undefined);
+  ipc.configLayers.mockResolvedValue({
+    overrides: [],
+    faults: [],
+    mainFolder: null,
+    summary: "No settings are decided by a file.",
+  });
+  configLayerEvents.listenConfigLayersChanged.mockResolvedValue(configLayerEvents.unlisten);
+  ipc.autoUpdateGet.mockResolvedValue({
+    supported: true,
+    enabled: false,
+    firstCheckDelayMs: 120_000,
+    checkIntervalMs: 21_600_000,
+    retryDelayMs: 1_800_000,
+    restartCheckIntervalMs: 60_000,
   });
   ipc.deviceNameGet.mockResolvedValue({
     name: "workstation",
@@ -105,14 +155,37 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   configLayersStore.setState({ layers: null, error: null });
+  defaultAgentStore.setState({
+    vm: null,
+    readError: null,
+    saveError: null,
+    saving: false,
+    navRestore: "pending",
+    chooserOpen: false,
+  });
   platformStore.setState({ desktop: null, disclosure: null, tablet: false });
   updateStore.getState().reset();
+  voiceStore.setState({ state: null, unavailable: undefined, wake: null });
 });
 
 describe("SettingsStoneBody (all-in-river E02-REQ-02)", () => {
-  it("applies dark + room-river surface tokens in Light mode and wires live Notifications & dock controls to IPC", async () => {
+  it("hydrates and subscribes configLayersStore automatically on mount without seeding applySnapshot", async () => {
     document.documentElement.classList.remove("dark");
-    configLayersStore.getState().applySnapshot({
+    ipc.agentsDefaultGet.mockResolvedValue({
+      defaultAgent: null,
+      reason: null,
+      choices: [],
+      chooser: false,
+      fileSet: null,
+    });
+    ipc.voiceAvailability.mockResolvedValue({
+      kind: "unsupported",
+      message: "Voice is not supported on this device.",
+    });
+    ipc.voiceWakeGet.mockRejectedValue(new Error("unsupported"));
+    ipc.voiceWatch.mockResolvedValue(1);
+    ipc.voiceUnwatch.mockResolvedValue(undefined);
+    ipc.configLayers.mockResolvedValue({
       overrides: [
         {
           key: "notify.previews_enabled",
@@ -127,14 +200,24 @@ describe("SettingsStoneBody (all-in-river E02-REQ-02)", () => {
       summary: "1 setting decided by a file.",
     });
 
-    const { container } = render(<SettingsStoneBody bodyKey="notifications" />);
+    const { container, unmount } = render(<SettingsStoneBody bodyKey="notifications" />);
     const surface = container.querySelector<HTMLElement>(
       '[data-settings-stone-category="notifications"]',
     );
     expect(surface).toHaveClass("dark", "room-river", "settings-stone-body");
 
-    // File-controlled badge renders on the stone just as in the Settings room.
-    expect(screen.getByRole("note", { name: /notify\.previews_enabled/ })).toBeInTheDocument();
+    // configLayers() is fetched on mount and populates FileControlled badges automatically.
+    await waitFor(() => expect(ipc.configLayers).toHaveBeenCalledTimes(1));
+    expect(
+      await screen.findByRole("note", { name: /notify\.previews_enabled/ }),
+    ).toBeInTheDocument();
+    expect(configLayerEvents.listenConfigLayersChanged).toHaveBeenCalledTimes(1);
+
+    // First visible stone section carries data-first-visible so its leading hairline is stripped.
+    expect(container.querySelector('[data-settings-section="notifications"]')).toHaveAttribute(
+      "data-first-visible",
+      "",
+    );
 
     // Toggling the dock badge mode calls the exact same IPC command as the Settings room.
     const mentionsRadio = await screen.findByRole("radio", { name: "Mentions only" });
@@ -144,6 +227,10 @@ describe("SettingsStoneBody (all-in-river E02-REQ-02)", () => {
 
     // Device notes for rendered stone sections stay visible on the stone.
     expect(screen.getByText(DEVICE_ONLY_TITLE)).toBeInTheDocument();
+
+    // Unmounting cleans up the config-layers change subscription.
+    unmount();
+    expect(configLayerEvents.unlisten).toHaveBeenCalledTimes(1);
   });
 
   it("renders DeviceNameSection for Account & device with live save IPC and omits room-only account sections", async () => {
@@ -171,17 +258,74 @@ describe("SettingsStoneBody (all-in-river E02-REQ-02)", () => {
     expect(await screen.findByText("Matrix stores are passphrase-encrypted.")).toBeInTheDocument();
   });
 
-  it("renders read-only version and update status for Updates & about without triggering updater mutations", async () => {
-    updateStore.getState().setPhase({ kind: "available", version: "0.15.0" });
-    render(<SettingsStoneBody bodyKey="about" />);
+  it("renders read-only version and update status for Updates & about and gates selfRestartNote on autoUpdateGet().enabled", async () => {
+    updateStore.getState().setPhase({
+      kind: "installedNeedsRestart",
+      version: "0.15.0",
+      atMs: 1_000,
+    });
+    const { unmount } = render(<SettingsStoneBody bodyKey="about" />);
 
     expect(await screen.findByText("0.14.4")).toBeInTheDocument();
     expect(screen.getByText("abc1234")).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("Update 0.15.0 available.");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Update 0.15.0 installed. Restart keeper to finish.",
+    );
+    await waitFor(() => expect(ipc.autoUpdateGet).toHaveBeenCalledTimes(1));
+    // autoUpdateGet returned enabled: false, so selfRestartNote must NOT appear.
+    expect(screen.queryByText(selfRestartNote(null))).toBeNull();
     // Strictly read-only on the stone: no Check / Download / Restart buttons and no updater check call.
     expect(screen.queryByRole("button", { name: /Check for updates/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Download and install/i })).toBeNull();
     expect(updaterApi.check).not.toHaveBeenCalled();
+
+    unmount();
+
+    // When autoUpdateGet returns enabled: true, selfRestartNote IS shown.
+    ipc.autoUpdateGet.mockResolvedValue({
+      supported: true,
+      enabled: true,
+      firstCheckDelayMs: 120_000,
+      checkIntervalMs: 21_600_000,
+      retryDelayMs: 1_800_000,
+      restartCheckIntervalMs: 60_000,
+    });
+    render(<SettingsStoneBody bodyKey="about" />);
+    expect(await screen.findByText(selfRestartNote(null))).toBeInTheDocument();
+  });
+
+  it("collapses its wrapper when every stone section renders empty and marks the first visible section otherwise", async () => {
+    const { container, unmount } = render(<SettingsStoneBody bodyKey="agents" />);
+    const root = container.querySelector<HTMLElement>('[data-settings-stone-category="agents"]');
+    const sections = container.querySelector<HTMLElement>(".settings-stone-sections");
+    await waitFor(() => {
+      expect(root).toHaveAttribute("hidden");
+      expect(root).toHaveClass("hidden");
+      expect(sections).toHaveAttribute("hidden");
+      expect(sections).toHaveClass("hidden");
+    });
+
+    unmount();
+    voiceStore.setState({ state: null, unavailable: undefined, wake: null });
+
+    // When `default-agent` renders empty but `voice` renders, `voice` becomes the first visible section.
+    ipc.voiceAvailability.mockResolvedValue({
+      kind: "noMicrophone",
+      message: "No microphone found.",
+    });
+    const rendered = render(<SettingsStoneBody bodyKey="agents" />);
+    await waitFor(() => {
+      expect(rendered.container.querySelector('[data-settings-section="voice"]')).toHaveAttribute(
+        "data-first-visible",
+        "",
+      );
+    });
+    expect(
+      rendered.container.querySelector('[data-settings-section="default-agent"]'),
+    ).not.toHaveAttribute("data-first-visible");
+    expect(
+      rendered.container.querySelector('[data-settings-stone-category="agents"]'),
+    ).not.toHaveAttribute("hidden");
   });
 
   it("returns null for room-only categories without a stone summary", () => {

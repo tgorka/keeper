@@ -1,7 +1,7 @@
 /**
  * In-memory drill-in state for the Settings stone on the River map (all-in-river Epic 2, Story 2.1).
  *
- * Holds only category/row ids and a numeric scroll offset (never titles, values, or secrets;
+ * Holds only category/row ids and numeric scroll offsets (never titles, values, or secrets;
  * never written to localStorage — D-118 / INV-1 clean).
  */
 import { useStore } from "zustand";
@@ -13,12 +13,19 @@ export interface SettingsStoneState {
   category: SettingsCategoryId | null;
   /** Row id (`category:<id>`) to focus when returning to the category list. */
   returnRow: string | null;
-  /** Scroll offset of the category list to restore when returning from a category. */
+  /** Row list (`.journey-face-scroller`) scroll offset to restore when returning from a category. */
   returnTop: number;
+  /** Outer `.place-stone-body` scroll offset to restore when returning from a category. */
+  returnBodyTop: number;
   /** Monotonic counter bumped on each return to the category list so restoration runs once. */
   returnSeq: number;
-  /** Drill into `category`, saving the row id and scroll offset to restore on return. */
-  openCategory: (category: SettingsCategoryId, returnRow: string, returnTop: number) => void;
+  /** Drill into `category`, saving the row id and scroll offsets to restore on return. */
+  openCategory: (
+    category: SettingsCategoryId,
+    returnRow: string,
+    returnTop: number,
+    returnBodyTop?: number,
+  ) => void;
   /** Return to the top-level category list and signal exact scroll/focus restoration. */
   backToCategories: () => void;
   /** Clear all drill-in state. */
@@ -29,12 +36,14 @@ const INITIAL = {
   category: null as SettingsCategoryId | null,
   returnRow: null as string | null,
   returnTop: 0,
+  returnBodyTop: 0,
   returnSeq: 0,
 };
 
 export const settingsStoneStore = createStore<SettingsStoneState>()((set) => ({
   ...INITIAL,
-  openCategory: (category, returnRow, returnTop) => set({ category, returnRow, returnTop }),
+  openCategory: (category, returnRow, returnTop, returnBodyTop = 0) =>
+    set({ category, returnRow, returnTop, returnBodyTop }),
   backToCategories: () =>
     set((state) => ({
       category: null,

@@ -1,40 +1,9 @@
-/* Dark surface tokens for Settings sections rendered on the Settings stone (all-in-river E02-REQ-02).
- * Mirrors `.room-river` (`room.css`) so Tailwind/shadcn controls (`Switch`, `Input`, `Button`,
- * `RadioGroup`, labels, muted text, borders) stay legible on the dark rock face in both Light and
- * Dark themes even before any room chunk has loaded. */
+/* Layout polish for Settings sections rendered on the Settings stone (all-in-river E02-REQ-02).
+ * Shared dark surface tokens live on `.place-stone-surface` in `places.css` (mirroring
+ * `.room-river` in `room.css`), so this file stays strictly Settings-specific. */
 
-.settings-stone-body {
-  color-scheme: dark;
-  color: var(--foreground);
-  --background: color-mix(in srgb, var(--river-jade-deep) 16%, black);
-  --foreground: var(--river-edge-contains);
-  --card: transparent;
-  --card-foreground: var(--foreground);
-  --popover: var(--background);
-  --popover-foreground: var(--foreground);
-  --muted: color-mix(in srgb, var(--foreground) 9%, transparent);
-  --muted-foreground: color-mix(in srgb, var(--foreground) 86%, var(--river-jade));
-  --secondary: color-mix(in srgb, var(--foreground) 10%, var(--background));
-  --secondary-foreground: var(--foreground);
-  --accent: color-mix(in srgb, var(--foreground) 14%, var(--background));
-  --accent-foreground: var(--foreground);
-  --primary: var(--river-lantern);
-  --primary-foreground: var(--river-on-lantern);
-  --border: color-mix(in srgb, var(--foreground) 52%, transparent);
-  --input: color-mix(in srgb, var(--foreground) 52%, transparent);
-  --ring: var(--river-lantern-pane);
-  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--foreground));
-  --held: var(--river-lantern);
-  --held-foreground: var(--river-on-lantern);
-}
-
-.settings-stone-body ::placeholder {
-  color: var(--muted-foreground);
-  opacity: 1;
-}
-
-/* The stone subhead already separates the category header from the first section. */
-.settings-stone-sections > [data-settings-section]:first-child > :first-child {
+/* The stone subhead already separates the category header from the first visible section. */
+.settings-stone-sections > [data-settings-section][data-first-visible] > :first-child {
   margin-top: 0;
   border-top-width: 0;
   padding-top: 0;

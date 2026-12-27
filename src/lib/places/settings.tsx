@@ -61,6 +61,8 @@ export interface SettingsGo {
   category(id: SettingsCategoryId): void;
   /** Return from a drilled-in category to the category list on the Settings stone. */
   back(): void;
+  /** Reset drill-in state when the Settings stone unmounts (never while a room opens over it). */
+  leave(): void;
   home(): void;
 }
 
@@ -201,7 +203,8 @@ export function settingsVm({
       reading,
       face: {
         crumb: activeCategory.title,
-        lead: null,
+        // Keep any fault summary intact so `PlaceStrip` on the org settings folder never loses it.
+        lead: faults.length > 0 ? faultsLead(faults) : null,
         acts: [],
         cancel: go.back,
         cancelLabel: "All settings",
@@ -209,6 +212,7 @@ export function settingsVm({
         rows: roomIds.map((sectionId) => roomSectionRow(sectionId, go)),
         empty: "",
         links: [],
+        onLeave: go.leave,
       },
       ties: [],
     };
@@ -247,20 +251,23 @@ export function settingsVm({
       empty: "keeper has no settings to show here.",
       links: [],
       returnTo,
+      onLeave: go.leave,
     },
     ties: [],
   };
 }
 
-/** Captures the live Settings stone list scroll offset before drilling into a category. */
-function readSettingsStoneScrollTop(): number {
-  if (typeof document === "undefined") return 0;
+/** Captures both live Settings stone scroll offsets before drilling into a category. */
+function readSettingsStoneScroll(): { top: number; bodyTop: number } {
+  if (typeof document === "undefined") return { top: 0, bodyTop: 0 };
   const stone = document.querySelector<HTMLElement>('[data-place-stone="settings"]');
-  if (stone === null) return 0;
+  if (stone === null) return { top: 0, bodyTop: 0 };
   const scroller = stone.querySelector<HTMLElement>(".journey-face-scroller");
-  if (scroller !== null && scroller.scrollTop > 0) return Math.round(scroller.scrollTop);
   const body = stone.querySelector<HTMLElement>(".place-stone-body");
-  return Math.round(body?.scrollTop ?? 0);
+  return {
+    top: Math.round(scroller?.scrollTop ?? 0),
+    bodyTop: Math.round(body?.scrollTop ?? 0),
+  };
 }
 
 const go: SettingsGo = {
@@ -270,10 +277,14 @@ const go: SettingsGo = {
     if (!goToView("settings")) settingsUiStore.getState().clearReveal();
   },
   category(id) {
-    settingsStoneStore.getState().openCategory(id, `category:${id}`, readSettingsStoneScrollTop());
+    const { top, bodyTop } = readSettingsStoneScroll();
+    settingsStoneStore.getState().openCategory(id, `category:${id}`, top, bodyTop);
   },
   back() {
     settingsStoneStore.getState().backToCategories();
+  },
+  leave() {
+    settingsStoneStore.getState().reset();
   },
   home() {
     goToView("home");
@@ -294,13 +305,14 @@ function SettingsHere() {
   const category = useSettingsStone((s) => s.category);
   const returnRow = useSettingsStone((s) => s.returnRow);
   const returnTop = useSettingsStone((s) => s.returnTop);
+  const returnBodyTop = useSettingsStone((s) => s.returnBodyTop);
   const returnSeq = useSettingsStone((s) => s.returnSeq);
   const returnTo = useMemo<PlaceReturn | null>(
     () =>
       returnRow !== null && returnSeq > 0
-        ? { row: returnRow, top: returnTop, seq: returnSeq }
+        ? { row: returnRow, top: returnTop, bodyTop: returnBodyTop, seq: returnSeq }
         : null,
-    [returnRow, returnTop, returnSeq],
+    [returnRow, returnTop, returnBodyTop, returnSeq],
   );
   // The organisation's own domain is where its settings are.
   const general = home?.drives.find(({ kind }) => kind === "general")?.domain ?? null;
@@ -320,6 +332,12 @@ function SettingsHere() {
     [registry, capabilities, home, folders, homeView, category, returnTo],
   );
   useEffect(() => publishPlace(ID, vm), [vm]);
-  useEffect(() => () => publishPlace(ID, null), []);
+  useEffect(
+    () => () => {
+      settingsStoneStore.getState().reset();
+      publishPlace(ID, null);
+    },
+    [],
+  );
   return null;
 }

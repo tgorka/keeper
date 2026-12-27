@@ -343,6 +343,8 @@ export interface PlaceBodyProps {
 export interface PlaceReturn {
   readonly row: string;
   readonly top: number;
+  /** Outer `.place-stone-body` scroll offset to restore alongside the row list's `top`. */
+  readonly bodyTop?: number;
   /** Monotonic counter so each return applies once. */
   readonly seq: number;
 }
@@ -378,6 +380,11 @@ export interface PlaceFace {
   done?: boolean;
   /** Restores a row's focus and scroll position after returning from a `crumb` sub-view. */
   returnTo?: PlaceReturn | null;
+  /**
+   * Called when the ordinary `Stone` unmounts (leaving this place for another stone, folder, or
+   * flag — never while a room opens over the River and keeps this stone mounted underneath).
+   */
+  onLeave?(): void;
   /** How loud it is now, 0 to 1, beside the running clock; absent when nobody can say. */
   level?: number | null;
   rows: PlaceRow[];
