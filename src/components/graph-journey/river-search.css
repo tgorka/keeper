@@ -266,6 +266,11 @@
   padding: 9px 16px 12px;
 }
 
+/* The first unfolding waits a moment for the chips: their first line keeps its room. */
+.journey-search-where:empty {
+  min-height: 46px;
+}
+
 .journey-search-where .journey-chip-button,
 .journey-search-where .journey-chip-input,
 .journey-found-filters .journey-chip-button {

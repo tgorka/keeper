@@ -53,14 +53,6 @@ export function filterTagOptions(
   return { options: [...prefix, ...sub], negating, query };
 }
 
-/** Draft state handed off from the fallback `<AddChip>` when `FACE_FILTER` finishes loading. */
-export interface TagInputDraft {
-  readonly value: string;
-  readonly focused: boolean;
-  readonly start: number | null;
-  readonly end: number | null;
-}
-
 /**
  * A `#tag` filter combobox: opens a portal popover with all available tags from active drives on
  * focus/click, filters live while typing (ignoring leading `#`, `-`, `!`), supports keyboard
@@ -74,7 +66,6 @@ export function TagInput({
   loadTags,
   onAdd,
   surface = "stone",
-  initialDraft = null,
 }: {
   label: string;
   placeholder: string;
@@ -83,9 +74,8 @@ export function TagInput({
   loadTags?: () => Promise<readonly TagOption[]>;
   onAdd(value: string, exclude?: boolean): boolean;
   surface?: "stone" | "search";
-  initialDraft?: TagInputDraft | null;
 }) {
-  const [value, setValue] = useState(() => initialDraft?.value ?? "");
+  const [value, setValue] = useState("");
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [loaded, setLoaded] = useState<{
@@ -99,20 +89,7 @@ export function TagInput({
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const reqId = useRef(0);
-  const handoffRef = useRef(initialDraft);
   const listId = useId();
-
-  useLayoutEffect(() => {
-    const draft = handoffRef.current;
-    handoffRef.current = null;
-    if (!draft?.focused) return;
-    const el = inputRef.current;
-    if (el === null) return;
-    el.focus({ preventScroll: true });
-    if (draft.start !== null && draft.end !== null) {
-      el.setSelectionRange(draft.start, draft.end);
-    }
-  }, []);
 
   const { options, negating, query } = useMemo(
     () => filterTagOptions(loaded.items, value, selectedTags, excludedTags),
