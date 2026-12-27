@@ -1375,8 +1375,8 @@ nothing behind.
 A larger file is refused on the device before anything is uploaded or written, with the agent
 host's sentence (*huge.zip is 25.1 MB and an agent takes at most 25.0 MB from one message, so it
 did not get the file.*, `keeper_core::hq::attachments::too_large`); the server refuses it again if a device skips the check. A paste is measured against
-the bound before the shell copies its raw body out of the request, so an oversized paste costs no
-second copy of itself.
+the bound before the shell copies its body out of the request (on Android, before it decodes it), so an
+oversized paste costs no second copy of itself there.
 
 **Upload before reference.** keeper hands the bytes and the commit that names them to the replica
 in one call (`Replica::commit_with_blobs`), which its owner thread runs as one step: it caches each
@@ -1437,7 +1437,7 @@ with removal buttons and the size for pasted/photos' bytes. A native path has no
 metadata until Rust reads it: its tray says **Size on send**, never an invented number.
 After Send, Rust's message owns the chip and its size/state; the tray is not another
 outbox. Send stages the whole selection under Rust handles (paths in one call per run of
-them, each pasted/photo body as its raw IPC request), then one `agent_attach_commit` sends
+them, each pasted/photo body as a request of its own), then one `agent_attach_commit` sends
 them all with the caption as one message (R1071C-02). A staging refusal commits nothing:
 what was staged is released, and the whole selection and the caption stay for a retry.
 Files added during a send stay selected for the next one. A paste that carries a file and
