@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, KeyPressEvent,
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, InputFocus, KeyPressEvent,
     Window as XWindow, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
 };
 use x11rb::rust_connection::RustConnection;
@@ -113,6 +113,9 @@ impl Rig {
             // Else keeperd starts the one beside itself.
             .env("KEEPER_SHELL_BIN", keeper)
             .env("KEEPER_TEST_WHO", who(&home))
+            // Under bare Xvfb (no WM), GTK3 uses XInput2 by default and ignores core XSendEvent
+            // key presses; core device events let `Display::accept` drive the GTK dialog cleanly.
+            .env("GDK_CORE_DEVICE_EVENTS", "1")
             .arg("--data-dir")
             .arg(home.data());
         if let Some(stall) = stall {
@@ -393,6 +396,10 @@ impl Display {
         let each = usize::from(keys.keysyms_per_keycode);
         let place = keys.keysyms.chunks(each).position(|one| one[0] == 0x6f);
         let key = first + u8::try_from(place.expect("a key for o")).unwrap();
+        // Bare Xvfb has no window manager to focus the dialog automatically.
+        self.connection
+            .set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME)
+            .unwrap();
         for (kind, mask) in [
             (KEY_PRESS_EVENT, EventMask::KEY_PRESS),
             (KEY_RELEASE_EVENT, EventMask::KEY_RELEASE),
