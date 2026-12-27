@@ -7,6 +7,7 @@
 //! needs no restart. The live files a page has open belong to the core and not to a binding:
 //! each binding only tells them which replicas there are now ([`LiveRegistry::hold`]).
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
@@ -16,6 +17,7 @@ use keeper_files::module::{FilesBinding, FilesModule, LiveRegistry, Opener};
 use keeper_files::{Files, Layout};
 use keeper_hq_client::Hq;
 use keeper_ports::{LinkState, Source};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use keeper_private::Door;
 use tokio::sync::watch;
 
@@ -51,6 +53,7 @@ pub fn server_and_state(data_dir: &Path) -> (String, PathBuf) {
 
 /// The domain and the drive whose folder the notes vault `vault` is, among the held
 /// `sources` of `server`: a vault has the drive's own id.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn drive_of_vault<'a>(
     server: &str,
     sources: &'a [Source],
@@ -72,10 +75,12 @@ pub(crate) fn drive_of_vault<'a>(
 }
 
 /// Optional lookup for a drive's configured `notes` role subfolder.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) type RoleSubfolder = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
 
 /// Tells the notes module which notes are marked private: each text by itself, and
 /// the rest by the rows of the drive whose folder the vault is.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) struct NotesDoor {
     pub(crate) door: Door,
     pub(crate) server: String,
@@ -85,6 +90,7 @@ pub(crate) struct NotesDoor {
     pub(crate) role_subfolder: Option<RoleSubfolder>,
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl keeper_core_adapter::notes::Shut for NotesDoor {
     fn open_text(&self, text: &str) -> bool {
         self.door.open_text(text)
