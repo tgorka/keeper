@@ -4774,15 +4774,37 @@ esac
         })
     };
 
+    // `holding_linked` runs a live `SyncularReplica` against unreachable
+    // `TEST_SERVER`: its periodic offline backoff round emits an empty status
+    // batch (`tables: []`) that bumps `replica.state().rows`, legitimately
+    // returning `neighbours_busy` if that tick collides with the WS round-trip.
+    let call_neighbours = |label: &'static str| {
+        let dispatcher = &dispatcher;
+        let clock = clock.clone();
+        let input = neighbours_input();
+        async move {
+            for attempt in 0..3 {
+                match dispatcher
+                    .call(keeper_companion_api::NEIGHBOURS, input.clone())
+                    .await
+                {
+                    Ok(reply) => return reply,
+                    Err(err) if err.reason == "neighbours_busy" && attempt < 2 => {
+                        clock.advance(35_000);
+                    }
+                    Err(err) => panic!("{label}: {err:?}"),
+                }
+            }
+            unreachable!("bounded retry loop returns or panics");
+        }
+    };
+
     // 5a. Initial read through the real wire -> `keeper-t3` -> `Companion` -> `HqDrives`.
-    let first = dispatcher
-        .call(keeper_companion_api::NEIGHBOURS, neighbours_input())
-        .await
-        .expect("initial companion.neighbours");
+    let first = call_neighbours("initial companion.neighbours").await;
     assert_nonempty_neighbours(&first);
-    assert_eq!(
-        t3_state.subscribe_thread_calls.load(Ordering::SeqCst),
-        1,
+    let calls_after_initial = t3_state.subscribe_thread_calls.load(Ordering::SeqCst);
+    assert!(
+        calls_after_initial >= 1,
         "opening wire subscribeThread snapshot must be read"
     );
 
@@ -4799,14 +4821,11 @@ esac
     .await
     .expect("updated row indexed over live WS");
     clock.advance(35_000);
-    let refreshed = dispatcher
-        .call(keeper_companion_api::NEIGHBOURS, neighbours_input())
-        .await
-        .expect("refreshed companion.neighbours");
+    let refreshed = call_neighbours("refreshed companion.neighbours").await;
     assert_nonempty_neighbours(&refreshed);
     assert!(
-        t3_state.subscribe_thread_calls.load(Ordering::SeqCst) >= 2,
-        "refresh triggered a second wire subscribeThread snapshot read"
+        t3_state.subscribe_thread_calls.load(Ordering::SeqCst) > calls_after_initial,
+        "refresh triggered a subsequent wire subscribeThread snapshot read"
     );
 
     // 5c. Settle over real WS `orchestration.dispatchCommand`, then re-read neighbours.
@@ -4825,10 +4844,7 @@ esac
     .await
     .expect("settled row indexed");
     clock.advance(35_000);
-    let settled = dispatcher
-        .call(keeper_companion_api::NEIGHBOURS, neighbours_input())
-        .await
-        .expect("neighbours after settle");
+    let settled = call_neighbours("neighbours after settle").await;
     assert_nonempty_neighbours(&settled);
 
     // 5d. Disconnect (real CLI revoke) -> refused -> reconnect (real CLI issue) -> resolves.
@@ -4857,10 +4873,7 @@ esac
         .expect("reconnect");
     wait_until_live_indexed(&companion, UNSAVED_THREAD_CANARY).await;
     clock.advance(35_000);
-    let reconnected = dispatcher
-        .call(keeper_companion_api::NEIGHBOURS, neighbours_input())
-        .await
-        .expect("neighbours after reconnect");
+    let reconnected = call_neighbours("neighbours after reconnect").await;
     assert_nonempty_neighbours(&reconnected);
 
     // 5e. Switch off -> refused -> reopen -> resolves.
@@ -4882,10 +4895,7 @@ esac
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
     wait_until_live_indexed(&companion, UNSAVED_THREAD_CANARY).await;
     clock.advance(35_000);
-    let reopened = dispatcher
-        .call(keeper_companion_api::NEIGHBOURS, neighbours_input())
-        .await
-        .expect("neighbours after switch reopen");
+    let reopened = call_neighbours("neighbours after switch reopen").await;
     assert_nonempty_neighbours(&reopened);
 
     // 6. Shut down `follow_companion` COMPLETELY BEFORE running negative CV/AD-2 assertions!
@@ -6815,16 +6825,16 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
     // Transition 3: corrupting ONLY the on-disk `.keeper-sync` marker with a
     // foreign generation must also advance `drives_revision` and reject the link.
     let marker_dir = drive_dir.join(".keeper-sync");
-    let mut marker_found = false;
-    for entry in std::fs::read_dir(&marker_dir).expect("read marker dir") {
-        let path = entry.expect("entry").path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
-            std::fs::write(&path, r#"{"generation":"foreign-wrong-generation"}"#)
-                .expect("write foreign marker");
-            marker_found = true;
-        }
-    }
-    assert!(marker_found, "expected marker json file");
+    let marker_path = std::fs::read_dir(&marker_dir)
+        .expect("read marker dir")
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .expect("expected marker json file");
+    let saved_marker_path = dir.path().join("saved-marker-original.json");
+    let original_marker_bytes = std::fs::read(&marker_path).expect("read original marker");
+    std::fs::rename(&marker_path, &saved_marker_path).expect("preserve original marker inode");
+    std::fs::write(&marker_path, r#"{"generation":"foreign-wrong-generation"}"#)
+        .expect("write foreign marker");
 
     tokio::time::timeout(Duration::from_secs(5), async {
         while host.companion().notices().drives_revision() <= rev_after_restore {
@@ -6848,22 +6858,577 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         "foreign marker must reject Changed link"
     );
 
+    // Restore original marker inode so subsequent negative transitions start from
+    // a verified mount.
+    let rev_before_malformed_restore = host.companion().notices().drives_revision();
+    std::fs::remove_file(&marker_path).expect("remove foreign marker");
+    std::fs::rename(&saved_marker_path, &marker_path).expect("restore original marker inode");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_before_malformed_restore {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("restoring original marker inode must advance drives_revision");
+
+    // Transition 4: malformed non-JSON marker bytes must advance drives_revision
+    // and reject the Changed link.
+    let rev_before_malformed = host.companion().notices().drives_revision();
+    std::fs::rename(&marker_path, &saved_marker_path).expect("preserve marker before malformed");
+    std::fs::write(&marker_path, b"{not valid json").expect("write malformed marker");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_before_malformed {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("malformed marker bytes must advance drives_revision");
+    let malformed_stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("malformed stamp");
+    let malformed_reply = host
+        .drives
+        .resolve_neighbours(&query, &malformed_stamp, &not_cancelled);
+    assert!(!malformed_reply.stale && malformed_reply.partial);
+    assert_eq!(malformed_reply.files, [None]);
+
+    // Restore original marker inode again, then test Transition 5: replacing the
+    // marker with a brand-new file holding the EXACT same generation JSON (a
+    // distinct file identity while the original inode remains held aside).
+    let rev_before_identity_restore = host.companion().notices().drives_revision();
+    std::fs::remove_file(&marker_path).expect("remove malformed marker");
+    std::fs::rename(&saved_marker_path, &marker_path).expect("restore original marker inode");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_before_identity_restore {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("restoring original marker before identity swap must advance drives_revision");
+
+    let rev_before_identity_swap = host.companion().notices().drives_revision();
+    std::fs::rename(&marker_path, &saved_marker_path)
+        .expect("hold original marker inode aside so OS cannot reuse it");
+    std::fs::write(&marker_path, &original_marker_bytes)
+        .expect("write fresh file with identical generation JSON");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while host.companion().notices().drives_revision() <= rev_before_identity_swap {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("same-generation replacement file identity must advance drives_revision");
+    let replaced_stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("replaced identity stamp");
+    let replaced_reply = host
+        .drives
+        .resolve_neighbours(&query, &replaced_stamp, &not_cancelled);
+    assert!(!replaced_reply.stale && replaced_reply.partial);
+    assert_eq!(
+        replaced_reply.files,
+        [None],
+        "same-generation marker with different file identity must reject Changed link"
+    );
+
     quit.send_replace(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), follow_task).await;
+    tokio::time::timeout(Duration::from_secs(5), watch_task)
+        .await
+        .expect("watch_task timed out")
+        .expect("watch_task join");
+    tokio::time::timeout(Duration::from_secs(5), follow_task)
+        .await
+        .expect("follow_task timed out")
+        .expect("follow_task join");
+}
+
+/// Story 3.3 · B2/M2 Transient ABA Mount & Pre-Baseline Regression Proof:
+/// Proves that a foreground lookup observing a different mount state between
+/// two watcher passes — or before the watcher's very first baseline — cannot
+/// leave a stale Changed link or stale partial result displayed when the mount
+/// reverts before the next watcher pass, while steady passes stay flat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_invalidates_transient_foreground_mount_aba_and_pre_baseline() {
+    use keeper_files::local::LocalStore;
+    use keeper_ports::companion::{
+        NeighbourCheckpointFile, NeighbourFacts, ProjectRecord, ThreadRecord, WorktreeBase,
+    };
+    use keeper_runtime::Runtime;
+    use keeper_runtime_api::ErrorCode;
+    use keeper_testkit::companion::{FakeCompanionServer, Script, ENVIRONMENT as FAKE_ENV};
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+
+    let drive_dir = dir.path().join("drive-files");
+    std::fs::create_dir_all(&drive_dir).expect("drive_dir");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open files");
+        files.set_folder("files", &drive_dir).expect("bind files");
+    }
+    let _held_store = LocalStore::open(&layout.local_db, &server, "work").expect("keep store open");
+
+    let marker_dir = drive_dir.join(".keeper-sync");
+    let marker_path = std::fs::read_dir(&marker_dir)
+        .expect("read marker dir")
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .expect("expected marker json file");
+    let marker_aside = dir.path().join("marker-aside.json");
+
+    let canonical_repo = drive_dir
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let thread_aba_present = "t_aba_present";
+    let thread_aba_partial = "t_aba_partial";
+    let thread_pre_baseline = "t_pre_baseline";
+    let make_script = || {
+        let mut threads = Vec::new();
+        let mut neighbour_facts = std::collections::BTreeMap::new();
+        for (idx, tid) in [thread_aba_present, thread_aba_partial, thread_pre_baseline]
+            .into_iter()
+            .enumerate()
+        {
+            threads.push(ThreadRecord {
+                id: tid.to_owned(),
+                project_id: "p1".to_owned(),
+                title: format!("ABA check {idx}"),
+                created_at_ms: 1_766_400_000_000,
+                updated_at_ms: 1_766_400_100_000 + u64::try_from(idx).unwrap_or(0),
+                ..ThreadRecord::default()
+            });
+            neighbour_facts.insert(
+                tid.to_owned(),
+                NeighbourFacts {
+                    worktree: WorktreeBase::Absent,
+                    checkpoint_files: vec![NeighbourCheckpointFile {
+                        scope_cwd: canonical_repo.clone(),
+                        path: "CaseFile.rs".to_owned(),
+                        at_ms: 1_766_400_100_000,
+                    }],
+                    pulls: Vec::new(),
+                    note_tokens: Vec::new(),
+                    partial: false,
+                },
+            );
+        }
+        Script {
+            projects: vec![ProjectRecord {
+                id: "p1".to_owned(),
+                title: "Work".to_owned(),
+                workspace_root: Some(canonical_repo.clone()),
+                pinned_at_ms: None,
+                archived: false,
+            }],
+            threads,
+            neighbour_facts,
+            ..Script::connected()
+        }
+    };
+
+    let query = NeighbourDriveQuery {
+        files: vec![NeighbourFileRequest {
+            base: canonical_repo.clone(),
+            relative_path: "CaseFile.rs".to_owned(),
+        }],
+        notes: Vec::new(),
+    };
+    let not_cancelled = AtomicBool::new(false);
+
+    // --- Sequence A & B: ABA in both directions between controlled watch passes ---
+    let fake = FakeCompanionServer::new(make_script());
+    let slot_a = slot();
+    let (store_a, _lock_a) = fill(slot_a, dir.path());
+    store_a.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let host = Arc::new(CompanionHost::new(Some(slot_a), Some(Arc::new(fake))));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host.module()],
+    )
+    .expect("runtime builds");
+
+    // Start with marker removed (unavailable baseline) and a deterministic
+    // pass gate so no background wake can slip a watch pass in between our
+    // controlled ABA steps.
+    std::fs::rename(&marker_path, &marker_aside).expect("remove marker before baseline");
+    let pass_gate = host.enable_watch_pass_gate();
+
+    let (quit, quit_rx) = tokio::sync::watch::channel(false);
+    let follow_task = tokio::spawn({
+        let companion = Arc::clone(host.companion());
+        let mut stop = quit_rx.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move {
+            host.watch_drives_with_poll(quit_rx, Duration::from_secs(300))
+                .await;
+        }
+    });
+
+    // Wait for baseline pass 1 (unavailable) and live index.
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("unavailable baseline pass")
+        .expect("watch_synced alive");
+    wait_until_live_indexed(host.companion(), thread_aba_present).await;
+    let rev_before_aba_a = host.companion().notices().drives_revision();
+
+    // Sequence A: put original marker back verbatim, run foreground lookup that
+    // legitimately resolves & caches `n_case`, then remove marker again BEFORE
+    // releasing pass 2.
+    std::fs::rename(&marker_aside, &marker_path).expect("temporarily restore marker");
+    let input_a = json!({"environmentId": FAKE_ENV, "threadId": thread_aba_present});
+    let res_a = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input_a.clone())
+        .await
+        .expect("foreground lookup during temporary restore");
+    assert!(
+        res_a["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["nodeId"] == "n_case"),
+        "foreground lookup must see n_case while marker is restored: {res_a}"
+    );
+    std::fs::rename(&marker_path, &marker_aside)
+        .expect("remove marker again before next watcher pass");
+
+    // Release pass 2 without calling any further lookup.
+    let synced_before_a = *synced.borrow();
+    pass_gate.notify_one();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n > synced_before_a),
+    )
+    .await
+    .expect("pass 2 after ABA removal")
+    .expect("watch_synced alive");
+    let rev_after_aba_a = host.companion().notices().drives_revision();
+    assert!(
+        rev_after_aba_a > rev_before_aba_a,
+        "watcher must advance drives_revision after transient ABA restore+loss before any lookup"
+    );
+
+    // Immediate lookup during cooldown must NOT return stale cached `n_case`.
+    let busy_a = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input_a)
+        .await
+        .expect_err("ABA invalidation must evict cached n_case");
+    assert_eq!(busy_a.code, ErrorCode::Refused);
+    assert_eq!(busy_a.reason, "neighbours_busy");
+
+    let unmounted_stamp = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp after ABA A");
+    let unmounted_reply = host
+        .drives
+        .resolve_neighbours(&query, &unmounted_stamp, &not_cancelled);
+    assert!(!unmounted_reply.stale && unmounted_reply.partial);
+    assert_eq!(unmounted_reply.files, [None]);
+
+    // Subsequent stable passes while still unavailable must stay flat.
+    for _ in 0..2 {
+        let before = *synced.borrow();
+        pass_gate.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n > before))
+            .await
+            .expect("stable pass after ABA A")
+            .expect("watch_synced alive");
+        assert_eq!(
+            host.companion().notices().drives_revision(),
+            rev_after_aba_a,
+            "stable passes after ABA A must keep drives_revision flat"
+        );
+    }
+
+    quit.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), watch_task)
+        .await
+        .expect("watch_task timed out")
+        .expect("watch_task join");
+    tokio::time::timeout(Duration::from_secs(5), follow_task)
+        .await
+        .expect("follow_task timed out")
+        .expect("follow_task join");
+    drop(_lock_a);
+
+    // --- Sequence B (Reverse ABA): settle watcher baseline with marker PRESENT,
+    // remove marker for a foreground lookup that caches a partial result, then
+    // restore marker verbatim BEFORE releasing the next watcher pass.
+    std::fs::rename(&marker_aside, &marker_path).expect("restore marker for reverse ABA baseline");
+    let fake_b = FakeCompanionServer::new(make_script());
+    let slot_b = slot();
+    let (store_b, _lock_b) = fill(slot_b, dir.path());
+    store_b.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let host_b = Arc::new(CompanionHost::new(Some(slot_b), Some(Arc::new(fake_b))));
+    let shell_b: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host_b.bound(&shell_b);
+    let (_, dispatcher_b) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host_b.module()],
+    )
+    .expect("runtime builds");
+
+    let pass_gate_b = host_b.enable_watch_pass_gate();
+    let (quit_b, quit_b_rx) = tokio::sync::watch::channel(false);
+    let follow_b = tokio::spawn({
+        let companion = Arc::clone(host_b.companion());
+        let mut stop = quit_b_rx.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    let mut synced_b = host_b.watch_synced();
+    let watch_b = tokio::spawn({
+        let host = Arc::clone(&host_b);
+        async move {
+            host.watch_drives_with_poll(quit_b_rx, Duration::from_secs(300))
+                .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), synced_b.wait_for(|&n| n >= 1))
+        .await
+        .expect("present baseline pass")
+        .expect("watch_synced_b alive");
+    wait_until_live_indexed(host_b.companion(), thread_aba_partial).await;
+    let rev_present_baseline = host_b.companion().notices().drives_revision();
+
+    std::fs::rename(&marker_path, &marker_aside).expect("temporarily remove marker");
+    let input_b = json!({"environmentId": FAKE_ENV, "threadId": thread_aba_partial});
+    let res_b = dispatcher_b
+        .call(keeper_companion_api::NEIGHBOURS, input_b.clone())
+        .await
+        .expect("foreground lookup during temporary removal");
+    assert_eq!(res_b["partial"], json!(true));
+    assert!(
+        !res_b["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["nodeId"] == "n_case"),
+        "temporary removal must cache partial result without n_case: {res_b}"
+    );
+    std::fs::rename(&marker_aside, &marker_path)
+        .expect("restore original marker before next watcher pass");
+
+    let synced_before_b = *synced_b.borrow();
+    pass_gate_b.notify_one();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced_b.wait_for(|&n| n > synced_before_b),
+    )
+    .await
+    .expect("pass after reverse ABA restore")
+    .expect("watch_synced_b alive");
+    let rev_after_aba_b = host_b.companion().notices().drives_revision();
+    assert!(
+        rev_after_aba_b > rev_present_baseline,
+        "watcher must advance drives_revision after reverse ABA loss+restore so partial result recovers"
+    );
+
+    let busy_b = dispatcher_b
+        .call(keeper_companion_api::NEIGHBOURS, input_b)
+        .await
+        .expect_err("reverse ABA invalidation must evict cached partial result");
+    assert_eq!(busy_b.code, ErrorCode::Refused);
+    assert_eq!(busy_b.reason, "neighbours_busy");
+
+    let restored_stamp = host_b
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp after reverse ABA");
+    let restored_reply = host_b
+        .drives
+        .resolve_neighbours(&query, &restored_stamp, &not_cancelled);
+    assert!(!restored_reply.stale && !restored_reply.partial);
+    assert_eq!(
+        restored_reply.files[0].as_ref().map(|n| n.node_id.as_str()),
+        Some("n_case")
+    );
+
+    for _ in 0..2 {
+        let before = *synced_b.borrow();
+        pass_gate_b.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), synced_b.wait_for(|&n| n > before))
+            .await
+            .expect("stable pass after reverse ABA")
+            .expect("watch_synced_b alive");
+        assert_eq!(
+            host_b.companion().notices().drives_revision(),
+            rev_after_aba_b,
+            "stable passes after reverse ABA must keep drives_revision flat"
+        );
+    }
+
+    quit_b.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), watch_b)
+        .await
+        .expect("watch_b timed out")
+        .expect("watch_b join");
+    tokio::time::timeout(Duration::from_secs(5), follow_b)
+        .await
+        .expect("follow_b timed out")
+        .expect("follow_b join");
+    drop(_lock_b);
+
+    // --- Sequence C: Foreground lookup BEFORE watcher's first baseline completes ---
+    let fake_c = FakeCompanionServer::new(make_script());
+    let slot_c = slot();
+    let (store_c, _lock_c) = fill(slot_c, dir.path());
+    store_c.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let host_c = Arc::new(CompanionHost::new(Some(slot_c), Some(Arc::new(fake_c))));
+    let shell_c: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host_c.bound(&shell_c);
+
+    let (_, dispatcher_c) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host_c.module()],
+    )
+    .expect("runtime builds");
+
+    let (quit_c, quit_c_rx) = tokio::sync::watch::channel(false);
+    let follow_c = tokio::spawn({
+        let companion = Arc::clone(host_c.companion());
+        let mut stop = quit_c_rx.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    wait_until_live_indexed(host_c.companion(), thread_pre_baseline).await;
+
+    // Marker is PRESENT; run foreground lookup BEFORE starting `watch_drives`.
+    let input_c = json!({"environmentId": FAKE_ENV, "threadId": thread_pre_baseline});
+    let res_c = dispatcher_c
+        .call(keeper_companion_api::NEIGHBOURS, input_c.clone())
+        .await
+        .expect("pre-baseline foreground lookup");
+    assert!(
+        res_c["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["nodeId"] == "n_case"),
+        "pre-baseline foreground lookup must resolve n_case: {res_c}"
+    );
+    let rev_before_first_watch = host_c.companion().notices().drives_revision();
+
+    // Remove marker BEFORE watcher's very first baseline runs.
+    std::fs::rename(&marker_path, &marker_aside).expect("remove marker before first watch pass");
+
+    let pass_gate_c = host_c.enable_watch_pass_gate();
+    let mut synced_c = host_c.watch_synced();
+    let watch_c = tokio::spawn({
+        let host = Arc::clone(&host_c);
+        async move {
+            host.watch_drives_with_poll(quit_c_rx, Duration::from_secs(300))
+                .await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), synced_c.wait_for(|&n| n >= 1))
+        .await
+        .expect("first watcher pass after pre-baseline foreground lookup")
+        .expect("watch_synced_c alive");
+
+    let rev_after_first_watch = host_c.companion().notices().drives_revision();
+    assert!(
+        rev_after_first_watch > rev_before_first_watch,
+        "watcher's first baseline must invalidate a pre-baseline foreground lookup whose mount disappeared"
+    );
+    let busy_c = dispatcher_c
+        .call(keeper_companion_api::NEIGHBOURS, input_c)
+        .await
+        .expect_err("first baseline must evict stale pre-baseline cached n_case");
+    assert_eq!(busy_c.code, ErrorCode::Refused);
+    assert_eq!(busy_c.reason, "neighbours_busy");
+
+    // Second stable pass stays flat.
+    let before_c2 = *synced_c.borrow();
+    pass_gate_c.notify_one();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced_c.wait_for(|&n| n > before_c2),
+    )
+    .await
+    .expect("second pass stays flat")
+    .expect("watch_synced_c alive");
+    assert_eq!(
+        host_c.companion().notices().drives_revision(),
+        rev_after_first_watch
+    );
+
+    quit_c.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(5), watch_c)
+        .await
+        .expect("watch_c timed out")
+        .expect("watch_c join");
+    tokio::time::timeout(Duration::from_secs(5), follow_c)
+        .await
+        .expect("follow_c timed out")
+        .expect("follow_c join");
 }
 
 /// Story 3.3 · Switch-Off Mid-Scan Cancellation Regression Proof:
 /// Turning Companion off while a visibility scan is paused after its first table
-/// query MUST cooperatively cancel the in-progress scan so remaining tables are
-/// never queried, release the single-worker permit cleanly, and keep
-/// `drives_revision` unchanged.
+/// query MUST ignore unrelated settings writes, cooperatively cancel the
+/// in-progress scan on OFF, prevent any overlapping second worker if toggled
+/// back ON while the first worker is still paused, release the single-worker
+/// permit cleanly, and keep `drives_revision` unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
     struct ResetVisHook;
     impl Drop for ResetVisHook {
         fn drop(&mut self) {
             set_vis_query_hook(None);
+        }
+    }
+    struct ReleaseGateOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cvar.notify_all();
         }
     }
     let _reset_hook = ResetVisHook;
@@ -6889,6 +7454,7 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
     *entered_tx.lock().unwrap() = Some(tx);
 
     let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let _release_on_drop = ReleaseGateOnDrop(Arc::clone(&gate));
     let queries_run = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     {
@@ -6902,15 +7468,24 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
                     let _ = tx.send(());
                 }
                 let (lock, cvar) = &*gate;
-                let mut released = lock.lock().unwrap();
+                let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
                 while !*released {
-                    released = cvar.wait(released).unwrap();
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cvar
+                        .wait_timeout(released, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    released = next;
                 }
             }
         })));
     }
 
     let rev_before = host.companion().notices().drives_revision();
+    let mut cancelled_rx = host.watch_cancelled();
     let (quit, quit_rx) = tokio::sync::watch::channel(false);
     let watch_task = tokio::spawn({
         let host = Arc::clone(&host);
@@ -6930,15 +7505,44 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
         "single-worker permit must be held while scan is in progress"
     );
 
-    // Disable Companion while the scan is paused, then wait briefly so
-    // `watch_drives` observes `scan_switch_changed` and sets `cancelled`.
-    store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // An unrelated settings write must NOT cancel the in-progress scan.
+    store.set("unrelated.test.setting", "1").unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        *cancelled_rx.borrow(),
+        0,
+        "unrelated settings write must not cancel in-progress scan"
+    );
 
-    // Release the paused first query and wait for the single-worker permit to return.
+    // Disable Companion while the scan is paused and await explicit
+    // cancellation acknowledgement.
+    store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), cancelled_rx.wait_for(|&n| n >= 1))
+        .await
+        .expect("watch_drives must explicitly acknowledge OFF cancellation")
+        .expect("watch_cancelled alive");
+
+    // Toggling Companion back ON while worker #1 is still paused must NOT
+    // spawn a second overlapping worker (permit stays 0, queries_run stays 1).
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(
+        host.watch_worker_permit.available_permits(),
+        0,
+        "single-worker permit must remain held by paused worker #1"
+    );
+    assert_eq!(
+        queries_run.load(Ordering::SeqCst),
+        1,
+        "toggling ON while worker #1 is paused must not spawn an overlapping second worker"
+    );
+
+    // Switch back OFF before releasing worker #1 so the watcher parks cleanly
+    // once worker #1 exits and releases the permit.
+    store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
     {
         let (lock, cvar) = &*gate;
-        *lock.lock().unwrap() = true;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
         cvar.notify_all();
     }
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -6949,8 +7553,6 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
     .await
     .expect("cancelled worker must release its single-worker permit");
 
-    // Allow any stray scheduling turn to settle.
-    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
         queries_run.load(Ordering::SeqCst),
         1,
@@ -6963,5 +7565,8 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
     );
 
     quit.send_replace(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
+    tokio::time::timeout(Duration::from_secs(5), watch_task)
+        .await
+        .expect("watch_task timed out")
+        .expect("watch_task join");
 }

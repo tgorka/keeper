@@ -64,6 +64,10 @@ pub(crate) struct CompanionHost {
     watch_worker_permit: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     watch_synced: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    watch_cancelled: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    watch_pass_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl CompanionHost {
@@ -89,6 +93,10 @@ impl CompanionHost {
             watch_worker_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             #[cfg(test)]
             watch_synced: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_cancelled: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            watch_pass_gate: std::sync::Mutex::new(None),
         }
     }
 
@@ -136,6 +144,29 @@ impl CompanionHost {
         self.watch_synced.subscribe()
     }
 
+    #[cfg(test)]
+    pub(crate) fn watch_cancelled(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.watch_cancelled.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enable_watch_pass_gate(&self) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self
+            .watch_pass_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&gate));
+        gate
+    }
+
+    #[cfg(test)]
+    fn test_watch_pass_gate(&self) -> Option<Arc<tokio::sync::Notify>> {
+        self.watch_pass_gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     /// Watch the bound `Hq` for held-domain additions/removals, local binding
     /// changes, physical mount/marker/volume availability, external local-store
     /// metadata changes, and replica-only file/graph visibility changes
@@ -155,7 +186,7 @@ impl CompanionHost {
         external_poll: Duration,
     ) {
         let mut bound_rx = self.bound_notify.subscribe();
-        let mut last_fp: Option<VisibilityFingerprint> = None;
+        let mut last_fp: Option<WatchedFingerprint> = None;
 
         loop {
             if *quit.borrow() {
@@ -173,15 +204,16 @@ impl CompanionHost {
             }
 
             bound_rx.mark_unchanged();
-            let Some((_, hq)) = self.drives.bound() else {
+            let (binding_gen, bound) = self.drives.shell_state();
+            let Some((_, hq)) = bound else {
                 if let Some(prev) = last_fp {
-                    if prev.structural != UNBOUND_VISIBILITY_FP.structural {
+                    if prev.structural != UNBOUND_WATCHED_FP.structural {
                         self.drives_changed();
-                    } else if prev.replica_visibility != UNBOUND_VISIBILITY_FP.replica_visibility {
+                    } else if prev.replica_visibility != UNBOUND_WATCHED_FP.replica_visibility {
                         self.visibility_changed();
                     }
                 }
-                last_fp = Some(UNBOUND_VISIBILITY_FP);
+                last_fp = Some(UNBOUND_WATCHED_FP);
                 #[cfg(test)]
                 self.watch_synced.send_modify(|n| *n = n.wrapping_add(1));
                 let has_shell = self.drives.has_shell();
@@ -263,6 +295,7 @@ impl CompanionHost {
                     let _permit = permit;
                     let mut cache = cache_for_fp.lock().unwrap_or_else(PoisonError::into_inner);
                     let fp = compute_visibility_fingerprint(
+                        binding_gen,
                         &drives_for_fp,
                         &hq_for_fp,
                         &mut cache,
@@ -308,6 +341,8 @@ impl CompanionHost {
                     }
                     ScanOutcome::CancelledOff => {
                         cancelled.store(true, Ordering::Release);
+                        #[cfg(test)]
+                        self.watch_cancelled.send_modify(|n| *n = n.wrapping_add(1));
                         last_fp = None;
                         break;
                     }
@@ -319,7 +354,12 @@ impl CompanionHost {
                         break;
                     }
                     ScanOutcome::Done(Some(fp)) => fp,
-                    ScanOutcome::Done(None) => continue,
+                    ScanOutcome::Done(None) => {
+                        if self.drives.binding_gen.load(Ordering::SeqCst) != binding_gen {
+                            break;
+                        }
+                        continue;
+                    }
                 };
 
                 if *quit.borrow() {
@@ -330,16 +370,48 @@ impl CompanionHost {
                     last_fp = None;
                     break;
                 }
+                let Some((mount_change_seq, mount_changed_since_prior)) = self
+                    .drives
+                    .record_watcher_mount(binding_gen, &hq, next_fp.mount_digest)
+                else {
+                    break;
+                };
+                let next_watched = WatchedFingerprint {
+                    structural: next_fp.structural,
+                    mount_change_seq,
+                    replica_visibility: next_fp.replica_visibility,
+                };
                 if let Some(prev) = last_fp {
-                    if prev.structural != next_fp.structural {
+                    if prev.structural != next_watched.structural
+                        || prev.mount_change_seq != next_watched.mount_change_seq
+                        || mount_changed_since_prior
+                    {
                         self.drives_changed();
-                    } else if prev.replica_visibility != next_fp.replica_visibility {
+                    } else if prev.replica_visibility != next_watched.replica_visibility {
                         self.visibility_changed();
                     }
+                } else if mount_changed_since_prior {
+                    self.drives_changed();
                 }
-                last_fp = Some(next_fp);
+                last_fp = Some(next_watched);
                 #[cfg(test)]
                 self.watch_synced.send_modify(|n| *n = n.wrapping_add(1));
+
+                #[cfg(test)]
+                if let Some(gate) = self.test_watch_pass_gate() {
+                    tokio::select! {
+                        biased;
+                        _ = quit.wait_for(|done| *done) => return,
+                        () = idle_switch_changed => {
+                            if !self.companion.switched_on() {
+                                last_fp = None;
+                                break;
+                            }
+                        }
+                        () = gate.notified() => {}
+                    }
+                    continue;
+                }
 
                 tokio::select! {
                     biased;
@@ -724,12 +796,28 @@ type BoundHq = (Arc<dyn Shell>, Arc<Hq>);
 #[cfg(test)]
 type AfterMarkerHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Shared in-memory tracker of completed verified mount digests across the
+/// foreground neighbour snapshot and the background drive watcher, scoped to
+/// one `(binding_gen, Hq)` pair. Prevents ABA blind spots where a foreground
+/// lookup observes a temporarily restored or missing mount between two watcher
+/// polls (or before the watcher's first baseline) and the mount reverts before
+/// the next poll.
+#[derive(Default)]
+struct MountObservationState {
+    binding_gen: u64,
+    hq: Weak<Hq>,
+    last_digest: Option<[u8; 32]>,
+    change_seq: u64,
+    pending_foreground_change: bool,
+}
+
 /// The drives of the `Hq` the core is bound to; none before the first
 /// binding.
 struct HqDrives {
     shell: RwLock<Option<Arc<dyn Shell>>>,
     binding_gen: AtomicU64,
     last_keyed_gen: AtomicU64,
+    mount_obs: std::sync::Mutex<MountObservationState>,
     #[cfg(test)]
     after_marker_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
 }
@@ -740,6 +828,7 @@ impl Default for HqDrives {
             shell: RwLock::new(None),
             binding_gen: AtomicU64::new(0),
             last_keyed_gen: AtomicU64::new(keeper_keyed::generation()),
+            mount_obs: std::sync::Mutex::new(MountObservationState::default()),
             #[cfg(test)]
             after_marker_hook: std::sync::Mutex::new(None),
         }
@@ -751,6 +840,95 @@ impl HqDrives {
         let mut guard = self.shell.write().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(shell);
         self.binding_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn record_foreground_mount(&self, expected_gen: u64, hq: &Arc<Hq>, digest: [u8; 32]) {
+        let (current_gen, current_bound) = self.shell_state();
+        if current_gen != expected_gen
+            || !current_bound
+                .as_ref()
+                .is_some_and(|(_, cur_hq)| Arc::ptr_eq(cur_hq, hq))
+        {
+            return;
+        }
+        let mut state = self
+            .mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.binding_gen.load(Ordering::SeqCst) != expected_gen {
+            return;
+        }
+        let same_scope = state.binding_gen == expected_gen
+            && state
+                .hq
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, hq));
+        if same_scope {
+            match state.last_digest {
+                None => {
+                    state.last_digest = Some(digest);
+                }
+                Some(prev) if prev == digest => {}
+                Some(_) => {
+                    state.last_digest = Some(digest);
+                    state.change_seq = state.change_seq.wrapping_add(1);
+                    state.pending_foreground_change = true;
+                }
+            }
+        } else {
+            state.binding_gen = expected_gen;
+            state.hq = Arc::downgrade(hq);
+            state.last_digest = Some(digest);
+            state.change_seq = state.change_seq.wrapping_add(1);
+            state.pending_foreground_change = false;
+        }
+    }
+
+    fn record_watcher_mount(
+        &self,
+        expected_gen: u64,
+        hq: &Arc<Hq>,
+        digest: [u8; 32],
+    ) -> Option<(u64, bool)> {
+        let (current_gen, current_bound) = self.shell_state();
+        if current_gen != expected_gen
+            || !current_bound
+                .as_ref()
+                .is_some_and(|(_, cur_hq)| Arc::ptr_eq(cur_hq, hq))
+        {
+            return None;
+        }
+        let mut state = self
+            .mount_obs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.binding_gen.load(Ordering::SeqCst) != expected_gen {
+            return None;
+        }
+        let same_scope = state.binding_gen == expected_gen
+            && state
+                .hq
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, hq));
+        if same_scope {
+            let diverged = state.last_digest.is_some_and(|prev| prev != digest);
+            if diverged {
+                state.last_digest = Some(digest);
+                state.change_seq = state.change_seq.wrapping_add(1);
+            } else if state.last_digest.is_none() {
+                state.last_digest = Some(digest);
+            }
+            let pending = std::mem::take(&mut state.pending_foreground_change);
+            let changed_since_prior = diverged || pending;
+            Some((state.change_seq, changed_since_prior))
+        } else {
+            state.binding_gen = expected_gen;
+            state.hq = Arc::downgrade(hq);
+            state.last_digest = Some(digest);
+            state.change_seq = state.change_seq.wrapping_add(1);
+            state.pending_foreground_change = false;
+            Some((state.change_seq, false))
+        }
     }
 
     fn sync_keyed_generation(&self) -> u64 {
@@ -833,6 +1011,9 @@ impl HqDrives {
             .clone()
             .unwrap_or_default();
         feed(&mut hasher, b"S", server.as_bytes());
+        let mut mount_hasher = Sha256::new();
+        mount_hasher.update(b"MOUNT");
+        feed_bytes(&mut mount_hasher, b"S", server.as_bytes());
         let mut sources = hq_before.sources();
         sources.sort_by(|a, b| {
             (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
@@ -868,6 +1049,13 @@ impl HqDrives {
                     if keeper_keyed::is_dir_shut(&state_dir) {
                         keeper_files::read_only::invalidate_bindings(&layout.local_db);
                         hasher.update(b"E");
+                        feed_mount_domain_state(
+                            &mut mount_hasher,
+                            &source,
+                            ObservedDomainMounts::Shut {
+                                files_server: &files_server,
+                            },
+                        );
                         DomainDrivesState::ReadError
                     } else {
                         match verified_drives_cancellable(
@@ -878,6 +1066,13 @@ impl HqDrives {
                         ) {
                             Ok(Some(DomainBindings::Left)) => {
                                 hasher.update(b"L");
+                                feed_mount_domain_state(
+                                    &mut mount_hasher,
+                                    &source,
+                                    ObservedDomainMounts::Left {
+                                        files_server: &files_server,
+                                    },
+                                );
                                 DomainDrivesState::Left
                             }
                             Ok(Some(DomainBindings::Active(mut ro))) => {
@@ -899,11 +1094,26 @@ impl HqDrives {
                                     );
                                     feed(&mut hasher, b"N", drive.generation.as_bytes());
                                 }
+                                feed_mount_domain_state(
+                                    &mut mount_hasher,
+                                    &source,
+                                    ObservedDomainMounts::Active {
+                                        files_server: &files_server,
+                                        drives: &ro,
+                                    },
+                                );
                                 DomainDrivesState::Ready(ro)
                             }
                             Ok(None) => return None,
                             Err(_) => {
                                 hasher.update(b"E");
+                                feed_mount_domain_state(
+                                    &mut mount_hasher,
+                                    &source,
+                                    ObservedDomainMounts::ReadError {
+                                        files_server: &files_server,
+                                    },
+                                );
                                 DomainDrivesState::ReadError
                             }
                         }
@@ -911,6 +1121,11 @@ impl HqDrives {
                 }
                 None => {
                     hasher.update(b"M");
+                    feed_mount_domain_state(
+                        &mut mount_hasher,
+                        &source,
+                        ObservedDomainMounts::MissingState,
+                    );
                     DomainDrivesState::MissingState
                 }
             };
@@ -987,6 +1202,9 @@ impl HqDrives {
                 return None;
             }
         }
+
+        let mount_digest: [u8; 32] = mount_hasher.finalize().into();
+        self.record_foreground_mount(gen_before, &hq_before, mount_digest);
 
         let stamp = format!("bound:{:x}", hasher.finalize());
         Some(SnapshotOutcome::Bound(NeighbourStateSnapshot {
@@ -1209,21 +1427,91 @@ impl Drives for HqDrives {
     }
 }
 
-/// Two-part visibility fingerprint separating structural drive/binding/domain
-/// changes (which also wake companion history via `Notice::DrivesChanged`)
-/// from pure replica visibility changes (which invalidate neighbours and bump
-/// `drives_revision` without waking history).
+/// Three-part visibility fingerprint returned by one background scan pass:
+/// `structural` covers bindings/domains/mounts/DB metadata (waking history),
+/// `mount_digest` is the exact replica-independent verified mount digest shared
+/// with foreground neighbour snapshots, and `replica_visibility` covers pure
+/// replica file/graph rows (invalidating neighbours without waking history).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VisibilityFingerprint {
     structural: [u8; 32],
+    mount_digest: [u8; 32],
     replica_visibility: [u8; 32],
 }
 
-/// Sentinel visibility fingerprint when no `Hq` is bound.
-const UNBOUND_VISIBILITY_FP: VisibilityFingerprint = VisibilityFingerprint {
+/// Last settled watcher baseline, combining the pass fingerprint with the
+/// shared monotonic mount-change counter so ABA mount transitions observed by
+/// a foreground lookup between polls still advance `drives_revision`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WatchedFingerprint {
+    structural: [u8; 32],
+    mount_change_seq: u64,
+    replica_visibility: [u8; 32],
+}
+
+/// Sentinel watcher fingerprint when no `Hq` is bound.
+const UNBOUND_WATCHED_FP: WatchedFingerprint = WatchedFingerprint {
     structural: [0_u8; 32],
+    mount_change_seq: 0,
     replica_visibility: [0_u8; 32],
 };
+
+enum ObservedDomainMounts<'a> {
+    MissingState,
+    Shut {
+        files_server: &'a str,
+    },
+    Left {
+        files_server: &'a str,
+    },
+    Active {
+        files_server: &'a str,
+        drives: &'a ReadOnlyDrives,
+    },
+    ReadError {
+        files_server: &'a str,
+    },
+}
+
+fn feed_mount_domain_state(hasher: &mut Sha256, source: &Source, mounts: ObservedDomainMounts<'_>) {
+    feed_bytes(hasher, b"D", source.database.as_bytes());
+    feed_bytes(hasher, b"A", source.actor.as_bytes());
+    feed_bytes(hasher, b"C", source.client.as_bytes());
+    match mounts {
+        ObservedDomainMounts::MissingState => {
+            hasher.update(b"M");
+        }
+        ObservedDomainMounts::Shut { files_server } => {
+            hasher.update(b"S");
+            feed_bytes(hasher, b"V", files_server.as_bytes());
+            hasher.update(b"MS");
+        }
+        ObservedDomainMounts::Left { files_server } => {
+            hasher.update(b"S");
+            feed_bytes(hasher, b"V", files_server.as_bytes());
+            hasher.update(b"ML");
+        }
+        ObservedDomainMounts::Active {
+            files_server,
+            drives,
+        } => {
+            hasher.update(b"S");
+            feed_bytes(hasher, b"V", files_server.as_bytes());
+            hasher.update(b"MA");
+            hasher.update([u8::from(drives.incomplete)]);
+            for drive in &drives.drives {
+                feed_bytes(hasher, b"N", drive.drive.as_bytes());
+                feed_bytes(hasher, b"P", drive.folder.as_os_str().as_encoded_bytes());
+                feed_bytes(hasher, b"G", drive.generation.as_bytes());
+            }
+        }
+        ObservedDomainMounts::ReadError { files_server } => {
+            hasher.update(b"S");
+            feed_bytes(hasher, b"V", files_server.as_bytes());
+            hasher.update(b"ME");
+        }
+    }
+}
 
 const VIS_BATCH_LIMIT: usize = 1000;
 const VIS_MAX_ROWS_PER_TABLE: usize = 100_000;
@@ -1661,12 +1949,14 @@ fn compute_source_visibility_hash(
 }
 
 fn compute_visibility_fingerprint(
+    binding_gen: u64,
     drives: &HqDrives,
     hq: &Hq,
     source_cache: &mut HashMap<SourceVisibilityKey, CachedSourceSig>,
     cancelled: &AtomicBool,
 ) -> Option<VisibilityFingerprint> {
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+    {
         return None;
     }
     let keyed_gen = drives.sync_keyed_generation();
@@ -1681,6 +1971,10 @@ fn compute_visibility_fingerprint(
     structural_hasher.update(bindings_rev.to_le_bytes());
     feed_bytes(&mut structural_hasher, b"S", server.as_bytes());
 
+    let mut mount_hasher = Sha256::new();
+    mount_hasher.update(b"MOUNT");
+    feed_bytes(&mut mount_hasher, b"S", server.as_bytes());
+
     let mut replica_hasher = Sha256::new();
     replica_hasher.update(b"VIS");
 
@@ -1690,7 +1984,9 @@ fn compute_visibility_fingerprint(
     });
     let mut seen_keys = HashSet::with_capacity(sources.len());
     for source in sources {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Acquire)
+            || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+        {
             return None;
         }
         let key = (
@@ -1723,6 +2019,13 @@ fn compute_visibility_fingerprint(
                 // `shut` is true, or repeated polls while locked would busy-loop.
                 if shut {
                     structural_hasher.update(b"MS");
+                    feed_mount_domain_state(
+                        &mut mount_hasher,
+                        &source,
+                        ObservedDomainMounts::Shut {
+                            files_server: &files_server,
+                        },
+                    );
                 } else {
                     match verified_drives_cancellable(
                         &layout,
@@ -1733,6 +2036,13 @@ fn compute_visibility_fingerprint(
                         Ok(None) => return None,
                         Ok(Some(DomainBindings::Left)) => {
                             structural_hasher.update(b"ML");
+                            feed_mount_domain_state(
+                                &mut mount_hasher,
+                                &source,
+                                ObservedDomainMounts::Left {
+                                    files_server: &files_server,
+                                },
+                            );
                         }
                         Ok(Some(DomainBindings::Active(mut ro))) => {
                             ro.drives.sort_by(|a, b| {
@@ -1757,15 +2067,35 @@ fn compute_visibility_fingerprint(
                                     drive.generation.as_bytes(),
                                 );
                             }
+                            feed_mount_domain_state(
+                                &mut mount_hasher,
+                                &source,
+                                ObservedDomainMounts::Active {
+                                    files_server: &files_server,
+                                    drives: &ro,
+                                },
+                            );
                         }
                         Err(_) => {
                             structural_hasher.update(b"ME");
+                            feed_mount_domain_state(
+                                &mut mount_hasher,
+                                &source,
+                                ObservedDomainMounts::ReadError {
+                                    files_server: &files_server,
+                                },
+                            );
                         }
                     }
                 }
             }
             None => {
                 structural_hasher.update(b"M");
+                feed_mount_domain_state(
+                    &mut mount_hasher,
+                    &source,
+                    ObservedDomainMounts::MissingState,
+                );
             }
         }
 
@@ -1826,12 +2156,14 @@ fn compute_visibility_fingerprint(
         replica_hasher.update(b"H");
         replica_hasher.update(digest);
     }
-    if cancelled.load(Ordering::Acquire) {
+    if cancelled.load(Ordering::Acquire) || drives.binding_gen.load(Ordering::SeqCst) != binding_gen
+    {
         return None;
     }
     source_cache.retain(|k, _| seen_keys.contains(k));
     Some(VisibilityFingerprint {
         structural: structural_hasher.finalize().into(),
+        mount_digest: mount_hasher.finalize().into(),
         replica_visibility: replica_hasher.finalize().into(),
     })
 }
