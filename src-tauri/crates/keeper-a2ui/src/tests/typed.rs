@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use keeper_a2ui_api::op::{
-    KeptListInput, KeptRemoveInput, StateCheckInput, StateExportInput, SurfaceInput,
+    KeptListInput, KeptRemoveInput, SavedPart, StateCheckInput, StateExportInput, SurfaceInput,
     SurfaceRestoreInput, SurfaceUpsertInput, TypedGetInput, TypedKeepInput,
 };
 use keeper_a2ui_api::saved::KeptWhy;
@@ -1156,6 +1156,17 @@ fn person_dismiss_carries_typed_to_kept_and_clears_live_typed() {
     assert_eq!(list.kept.len(), 1);
     assert_eq!(list.kept[0].why, KeptWhy::Dismissed);
     assert!(list.kept[0].has_typed);
+    let checked = store
+        .state_check(&StateCheckInput {
+            text: None,
+            kept_id: Some(list.kept[0].kept_id.clone()),
+        })
+        .expect("check dismissed kept");
+    assert!(checked.drawable);
+    assert_eq!(
+        checked.saved.expect("saved").typed,
+        Some(object(json!({"/draft/name": "Before dismiss"})))
+    );
 
     // Agent redraws the dismissed surface id -> live typed MUST be empty!
     let mut redraw = form_upsert("dismiss_me");
@@ -1222,4 +1233,540 @@ fn schema_v7_migrates_cleanly_to_v8() {
         got.typed,
         object(json!({"/draft/name": "After v8 upgrade"}))
     );
+}
+
+/// HIGH 7: Partial clearing (removing one of two fields) and editing/replacing
+/// persisted typed text must trigger the exact same physical erasure path
+/// (`VACUUM` + `wal_checkpoint(TRUNCATE)` + ABA-free `erasure_pending` retry)
+/// as a full clear, leaving zero raw occurrences of removed text in `a2ui.db`,
+/// `a2ui.db-wal`, and `a2ui.db-shm` while keeping the remaining field intact.
+#[test]
+fn partial_clear_and_edit_physically_erase_old_bytes_with_concurrent_reader_retry() {
+    const MARKER_ONE: &str = "PARTIAL-ERASE-MARKER-ONE-8172";
+    const MARKER_TWO: &str = "PARTIAL-ERASE-MARKER-TWO-9283";
+    const REPLACED_TWO: &str = "PARTIAL-ERASE-REPLACED-TWO-3344";
+
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let store = Store::open_local(dir.path(), clock.clone()).expect("open");
+    store
+        .surface_upsert(Caller::Person, form_upsert("partial_erase"))
+        .expect("upsert");
+
+    let initial = object(json!({
+        "/draft/name": MARKER_ONE,
+        "/draft/note": MARKER_TWO,
+    }));
+    let kept = store
+        .typed_keep(TypedKeepInput {
+            surface_id: "partial_erase".to_owned(),
+            typed: initial,
+            turn: None,
+        })
+        .expect("keep two fields");
+    assert!(!kept.erasure_pending);
+    assert!(raw_disk_contains(dir.path(), MARKER_ONE));
+    assert!(raw_disk_contains(dir.path(), MARKER_TWO));
+
+    // Hold a real concurrent SQLite reader while removing MARKER_ONE.
+    let reader = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("reader");
+    reader
+        .execute_batch("BEGIN DEFERRED; SELECT typed FROM typed;")
+        .expect("hold snapshot");
+
+    let partial = store
+        .typed_keep(TypedKeepInput {
+            surface_id: "partial_erase".to_owned(),
+            typed: object(json!({"/draft/note": MARKER_TWO})),
+            turn: Some(kept.turn),
+        })
+        .expect("partial clear");
+    assert!(
+        partial.erasure_pending,
+        "clearing one of two fields while a reader holds the prior snapshot must report erasure_pending"
+    );
+    assert!(store.has_erasure_pending());
+    assert_eq!(
+        store
+            .typed_get(TypedGetInput {
+                surface_id: "partial_erase".to_owned(),
+            })
+            .expect("typed_get")
+            .typed,
+        object(json!({"/draft/note": MARKER_TWO}))
+    );
+
+    // Release reader and trigger follow-up operation to complete physical erasure.
+    reader.execute_batch("COMMIT;").expect("release reader");
+    drop(reader);
+
+    let after_retry = store
+        .typed_get(TypedGetInput {
+            surface_id: "partial_erase".to_owned(),
+        })
+        .expect("retry on typed_get");
+    assert!(!store.has_erasure_pending());
+    assert_eq!(
+        after_retry.typed,
+        object(json!({"/draft/note": MARKER_TWO}))
+    );
+    assert!(
+        !raw_disk_contains(dir.path(), MARKER_ONE),
+        "removed field must have zero raw byte occurrences in db/wal/shm"
+    );
+    assert!(raw_disk_contains(dir.path(), MARKER_TWO));
+
+    // Replacing/editing an existing field also triggers physical erasure and retry.
+    let reader2 = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("reader2");
+    reader2
+        .execute_batch("BEGIN DEFERRED; SELECT typed FROM typed;")
+        .expect("hold snapshot 2");
+    let edited = store
+        .typed_keep(TypedKeepInput {
+            surface_id: "partial_erase".to_owned(),
+            typed: object(json!({"/draft/note": REPLACED_TWO})),
+            turn: Some(after_retry.turn),
+        })
+        .expect("replace field");
+    assert!(
+        edited.erasure_pending,
+        "replacing existing typed text while reader is open must schedule erasure"
+    );
+    reader2.execute_batch("COMMIT;").expect("release reader 2");
+    drop(reader2);
+    drop(store);
+
+    // Reopen retries and finishes erasure.
+    let reopened = Store::open_local(dir.path(), clock).expect("reopen");
+    assert!(!reopened.has_erasure_pending());
+    assert!(
+        !raw_disk_contains(dir.path(), MARKER_TWO),
+        "replaced field value must have zero raw byte occurrences after reopen"
+    );
+    assert_eq!(
+        reopened
+            .typed_get(TypedGetInput {
+                surface_id: "partial_erase".to_owned(),
+            })
+            .expect("typed_get after reopen")
+            .typed,
+        object(json!({"/draft/note": REPLACED_TWO}))
+    );
+
+    // Purely additive update (adding a new field while existing field stays identical)
+    // does not report erasure_pending even while a reader is held.
+    let reader3 = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("reader3");
+    reader3
+        .execute_batch("BEGIN DEFERRED; SELECT typed FROM typed;")
+        .expect("hold snapshot 3");
+    let added = reopened
+        .typed_keep(TypedKeepInput {
+            surface_id: "partial_erase".to_owned(),
+            typed: object(json!({
+                "/draft/note": REPLACED_TWO,
+                "/draft/name": "Added sibling"
+            })),
+            turn: None,
+        })
+        .expect("additive update");
+    assert!(!added.erasure_pending);
+    reader3.execute_batch("COMMIT;").expect("release reader 3");
+}
+
+/// MEDIUM 8: Expiring a kept panel with typed text after 30 days increments
+/// `kept_typed_dropped` per owner (both on `kept_list` and across reopen),
+/// leaving other owners unaffected.
+#[test]
+fn thirty_day_expiry_increments_typed_dropped_per_owner() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let alice = TypedOwner::paired("https://hq.example", "alice");
+    let bob = TypedOwner::paired("https://hq.example", "bob");
+    let owner = SwitchableOwner::new(alice.clone());
+    let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
+        .expect("open store");
+
+    store
+        .surface_upsert(Caller::Person, form_upsert("expiring_panel"))
+        .expect("upsert");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "expiring_panel".to_owned(),
+            typed: object(json!({"/draft/note": "alice unsent note"})),
+            turn: None,
+        })
+        .expect("keep");
+    store
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "expiring_panel".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss");
+
+    let initial = store
+        .kept_list(&KeptListInput::default())
+        .expect("initial list");
+    assert_eq!(initial.kept.len(), 1);
+    assert!(initial.kept[0].has_typed);
+    assert_eq!(initial.typed_dropped, 0);
+
+    // Advance day by day to day 30 so the clock is believed.
+    let step = LIMITS.kept_ttl_ms / 30;
+    for _ in 0..29 {
+        clock.advance(step);
+        let mid = store.kept_list(&KeptListInput::default()).expect("mid");
+        assert_eq!(mid.kept.len(), 1);
+        assert_eq!(mid.typed_dropped, 0);
+    }
+    clock.advance(step);
+    let expired_now = store
+        .kept_list(&KeptListInput::default())
+        .expect("expired list");
+    assert!(expired_now.kept.is_empty());
+    assert_eq!(
+        expired_now.typed_dropped, 1,
+        "day-30 expiry must immediately report typed_dropped for Alice"
+    );
+
+    // Reopen must keep count at 1 for Alice (persisted, not double-counted) and 0 for Bob.
+    drop(store);
+    let reopened =
+        Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider()).expect("reopen");
+    assert_eq!(
+        reopened
+            .kept_list(&KeptListInput::default())
+            .expect("alice after reopen")
+            .typed_dropped,
+        1
+    );
+    owner.set(bob.clone());
+    assert_eq!(
+        reopened
+            .kept_list(&KeptListInput::default())
+            .expect("bob after reopen")
+            .typed_dropped,
+        0
+    );
+
+    // Also test startup expiry on reopen (`kept_at_opening`): create a second typed panel for Alice,
+    // advance clock to day 29, close store, advance past day 30, and reopen.
+    owner.set(alice);
+    reopened
+        .surface_upsert(Caller::Person, form_upsert("expiring_on_reopen"))
+        .expect("upsert 2");
+    reopened
+        .typed_keep(TypedKeepInput {
+            surface_id: "expiring_on_reopen".to_owned(),
+            typed: object(json!({"/draft/note": "alice second note"})),
+            turn: None,
+        })
+        .expect("keep 2");
+    reopened
+        .surface_delete(
+            Caller::Person,
+            SurfaceInput {
+                surface_id: "expiring_on_reopen".to_owned(),
+                owner_token: None,
+            },
+        )
+        .expect("dismiss 2");
+    for _ in 0..29 {
+        clock.advance(step);
+        let _ = reopened.kept_list(&KeptListInput::default()).expect("tick");
+    }
+    drop(reopened);
+    clock.advance(step);
+
+    let reopened2 =
+        Store::open_local_with_owner(dir.path(), clock, owner.provider()).expect("reopen 2");
+    let alice_after = reopened2
+        .kept_list(&KeptListInput::default())
+        .expect("alice list 2");
+    assert!(alice_after.kept.is_empty());
+    assert_eq!(alice_after.typed_dropped, 2);
+    owner.set(bob);
+    assert_eq!(
+        reopened2
+            .kept_list(&KeptListInput::default())
+            .expect("bob list 2")
+            .typed_dropped,
+        0
+    );
+}
+
+/// MEDIUM 9: Damaged `kept_typed.typed` (invalid UTF-8, malformed JSON, or
+/// invalid typed map structure) is reported via `SavedPart::Typed` +
+/// `a2ui_saved_damaged` on `state_check`, refused without consuming the row on
+/// `surface_restore`, demoted below intact history during `trim()`, leaves
+/// other owners unaffected, and damaged live `typed` rows return an error on
+/// `typed_get` and `state_export(include_typed: true)`.
+#[test]
+fn damaged_kept_typed_and_live_typed_are_reported_never_silently_dropped() {
+    let dir = tempfile::tempdir().expect("dir");
+    let clock = ManualClock::at(T0);
+    let alice = TypedOwner::paired("https://hq.example", "alice");
+    let bob = TypedOwner::paired("https://hq.example", "bob");
+    let owner = SwitchableOwner::new(alice.clone());
+    let store = Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider())
+        .expect("open store");
+
+    for id in ["badjson", "badutf", "badshape", "intact", "shared"] {
+        store
+            .surface_upsert(Caller::Person, form_upsert(id))
+            .expect("upsert");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: id.to_owned(),
+                typed: object(json!({"/draft/note": "alice sample"})),
+                turn: None,
+            })
+            .expect("alice keep");
+        if id == "shared" {
+            owner.set(bob.clone());
+            store
+                .typed_keep(TypedKeepInput {
+                    surface_id: id.to_owned(),
+                    typed: object(json!({"/draft/note": "bob sample"})),
+                    turn: None,
+                })
+                .expect("bob keep");
+            owner.set(alice.clone());
+        }
+        store
+            .surface_delete(
+                Caller::Person,
+                SurfaceInput {
+                    surface_id: id.to_owned(),
+                    owner_token: None,
+                },
+            )
+            .expect("dismiss");
+    }
+
+    // Also create a live panel with corrupt live `typed` for Alice (and intact live `typed` for Bob).
+    store
+        .surface_upsert(Caller::Person, form_upsert("live_damaged"))
+        .expect("upsert live");
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "live_damaged".to_owned(),
+            typed: object(json!({"/draft/note": "alice live"})),
+            turn: None,
+        })
+        .expect("alice live keep");
+    owner.set(bob.clone());
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "live_damaged".to_owned(),
+            typed: object(json!({"/draft/note": "bob live"})),
+            turn: None,
+        })
+        .expect("bob live keep");
+    owner.set(alice.clone());
+    drop(store);
+
+    // Corrupt cells directly in SQLite.
+    let db = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+    db.execute_batch(
+        "UPDATE kept_typed SET typed = '{' \
+           WHERE kept_seq = (SELECT seq FROM kept WHERE surface_id = 'badjson'); \
+         UPDATE kept_typed SET typed = CAST(x'ff' AS TEXT) \
+           WHERE kept_seq = (SELECT seq FROM kept WHERE surface_id = 'badutf'); \
+         UPDATE kept_typed SET typed = '{\"/state/nope\":\"x\"}' \
+           WHERE kept_seq = (SELECT seq FROM kept WHERE surface_id = 'badshape'); \
+         UPDATE kept_typed SET bytes = 9223372036854775807 \
+           WHERE kept_seq = (SELECT seq FROM kept WHERE surface_id = 'intact'); \
+         UPDATE kept_typed SET typed = '{' \
+           WHERE kept_seq = (SELECT seq FROM kept WHERE surface_id = 'shared') \
+             AND owner_person = 'alice'; \
+         UPDATE typed SET typed = '{' \
+           WHERE surface_id = 'live_damaged' AND owner_person = 'alice';",
+    )
+    .expect("corrupt cells");
+    drop(db);
+
+    let store =
+        Store::open_local_with_owner(dir.path(), clock.clone(), owner.provider()).expect("reopen");
+    let list = store
+        .kept_list(&KeptListInput::default())
+        .expect("alice list");
+    assert_eq!(list.kept.len(), 5);
+
+    let mut shared_kept_id = String::new();
+    for row in &list.kept {
+        assert!(row.has_typed);
+        let checked = store
+            .state_check(&StateCheckInput {
+                text: None,
+                kept_id: Some(row.kept_id.clone()),
+            })
+            .expect("state_check");
+        if row.surface_id == "shared" {
+            shared_kept_id.clone_from(&row.kept_id);
+        }
+        if row.surface_id == "intact" {
+            assert!(checked.drawable);
+            assert!(checked.parts.is_none());
+            assert_eq!(
+                checked.saved.expect("saved").typed,
+                Some(object(json!({"/draft/note": "alice sample"})))
+            );
+        } else {
+            assert!(!checked.drawable, "{} must not be drawable", row.surface_id);
+            assert_eq!(checked.reason.as_deref(), Some(reason::SAVED_DAMAGED));
+            assert!(checked.saved.is_none());
+            let parts = checked.parts.expect("readable parts reported");
+            assert!(parts.lost.contains(&SavedPart::Typed));
+            assert!(parts.components.is_some());
+            assert!(parts.state.is_some());
+            // surface_restore refuses with a2ui_saved_damaged and preserves the kept row.
+            let restore_err = store
+                .surface_restore(&SurfaceRestoreInput {
+                    text: None,
+                    kept_id: Some(row.kept_id.clone()),
+                    here: None,
+                })
+                .expect_err("refuse damaged restore");
+            assert_eq!(restore_err.reason(), Some(reason::SAVED_DAMAGED));
+        }
+    }
+    assert_eq!(
+        store
+            .kept_list(&KeptListInput::default())
+            .expect("list after refused restores")
+            .kept
+            .len(),
+        5,
+        "damaged kept rows must stay preserved after refused restore"
+    );
+
+    // Bob is completely unaffected on the shared kept row and on the live panel.
+    owner.set(bob.clone());
+    let bob_check = store
+        .state_check(&StateCheckInput {
+            text: None,
+            kept_id: Some(shared_kept_id),
+        })
+        .expect("bob check");
+    assert!(bob_check.drawable);
+    assert!(bob_check.parts.is_none());
+    assert_eq!(
+        bob_check.saved.expect("bob saved").typed,
+        Some(object(json!({"/draft/note": "bob sample"})))
+    );
+    assert_eq!(
+        store
+            .typed_get(TypedGetInput {
+                surface_id: "live_damaged".to_owned(),
+            })
+            .expect("bob live typed_get")
+            .typed,
+        object(json!({"/draft/note": "bob live"}))
+    );
+
+    // Alice's damaged live `typed` row returns an error on `typed_get` and
+    // `state_export(include_typed: true)`, while `include_typed: false` still works.
+    owner.set(alice.clone());
+    let live_err = store
+        .typed_get(TypedGetInput {
+            surface_id: "live_damaged".to_owned(),
+        })
+        .expect_err("corrupt live json must error");
+    assert_eq!(live_err.reason(), Some(reason::SAVED_DAMAGED));
+    let export_err = store
+        .state_export(
+            Caller::Person,
+            StateExportInput {
+                surface_id: "live_damaged".to_owned(),
+                owner_token: None,
+                tags: None,
+                include_typed: Some(true),
+            },
+        )
+        .expect_err("corrupt live typed must fail include_typed export");
+    assert_eq!(export_err.reason(), Some(reason::SAVED_DAMAGED));
+    assert!(store
+        .state_export(
+            Caller::Person,
+            StateExportInput {
+                surface_id: "live_damaged".to_owned(),
+                owner_token: None,
+                tags: None,
+                include_typed: Some(false),
+            },
+        )
+        .is_ok());
+
+    // Also test invalid UTF-8 in live `typed`.
+    drop(store);
+    let db2 = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db2");
+    db2.execute(
+        "UPDATE typed SET typed = CAST(x'ff' AS TEXT) \
+         WHERE surface_id = 'live_damaged' AND owner_person = 'alice'",
+        [],
+    )
+    .expect("corrupt utf8 live");
+    drop(db2);
+    let store =
+        Store::open_local_with_owner(dir.path(), clock, owner.provider()).expect("reopen 2");
+    assert!(store
+        .typed_get(TypedGetInput {
+            surface_id: "live_damaged".to_owned(),
+        })
+        .is_err());
+    // Overwriting with valid typed text heals the live row.
+    store
+        .typed_keep(TypedKeepInput {
+            surface_id: "live_damaged".to_owned(),
+            typed: object(json!({"/draft/note": "healed"})),
+            turn: None,
+        })
+        .expect("heal live typed");
+    assert_eq!(
+        store
+            .typed_get(TypedGetInput {
+                surface_id: "live_damaged".to_owned(),
+            })
+            .expect("healed typed_get")
+            .typed,
+        object(json!({"/draft/note": "healed"}))
+    );
+
+    // trim() demotes corrupt kept_typed rows below all intact history:
+    // adding 19 valid untyped panels (plus `intact` = 20 = a2uiKeptMaxPanels) evicts all 4 corrupt
+    // rows while keeping `intact` and all 19 new valid panels!
+    for i in 0..(LIMITS.kept_max_panels - 1) {
+        let id = format!("valid_panel_{i}");
+        let tok = store
+            .surface_upsert(Caller::Agent, upsert(&id))
+            .expect("upsert valid")
+            .owner_token
+            .expect("tok");
+        store
+            .surface_delete(
+                Caller::Agent,
+                SurfaceInput {
+                    surface_id: id,
+                    owner_token: Some(tok),
+                },
+            )
+            .expect("delete valid");
+    }
+    let after_trim = store
+        .kept_list(&KeptListInput::default())
+        .expect("after trim");
+    assert_eq!(
+        after_trim.kept.len(),
+        usize::try_from(LIMITS.kept_max_panels).expect("n")
+    );
+    assert!(after_trim.kept.iter().any(|r| r.surface_id == "intact"));
+    for corrupt in ["badjson", "badutf", "badshape", "shared"] {
+        assert!(
+            !after_trim.kept.iter().any(|r| r.surface_id == corrupt),
+            "corrupt kept_typed row {corrupt} must be demoted and evicted before valid history"
+        );
+    }
 }

@@ -734,6 +734,11 @@
                 "const": "last_changes",
                 "description": "The last changes of `/state`; what was there before them is read.",
                 "type": "string"
+              },
+              {
+                "const": "typed",
+                "description": "Unsent typed text for the signed-in account.",
+                "type": "string"
               }
             ]
           },

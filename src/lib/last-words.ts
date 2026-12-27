@@ -29,10 +29,16 @@ const unsaved = () =>
     }));
 
 async function heard({ page, token, keep }: EndingVm) {
-  await Promise.allSettled([
-    writeAllNow().then(draftsWritten),
+  const [written] = await Promise.allSettled([
+    writeAllNow().then(async (confirmed) => {
+      await draftsWritten();
+      return confirmed;
+    }),
     keep ? windowEndKeep(page, token, unsaved()) : null,
   ]);
+  if (written.status !== "fulfilled" || !written.value) {
+    return;
+  }
   await windowEndSaid(page, token);
 }
 

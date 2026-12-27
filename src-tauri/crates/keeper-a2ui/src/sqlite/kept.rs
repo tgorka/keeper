@@ -504,7 +504,7 @@ pub(super) fn whole(
     let Some(Some((mut row, titled, seq))) = found else {
         return Ok(None);
     };
-    let typed = conn
+    let typed_col = conn
         .query_row(
             "SELECT typed FROM kept_typed \
              WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
@@ -512,12 +512,13 @@ pub(super) fn whole(
             |row| Ok(text_column(row, 0)),
         )
         .optional()
-        .map_err(storage)?
-        .and_then(|col| match col {
-            TextColumn::Text(text) => Some(text),
-            TextColumn::Null | TextColumn::Unreadable => None,
-        });
-    row.has_typed = typed.is_some();
+        .map_err(storage)?;
+    let (typed, typed_lost, has_typed) = match typed_col {
+        None => (None, false, false),
+        Some(TextColumn::Text(text)) => (Some(text), false, true),
+        Some(TextColumn::Null | TextColumn::Unreadable) => (None, true, true),
+    };
+    row.has_typed = has_typed;
     let content = conn
         .query_row(
             "SELECT definition, state, raw_has_snapshot, raw_delta_count, raw_digest, \
@@ -584,6 +585,7 @@ pub(super) fn whole(
     Ok(Some(KeptWhole {
         title_lost: titled && row.title.is_none(),
         state_lost,
+        typed_lost,
         row,
         definition,
         state,
@@ -594,6 +596,10 @@ pub(super) fn whole(
 }
 
 /// Read one surface's live unsent typed text JSON for `owner`.
+///
+/// # Errors
+/// [`PortError::Storage`] if the stored row for `owner` is unreadable (invalid
+/// UTF-8 or wrong SQLite storage class) rather than silently returning `None`.
 pub(super) fn typed_get(
     conn: &Connection,
     surface_id: &str,
@@ -609,8 +615,68 @@ pub(super) fn typed_get(
     .map_err(storage)?
     .map_or(Ok(None), |col| match col {
         TextColumn::Text(text) => Ok(Some(text)),
-        TextColumn::Null | TextColumn::Unreadable => Ok(None),
+        TextColumn::Null | TextColumn::Unreadable => Err(PortError::Storage(
+            "stored typed text cannot be read".to_owned(),
+        )),
     })
+}
+
+/// Upsert `owner`'s live typed row for `surface_id`. Returns `true` (and marks
+/// a person-initiated disk rewrite) when an existing row had bytes removed,
+/// shortened, replaced, or corrupted so old plaintext must be physically
+/// erased from SQLite pages and the WAL (Story 1.4, AD-18).
+pub(super) fn put_typed(
+    tx: &Transaction<'_>,
+    surface_id: &str,
+    owner: &TypedOwner,
+    typed: &str,
+    bytes: u64,
+    updated_at_ms: u64,
+) -> Result<bool, PortError> {
+    let previous = tx
+        .query_row(
+            "SELECT typed FROM typed \
+             WHERE surface_id = ?1 AND owner_server = ?2 AND owner_person = ?3",
+            params![surface_id, owner.server, owner.person],
+            |row| Ok(text_column(row, 0)),
+        )
+        .optional()
+        .map_err(storage)?;
+    let removed_or_replaced = match previous {
+        None => false,
+        Some(TextColumn::Null | TextColumn::Unreadable) => true,
+        Some(TextColumn::Text(old_raw)) => match (
+            crate::store::parse_kept_typed(&old_raw),
+            crate::store::parse_kept_typed(typed),
+        ) {
+            (Some(old_map), Some(new_map)) => {
+                crate::validate::typed_removed_or_replaced(&old_map, &new_map)
+            }
+            _ => old_raw != typed,
+        },
+    };
+    tx.prepare_cached(
+        "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, \
+         updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT (surface_id, owner_server, owner_person) DO UPDATE SET \
+         typed = excluded.typed, bytes = excluded.bytes, \
+         updated_at_ms = excluded.updated_at_ms",
+    )
+    .and_then(|mut stmt| {
+        stmt.execute(params![
+            surface_id,
+            owner.server,
+            owner.person,
+            typed,
+            to_sql(bytes),
+            to_sql(updated_at_ms),
+        ])
+    })
+    .map_err(storage)?;
+    if removed_or_replaced {
+        owe_a_wipe(tx, BY_THE_PERSON)?;
+    }
+    Ok(removed_or_replaced)
 }
 
 /// How many kept states holding unsent typed text for `owner` were dropped
@@ -1060,9 +1126,10 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
 
     let mut typed_bytes: BTreeMap<i64, u64> = BTreeMap::new();
     let mut has_typed_seqs: BTreeSet<i64> = BTreeSet::new();
+    let mut corrupt_typed_seqs: BTreeSet<i64> = BTreeSet::new();
     {
         let mut stmt = tx
-            .prepare("SELECT kept_seq, length(CAST(typed AS BLOB)) FROM kept_typed")
+            .prepare("SELECT kept_seq, length(CAST(typed AS BLOB)), typed FROM kept_typed")
             .map_err(storage)?;
         let mut rows = stmt.query([]).map_err(storage)?;
         while let Some(row) = rows.next().map_err(storage)? {
@@ -1076,6 +1143,13 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
                     .unwrap_or(0);
                 let total = typed_bytes.entry(kept_seq).or_insert(0);
                 *total = total.saturating_add(len);
+                let intact = matches!(
+                    text_column(row, 2),
+                    TextColumn::Text(ref text) if crate::store::parse_kept_typed(text).is_some()
+                );
+                if !intact {
+                    corrupt_typed_seqs.insert(kept_seq);
+                }
             }
         }
     }
@@ -1159,7 +1233,8 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
             } else {
                 false
             };
-            let content_intact = bytes_valid && definition_ok && state_ok;
+            let typed_ok = !corrupt_typed_seqs.contains(&seq);
+            let content_intact = bytes_valid && definition_ok && state_ok && typed_ok;
             // Corrupt or missing-content rows get the lowest priority (`-1`)
             // and only their actual remaining payload bytes (never claimed
             // `kept.bytes`), so they are evicted first and never displace valid
@@ -1252,31 +1327,13 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
     }
 
     if !dropped.is_empty() {
-        let mut find_owners = tx
-            .prepare("SELECT owner_server, owner_person FROM kept_typed WHERE kept_seq = ?1")
-            .map_err(storage)?;
-        let mut record_drop = tx
-            .prepare(
-                "INSERT INTO kept_typed_dropped (owner_server, owner_person, count) \
-                 VALUES (?1, ?2, 1) \
-                 ON CONFLICT (owner_server, owner_person) DO UPDATE SET count = count + 1",
-            )
-            .map_err(storage)?;
+        let dropped_seqs: Vec<i64> = dropped.into_iter().collect();
+        record_typed_drops(tx, &dropped_seqs)?;
         let mut stmt = tx
             .prepare("DELETE FROM kept WHERE seq = ?1")
             .map_err(storage)?;
         let mut removed = 0usize;
-        for seq in dropped {
-            let owners: Vec<(String, String)> = find_owners
-                .query_map([seq], |row| Ok((row.get(0)?, row.get(1)?)))
-                .map_err(storage)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(storage)?;
-            for (owner_server, owner_person) in owners {
-                record_drop
-                    .execute(params![owner_server, owner_person])
-                    .map_err(storage)?;
-            }
+        for seq in dropped_seqs {
             removed += stmt.execute([seq]).map_err(storage)?;
         }
         if removed > 0 {
@@ -1286,12 +1343,64 @@ fn trim(tx: &Transaction<'_>, panel_id: &str) -> Result<(), PortError> {
     Ok(())
 }
 
+/// Record per-owner `kept_typed_dropped` increments for every `kept.seq` in
+/// `seqs` that holds a `kept_typed` row. Shared by capacity trimming ([`trim`])
+/// and 30-day expiration ([`let_go_of_old`]) so no typed text vanishes
+/// silently.
+fn record_typed_drops(tx: &Transaction<'_>, seqs: &[i64]) -> Result<(), PortError> {
+    if seqs.is_empty() {
+        return Ok(());
+    }
+    let mut find_owners = tx
+        .prepare("SELECT owner_server, owner_person FROM kept_typed WHERE kept_seq = ?1")
+        .map_err(storage)?;
+    let mut record_drop = tx
+        .prepare(
+            "INSERT INTO kept_typed_dropped (owner_server, owner_person, count) \
+             VALUES (?1, ?2, 1) \
+             ON CONFLICT (owner_server, owner_person) DO UPDATE SET count = count + 1",
+        )
+        .map_err(storage)?;
+    for &seq in seqs {
+        let owners: Vec<(String, String)> = find_owners
+            .query_map([seq], |row| Ok((readable(row, 0), readable(row, 1))))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?
+            .into_iter()
+            .filter_map(|(server, person)| Some((server?, person?)))
+            .collect();
+        for (owner_server, owner_person) in owners {
+            record_drop
+                .execute(params![owner_server, owner_person])
+                .map_err(storage)?;
+        }
+    }
+    Ok(())
+}
+
 /// Remove what is `a2uiKeptTtlMs` old, by a clock that is believed. Every row is
-/// asked, one that cannot be read and one of a later keeper too.
+/// asked, one that cannot be read and one of a later keeper too. Any expired row
+/// holding unsent typed text increments `kept_typed_dropped` for its owner(s).
 fn let_go_of_old(tx: &Transaction<'_>, seen: Seen) -> Result<(), PortError> {
     let Some(cutoff) = seen.time.checked_sub(LIMITS.kept_ttl_ms) else {
         return Ok(());
     };
+    let expired_seqs: Vec<i64> = {
+        let mut stmt = tx
+            .prepare("SELECT seq FROM kept WHERE counted_from_ms <= ?1")
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map([to_sql(cutoff)], |r| r.get::<_, i64>(0))
+            .map_err(storage)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(storage)?;
+        rows
+    };
+    if expired_seqs.is_empty() {
+        return Ok(());
+    }
+    record_typed_drops(tx, &expired_seqs)?;
     remove_by(
         tx,
         BY_A_BOUND,

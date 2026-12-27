@@ -1464,4 +1464,357 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
     expect(loggedError.message).not.toContain("hello");
     mirror.dispose();
   });
+
+  it("persists a clear made while the first typed_keep write is still in flight (HIGH 3)", async () => {
+    vi.useFakeTimers();
+    try {
+      const fake = createMemoryA2uiTransport();
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let firstWriteGated = false;
+      const mirror = createA2uiMirror({
+        subscribe: fake.transport.subscribe,
+        call: async (op, input) => {
+          if (op === "a2ui.typed_keep" && !firstWriteGated) {
+            firstWriteGated = true;
+            await gate;
+          }
+          return fake.transport.call(op, input);
+        },
+      });
+      mirror.start();
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      await vi.advanceTimersByTimeAsync(0);
+
+      mirror.rememberDraft(ID, { note: "first" });
+      await vi.advanceTimersByTimeAsync(A2UI_TYPED_DEBOUNCE_MS);
+      // First write is now in flight; clear the field before it resolves.
+      mirror.rememberDraft(ID, { note: "" });
+      releaseGate();
+      await vi.advanceTimersByTimeAsync(0);
+
+      // Follow-up typed_keep with {} must have been dispatched and persisted.
+      const keeps = fake.calls.filter((c) => c.operation === "a2ui.typed_keep");
+      expect(keeps).toHaveLength(2);
+      expect(keeps[1]?.input).toEqual({ surface_id: ID, typed: {}, turn: 1 });
+      expect(fake.peekTyped(ID)).toBeNull();
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toBeNull();
+      mirror.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("preserves untouched sibling fields when local edits or clears occur before typed_get resolves (HIGH 4)", async () => {
+    // Case A: local edit on `note` before hydration preserves untouched sibling `other`.
+    {
+      const fake = createMemoryA2uiTransport();
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      const mirror = createA2uiMirror({
+        subscribe: fake.transport.subscribe,
+        call: async (op, input) => {
+          if (op === "a2ui.typed_get") {
+            await gate;
+          }
+          return fake.transport.call(op, input);
+        },
+      });
+      const hydrated = vi.fn();
+      mirror.onDraftHydrated(ID, hydrated);
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      await fake.transport.call("a2ui.typed_keep", {
+        surface_id: ID,
+        typed: { "/draft/note": "old", "/draft/other": "unchanged" },
+      });
+      mirror.start();
+
+      mirror.rememberDraft(ID, { note: "new" });
+      releaseGate();
+      await flush();
+
+      expect(mirror.draft(ID)).toEqual({ note: "new", other: "unchanged" });
+      expect(hydrated).toHaveBeenCalledWith({ note: "new", other: "unchanged" });
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({
+        "/draft/note": "new",
+        "/draft/other": "unchanged",
+      });
+      mirror.dispose();
+    }
+
+    // Case B: explicit local clear on `note` before hydration keeps `note` cleared while preserving `other`.
+    {
+      const fake = createMemoryA2uiTransport();
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      const mirror = createA2uiMirror({
+        subscribe: fake.transport.subscribe,
+        call: async (op, input) => {
+          if (op === "a2ui.typed_get") {
+            await gate;
+          }
+          return fake.transport.call(op, input);
+        },
+      });
+      const hydrated = vi.fn();
+      mirror.onDraftHydrated(ID, hydrated);
+      fake.agent.upsert(ID, { components: FORM_COMPONENTS });
+      await fake.transport.call("a2ui.typed_keep", {
+        surface_id: ID,
+        typed: { "/draft/note": "old", "/draft/other": "unchanged" },
+      });
+      mirror.start();
+
+      mirror.rememberDraft(ID, { note: "" });
+      releaseGate();
+      await flush();
+
+      expect(mirror.draft(ID)).toEqual({ note: "", other: "unchanged" });
+      expect(hydrated).toHaveBeenCalledWith({ note: "", other: "unchanged" });
+      expect(await mirror.flushTyped(ID)).toBe(true);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "unchanged" });
+      mirror.dispose();
+    }
+  });
+
+  it("ignores stale out-of-order typed_get responses and re-hydrates after revision-gap resync (HIGH 5)", async () => {
+    // 1. Overlapping typed_get #1 and #2 resolving in reverse order -> #2 wins.
+    {
+      let resolveFirst!: (value: unknown) => void;
+      const firstPromise = new Promise<unknown>((resolve) => {
+        resolveFirst = resolve;
+      });
+      let resolveSecond!: (value: unknown) => void;
+      const secondPromise = new Promise<unknown>((resolve) => {
+        resolveSecond = resolve;
+      });
+      let gets = 0;
+      const mirror = createA2uiMirror({
+        subscribe: () => () => undefined,
+        call: () =>
+          (++gets === 1 ? firstPromise : secondPromise) as ReturnType<A2uiTransport["call"]>,
+      });
+      mirror.receive(formBatch(ID, 1));
+      mirror.receive(formBatch(ID, 2));
+      expect(gets).toBe(2);
+
+      resolveSecond({ surface_id: ID, typed: { "/draft/note": "restored" }, turn: 1 });
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ note: "restored" });
+
+      resolveFirst({ surface_id: ID, typed: { "/draft/note": "old" }, turn: 1 });
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ note: "restored" });
+      mirror.dispose();
+    }
+
+    // 2. Revision-gap resync covering a definition triggers fresh typed_get and hydrates restored text.
+    {
+      let gets = 0;
+      const mirror = createA2uiMirror({
+        subscribe: () => () => undefined,
+        call: (async (op: keyof A2uiCalls) => {
+          if (op === "a2ui.state_get") {
+            return { surface_id: ID, revision: 3, value: {} };
+          }
+          if (op === "a2ui.typed_get") {
+            return {
+              surface_id: ID,
+              typed: { "/draft/note": ++gets === 1 ? "old" : "restored" },
+              turn: 1,
+            };
+          }
+          throw new Error(`unexpected ${op}`);
+        }) as A2uiTransport["call"],
+      });
+      mirror.receive(formBatch(ID, 1));
+      await flush();
+      expect(mirror.draft(ID)).toEqual({ note: "old" });
+
+      mirror.receive(formBatch(ID, 3));
+      await flush();
+      expect(mirror.store.getState().surfaces[ID]?.revision).toBe(3);
+      expect(gets).toBe(2);
+      expect(mirror.draft(ID)).toEqual({ note: "restored" });
+      mirror.dispose();
+    }
+  });
+
+  it("retires only acknowledged /draft paths bound in action.event.context, including parent bindings and RFC 6901 escapes (HIGH 6)", async () => {
+    // 1. Parent binding `/draft/form` retires `/draft/form/a` and `/draft/form/b`, leaving `/draft/other` intact.
+    {
+      const fake = createMemoryA2uiTransport();
+      const mirror = createA2uiMirror(fake.transport);
+      const components: Record<string, unknown>[] = [
+        { id: "root", component: "Column", children: ["a_in", "b_in", "other_in", "send"] },
+        { id: "a_in", component: "TextField", label: "A", value: { "@path": "/draft/form/a" } },
+        { id: "b_in", component: "TextField", label: "B", value: { "@path": "/draft/form/b" } },
+        {
+          id: "other_in",
+          component: "TextField",
+          label: "Other",
+          value: { "@path": "/draft/other" },
+        },
+        {
+          id: "send",
+          component: "Button",
+          label: "Send",
+          action: { event: { name: "send", context: { form: { "@path": "/draft/form" } } } },
+        },
+      ];
+      fake.agent.upsert(ID, { components });
+      mirror.start();
+      await flush();
+
+      mirror.rememberDraft(ID, { form: { a: "one", b: "two" }, other: "unsent" });
+      await mirror.flushTyped(ID);
+      expect(
+        mirror.emitAction(ID, {
+          sourceComponentId: "send",
+          event: "send",
+          context: { form: { a: "one", b: "two" } },
+        }),
+      ).toBe(true);
+      await flush();
+      await mirror.flushTyped(ID);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "unsent" });
+      mirror.dispose();
+    }
+
+    // 2. Action binding only `userMessage` or `/state/...` retires ZERO unrelated `/draft` fields.
+    {
+      const fake = createMemoryA2uiTransport();
+      const mirror = createA2uiMirror(fake.transport);
+      const components: Record<string, unknown>[] = [
+        {
+          id: "root",
+          component: "Column",
+          children: ["note_in", "other_in", "send", "state_only"],
+        },
+        { id: "note_in", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+        {
+          id: "other_in",
+          component: "TextField",
+          label: "Other",
+          value: { "@path": "/draft/other" },
+        },
+        {
+          id: "send",
+          component: "Button",
+          label: "Send",
+          action: {
+            event: {
+              name: "send",
+              context: { note: { "@path": "/draft/note" } },
+              userMessage: { "@path": "/draft/other" },
+            },
+          },
+        },
+        {
+          id: "state_only",
+          component: "Button",
+          label: "Defer",
+          action: {
+            event: {
+              name: "defer",
+              context: { item: { "@path": "/state/item" } },
+              userMessage: { "@path": "/draft/other" },
+            },
+          },
+        },
+      ];
+      fake.agent.upsert(ID, { components, state: { item: "x" } });
+      mirror.start();
+      await flush();
+
+      mirror.rememberDraft(ID, { note: "hello", other: "unsent" });
+      await mirror.flushTyped(ID);
+
+      // State-only + userMessage action clears ZERO fields.
+      expect(
+        mirror.emitAction(ID, {
+          sourceComponentId: "state_only",
+          event: "defer",
+          context: { item: "x" },
+        }),
+      ).toBe(true);
+      await flush();
+      await mirror.flushTyped(ID);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/note": "hello", "/draft/other": "unsent" });
+
+      // Action with note in context and other only in userMessage clears ONLY note.
+      expect(
+        mirror.emitAction(ID, {
+          sourceComponentId: "send",
+          event: "send",
+          context: { note: "hello" },
+        }),
+      ).toBe(true);
+      await flush();
+      await mirror.flushTyped(ID);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/other": "unsent" });
+      mirror.dispose();
+    }
+
+    // 3. RFC 6901 escaped pointer `/draft/a~1b` does not collide with `/draft/a/b`, and failed action or concurrent edit clears nothing.
+    {
+      const fake = createMemoryA2uiTransport({ holdActions: true });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      const components: Record<string, unknown>[] = [
+        { id: "root", component: "Column", children: ["f1", "f2", "send"] },
+        { id: "f1", component: "TextField", label: "Escaped", value: { "@path": "/draft/a~1b/c" } },
+        { id: "f2", component: "TextField", label: "Nested", value: { "@path": "/draft/a/b" } },
+        {
+          id: "send",
+          component: "Button",
+          label: "Send",
+          action: { event: { name: "send", context: { x: { "@path": "/draft/a~1b" } } } },
+        },
+      ];
+      fake.agent.upsert(ID, { components });
+      mirror.start();
+      await flush();
+
+      mirror.rememberDraft(ID, { "a/b": { c: "escaped-val" }, a: { b: "nested-val" } });
+      await mirror.flushTyped(ID);
+
+      // Failed action clears nothing.
+      expect(
+        mirror.emitAction(ID, {
+          sourceComponentId: "send",
+          event: "send",
+          context: { x: { c: "escaped-val" } },
+        }),
+      ).toBe(true);
+      fake.failActions("unavailable");
+      await flush();
+      await mirror.flushTyped(ID);
+      expect(fake.peekTyped(ID)).toEqual({
+        "/draft/a~1b/c": "escaped-val",
+        "/draft/a/b": "nested-val",
+      });
+
+      // Succeeding action retires `/draft/a~1b/c` and keeps `/draft/a/b`.
+      expect(
+        mirror.emitAction(ID, {
+          sourceComponentId: "send",
+          event: "send",
+          context: { x: { c: "escaped-val" } },
+        }),
+      ).toBe(true);
+      fake.releaseActions();
+      await flush();
+      await mirror.flushTyped(ID);
+      expect(fake.peekTyped(ID)).toEqual({ "/draft/a/b": "nested-val" });
+      mirror.dispose();
+    }
+  });
 });

@@ -430,6 +430,22 @@ pub(crate) fn parse_kept_json_state(text: &str) -> Option<Map<String, Value>> {
     Some(state)
 }
 
+/// Parse and validate a stored `typed` / `kept_typed` JSON column through the
+/// exact rules live reads, `state_check`, `surface_restore`, and
+/// `sqlite::kept::trim` enforce: non-empty, lossless RFC 8259 numeric literals,
+/// valid non-empty JSON object, and passing [`validate::typed_map`].
+pub(crate) fn parse_kept_typed(text: &str) -> Option<Map<String, Value>> {
+    if text.is_empty() || !raw_json_numbers_supported(text) {
+        return None;
+    }
+    let typed = serde_json::from_str::<Map<String, Value>>(text).ok()?;
+    if typed.is_empty() {
+        return None;
+    }
+    validate::typed_map(&typed).ok()?;
+    Some(typed)
+}
+
 /// Exact value equality, distinguishing integer vs float and `-0.0` vs `+0.0`.
 fn exact_value_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {

@@ -341,4 +341,100 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
     await flushing;
     expect(finished).toBe(true);
   });
+
+  it("flushes pending typing before surface_delete when dismissed inside the 2s debounce window (HIGH 1)", async () => {
+    vi.useFakeTimers();
+    try {
+      const base = createMemoryA2uiTransport();
+      resetA2uiAppForTest(base.transport);
+      startA2uiSurfaces();
+      base.agent.upsert("surface_x", { components: FORM });
+      await vi.advanceTimersByTimeAsync(0);
+
+      a2uiApp().rememberDraft("surface_x", { note: "typed 150ms before dismiss" });
+      await vi.advanceTimersByTimeAsync(150);
+
+      expect(await dismissA2uiSurface("surface_x")).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(base.calls.map((c) => c.operation)).toEqual([
+        "a2ui.typed_get",
+        "a2ui.typed_keep",
+        "a2ui.surface_delete",
+      ]);
+      expect(base.calls[1]?.input).toEqual({
+        surface_id: "surface_x",
+        typed: { "/draft/note": "typed 150ms before dismiss" },
+        turn: 1,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drains newer edits during dismiss flush before calling surface_delete, and defers dismiss when locked (HIGH 1)", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Newer edit typed while dismiss's typed_keep is in flight must also commit before surface_delete.
+      const base = createMemoryA2uiTransport();
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let gatedOnce = false;
+      resetA2uiAppForTest({
+        subscribe: base.transport.subscribe,
+        call: async (op, input) => {
+          if (op === "a2ui.typed_keep" && !gatedOnce) {
+            gatedOnce = true;
+            await gate;
+          }
+          return base.transport.call(op, input);
+        },
+      });
+      startA2uiSurfaces();
+      base.agent.upsert("surface_x", { components: FORM });
+      await vi.advanceTimersByTimeAsync(0);
+
+      a2uiApp().rememberDraft("surface_x", { note: "first edit" });
+      const dismissing = dismissA2uiSurface("surface_x");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
+
+      a2uiApp().rememberDraft("surface_x", { note: "final edit before dismiss" });
+      releaseGate();
+      expect(await dismissing).toBe(true);
+
+      const keepInputs = base.calls
+        .filter((c) => c.operation === "a2ui.typed_keep")
+        .map((c) => c.input);
+      expect(keepInputs).toHaveLength(2);
+      expect(keepInputs[1]).toEqual({
+        surface_id: "surface_x",
+        typed: { "/draft/note": "final edit before dismiss" },
+        turn: 1,
+      });
+      expect(base.calls[base.calls.length - 1]?.operation).toBe("a2ui.surface_delete");
+
+      // 2. When locked, dismiss MUST NOT call surface_delete or discard in-memory typing.
+      const lockedBase = createMemoryA2uiTransport();
+      resetPanelsStoreForTest();
+      panels().openPanel(FILE);
+      resetA2uiAppForTest(lockedBase.transport);
+      startA2uiSurfaces();
+      lockedBase.agent.upsert("surface_y", { components: FORM });
+      await vi.advanceTimersByTimeAsync(0);
+      lockedBase.setLocked(true);
+      a2uiApp().rememberDraft("surface_y", { note: "DO-NOT-DISCARD-LOCKED" });
+      logged.length = 0;
+
+      expect(await dismissA2uiSurface("surface_y")).toBe(false);
+      expect(lockedBase.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
+      expect(a2uiApp().draft("surface_y")).toEqual({ note: "DO-NOT-DISCARD-LOCKED" });
+      expect(shown()).toContainEqual(Y);
+      expect(JSON.stringify(logged)).not.toContain("DO-NOT-DISCARD-LOCKED");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

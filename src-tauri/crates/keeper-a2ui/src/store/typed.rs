@@ -16,7 +16,7 @@ use keeper_a2ui_api::op::{TypedGetInput, TypedGetOutput, TypedKeepInput, TypedKe
 use keeper_a2ui_api::{reason, Change, TypedOwner};
 use serde_json::{Map, Value};
 
-use super::saved::keys_in_order;
+use super::saved::{keys_in_order, parse_kept_typed};
 use super::{components_of, traced, Key, Store};
 use crate::error::A2uiError;
 use crate::validate;
@@ -24,8 +24,8 @@ use crate::validate;
 impl Store {
     /// Read and sanitize `owner`'s live unsent typed map for `surface_id`,
     /// stripping any secret-marked paths bound in `components`. Corrupt or
-    /// unreadable rows fail closed to an empty map without logging payload
-    /// text.
+    /// unreadable rows return an error rather than silently returning an empty
+    /// map, without logging payload text.
     pub(super) fn live_typed_for(
         &self,
         surface_id: &str,
@@ -35,22 +35,23 @@ impl Store {
         let Some(raw) = self.backend.typed_get(surface_id, owner)? else {
             return Ok(Map::new());
         };
-        let Ok(mut map) = serde_json::from_str::<Map<String, Value>>(&raw) else {
-            tracing::warn!("a2ui: unreadable typed row was ignored");
-            return Ok(Map::new());
+        let Some(mut map) = parse_kept_typed(&raw) else {
+            tracing::warn!("a2ui: stored live typed row is damaged and cannot be read");
+            return Err(A2uiError::refuse(
+                reason::SAVED_DAMAGED,
+                "stored typed text is damaged and cannot be read",
+            ));
         };
         let secrets = validate::secret_draft_paths(components);
         validate::strip_secret_typed(&mut map, &secrets);
-        if validate::typed_map(&map).is_err() {
-            tracing::warn!("a2ui: invalid typed row was ignored");
-            return Ok(Map::new());
-        }
         Ok(keys_in_order(map))
     }
 
     /// `a2ui.typed_keep`: durably persist the current authoritative owner's
     /// unsent typed text for a live surface, or delete and physically erase it
-    /// when empty (including when secret stripping empties the map).
+    /// when empty (including when secret stripping empties the map) or when
+    /// updating an existing row removes, shortens, or replaces previously
+    /// persisted bytes.
     ///
     /// Commits durably to SQLite BEFORE returning `Ok`. Refuses with
     /// `CONFLICT` (`a2ui_typed_owner_changed`) when `input.turn` does not match
@@ -88,6 +89,15 @@ impl Store {
                     (turn, revision, true)
                 } else {
                     let ordered = keys_in_order(typed);
+                    let removed_or_replaced =
+                        match self.backend.typed_get(&input.surface_id, &owner) {
+                            Ok(None) => false,
+                            Ok(Some(old_raw)) => parse_kept_typed(&old_raw).is_none_or(|old_map| {
+                                validate::typed_removed_or_replaced(&old_map, &ordered)
+                            }),
+                            // Overwriting an unreadable/corrupt row removes its old bytes.
+                            Err(_) => true,
+                        };
                     let json = serde_json::to_string(&ordered)
                         .map_err(|e| A2uiError::internal(e.to_string()))?;
                     let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
@@ -98,7 +108,7 @@ impl Store {
                         bytes,
                         updated_at_ms: now,
                     }])?;
-                    (turn, revision, false)
+                    (turn, revision, removed_or_replaced)
                 }
             };
             let erasure_pending = if erased {

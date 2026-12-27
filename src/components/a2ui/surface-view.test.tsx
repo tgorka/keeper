@@ -462,4 +462,117 @@ describe("a rendered A2UI surface over the mirror", () => {
     await mirror.flushTyped(TRIAGE_SURFACE_ID);
     expect(fake.peekTyped(TRIAGE_SURFACE_ID)).toEqual({ "/draft/note": "Updated note text" });
   });
+
+  it("HIGH 6 rendered action binding parent /draft/form clears child fields and keeps /draft/other", async () => {
+    const { fake, mirror } = harness();
+    const surfaceId = "parent_action_form";
+    const components = [
+      { id: "root", component: "Column", children: ["a_in", "b_in", "other_in", "send"] },
+      { id: "a_in", component: "TextField", label: "Field A", value: { "@path": "/draft/form/a" } },
+      { id: "b_in", component: "TextField", label: "Field B", value: { "@path": "/draft/form/b" } },
+      {
+        id: "other_in",
+        component: "TextField",
+        label: "Other",
+        value: { "@path": "/draft/other" },
+      },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "send", context: { form: { "@path": "/draft/form" } } } },
+      },
+    ];
+    fake.agent.upsert(surfaceId, { components });
+    mirror.start();
+
+    await act(async () => {
+      render(view(mirror, surfaceId));
+    });
+    await type("Field A", "alpha");
+    await type("Field B", "beta");
+    await type("Other", "unsent");
+    await mirror.flushTyped(surfaceId);
+    expect(fake.peekTyped(surfaceId)).toEqual({
+      "/draft/form/a": "alpha",
+      "/draft/form/b": "beta",
+      "/draft/other": "unsent",
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    await mirror.flushTyped(surfaceId);
+
+    const emitted = fake.calls.filter((c) => c.operation === "a2ui.action_emit");
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]?.input).toMatchObject({ context: { form: { a: "alpha", b: "beta" } } });
+    expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/other": "unsent" });
+    mirror.dispose();
+  });
+
+  it("HIGH 6 rendered action with userMessage-only or no /draft binding clears zero unrelated /draft fields", async () => {
+    const { fake, mirror } = harness();
+    const surfaceId = "message_action_form";
+    const components = [
+      { id: "root", component: "Column", children: ["note_in", "other_in", "send", "defer"] },
+      { id: "note_in", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+      {
+        id: "other_in",
+        component: "TextField",
+        label: "Other",
+        value: { "@path": "/draft/other" },
+      },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send",
+        action: {
+          event: {
+            name: "send",
+            context: { note: { "@path": "/draft/note" } },
+            userMessage: { "@path": "/draft/other" },
+          },
+        },
+      },
+      {
+        id: "defer",
+        component: "Button",
+        label: "Defer",
+        action: {
+          event: {
+            name: "defer",
+            context: { item: { "@path": "/state/item" } },
+          },
+        },
+      },
+    ];
+    fake.agent.upsert(surfaceId, { components, state: { item: "42" } });
+    mirror.start();
+
+    await act(async () => {
+      render(view(mirror, surfaceId));
+    });
+    await type("Note", "hello");
+    await type("Other", "unsent");
+    await mirror.flushTyped(surfaceId);
+
+    // Defer binds only /state/item -> clears ZERO typed fields.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Defer" }));
+    });
+    await mirror.flushTyped(surfaceId);
+    expect(fake.peekTyped(surfaceId)).toEqual({
+      "/draft/note": "hello",
+      "/draft/other": "unsent",
+    });
+
+    // Send binds /draft/note in context and /draft/other only in userMessage -> keeps /draft/other.
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    });
+    await mirror.flushTyped(surfaceId);
+    expect(fake.peekTyped(surfaceId)).toEqual({ "/draft/other": "unsent" });
+    mirror.dispose();
+  });
 });

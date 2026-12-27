@@ -300,6 +300,10 @@ pub struct KeptWhole {
     /// JSON-kept state, or empty/corrupted/mismatched raw blobs): never read as
     /// an empty `{}`.
     pub state_lost: bool,
+    /// The queried [`TypedOwner`]'s stored unsent typed text cannot be read
+    /// (non-UTF-8, wrong type, or invalid JSON/structure): never silently
+    /// dropped as absent.
+    pub typed_lost: bool,
     /// `None` where it is not UTF-8.
     pub definition: Option<String>,
     /// `/state` as JSON; `None` where it is in `blobs` or lost.

@@ -685,6 +685,41 @@ pub(crate) fn typed_map(typed: &Map<String, Value>) -> Result<(), A2uiError> {
     Ok(())
 }
 
+/// Whether replacing `old` with `new` removes, shortens, or replaces any
+/// previously persisted value so the old bytes must be physically erased from
+/// SQLite pages and the WAL (Story 1.4, AD-18).
+fn value_removed_or_replaced(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Null, Value::Null) => false,
+        (Value::Bool(a), Value::Bool(b)) => a != b,
+        (Value::Number(a), Value::Number(b)) => a != b,
+        (Value::String(a), Value::String(b)) => !b.starts_with(a.as_str()),
+        (Value::Array(a), Value::Array(b)) => {
+            b.len() < a.len()
+                || a.iter()
+                    .zip(b.iter())
+                    .any(|(old_item, new_item)| value_removed_or_replaced(old_item, new_item))
+        }
+        (Value::Object(a), Value::Object(b)) => a.iter().any(|(key, old_val)| {
+            b.get(key)
+                .is_none_or(|new_val| value_removed_or_replaced(old_val, new_val))
+        }),
+        _ => true,
+    }
+}
+
+/// Whether updating a stored typed map from `old` to `new` removes, shortens,
+/// or replaces any previously persisted field or value.
+pub(crate) fn typed_removed_or_replaced(
+    old: &Map<String, Value>,
+    new: &Map<String, Value>,
+) -> bool {
+    old.iter().any(|(key, old_val)| {
+        new.get(key)
+            .is_none_or(|new_val| value_removed_or_replaced(old_val, new_val))
+    })
+}
+
 impl Validator {
     fn new(catalog: Catalog, references: BTreeSet<String>) -> Self {
         Self {

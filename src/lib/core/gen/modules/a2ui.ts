@@ -4,7 +4,7 @@
 import type { A2uiBatchVm } from "@/lib/ipc/gen/A2uiBatchVm";
 
 /** The SHA-256 of `catalogue/modules/a2ui.json` these types were generated from. */
-export const MODULE_DIGEST = "60ab764d9b4047f315ce19baee27ee22a83985b8d989a17fbc4b59f28a1eb5d0";
+export const MODULE_DIGEST = "a70f5c235c578df23387f8b80c18dbe31c210cf08c0efce14645eed7859ffccb";
 
 export type { A2uiBatchVm };
 
@@ -292,7 +292,7 @@ export type SavedPanel = {
 /**
  * A part of a kept state that cannot be read.
  */
-export type SavedPart = "title" | "definition" | "state" | "last_changes";
+export type SavedPart = "title" | "definition" | "state" | "last_changes" | "typed";
 
 /**
  * The parts of a kept state something of is lost.

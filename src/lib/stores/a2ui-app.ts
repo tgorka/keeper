@@ -171,15 +171,26 @@ export function watchA2uiOpenings(
 }
 
 /**
- * The person's Dismiss (A2UI/AD-9): `a2ui.surface_delete` as the person, a dismissal the agent
- * polls. Answered, or `NOT_FOUND` `a2ui_unknown_surface` (already gone): no panel holds the
- * surface after, and a surface the store no longer holds leaves the mirror too (an entry whose
- * `deleteSurface` was lost, as when a lagging stream reopened), so the opener's baseline forgets it
- * and a re-created one opens again. Any other failure keeps the panel and is logged. Resolves
- * `true` when the panels were closed.
+ * The person's Dismiss (A2UI/AD-9): flushes any pending unsent `/draft` typing durably via
+ * `a2ui.typed_keep` first (Story 1.4, AD-18) so the 30-day `Dismissed` kept state captures the
+ * person's latest edits, then calls `a2ui.surface_delete` as the person. If flushing pending typing
+ * cannot be confirmed (e.g. store locked or storage failure), deletion is deferred and the panel
+ * and in-memory `/draft` stay intact. Answered, or `NOT_FOUND` `a2ui_unknown_surface` (already
+ * gone): no panel holds the surface after, and a surface the store no longer holds leaves the
+ * mirror too (an entry whose `deleteSurface` was lost, as when a lagging stream reopened), so the
+ * opener's baseline forgets it and a re-created one opens again. Any other failure keeps the panel
+ * and is logged. Resolves `true` when the panels were closed.
  */
 export async function dismissA2uiSurface(surfaceId: string): Promise<boolean> {
   const target: PanelTargetVm = { kind: A2UI_PANEL_KIND, surfaceId };
+  if (mirror?.hasPendingTyped(surfaceId)) {
+    const flushed = await mirror.flushTyped(surfaceId);
+    if (!flushed) {
+      // AD-18: never log typed text; keep the panel mounted and `/draft` intact on unconfirmed flush.
+      logFailure("a2ui.dismiss")(new Error("a2ui.typed_keep did not confirm before dismiss"));
+      return false;
+    }
+  }
   try {
     await appTransport().call("a2ui.surface_delete", { surface_id: surfaceId });
   } catch (error) {

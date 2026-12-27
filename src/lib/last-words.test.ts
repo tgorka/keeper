@@ -1,9 +1,11 @@
 /** keeper ends: what waits in a page is written, and what nobody saved is handed over where nobody is asked. */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { writesWhenAsked } from "@/lib/draft-writes";
+import { DraftWriteUnconfirmedError, writesWhenAsked } from "@/lib/draft-writes";
 import { windowEndFollow, windowEndKeep, windowEndSaid } from "@/lib/ipc/client";
 import type { EndingVm } from "@/lib/ipc/gen/EndingVm";
 import { followEnd } from "@/lib/last-words";
+import { a2uiApp, resetA2uiAppForTest, startA2uiSurfaces } from "@/lib/stores/a2ui-app";
+import { createMemoryA2uiTransport } from "@/lib/stores/a2ui-memory-transport";
 import { leafDraftsStore, resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 
 vi.mock("@/lib/ipc/client", async (real) => ({
@@ -27,6 +29,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  resetA2uiAppForTest();
   vi.useRealTimers();
 });
 
@@ -74,4 +77,82 @@ it("asks to be told again where nothing answered", async () => {
   stop();
   await vi.advanceTimersByTimeAsync(60_000);
   expect(windowEndFollow).toHaveBeenCalledTimes(2);
+});
+
+it("does not acknowledge window_end when a writer reports an unconfirmed outcome (HIGH 2)", async () => {
+  const stop = followEnd();
+  const forgetFalse = writesWhenAsked(() => Promise.resolve(false));
+  say({ page: 7, token: 4, keep: true });
+  await settle();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+  forgetFalse();
+
+  const forgetErr = writesWhenAsked(() => Promise.reject(new DraftWriteUnconfirmedError()));
+  say({ page: 7, token: 5, keep: true });
+  await settle();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+  forgetErr();
+  stop();
+});
+
+it("does not acknowledge window_end when A2UI typed_keep is locked, preserving /draft in memory (HIGH 2)", async () => {
+  const components = [
+    { id: "root", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+  ];
+  const base = createMemoryA2uiTransport();
+  resetA2uiAppForTest(base.transport);
+  startA2uiSurfaces();
+  base.agent.upsert("test_form", { components });
+  await settle();
+
+  base.setLocked(true);
+  a2uiApp().rememberDraft("test_form", { note: "working while locked" });
+  const stop = followEnd();
+  say({ page: 7, token: 10, keep: true });
+  await settle();
+  stop();
+
+  expect(base.calls.some((c) => c.operation === "a2ui.typed_keep")).toBe(true);
+  expect(a2uiApp().draft("test_form")).toEqual({ note: "working while locked" });
+  expect(base.peekTyped("test_form")).toBeNull();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+});
+
+it("drains edits typed while window_end flush is in flight before calling windowEndSaid (HIGH 2)", async () => {
+  const components = [
+    { id: "root", component: "TextField", label: "Note", value: { "@path": "/draft/note" } },
+  ];
+  const base = createMemoryA2uiTransport();
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let gatedOnce = false;
+  resetA2uiAppForTest({
+    subscribe: base.transport.subscribe,
+    call: async (op, input) => {
+      if (op === "a2ui.typed_keep" && !gatedOnce) {
+        gatedOnce = true;
+        await gate;
+      }
+      return base.transport.call(op, input);
+    },
+  });
+  startA2uiSurfaces();
+  base.agent.upsert("test_form", { components });
+  await settle();
+
+  a2uiApp().rememberDraft("test_form", { note: "revision one" });
+  const stop = followEnd();
+  say({ page: 7, token: 11, keep: true });
+  await settle();
+  expect(windowEndSaid).not.toHaveBeenCalled();
+
+  a2uiApp().rememberDraft("test_form", { note: "revision two" });
+  releaseGate();
+  await settle();
+  stop();
+
+  expect(windowEndSaid).toHaveBeenCalledWith(7, 11);
+  expect(base.peekTyped("test_form")).toEqual({ "/draft/note": "revision two" });
 });

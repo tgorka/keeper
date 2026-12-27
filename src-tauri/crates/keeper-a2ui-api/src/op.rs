@@ -344,6 +344,8 @@ pub enum SavedPart {
     State,
     /// The last changes of `/state`; what was there before them is read.
     LastChanges,
+    /// Unsent typed text for the signed-in account.
+    Typed,
 }
 
 /// A panel as it is now, beside a saved state of it.

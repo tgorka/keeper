@@ -47,7 +47,7 @@ mod typed;
 
 use kept::{last_state, noted};
 use saved::new_panel_id;
-pub(crate) use saved::{parse_kept_definition, parse_kept_json_state};
+pub(crate) use saved::{parse_kept_definition, parse_kept_json_state, parse_kept_typed};
 
 /// Who calls: the person, through keeper's shell, or an agent, through
 /// keeper's socket (`Caller::Local` and `Caller::Wire` of the runtime).

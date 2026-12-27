@@ -25,9 +25,41 @@ export function writesWhenAsked(write: () => unknown): () => void {
   };
 }
 
-/** Hand everything over that still waits: keeper quits. Settles once each that answers with a promise is over. */
-export async function writeAllNow(): Promise<void> {
-  await Promise.allSettled([...waiting].map((write) => write()));
+/**
+ * Thrown by a writer registered with {@link writesWhenAsked} when persistence was not confirmed by
+ * Rust (e.g. vault locked or storage error) and the window must not acknowledge shutdown completion.
+ */
+export class DraftWriteUnconfirmedError extends Error {
+  readonly unconfirmed = true;
+  constructor(message = "draft write not confirmed") {
+    super(message);
+    this.name = "DraftWriteUnconfirmedError";
+  }
+}
+
+/** Whether `error` explicitly signals an unconfirmed draft write. */
+export function isDraftWriteUnconfirmedError(error: unknown): error is DraftWriteUnconfirmedError {
+  return error instanceof DraftWriteUnconfirmedError;
+}
+
+/**
+ * Hand everything over that still waits: keeper quits. Settles once each that answers with a
+ * promise is over. Resolves `false` when any registered writer explicitly signals an unconfirmed
+ * write (returning `false` or rejecting with {@link DraftWriteUnconfirmedError}), so shutdown does
+ * not acknowledge completion while unsaved text remains in memory only; generic rejections from
+ * other writers still settle and return `true`.
+ */
+export async function writeAllNow(): Promise<boolean> {
+  const results = await Promise.allSettled([...waiting].map((write) => write()));
+  for (const result of results) {
+    if (result.status === "fulfilled" && result.value === false) {
+      return false;
+    }
+    if (result.status === "rejected" && isDraftWriteUnconfirmedError(result.reason)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 type Write = () => Promise<void>;

@@ -299,13 +299,14 @@ impl LocalSqliteBackend {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage)?;
+        let mut removed_any = false;
         for change in changes {
-            apply(&tx, change, arrived, created_ms)?;
+            removed_any |= apply(&tx, change, arrived, created_ms)?;
         }
         tx.commit().map_err(storage)?;
         // The changes are durable: a log that cannot be cut now is no failure of
         // theirs.
-        if changes.iter().any(removes) || self.log_owed.load(Ordering::SeqCst) {
+        if removed_any || self.log_owed.load(Ordering::SeqCst) {
             self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
         }
         Ok(())
@@ -744,13 +745,15 @@ fn folds_own(tx: &Transaction<'_>, surface_id: &str, covered: usize) -> Result<b
 }
 
 /// Apply `change`; `arrived` marks the blobs it stores as a replica's, and
-/// a delta it appends records `created_ms`.
+/// a delta it appends records `created_ms`. Returns `true` when the change
+/// removed or replaced data whose old pages should be checkpointed out of the
+/// WAL.
 fn apply(
     tx: &Transaction<'_>,
     change: &Change,
     arrived: bool,
     created_ms: Option<u64>,
-) -> Result<(), PortError> {
+) -> Result<bool, PortError> {
     match change {
         Change::PutSurface(row) => {
             tx.prepare_cached(&format!(
@@ -909,29 +912,12 @@ fn apply(
             bytes,
             updated_at_ms,
         } => {
-            tx.prepare_cached(
-                "INSERT INTO typed (surface_id, owner_server, owner_person, typed, bytes, \
-                 updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                 ON CONFLICT (surface_id, owner_server, owner_person) DO UPDATE SET \
-                 typed = excluded.typed, bytes = excluded.bytes, \
-                 updated_at_ms = excluded.updated_at_ms",
-            )
-            .and_then(|mut stmt| {
-                stmt.execute(params![
-                    surface_id,
-                    owner.server,
-                    owner.person,
-                    typed,
-                    to_sql(*bytes),
-                    to_sql(*updated_at_ms),
-                ])
-            })
-            .map_err(storage)?;
+            return kept::put_typed(tx, surface_id, owner, typed, *bytes, *updated_at_ms);
         }
         Change::DeleteTyped { surface_id, owner } => kept::delete_typed(tx, surface_id, owner)?,
         Change::ClearSurfaceTyped { surface_id } => kept::clear_surface_typed(tx, surface_id)?,
     }
-    Ok(())
+    Ok(removes(change))
 }
 
 impl StateBackend for LocalSqliteBackend {

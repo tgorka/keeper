@@ -18,10 +18,11 @@ use keeper_a2ui_api::{
     StoredSurface, SurfaceRow, TypedOwner, LIMITS,
 };
 use loro::LoroDoc;
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::saved::{
-    keys_in_order, new_panel_id, parse_kept_definition, parse_kept_json_state, Reading,
+    keys_in_order, new_panel_id, parse_kept_definition, parse_kept_json_state, parse_kept_typed,
+    Reading,
 };
 use super::{check_definition, Caller, Inner, Live, Store};
 use crate::codec::LoroCodec;
@@ -124,6 +125,27 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
     if state.is_none() {
         lost.push(SavedPart::State);
     }
+    let mut typed_lost = kept.typed_lost;
+    let typed = if typed_lost {
+        None
+    } else if let Some(text) = kept.typed.as_deref() {
+        if let Some(mut map) = parse_kept_typed(text) {
+            if let Some(def) = &definition {
+                let secrets = validate::secret_draft_paths(&def.components);
+                validate::strip_secret_typed(&mut map, &secrets);
+            }
+            let ordered = keys_in_order(map);
+            (!ordered.is_empty()).then_some(ordered)
+        } else {
+            typed_lost = true;
+            None
+        }
+    } else {
+        None
+    };
+    if typed_lost {
+        lost.push(SavedPart::Typed);
+    }
     let title = kept.row.title;
     let parts = (!lost.is_empty()).then(|| SavedParts {
         title: title.clone(),
@@ -132,23 +154,11 @@ pub(super) fn saved_of(kept: KeptWhole) -> (Option<SavedPanel>, Option<SavedPart
         state: state.clone(),
         lost,
     });
-    // A state that lacks its last changes is not the panel's last state, and is
-    // not drawn as if it were.
+    // A state that lacks its last changes or its unsent typed text is not the
+    // panel's last state, and is not drawn as if it were.
     let whole = parts
         .as_ref()
         .is_none_or(|parts| parts.lost == [SavedPart::Title]);
-    let typed = kept
-        .typed
-        .as_deref()
-        .and_then(|text| serde_json::from_str::<Map<String, Value>>(text).ok())
-        .map(|mut map| {
-            if let Some(def) = &definition {
-                let secrets = validate::secret_draft_paths(&def.components);
-                validate::strip_secret_typed(&mut map, &secrets);
-            }
-            keys_in_order(map)
-        })
-        .filter(|map| !map.is_empty() && validate::typed_map(map).is_ok());
     let saved = definition
         .zip(state)
         .filter(|_| whole)
@@ -217,6 +227,7 @@ pub(super) fn whole_of(state: &KeptState) -> KeptWhole {
         },
         title_lost: false,
         state_lost,
+        typed_lost: false,
         definition,
         state: json,
         blobs,
@@ -585,8 +596,8 @@ impl Store {
         let now_ms = self.clock.now_ms();
         let (owner, _) = self.current_owner()?;
         let rows = self.backend.kept(now_ms, &owner)?;
-        let typed_dropped = self.backend.typed_dropped(&owner)?;
         let_go_of_old(self.backend.as_ref(), now_ms);
+        let typed_dropped = self.backend.typed_dropped(&owner)?;
         let seen = self.erasure_pending.load(Ordering::Acquire);
         match self.backend.wipe(now_ms) {
             Ok(()) => self.clear_erasure_pending(seen),
