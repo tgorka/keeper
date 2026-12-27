@@ -1,0 +1,149 @@
+/**
+ * The shell's three states for the River ground (all-in-river AR/AD-5, E01-REQ-11).
+ *
+ * - `"not-yet"`: the shell registry has not answered yet.
+ * - `"not-here"`: the River is absent from this build's registry, hidden by this device's home,
+ *   gated off by capabilities, or failed to load/render.
+ * - `"there"`: the River is present and healthy; desktop views in `ROOMS` stand in rooms over it.
+ *
+ * When the state is `"not-yet"` or `"not-here"`, views open directly without `<Ground>` and the
+ * side menu is forced visible (overriding any `ui.menu = hidden` preference in Epic 4).
+ */
+import { useStore } from "zustand";
+import { createStore } from "zustand/vanilla";
+import { linuxChords } from "@/lib/chord";
+import type { ShellRegistryVm } from "@/lib/ipc/client";
+import {
+  type CapabilitiesState,
+  capabilitiesStore,
+  useCapabilitiesStore,
+} from "@/lib/stores/capabilities";
+import { hiddenViews, useHiddenViews } from "@/lib/stores/hidden-views";
+import { usePlatformStore } from "@/lib/stores/platform";
+import { RIVER_VIEW } from "@/lib/stores/primary-view";
+import { presentViews, shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
+
+export type RiverState = "there" | "not-yet" | "not-here";
+
+export interface RiverStateInput {
+  registry: ShellRegistryVm | null;
+  capabilities: CapabilitiesState;
+  hiddenViews: readonly string[];
+  failed: boolean;
+}
+
+export interface RiverFailureState {
+  /** Whether the River map failed to load or threw on this visit. */
+  failed: boolean;
+  /** Mirror `Ground`'s map-failure state into the shell. */
+  setFailed: (failed: boolean) => void;
+}
+
+/** Vanilla store mirroring whether the River map has failed, shared by `Ground` and `AppShell`. */
+export const riverFailureStore = createStore<RiverFailureState>()((set) => ({
+  failed: false,
+  setFailed: (failed) => set((state) => (state.failed === failed ? state : { failed })),
+}));
+
+export interface RiverGroundState {
+  /** Whether `<Ground>` (hosting the mounted River map and any room over it) is currently mounted. */
+  mounted: boolean;
+  setMounted: (mounted: boolean) => void;
+}
+
+/**
+ * Tracks whether `<Ground>` is actively mounted in the desktop shell.
+ *
+ * Non-room views (`settings`, `keeperbook`, `companion`), narrowed `<768px` PhoneShell
+ * layouts, and map/room error fallbacks unmount `<Ground>` even while `riverState === "there"`.
+ * When `<Ground>` is not mounted, `river-view.tsx`'s flag listener is not installed, so Linux
+ * `Alt+1..5` must stay live as view shortcuts rather than becoming dead keys.
+ */
+export const riverGroundStore = createStore<RiverGroundState>()((set) => ({
+  mounted: false,
+  setMounted: (mounted) => set((state) => (state.mounted === mounted ? state : { mounted })),
+}));
+
+/** Pure derivation of the shell's River state from registry, capabilities, home and failure. */
+export function deriveRiverState({
+  registry,
+  capabilities,
+  hiddenViews,
+  failed,
+}: RiverStateInput): RiverState {
+  if (registry === null) {
+    return "not-yet";
+  }
+  if (failed) {
+    return "not-here";
+  }
+  const present = presentViews(registry, capabilities, hiddenViews);
+  return present.some((entry) => entry.id === RIVER_VIEW) ? "there" : "not-here";
+}
+
+/** Live River state for the desktop shell and side-menu visibility override. */
+export function useRiverState(): RiverState {
+  const registry = useShellRegistry((s) => s.registry);
+  const capabilities = useCapabilitiesStore((s) => s);
+  const hiddenViews = useHiddenViews();
+  const failed = useStore(riverFailureStore, (s) => s.failed);
+  return deriveRiverState({ registry, capabilities, hiddenViews, failed });
+}
+
+/** Synchronous River state for non-React callers (shortcuts, global summon, home fallback). */
+export function currentRiverState(): RiverState {
+  return deriveRiverState({
+    registry: shellRegistryStore.getState().registry,
+    capabilities: capabilitiesStore.getState(),
+    hiddenViews: hiddenViews(),
+    failed: riverFailureStore.getState().failed,
+  });
+}
+
+/**
+ * Whether `Alt+1..5` belong to the River's flags rather than keeper's view chords 1..5
+ * (AR/AD-9, E01-REQ-07). True on Linux while `<Ground>` is mounted and the River ground
+ * is active (`"there"`). Non-room views (`settings`, `keeperbook`, `companion`) and
+ * narrowed PhoneShell unmount `<Ground>`, keeping `Alt+1..5` live there. macOS binds
+ * `⌘1..5` for views and `Alt+1..5` for flags, so there is no collision there.
+ */
+export function riverFlagsOwnNumberChords(): boolean {
+  return linuxChords() && riverGroundStore.getState().mounted && currentRiverState() === "there";
+}
+
+/** Reactive twin of {@link riverFlagsOwnNumberChords} for palette and cheat-sheet rows. */
+export function useRiverFlagsOwnNumberChords(): boolean {
+  const linux = usePlatformStore((s) => s.desktop?.chord === "linux");
+  const groundMounted = useStore(riverGroundStore, (s) => s.mounted);
+  const riverState = useRiverState();
+  return linux && groundMounted && riverState === "there";
+}
+
+/**
+ * Navigation action ids whose `1..5` view chords collide with the River's `Alt+1..5`
+ * flag chords on Linux (AR/AD-9, E01-REQ-07). While the River flags own those chords,
+ * the palette and cheat sheet withhold their shortcut badge so they never promise a
+ * chord that jumps to a flag instead.
+ */
+const RIVER_FLAG_NUMBER_ACTIONS = new Set([
+  "open-inbox",
+  "open-archive",
+  "open-approval",
+  "open-bridges",
+  "open-recording",
+]);
+
+/** The shortcut chip to display for `actionId`, withholding `Alt+1..5` while River flags own them. */
+export function shownActionShortcut(
+  actionId: string,
+  shortcut: string | null,
+  flagsOwnChords: boolean,
+): string | null {
+  if (shortcut === null) {
+    return null;
+  }
+  if (flagsOwnChords && RIVER_FLAG_NUMBER_ACTIONS.has(actionId)) {
+    return null;
+  }
+  return shortcut;
+}

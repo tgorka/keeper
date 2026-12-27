@@ -248,14 +248,6 @@ static SUBSCRIPTIONS: LazyLock<Mutex<HashMap<String, Subscription>>> =
 static LAST_QUERY: LazyLock<Mutex<HashMap<String, Arc<NoteQueryReq>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-struct QueryEmbedding {
-    model: registry::EmbeddingModel,
-    text: String,
-    vector: Vec<f32>,
-}
-
-static LAST_EMBEDDING: LazyLock<Mutex<Option<QueryEmbedding>>> = LazyLock::new(|| Mutex::new(None));
-
 /// Where the caret goes the first time a freshly created note is opened.
 ///
 /// A template may declare a `{{cursor}}`, and the offset expansion reports is only
@@ -746,21 +738,6 @@ fn space_matches(
     !req.space_terms || lenses.iter().any(|lens| lens.admits(entry, body, now_ms))
 }
 
-fn meaning_notice(state: Option<&NoteSearchStateVm>, configured: bool) -> Option<String> {
-    match state {
-        Some(state) if state.phase == "refused" => Some(format!(
-            "Meaning is unavailable — {} Searching words only.",
-            state.sentence
-        )),
-        Some(state) if state.phase == "meaning" => None,
-        _ if configured => Some(
-            "Meaning is unavailable — meaning search is still indexing. Searching words only."
-                .to_owned(),
-        ),
-        _ => None,
-    }
-}
-
 /// Case-fold for the two note-picking searches: the wikilink completion prefix
 /// and Story 45.13's "which note should these files go into". Cheap on purpose
 /// — a prefix is matched on every keystroke against every entry, and a picker's
@@ -793,7 +770,6 @@ async fn project_list(
     req: &NoteQueryReq,
     lenses: &[&SpaceLens],
     whole: bool,
-    embedding: &mut Option<EmbeddingAnswer>,
 ) -> Result<NoteListVm, IpcError> {
     let snapshot = notes_vault::snapshot(&vault.id)
         .ok_or_else(|| notes_error(NotesError::VaultUnknown(vault.id.clone())))?;
@@ -809,35 +785,9 @@ async fn project_list(
     let mut public_req = req.clone();
     public_req.include_private = true;
     let tags = TagTerms::new(&req.tags);
-    let search_state = notes_vault::search_state(&vault.id);
-    let ready = search_state
-        .as_ref()
-        .is_some_and(|state| state.phase == "meaning");
-    let (vector, mut notice) = if text.is_empty() {
-        (None, None)
-    } else if !ready {
-        let configured = platform
-            .data_dir()
-            .ok()
-            .and_then(|dir| registry::get_embedding_model(&dir).ok())
-            .flatten()
-            .is_some();
-        (None, meaning_notice(search_state.as_ref(), configured))
-    } else {
-        if embedding.is_none() {
-            *embedding = Some(query_embedding(platform, &text).await);
-        }
-        match embedding.as_ref() {
-            Some(Ok(vector)) => (vector.as_ref(), None),
-            Some(Err(reason)) => (
-                None,
-                Some(format!(
-                    "Meaning is unavailable — {reason}. Searching words only."
-                )),
-            ),
-            None => (None, None),
-        }
-    };
+    // Notes meaning search is off: never read provider settings/credentials,
+    // never embed search queries, and never query stored vectors.
+    let mut notice = None;
     let mut unread = None;
     let search = match text.is_empty() {
         true => None,
@@ -848,19 +798,7 @@ async fn project_list(
             .query(&text, search_index::LEXICAL_POOL)
             .map_err(|error| not_read(&mut unread, &error))
             .ok()?;
-        let vector = vector.and_then(|(model, vector)| {
-            match index.cosine_top_k(model, vector, search_index::VECTOR_POOL) {
-                Ok(scores) => Some(scores),
-                Err(_) => {
-                    notice = Some("Meaning is unavailable — the search index could not be read. Searching words only.".to_owned());
-                    None
-                }
-            }
-        });
-        Some(match vector {
-            Some(vector) => search_index::fuse(&lexical, &vector),
-            None => search_index::lexical_only(&lexical),
-        })
+        Some(search_index::lexical_only(&lexical))
     });
 
     // A space is the query DSL; everything else is the chip filter. A space also
@@ -1128,68 +1066,6 @@ fn report_selection(vault: &Vault, selection: counts::Selection, space: &str) {
             tracing::info!(vault = %vault.id, "notes: {message}");
         }
     }
-}
-
-type EmbeddingAnswer = Result<Option<(String, Vec<f32>)>, &'static str>;
-
-async fn query_embedding(
-    platform: &dyn keeper_core::platform::Platform,
-    query: &str,
-) -> EmbeddingAnswer {
-    use keeper_core::providers::embed;
-    let dir = platform
-        .data_dir()
-        .map_err(|_| "the settings could not be read")?;
-    let Some(model) =
-        registry::get_embedding_model(&dir).map_err(|_| "the model settings could not be read")?
-    else {
-        return Ok(None);
-    };
-    {
-        let cached = LAST_EMBEDDING.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = cached
-            .as_ref()
-            .filter(|cached| cached.model == model && cached.text == query)
-        {
-            return Ok(Some((model.model, cached.vector.clone())));
-        }
-    }
-    let endpoint = notes_vault::embedding_endpoint(platform, &model.provider)
-        .await
-        .map_err(|_| "the provider is unavailable")?;
-    let client = notes_vault::embedding_client().map_err(|_| "the provider is unavailable")?;
-    let inputs = vec![format!("{}{query}", embed::query_prefix(&model.model))];
-    let vectors = tokio::time::timeout(
-        Duration::from_secs(1),
-        embed::embed(
-            client,
-            &endpoint,
-            embed::EmbedRequest {
-                model: &model.model,
-                inputs,
-            },
-        ),
-    )
-    .await
-    .map_err(|_| "the model did not answer within 1 s")?
-    .map_err(|_| "the provider refused")?;
-    if registry::get_embedding_model(&dir)
-        .map_err(|_| "the model settings could not be read")?
-        .as_ref()
-        != Some(&model)
-    {
-        return Err("the model changed");
-    }
-    let vector = vectors
-        .into_iter()
-        .next()
-        .ok_or("the provider returned no embedding")?;
-    *LAST_EMBEDDING.lock().unwrap_or_else(|e| e.into_inner()) = Some(QueryEmbedding {
-        model: model.clone(),
-        text: query.to_owned(),
-        vector: vector.clone(),
-    });
-    Ok(Some((model.model, vector)))
 }
 
 /// A lazy body provider for the one predicate that needs bytes.
@@ -1877,11 +1753,9 @@ pub fn notes_embedding_model_set(
     Ok(())
 }
 
-/// The embedding model changed: what the last query embedded with is stale,
-/// and every vault's index re-embeds. Also what a sync calls when it writes
-/// the model another device chose (Epic 84).
+/// The embedding model changed: clear any stored vectors. Saved-model settings
+/// remain writable, while Notes meaning search stays off.
 pub(crate) fn embedding_model_applied() {
-    *LAST_EMBEDDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
     notes_vault::embedding_model_changed();
 }
 
@@ -1928,7 +1802,6 @@ pub(crate) async fn project_vaults(
     let members = scope_members(req);
     let mut scope = merge::DriveScope::new(&members, home_of);
     let drives = req.search_drives(&vault.id);
-    let mut embedding = None;
     if let ([drive], true) = (drives.as_slice(), req.vault_ids.is_empty()) {
         let lenses = scope
             .for_drive(drive, member_lens)
@@ -1940,7 +1813,7 @@ pub(crate) async fn project_vaults(
             other = vault_of(drive)?;
             &other
         };
-        return project_list(platform, target, req, &lenses, false, &mut embedding).await;
+        return project_list(platform, target, req, &lenses, false).await;
     }
     let mut pages = Vec::new();
     let mut totals = Vec::new();
@@ -1956,13 +1829,9 @@ pub(crate) async fn project_vaults(
     for id in ids {
         let result = match vault_of(id) {
             Ok(target) => match scope.for_drive(id, member_lens) {
-                Ok(lenses) => {
-                    project_list(platform, &target, &inner, &lenses, true, &mut embedding)
-                        .await
-                        .map_err(|error| {
-                            format!("Drive {id} could not be listed: {}", error.message)
-                        })
-                }
+                Ok(lenses) => project_list(platform, &target, &inner, &lenses, true)
+                    .await
+                    .map_err(|error| format!("Drive {id} could not be listed: {}", error.message)),
                 Err((space, error)) => Err(unreadable_member(&target.name, space, error)),
             },
             Err(error) => Err(format!("Drive {id} could not be listed: {}", error.message)),
@@ -8061,23 +7930,6 @@ mod tests {
             "# Inbox\n"
         );
         std::fs::remove_dir_all(&vault.root).ok();
-    }
-
-    #[test]
-    fn refused_meaning_reports_the_provider_remedy_not_indexing() {
-        let state = NoteSearchStateVm {
-            vault_id: "v".into(),
-            phase: "refused".into(),
-            indexed: 0,
-            total: 0,
-            embedded: 0,
-            embeddable: 0,
-            model: "model".into(),
-            sentence: "Choose a reachable provider.".into(),
-        };
-        let notice = meaning_notice(Some(&state), true).expect("notice");
-        assert!(notice.contains(&state.sentence));
-        assert!(!notice.contains("still indexing"));
     }
 
     #[tokio::test]

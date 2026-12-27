@@ -42,6 +42,7 @@ import {
   setWindowRoom,
   setWindowRoomPlace,
 } from "@/lib/room/place-of-window";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import type { Rect, RoomSize } from "@/lib/room/room";
 import {
   isRoomView,
@@ -112,18 +113,54 @@ export interface GroundProps {
 }
 
 export function Ground({ view, pane, under = UNDER_FULL_SCREEN }: GroundProps) {
-  const [failed, setFailed] = useState(false);
+  const [roomFailed, setRoomFailed] = useState(false);
+  const [mapFailed, setMapFailed] = useState(false);
   const id = view?.id ?? null;
-  // On the map itself it says that it failed, with Retry; a view over it is not to wait for that.
+  const mounted = useRef(true);
+  const mapFailedRef = useRef(false);
   useEffect(() => {
-    if (id === null) setFailed(false);
-  }, [id]);
-  const onFailed = useCallback((now: boolean) => {
-    // Not while React draws what failed: the view goes to another place in the page, and what is typed in it is kept.
-    queueMicrotask(() => leaveKeepingDrafts(() => setFailed(now)));
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
   }, []);
-  if (failed && view !== null) return pane;
-  return <Standing view={view} pane={pane} under={under} onFailed={onFailed} />;
+  // Leaving a view for the River clears room-only failure so the next room asks for its chunk again.
+  useEffect(() => {
+    if (id === null) setRoomFailed(false);
+  }, [id]);
+  const onMapFailed = useCallback((now: boolean) => {
+    mapFailedRef.current = now;
+    if (!now) {
+      if (!mounted.current) return;
+      setMapFailed(false);
+      riverFailureStore.getState().setFailed(false);
+      return;
+    }
+    // Not while React draws what failed: the view goes to another place in the page, and what is typed in it is kept.
+    queueMicrotask(() => {
+      if (!mounted.current || !mapFailedRef.current) return;
+      leaveKeepingDrafts(() => {
+        setMapFailed(true);
+        riverFailureStore.getState().setFailed(true);
+      });
+    });
+  }, []);
+  const onRoomFailed = useCallback(() => {
+    queueMicrotask(() => {
+      if (!mounted.current) return;
+      leaveKeepingDrafts(() => setRoomFailed(true));
+    });
+  }, []);
+  if ((mapFailed || roomFailed) && view !== null) return pane;
+  return (
+    <Standing
+      view={view}
+      pane={pane}
+      under={under}
+      onMapFailed={onMapFailed}
+      onRoomFailed={onRoomFailed}
+    />
+  );
 }
 
 const same = (a: Rect | null | undefined, b: Rect | null): boolean =>
@@ -148,11 +185,18 @@ function Standing({
   view,
   pane,
   under,
-  onFailed,
-}: Required<GroundProps> & { onFailed(failed: boolean): void }) {
+  onMapFailed,
+  onRoomFailed,
+}: Required<GroundProps> & { onMapFailed(failed: boolean): void; onRoomFailed(): void }) {
   const id = view?.id ?? null;
   const roomIdRef = useRef<RoomView | null>(id);
   roomIdRef.current = id;
+  // Mirror `<Ground>`'s live mount state so Linux `Alt+1..5` yield to River flags only
+  // while `river-view.tsx` is actually mounted to handle them (never in Settings/Keeperbook/Companion).
+  useLayoutEffect(() => {
+    riverGroundStore.getState().setMounted(true);
+    return () => riverGroundStore.getState().setMounted(false);
+  }, []);
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
@@ -288,8 +332,10 @@ function Standing({
   );
   useEffect(() => {
     if (id === null) return;
-    return holdViewDoor((go, view) => {
-      // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
+    return holdViewDoor((go, view, hasCommit) => {
+      // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more —
+      // unless the newer call carries its own `onCommit` (e.g. a superseding `window.show`, `goBack`, or `openOnRiver`), which
+      // supersedes any pending `toMap` step instead of being dropped as plain.
       const toMap = view === RIVER_VIEW;
       const trigger =
         toMap && document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -297,7 +343,7 @@ function Standing({
         go();
         if (toMap) queueMicrotask(() => focusOpener(trigger));
       };
-      pass(out, { toMap, plain: toMap });
+      pass(out, { toMap, plain: toMap && !hasCommit });
     });
   }, [id, pass, focusOpener]);
 
@@ -444,11 +490,11 @@ function Standing({
           inert={covered}
           data-covered={covered ? "" : undefined}
         >
-          <DesktopJourneyView room={onRiver} rooms={rooms} onFailed={onFailed} />
+          <DesktopJourneyView room={onRiver} rooms={rooms} onFailed={onMapFailed} />
         </div>
       )}
       {view !== null && (
-        <RoomBoundary key={view.id} onFailed={() => onFailed(true)}>
+        <RoomBoundary key={view.id} onFailed={onRoomFailed}>
           <Suspense fallback={null}>
             <Room
               view={view.id}

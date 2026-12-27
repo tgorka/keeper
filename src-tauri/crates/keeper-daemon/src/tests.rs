@@ -359,9 +359,11 @@ pub(crate) mod desktop_tests {
             .expect("app.modules over the wire");
         assert_eq!(ids(&answer), BOUND);
         assert_eq!(core.runtime().shell_registry(), committed());
-        // The palette's extras are the start's: the bound modules contribute
-        // no action.
-        assert_eq!(actions(&core), actions_at_start);
+        // The app's navigation actions are present from start; binding the
+        // graph module adds its `open-river` action (E01-REQ-10).
+        let mut expected_actions = actions_at_start;
+        expected_actions.push("open-river");
+        assert_eq!(actions(&core), expected_actions);
         // The build id the shell stamped, through the shell and the socket.
         let version = core
             .local()

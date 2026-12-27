@@ -57,8 +57,16 @@ remains, **Options → Ask** leaves the view first and opens the conversation on
 (**Command Shift Enter** on a Mac) gives a view the whole map, and `Back to the stone` or the same keys bring it back, with its scroll and
 what you wrote in it. keeper remembers for each view which you chose, on this device. **Escape** leaves a text field first, then any open
 panel or composer step inside the view, then full screen, then the view; `Back to river` closes it at once, and the map is as you left it,
-with an open file on its stone. **Alt 1** to **Alt 5** are the flags in a view as well. On a map too small for the stone a view has full
-screen from the start.
+with an open file on its stone. **Alt 1** to **Alt 5** are the flags everywhere while the River stands — on the map, inside rooms, on
+surrounding shell chrome such as the sidebar and banners, and on non-editing open files in stone or full screen (routing through the
+file's save guard). On Linux they belong to the flags whenever the River ground is mounted (non-room views such as Settings,
+Keeperbook, and Companion keep view chords, and macOS keeps **⌘1** to **⌘5** for views and **Alt 1** to **Alt 5** for flags). Every
+room, the River itself, and Settings can be opened by name from the command palette (**⌘K** on a Mac, **Alt+K** on Linux; Notes keeps
+**⌘6** / **Alt+6**) and the macOS menu bar, gated by this device's capabilities and home. Raising keeper with its global summon
+hotkey leaves the window on the River or whichever room you were in; links (`keeper://`), notifications, tray note actions, start
+views, and an agent's `window.show` (whose **Back** restores the room that was open) all land over the River without losing drafts
+or mutating state when a room refuses to leave, and a room hidden by this device's home closes back to the River. On a map too small
+for the stone a view has full screen from the start.
 
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
@@ -341,7 +349,7 @@ separate windows are a computer’s alone (D-116).
 While no server answers the map says **Offline** under the breadcrumb, and names a drive that does not answer when the others
 do. What it shows then is what the device has.
 
-On a tablet held sideways the map has the whole screen, where that is at least 940 by 772 points; a smaller one keeps the
+On a tablet held sideways the map has the whole screen, where that is at least 940 by 684 points; a smaller one keeps the
 bar with the way back. Under the breadcrumb are the way to the menu and **New page**,
 which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you
 stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook
@@ -485,6 +493,13 @@ The bar says the view's name, so the `h1` in the pane's own `<header>` is not dr
 goes through `file.first` or `file.leave`, as for an open file: the room's door stands before the file's. What listens on the window has to
 ask `file.owns(event)`, and nothing is done to a stone while `room` is not `null`: nobody sees it.
 
+**Without the map** (`src/lib/room/river-state.ts`), the shell tracks three states — `"there"`, `"not-yet"` (before the shell registry
+answers) and `"not-here"` (absent, hidden by this device's home, or failed). In `"not-yet"` and `"not-here"`, views open directly without
+`<Ground>` and the side menu stays visible. If the map chunk fails to load or throws in the main window, `JourneyErrorBoundary` offers
+**Settings**, **Logs** (Debug mode under Updates & about), **Update** and — on desktop — **Quit** beside **Retry**, while `FeedsBoundary`
+isolates failing feature feeds so the map and any standing room stay alive. A scanned pairing QR (`keeper://agents/pair`) opens as a
+standalone confirmation dialog over whatever screen is up without navigating to Settings.
+
 ### An open file
 
 A file stands in one frame, `src/components/graph-journey/open-file/`, whatever draws it ([D-115](decisions/D-115-an-open-file-has-one-frame-and-two-rooms.md)).
@@ -496,6 +511,11 @@ It comes with the press that opens a file (`OPEN_FILE` in `pressed.ts`); the map
 | the frame (`open-file.tsx`) | the box, the room, the door, whose a key is, the bar (`file-bar.tsx`) |
 | the file's host (`leaf-viewer.tsx`) | reading, saving, live editing, versions, comments; what it says in the bar is `leaf-says.tsx` |
 | the viewer | the file, and nothing else |
+
+What the host says of unsaved text (kept, saved, discarded, moved, the comments beside it) it says to the one value it took with the file
+(`holdFile` in `src/lib/kept-texts.ts`), never by the file's name: `src/test/one-value.test.ts` holds it to that.
+
+A file's own window (`standalone-file-window.tsx`) keeps its saving helpers (`saveFileText`, `describeAnew`, `actionErrorSentence`) in `drive-save.ts` so it stays well within its 30 KB budget (`check:journey-chunks`) without pulling in file creation, renaming, deletion or `drive-inbox.ts` from `drive-actions.ts`.
 
 To let a viewer of the registry say more than its picture, take `fileFrame` from its props. The contract is
 `src/lib/viewers/file-frame.ts`, types alone; its comment says what the frame promises. Three things to hold to:

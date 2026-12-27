@@ -147,6 +147,10 @@ export function PageSurface(
       recolourSelection: (ink) => stage.current?.recolourSelection(ink),
       changeRows: (rows) => (stage.current ? changeRows(stage.current, rows) : 0),
       cancelGesture: () => pointers.current?.abort() ?? false,
+      penIsDown: () => {
+        const holder = stage.current?.gesture?.holder;
+        return holder?.by === "pointer" && holder.type === "pen";
+      },
       toPage: (clientX, clientY) => {
         const own = stage.current;
         if (!own) {

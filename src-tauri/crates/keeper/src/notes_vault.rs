@@ -219,11 +219,6 @@ enum Work {
     EmbeddingModelChanged,
     EmbeddingProviderChanged,
     EmbedTick,
-    Embedded {
-        generation: u64,
-        model: String,
-        rows: Result<Vec<(i64, String, Vec<f32>)>, keeper_core::providers::embed::EmbedError>,
-    },
     /// A recording session's canonical tags changed — the tag tree's second
     /// producer reporting in (Story 42.5, FR-143).
     ///
@@ -726,8 +721,6 @@ async fn reconcile(
                     let batch = coalescer.take();
                     let changes = apply_batch(&vault, &mut state, &batch, &index).await;
                     if !changes.is_empty() {
-                        embedding.generation = embedding.generation.wrapping_add(1);
-                        embedding.complete = false;
                         embedding.lexical_refused = !sync_search(
                             &vault,
                             &rules.now,
@@ -747,8 +740,6 @@ async fn reconcile(
             Some(Work::Nodes(acknowledgement)) => {
                 let changes = lay_again(&vault, &mut state, &index).await;
                 if !changes.is_empty() {
-                    embedding.generation = embedding.generation.wrapping_add(1);
-                    embedding.complete = false;
                     embedding.lexical_refused = !sync_search(
                         &vault,
                         &rules.now,
@@ -765,15 +756,11 @@ async fn reconcile(
                 }
             }
             Some(Work::Rebuild) => {
-                embedding.refused = false;
                 embedding.no_model_configured = false;
-                embedding.retry_at = None;
                 let writer = Arc::clone(&search);
                 let (dir, id) = (vault.keeper_dir(), vault.id.clone());
                 let _ =
                     tokio::task::spawn_blocking(move || discard_indexes(&dir, &id, &writer)).await;
-                embedding.generation = embedding.generation.wrapping_add(1);
-                embedding.complete = false;
                 search_progress.send_modify(|vm| {
                     vm.phase = "indexing".to_owned();
                     vm.indexed = 0;
@@ -795,14 +782,7 @@ async fn reconcile(
                 .await;
             }
             Some(Work::EmbeddingModelChanged) => {
-                // Keep the old request in flight marked running until it returns;
-                // its generation will be rejected, and no second batch overlaps it.
-                embedding = EmbeddingBackfill {
-                    generation: embedding.generation.wrapping_add(1),
-                    running: embedding.running,
-                    lexical_refused: embedding.lexical_refused,
-                    ..EmbeddingBackfill::default()
-                };
+                embedding.no_model_configured = true;
                 let writer = Arc::clone(&search);
                 let cleared = tokio::task::spawn_blocking(move || {
                     writer
@@ -815,28 +795,21 @@ async fn reconcile(
                 .unwrap_or(false);
                 if !cleared {
                     tracing::warn!(vault = %vault.id, "notes: vector reset failed");
-                    embedding.refused = true;
                 }
                 search_progress.send_modify(|vm| {
                     if embedding.lexical_refused {
                         return;
                     }
-                    vm.phase = if cleared { "words" } else { "refused" }.to_owned();
-                    if cleared {
-                        vm.embedded = 0;
-                    }
+                    vm.phase = "words".to_owned();
+                    vm.embedded = 0;
+                    vm.embeddable = 0;
                     vm.model.clear();
-                    vm.sentence = if cleared {
-                        String::new()
-                    } else {
-                        "Could not reset meaning search — rebuild the index.".to_owned()
-                    };
+                    vm.sentence.clear();
                 });
             }
             Some(Work::EmbeddingProviderChanged) => {
-                embedding.refused = false;
-                embedding.no_model_configured = false;
-                embedding.retry_at = None;
+                // Notes meaning search is off; provider edits never trigger embedding.
+                embedding.no_model_configured = true;
             }
             Some(Work::EmbedTick) => {
                 let now = now_ms();
@@ -872,9 +845,6 @@ async fn reconcile(
                     }
                 }
                 if rules.moved(&vault).await {
-                    // What is embedded meanwhile may be of a note that is left out now.
-                    embedding.generation = embedding.generation.wrapping_add(1);
-                    embedding.complete = false;
                     embedding.lexical_refused = !sync_search(
                         &vault,
                         &rules.now,
@@ -888,70 +858,7 @@ async fn reconcile(
                 }
                 ask_nodes(&vault, &sender, &asking);
                 if rules.known && coalescer.wait(Instant::now()).is_none() {
-                    embed_tick(&app, &search, &search_progress, &sender, &mut embedding).await;
-                }
-            }
-            Some(Work::Embedded {
-                generation,
-                model,
-                rows,
-            }) => {
-                embedding.running = false;
-                if generation != embedding.generation {
-                    continue;
-                }
-                match rows {
-                    Ok(rows) => {
-                        let writer = Arc::clone(&search);
-                        let progress = search_progress.clone();
-                        let stored = tokio::task::spawn_blocking(move || {
-                            let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.as_mut().map(|index| {
-                                let stored = index.put_vectors(&model, &rows);
-                                if stored.is_ok() {
-                                    publish_search_stats(index, &progress);
-                                }
-                                stored
-                            })
-                        })
-                        .await;
-                        match stored {
-                            Ok(Some(Ok(stored))) if stored > 0 => embedding.retry_at = None,
-                            Ok(Some(Ok(_))) => {
-                                embedding.retry_at = Some(Instant::now() + Duration::from_secs(30));
-                            }
-                            _ => {
-                                embedding.refused = true;
-                                search_progress.send_modify(|vm| {
-                                    if embedding.lexical_refused {
-                                        return;
-                                    }
-                                    vm.phase = "refused".to_owned();
-                                    vm.sentence =
-                                        "Could not store meaning search — rebuild the index."
-                                            .to_owned();
-                                });
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        embedding.refused = !error.is_retryable();
-                        embedding.retry_at = error
-                            .is_retryable()
-                            .then(|| Instant::now() + Duration::from_secs(30));
-                        search_progress.send_modify(|vm| {
-                            if embedding.lexical_refused {
-                                return;
-                            }
-                            vm.phase = if error.is_retryable() {
-                                "words"
-                            } else {
-                                "refused"
-                            }
-                            .to_owned();
-                            vm.sentence = error.to_string();
-                        });
-                    }
+                    embed_tick(&search_progress, &mut embedding);
                 }
             }
             Some(Work::RecordingTags { session_id, tags }) => {
@@ -1122,14 +1029,8 @@ enum SearchChange {
 
 #[derive(Default)]
 struct EmbeddingBackfill {
-    generation: u64,
-    running: bool,
-    refused: bool,
     no_model_configured: bool,
-    complete: bool,
     lexical_refused: bool,
-    retry_at: Option<Instant>,
-    provider_revision: Option<keeper_core::providers::store::ProviderRow>,
 }
 
 /// Lets both caches of a vault go, and makes its search index anew at once: a
@@ -1150,16 +1051,11 @@ fn publish_search_stats(index: &SearchIndex, progress: &watch::Sender<NoteSearch
     if let Ok(stats) = index.stats() {
         progress.send_modify(|vm| {
             vm.indexed = stats.notes;
-            vm.embedded = stats.vectors;
-            vm.embeddable = stats.chunks;
+            vm.embedded = 0;
+            vm.embeddable = 0;
+            vm.model.clear();
             if vm.phase != "refused" {
-                vm.phase =
-                    if stats.vectors > 0 && stats.vectors == stats.chunks && !vm.model.is_empty() {
-                        "meaning"
-                    } else {
-                        "words"
-                    }
-                    .to_owned();
+                vm.phase = "words".to_owned();
             }
         });
     }
@@ -1297,199 +1193,23 @@ async fn sync_search(
     }).await.unwrap_or(false)
 }
 
-pub(crate) async fn embedding_endpoint(
-    platform: &dyn Platform,
-    provider: &str,
-) -> Result<keeper_core::providers::Endpoint, String> {
-    use keeper_core::providers::store;
-    let dir = platform
-        .data_dir()
-        .map_err(|_| "Could not read embedding settings.")?;
-    let row = store::get_provider(&dir, provider)
-        .map_err(|_| "Could not read the embedding provider.")?
-        .ok_or("Embedding provider is missing — choose one in Settings.")?;
-    let token = crate::account_ipc::provider_credential(platform, provider)
-        .await
-        .map_err(|_| "Could not read the embedding provider credential.")?;
-    Ok(row.provider.endpoint(None, token))
-}
-
-pub(crate) fn embedding_client() -> Result<&'static reqwest::Client, &'static str> {
-    static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
-        keeper_core::providers::http::client(keeper_core::providers::http::READ_TIMEOUT)
-            .map_err(|error| error.to_string())
-    });
-    CLIENT
-        .as_ref()
-        .map_err(|_| "Could not connect to the embedding provider.")
-}
-
-async fn embed_tick(
-    app: &AppHandle,
-    writer: &SearchWriter,
-    progress: &watch::Sender<NoteSearchStateVm>,
-    sender: &mpsc::WeakUnboundedSender<Work>,
-    backfill: &mut EmbeddingBackfill,
-) {
-    use keeper_core::providers::{embed, store};
-    if backfill.running
-        || backfill.complete
-        || backfill.refused
-        || backfill.no_model_configured
-        || backfill.lexical_refused
-        || backfill
-            .retry_at
-            .is_some_and(|deadline| Instant::now() < deadline)
-    {
+/// Notes meaning backfill is disabled: immediately settle into the clean
+/// words-only posture without reading provider settings or credentials, calling
+/// any embedding provider, or scheduling retry loops.
+fn embed_tick(progress: &watch::Sender<NoteSearchStateVm>, backfill: &mut EmbeddingBackfill) {
+    if backfill.no_model_configured || backfill.lexical_refused {
         return;
     }
-    let state = app.state::<crate::ipc::AppState>();
-    let Ok(dir) = state.platform.data_dir() else {
-        return;
-    };
-    let model = match keeper_core::registry::get_embedding_model(&dir) {
-        Ok(Some(model)) => model,
-        Ok(None) => {
-            backfill.no_model_configured = true;
-            return;
-        }
-        Err(_) => return,
-    };
-    // Re-read the configured row so editing/removing its endpoint retries a refusal.
-    let revision = store::get_provider(&dir, &model.provider).ok().flatten();
-    if revision != backfill.provider_revision {
-        backfill.generation = backfill.generation.wrapping_add(1);
-        backfill.provider_revision = revision;
-        backfill.refused = false;
-        backfill.complete = false;
-        backfill.retry_at = None;
-    }
-    if backfill.running || backfill.refused || backfill.complete {
-        return;
-    }
-    if backfill.provider_revision.is_none() {
-        backfill.refused = true;
-        progress.send_modify(|vm| {
-            vm.phase = "refused".to_owned();
-            vm.model = model.model.clone();
-            vm.sentence = "Embedding provider is missing — choose one in Settings.".to_owned();
-        });
-        return;
-    }
-    let writer = Arc::clone(writer);
-    let tag = model.model.clone();
-    let batch_progress = progress.clone();
-    let rows = tokio::task::spawn_blocking(move || {
-        let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
-        let index = guard.as_mut()?;
-        let stats = index.stats().ok()?;
-        if stats.model.as_ref().is_some_and(|stored| stored != &tag) {
-            index.clear_vectors().ok()?;
-        }
-        publish_search_stats(index, &batch_progress);
-        index
-            .chunks_without_vectors(&tag, embed::EMBED_BATCH_MAX)
-            .ok()
-    })
-    .await
-    .ok()
-    .flatten();
-    let Some(rows) = rows else {
-        progress.send_modify(|vm| {
-            vm.phase = "refused".to_owned();
-            vm.sentence = "Search index unavailable — rebuild the index.".to_owned();
-        });
-        backfill.refused = true;
-        return;
-    };
+    backfill.no_model_configured = true;
     progress.send_modify(|vm| {
-        vm.model = model.model.clone();
+        if vm.phase == "refused" {
+            return;
+        }
+        vm.phase = "words".to_owned();
+        vm.embedded = 0;
+        vm.embeddable = 0;
+        vm.model.clear();
         vm.sentence.clear();
-        vm.phase = if vm.embedded > 0 && vm.embedded == vm.embeddable {
-            "meaning"
-        } else {
-            "words"
-        }
-        .to_owned();
-    });
-    if rows.is_empty() {
-        backfill.complete = true;
-        return;
-    }
-    let endpoint = match embedding_endpoint(state.platform.as_ref(), &model.provider).await {
-        Ok(endpoint) => endpoint,
-        Err(sentence) => {
-            backfill.refused = true;
-            progress.send_modify(|vm| {
-                vm.phase = "refused".to_owned();
-                vm.sentence = sentence;
-            });
-            return;
-        }
-    };
-    let timeout = backfill
-        .provider_revision
-        .as_ref()
-        .and_then(|row| row.read_timeout_ms)
-        .filter(|ms| *ms > 0)
-        .map_or(keeper_core::providers::http::READ_TIMEOUT, |ms| {
-            Duration::from_millis(ms.unsigned_abs())
-        });
-    let client = match embedding_client() {
-        Ok(client) => client,
-        Err(_) => {
-            backfill.refused = true;
-            progress.send_modify(|vm| {
-                vm.phase = "refused".to_owned();
-                vm.sentence = "Could not connect to the embedding provider.".to_owned();
-            });
-            return;
-        }
-    };
-    let Some(sender) = sender.upgrade() else {
-        return;
-    };
-    let generation = backfill.generation;
-    backfill.running = true;
-    tauri::async_runtime::spawn(async move {
-        let inputs = rows
-            .iter()
-            .map(|row| {
-                format!(
-                    "{}{}",
-                    embed::passage_prefix(&model.model),
-                    row.embedding_text
-                )
-            })
-            .collect();
-        let result = tokio::time::timeout(
-            timeout,
-            embed::embed(
-                client,
-                &endpoint,
-                embed::EmbedRequest {
-                    model: &model.model,
-                    inputs,
-                },
-            ),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(embed::EmbedError::Transport(
-                "Embedding request timed out.".to_owned(),
-            ))
-        })
-        .map(|vectors| {
-            rows.into_iter()
-                .zip(vectors)
-                .map(|(row, vector)| (row.rowid, row.text_hash, vector))
-                .collect()
-        });
-        let _ = sender.send(Work::Embedded {
-            generation,
-            model: model.model,
-            rows: result,
-        });
     });
 }
 
@@ -5358,6 +5078,633 @@ mod tests {
         );
         for dir in [&vault.root, &outside] {
             std::fs::remove_dir_all(dir).ok();
+        }
+    }
+
+    #[test]
+    fn embed_tick_stops_immediately_in_clean_words_only_state() {
+        let (tx, rx) = watch::channel(NoteSearchStateVm {
+            vault_id: "v".into(),
+            phase: "meaning".into(),
+            indexed: 4,
+            total: 4,
+            embedded: 12,
+            embeddable: 12,
+            model: "nomic-embed-text".into(),
+            sentence: "stale".into(),
+        });
+        let mut backfill = EmbeddingBackfill::default();
+        embed_tick(&tx, &mut backfill);
+        assert!(backfill.no_model_configured);
+        let vm = rx.borrow().clone();
+        assert_eq!(vm.phase, "words");
+        assert_eq!(vm.indexed, 4);
+        assert_eq!(vm.embedded, 0);
+        assert_eq!(vm.embeddable, 0);
+        assert!(vm.model.is_empty());
+        assert!(vm.sentence.is_empty());
+
+        // Subsequent ticks are immediate no-ops and never mutate state.
+        tx.send_modify(|vm| vm.indexed = 5);
+        embed_tick(&tx, &mut backfill);
+        assert_eq!(rx.borrow().indexed, 5);
+
+        // A lexical index refusal is preserved, never overwritten by embed_tick.
+        let (tx_refused, rx_refused) = watch::channel(NoteSearchStateVm {
+            vault_id: "v".into(),
+            phase: "refused".into(),
+            indexed: 0,
+            total: 0,
+            embedded: 0,
+            embeddable: 0,
+            model: String::new(),
+            sentence: "Search index unavailable — rebuild the index.".into(),
+        });
+        let mut refused_backfill = EmbeddingBackfill {
+            no_model_configured: false,
+            lexical_refused: true,
+        };
+        embed_tick(&tx_refused, &mut refused_backfill);
+        assert_eq!(rx_refused.borrow().phase, "refused");
+        assert_eq!(
+            rx_refused.borrow().sentence,
+            "Search index unavailable — rebuild the index."
+        );
+    }
+
+    #[tokio::test]
+    async fn notes_search_stays_lexical_only_with_zero_provider_or_credential_lookups() {
+        use keeper_notes::vm::NoteQueryReq;
+
+        struct NoCredentialPlatform(PathBuf);
+        impl keeper_core::platform::Platform for NoCredentialPlatform {
+            fn data_dir(&self) -> Result<PathBuf, CoreError> {
+                Ok(self.0.clone())
+            }
+            fn keychain_set(&self, _key: &str, _value: &str) -> Result<(), CoreError> {
+                panic!("notes search must never touch the keychain");
+            }
+            fn keychain_get(&self, _key: &str) -> Result<Option<String>, CoreError> {
+                panic!("notes search must never read provider credentials");
+            }
+            fn keychain_delete(&self, _key: &str) -> Result<(), CoreError> {
+                panic!("notes search must never touch the keychain");
+            }
+            fn open_url(&self, _url: &str) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _title: &str,
+                _body: &str,
+                _target: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(&self, _name: &str) -> Result<PathBuf, CoreError> {
+                Err(CoreError::Unsupported("unused".to_owned()))
+            }
+            fn exclude_from_backup(&self, _path: &Path) -> Result<(), CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _count: Option<u32>) -> Result<(), CoreError> {
+                Ok(())
+            }
+        }
+
+        let mut vault = test_vault("lexical-only-no-embed");
+        vault.id = crate::ids::new_ulid();
+        let data_dir = vault.root.join(".test-data");
+        std::fs::create_dir_all(&data_dir).expect("data dir");
+        keeper_core::registry::set_embedding_model(
+            &data_dir,
+            Some(keeper_core::registry::EmbeddingModel {
+                provider: "unreachable-provider".to_owned(),
+                model: "nomic-embed-text".to_owned(),
+            }),
+        )
+        .expect("saved model setting");
+        let text = "---\nid: note-a\n---\n# Harbour\nBoats anchored in Gdansk.\n";
+        write_note(&vault, "harbour.md", text).expect("fixture note");
+        let note = index_written("harbour.md", text, &vault.spaces_prefix());
+        let mut state = ReconcilerState::default();
+        state.entries.insert(note.path.clone(), note.clone());
+        let writer: SearchWriter = Arc::new(Mutex::new(None));
+        let (search_tx, search_rx) = watch::channel(NoteSearchStateVm {
+            vault_id: vault.id.clone(),
+            phase: "indexing".into(),
+            indexed: 0,
+            total: 0,
+            embedded: 0,
+            embeddable: 0,
+            model: String::new(),
+            sentence: String::new(),
+        });
+        assert!(
+            sync_search(
+                &vault,
+                &LeftOut::default(),
+                &state,
+                &writer,
+                &search_tx,
+                None,
+                false
+            )
+            .await
+        );
+        // Even if vectors existed and phase claimed "meaning", query path stays lexical-only.
+        {
+            let mut guard = writer.lock().expect("lock");
+            let index = guard.as_mut().expect("index");
+            let pending = index
+                .chunks_without_vectors("nomic-embed-text", 10)
+                .expect("pending");
+            let rows: Vec<_> = pending
+                .into_iter()
+                .map(|c| (c.rowid, c.text_hash, vec![1.0, 0.0]))
+                .collect();
+            index
+                .put_vectors("nomic-embed-text", &rows)
+                .expect("vectors");
+        }
+        search_tx.send_modify(|vm| {
+            vm.phase = "meaning".into();
+            vm.model = "nomic-embed-text".into();
+        });
+        let (_, index_rx) = watch::channel(IndexBuilder::from_entries(vec![note]).snapshot());
+        let (_, progress_rx) = watch::channel(NoteIndexProgressVm {
+            vault_id: vault.id.clone(),
+            scanned: 1,
+            total_estimate: 1,
+            phase: "ready".into(),
+        });
+        let (work, _receiver) = mpsc::unbounded_channel();
+        registry().insert(
+            vault.id.clone(),
+            Slot {
+                vault: vault.clone(),
+                index: index_rx,
+                progress: progress_rx,
+                search: search_rx,
+                heads: Arc::new(HashMap::new()),
+                work,
+            },
+        );
+
+        let platform = NoCredentialPlatform(data_dir);
+        let req = NoteQueryReq {
+            space_terms: true,
+            sort: None,
+            vault_ids: vec![vault.id.clone()],
+            include_private: false,
+            text: Some("Gdansk".into()),
+            hide_service_files: false,
+            tags: BTreeMap::new(),
+            spaces: Vec::new(),
+            origin: None,
+            flags: Vec::new(),
+            offset: 0,
+            limit: 20,
+        };
+        let answer = crate::notes_ipc::project_vaults(&platform, &vault, &req)
+            .await
+            .expect("lexical list");
+        assert_eq!(answer.notice, None);
+        assert_eq!(answer.rows.len(), 1);
+        assert_eq!(
+            answer.rows[0].hit.as_ref().map(|hit| hit.why.as_str()),
+            Some("words")
+        );
+
+        registry().remove(&vault.id);
+        drop(writer);
+        std::fs::remove_dir_all(&vault.root).ok();
+    }
+
+    /// Strip comments and `#[cfg(test)]` items from Rust source while respecting
+    /// string, raw-string, and character literals so braces inside literals
+    /// never confuse test-module skipping.
+    fn strip_comments_and_cfg_test(source: &str) -> String {
+        fn skip_literal_or_comment(bytes: &[u8], i: usize) -> Option<(usize, bool)> {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                return Some((j, true));
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                let mut j = i + 2;
+                let mut depth = 1usize;
+                while j + 1 < bytes.len() && depth > 0 {
+                    if bytes[j] == b'/' && bytes[j + 1] == b'*' {
+                        depth += 1;
+                        j += 2;
+                    } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
+                        depth -= 1;
+                        j += 2;
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some((j, true));
+            }
+            // Raw strings: r"...", r#"..."#, br"...", br#"..."#
+            let raw_start = if bytes[i] == b'r' {
+                Some(i + 1)
+            } else if i + 1 < bytes.len() && bytes[i] == b'b' && bytes[i + 1] == b'r' {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = raw_start {
+                let prev_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                if !prev_ident {
+                    let mut hashes = 0usize;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        hashes += 1;
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        j += 1;
+                        while j < bytes.len() {
+                            if bytes[j] == b'"' {
+                                let mut k = j + 1;
+                                let mut matched = 0usize;
+                                while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                    matched += 1;
+                                    k += 1;
+                                }
+                                if matched == hashes {
+                                    return Some((k, false));
+                                }
+                            }
+                            j += 1;
+                        }
+                        return Some((bytes.len(), false));
+                    }
+                }
+            }
+            // Regular or byte string literal.
+            let str_start = if bytes[i] == b'"' {
+                Some(i + 1)
+            } else if i + 1 < bytes.len() && bytes[i] == b'b' && bytes[i + 1] == b'"' {
+                let prev_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                (!prev_ident).then_some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut j) = str_start {
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                    } else if bytes[j] == b'"' {
+                        return Some((j + 1, false));
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Some((bytes.len(), false));
+            }
+            // Character / byte literal (distinguished from lifetimes like `'a`).
+            let char_start = if bytes[i] == b'\'' {
+                Some(i + 1)
+            } else if i + 1 < bytes.len() && bytes[i] == b'b' && bytes[i + 1] == b'\'' {
+                let prev_ident =
+                    i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+                (!prev_ident).then_some(i + 2)
+            } else {
+                None
+            };
+            if let Some(j) = char_start {
+                if j < bytes.len() && bytes[j] == b'\\' {
+                    let mut k = j + 2;
+                    while k < bytes.len() && bytes[k] != b'\'' && bytes[k] != b'\n' {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b'\'' {
+                        return Some((k + 1, false));
+                    }
+                } else if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                    return Some((j + 2, false));
+                }
+            }
+            None
+        }
+
+        fn skip_ws_and_comments(bytes: &[u8], mut i: usize) -> usize {
+            while i < bytes.len() {
+                if bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                } else if let Some((next, true)) = skip_literal_or_comment(bytes, i) {
+                    i = next;
+                } else {
+                    break;
+                }
+            }
+            i
+        }
+
+        fn skip_balanced(bytes: &[u8], i: usize, open: u8, close: u8) -> usize {
+            let mut j = i + 1;
+            let mut depth = 1usize;
+            while j < bytes.len() && depth > 0 {
+                if let Some((next, _)) = skip_literal_or_comment(bytes, j) {
+                    j = next;
+                } else if bytes[j] == open {
+                    depth += 1;
+                    j += 1;
+                } else if bytes[j] == close {
+                    depth -= 1;
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            j
+        }
+
+        fn is_cfg_test_attr(attr_body: &str) -> bool {
+            // Strip ONLY pure `#[cfg(test)]`: predicates like
+            // `#[cfg(any(test, feature = "foo"))]` or `#[cfg(any(desktop, test))]`
+            // compile in production builds and must remain scanned.
+            let compact: String = attr_body.chars().filter(|c| !c.is_whitespace()).collect();
+            compact == "cfg(test)"
+        }
+
+        fn skip_item(bytes: &[u8], mut i: usize) -> usize {
+            loop {
+                i = skip_ws_and_comments(bytes, i);
+                if i + 1 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'[' {
+                    i = skip_balanced(bytes, i + 1, b'[', b']');
+                } else {
+                    break;
+                }
+            }
+            while i < bytes.len() {
+                if let Some((next, _)) = skip_literal_or_comment(bytes, i) {
+                    i = next;
+                } else if bytes[i] == b'{' {
+                    return skip_balanced(bytes, i, b'{', b'}');
+                } else if bytes[i] == b';' {
+                    return i + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            bytes.len()
+        }
+
+        let bytes = source.as_bytes();
+        let mut out = String::with_capacity(source.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some((next, is_comment)) = skip_literal_or_comment(bytes, i) {
+                if is_comment {
+                    out.push(' ');
+                } else {
+                    out.push_str(&source[i..next]);
+                }
+                i = next;
+                continue;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'#' && bytes[i + 1] == b'[' {
+                let end = skip_balanced(bytes, i + 1, b'[', b']');
+                let attr_body = &source[i + 2..end.saturating_sub(1)];
+                if is_cfg_test_attr(attr_body) {
+                    i = skip_item(bytes, end);
+                    out.push(' ');
+                    continue;
+                }
+            }
+            let ch = source[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn notes_embed_violations(source: &str, check_vector_query: bool) -> Vec<&'static str> {
+        let code = strip_comments_and_cfg_test(source);
+        // Compact out whitespace so multiline or spaced paths like
+        // `providers :: embed` or `embed :: embed (` cannot slip past.
+        let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        let embed_call = concat!("embed", "::embed(");
+        let discover_call = concat!("discover", "::models(");
+        let providers_embed = concat!("providers", "::embed");
+        let providers_discover = concat!("providers", "::discover");
+        let providers_glob = concat!("providers", "::*");
+        let providers_group = concat!("providers", "::{");
+        let embeddings_route = concat!("v1/", "embeddings");
+        let cosine_top = concat!("cosine_top_", "k(");
+        let cosine_notes = concat!("cosine_", "notes(");
+
+        let mut found = Vec::new();
+        if compact.contains(embed_call) {
+            found.push("embed::embed(");
+        }
+        if compact.contains(discover_call) {
+            found.push("discover::models(");
+        }
+        if compact.contains(providers_embed) {
+            found.push("providers::embed");
+        }
+        if compact.contains(providers_discover) {
+            found.push("providers::discover");
+        }
+        if compact.contains(providers_glob) {
+            found.push("providers::*");
+        }
+        // Catch grouped and nested grouped imports such as
+        // `use keeper_core::providers::{embed, store};`,
+        // `use keeper_core::{providers::{embed, store}};`, and
+        // `use keeper_core::providers::{http::{client}, embed as e};`.
+        let mut rest = compact.as_str();
+        while let Some(at) = rest.find(providers_group) {
+            let after = &rest[at + providers_group.len()..];
+            let mut depth = 1usize;
+            let mut end = None;
+            let mut top_level_entries = Vec::new();
+            let mut entry_start = 0usize;
+            for (idx, ch) in after.char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            top_level_entries.push(&after[entry_start..idx]);
+                            end = Some(idx);
+                            break;
+                        }
+                    }
+                    ',' if depth == 1 => {
+                        top_level_entries.push(&after[entry_start..idx]);
+                        entry_start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            let mentions_blocked = top_level_entries.into_iter().any(|entry| {
+                let head = entry
+                    .split('{')
+                    .next()
+                    .unwrap_or(entry)
+                    .split("as")
+                    .next()
+                    .unwrap_or(entry);
+                head == "embed"
+                    || head.starts_with("embed::")
+                    || head == "discover"
+                    || head.starts_with("discover::")
+                    || head == "*"
+            });
+            if mentions_blocked {
+                found.push("providers::{..., embed|discover}");
+                break;
+            }
+            let Some(close) = end else {
+                break;
+            };
+            rest = &after[close + 1..];
+        }
+        if compact.contains(embeddings_route) {
+            found.push("v1/embeddings");
+        }
+        if check_vector_query && (compact.contains(cosine_top) || compact.contains(cosine_notes)) {
+            found.push("vector semantic query");
+        }
+        found
+    }
+
+    /// Source guard: Notes production code in `keeper/src/notes_*.rs` and
+    /// `keeper-notes/src/**/*.rs` must never call or import the embedding
+    /// provider (including via aliases or grouped imports) and Notes shell code
+    /// must never run semantic vector queries.
+    #[test]
+    fn no_notes_embed_calls_in_production() {
+        // Prove the guard itself catches real calls, aliases, grouped imports,
+        // and whitespace-split paths while ignoring `#[cfg(test)]` and comments.
+        let direct = format!("fn f() {{ {}::embed(c, e, r); }}", "embed");
+        assert!(!notes_embed_violations(&direct, false).is_empty());
+        let qualified = format!(
+            "fn f() {{ keeper_core::{}::embed::embed(c, e, r); }}",
+            "providers"
+        );
+        assert!(!notes_embed_violations(&qualified, false).is_empty());
+        let aliased = format!(
+            "use keeper_core::{}::embed as em; fn f() {{ em::embed(); }}",
+            "providers"
+        );
+        assert!(!notes_embed_violations(&aliased, false).is_empty());
+        let grouped = format!("use keeper_core::{}::{{store, embed as em}};", "providers");
+        assert!(!notes_embed_violations(&grouped, false).is_empty());
+        let nested_grouped = format!(
+            "use keeper_core::{{{}::{{http::{{client}}, embed}}}};",
+            "providers"
+        );
+        assert!(!notes_embed_violations(&nested_grouped, false).is_empty());
+        let nested_outer = format!("use keeper_core::{{{}::{{embed, store}}}};", "providers");
+        assert!(!notes_embed_violations(&nested_outer, false).is_empty());
+        let cfg_any_test = format!(
+            "#[cfg(any(test, feature = \"foo\"))]\nfn sneaky() {{ {}::embed(c, e, r); }}\n",
+            "embed"
+        );
+        assert!(!notes_embed_violations(&cfg_any_test, false).is_empty());
+        let benign_providers = format!(
+            "use keeper_core::{}::{{store::{{get_provider}}, http::client}};",
+            "providers"
+        );
+        assert!(notes_embed_violations(&benign_providers, false).is_empty());
+        let spaced = format!("fn f() {{ {} :: embed (c, e, r); }}", "embed");
+        assert!(!notes_embed_violations(&spaced, false).is_empty());
+        let discover_direct = format!("fn f() {{ {}::models(c, e); }}", "discover");
+        assert!(!notes_embed_violations(&discover_direct, false).is_empty());
+        let discover_grouped = format!("use keeper_core::{}::{{store, discover}};", "providers");
+        assert!(!notes_embed_violations(&discover_grouped, false).is_empty());
+        let in_test_only = format!(
+            "// {}::embed(comment)\nfn prod() {{}}\n#[cfg(test)]\nmod tests {{\n    fn t() {{ let _ = \"}}\"; {}::embed(c, e, r); }}\n}}\n",
+            "providers", "embed"
+        );
+        assert!(notes_embed_violations(&in_test_only, true).is_empty());
+
+        fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir)
+                .unwrap_or_else(|e| panic!("notes embed guard: cannot read {}: {e}", dir.display()))
+            {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    collect_rs(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default();
+                    if name != "tests.rs" && !name.ends_with("_tests.rs") {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let shell_src = manifest.join("src");
+        let notes_crate_src = manifest.join("../keeper-notes/src");
+        assert!(shell_src.is_dir(), "missing {}", shell_src.display());
+        assert!(
+            notes_crate_src.is_dir(),
+            "missing {}",
+            notes_crate_src.display()
+        );
+
+        let mut shell_files = Vec::new();
+        for entry in std::fs::read_dir(&shell_src).expect("read shell src") {
+            let path = entry.expect("dir entry").path();
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            if path.is_file()
+                && name.starts_with("notes_")
+                && name.ends_with(".rs")
+                && !name.ends_with("_tests.rs")
+            {
+                shell_files.push(path);
+            }
+        }
+        assert!(
+            shell_files.contains(&shell_src.join("notes_ipc.rs"))
+                && shell_files.contains(&shell_src.join("notes_vault.rs")),
+            "notes embed guard must scan notes_ipc.rs and notes_vault.rs: {shell_files:?}"
+        );
+
+        let mut crate_files = Vec::new();
+        collect_rs(&notes_crate_src, &mut crate_files);
+        assert!(
+            crate_files.contains(&notes_crate_src.join("search_index.rs")),
+            "notes embed guard must scan keeper-notes/src/search_index.rs"
+        );
+
+        for file in &shell_files {
+            let source = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
+            let violations = notes_embed_violations(&source, true);
+            assert!(
+                violations.is_empty(),
+                "Notes embedding kill-switch violated in {}: {violations:?}",
+                file.display()
+            );
+        }
+        for file in &crate_files {
+            let source = std::fs::read_to_string(file)
+                .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
+            let violations = notes_embed_violations(&source, false);
+            assert!(
+                violations.is_empty(),
+                "Notes embedding kill-switch violated in {}: {violations:?}",
+                file.display()
+            );
         }
     }
 }

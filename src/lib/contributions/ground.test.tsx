@@ -29,6 +29,7 @@ import {
 import { isQuiet } from "@/lib/quiet";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { clearWindowPlace, readWindowPlace } from "@/lib/room/place-of-window";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -69,8 +70,10 @@ vi.mock("@/lib/contributions/journey-shell", () => ({
     map.rooms = rooms ?? null;
     if (room !== null) map.seenWidths.push({ view: room.view, width: room.width });
     map.failed = onFailed;
+    // biome-ignore lint/correctness/useExhaustiveDependencies: report ready once per mock mount, matching JourneyView's RiverReady
     useEffect(() => {
       map.mounts += 1;
+      onFailed(false);
     }, []);
     useLayoutEffect(() => room?.door.place(FACE), [room]);
     return (
@@ -140,6 +143,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearMocks();
+  riverFailureStore.getState().setFailed(false);
   clearWindowPlace();
   homeStore.getState().reset();
   resetPanelsStoreForTest();
@@ -417,6 +421,58 @@ describe("leaving", () => {
     expect(view()).toBe("inbox");
   });
 
+  it("lets a superseding setView(RIVER_VIEW, onCommit) replace an earlier pending toMap step while keeping bare setView(RIVER_VIEW) plain (R4)", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    const commits: string[] = [];
+    // 1. First onCommit targeting the map (e.g. window.show #1).
+    act(() =>
+      primaryViewStore.getState().setView("journey" as PrimaryView, () => commits.push("first")),
+    );
+    // 2. Superseding onCommit targeting the map (e.g. window.show #2 or goBack) replaces #1.
+    act(() =>
+      primaryViewStore.getState().setView("journey" as PrimaryView, () => commits.push("second")),
+    );
+    // 3. A bare setView(RIVER_VIEW) without onCommit stays plain and does NOT displace #2.
+    act(() => primaryViewStore.getState().setView("journey" as PrimaryView));
+    expect(commits).toEqual([]);
+
+    await act(async () => answer(true));
+    expect(view()).toBe("journey");
+    expect(commits).toEqual(["second"]);
+  });
+
+  it("skips onCommit if leaveHiddenView synchronously reverts a target view hidden while holdViewDoor was pending (R4)", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    const committed = vi.fn();
+    act(() => primaryViewStore.getState().setView("inbox", committed));
+    // Home hides "inbox" before the standing room approves leaving.
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox"] })));
+    await act(async () => answer(true));
+    // `leaveHiddenView` synchronously reverted the switch back to "sync", so `onCommit` never ran.
+    expect(view()).toBe("sync");
+    expect(committed).not.toHaveBeenCalled();
+  });
+
   it("defers opener focus until held Escape or Enter is released, and respects intervening focus", async () => {
     render(<AppShell />);
     go("journey");
@@ -647,13 +703,25 @@ describe("leaving", () => {
 describe("without a map", () => {
   it("draws the view as ever once the map failed, and tries the map again from the River", async () => {
     await opened();
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "there",
+    );
     await act(async () => map.failed?.(true));
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-here",
+    );
     expect(roomBox()).toBeNull();
     expect(screen.queryByRole("region", { name: "River" })).toBeNull();
     expect(screen.getByRole("region", { name: "Queue" })).toBeInTheDocument();
     expect(kept).toEqual(["the words"]);
     go("journey");
     expect(screen.getByRole("region", { name: "River" })).toBeInTheDocument();
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "there",
+    );
     go("sync");
     await inRoom();
   });
@@ -661,6 +729,10 @@ describe("without a map", () => {
   it("draws every view as ever where this device's home hides the River", () => {
     act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["journey"] })));
     render(<AppShell />);
+    expect(document.querySelector("[data-river-state]")).toHaveAttribute(
+      "data-river-state",
+      "not-here",
+    );
     go("sync");
     expect(screen.getByRole("region", { name: "Queue" })).toBeInTheDocument();
     expect(document.querySelector('[data-slot="ground"]')).toBeNull();
@@ -885,5 +957,19 @@ describe("RoomGround bridge for Back and Forward", () => {
     expect(box()).not.toHaveAttribute("data-hidden");
     act(() => map.room?.door.makeWay(false));
     expect(box()).not.toHaveAttribute("data-hidden");
+  });
+
+  it("mirrors Ground's mount lifecycle into riverGroundStore so non-room views keep Linux Alt+1..5 live (B2)", async () => {
+    expect(riverGroundStore.getState().mounted).toBe(false);
+    await opened();
+    expect(riverGroundStore.getState().mounted).toBe(true);
+
+    // Leaving Ground for a non-room view (Settings) unmounts Ground and clears mounted.
+    go("settings");
+    await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(false));
+
+    // Returning to a room over the River mounts Ground again.
+    go("sync");
+    await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(true));
   });
 });

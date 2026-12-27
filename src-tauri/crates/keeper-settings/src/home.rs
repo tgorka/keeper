@@ -566,18 +566,34 @@ fn choice_state_for_key(
 }
 
 pub(crate) fn doc_status(target: &Target<'_>, key: &'static str) -> Option<HomeChoiceStatusVm> {
-    if held(target.waiting, key).ok().flatten().is_some() {
-        return Some(if connected(target.source) {
-            HomeChoiceStatusVm {
-                state: HomeChoiceStatusKind::Publishing,
-                sentence: "Publishing…".to_owned(),
-            }
-        } else {
-            HomeChoiceStatusVm {
-                state: HomeChoiceStatusKind::Waiting,
-                sentence: "Waiting. It is published when this device is online.".to_owned(),
-            }
-        });
+    match held(target.waiting, key) {
+        Ok(Some(_)) => {
+            return Some(if connected(target.source) {
+                HomeChoiceStatusVm {
+                    state: HomeChoiceStatusKind::Publishing,
+                    sentence: "Publishing…".to_owned(),
+                }
+            } else {
+                HomeChoiceStatusVm {
+                    state: HomeChoiceStatusKind::Waiting,
+                    sentence: "Waiting. It is published when this device is online.".to_owned(),
+                }
+            });
+        }
+        Ok(None) => {}
+        Err(err) => {
+            tracing::warn!(
+                domain = %target.source.database,
+                key,
+                error = %err,
+                "home: waiting document could not be read"
+            );
+            return Some(HomeChoiceStatusVm {
+                state: HomeChoiceStatusKind::Refused,
+                sentence: "Not published. This waiting document could not be read on this device."
+                    .to_owned(),
+            });
+        }
     }
     let writes = target.source.replica.row_writes(TABLE, key, None).ok()?;
     if !writes.pending.is_empty() {
@@ -695,9 +711,26 @@ fn document_with_waiting<T>(
     faults: &mut Vec<HomeFaultVm>,
     parse: impl FnOnce(&str) -> Result<T, HomeFault>,
 ) -> (Option<T>, Option<String>) {
-    let waiting_text = waiting_dir.and_then(|dir| held(dir, key).ok().flatten().map(|w| w.text));
-    let raw: Result<String, String> = match waiting_text {
-        Some(text) => Ok(text),
+    let waiting_result = match waiting_dir {
+        Some(dir) => match held(dir, key) {
+            Ok(Some(waiting)) => Some(Ok(waiting.text)),
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(
+                    domain = source.domain,
+                    key,
+                    error = %err,
+                    "home: waiting document could not be read"
+                );
+                Some(Err(
+                    "This waiting document could not be read on this device.".to_owned(),
+                ))
+            }
+        },
+        None => None,
+    };
+    let raw: Result<String, String> = match waiting_result {
+        Some(result) => result,
         None => {
             let Some(row) = rows
                 .iter()

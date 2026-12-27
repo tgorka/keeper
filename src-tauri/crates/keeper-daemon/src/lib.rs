@@ -555,6 +555,8 @@ type Wired = Box<dyn FnOnce(&LocalDispatcher)>;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests_account_settings;
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_addresses;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests_calendar;

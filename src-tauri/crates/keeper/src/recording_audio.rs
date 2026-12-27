@@ -184,6 +184,7 @@ pub async fn recording_audio_start(
         audio_extension: "m4a",
         pause: None,
         writers: None,
+        warning: None,
     };
     let status = begin(app, &state, telemetry.inner(), session).await?;
     remember_destination(&state, start.profile_id).await;
@@ -357,16 +358,17 @@ async fn begin(
     sidecar_begin(app, state, telemetry, session).await
 }
 
+/// Said where the system lets keeper hear no microphone.
+pub(crate) const NO_MICROPHONE: &str = "keeper may not use the microphone. Allow it in System \
+     Settings, Privacy & Security, Microphone.";
+
 /// Why a Mac would record nothing of what was asked for, by what the OS answered: the
 /// sidecar hears what the computer plays through ScreenCaptureKit, which is Screen
 /// Recording's to allow (`screen` is `None` where that was not asked for).
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 fn sidecar_refusal(microphone: TccPermission, screen: Option<bool>) -> Option<&'static str> {
     if microphone != TccPermission::Granted {
-        return Some(
-            "keeper may not use the microphone. Allow it in System Settings, Privacy & Security, \
-             Microphone.",
-        );
+        return Some(NO_MICROPHONE);
     }
     (screen == Some(false)).then_some(
         "keeper may not hear what the computer plays. Allow it in System Settings, Privacy & \
@@ -676,7 +678,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn nothing_asked() -> SessionStart {
         SessionStart {
             target: Some(RecordingTargetVm::AudioOnly),
@@ -695,6 +696,39 @@ mod tests {
             audio_extension: "m4a",
             pause: None,
             writers: None,
+            warning: None,
+        }
+    }
+
+    /// The system allows no microphone. What else was asked for is recorded, and the
+    /// session does not ask for the microphone again: on macOS 13 and 14 that ends it all.
+    #[test]
+    fn a_refused_microphone_is_taken_out_of_the_session() {
+        let start = |target, computer| SessionStart {
+            target: Some(target),
+            system_audio: Some(computer),
+            microphone_device_id: Some("theirs".to_owned()),
+            ..nothing_asked()
+        };
+        let screen = || RecordingTargetVm::Display {
+            display_id: Some(1),
+        };
+        for (session, goes_on) in [
+            (start(screen(), true), true),
+            (start(screen(), false), true),
+            (start(RecordingTargetVm::AudioOnly, true), true),
+            (start(RecordingTargetVm::AudioOnly, false), false),
+        ] {
+            let computer = session.system_audio;
+            let without = ipc::recording::without_the_microphone(session);
+            assert_eq!(without.is_some(), goes_on);
+            let Some(without) = without else { continue };
+            assert_eq!(without.microphone_enabled, Some(false));
+            assert_eq!(without.microphone_device_id, None);
+            assert_eq!(without.system_audio, computer);
+            assert!(without
+                .warning
+                .is_some_and(|said| said.contains("without your microphone")));
         }
     }
 

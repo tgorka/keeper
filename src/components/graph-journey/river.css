@@ -1970,6 +1970,11 @@
     order: -2;
     justify-content: center;
   }
+
+  /* The bank holds folders alone, so the sign of one says nothing there, and a short name was cut for it. */
+  .journey-plane .journey-stone[data-place="right"]:not(.place-link) .journey-kind {
+    display: none;
+  }
 }
 
 /* ── Blended in-map scrollable leaf & filter stone face (0.14.2 Astra 6.3 xhigh design) ──── */

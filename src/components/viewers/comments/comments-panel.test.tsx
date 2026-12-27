@@ -10,6 +10,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
+import { keptTextsStore, resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import type { PassageComment, PassageSelection } from "@/lib/viewers/comment-types";
 import { CommentsPanel } from "./comments-panel";
 
@@ -179,5 +180,65 @@ describe("CommentsPanel (story 1.4, reusable by story 1.5)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Put in the chat" }));
     await waitFor(() => expect(screen.queryByText("Second note.")).not.toBeInTheDocument());
     expect(onPutInChat.mock.calls[1]?.[0]).toContain("Second note.");
+  });
+
+  it("persists unfinished passage-comment composer text on an owned HeldWords and settles on Add or Cancel (Important #8)", () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    const selection: PassageSelection = {
+      quote: "The low sun.",
+      anchor: { kind: "selector", selector: "p" },
+      surface: "html",
+    };
+
+    // Typing into the composer persists immediately to Rust recovery storage (survives stop/restart).
+    const first = render(<Harness selection={selection} initialComposing />);
+    const input = screen.getByLabelText("Your comment");
+    fireEvent.change(input, { target: { value: "Half-written critique before stop" } });
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [
+          expect.objectContaining({
+            domain: "comments:draft",
+            name: "Comment draft on Winter light.html",
+            text: expect.stringContaining("Half-written critique before stop"),
+          }),
+        ],
+      },
+    ]);
+    const draftId = untold()[0].texts[0].id;
+
+    // Unmounting before Add loosens the draft so it is offered for copy recovery.
+    first.unmount();
+    expect(untold()[0]?.loose).toContain(draftId);
+    expect(keptTextsStore.getState().offers).toContainEqual(
+      expect.objectContaining({
+        id: draftId,
+        text: expect.stringContaining("Half-written critique before stop"),
+      }),
+    );
+
+    // Submitting with Add settles the unfinished composer draft cleanly.
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    const second = render(<Harness selection={selection} initialComposing />);
+    const secondInput = screen.getByLabelText("Your comment");
+    fireEvent.change(secondInput, { target: { value: "Finished comment" } });
+    const addedId = untold()[0].texts[0].id;
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id: addedId }] }]);
+    second.unmount();
+
+    // Cancelling with Escape settles the unfinished composer draft cleanly too.
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    const third = render(<Harness selection={selection} initialComposing />);
+    const thirdInput = screen.getByLabelText("Your comment");
+    fireEvent.change(thirdInput, { target: { value: "Cancelled draft" } });
+    const cancelledId = untold()[0].texts[0].id;
+    fireEvent.keyDown(thirdInput, { key: "Escape" });
+    expect(untold()).toMatchObject([{ turn: 3, texts: [], ended: [{ id: cancelledId }] }]);
+    third.unmount();
   });
 });

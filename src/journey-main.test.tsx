@@ -4,7 +4,8 @@
  * River view mounts at the node it focuses with the breadcrumb from the domain's root, and the
  * document's title follows the focus. A link that opens no node says so, under a crumb.
  */
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
 import type { GraphRiverInput } from "@/lib/core/gen/operations";
@@ -61,6 +62,12 @@ afterEach(() => {
 });
 
 describe("the journey window's entry", () => {
+  it("shows what keeper has to say of the text that is written in it", async () => {
+    render(<JourneyWindow search="" />);
+    act(() => void toast.error("The disk is full. Save the file."));
+    expect(await screen.findByText("The disk is full. Save the file.")).toBeVisible();
+  });
+
   it("reads its link from the URL and titles a focus", () => {
     expect(linkOf(`?link=${encodeURIComponent(VIEW_LINK)}`)).toBe(VIEW_LINK);
     expect(linkOf("?link=")).toBeNull();

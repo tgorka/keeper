@@ -58,8 +58,11 @@ mod debug_log;
 // (Lane L): every target, `None`/no-op off the desktop.
 mod desktop_facts;
 mod failure_notice;
-// What the windows still write when keeper ends. Every target: a phone's pages are the same.
-mod last_words;
+// What closing keeper costs a person, window by window, and the texts of files nobody
+// saved, which it does not cost them; and whose they are. Every target.
+mod authors;
+mod close_work;
+mod kept_texts;
 #[cfg(desktop)]
 #[cfg(target_os = "macos")]
 mod pdf_export;
@@ -204,6 +207,10 @@ mod voice_android;
 #[cfg(target_os = "ios")]
 mod voice_ios;
 mod wet_ink_ipc;
+// What the page asks of the Android around it, and the commands it asks with.
+#[cfg(target_os = "android")]
+mod page_android;
+mod page_ipc;
 // The island (Story 65.5, AD-194): the Live Activity that shows the phone's
 // ear on the lock screen and in the Dynamic Island. iOS-only, like the port
 // it mirrors; the decision is `keeper_recordings::voice::island`.
@@ -725,6 +732,9 @@ pub fn run_with(mode: Mode) {
     // The wet stroke's layer in front of a Keeperbook page (story 4.2).
     #[cfg(target_os = "android")]
     let builder = builder.plugin(ink_android::plugin());
+    // What the page asks of the Android around it.
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(page_android::plugin());
     // Opt-in launch-at-login (Story 10.3, FR-53, AD-25). The autostart plugin owns
     // the LaunchAgent state authoritatively; it is off by default and only ever
     // toggled by an explicit user action via the `launch_at_login_set` command.
@@ -973,6 +983,11 @@ pub fn run_with(mode: Mode) {
             } else {
                 hq_ipc::init_shell();
             }
+            // Whose texts the windows hold, and may be offered.
+            match app.state::<ipc::AppState>().platform.data_dir() {
+                Ok(dir) => hq_ipc::follow_who(dir),
+                Err(error) => tracing::error!(%error, "nobody can be told whose texts are whose"),
+            }
             // Its files answer keeper's window as on a laptop (D-108).
             #[cfg(not(desktop))]
             phone_core::start(app.handle());
@@ -1050,6 +1065,7 @@ pub fn run_with(mode: Mode) {
                 app.on_menu_event(|app, event| {
                     menu::handle_menu_event(app, event.id().as_ref());
                 });
+                menu::watch_menu(app.handle().clone());
             }
 
             // The Linux session's window (Lane L): no toolkit title bar under a
@@ -1355,12 +1371,11 @@ pub fn run_with(mode: Mode) {
         // Any window: its Core API watches end with it (KD/AD-2).
         if matches!(event, WindowEvent::Destroyed) {
             core_ipc::close_webview(window.label());
-            last_words::gone(window.label());
+            close_work::gone(window.label());
         }
         if window.label() == "main" {
             match event {
                 WindowEvent::Destroyed => {
-                    window_launch::clear_unsaved_files();
                     let _ = window
                         .state::<std::sync::Arc<keeper_telemetry::Telemetry>>()
                         .study_stop();

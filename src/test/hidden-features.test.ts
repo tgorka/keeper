@@ -50,7 +50,7 @@ import { homeStore } from "@/lib/stores/home";
 import { newChatStore } from "@/lib/stores/new-chat";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
-import { type PrimaryView, primaryViewStore } from "@/lib/stores/primary-view";
+import { type PrimaryView, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { roomsStore } from "@/lib/stores/rooms";
 import { searchStore } from "@/lib/stores/search";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
@@ -69,11 +69,11 @@ const called = () =>
 const hide = (...hiddenViews: string[]) => homeStore.getState().applyHome(homeVm({ hiddenViews }));
 
 /** One sentence said, the person where they were, nothing opened, nothing called. */
-function expectOnlySaid(view: PrimaryView) {
+function expectOnlySaid(view: PrimaryView, stay: PrimaryView = HERE) {
   expect(vi.mocked(toast).mock.calls.map(([sentence]) => sentence)).toEqual([
     hiddenViewSentence(view),
   ]);
-  expect(primaryViewStore.getState().view).toBe(HERE);
+  expect(primaryViewStore.getState().view).toBe(stay);
   expect(called()).toEqual([]);
   expect(newChatStore.getState().isOpen).toBe(false);
   expect(searchStore.getState().isOpen).toBe(false);
@@ -100,6 +100,7 @@ beforeEach(() => {
 it("names each view as the shell registry does", () => {
   const titles = shellRegistryStore.getState().registry?.views.map(({ id, title }) => [id, title]);
   expect(Object.fromEntries(titles ?? [])).toMatchObject(VIEW_NAME);
+  expect(hiddenViewSentence(RIVER_VIEW)).toBe("keeper does not show River on this device.");
 });
 
 describe("registry actions: the palette, the native menu, the tray", () => {
@@ -131,9 +132,11 @@ describe("registry actions: the palette, the native menu, the tray", () => {
     (entry): entry is [string, PrimaryView] => entry[1] !== null && entry[0] !== "recording-stop",
   );
   it.each(ofAView)("%s does nothing with %s hidden but say so", async (id, view) => {
+    const stay: PrimaryView = view === HERE ? "inbox" : HERE;
+    primaryViewStore.setState({ view: stay });
     hide(view);
     await dispatchPaletteAction(id, ROOM);
-    expectOnlySaid(view);
+    expectOnlySaid(view, stay);
   });
 
   it("stops a recording that is still running, whatever is hidden", async () => {

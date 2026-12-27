@@ -205,8 +205,19 @@ pub static STORES: &[Store] = &[
     shell("sealed-files/", Bodies, Unsent, Replace, Folder),
     shell("bots/attachments/", Bodies, Unsent, Overwrite, Folder),
     // One unsaved text per file. Each recording entry holds its folder and retry state.
-    shell("unsaved-files/unknown-*.json", State, Unsent, Replace, Sealed),
-    shell("unsaved-files/unknown-*.tmp", State, Unsent, CreateNew, Sealed),
+    // Its author, as a hash, and its own id. Whatever is no text is set aside and kept.
+    shell("unsaved-files/*.json", State, Unsent, Replace, Sealed),
+    shell("unsaved-files/*.tmp", State, Unsent, CreateNew, Sealed),
+    shell("unsaved-files/*.unread", State, Unsent, Replace, Sealed),
+    // Who worked here last, as a hash.
+    shell("unsaved-files/last-here", State, Rebuildable, Overwrite, Sealed),
+    shell(
+        "unsaved-files/kept.lock",
+        Lock,
+        Rebuildable,
+        FileLock,
+        Plain("coordinate access to unsaved-files before reading or writing"),
+    ),
     shell("unfinished-recordings/*.json", State, Local, Replace, Sealed),
     shell("unfinished-recordings/*.tmp", State, Local, Overwrite, Sealed),
     shell("unfinished-recordings/*.lock", Lock, Rebuildable, FileLock, Plain("coordinate the window and recorder while finishing a session")),
@@ -219,6 +230,7 @@ pub static STORES: &[Store] = &[
 
     // Staged files that can remain after an interrupted write.
     shell(".settings-device-id.tmp", State, Local, Overwrite, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
+    shell(".settings-preview-staging/", State, Rebuildable, CreateNew, Plain("ephemeral offline dry-run copy, refused on protected devices")),
     shell(".telemetry-*.tmp", State, Local, CreateNew, Plain("honour consent at startup")),
     shell(".keeper.*.tmp", State, Local, Overwrite, Sealed),
 
@@ -283,6 +295,7 @@ pub static STORES: &[Store] = &[
     daemon("hq", "hq/last-server.json", State, Local, Replace, Sealed),
     daemon("hq", "hq/servers/*/authorization.json", State, Local, Replace, Plain("read by the extension and the closed service")),
     daemon("accounts", "hq/servers/*/domains.json", State, Rebuildable, Replace, Plain("read by the extension and the closed service")),
+    daemon("hq", "hq/servers/*.waiting-stale.json", State, Local, Replace, Plain("read beside server directories before opening replicas")),
     daemon("hq", "hq/decisions.json", State, Unsent, Overwrite, Sealed),
     daemon("sessions", "hq/choices.json", State, Local, Overwrite, Sealed),
     daemon("hq", "hq/focus-withheld.json", State, Local, Overwrite, Sealed),
@@ -316,6 +329,7 @@ pub static STORES: &[Store] = &[
     daemon("hq", "hq/drive-ticks-seen.json.new", State, Local, Overwrite, Sealed),
     daemon("hq", "hq/servers/*/authorization.json.new", State, Local, Overwrite, Plain("read by the extension and the closed service")),
     daemon("accounts", "hq/servers/*/domains.json.new", State, Rebuildable, Overwrite, Plain("read by the extension and the closed service")),
+    daemon("hq", "hq/servers/*.waiting-stale.json.new", State, Local, Overwrite, Plain("read beside server directories before opening replicas")),
     daemon("calendar", "hq/servers/*/*/*.recordings.tmp", State, Local, Overwrite, Sealed),
     daemon("jobs", "hq/servers/*/*/*.jobs/jobs-queue.json.tmp", State, Unsent, Overwrite, Sealed),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json.tmp", State, Unsent, Overwrite, Sealed),

@@ -456,7 +456,24 @@ fn the_app_module_starts_and_declares_todays_interface() {
         .collect();
     assert_eq!(panel_kind_ids, ["note", "file", "recording"]);
 
-    assert!(runtime.actions().is_empty());
+    let action_ids: Vec<&str> = runtime
+        .actions()
+        .into_iter()
+        .map(|action| action.id)
+        .collect();
+    assert_eq!(
+        action_ids,
+        [
+            "open-home",
+            "open-agents",
+            "open-sync",
+            "open-files",
+            "open-notes",
+            "open-keeperbook",
+            "open-graph",
+            "open-settings",
+        ]
+    );
 }
 
 #[test]

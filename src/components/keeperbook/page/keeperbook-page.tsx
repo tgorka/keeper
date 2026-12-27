@@ -801,6 +801,8 @@ function OpenPage(props: KeeperbookPageProps) {
     ref,
     () => ({
       back: () => {
+        // The hand beside the pen can cause Android's Back: what is being written stays, and nothing else happens.
+        if (surface.current?.penIsDown()) return true;
         if (back()) return true;
         if (onClose === undefined) return false;
         // The page goes by itself, once it knows that everything is kept.

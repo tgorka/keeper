@@ -32,7 +32,29 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   works too. Measured in WebKitGTK with software drawing, covered against unmounted: at rest 2.5 % of a core against 2.0; a letter 12.6 ms
   against 11.1 at 5 changes a second and 11.5 against 12.1 at 20; coming back 155 ms against 254. Memory and the real graphics card are
   not measured yet.
-- **Alt 1 to 5 are the flags in a view too.** On Linux they win there over keeper's view chords, as they do on the map.
+- **Alt 1 to 5 are the flags in a view too (AR/AD-9, E01-REQ-07).** On Linux, while `<Ground>` is mounted and the River is active
+  (`riverGroundStore.mounted && riverState === "there"`), `riverFlagsOwnNumberChords()` yields `Alt+1..5` in `useViewShortcuts`,
+  `useApprovalShortcut`, `useBridgesShortcut`, and `useRecordingShortcut`, and `river-view.tsx`'s capture listener owns `Alt+1..5`
+  everywhere while `<Ground>` stands — on the map, inside rooms, on surrounding shell chrome (sidebar/banners), and on non-editing
+  open files (stone and full screen, through `file.leave`), while blocking under dialogs, typing fields, map modals, or a covered
+  shell. Non-room views (`Settings`, `Keeperbook`, `Companion`), narrowed `<768px` PhoneShell layouts, and `not-here`/`not-yet` River
+  states unmount `<Ground>` and keep `Alt+1..5` live as view chords (macOS always keeps `⌘1..5` for views and `Alt+1..5` for flags;
+  `Alt+7` for Companion and `⌘6`/`Alt+6` for Notes stay active everywhere). The command palette and cheat sheet withhold `Alt+1..5`
+  shortcut badges only while River flags own them.
+- **Every way in lands over the River (E01-REQ-08, E01-REQ-09, E01-REQ-10).** Raising keeper with the OS global summon hotkey leaves the
+  window on the River or whichever room was open when `riverState === "there"` (retaining the legacy Inbox raise without a River). When
+  this device's home hides a standing desktop room while the River is present and healthy, `leaveHiddenView` forcibly evicts it
+  synchronously inside `leaveKeepingDrafts` back to `RIVER_VIEW` (bypassing async `holdViewDoor` so React never unmounts `<Ground>`)
+  before falling back to `present[0]` (leaving phone stack roots and requests from non-hidden views untouched). Links
+  (`keeper://view/<id>`, `keeper://d/...`), `window.show` (restoring the exact open room and underlying River snapshot on Back),
+  notifications, tray note triggers, and start views all route through `primaryViewStore.setView(view, onCommit)` / `holdViewDoor` so
+  view-target state mutates and `activeElement` blurs only after any async `beforeLeave` guard approves. Every view, the River, and
+  Settings has a capability-gated Navigation action in the palette via module `ActionContribution`s (`open-river` from `keeper-graph`;
+  `open-home`, `open-agents`, `open-sync`, `open-files`, `open-notes` [`⌘6`/`Alt+6`], `open-keeperbook`, `open-graph`, `open-settings`
+  from `keeper-app-api`), filtered by `ACTION_VIEW` against hidden views and dispatched through `actions.ts`; on macOS the native menu
+  bar filters hidden views (omitting `Open Home` for personal users) and refreshes from both `core.registry_changes()` and the live
+  `HomeVm` stream (`hq_ipc::follow_home` in embedded mode, `relay::run("home")` in daemon mode) so `Open River`, organisation `Open Home`,
+  and feature visibility changes (`keeper/features.toml` or personal Home toggles) stay live.
 - **Ask stays beside the stone where free water fits.** When `roomAskWater` finds at least `OF_A_CONVERSATION.bank` (210 px) of free water
   between channels to the right of a room's rock (capped at 418 px), the folded Ask bar and unfolded conversation stand there
   (`data-room-ask`), clearing the room's drawn face by at least 6 px (`about` is `null` while a room stands so hidden map nodes never
@@ -53,7 +75,14 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   positions alone (map focus id, stand ids, open file `{ domain, node }`, list scroll tops, `bankOffset`, active room view id and sanitized
   id-only `room.place(ids)`), kept strictly in memory (`windowPlaceStore`, never `localStorage`/`sessionStorage`, never logged), cleared on
   lock (`clearWindowPlace`), and checked on unlock (`planWindowPlaceRestore`, falling back to the map's start when a room or node is gone).
-- **Without a River** (hidden, failed, a phone) a view is drawn as it always was. One that fails under a view takes only itself down.
+- **Without a River** (`river-state.ts`, E01-REQ-11, E01-REQ-12): the shell derives three explicit River states — `"there"` (present and
+  healthy), `"not-yet"` (shell registry not yet answered), and `"not-here"` (absent, hidden by the home, capability-gated, or failed). In
+  `"not-yet"` and `"not-here"`, every view is drawn directly without `<Ground>` and the side menu stays visible (the override hook Epic 4
+  reads). When the map fails to load or throws in the main window, `JourneyErrorBoundary` offers **Settings**, **Logs** (Settings › Updates
+  & about › Debug mode), **Update** (Settings › Updates & about), and — on desktop only — **Quit** (through `@tauri-apps/plugin-process`
+  `exit(0)` and Rust's save checks) beside **Retry**; `FeedsBoundary` isolates failing feature feeds so neither the map nor a standing room
+  goes down; and a scanned pairing QR (`keeper://agents/pair`) opens a standalone lazy modal (`HqPairOfferDialog`) at the app root over
+  whatever screen is up, without switching `primaryView` to Settings.
 - **Against the design's text:** below 780 px of height the design had the ordinary writing face, else full screen. The enlarged rock is as
   high there and wider, and one column needs no more, so there is one stone and not two. And as a map that has not come yet could not say
   where its stone is, the view waits 0.7 s for it and then has full screen until it does.

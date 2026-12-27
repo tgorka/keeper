@@ -200,8 +200,8 @@ a systemd user unit, `keeperd.service` (the tarball's
   start it from the compositor's autostart instead, e.g. Hyprland's
   `exec-once = systemctl --user start keeperd`.
 - **The window asks nobody when the system ends it.** Closed by `keeperd`, or by
-  `SIGTERM`, `SIGINT` or `SIGHUP`, it has its pages write what waits (drafts,
-  notes), finishes a recording that is under way (the open
+  `SIGTERM`, `SIGINT` or `SIGHUP`, it has its pages write what waits (drafts, notes,
+  the texts of files nobody saved), finishes a recording that is under way (the open
   segment closed, the manifest written) and exits with `0`, mostly in under a second.
   Whatever hangs in it, it is gone within 14 seconds: then it ends itself by
   `SIGKILL`, with what is on the disk by that time. Only a person's own quit asks, and
@@ -209,16 +209,26 @@ a systemd user unit, `keeperd.service` (the tarball's
   A script closes keeper by `SIGTERM` to the window, waits up to 15 seconds for that
   process to be gone, and stops `keeperd` after it; `systemctl --user stop keeperd`
   alone does both.
-- **The text of a file nobody saved** is put on the disk whenever keeper ends, unless a
-  person who quits was asked about that very file and quits without it (the question
-  speaks of the main window's files, not of another window's): a new file for each text,
-  `~/.local/share/dev.tgorka.keeper/unsaved-files/unknown-<ULID>.json` (below
+- **The text of a file nobody saved** is kept in keeper's data directory from a moment
+  after it was typed until it is saved or discarded (up to a second and a half of typing,
+  and what stands in a note before its own save has failed, is lost to a kill or a power
+  cut): a file for each text,
+  `~/.local/share/dev.tgorka.keeper/unsaved-files/<author>-<id>.json` (below
   `$XDG_DATA_HOME` where that is set, and on a Mac in
-  `~/Library/Application Support/dev.tgorka.keeper/unsaved-files/`). keeper does not show these files,
-  removes none, and does not know whose text one is (`"owner": null`); inside are the name
-  of the file, its place in the drive, the text, and what the file held when the editing
-  began. The folder is this user's alone, and whoever can read this account's files can
-  read them. A Mac's own Quit and the end of its session leave no time for this.
+  `~/Library/Application Support/dev.tgorka.keeper/unsaved-files/`). The folder is this
+  user's alone, and whoever can read this account's files can read them; `<author>` is a
+  hash of the server and the person, who are named inside.
+  After a stop, a crash or a power cut keeper offers a text beside its file, to its author
+  only, and puts it into the editor of one window when they say so; never by itself, and
+  not into a file others write in live. The words of a note that could not be saved are
+  kept there too, and are in the list "Unsaved text". Where the disk does not take a text
+  keeper says so while you type.
+  What was typed before keeper knew who is signed in is its author's if they are who
+  worked here last, by the same sign-in: that is written down as soon as they are known.
+  Otherwise its author is `unknown`: it is offered
+  while nobody is signed in to the agents server, and whoever signs in is told only that
+  there is such a text. A file there that is no text, or whose name and content disagree
+  about the author, is not deleted: it is renamed to `<name>.<when>.unread` and left.
 - `Environment=MALLOC_…`: glibc keeps freed memory for each thread, and
   keeperd's reading of a large drive's list of files left hundreds of megabytes
   that way. The three settings bound it (`docs/performance.md` § *keeperd's
