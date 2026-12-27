@@ -1467,12 +1467,14 @@ async fn real_unlock_window_1password_offline_wrong_keys_zero_bytes_and_hygiene(
     el.dispatchEvent(new Event("input", {{ bubbles: true }}));
   }};
 
-  // Probe WebKitGTK ephemeral isolation (`incognito(true)` -> M1): if the
-  // WebView were non-ephemeral, this write would persist under the scratch
-  // data directory (`storage/` / `localstorage/`).
-  try {{
-    window.localStorage.setItem("e2e_m1_ephemeral_probe", "PERSISTED_BY_NON_INCOGNITO");
-  }} catch (_) {{}}
+  // Probe WebKitGTK ephemeral isolation (`incognito(true)` -> M1): execute a
+  // real `localStorage` write + readback WITHOUT swallowing errors so probe
+  // execution is strictly verified; if the WebView were non-ephemeral, this
+  // write would persist under the scratch data directory.
+  window.localStorage.setItem("e2e_m1_ephemeral_probe", "PERSISTED_BY_NON_INCOGNITO");
+  if (window.localStorage.getItem("e2e_m1_ephemeral_probe") !== "PERSISTED_BY_NON_INCOGNITO") {{
+    throw new Error("localStorage ephemeral probe did not read back");
+  }}
 
   // 1. Wrong 1Password key -> row 04 refusal.
   const input1 = await waitFor(() => document.querySelector('input[name="password"]'));
@@ -1580,14 +1582,49 @@ async fn real_unlock_window_1password_offline_wrong_keys_zero_bytes_and_hygiene(
     );
     // 2. Zero network hits during unlock!
     assert_eq!(trap.hits(), 0, "unlock flow must work 100% offline");
-    // 3. Zero store FDs open in unlock_mode!
+    // 3. Zero store FDs open in unlock_mode, AND capture its exact PID + live
+    //    `0700` ephemeral scratch leaf directory under `$XDG_RUNTIME_DIR`.
     let kids = children(daemon.pid());
     assert_eq!(kids.len(), 1, "expected 1 unlock child, got {kids:?}");
-    let store_fds = open_store_fds(kids[0]);
+    let unlock_pid = kids[0];
+    let store_fds = open_store_fds(unlock_pid);
     assert!(
         store_fds.is_empty(),
         "unlock_mode must hold zero store FDs: {store_fds:?}"
     );
+    let expected_prefix = format!("keeper-unlock-{unlock_pid}-");
+    let live_leaves: Vec<PathBuf> = std::fs::read_dir(&runtime_dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(
+        live_leaves.len(),
+        1,
+        "expected exactly 1 live ephemeral leaf in {} while unlock_mode ({unlock_pid}) runs, got {live_leaves:?}",
+        runtime_dir.display()
+    );
+    let scratch_leaf = live_leaves[0].clone();
+    let leaf_name = scratch_leaf
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    assert!(
+        leaf_name.starts_with(&expected_prefix),
+        "live ephemeral leaf {leaf_name:?} did not match unlock_mode pid prefix {expected_prefix:?}"
+    );
+    let leaf_meta = std::fs::symlink_metadata(&scratch_leaf).unwrap();
+    assert!(
+        leaf_meta.is_dir() && !leaf_meta.file_type().is_symlink(),
+        "live ephemeral leaf must be a non-symlink directory"
+    );
+    assert_eq!(
+        leaf_meta.mode() & 0o7777,
+        0o700,
+        "live ephemeral leaf must have exact mode 0700, got {:o}",
+        leaf_meta.mode() & 0o7777
+    );
+
     // 4. Zero persistent WebKitGTK storage dirs in XDG data/cache/config, AND
     //    zero page storage (`PERSISTED_BY_NON_INCOGNITO`) written even into the
     //    ephemeral `$XDG_RUNTIME_DIR` scratch dir (`incognito(true)` -> M1!).
@@ -1620,14 +1657,21 @@ async fn real_unlock_window_1password_offline_wrong_keys_zero_bytes_and_hygiene(
         latch_file.is_file(),
         "keeper-key should recreate missing latch directory and restore latch on take_over"
     );
-    // `unlock_mode` cleaned up its ephemeral `$XDG_RUNTIME_DIR` scratch directory on exit!
+    // Wait until the exact `unlock_mode` PID has exited and been reaped, THEN
+    // verify its ephemeral `0700` scratch leaf is completely removed!
+    let unlock_proc = PathBuf::from(format!("/proc/{unlock_pid}"));
     assert!(
-        until(SOON, || {
-            std::fs::read_dir(&runtime_dir)
-                .map(|mut it| it.next().is_none())
-                .unwrap_or(false)
-        }),
-        "unlock_mode left ephemeral scratch directory behind in {}: {:?}",
+        until(SOON, || !unlock_proc.exists()),
+        "unlock_mode child {unlock_pid} did not exit and get reaped after Opened"
+    );
+    assert!(
+        !scratch_leaf.exists(),
+        "unlock_mode left ephemeral scratch leaf {} behind after exit",
+        scratch_leaf.display()
+    );
+    assert!(
+        std::fs::read_dir(&runtime_dir).unwrap().next().is_none(),
+        "unlock_mode left unexpected entries behind in {}: {:?}",
         runtime_dir.display(),
         std::fs::read_dir(&runtime_dir)
             .unwrap()
@@ -1647,6 +1691,104 @@ async fn real_unlock_window_1password_offline_wrong_keys_zero_bytes_and_hygiene(
     assert!(
         disk_leaks.is_empty(),
         "SECRET LEAKED TO DISK: {disk_leaks:?}"
+    );
+
+    assert_eq!(daemon.terminate().code(), Some(0));
+    assert_eq!(holder.terminate().code(), Some(0));
+}
+
+/// Real `keeper` binary (`unlock_mode` under Xvfb): ordinary window close
+/// (`WebviewWindow::close()` -> `RunEvent::Exit` -> `app.run_return`) MUST
+/// clean up its `0700` ephemeral `$XDG_RUNTIME_DIR` scratch leaf before exiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_unlock_window_ordinary_close_cleans_up_ephemeral_dir() {
+    let Some(keeper) = real_keeper() else { return };
+    let home = Home::new();
+    let (_entry_p, _recovery_r, _db_key) = home.make_protected_vault(None);
+    let system = MockSystem::start().await;
+    let mut holder = spawn_holder(&home, &system, true);
+
+    let runtime_dir = home.runtime();
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let close_signal = home.root.path().join("trigger-ordinary-close");
+
+    let mut daemon = spawn_keeperd(
+        &home,
+        Some(&system),
+        &keeper,
+        true,
+        &[
+            ("XDG_RUNTIME_DIR", runtime_dir.to_str().unwrap()),
+            (
+                "KEEPER_TEST_UNLOCK_CLOSE_ON_SIGNAL",
+                close_signal.to_str().unwrap(),
+            ),
+        ],
+    );
+
+    let client = Client::connect(&home.data(), "real-close-test")
+        .await
+        .unwrap();
+    assert_eq!(
+        client.open_window(None).await.unwrap(),
+        json!({"window": "started"})
+    );
+    drop(client);
+
+    assert!(
+        until(WINDOW_SOON, || daemon.said("unlock.ready")),
+        "unlock_mode did not become ready: {:?}",
+        daemon.lines()
+    );
+
+    let kids = children(daemon.pid());
+    assert_eq!(kids.len(), 1, "expected 1 unlock child, got {kids:?}");
+    let unlock_pid = kids[0];
+    let expected_prefix = format!("keeper-unlock-{unlock_pid}-");
+    let live_leaves: Vec<PathBuf> = std::fs::read_dir(&runtime_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(
+        live_leaves.len(),
+        1,
+        "expected 1 live 0700 ephemeral leaf while unlock_mode runs, got {live_leaves:?}"
+    );
+    let scratch_leaf = live_leaves[0].clone();
+    assert!(scratch_leaf
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .starts_with(&expected_prefix));
+    let leaf_meta = std::fs::symlink_metadata(&scratch_leaf).unwrap();
+    assert!(leaf_meta.is_dir() && !leaf_meta.file_type().is_symlink());
+    assert_eq!(leaf_meta.mode() & 0o7777, 0o700);
+
+    // Trigger ordinary window close (NOT `Opened` / `Close` / `handle.exit`).
+    std::fs::write(&close_signal, b"close").unwrap();
+
+    let unlock_proc = PathBuf::from(format!("/proc/{unlock_pid}"));
+    assert!(
+        until(WINDOW_SOON, || !unlock_proc.exists()),
+        "unlock_mode ({unlock_pid}) did not exit and get reaped on ordinary close: {:?}",
+        daemon.lines()
+    );
+    assert!(
+        !scratch_leaf.exists(),
+        "ordinary window close left ephemeral scratch leaf {} behind",
+        scratch_leaf.display()
+    );
+    assert!(
+        std::fs::read_dir(&runtime_dir).unwrap().next().is_none(),
+        "ordinary window close left entries in {}: {:?}",
+        runtime_dir.display(),
+        std::fs::read_dir(&runtime_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect::<Vec<_>>()
     );
 
     assert_eq!(daemon.terminate().code(), Some(0));
@@ -1754,16 +1896,38 @@ async fn real_unlock_window_paper_recovery_key_opens_offline() {
         holder.lines()
     );
     // `AppState::new()` opens `archive.db` once at startup via `AccountManager::new()`;
-    // verifying it is open in the real `Mode::Shell` process proves `keeper-keyed` was
-    // unlocked BEFORE `AppState::new()` (catches M3 even if moved after `AppState::new()`).
-    let shell_kids = children(daemon.pid());
+    // resolve the EXACT `Mode::Shell` child PID from `keeperd`'s spawn log and
+    // verify THAT specific process holds `archive.db` open (proves `keeper-keyed`
+    // was unlocked BEFORE `AppState::new()`, catching M3).
+    let shell_pid: u32 = daemon
+        .lines()
+        .iter()
+        .rev()
+        .find_map(|line| {
+            if !line.contains("keeperd started keeper's window with one end of a socket pair") {
+                return None;
+            }
+            let (_, after) = line.split_once("shell_pid=")?;
+            let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u32>().ok()
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "could not parse Mode::Shell shell_pid from daemon log: {:?}",
+                daemon.lines()
+            )
+        });
+    let daemon_kids = children(daemon.pid());
     assert!(
-        shell_kids.iter().any(|&pid| {
-            open_store_fds(pid)
-                .iter()
-                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("archive.db"))
-        }),
-        "Mode::Shell must have unlocked archive.db during AppState::new() (children={shell_kids:?})"
+        daemon_kids.contains(&shell_pid),
+        "parsed Mode::Shell pid {shell_pid} must be a live child of keeperd ({daemon_kids:?})"
+    );
+    let shell_store_fds = open_store_fds(shell_pid);
+    assert!(
+        shell_store_fds
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some("archive.db")),
+        "Mode::Shell ({shell_pid}) must have unlocked archive.db during AppState::new() (open_store_fds={shell_store_fds:?})"
     );
     assert_eq!(trap.hits(), 0);
 

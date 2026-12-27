@@ -8,6 +8,7 @@
 use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::time::Duration;
 
 use rustix::net::{
     recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
@@ -19,6 +20,9 @@ use tokio::net::UnixStream;
 
 /// Maximum JSON control frame body size (8 KiB; messages hold only enum tags).
 const MAX_FRAME_LEN: usize = 8 * 1024;
+
+/// Default write deadline for non-secret control frames (`send_ctrl`).
+pub const DEFAULT_CTRL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Non-secret diagnostic state for the unlock / recovery window (`screens.md`
 /// rows 01–07, 51–53, 58, 59, 64–68).
@@ -145,11 +149,27 @@ pub enum UnlockToCtrl {
 }
 
 /// Send one length-prefixed JSON control message over `stream`, optionally
-/// attaching one descriptor via `SCM_RIGHTS`.
+/// attaching one descriptor via `SCM_RIGHTS`, bounded by
+/// [`DEFAULT_CTRL_WRITE_TIMEOUT`].
 pub async fn send_ctrl<T: Serialize>(
     stream: &UnixStream,
     msg: &T,
     attached_fd: Option<BorrowedFd<'_>>,
+) -> io::Result<()> {
+    send_ctrl_timeout(stream, msg, attached_fd, DEFAULT_CTRL_WRITE_TIMEOUT).await
+}
+
+/// Send one length-prefixed JSON control message over `stream`, optionally
+/// attaching one descriptor via `SCM_RIGHTS`, bounded by `timeout`.
+///
+/// Uses Tokio's non-blocking readiness (`Interest::WRITABLE`) with
+/// `MSG_DONTWAIT | MSG_NOSIGNAL` so a stalled/unreading peer never blocks a
+/// worker thread or leaks a `spawn_blocking` thread on timeout.
+pub async fn send_ctrl_timeout<T: Serialize>(
+    stream: &UnixStream,
+    msg: &T,
+    attached_fd: Option<BorrowedFd<'_>>,
+    timeout: Duration,
 ) -> io::Result<()> {
     let payload = serde_json::to_vec(msg)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -165,37 +185,48 @@ pub async fn send_ctrl<T: Serialize>(
     frame.extend_from_slice(&len.to_be_bytes());
     frame.extend_from_slice(&payload);
 
-    let mut offset = 0;
-    let mut fd_to_send = attached_fd;
-    while offset < frame.len() {
-        let written = stream
-            .async_io(Interest::WRITABLE, || {
-                let slice = [IoSlice::new(&frame[offset..])];
-                let fds = fd_to_send.map(|fd| [fd]);
-                let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-                let mut control = SendAncillaryBuffer::new(&mut space);
-                if let Some(ref fds) = fds {
-                    if !control.push(SendAncillaryMessage::ScmRights(fds)) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "control message buffer too small for fd",
-                        ));
+    let write_all = async {
+        let mut offset = 0;
+        let mut fd_to_send = attached_fd;
+        while offset < frame.len() {
+            let written = stream
+                .async_io(Interest::WRITABLE, || {
+                    let slice = [IoSlice::new(&frame[offset..])];
+                    let fds = fd_to_send.map(|fd| [fd]);
+                    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+                    let mut control = SendAncillaryBuffer::new(&mut space);
+                    if let Some(ref fds) = fds {
+                        if !control.push(SendAncillaryMessage::ScmRights(fds)) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "control message buffer too small for fd",
+                            ));
+                        }
                     }
-                }
-                sendmsg(stream.as_fd(), &slice, &mut control, SendFlags::NOSIGNAL)
+                    sendmsg(
+                        stream.as_fd(),
+                        &slice,
+                        &mut control,
+                        SendFlags::NOSIGNAL | SendFlags::DONTWAIT,
+                    )
                     .map_err(io::Error::from)
-            })
-            .await?;
-        if written == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "unlock control peer closed during write",
-            ));
+                })
+                .await?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "unlock control peer closed during write",
+                ));
+            }
+            fd_to_send = None;
+            offset += written;
         }
-        fd_to_send = None;
-        offset += written;
-    }
-    Ok(())
+        Ok(())
+    };
+
+    tokio::time::timeout(timeout, write_all)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "unlock control write timed out"))?
 }
 
 /// Cancel-safe frame reader for [`send_ctrl`] / [`recv_ctrl`] streams.
@@ -496,5 +527,40 @@ mod tests {
         assert!(rustix::io::fcntl_getfd(&got_fd)
             .unwrap()
             .contains(rustix::io::FdFlags::CLOEXEC));
+    }
+
+    #[tokio::test]
+    async fn send_ctrl_timeout_returns_timed_out_when_peer_stalls_full_socket() {
+        let (writer, _stalled_reader) = UnixStream::pair().unwrap();
+        // Saturate the socket send buffer completely via direct non-blocking
+        // kernel writes (4 KiB -> 64 B -> 1 B) so Tokio's cached readiness flag
+        // cannot mask remaining partial buffer space while `_stalled_reader`
+        // never reads.
+        for chunk in [&[0x41u8; 4096][..], &[0x41u8; 64][..], &[0x41u8; 1][..]] {
+            loop {
+                match rustix::io::write(writer.as_fd(), chunk) {
+                    Ok(0) => panic!("unexpected zero write"),
+                    Ok(_) => continue,
+                    Err(rustix::io::Errno::AGAIN) => break,
+                    Err(err) => panic!("unexpected write error: {err}"),
+                }
+            }
+        }
+
+        let started = tokio::time::Instant::now();
+        let err = send_ctrl_timeout(
+            &writer,
+            &CtrlToUnlock::Focus,
+            None,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect_err("write to stalled full socket must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded write exceeded deadline: {:?}",
+            started.elapsed()
+        );
     }
 }

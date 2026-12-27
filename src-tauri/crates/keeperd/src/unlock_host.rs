@@ -26,7 +26,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use keeper_daemon::{LockedOpenWindow, LockedState, ShellStarter};
-use keeper_key::{send_ctrl, CtrlReader, CtrlToUnlock, UnlockDiag, UnlockToCtrl};
+use keeper_key::{
+    send_ctrl_timeout, CtrlReader, CtrlToUnlock, UnlockDiag, UnlockToCtrl,
+    DEFAULT_CTRL_WRITE_TIMEOUT,
+};
 use keeper_runtime_api::{BoxFuture, Reply};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, Notify};
@@ -48,6 +51,10 @@ const ACCEPTED_WAIT: Duration = Duration::from_secs(2);
 /// Maximum time `RetryService` / `CheckAgain` waits for `serve_protected` to
 /// connect its own `Line` before lending a `keeper-key` socket to `unlock_mode`.
 const RETRY_SYNC_WAIT: Duration = Duration::from_secs(1);
+
+/// Default grace period for an unlock child to exit on any termination path
+/// before `keeperd` sends `SIGKILL` and reaps it.
+const DEFAULT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct ActiveUnlock {
     id: u64,
@@ -87,6 +94,13 @@ pub(crate) struct UnlockHost {
     consumed: Mutex<Option<(u64, u64)>>,
     accepted_notify: Notify,
     pending_link: Mutex<Option<String>>,
+    /// Bound for every `send_ctrl_timeout` and outbound channel send.
+    write_timeout: Duration,
+    /// Bound for `child.wait()` before `kill()` + reap on ALL termination paths.
+    exit_timeout: Duration,
+    /// Tracked unlock driver tasks so `close_all()` / shutdown awaits bounded
+    /// kill+reap of every unlock child before `keeperd` tears down Tokio.
+    drivers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl UnlockHost {
@@ -95,7 +109,6 @@ impl UnlockHost {
         inspect: DiagInspector,
         retry_line: mpsc::Sender<RetryLineMsg>,
     ) -> Arc<Self> {
-        let key_socket = keeper_wire_api::place::key_socket_path(&data_dir);
         let starter = match ShellStarter::installed() {
             Ok(starter) => Some(starter),
             Err(error) => {
@@ -107,6 +120,25 @@ impl UnlockHost {
                 None
             }
         };
+        Self::with_timeouts(
+            data_dir,
+            starter,
+            inspect,
+            retry_line,
+            DEFAULT_CTRL_WRITE_TIMEOUT,
+            DEFAULT_EXIT_TIMEOUT,
+        )
+    }
+
+    fn with_timeouts(
+        data_dir: PathBuf,
+        starter: Option<ShellStarter>,
+        inspect: DiagInspector,
+        retry_line: mpsc::Sender<RetryLineMsg>,
+        write_timeout: Duration,
+        exit_timeout: Duration,
+    ) -> Arc<Self> {
+        let key_socket = keeper_wire_api::place::key_socket_path(&data_dir);
         Arc::new(Self {
             data_dir,
             key_socket,
@@ -120,6 +152,9 @@ impl UnlockHost {
             consumed: Mutex::new(None),
             accepted_notify: Notify::new(),
             pending_link: Mutex::new(None),
+            write_timeout,
+            exit_timeout,
+            drivers: Mutex::new(Vec::new()),
         })
     }
 
@@ -214,12 +249,17 @@ impl UnlockHost {
             last_attempt_id: 0,
             tx,
         });
-        drop(active);
 
         let host = Arc::clone(self);
-        tokio::spawn(async move {
+        let driver = tokio::spawn(async move {
             host.drive_child(id, started, rx).await;
         });
+        {
+            let mut drivers = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
+            drivers.retain(|handle| !handle.is_finished());
+            drivers.push(driver);
+        }
+        drop(active);
 
         Ok(serde_json::json!({"window": "started"}))
     }
@@ -268,7 +308,6 @@ impl UnlockHost {
         mut started: keeper_daemon::start::StartedUnlock,
         mut outbound: mpsc::Receiver<(CtrlToUnlock, Option<OwnedFd>)>,
     ) {
-        let mut should_close = false;
         let mut ctrl_reader = CtrlReader::default();
         loop {
             tokio::select! {
@@ -277,12 +316,18 @@ impl UnlockHost {
                         break;
                     };
                     let terminal = matches!(msg, CtrlToUnlock::Opened | CtrlToUnlock::Close);
-                    if let Err(error) = send_ctrl(&started.ctrl, &msg, opt_fd.as_ref().map(|fd| fd.as_fd())).await {
+                    if let Err(error) = send_ctrl_timeout(
+                        &started.ctrl,
+                        &msg,
+                        opt_fd.as_ref().map(|fd| fd.as_fd()),
+                        self.write_timeout,
+                    )
+                    .await
+                    {
                         tracing::debug!(target: "keeper::daemon", %error, "unlock control write ended");
                         break;
                     }
                     if terminal {
-                        should_close = true;
                         break;
                     }
                 }
@@ -309,7 +354,14 @@ impl UnlockHost {
                                 }
                             }
                             let msg = CtrlToUnlock::State { diag, has_key_line };
-                            if let Err(error) = send_ctrl(&started.ctrl, &msg, opt_fd.as_ref().map(|fd| fd.as_fd())).await {
+                            if let Err(error) = send_ctrl_timeout(
+                                &started.ctrl,
+                                &msg,
+                                opt_fd.as_ref().map(|fd| fd.as_fd()),
+                                self.write_timeout,
+                            )
+                            .await
+                            {
                                 tracing::debug!(target: "keeper::daemon", %error, "unlock control reply failed");
                                 break;
                             }
@@ -376,19 +428,19 @@ impl UnlockHost {
         }
         self.clear_accepted_for(id);
 
-        if should_close {
-            if tokio::time::timeout(Duration::from_secs(5), started.child.wait())
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    target: "keeper::daemon",
-                    "unlock window did not exit within 5s after close; terminating it"
-                );
-                let _ = started.child.kill().await;
-                let _ = started.child.wait().await;
-            }
-        } else {
+        // Apply the bounded wait -> kill -> reap deadline on ALL termination
+        // paths (normal Opened/Close, EOF, read error, write error/timeout,
+        // and shutdown) so no stalled helper can ever hang or outlive `keeperd`.
+        if tokio::time::timeout(self.exit_timeout, started.child.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                target: "keeper::daemon",
+                timeout_ms = self.exit_timeout.as_millis(),
+                "unlock window did not exit within grace deadline; terminating it"
+            );
+            let _ = started.child.kill().await;
             let _ = started.child.wait().await;
         }
     }
@@ -486,7 +538,8 @@ impl UnlockHost {
             .as_ref()
             .map(|entry| entry.tx.clone());
         if let Some(tx) = tx {
-            let _ = tx.send((CtrlToUnlock::Opened, None)).await;
+            let _ = tokio::time::timeout(self.write_timeout, tx.send((CtrlToUnlock::Opened, None)))
+                .await;
         }
     }
 
@@ -502,16 +555,36 @@ impl UnlockHost {
             .as_ref()
             .map(|entry| entry.tx.clone());
         if let Some(tx) = tx {
-            let _ = tx.send((CtrlToUnlock::Failed { diag }, None)).await;
+            let _ = tokio::time::timeout(
+                self.write_timeout,
+                tx.send((CtrlToUnlock::Failed { diag }, None)),
+            )
+            .await;
         }
     }
 
-    /// Close any active unlock window cleanly during shutdown or external open.
+    /// Close any active unlock window cleanly during shutdown or external open
+    /// and await bounded kill+reap of every tracked unlock driver before
+    /// returning (so no helper process can outlive `keeperd`).
     pub(crate) async fn close_all(&self) {
         self.begin_locked_epoch();
-        let tx = self.active.lock().await.take().map(|entry| entry.tx);
-        if let Some(tx) = tx {
-            let _ = tx.send((CtrlToUnlock::Close, None)).await;
+        let (entry, handles) = {
+            let mut active = self.active.lock().await;
+            let entry = active.take();
+            let mut drivers = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
+            let handles = std::mem::take(&mut *drivers);
+            (entry, handles)
+        };
+        if let Some(entry) = entry {
+            let _ = tokio::time::timeout(
+                self.write_timeout,
+                entry.tx.send((CtrlToUnlock::Close, None)),
+            )
+            .await;
+            drop(entry.tx);
+        }
+        for handle in handles {
+            let _ = handle.await;
         }
     }
 }
@@ -520,5 +593,251 @@ fn locked_fallback_error(state: LockedState) -> keeper_runtime_api::OpError {
     match state {
         LockedState::Locked => keeper_daemon::shell::device_locked(),
         LockedState::Recovery => keeper_daemon::shell::device_recovery(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn test_host(
+        dir: &Path,
+        starter: Option<ShellStarter>,
+        write_timeout: Duration,
+        exit_timeout: Duration,
+    ) -> (Arc<UnlockHost>, mpsc::Receiver<RetryLineMsg>) {
+        let (retry_tx, retry_rx) = mpsc::channel(4);
+        let inspect: DiagInspector = Arc::new(|_| (LockedState::Locked, UnlockDiag::Ready));
+        let host = UnlockHost::with_timeouts(
+            dir.to_path_buf(),
+            starter,
+            inspect,
+            retry_tx,
+            write_timeout,
+            exit_timeout,
+        );
+        (host, retry_rx)
+    }
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    fn starter_for_script(script: &Path) -> ShellStarter {
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let prev = std::env::var_os("KEEPER_SHELL_BIN");
+        std::env::set_var("KEEPER_SHELL_BIN", script);
+        let starter = ShellStarter::installed().expect("debug ShellStarter from KEEPER_SHELL_BIN");
+        match prev {
+            Some(val) => std::env::set_var("KEEPER_SHELL_BIN", val),
+            None => std::env::remove_var("KEEPER_SHELL_BIN"),
+        }
+        starter
+    }
+
+    /// Blocker 1a: if an unlock child closes its control socket (EOF) while
+    /// staying alive, `drive_child` must still kill and reap it within the
+    /// bounded grace deadline instead of awaiting `child.wait()` forever.
+    #[tokio::test]
+    async fn eof_while_child_stays_alive_kills_and_reaps_within_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let script = write_script(
+            dir.path(),
+            "eof-stay-alive.sh",
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 echo $$ > '{}'\n\
+                 eval \"exec $KEEPER_UNLOCK_CTRL_FD>&-\"\n\
+                 exec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let starter = starter_for_script(&script);
+        let (host, mut retry_rx) = test_host(
+            dir.path(),
+            Some(starter),
+            Duration::from_millis(200),
+            Duration::from_millis(250),
+        );
+        let retry_task = tokio::spawn(async move {
+            while let Some(ack) = retry_rx.recv().await {
+                let _ = ack.send(false);
+            }
+        });
+
+        let started_at = tokio::time::Instant::now();
+        let reply = host.handle_open_window(None).await.unwrap();
+        assert_eq!(reply, serde_json::json!({"window": "started"}));
+
+        // Wait until the driver task finishes (must happen promptly via kill+reap,
+        // NOT waiting 30s for `sleep 30`).
+        let handle = {
+            let mut drivers = host.drivers.lock().unwrap();
+            assert_eq!(drivers.len(), 1);
+            drivers.pop().unwrap()
+        };
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("EOF child must be killed and reaped within deadline")
+            .expect("driver task did not panic");
+
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("child recorded its pid")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} must be dead and reaped after EOF deadline"
+        );
+        assert!(
+            started_at.elapsed() < Duration::from_secs(3),
+            "bounded EOF reap took too long: {:?}",
+            started_at.elapsed()
+        );
+        retry_task.abort();
+    }
+
+    /// Blocker 1b: if a stalled child leaves its control socket full and never
+    /// reads, `send_ctrl_timeout` must fail within `write_timeout` and proceed
+    /// straight into bounded kill+reap.
+    #[tokio::test]
+    async fn blocked_control_write_times_out_and_reaps_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "stall-no-read.sh",
+            "#!/usr/bin/env bash\nexec sleep 30\n",
+        );
+        let starter = starter_for_script(&script);
+        let started = starter.start_unlock(None).unwrap();
+        let pid = started.child.id().expect("child pid");
+
+        // Saturate the control socket send buffer completely via direct
+        // non-blocking kernel writes (4 KiB -> 64 B -> 1 B) before handing
+        // `started` to `drive_child` so Tokio's cached readiness flag cannot
+        // mask remaining partial space and `CtrlToUnlock::State` blocks immediately.
+        for chunk in [&[0x42u8; 4096][..], &[0x42u8; 64][..], &[0x42u8; 1][..]] {
+            loop {
+                match rustix::io::write(started.ctrl.as_fd(), chunk) {
+                    Ok(0) => panic!("unexpected zero write"),
+                    Ok(_) => continue,
+                    Err(rustix::io::Errno::AGAIN) => break,
+                    Err(err) => panic!("unexpected write error: {err}"),
+                }
+            }
+        }
+
+        let (host, _retry_rx) = test_host(
+            dir.path(),
+            None,
+            Duration::from_millis(150),
+            Duration::from_millis(200),
+        );
+        let (tx, rx) = mpsc::channel(4);
+        tx.try_send((
+            CtrlToUnlock::State {
+                diag: UnlockDiag::ServiceUnavailable,
+                has_key_line: false,
+            },
+            None,
+        ))
+        .unwrap();
+
+        let started_at = tokio::time::Instant::now();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            Arc::clone(&host).drive_child(1, started, rx),
+        )
+        .await
+        .expect("blocked control write must time out and reap child");
+
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "stalled child {pid} must be dead and reaped after write timeout"
+        );
+        assert!(
+            started_at.elapsed() < Duration::from_secs(3),
+            "bounded blocked-write reap took too long: {:?}",
+            started_at.elapsed()
+        );
+        drop(tx);
+    }
+
+    /// Blocker 1c: `close_all()` (called by `keeperd` shutdown) must await
+    /// bounded termination and reaping of the unlock helper BEFORE returning,
+    /// so no stalled child can outlive `keeperd`.
+    #[tokio::test]
+    async fn close_all_awaits_helper_kill_and_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("stubborn.pid");
+        // Ignore control close and sleep 30s so only bounded SIGKILL+reap ends it.
+        let script = write_script(
+            dir.path(),
+            "stubborn-child.sh",
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 trap '' TERM\n\
+                 echo $$ > '{}'\n\
+                 exec sleep 30\n",
+                pid_file.display()
+            ),
+        );
+        let starter = starter_for_script(&script);
+        let (host, mut retry_rx) = test_host(
+            dir.path(),
+            Some(starter),
+            Duration::from_millis(200),
+            Duration::from_millis(250),
+        );
+        let retry_task = tokio::spawn(async move {
+            while let Some(ack) = retry_rx.recv().await {
+                let _ = ack.send(false);
+            }
+        });
+
+        let reply = host.handle_open_window(None).await.unwrap();
+        assert_eq!(reply, serde_json::json!({"window": "started"}));
+
+        // Wait until the helper has started and recorded its PID.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let pid: u32 = loop {
+            if let Ok(raw) = std::fs::read_to_string(&pid_file) {
+                if let Ok(parsed) = raw.trim().parse::<u32>() {
+                    break parsed;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "stubborn helper did not start"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+
+        // `close_all()` must NOT return until the child is dead AND reaped!
+        let started_at = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(3), host.close_all())
+            .await
+            .expect("close_all must complete within bounded kill+reap deadline");
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "child {pid} was still alive or unreaped when close_all() returned"
+        );
+        assert!(
+            started_at.elapsed() >= Duration::from_millis(200)
+                && started_at.elapsed() < Duration::from_secs(3),
+            "unexpected close_all elapsed: {:?}",
+            started_at.elapsed()
+        );
+        retry_task.abort();
     }
 }

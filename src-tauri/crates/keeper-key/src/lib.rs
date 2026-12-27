@@ -45,5 +45,8 @@ pub use folder::{
 pub use holder::{Holder, Reason, Refusal, State};
 pub use keep::{keep, Ended, KeepError, Place};
 pub use other_end::{lend, Handing, Line, LineError, Lost, Seen, AT_WORK_EVERY};
-pub use unlock_ctrl::{recv_ctrl, send_ctrl, CtrlReader, CtrlToUnlock, UnlockDiag, UnlockToCtrl};
+pub use unlock_ctrl::{
+    recv_ctrl, send_ctrl, send_ctrl_timeout, CtrlReader, CtrlToUnlock, UnlockDiag, UnlockToCtrl,
+    DEFAULT_CTRL_WRITE_TIMEOUT,
+};
 pub use window_keys::{WindowKeysBundle, WindowKeysError, FRAME_LEN, SEALED_PURPOSES};

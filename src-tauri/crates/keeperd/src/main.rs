@@ -888,22 +888,30 @@ mod desktop {
                             if let Some(notifier) = notifier {
                                 notifier.notify("STOPPING=1");
                             }
-                            unlock_host.close_all().await;
+                            retry_rx.close();
+                            while let Ok(ack) = retry_rx.try_recv() {
+                                let _ = ack.send(false);
+                            }
                             let stopped = match locked_headless.take() {
                                 Some(headless) => Some(headless.stop_reporting().await),
                                 None => None,
                             };
+                            unlock_host.close_all().await;
                             return (EXIT_OK, stopped);
                         }
                         _ = terminate.recv() => {
                             if let Some(notifier) = notifier {
                                 notifier.notify("STOPPING=1");
                             }
-                            unlock_host.close_all().await;
+                            retry_rx.close();
+                            while let Ok(ack) = retry_rx.try_recv() {
+                                let _ = ack.send(false);
+                            }
                             let stopped = match locked_headless.take() {
                                 Some(headless) => Some(headless.stop_reporting().await),
                                 None => None,
                             };
+                            unlock_host.close_all().await;
                             return (EXIT_OK, stopped);
                         }
                         Some(ack) = retry_rx.recv() => {
@@ -990,14 +998,18 @@ mod desktop {
                         if let Some(notifier) = notifier {
                             notifier.notify("STOPPING=1");
                         }
-                        unlock_host
-                            .send_failed(UnlockDiag::ServiceUnavailable)
-                            .await;
-                        unlock_host.close_all().await;
+                        retry_rx.close();
+                        while let Ok(ack) = retry_rx.try_recv() {
+                            let _ = ack.send(false);
+                        }
                         let stopped = match locked_headless.take() {
                             Some(headless) => Some(headless.stop_reporting().await),
                             None => None,
                         };
+                        unlock_host
+                            .send_failed(UnlockDiag::ServiceUnavailable)
+                            .await;
+                        unlock_host.close_all().await;
                         return (EXIT_FAILURE, stopped);
                     }
                 }
@@ -1010,6 +1022,7 @@ mod desktop {
                 if let Some(headless) = locked_headless.take() {
                     let stopped = headless.stop_reporting().await;
                     if stopped.lock_kept {
+                        unlock_host.close_all().await;
                         return (EXIT_FAILURE, Some(stopped));
                     }
                     held_lock = Some(stopped.lock);
@@ -1040,8 +1053,8 @@ mod desktop {
                         unlock_host
                             .send_failed(UnlockDiag::ServiceUnavailable)
                             .await;
-                        unlock_host.close_all().await;
                     }
+                    unlock_host.close_all().await;
                     return (EXIT_FAILURE, Some(stopped));
                 }
                 stopped.lock
@@ -1057,8 +1070,8 @@ mod desktop {
                             unlock_host
                                 .send_failed(UnlockDiag::ServiceUnavailable)
                                 .await;
-                            unlock_host.close_all().await;
                         }
+                        unlock_host.close_all().await;
                         return (EXIT_FAILURE, None);
                     }
                 }
@@ -1093,8 +1106,8 @@ mod desktop {
                             unlock_host
                                 .send_failed(UnlockDiag::ServiceUnavailable)
                                 .await;
-                            unlock_host.close_all().await;
                         }
+                        unlock_host.close_all().await;
                         return (EXIT_FAILURE, None);
                     }
                 };
@@ -1181,6 +1194,7 @@ mod desktop {
                     let stopped = headless.stop_reporting().await;
                     let _ = sealed.lock(std::time::Duration::from_secs(5));
                     keyed.lock();
+                    unlock_host.close_all().await;
                     return (EXIT_OK, Some(stopped));
                 }
                 OpenEnd::Shutting | OpenEnd::Gone => {
@@ -1191,6 +1205,7 @@ mod desktop {
                     let stopped = headless.stop_reporting().await;
                     let _ = sealed.lock(std::time::Duration::from_secs(5));
                     keyed.lock();
+                    unlock_host.close_all().await;
                     if matches!(end, OpenEnd::Shutting) {
                         let _ = opened_line.closed().await;
                         let _ = tokio::time::timeout(

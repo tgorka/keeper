@@ -21,9 +21,9 @@
 //!   and waits for `keeperd`'s `CtrlToUnlock::Opened` before exiting `0` (or
 //!   displays Screen 67 on `CtrlToUnlock::Failed { StoreDamaged }`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream as StdStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -243,37 +243,155 @@ enum CtrlWaiter {
     Open(oneshot::Sender<WaitOutcome>),
 }
 
-/// Ephemeral `0700` webview scratch directory placed under `$XDG_RUNTIME_DIR`
-/// (tmpfs / RAM on systemd Linux) or `std::env::temp_dir()`, so
-/// `tauri-runtime-wry`'s pre-initialized `WebContext` never writes
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DirIdentity {
+    dev: u64,
+    ino: u64,
+    uid: u32,
+}
+
+static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Validate `$XDG_RUNTIME_DIR` (absolute, non-symlink directory owned by the
+/// current effective UID with exact mode `0700`) or fall back cleanly to
+/// `std::env::temp_dir()`.
+#[cfg(unix)]
+fn resolve_ephemeral_base(xdg_runtime_dir: Option<&OsStr>) -> PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let euid = rustix::process::geteuid().as_raw();
+    xdg_runtime_dir
+        .map(PathBuf::from)
+        .filter(|dir| {
+            dir.is_absolute()
+                && std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+                    meta.is_dir()
+                        && !meta.file_type().is_symlink()
+                        && meta.uid() == euid
+                        && (meta.mode() & 0o7777) == 0o700
+                })
+        })
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(not(unix))]
+fn resolve_ephemeral_base(_xdg_runtime_dir: Option<&OsStr>) -> PathBuf {
+    std::env::temp_dir()
+}
+
+#[cfg(unix)]
+fn remove_dir_contents_at(dir_fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    use rustix::fs::{openat, statat, unlinkat, AtFlags, Dir as RustixDir, FileType, Mode, OFlags};
+
+    let mut names = Vec::new();
+    for entry in RustixDir::read_from(dir_fd).map_err(io::Error::from)? {
+        let entry = entry.map_err(io::Error::from)?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        names.push(entry.file_name().to_owned());
+    }
+    for name in names {
+        let st = match statat(dir_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(err) => return Err(io::Error::from(err)),
+        };
+        if FileType::from_raw_mode(st.st_mode) == FileType::Directory {
+            let child = openat(
+                dir_fd,
+                name.as_c_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            remove_dir_contents_at(child.as_fd())?;
+            drop(child);
+            match unlinkat(dir_fd, name.as_c_str(), AtFlags::REMOVEDIR) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        } else {
+            match unlinkat(dir_fd, name.as_c_str(), AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ephemeral `0700` webview scratch directory placed under a validated
+/// `$XDG_RUNTIME_DIR` (tmpfs / RAM on systemd Linux) or `std::env::temp_dir()`,
+/// so `tauri-runtime-wry`'s pre-initialized `WebContext` never writes
 /// `WebKitCache`, `hsts-storage.sqlite`, or `storage/salt` into the real
-/// `data_dir` (`INV-6`, `INV-7`). Removed unconditionally on exit and drop.
+/// `data_dir` (`INV-6`, `INV-7`).
+///
+/// Cleanup is idempotent (`AtomicBool`) and identity-guarded (`(dev, ino, uid)`,
+/// `O_NOFOLLOW | O_DIRECTORY`, and `fstat`) so swapped or already-cleaned paths
+/// are never removed.
 struct EphemeralWebviewDir {
     path: PathBuf,
+    #[cfg(unix)]
+    identity: DirIdentity,
+    cleaned: AtomicBool,
 }
 
 impl EphemeralWebviewDir {
     fn create() -> io::Result<Self> {
+        let env_val = std::env::var_os("XDG_RUNTIME_DIR");
+        let base = resolve_ephemeral_base(env_val.as_deref());
+        Self::create_in(&base)
+    }
+
+    fn create_in(base: &Path) -> io::Result<Self> {
+        #[cfg(unix)]
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 
-        let uid = rustix::process::getuid().as_raw();
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|dir| {
-                std::fs::symlink_metadata(dir).is_ok_and(|meta| {
-                    meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid
-                })
-            })
-            .unwrap_or_else(std::env::temp_dir);
         let pid = std::process::id();
+        let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
         for attempt in 0..64u32 {
-            let candidate = base.join(format!("keeper-unlock-{pid}-{nonce:x}-{attempt}"));
-            match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
+            let candidate = base.join(format!("keeper-unlock-{pid}-{seq:x}-{nonce:x}-{attempt}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        let euid = rustix::process::geteuid().as_raw();
+                        let meta = std::fs::symlink_metadata(&candidate)?;
+                        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != euid {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "created ephemeral unlock webview directory failed identity check",
+                            ));
+                        }
+                        let identity = DirIdentity {
+                            dev: meta.dev(),
+                            ino: meta.ino(),
+                            uid: meta.uid(),
+                        };
+                        return Ok(Self {
+                            path: candidate,
+                            identity,
+                            cleaned: AtomicBool::new(false),
+                        });
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        return Ok(Self {
+                            path: candidate,
+                            cleaned: AtomicBool::new(false),
+                        });
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
             }
@@ -288,8 +406,71 @@ impl EphemeralWebviewDir {
         &self.path
     }
 
+    #[cfg(unix)]
+    fn matches_path_identity(&self) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let euid = rustix::process::geteuid().as_raw();
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && meta.dev() == self.identity.dev
+            && meta.ino() == self.identity.ino
+            && meta.uid() == self.identity.uid
+            && meta.uid() == euid
+    }
+
     fn cleanup(&self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if self.cleaned.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use rustix::fs::{fstat, open, Mode, OFlags};
+
+            if !self.matches_path_identity() {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    "refusing to clean ephemeral unlock directory: path identity changed or missing"
+                );
+                return;
+            }
+            let Ok(dir_fd) = open(
+                &self.path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) else {
+                return;
+            };
+            let euid = rustix::process::geteuid().as_raw();
+            let Ok(st) = fstat(&dir_fd) else {
+                return;
+            };
+            #[allow(clippy::useless_conversion)]
+            let dev_matches = u64::try_from(st.st_dev).ok() == Some(self.identity.dev);
+            #[allow(clippy::useless_conversion)]
+            let ino_matches = u64::try_from(st.st_ino).ok() == Some(self.identity.ino);
+            if !dev_matches || !ino_matches || st.st_uid != self.identity.uid || st.st_uid != euid {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    "refusing to clean ephemeral unlock directory: opened fd identity mismatch"
+                );
+                return;
+            }
+            if let Err(error) = remove_dir_contents_at(dir_fd.as_fd()) {
+                tracing::warn!(%error, path = %self.path.display(), "could not empty ephemeral unlock directory");
+            }
+            drop(dir_fd);
+            if self.matches_path_identity() {
+                let _ = std::fs::remove_dir(&self.path);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -914,6 +1095,20 @@ pub fn run(adopted: crate::shell_fd::AdoptedUnlock) -> i32 {
         {
             return;
         }
+        if let Some(signal_path) = std::env::var_os("KEEPER_TEST_UNLOCK_CLOSE_ON_SIGNAL") {
+            let close_signal = PathBuf::from(signal_path);
+            let close_win = webview.clone();
+            tauri::async_runtime::spawn(async move {
+                for _ in 0..400u32 {
+                    if close_signal.exists() {
+                        tracing::warn!("debug build closes unlock window via ordinary close()");
+                        let _ = close_win.window().close();
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            });
+        }
         let Some(path) = std::env::var_os("KEEPER_TEST_UNLOCK_SCRIPT") else {
             return;
         };
@@ -962,7 +1157,10 @@ pub fn run(adopted: crate::shell_fd::AdoptedUnlock) -> i32 {
             if let Some(dir) = &engine_setup.scratch_dir {
                 win_builder = win_builder.data_directory(dir.path().to_path_buf());
             }
-            win_builder.build()?;
+            if let Err(error) = win_builder.build() {
+                engine_setup.cleanup_scratch();
+                return Err(error.into());
+            }
 
             tracing::info!(screen = ?initial_screen, "unlock.ready");
 
@@ -1055,10 +1253,15 @@ pub fn run(adopted: crate::shell_fd::AdoptedUnlock) -> i32 {
 
     let exit_code = match app {
         Ok(app) => {
-            app.run(|_, _| {});
-            0
+            let scratch_run = Arc::clone(&scratch_dir);
+            app.run_return(move |_handle, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    scratch_run.cleanup();
+                }
+            })
         }
         Err(error) => {
+            scratch_dir.cleanup();
             tracing::error!(%error, "unlock window failed to start");
             1
         }
@@ -1215,5 +1418,129 @@ mod tests {
         std::fs::create_dir_all(&latch_dir).unwrap();
         std::fs::set_permissions(&latch_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(latch_dir.join("latch"), &latch_before).unwrap();
+    }
+
+    #[test]
+    fn ephemeral_base_rejects_invalid_xdg_runtime_dir_and_accepts_valid_0700() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let fallback = std::env::temp_dir();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Missing or relative $XDG_RUNTIME_DIR -> falls back to temp_dir.
+        assert_eq!(resolve_ephemeral_base(None), fallback);
+        assert_eq!(
+            resolve_ephemeral_base(Some(OsStr::new("relative/runtime"))),
+            fallback
+        );
+
+        // 2. Permissive modes (0777, 0755, 01700) -> rejected.
+        for (name, mode) in [
+            ("open777", 0o777),
+            ("group755", 0o755),
+            ("sticky1700", 0o1700),
+        ] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                resolve_ephemeral_base(Some(dir.as_os_str())),
+                fallback,
+                "mode {mode:o} must be rejected"
+            );
+        }
+
+        // 3. Regular file with mode 0700 -> rejected.
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(resolve_ephemeral_base(Some(file.as_os_str())), fallback);
+
+        // 4. Valid absolute 0700 directory owned by current euid -> accepted.
+        let good = tmp.path().join("good-runtime");
+        std::fs::create_dir(&good).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(resolve_ephemeral_base(Some(good.as_os_str())), good);
+
+        // 5. Symlink pointing to the valid 0700 directory -> rejected.
+        let link = tmp.path().join("runtime-link");
+        symlink(&good, &link).unwrap();
+        assert_eq!(resolve_ephemeral_base(Some(link.as_os_str())), fallback);
+    }
+
+    #[test]
+    fn ephemeral_cleanup_refuses_swapped_leaf_and_is_idempotent() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("run");
+        std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Normal cleanup deletes nested subdirs/files and removes leaf,
+        //    WITHOUT following an internal symlink to an outside directory.
+        let outside = tmp.path().join("outside-target");
+        std::fs::create_dir(&outside).unwrap();
+        let outside_sentinel = outside.join("keep.txt");
+        std::fs::write(&outside_sentinel, b"must survive").unwrap();
+
+        let dir1 = EphemeralWebviewDir::create_in(&base).unwrap();
+        let leaf1 = dir1.path().to_path_buf();
+        std::fs::create_dir_all(leaf1.join("WebKitCache/Version 17")).unwrap();
+        std::fs::write(leaf1.join("WebKitCache/Version 17/salt"), b"s").unwrap();
+        symlink(&outside, leaf1.join("evil-link")).unwrap();
+
+        dir1.cleanup();
+        assert!(!leaf1.exists(), "owned leaf should be removed");
+        assert!(
+            outside_sentinel.is_file(),
+            "internal symlink target must never be traversed or deleted"
+        );
+
+        // 2. Idempotent cleanup / Drop: recreating another directory at the
+        //    already-cleaned path must NOT be deleted when `dir1` is dropped.
+        std::fs::create_dir(&leaf1).unwrap();
+        let reused_sentinel = leaf1.join("new-owner.txt");
+        std::fs::write(&reused_sentinel, b"stay").unwrap();
+        drop(dir1);
+        assert!(
+            reused_sentinel.is_file(),
+            "Drop after cleanup() must never re-resolve or delete a reused path"
+        );
+        std::fs::remove_dir_all(&leaf1).unwrap();
+
+        // 3. Swapped directory identity ((dev, ino) changed): cleanup refuses.
+        let dir2 = EphemeralWebviewDir::create_in(&base).unwrap();
+        let leaf2 = dir2.path().to_path_buf();
+        let moved_away = tmp.path().join("moved-orig");
+        std::fs::rename(&leaf2, &moved_away).unwrap();
+        std::fs::create_dir(&leaf2).unwrap();
+        let swapped_sentinel = leaf2.join("victim.txt");
+        std::fs::write(&swapped_sentinel, b"do not delete").unwrap();
+
+        dir2.cleanup();
+        assert!(
+            swapped_sentinel.is_file(),
+            "cleanup must refuse to delete a directory whose (dev, ino) changed"
+        );
+        std::fs::remove_dir_all(&leaf2).unwrap();
+        std::fs::remove_dir_all(&moved_away).unwrap();
+
+        // 4. Leaf replaced by a symlink: cleanup refuses and leaves target intact.
+        let dir3 = EphemeralWebviewDir::create_in(&base).unwrap();
+        let leaf3 = dir3.path().to_path_buf();
+        std::fs::remove_dir(&leaf3).unwrap();
+        symlink(&outside, &leaf3).unwrap();
+
+        dir3.cleanup();
+        assert!(
+            outside_sentinel.is_file(),
+            "cleanup must refuse to follow a swapped leaf symlink"
+        );
+        assert!(
+            std::fs::symlink_metadata(&leaf3).is_ok(),
+            "swapped leaf symlink must be left untouched"
+        );
+        std::fs::remove_file(&leaf3).unwrap();
     }
 }
