@@ -56,12 +56,20 @@ export const NO_ACCOUNT: OrgAccountVm = {
 export interface AccountState {
   /** The account exactly as Rust last described it. */
   vm: OrgAccountVm;
+  /** Whether the account subscription mirror is waiting, authoritative, or failed. */
+  mirrorStatus: "pending" | "ready" | "failed";
+  /** Bumped by `retryMirror()` so mirror hooks re-open a failed subscription. */
+  mirrorRetryNonce: number;
   /** The link the setup sheet is open on, or `null` while it is closed. */
   setupLink: string | null;
   /** Whether the keeper-account entry dialog is open. */
   entryOpen: boolean;
   /** Record a snapshot from the subscription or a command's answer, unless a newer one is held. */
   setVm: (vm: OrgAccountVm) => void;
+  /** Record that the initial `account_subscribe` failed before any authoritative snapshot arrived. */
+  markMirrorFailed: () => void;
+  /** Ask mirror hooks to tear down and retry a failed initial subscription. */
+  retryMirror: () => void;
   /**
    * Open the confirmation sheet on a pasted, scanned or deep-linked setup
    * link. The entry dialog hands over to the sheet: it closes.
@@ -77,9 +85,24 @@ export interface AccountState {
 
 export const accountStore = createStore<AccountState>()((set) => ({
   vm: NO_ACCOUNT,
+  mirrorStatus: "pending",
+  mirrorRetryNonce: 0,
   setupLink: null,
   entryOpen: false,
-  setVm: (vm) => set((state) => (vm.revision < state.vm.revision ? state : { vm })),
+  setVm: (vm) =>
+    set((state) =>
+      vm.revision < state.vm.revision
+        ? state
+        : { vm, mirrorStatus: vm.revision > 0 ? "ready" : state.mirrorStatus },
+    ),
+  markMirrorFailed: () =>
+    set((state) => (state.vm.revision > 0 ? state : { mirrorStatus: "failed" })),
+  retryMirror: () =>
+    set((state) =>
+      state.vm.revision > 0
+        ? state
+        : { mirrorStatus: "pending", mirrorRetryNonce: state.mirrorRetryNonce + 1 },
+    ),
   openSetup: (link) => set({ setupLink: link, entryOpen: false }),
   closeSetup: () => set({ setupLink: null }),
   openEntry: () => set({ entryOpen: true }),

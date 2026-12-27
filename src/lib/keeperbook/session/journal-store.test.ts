@@ -1,10 +1,16 @@
 /** The connection to the device's journals: it stands in nobody's way, and says so when somebody stands in its own. */
 import { describe, expect, it, vi } from "vitest";
-import { indexedDbStore, type JournalHead } from "./journal-store";
+import { indexedDbStore, type JournalHead, type JournalPicture } from "./journal-store";
 
 vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+function req<T>(result: T) {
+  const request: { result: T; onsuccess?: () => void } = { result };
+  setTimeout(() => request.onsuccess?.(), 0);
+  return request;
+}
 
 class Connection {
   closed = false;
@@ -13,33 +19,79 @@ class Connection {
   close() {
     this.closed = true;
   }
-  /** Which journals it has a head of. */
-  readonly heads = new Set<string>();
+  /** In-memory stores backing the minimal IDBConnection double. */
+  readonly heads = new Map<string, JournalHead>();
+  readonly texts = new Map<string, { id: string }>();
+  readonly acts = new Map<string, { journal: string; g: number }>();
+  readonly pictures = new Map<string, JournalPicture>();
   transaction() {
     if (this.closed) throw new Error("the connection is closed");
     let aborted = false;
+    const keyOf = (pair: [string, string]) => `${pair[0]}\0${pair[1]}`;
     const transaction: Record<string, unknown> = {
       error: null,
       abort: () => {
         aborted = true;
       },
       objectStore: (name: string) => ({
-        put: (one: { id: string }) => name === "heads" && this.heads.add(one.id),
-        getAll: () => {
-          const request: { result: unknown[]; onsuccess?: () => void } = { result: [] };
-          setTimeout(() => request.onsuccess?.(), 0);
-          return request;
+        put: (one: unknown) => {
+          if (name === "heads") {
+            const head = one as JournalHead;
+            this.heads.set(head.id, head);
+          } else if (name === "texts") {
+            const text = one as { id: string };
+            this.texts.set(text.id, text);
+          } else if (name === "acts") {
+            const act = one as { journal: string; g: number };
+            this.acts.set(`${act.journal}\0${act.g}`, act);
+          } else if (name === "pictures") {
+            const pic = one as JournalPicture;
+            this.pictures.set(keyOf([pic.owner, pic.src]), pic);
+          }
         },
-        count: (id: string) => {
-          const request: { result: number; onsuccess?: () => void } = {
-            result: this.heads.has(id) ? 1 : 0,
-          };
-          setTimeout(() => request.onsuccess?.(), 0);
-          return request;
+        delete: (key: unknown) => {
+          if (name === "heads") this.heads.delete(key as string);
+          else if (name === "texts") this.texts.delete(key as string);
+          else if (name === "acts") {
+            const range = key as IDBKeyRange;
+            const journal = (range.lower as [string, number])[0];
+            for (const k of [...this.acts.keys()]) {
+              if (k.startsWith(`${journal}\0`)) this.acts.delete(k);
+            }
+          } else if (name === "pictures") {
+            this.pictures.delete(keyOf(key as [string, string]));
+          }
         },
+        get: (key: unknown) => {
+          if (name === "pictures") return req(this.pictures.get(keyOf(key as [string, string])));
+          if (name === "heads") return req(this.heads.get(key as string));
+          return req(undefined);
+        },
+        getAll: (range?: IDBKeyRange) => {
+          if (name === "heads") return req([...this.heads.values()]);
+          if (name === "pictures") {
+            const list = [...this.pictures.values()];
+            if (range !== undefined) {
+              const owner = (range.lower as [string, string])[0];
+              return req(list.filter((one) => one.owner === owner));
+            }
+            return req(list);
+          }
+          return req([]);
+        },
+        getAllKeys: () => {
+          if (name === "pictures") {
+            return req([...this.pictures.values()].map((one) => [one.owner, one.src]));
+          }
+          return req([]);
+        },
+        count: (id: string) => req(this.heads.has(id) ? 1 : 0),
       }),
     };
-    setTimeout(() => (transaction[aborted ? "onabort" : "oncomplete"] as () => void)(), 5);
+    setTimeout(() => {
+      const done = transaction[aborted ? "onabort" : "oncomplete"] as (() => void) | undefined;
+      done?.();
+    }, 15);
     return transaction;
   }
 }
@@ -120,5 +172,58 @@ describe("the connection", () => {
     requests[0].onsuccess?.();
     await store.write({});
     expect(requests).toHaveLength(1);
+  });
+
+  it("lists all heads and picture owners and atomically adopts or discards a legacy owner", async () => {
+    vi.stubGlobal("IDBKeyRange", {
+      bound: (lower: unknown, upper: unknown, lowerOpen = false, upperOpen = false) => ({
+        lower,
+        upper,
+        lowerOpen,
+        upperOpen,
+      }),
+    });
+    try {
+      const { requests, factory: databases } = factory();
+      const store = indexedDbStore(databases);
+      requests[0].onsuccess?.();
+      const conn = requests[0].result;
+      const legacyOwner = "device\nhttps://hq.example\nalpha\np1";
+      const targetPrincipal = "hq:https%3A%2F%2Fhq.example:alice";
+      const targetOwner = `${targetPrincipal}\nhttps://hq.example\nalpha\np1`;
+
+      await store.write({
+        heads: [{ id: "j1", owner: legacyOwner, principal: "device" } as JournalHead],
+        texts: [{ id: "j1", text: "t", revision: null, ahead: false, erased: {} }],
+        acts: [{ journal: "j1", g: 1, by: "w", act: { elements: [] } }],
+        pictures: [
+          { owner: legacyOwner, src: "assets/a.png", blob: new Blob(["old"]) },
+          { owner: targetOwner, src: "assets/keep.png", blob: new Blob(["newer"]) },
+          { owner: legacyOwner, src: "assets/keep.png", blob: new Blob(["older"]) },
+        ],
+      });
+
+      expect((await store.allHeads()).map((h) => h.id)).toEqual(["j1"]);
+      expect(await store.allPictureOwners()).toEqual([legacyOwner, targetOwner]);
+
+      // Adopt re-keys head and moves pictures without overwriting newer dest picture of same src.
+      await store.write({
+        adoptOwner: { from: legacyOwner, to: targetOwner, principal: targetPrincipal },
+      });
+      expect(conn.heads.get("j1")?.owner).toBe(targetOwner);
+      expect(conn.heads.get("j1")?.principal).toBe(targetPrincipal);
+      expect(conn.pictures.has(`${legacyOwner}\0assets/a.png`)).toBe(false);
+      expect(conn.pictures.has(`${targetOwner}\0assets/a.png`)).toBe(true);
+      expect(await conn.pictures.get(`${targetOwner}\0assets/keep.png`)?.blob.text()).toBe("newer");
+
+      // Discard removes head, text, acts, and pictures for that owner.
+      await store.write({ discardOwner: targetOwner });
+      expect(conn.heads.size).toBe(0);
+      expect(conn.texts.size).toBe(0);
+      expect(conn.acts.size).toBe(0);
+      expect(conn.pictures.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -284,3 +284,186 @@ describe("without an organisation account, another HQ actor pairs to the same se
     expect(sessionABack.model.text).toContain(pid("alice-secret"));
   });
 });
+
+describe("credential rotation with an already-open writable page", () => {
+  it("retires the old session, preserves unsent edits, and allows saving after reopening under the new clientId", async () => {
+    const { hqHolderStore } = await import("@/lib/stores/hq-holder");
+    const { principalEpoch } = await import("./principal");
+
+    // Ana opens a writable page under client-ana, writes offline, then her clientId rotates.
+    drive.offline = true;
+    const beforeEpoch = principalEpoch();
+    const first = await mine();
+    await pass(0);
+    write(first, "before-rotate");
+    await pass(10);
+    expect(first.still()).toBe(true);
+
+    hqHolderStore.getState().setHolder({
+      kind: "person",
+      server: TARGET.server,
+      actorId: "ana",
+      clientId: "client-ana-rotated",
+    });
+    await pass(0);
+
+    // Old owner is invalidated and epoch advanced so usePageSession/openPageSession reopens cleanly.
+    expect(first.still()).toBe(false);
+    expect(principalEpoch()).toBe(beforeEpoch + 1);
+    const closeFirst = first.close();
+    await pass(10);
+    await closeFirst;
+
+    // Reopening under the rotated clientId recovers the unsent stroke and saves new writes to the drive.
+    drive.offline = false;
+    const reopened = await mine();
+    await pass(0);
+    expect(reopened.still()).toBe(true);
+    expect(reopened.model.text).toContain(pid("before-rotate"));
+
+    write(reopened, "after-rotate");
+    await pass(1_000);
+    const closeReopened = reopened.close();
+    await pass(5_000);
+    await closeReopened;
+    expect(drive.files.get("p1")?.text).toContain(pid("before-rotate"));
+    expect(drive.files.get("p1")?.text).toContain(pid("after-rotate"));
+  });
+});
+
+describe("upgrade recovery for pre-upgrade legacy journals and pictures", () => {
+  it("preserves legacy 'device' and 'account:<id>:<login>' records untouched until explicitly adopted or discarded", async () => {
+    const { ownerOf } = await import("./journal-store");
+    const { writeElement } = await import("../format");
+    const { strokeElement } = await import("./page-fixture");
+
+    // Seed pre-upgrade "device" and "account:org:ana" unsent journals (head + text + act + picture).
+    const deviceOwner = ownerOf("device", TARGET.server, TARGET.domain, "p1");
+    const anaLegacyOwner = ownerOf("account:org:ana", TARGET.server, TARGET.domain, "p1");
+    const baseText = drive.files.get("p1")?.text ?? "";
+    const deviceEl = strokeElement("legacy-device", "b1");
+    const anaEl = strokeElement("legacy-ana", "b1");
+    const deviceAct = {
+      elements: [
+        {
+          id: deviceEl.id,
+          before: null,
+          after: { band: deviceEl.band, line: writeElement(deviceEl) },
+        },
+      ],
+    };
+    const anaAct = {
+      elements: [
+        {
+          id: anaEl.id,
+          before: null,
+          after: { band: anaEl.band, line: writeElement(anaEl) },
+        },
+      ],
+    };
+
+    await device.disk.write({
+      heads: [
+        {
+          id: "j-device",
+          owner: deviceOwner,
+          principal: "device",
+          server: TARGET.server,
+          domain: TARGET.domain,
+          entryId: "p1",
+          writer: "old-w1",
+          title: "One",
+          place: { drive: "main", path: `${FOLDER}/One.page.html` },
+          unborn: false,
+          gone: false,
+          mark: pid("b1"),
+          handed: [],
+          live: 0,
+          within: 0,
+          erased: {},
+          strays: [],
+          changedMs: 1_000,
+        },
+        {
+          id: "j-ana",
+          owner: anaLegacyOwner,
+          principal: "account:org:ana",
+          server: TARGET.server,
+          domain: TARGET.domain,
+          entryId: "p1",
+          writer: "old-w2",
+          title: "One",
+          place: { drive: "main", path: `${FOLDER}/One.page.html` },
+          unborn: false,
+          gone: false,
+          mark: pid("b1"),
+          handed: [],
+          live: 0,
+          within: 0,
+          erased: {},
+          strays: [],
+          changedMs: 2_000,
+        },
+      ],
+      texts: [
+        { id: "j-device", text: baseText, revision: null, ahead: false, erased: {} },
+        { id: "j-ana", text: baseText, revision: null, ahead: false, erased: {} },
+      ],
+      acts: [
+        { journal: "j-device", g: 1, by: "old-w1", n: 1, act: deviceAct },
+        { journal: "j-ana", g: 1, by: "old-w2", n: 1, act: anaAct },
+      ],
+      pictures: [
+        { owner: deviceOwner, src: "assets/old-device.png", blob: picture() },
+        { owner: anaLegacyOwner, src: "assets/old-ana.png", blob: picture() },
+      ],
+    });
+    drive.folders.add(`${FOLDER}/assets`);
+
+    // 1. Neither Bob nor Ana automatically recovers or sends any legacy record.
+    signedIn("bob");
+    window.sender({ principal: undefined });
+    const bobSession = await mine();
+    await pass(ROUND_MS + 1_000);
+    expect(bobSession.model.text).not.toContain(pid("legacy-device"));
+    expect(bobSession.model.text).not.toContain(pid("legacy-ana"));
+    expect(drive.files.get("p1")?.text).not.toContain(pid("legacy-device"));
+    expect(drive.files.get("p1")?.text).not.toContain(pid("legacy-ana"));
+    const closeBob = bobSession.close();
+    await pass(5_000);
+    await closeBob;
+
+    // Bob is offered ONLY the unattributed "device" entry, NEVER Ana's legacy org-account entry.
+    const bobLegacy = await shelf().legacyWork?.();
+    expect(bobLegacy?.map((item) => item.owner)).toEqual([deviceOwner]);
+    expect(bobLegacy?.[0]?.unattributed).toBe(true);
+    expect(bobLegacy?.[0]?.pictureCount).toBe(1);
+    expect(await shelf().adoptLegacy?.(anaLegacyOwner)).toBe(false);
+
+    // 2. Ana signs in: still zero automatic adoption, and both legacy items are offered to her.
+    signedIn("ana");
+    await pass(ROUND_MS + 1_000);
+    expect(drive.files.get("p1")?.text).not.toContain(pid("legacy-ana"));
+    const anaLegacy = await shelf().legacyWork?.();
+    expect(anaLegacy?.map((item) => item.owner)).toEqual([anaLegacyOwner, deviceOwner]);
+
+    // 3. Ana explicitly adopts her legacy org-account entry -> acts + picture recover and sync to drive.
+    expect(await shelf().adoptLegacy?.(anaLegacyOwner)).toBe(true);
+    await pass(ROUND_MS + 5_000);
+    expect(drive.files.get("p1")?.text).toContain(pid("legacy-ana"));
+    expect([...drive.files.values()].map(({ path }) => path)).toContain(
+      `${FOLDER}/assets/old-ana.png`,
+    );
+
+    // 4. Ana explicitly discards the unattributed "device" entry -> removed cleanly without sending.
+    expect(await shelf().discardLegacy?.(deviceOwner)).toBe(true);
+    await pass(ROUND_MS + 1_000);
+    expect(drive.files.get("p1")?.text).not.toContain(pid("legacy-device"));
+    expect([...drive.files.values()].map(({ path }) => path)).not.toContain(
+      `${FOLDER}/assets/old-device.png`,
+    );
+    expect(await shelf().legacyWork?.()).toEqual([]);
+    expect(device.disk.headsKept.has("j-device")).toBe(false);
+    expect(device.disk.texts.has("j-device")).toBe(false);
+  });
+});

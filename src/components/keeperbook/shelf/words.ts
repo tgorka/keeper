@@ -24,6 +24,11 @@ export const SHELF_NOT_HERE = "This drive isn’t on this device yet.";
 export const SHELF_UNREAD = "Couldn’t read this drive.";
 /** Below a page that keeper kept because two versions of it clashed. */
 export const CONFLICT_COPY = "Second version. This page was changed in two places at once.";
+/** Pre-upgrade unsent pages whose writer could not be tied to an HQ actor. */
+export const LEGACY_UNATTRIBUTED =
+  "Unsent changes from an earlier version of keeper are kept on this device. They were written before changes were tied to your account, so keeper does not know whose they are.";
+export const LEGACY_PRE_PAIRING =
+  "Unsent changes from an earlier version of keeper are kept on this device. Choose whether to bring them into your current pairing or discard them.";
 
 export const trashQuestion = (title: string) => `Move “${title}” to the trash?`;
 export const trashDetail = (drive: string) =>

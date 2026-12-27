@@ -27,14 +27,17 @@ import {
   accountUnsubscribe,
   listenAccountSetup,
 } from "@/lib/ipc/client";
-import { accountStore } from "@/lib/stores/account";
+import { accountStore, useAccountStore } from "@/lib/stores/account";
 
 export function useAccountMirror(): void {
+  const retryNonce = useAccountStore((state) => state.mirrorRetryNonce);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `retryNonce` restarts a failed initial subscription on explicit retry.
   useEffect(() => {
     let cancelled = false;
     let subscriptionId: string | null = null;
     let unlisten: (() => void) | undefined;
-    const { setVm, openSetup } = accountStore.getState();
+    const { setVm, openSetup, markMirrorFailed } = accountStore.getState();
 
     // The listener is registered BEFORE the subscription is opened, and the
     // order is load-bearing: the shell holds a setup link that started keeper
@@ -60,9 +63,13 @@ export function useAccountMirror(): void {
           subscriptionId = id;
         }
       } catch (error) {
-        // No Tauri host, or no account commands in this build: the store
-        // keeps its "no account" default, which is the honest answer.
+        // No Tauri host, or no account commands in this build: mark the mirror
+        // failed so surfaces waiting on initial settlement can show a retryable
+        // error rather than spinning indefinitely.
         logFailure("account.subscribe")(error);
+        if (!cancelled) {
+          markMirrorFailed();
+        }
       }
     })();
 
@@ -94,5 +101,5 @@ export function useAccountMirror(): void {
         void accountUnsubscribe(subscriptionId).catch(logFailure("account.unsubscribe"));
       }
     };
-  }, []);
+  }, [retryNonce]);
 }

@@ -79,10 +79,38 @@ export class MemoryDisk implements JournalStore {
     }
     if (change.picturesMove !== undefined) {
       const { from, to } = change.picturesMove;
-      for (const [key, one] of this.picturesKept) {
+      for (const [key, one] of [...this.picturesKept]) {
         if (one.owner !== from) continue;
         this.picturesKept.delete(key);
         this.picturesKept.set(`${to}|${one.src}`, { ...one, owner: to });
+      }
+    }
+    if (change.adoptOwner !== undefined) {
+      const { from, to, principal } = change.adoptOwner;
+      for (const [id, head] of [...this.headsKept]) {
+        if (head.owner !== from) continue;
+        this.headsKept.set(id, { ...head, owner: to, principal });
+      }
+      for (const [key, one] of [...this.picturesKept]) {
+        if (one.owner !== from) continue;
+        this.picturesKept.delete(key);
+        const dest = `${to}|${one.src}`;
+        if (!this.picturesKept.has(dest)) {
+          this.picturesKept.set(dest, { ...one, owner: to });
+        }
+      }
+    }
+    if (change.discardOwner !== undefined) {
+      const owner = change.discardOwner;
+      for (const [id, head] of [...this.headsKept]) {
+        if (head.owner !== owner) continue;
+        this.headsKept.delete(id);
+        this.texts.delete(id);
+        drop(id, 0, Number.MAX_SAFE_INTEGER);
+      }
+      for (const [key, one] of [...this.picturesKept]) {
+        if (one.owner !== owner) continue;
+        this.picturesKept.delete(key);
       }
     }
   }
@@ -92,6 +120,11 @@ export class MemoryDisk implements JournalStore {
     return structuredClone(
       [...this.headsKept.values()].filter((head) => head.principal === principal),
     );
+  }
+
+  async allHeads(): Promise<readonly JournalHead[]> {
+    await this.last;
+    return structuredClone([...this.headsKept.values()]);
   }
 
   async read(id: string) {
@@ -116,6 +149,11 @@ export class MemoryDisk implements JournalStore {
     await this.last;
     const owners = [...this.picturesKept.values()].map(({ owner }) => owner);
     return [...new Set(owners)].filter((owner) => owner.startsWith(`${principal}\n`));
+  }
+
+  async allPictureOwners(): Promise<readonly string[]> {
+    await this.last;
+    return [...new Set([...this.picturesKept.values()].map(({ owner }) => owner))];
   }
 
   /** How much of any page is on the disk: acts, pages without a file, pages whose file is gone. */

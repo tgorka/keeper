@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { logFailure } from "@/lib/failure";
 import { driveUsedLast, placeKey, rememberDrive } from "@/lib/keeperbook/last-drive";
 import {
+  type LegacyWork,
   type Notebook,
   type OrdinaryNote,
   type PageEntry,
@@ -25,6 +26,7 @@ interface Remembered {
   place: ShelfPlace | null;
   notebookId: string | null;
   contents: Contents | null;
+  legacy: readonly LegacyWork[];
   scrollTop: number;
 }
 
@@ -33,7 +35,14 @@ const remembered = new WeakMap<Shelf, Remembered>();
 function memoryOf(shelf: Shelf): Remembered {
   let memory = remembered.get(shelf);
   if (memory === undefined) {
-    memory = { drives: null, place: null, notebookId: null, contents: null, scrollTop: 0 };
+    memory = {
+      drives: null,
+      place: null,
+      notebookId: null,
+      contents: null,
+      legacy: [],
+      scrollTop: 0,
+    };
     remembered.set(shelf, memory);
   }
   return memory;
@@ -58,6 +67,8 @@ export interface ShelfView {
   readonly drives: readonly ShelfPlace[] | null;
   readonly place: ShelfPlace | null;
   readonly contents: Contents | null;
+  /** Preserved pre-upgrade unsent pages/pictures awaiting an explicit keep/discard decision. */
+  readonly legacy: readonly LegacyWork[];
   /** Why the last reading failed. What was read before stays. */
   readonly problem: ShelfProblem | null;
   /** `null` is Recent. */
@@ -76,6 +87,7 @@ export function useShelf(shelf: Shelf): ShelfView {
   const [drives, setDrives] = useState(memory.drives);
   const [place, setPlace] = useState(memory.place);
   const [contents, setContents] = useState(memory.contents);
+  const [legacy, setLegacy] = useState<readonly LegacyWork[]>(memory.legacy);
   const [notebookId, setNotebookId] = useState(memory.notebookId);
   const [problem, setProblem] = useState<ShelfProblem | null>(null);
   const [epoch, setEpoch] = useState(0);
@@ -127,12 +139,17 @@ export function useShelf(shelf: Shelf): ShelfView {
       reading.current += 1;
       const own = reading.current;
       try {
-        const all = await shelf.drives();
+        const [all, legacyFound] = await Promise.all([
+          shelf.drives(),
+          shelf.legacyWork ? shelf.legacyWork() : Promise.resolve<readonly LegacyWork[]>([]),
+        ]);
         const key = wanted === null ? driveUsedLast() : placeKey(wanted);
         const next = all.find((one) => placeKey(one) === key) ?? all[0] ?? null;
         if (own !== reading.current) {
           return;
         }
+        memory.legacy = legacyFound;
+        setLegacy(legacyFound);
         // A new page can be made from here on, whatever becomes of the lists.
         if (memory.place !== null && (next === null || placeKey(next) !== placeKey(memory.place))) {
           // Nothing of one drive is ever shown under the name of another.
@@ -216,6 +233,7 @@ export function useShelf(shelf: Shelf): ShelfView {
     drives,
     place,
     contents,
+    legacy,
     problem,
     notebook,
     epoch,

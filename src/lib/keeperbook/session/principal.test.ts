@@ -9,7 +9,20 @@ import type { HqHolderVm } from "@/lib/ipc/gen/HqHolderVm";
 import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
 import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { ownerOf } from "./journal-store";
-import { onPrincipal, ownerNow, principalNow, principalSettled } from "./principal";
+import {
+  isLegacyPrincipal,
+  legacyPrincipalAllowed,
+  onOwnerChange,
+  onPrincipal,
+  ownerNow,
+  parseOwner,
+  principalEpoch,
+  principalMirrorStatus,
+  principalNow,
+  principalSettled,
+  retryPrincipalMirrors,
+  serverMatchesPrincipal,
+} from "./principal";
 
 const SERVER = "https://hq.example.org:8443";
 const ALICE: HqHolderVm = { kind: "person", server: SERVER, actorId: "alice", clientId: "c-a1" };
@@ -21,12 +34,11 @@ const ALICE_ROTATED: HqHolderVm = {
 };
 const BOB: HqHolderVm = { kind: "person", server: SERVER, actorId: "bob", clientId: "c-b1" };
 const NOBODY: HqHolderVm = { kind: "nobody" };
+const FAILED: HqHolderVm = { kind: "failed" };
 
 function setAccount(patch: Partial<OrgAccountVm> = {}): void {
   const prev = accountStore.getState().vm;
-  accountStore.setState({
-    vm: { ...NO_ACCOUNT, revision: prev.revision + 1, ...patch },
-  });
+  accountStore.getState().setVm({ ...NO_ACCOUNT, revision: prev.revision + 1, ...patch });
 }
 
 let storageData: Map<string, string>;
@@ -45,8 +57,8 @@ beforeEach(() => {
       storageData.clear();
     },
   });
-  accountStore.setState({ vm: NO_ACCOUNT });
-  hqHolderStore.setState({ holder: undefined });
+  accountStore.setState({ vm: NO_ACCOUNT, mirrorStatus: "pending", mirrorRetryNonce: 0 });
+  hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
 });
 
 afterEach(() => {
@@ -174,5 +186,106 @@ describe("principalNow & principalSettled", () => {
       "team",
       "e1",
     ]);
+  });
+
+  it("advances principalEpoch and notifies onOwnerChange on credential rotation without firing on unrelated UI state", () => {
+    setAccount({ configured: false, state: "none" });
+    hqHolderStore.getState().setHolder(ALICE);
+    const startEpoch = principalEpoch();
+    const ownerCalls = vi.fn();
+    const principalCalls = vi.fn();
+    const stopOwner = onOwnerChange(ownerCalls);
+    const stopPrincipal = onPrincipal(principalCalls);
+
+    // Unrelated account store UI change does not bump epoch.
+    accountStore.getState().openEntry();
+    expect(principalEpoch()).toBe(startEpoch);
+    expect(ownerCalls).not.toHaveBeenCalled();
+
+    // Rotating Alice's clientId bumps epoch and triggers onOwnerChange even though principal string stays identical.
+    hqHolderStore.getState().setHolder(ALICE_ROTATED);
+    expect(principalEpoch()).toBe(startEpoch + 1);
+    expect(ownerCalls).toHaveBeenCalledTimes(1);
+    expect(principalCalls).not.toHaveBeenCalled();
+
+    stopOwner();
+    stopPrincipal();
+  });
+
+  it("surfaces subscription and Rust startup failures explicitly and restarts only failed mirrors on retry", () => {
+    window.localStorage.setItem("keeperbook.principal", "account:org-1:ana|hq:old:alice");
+    expect(principalMirrorStatus()).toBe("pending");
+    expect(principalSettled()).toBe(false);
+
+    // Account subscription failure moves status from pending to failed without wiping localStorage.
+    accountStore.getState().markMirrorFailed();
+    expect(principalMirrorStatus()).toBe("failed");
+    expect(principalNow()).toBeNull();
+    expect(window.localStorage.getItem("keeperbook.principal")).toBe(
+      "account:org-1:ana|hq:old:alice",
+    );
+
+    // Retry resets pending and bumps only the unsettled mirrors.
+    retryPrincipalMirrors();
+    expect(principalMirrorStatus()).toBe("pending");
+    expect(accountStore.getState().mirrorRetryNonce).toBe(1);
+    expect(hqHolderStore.getState().retryNonce).toBe(1);
+
+    // Account succeeds, Rust reports holder startup failure -> overall mirror status is failed.
+    setAccount({ configured: false, state: "none" });
+    hqHolderStore.getState().setHolder(FAILED);
+    expect(principalMirrorStatus()).toBe("failed");
+    expect(principalNow()).toBeNull();
+
+    // Retry bumps ONLY hqHolderStore (account is already ready).
+    retryPrincipalMirrors();
+    expect(principalMirrorStatus()).toBe("pending");
+    expect(accountStore.getState().mirrorRetryNonce).toBe(1);
+    expect(hqHolderStore.getState().retryNonce).toBe(2);
+    expect(hqHolderStore.getState().holder).toBeUndefined();
+
+    // Once Rust recovers with ALICE, mirrors settle to ready and retry becomes a no-op.
+    hqHolderStore.getState().setHolder(ALICE);
+    expect(principalMirrorStatus()).toBe("ready");
+    expect(principalSettled()).toBe(true);
+    expect(principalNow()).toContain("hq:");
+    retryPrincipalMirrors();
+    expect(accountStore.getState().mirrorRetryNonce).toBe(1);
+    expect(hqHolderStore.getState().retryNonce).toBe(2);
+  });
+
+  it("classifies legacy principals and enforces org-account and server boundaries for recovery", () => {
+    const ana = `account:org-1:ana|hq:${encodeURIComponent(SERVER)}:alice`;
+    const bob = `account:org-1:bob|hq:${encodeURIComponent(SERVER)}:bob`;
+    const unconfigured = `hq:${encodeURIComponent(SERVER)}:alice`;
+
+    expect(isLegacyPrincipal("device")).toBe(true);
+    expect(isLegacyPrincipal("account:org-1:ana")).toBe(true);
+    expect(isLegacyPrincipal(ana)).toBe(false);
+    expect(isLegacyPrincipal(unconfigured)).toBe(false);
+
+    // "device" is eligible for any signed-in/paired actor (with explicit unattributed prompt), never null.
+    expect(legacyPrincipalAllowed("device", null)).toBe(false);
+    expect(legacyPrincipalAllowed("device", unconfigured)).toBe(true);
+    expect(legacyPrincipalAllowed("device", ana)).toBe(true);
+
+    // Legacy org-account record is eligible ONLY for the exact same org id + login.
+    expect(legacyPrincipalAllowed("account:org-1:ana", ana)).toBe(true);
+    expect(legacyPrincipalAllowed("account:org-1:ana", bob)).toBe(false);
+    expect(legacyPrincipalAllowed("account:org-1:ana", unconfigured)).toBe(false);
+    expect(legacyPrincipalAllowed("account:org-2:ana", ana)).toBe(false);
+
+    // Server matching isolates legacy records across different HQ servers.
+    expect(serverMatchesPrincipal(SERVER, ana)).toBe(true);
+    expect(serverMatchesPrincipal("https://other.example", ana)).toBe(false);
+    expect(serverMatchesPrincipal(SERVER, null)).toBe(false);
+
+    expect(parseOwner(`device\n${SERVER}\nalpha\np1`)).toEqual({
+      principal: "device",
+      server: SERVER,
+      domain: "alpha",
+      entryId: "p1",
+    });
+    expect(parseOwner("bad-owner")).toBeNull();
   });
 });

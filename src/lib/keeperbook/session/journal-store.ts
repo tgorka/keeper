@@ -122,6 +122,14 @@ export interface JournalChange {
   readonly gone?: readonly string[];
   readonly picturesGone?: readonly { readonly owner: string; readonly src: string }[];
   readonly picturesMove?: { readonly from: string; readonly to: string };
+  /** Atomically re-key every legacy head and picture under `from` to `to` (`principal`). */
+  readonly adoptOwner?: {
+    readonly from: string;
+    readonly to: string;
+    readonly principal: string;
+  };
+  /** Atomically delete every legacy head, text, act and picture under `owner`. */
+  readonly discardOwner?: string;
 }
 
 export interface KeptJournal {
@@ -134,10 +142,14 @@ export interface JournalStore {
   /** Begins at once, in the task it is called in; resolves when it is on the disk. */
   write(change: JournalChange): Promise<void>;
   heads(principal: string): Promise<readonly JournalHead[]>;
+  /** Every head on this device, used only to locate preserved pre-upgrade legacy records. */
+  allHeads(): Promise<readonly JournalHead[]>;
   read(id: string): Promise<KeptJournal | null>;
   pictures(owner: string): Promise<readonly JournalPicture[]>;
   /** Under which names pictures of this account wait, whether their page has a journal still or not. */
   pictureOwners(principal: string): Promise<readonly string[]>;
+  /** Every picture owner key on this device, used only to locate preserved pre-upgrade legacy records. */
+  allPictureOwners(): Promise<readonly string[]>;
 }
 
 export const ownerOf = (
@@ -215,6 +227,42 @@ function change(transaction: IDBTransaction, what: JournalChange): void {
       }
     };
   }
+  if (what.adoptOwner !== undefined) {
+    const { from, to, principal } = what.adoptOwner;
+    const allHeads = heads.getAll() as IDBRequest<JournalHead[]>;
+    allHeads.onsuccess = () => {
+      for (const head of allHeads.result) {
+        if (head.owner !== from) continue;
+        heads.put({ ...head, owner: to, principal });
+      }
+    };
+    const allPics = pictures.getAll(picturesOf(from)) as IDBRequest<JournalPicture[]>;
+    allPics.onsuccess = () => {
+      for (const one of allPics.result) {
+        const dest = pictures.get([to, one.src]) as IDBRequest<JournalPicture | undefined>;
+        dest.onsuccess = () => {
+          if (dest.result === undefined) pictures.put({ ...one, owner: to });
+          pictures.delete([from, one.src]);
+        };
+      }
+    };
+  }
+  if (what.discardOwner !== undefined) {
+    const owner = what.discardOwner;
+    const allHeads = heads.getAll() as IDBRequest<JournalHead[]>;
+    allHeads.onsuccess = () => {
+      for (const head of allHeads.result) {
+        if (head.owner !== owner) continue;
+        heads.delete(head.id);
+        texts.delete(head.id);
+        acts.delete(actsOf(head.id));
+      }
+    };
+    const allPics = pictures.getAll(picturesOf(owner)) as IDBRequest<JournalPicture[]>;
+    allPics.onsuccess = () => {
+      for (const one of allPics.result) pictures.delete([owner, one.src]);
+    };
+  }
 }
 
 /** `outrun`: told when a newer version of keeper has the journals now, and this window can write none any more. */
@@ -285,6 +333,10 @@ export function indexedDbStore(factory: IDBFactory, outrun: () => void = () => {
       const index = (await reading(HEADS)).index("principal");
       return settled(index.getAll(principal) as IDBRequest<JournalHead[]>);
     },
+    async allHeads() {
+      const store = await reading(HEADS);
+      return settled(store.getAll() as IDBRequest<JournalHead[]>);
+    },
     async read(id) {
       const transaction = (await open()).transaction(ALL, "readonly");
       const [heads, texts, acts] = ALL.map((name) => transaction.objectStore(name));
@@ -304,6 +356,11 @@ export function indexedDbStore(factory: IDBFactory, outrun: () => void = () => {
       const keys = await settled(store.getAllKeys(picturesFor(principal)));
       return [...new Set((keys as [string, string][]).map(([owner]) => owner))];
     },
+    async allPictureOwners() {
+      const store = await reading(PICTURES);
+      const keys = await settled(store.getAllKeys());
+      return [...new Set((keys as [string, string][]).map(([owner]) => owner))];
+    },
   };
 }
 
@@ -312,9 +369,11 @@ const refuse = () => Promise.reject(new Error("this device keeps no journal"));
 const NO_STORE: JournalStore = {
   write: refuse,
   heads: async () => [],
+  allHeads: async () => [],
   read: async () => null,
   pictures: async () => [],
   pictureOwners: async () => [],
+  allPictureOwners: async () => [],
 };
 
 let store: JournalStore | null = null;

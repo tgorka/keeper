@@ -6,6 +6,7 @@
  * sync or deep-link listeners.
  */
 import { useEffect } from "react";
+import { useStore } from "zustand";
 import { logFailure } from "@/lib/failure";
 import {
   accountSubscribe,
@@ -17,10 +18,13 @@ import { accountStore } from "@/lib/stores/account";
 import { hqHolderStore } from "@/lib/stores/hq-holder";
 
 export function useHqHolderMirror(): void {
+  const retryNonce = useStore(hqHolderStore, (state) => state.retryNonce);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `retryNonce` restarts a failed subscription on explicit retry.
   useEffect(() => {
     let cancelled = false;
     let subscriptionId: string | null = null;
-    const { setHolder } = hqHolderStore.getState();
+    const { setHolder, markFailed } = hqHolderStore.getState();
 
     void (async () => {
       try {
@@ -34,6 +38,9 @@ export function useHqHolderMirror(): void {
         }
       } catch (error) {
         logFailure("hq.holderSubscribe")(error);
+        if (!cancelled) {
+          markFailed();
+        }
       }
     })();
 
@@ -43,16 +50,19 @@ export function useHqHolderMirror(): void {
         void hqStatusUnsubscribe(subscriptionId).catch(logFailure("hq.holderUnsubscribe"));
       }
     };
-  }, []);
+  }, [retryNonce]);
 }
 
 /** Read-only account + HQ holder mirrors for secondary windows without App root. */
 export function usePrincipalMirrors(): void {
   useHqHolderMirror();
+  const retryNonce = useStore(accountStore, (state) => state.mirrorRetryNonce);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `retryNonce` restarts a failed subscription on explicit retry.
   useEffect(() => {
     let cancelled = false;
     let subscriptionId: string | null = null;
-    const { setVm } = accountStore.getState();
+    const { setVm, markMirrorFailed } = accountStore.getState();
 
     void (async () => {
       try {
@@ -64,6 +74,9 @@ export function usePrincipalMirrors(): void {
         }
       } catch (error) {
         logFailure("account.subscribe")(error);
+        if (!cancelled) {
+          markMirrorFailed();
+        }
       }
     })();
 
@@ -73,5 +86,5 @@ export function usePrincipalMirrors(): void {
         void accountUnsubscribe(subscriptionId).catch(logFailure("account.unsubscribe"));
       }
     };
-  }, []);
+  }, [retryNonce]);
 }

@@ -24,6 +24,8 @@ import { TrashDialog } from "./trash-dialog";
 import { useOffline } from "./use-offline";
 import { useShelf } from "./use-shelf";
 import {
+  LEGACY_PRE_PAIRING,
+  LEGACY_UNATTRIBUTED,
   NO_DRIVE,
   NO_PAGES,
   NO_SERVER,
@@ -92,6 +94,8 @@ export function KeeperbookShelf({
   const [asking, setAsking] = useState<Asking | null>(null);
   const [reading, setReading] = useState<OrdinaryNote | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState<string | null>(null);
+  const [legacyBusy, setLegacyBusy] = useState<string | null>(null);
   /** The tile Tab leads to. */
   const [tabStop, setTabStop] = useState<string | null>(null);
   const making = useRef(false);
@@ -231,6 +235,36 @@ export function KeeperbookShelf({
 
   const focusPage = useCallback((page: PageEntry) => setTabStop(page.id), []);
 
+  const adoptLegacy = async (owner: string) => {
+    if (!shelf.adoptLegacy || legacyBusy !== null) return;
+    setLegacyBusy(owner);
+    setError(null);
+    try {
+      await shelf.adoptLegacy(owner);
+      setConfirmDiscard((prev) => (prev === owner ? null : prev));
+      await refresh();
+    } catch (raw) {
+      setError(refusal("keeperbook.adoptLegacy", "Couldn’t recover these changes.", raw));
+    } finally {
+      setLegacyBusy(null);
+    }
+  };
+
+  const discardLegacy = async (owner: string) => {
+    if (!shelf.discardLegacy || legacyBusy !== null) return;
+    setLegacyBusy(owner);
+    setError(null);
+    try {
+      await shelf.discardLegacy(owner);
+      setConfirmDiscard((prev) => (prev === owner ? null : prev));
+      await refresh();
+    } catch (raw) {
+      setError(refusal("keeperbook.discardLegacy", "Couldn’t discard these changes.", raw));
+    } finally {
+      setLegacyBusy(null);
+    }
+  };
+
   if (reading !== null) {
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-background text-foreground">
@@ -288,6 +322,90 @@ export function KeeperbookShelf({
             memory.scrollTop = event.currentTarget.scrollTop;
           }}
         >
+          {view.legacy.length > 0 && (
+            <section
+              aria-label="Unsent pages from an earlier version"
+              className="mb-5 rounded-sm border bg-muted/40 p-4 text-sm"
+            >
+              <p className="text-muted-foreground">
+                {view.legacy.some((item) => item.unattributed)
+                  ? LEGACY_UNATTRIBUTED
+                  : LEGACY_PRE_PAIRING}
+              </p>
+              <ul className="mt-3 flex flex-col gap-2">
+                {view.legacy.map((item) => {
+                  const busy = legacyBusy === item.owner;
+                  const confirming = confirmDiscard === item.owner;
+                  const label = item.title || "Untitled page";
+                  const pics =
+                    item.pictureCount > 0
+                      ? ` · ${item.pictureCount} unsent ${item.pictureCount === 1 ? "picture" : "pictures"}`
+                      : "";
+                  return (
+                    <li
+                      key={item.owner}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-sm bg-background/80 px-3 py-2"
+                    >
+                      <span className="min-w-0 truncate font-medium">
+                        {label}
+                        <span className="font-normal text-muted-foreground">
+                          {" "}
+                          ({item.domain}
+                          {pics})
+                        </span>
+                      </span>
+                      <span className="flex flex-wrap items-center gap-2">
+                        {shelf.adoptLegacy !== undefined && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            className="h-11 rounded-sm border-0"
+                            disabled={legacyBusy !== null}
+                            onClick={() => void adoptLegacy(item.owner)}
+                          >
+                            Keep in my account
+                          </Button>
+                        )}
+                        {shelf.discardLegacy !== undefined &&
+                          (confirming ? (
+                            <>
+                              <Button
+                                type="button"
+                                variant="destructive"
+                                className="h-11 rounded-sm border-0"
+                                disabled={busy}
+                                onClick={() => void discardLegacy(item.owner)}
+                              >
+                                Discard for good
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                className="h-11 rounded-sm border-0"
+                                disabled={busy}
+                                onClick={() => setConfirmDiscard(null)}
+                              >
+                                Keep it
+                              </Button>
+                            </>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              className="h-11 rounded-sm border-0"
+                              disabled={legacyBusy !== null}
+                              onClick={() => setConfirmDiscard(item.owner)}
+                            >
+                              Discard
+                            </Button>
+                          ))}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
           {noDrive ? (
             <div className="flex flex-col items-start gap-3 text-sm">
               <h1 className="text-display">Keeperbook</h1>

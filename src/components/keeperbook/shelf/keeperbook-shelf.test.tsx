@@ -570,3 +570,75 @@ describe("other notes", () => {
     expect(bodyOf("Text\n---\nmore\n---\n")).toBe("Text\n---\nmore\n---\n");
   });
 });
+
+describe("pre-upgrade legacy work recovery", () => {
+  it("offers Keep in my account and two-step Discard for preserved legacy pages", async () => {
+    const shelf = filled();
+    let items = [
+      {
+        owner: "device\ns1\nhome\np-old-1",
+        legacyPrincipal: "device",
+        server: "s1",
+        domain: "home",
+        entryId: "p-old-1",
+        title: "Old Field Sketch",
+        changedMs: 500,
+        pictureCount: 1,
+        unattributed: true,
+      },
+      {
+        owner: "account:org:ana\ns1\nhome\np-old-2",
+        legacyPrincipal: "account:org:ana",
+        server: "s1",
+        domain: "home",
+        entryId: "p-old-2",
+        title: "Old Meeting Notes",
+        changedMs: 400,
+        pictureCount: 0,
+        unattributed: false,
+      },
+    ];
+    shelf.legacyWork = vi.fn(async () => items);
+    shelf.adoptLegacy = vi.fn(async (owner: string) => {
+      items = items.filter((one) => one.owner !== owner);
+      return true;
+    });
+    shelf.discardLegacy = vi.fn(async (owner: string) => {
+      items = items.filter((one) => one.owner !== owner);
+      return true;
+    });
+
+    const { container } = await show(shelf);
+    const section = await screen.findByRole("region", {
+      name: "Unsent pages from an earlier version",
+    });
+    expect(within(section).getByText(/Old Field Sketch/)).toBeInTheDocument();
+    expect(within(section).getByText(/1 unsent picture/)).toBeInTheDocument();
+    expect(within(section).getByText(/keeper does not know whose they are/)).toBeInTheDocument();
+    await sound(container);
+
+    // Keep the first item in current account.
+    fireEvent.click(within(section).getAllByRole("button", { name: "Keep in my account" })[0]);
+    await waitFor(() =>
+      expect(shelf.adoptLegacy).toHaveBeenCalledWith("device\ns1\nhome\np-old-1"),
+    );
+    await waitFor(() => expect(within(section).queryByText(/Old Field Sketch/)).toBeNull());
+
+    // Two-step discard for the second item: first click asks confirmation without deleting yet.
+    fireEvent.click(within(section).getByRole("button", { name: "Discard" }));
+    expect(shelf.discardLegacy).not.toHaveBeenCalled();
+    fireEvent.click(within(section).getByRole("button", { name: "Keep it" }));
+    expect(shelf.discardLegacy).not.toHaveBeenCalled();
+
+    fireEvent.click(within(section).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(section).getByRole("button", { name: "Discard for good" }));
+    await waitFor(() =>
+      expect(shelf.discardLegacy).toHaveBeenCalledWith("account:org:ana\ns1\nhome\np-old-2"),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("region", { name: "Unsent pages from an earlier version" }),
+      ).toBeNull(),
+    );
+  });
+});

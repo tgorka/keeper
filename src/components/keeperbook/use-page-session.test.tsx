@@ -1,0 +1,188 @@
+/**
+ * Integration tests for `usePageSession` + `PageView` with identity mirrors:
+ * - Rejected `accountSubscribe` or `hqStatusSubscribe`, or Rust `holder: { kind: "failed" }`,
+ *   exposes the retryable failure UI and restarts subscriptions on Try again.
+ * - Credential rotation (`clientId` change for the same HQ actor) cleanly retires and reopens
+ *   an already-open writable page so subsequent writes continue saving.
+ */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAccountMirror } from "@/hooks/use-account-mirror";
+import { useHqHolderMirror } from "@/hooks/use-hq-holder-mirror";
+import type { CoreClient } from "@/lib/core";
+import type { HqHolderVm } from "@/lib/ipc/gen/HqHolderVm";
+import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
+import { band, page, words } from "@/lib/keeperbook/session/page-fixture";
+
+const ipcMocks = vi.hoisted(() => ({
+  drive: null as unknown as FakeDrive,
+  accountFail: false,
+  hqFail: false,
+  hqHolder: undefined as HqHolderVm | undefined,
+  accountCalls: 0,
+  hqCalls: 0,
+  pushHolder: null as ((holder: HqHolderVm | undefined) => void) | null,
+}));
+
+vi.mock("@/lib/crash-report", () => ({ reportFrontendError: vi.fn() }));
+vi.mock("@/lib/ipc/client", async (importOriginal) => {
+  const reads = () => ipcMocks.drive.reads;
+  return {
+    ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
+    filesReadonlyGet: (domain: string, id: string) => reads().get(domain, id),
+    filesReadonlyText: (domain: string, id: string) => reads().text(domain, id),
+    filesReadonlyBytes: (domain: string, id: string) => reads().bytes(domain, id),
+    filesReadonlyRoots: async () => [
+      { domain: "alpha", drive: "main", write: { writable: true, reason: null } },
+    ],
+    listenAccountSetup: async () => () => {},
+    accountSubscribe: async (onVm: (vm: unknown) => void) => {
+      ipcMocks.accountCalls += 1;
+      if (ipcMocks.accountFail) throw new Error("account subscribe failed");
+      const { NO_ACCOUNT } = await import("@/lib/stores/account");
+      onVm({ ...NO_ACCOUNT, configured: false, state: "none", revision: ipcMocks.accountCalls });
+      return `acc-${ipcMocks.accountCalls}`;
+    },
+    accountUnsubscribe: async () => {},
+    hqStatusSubscribe: async (onStatus: (vm: unknown) => void) => {
+      ipcMocks.hqCalls += 1;
+      if (ipcMocks.hqFail) throw new Error("hq status subscribe failed");
+      const deliver = (holder: HqHolderVm | undefined) =>
+        onStatus({ phase: "paired", databases: [], holder });
+      ipcMocks.pushHolder = deliver;
+      deliver(ipcMocks.hqHolder);
+      return `hq-${ipcMocks.hqCalls}`;
+    },
+    hqStatusUnsubscribe: async () => {},
+  };
+});
+vi.mock("@/lib/keeperbook/session/journal-store", async (importOriginal) => {
+  const { MemoryDisk, MemoryLocks } = await import("@/lib/keeperbook/session/memory-store");
+  const [disk, locks] = [new MemoryDisk(), new MemoryLocks()];
+  return {
+    ...(await importOriginal<typeof import("@/lib/keeperbook/session/journal-store")>()),
+    journalStore: () => disk,
+    journalLocks: () => locks,
+  };
+});
+
+const WORK = "wiki/notebooks/Work";
+const LOCATION = { ...TARGET, entryId: "p1", title: "One" };
+const ALICE_1: HqHolderVm = {
+  kind: "person",
+  server: TARGET.server,
+  actorId: "alice",
+  clientId: "c-1",
+};
+const ALICE_2: HqHolderVm = {
+  kind: "person",
+  server: TARGET.server,
+  actorId: "alice",
+  clientId: "c-2",
+};
+
+beforeEach(async () => {
+  vi.resetModules();
+  ipcMocks.drive = new FakeDrive();
+  ipcMocks.accountFail = false;
+  ipcMocks.hqFail = false;
+  ipcMocks.hqHolder = ALICE_1;
+  ipcMocks.accountCalls = 0;
+  ipcMocks.hqCalls = 0;
+  ipcMocks.pushHolder = null;
+  for (const at of ["wiki", "wiki/notebooks", WORK]) ipcMocks.drive.folders.add(at);
+  ipcMocks.drive.file(
+    "p1",
+    `${WORK}/One.page.html`,
+    page([band("b1", words("t1", "Words on it"))], "One"),
+  );
+  const core = await import("@/lib/core");
+  const { client } = ipcMocks.drive;
+  const call = client.call as (id: string, input: unknown) => Promise<unknown>;
+  core.resetCoreClientForTest({
+    ...client,
+    call: async (id: string, input: unknown) =>
+      id === "app.domains" ? { domains: [TARGET] } : call(id, input),
+  } as unknown as CoreClient);
+});
+
+afterEach(cleanup);
+
+async function mountHost() {
+  const { PageView } = await import("./page-view");
+  const { useAccountMirror: accountMirror } = await import("@/hooks/use-account-mirror");
+  const { useHqHolderMirror: holderMirror } = await import("@/hooks/use-hq-holder-mirror");
+  function Host() {
+    accountMirror();
+    holderMirror();
+    return <PageView location={LOCATION} />;
+  }
+  render(<Host />);
+}
+
+// Keep static imports referenced for type-check clarity.
+void useAccountMirror;
+void useHqHolderMirror;
+
+describe("usePageSession identity mirror failures & rotation", () => {
+  it("shows Try again when accountSubscribe fails and opens after retrying", async () => {
+    ipcMocks.accountFail = true;
+    await mountHost();
+
+    const retryButton = await screen.findByRole("button", { name: "Try again" });
+    expect(ipcMocks.accountCalls).toBe(1);
+
+    ipcMocks.accountFail = false;
+    fireEvent.click(retryButton);
+    await screen.findByText("Words on it");
+    expect(ipcMocks.accountCalls).toBe(2);
+  });
+
+  it("shows Try again when hqStatusSubscribe fails and opens after retrying", async () => {
+    ipcMocks.hqFail = true;
+    await mountHost();
+
+    const retryButton = await screen.findByRole("button", { name: "Try again" });
+    expect(ipcMocks.hqCalls).toBe(1);
+
+    ipcMocks.hqFail = false;
+    fireEvent.click(retryButton);
+    await screen.findByText("Words on it");
+    expect(ipcMocks.hqCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("shows Try again when Rust publishes holder { kind: 'failed' } and recovers on retry", async () => {
+    ipcMocks.hqHolder = { kind: "failed" };
+    await mountHost();
+
+    const retryButton = await screen.findByRole("button", { name: "Try again" });
+    expect(ipcMocks.hqCalls).toBe(1);
+
+    ipcMocks.hqHolder = ALICE_1;
+    fireEvent.click(retryButton);
+    await screen.findByText("Words on it");
+    expect(ipcMocks.hqCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  it("reopens an open writable page cleanly when Alice's clientId rotates", async () => {
+    await mountHost();
+    await screen.findByText("Words on it");
+
+    // Rotate clientId for the same actor while the page is mounted.
+    act(() => {
+      ipcMocks.pushHolder?.(ALICE_2);
+    });
+
+    // Page reopens under the new owner generation and renaming/saving still works.
+    await screen.findByText("Words on it");
+    fireEvent.click(await screen.findByRole("button", { name: /^Rename page/ }));
+    const name = await screen.findByRole("textbox", { name: "Name" });
+    fireEvent.change(name, { target: { value: "AfterRotate" } });
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() =>
+      expect([...ipcMocks.drive.files.values()].map((f) => f.path)).toEqual([
+        `${WORK}/AfterRotate.page.html`,
+      ]),
+    );
+  });
+});

@@ -16,12 +16,13 @@ import {
   journalLocks,
   journalStore,
 } from "./journal-store";
+import { onLegacyAdopted } from "./legacy-work";
 import { type FollowLink, followStatus, type Link, type Linked } from "./link";
 import { isPageOpen, onPagesChanged, openPageSession, pagesChanged } from "./open-page";
 import { type CacheReads, type DomainTarget, pageFiles } from "./page-files";
 import { type OpenedPage, orNull, type PageSessionOptions } from "./page-session";
 import { pagePictures } from "./pictures";
-import { type Owner, onPrincipal, ownerNow } from "./principal";
+import { type Owner, onOwnerChange, ownerNow } from "./principal";
 
 /** How often it is tried again while something waits. */
 export const ROUND_MS = 30_000;
@@ -260,8 +261,10 @@ export function createSender(client: CoreClient, options: SenderOptions = {}): S
     onPagesChanged(look),
     // A device binds its domains a while after it starts, or when it is paired.
     onDomainsMoved(everything),
-    // What another account left here goes when it is back.
-    onPrincipal(everything),
+    // What another account left here goes when it is back, and a credential rotation resumes immediately.
+    onOwnerChange(everything),
+    // Explicitly recovered pre-upgrade pages/pictures go right away.
+    onLegacyAdopted(everything),
   ];
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("online", everything);

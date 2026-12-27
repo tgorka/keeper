@@ -35,6 +35,7 @@ import {
   type KeptJournal,
   ownerOf,
 } from "./journal-store";
+import { adoptLegacyWork, discardLegacyWork, listLegacyWork } from "./legacy-work";
 import { type FollowLink, followStatus } from "./link";
 import { pageMap } from "./on-the-map";
 import {
@@ -803,6 +804,13 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     },
     watchLink: ({ domain }, told) =>
       (options.follow ?? followStatus)((linked) => told(linked(domain) !== false)),
+    legacyWork: () =>
+      listLegacyWork(store, begun().principal).catch((error: unknown) => {
+        logShelf(error);
+        return [];
+      }),
+    adoptLegacy: (owner) => adoptLegacyWork(store, locks, owner, options.principal),
+    discardLegacy: (owner) => discardLegacyWork(store, locks, owner, options.principal),
     subscribe(listener) {
       const look = () => {
         if (document.visibilityState === "hidden") return;
