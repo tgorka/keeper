@@ -293,7 +293,10 @@ switches. The first time a host holds the data directory's lock and finds no
 `state.db`, it copies those keys once from `keeper.db`, read-only and only when
 `keeper.db` exists; a key `keeper.db` lacks stays absent, and `keeper.db` is
 never read for them again. `companion.enabled` and `device.share_figures` stand
-there by the same rules and were never in `keeper.db`.
+there by the same rules and were never in `keeper.db`. So does
+`transcription.arrivals_here`: the drives this device transcribes what arrives in, and whose
+list it is (`docs/transcription.md` § *Recordings that arrive*). It is written by the switch and,
+once, by the first keeper that knows it; it never travels.
 
 The agents server's own settings — `agents.server_url`, `agents.default`,
 `agents.view_mode`, `device.name` and `ui.default_agent_chooser_dismissed` —

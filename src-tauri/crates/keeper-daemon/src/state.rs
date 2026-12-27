@@ -542,6 +542,12 @@ impl StateStore {
         self.changes.subscribe()
     }
 
+    /// Who is signed in changed, and with that what the store's rows allow: whoever
+    /// follows it looks again.
+    pub(crate) fn look_again(&self) {
+        self.changed();
+    }
+
     fn changed(&self) {
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }

@@ -22,7 +22,8 @@ use crate::policy::{
     ReplicaSnapshot,
 };
 use crate::records::VALUES;
-use crate::{SettingsError, Translate};
+use crate::transcriber::{self, Word};
+use crate::{Settings, SettingsError, Translate};
 
 /// The scope variable of the person's settings rows (`settingsOwn`).
 const OWNER_VARIABLE: &str = "settings_owner";
@@ -66,8 +67,190 @@ pub struct AccountSettingsPreviewAnswer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_device_id: Option<String>,
     pub report: PreviewReport,
+    /// What arrives in the person's own drives and is transcribed by itself: apart from
+    /// the settings, because no setting of the account turns it on or off here.
+    #[serde(default)]
+    pub arrivals: Vec<ArrivalsRow>,
     /// Control-character-safe redacted plain-text table ready for display.
     pub table: String,
+}
+
+/// Which of the person's devices transcribes what arrives in a drive, by their account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ArrivalsOnAccount {
+    /// The account's records are not read without the preview, or are not here yet.
+    Unknown,
+    Nobody,
+    ThisDevice,
+    AnotherDevice {
+        name: String,
+    },
+}
+
+/// One drive: whether this device transcribes what arrives there now, what the account
+/// says of it, and what will change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrivalsRow {
+    /// The drive's name; empty for all of them where none is known.
+    pub drive: String,
+    pub now: bool,
+    pub account: ArrivalsOnAccount,
+    pub change: String,
+}
+
+/// The rows of what arrives. `here` are the drives turned on on this device, each with
+/// why it does not run now, where that is so; `drives` the person's, `account` their
+/// records where they may be read, with this device's id among theirs. `whole`: every
+/// drive the records speak of; else only those of `here`. Never empty: that nothing is
+/// transcribed is an answer too.
+///
+/// # Errors
+///
+/// Returns [`SettingsError`] if the records cannot be read.
+pub fn arrivals_rows(
+    here: &BTreeMap<String, Option<String>>,
+    drives: &[FilesRef],
+    account: Option<(&Source, &str)>,
+    whole: bool,
+) -> Result<Vec<ArrivalsRow>, SettingsError> {
+    let known = match account {
+        Some((source, device)) => {
+            let settings = Settings::linked(source.clone(), device.to_owned());
+            if transcriber::known(&settings)? {
+                let names: BTreeMap<String, String> =
+                    device::devices(source.replica.as_ref(), &source.actor)?
+                        .into_iter()
+                        .map(|row| (row.device_id, row.name))
+                        .collect();
+                Some((transcriber::words(&settings)?, names, device))
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let mut all: BTreeSet<String> = here.keys().cloned().collect();
+    all.extend(drives.iter().map(ToString::to_string));
+    if let Some((words, ..)) = known.as_ref().filter(|_| whole) {
+        all.extend(words.keys().cloned());
+    }
+    let mut rows: Vec<ArrivalsRow> = all
+        .iter()
+        .map(|reference| {
+            let account = known
+                .as_ref()
+                .map_or(ArrivalsOnAccount::Unknown, |(words, names, device)| {
+                    on_account(words.get(reference), names, device)
+                });
+            let drive =
+                FilesRef::parse(reference).map_or_else(|| reference.clone(), |parsed| parsed.drive);
+            arrivals_row(drive, here.get(reference).map(Option::as_deref), account)
+        })
+        .collect();
+    if rows.is_empty() {
+        let account = known.map_or(ArrivalsOnAccount::Unknown, |_| ArrivalsOnAccount::Nobody);
+        rows.push(arrivals_row(String::new(), None, account));
+    }
+    Ok(rows)
+}
+
+/// [`arrivals_rows`] before it is known what this device did until now.
+#[must_use]
+pub fn arrivals_undecided() -> Vec<ArrivalsRow> {
+    vec![ArrivalsRow {
+        drive: String::new(),
+        now: false,
+        account: ArrivalsOnAccount::Unknown,
+        change: "Not known yet: what this device did until now goes on once your account has \
+                 answered."
+            .to_owned(),
+    }]
+}
+
+fn on_account(
+    words: Option<&Vec<Word>>,
+    names: &BTreeMap<String, String>,
+    device: &str,
+) -> ArrivalsOnAccount {
+    match words.and_then(|words| transcriber::named(words)) {
+        None => ArrivalsOnAccount::Nobody,
+        Some(named) if named == device => ArrivalsOnAccount::ThisDevice,
+        Some(named) => ArrivalsOnAccount::AnotherDevice {
+            name: names
+                .get(named)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "another device".to_owned()),
+        },
+    }
+}
+
+/// `here`: `None` where it is off on this device, else why it waits, if it does.
+fn arrivals_row(
+    drive: String,
+    here: Option<Option<&str>>,
+    account: ArrivalsOnAccount,
+) -> ArrivalsRow {
+    use ArrivalsOnAccount::{AnotherDevice, Nobody, ThisDevice, Unknown};
+    if let Some(Some(waits)) = here {
+        return ArrivalsRow {
+            drive,
+            now: false,
+            account,
+            change: waits.to_owned(),
+        };
+    }
+    // Turned on here and by the account another's: it is off here already.
+    let now = here.is_some() && matches!(account, Unknown | ThisDevice);
+    let change = match (&account, now) {
+        (_, true) => "Nothing: this device goes on.",
+        (AnotherDevice { .. }, false) => "Nothing: the other device goes on, this one stays off.",
+        (ThisDevice, false) => "Nothing: it stays off until you turn it on on this device.",
+        (Unknown | Nobody, false) => "Nothing: it stays off until you turn it on.",
+    };
+    ArrivalsRow {
+        drive,
+        now,
+        account,
+        change: change.to_owned(),
+    }
+}
+
+/// [`arrivals_rows`] as lines under the preview's table.
+#[must_use]
+pub fn render_arrivals(rows: &[ArrivalsRow]) -> String {
+    let mut out =
+        String::from("\nTRANSCRIBED BY ITSELF WHEN IT ARRIVES (apart from the settings)\n");
+    for row in rows {
+        let drive = if row.drive.is_empty() {
+            "any drive"
+        } else {
+            &row.drive
+        };
+        let account = match &row.account {
+            ArrivalsOnAccount::Unknown => "not read".to_owned(),
+            ArrivalsOnAccount::Nobody => "no device".to_owned(),
+            ArrivalsOnAccount::ThisDevice => "this device".to_owned(),
+            ArrivalsOnAccount::AnotherDevice { name } => name.clone(),
+        };
+        let line = format!(
+            "{drive}: now {}; on the account: {account}; what changes: {}",
+            if row.now { "on" } else { "off" },
+            row.change
+        );
+        out.push_str(&crate::policy::sanitize_text(&line));
+        out.push('\n');
+    }
+    out
+}
+
+/// Takes the devices' words on what arrives out of `snapshot`: they have rows of their
+/// own ([`arrivals_rows`]), and as settings they would read as unset here.
+pub fn without_arrivals(snapshot: &mut ReplicaSnapshot) {
+    snapshot
+        .records
+        .retain(|record| !transcriber::is_word(&record.key));
 }
 
 /// Inspects an already-open personal domain [`Source`] strictly read-only.

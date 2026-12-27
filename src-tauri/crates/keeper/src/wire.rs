@@ -260,6 +260,35 @@ pub(crate) fn persist_preview_opt_in(
         .map_err(|error| error.to_string())
 }
 
+/// This device's list of the drives it transcribes what arrives in
+/// ([`keeper_daemon::arrivals_here`]), read only.
+pub(crate) fn arrivals_here(data_dir: &Path) -> Result<keeper_daemon::arrivals_here::Kept, String> {
+    if let Some(store) = state_for(data_dir) {
+        return store.arrivals_here();
+    }
+    keeper_daemon::arrivals_here::Kept::read(|key| {
+        keeper_daemon::state::read_setting_readonly(data_dir, key)
+    })
+}
+
+/// Keeps `list` in `wire/state.db`, for the embedded app.
+pub(crate) fn keep_arrivals_here(
+    data_dir: &Path,
+    list: &keeper_daemon::arrivals_here::ArrivalsHere,
+) -> Result<(), String> {
+    if let Some(store) = state_for(data_dir) {
+        return store
+            .set_arrivals_here(list)
+            .map_err(|error| error.to_string());
+    }
+    let lock = DataLock::acquire(data_dir, "keeper (what arrives here)")
+        .map_err(|error| format!("could not lock wire/state.db: {error}"))?;
+    let store = keeper_daemon::state::StateStore::open(&lock).map_err(|error| error.to_string())?;
+    store
+        .set_arrivals_here(list)
+        .map_err(|error| error.to_string())
+}
+
 /// Persists the bound `settings_devices.device_id` into `wire/state.db` on
 /// desktop so embedded and daemon modes see the same cached binding.
 pub(crate) fn persist_preview_bound_device(data_dir: &Path, device_id: &str) -> Result<(), String> {
@@ -274,6 +303,32 @@ pub(crate) fn persist_preview_bound_device(data_dir: &Path, device_id: &str) -> 
     store
         .set_account_settings_bound_device_id(device_id)
         .map_err(|error| error.to_string())
+}
+
+/// `keeperd`'s part, played by a test: `wire/state.db` held open under
+/// `keeper.lock` until this is dropped.
+#[cfg(test)]
+pub(crate) struct AsTheDaemon {
+    // Before the lock: fields drop in order, and the store closes under it.
+    store: keeper_daemon::state::StateStore,
+    _lock: DataLock,
+}
+
+#[cfg(test)]
+impl AsTheDaemon {
+    pub(crate) fn store(&self) -> &keeper_daemon::state::StateStore {
+        &self.store
+    }
+}
+
+/// Opens `wire/state.db` in `data_dir` as `keeperd` does, for a test of what
+/// the embedded app reads after it. Other files' tests come here, so the scan
+/// for the daemon's stores (`keeper_daemon::manifest`) keeps reading them whole.
+#[cfg(test)]
+pub(crate) fn as_the_daemon(data_dir: &Path, who: &str) -> AsTheDaemon {
+    let lock = DataLock::acquire(data_dir, who).expect("keeper.lock is free");
+    let store = keeper_daemon::state::StateStore::open(&lock).expect("wire/state.db opens");
+    AsTheDaemon { store, _lock: lock }
 }
 
 /// `wire/state.db`, once its opening has settled: at once when [`STATE`] is

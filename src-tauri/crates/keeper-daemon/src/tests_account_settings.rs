@@ -377,8 +377,8 @@ async fn daemon_mode_does_not_apply_account_settings_from_device_a_to_device_b()
         refused_first["detail"]
             .as_str()
             .unwrap_or_default()
-            .contains("not authorized"),
-        "expected arrivals authorization refusal on unopted call, got {refused_first}"
+            .contains("which of your devices transcribes"),
+        "expected the refusal of a device without a record on unopted call, got {refused_first}"
     );
 
     // Syncing after unopted `arrivals_read` MUST STILL pull 0 settings rows!
@@ -464,8 +464,8 @@ async fn daemon_mode_does_not_apply_account_settings_from_device_a_to_device_b()
         refused_unbound["detail"]
             .as_str()
             .unwrap_or_default()
-            .contains("not authorized"),
-        "expected arrivals authorization refusal for unbound device, got {refused_unbound}"
+            .contains("which of your devices transcribes"),
+        "expected the refusal of a device without a record for unbound device, got {refused_unbound}"
     );
 
     assert_eq!(
@@ -1599,7 +1599,7 @@ async fn s2_forget_preview_state_clears_authoritative_opt_in_binding_and_fingerp
         .expect("read bound")
         .is_some());
 
-    crate::window::settings_preview::forget_preview_state(&hq, &store, dir.path())
+    crate::window::settings_preview::forget_preview_state(&hq, &store, dir.path(), false)
         .expect("forget clears state");
     assert_eq!(
         store
@@ -2295,8 +2295,8 @@ async fn s2_daemon_queued_opt_in_is_rejected_after_server_forget() {
         read_err["detail"]
             .as_str()
             .unwrap_or("")
-            .contains("not authorized"),
-        "expected arrivals authorization refusal, got: {read_err}"
+            .contains("which of your devices transcribes"),
+        "expected the refusal of a device without a record, got: {read_err}"
     );
     let say_err = call(
         &channel,
@@ -2309,10 +2309,59 @@ async fn s2_daemon_queued_opt_in_is_rejected_after_server_forget() {
         say_err["detail"]
             .as_str()
             .unwrap_or("")
-            .contains("not authorized"),
-        "expected arrivals authorization refusal, got: {say_err}"
+            .contains("which of your devices transcribes"),
+        "expected the refusal of a device without a record, got: {say_err}"
     );
 
+    drop(headless.stop().await);
+    hq.shutdown().await;
+}
+
+/// The window has `keeperd` drop somebody else's consent when a person signs in. Their own
+/// stays, also when it cannot be read: a refusal says so, and nothing is dropped by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signing_in_again_never_takes_the_persons_own_consent() {
+    let dir = private_dir();
+    let (headless, hq, _opened) =
+        start_keeperd_for_alpha(dir.path(), Hub::checking_settings(), &[]).await;
+    let channel = attach(&headless, report()).await;
+    let ana = crate::state::preview_subject_hash("https://id.example", "ana");
+    let bob = crate::state::preview_subject_hash("https://id.example", "bob");
+    let consents = || {
+        let store = headless.store();
+        store
+            .set_account_settings_preview_opt_in_for_subject(true, None, Some(&ana))
+            .expect("consent");
+    };
+    let raw = || headless.store().account_settings_preview_opt_in_raw();
+    let signs_in = |who: &str| {
+        call(
+            &channel,
+            "account_settings_preview_forget",
+            json!({ "unless": who }),
+        )
+    };
+
+    consents();
+    signs_in(&ana).await.expect("ana signs in again");
+    assert_eq!(raw().as_deref(), Some("1"), "their own consent stays");
+
+    // `wire/state.db` cannot be read just then.
+    let shut = crate::state::test_shut::shut(dir.path());
+    signs_in(&ana).await.expect_err("said, not guessed");
+    drop(shut);
+    assert_eq!(raw().as_deref(), Some("1"), "and it still stays");
+
+    signs_in(&bob).await.expect("bob signs in");
+    assert_eq!(raw().as_deref(), Some("unset"));
+    let nobody = json!({
+        "command": "account_settings_preview_forget",
+        "args": { "unless": "not a hash" },
+    });
+    let refused = channel.call("window.call", nobody).await;
+    let refused = refused.expect_err("no such person").code;
+    assert_eq!(refused, keeper_runtime_api::ErrorCode::InvalidArgument);
+    drop(channel);
     drop(headless.stop().await);
     hq.shutdown().await;
 }

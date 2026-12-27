@@ -1093,7 +1093,12 @@ fn watch_hq(app: &AppHandle) {
                         });
                 if !is_opted_in {
                     with_embedded_subscribe_lock(|| {
-                        let _ = embedded_unsubscribe_settings_owner(&hq_boot);
+                        let _ = embedded_hold_or_release(
+                            platform_boot.as_ref(),
+                            &dir_boot,
+                            &hq_boot,
+                            true,
+                        );
                     });
                 }
                 is_opted_in
@@ -1168,9 +1173,23 @@ fn watch_hq(app: &AppHandle) {
                     if let Some(cur_key) = key {
                         let already_done = lock(&unsubscribed_when_off).as_ref() == Some(&cur_key);
                         let hq_unsub = Arc::clone(&hq);
+                        let platform_unsub = Arc::clone(&platform);
+                        let dir_unsub = data_dir.clone();
                         let ok = tokio::task::spawn_blocking(move || {
                             with_embedded_subscribe_lock(|| {
-                                if already_done {
+                                // A phone transcribes nothing by itself.
+                                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                                let nothing_arrives = matches!(
+                                    embedded_arrivals(
+                                        platform_unsub.as_ref(),
+                                        &dir_unsub,
+                                        &hq_unsub,
+                                    ),
+                                    Ok(keeper_daemon::arrivals_here::Settled::Nothing)
+                                );
+                                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                                let nothing_arrives = true;
+                                if already_done && nothing_arrives {
                                     let still_granted = hq_unsub
                                         .domains()
                                         .borrow()
@@ -1201,7 +1220,13 @@ fn watch_hq(app: &AppHandle) {
                                         return true;
                                     }
                                 }
-                                embedded_unsubscribe_settings_owner(&hq_unsub).is_ok()
+                                embedded_hold_or_release(
+                                    platform_unsub.as_ref(),
+                                    &dir_unsub,
+                                    &hq_unsub,
+                                    !already_done,
+                                )
+                                .unwrap_or(false)
                             })
                         })
                         .await
@@ -1540,8 +1565,12 @@ async fn converge(
                         .as_ref()
                         .is_some_and(|k| k.iss != identity.iss || k.sub != identity.sub);
                     let new_subject = preview_subject_hash(&identity.iss, &identity.sub);
-                    let stale_preview_subject =
-                        match crate::account_move::preview_subject_decision(&data_dir) {
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    let keeperd_holds_it = crate::hq_ipc::in_daemon_mode();
+                    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                    let keeperd_holds_it = false;
+                    let stale_preview_subject = !keeperd_holds_it
+                        && match crate::account_move::preview_subject_decision(&data_dir) {
                             Ok(Some(saved)) => saved != new_subject,
                             Ok(None) => {
                                 match crate::account_move::preview_opt_in_decision(&data_dir) {
@@ -1552,9 +1581,21 @@ async fn converge(
                             }
                             Err(_) => true,
                         };
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    if keeperd_holds_it && !someone_else {
+                        forget_daemon_consent_of_another(&new_subject);
+                    }
                     if someone_else || stale_preview_subject {
-                        if let Err(error) = clear_preview_state_for_account_change(&data_dir).await
-                        {
+                        // A consent that could not be read may be this person's own: the
+                        // drives of their list, which says whose it is, stay then.
+                        let leaving = if someone_else {
+                            Leaving::Forgotten
+                        } else {
+                            Leaving::SignedOut
+                        };
+                        let cleared =
+                            clear_preview_state_for_account_change(&data_dir, leaving).await;
+                        if let Err(error) = cleared {
                             tracing::warn!(
                                 ?error,
                                 "account: could not clear previous person's preview state; rolling back new session and refusing account switch"
@@ -2609,7 +2650,7 @@ pub async fn account_setup_confirm(
         // Clear Story S2 preview consent, binding, and fingerprint BEFORE
         // signing out the previous OIDC session so a failed cleanup never
         // leaves the previous session deleted while consent survives (P1 #4).
-        clear_preview_state_for_account_change(&data_dir).await?;
+        clear_preview_state_for_account_change(&data_dir, Leaving::Forgotten).await?;
         RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
         bump_preview_consent_generation();
         if let Ok(http) = http() {
@@ -2624,7 +2665,7 @@ pub async fn account_setup_confirm(
         // First account setup on this install: unconditionally clear any
         // prior accountless or orphan Story S2 preview consent, binding, or
         // fingerprint BEFORE writing `account.toml` (P0 #2).
-        clear_preview_state_for_account_change(&data_dir).await?;
+        clear_preview_state_for_account_change(&data_dir, Leaving::Forgotten).await?;
         RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
         bump_preview_consent_generation();
     }
@@ -3131,7 +3172,7 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
     // Clear Story S2 preview consent, binding, and subject-derived fingerprint
     // on sign-out so a different person signing in afterward never inherits
     // the previous person's consent or binding.
-    clear_preview_state_for_account_change(&data_dir).await?;
+    clear_preview_state_for_account_change(&data_dir, Leaving::SignedOut).await?;
     RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
     bump_preview_consent_generation();
     let http = http().map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
@@ -3174,7 +3215,7 @@ pub async fn account_forget(state: State<'_, AppState>) -> Result<AccountVm, Ipc
     // Clear Story S2 preview consent, binding, and subject-derived fingerprint
     // BEFORE signing out the OIDC session so a failed cleanup never deletes
     // the session while consent survives (P1 #4).
-    clear_preview_state_for_account_change(&data_dir).await?;
+    clear_preview_state_for_account_change(&data_dir, Leaving::Forgotten).await?;
     RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
     bump_preview_consent_generation();
     if let Some(d) = descriptor() {
@@ -3583,21 +3624,51 @@ pub(crate) fn bump_account_generation_for_test() -> u64 {
 /// Clears `keeperd`'s authoritative Story S2 preview state (`"unset"`
 /// tombstone + delete `machine` and `bound_device_id`) and releases
 /// `settings_owner` in daemon mode, propagating any RPC/store failure.
-async fn forget_daemon_preview_state() -> Result<(), IpcError> {
+async fn forget_daemon_preview_state(leaving: Leaving) -> Result<(), IpcError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         let _ = crate::relay::call_as::<serde_json::Value>(
             "account_settings_preview_forget",
-            serde_json::json!({}),
+            serde_json::json!({ "signed_out": leaving == Leaving::SignedOut }),
         )
         .await?;
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = leaving;
     Ok(())
+}
+
+/// How a person leaves this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaving {
+    /// They may come back: the drives this device transcribes for them wait on its list.
+    SignedOut,
+    /// Their account goes, or somebody else's takes its place: nothing of theirs stays.
+    Forgotten,
+}
+
+/// In daemon mode, has `keeperd` drop the consent kept here unless it is `subject`'s, who
+/// has just signed in. The window asks: the store is `keeperd`'s, and a read of it that
+/// failed would pass the person's own consent off as somebody else's. No sign-in waits for
+/// the answer: `keeperd` goes by a consent only for the person whose it is, so one that
+/// stays is nobody's meanwhile.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn forget_daemon_consent_of_another(subject: &str) {
+    let unless = serde_json::json!({ "unless": subject });
+    tauri::async_runtime::spawn(async move {
+        let forgotten = crate::relay::call("account_settings_preview_forget", unless).await;
+        if let Err(error) = forgotten {
+            tracing::warn!(message = %error.message, "keeper's background service did not say whose settings consent it keeps");
+        }
+    });
 }
 
 /// Clears Story S2 preview state in embedded/mobile mode while the caller
 /// already holds `RUNTIME.gate` and `EMBEDDED_OPT_IN_GATE`.
-async fn clear_embedded_preview_state_holding_gates(data_dir: &Path) -> Result<(), IpcError> {
+async fn clear_embedded_preview_state_holding_gates(
+    data_dir: &Path,
+    leaving: Leaving,
+) -> Result<(), IpcError> {
     let dir = data_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         if !crate::ipc::state::may_work_now(&dir) {
@@ -3605,8 +3676,29 @@ async fn clear_embedded_preview_state_holding_gates(data_dir: &Path) -> Result<(
         }
         stop_embedded_opt_in_follower();
         with_embedded_subscribe_lock(|| {
+            #[allow(unused_mut)]
+            let mut release = true;
             #[cfg(any(target_os = "macos", target_os = "linux"))]
-            crate::wire::clear_preview_state(&dir).map_err(refusal)?;
+            {
+                // An older keeper's records are looked at before they go, and stay while
+                // they are on their way; nobody stays signed in because they could not be.
+                if let (Leaving::SignedOut, Some(hq)) = (leaving, crate::hq_ipc::service()) {
+                    release = embedded_look(&dir, &hq).unwrap_or_else(|error| {
+                        tracing::warn!(%error, "which drives were transcribed here is not known at the sign-out");
+                        true
+                    });
+                }
+                if leaving == Leaving::Forgotten {
+                    crate::wire::keep_arrivals_here(
+                        &dir,
+                        &keeper_daemon::arrivals_here::ArrivalsHere::default(),
+                    )
+                    .map_err(refusal)?;
+                }
+                crate::wire::clear_preview_state(&dir).map_err(refusal)?;
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let _ = leaving;
             registry::apply_settings_atomic(
                 &dir,
                 &[
@@ -3618,7 +3710,7 @@ async fn clear_embedded_preview_state_holding_gates(data_dir: &Path) -> Result<(
             )
             .map_err(to_ipc_error)?;
             bump_preview_consent_generation();
-            if let Some(hq) = crate::hq_ipc::service() {
+            if let Some(hq) = crate::hq_ipc::service().filter(|_| release) {
                 embedded_unsubscribe_settings_owner(&hq)?;
             }
             Ok::<(), IpcError>(())
@@ -3635,6 +3727,7 @@ async fn clear_embedded_preview_state_holding_gates(data_dir: &Path) -> Result<(
 /// keys, and unsubscribes `settings_owner`, propagating any failure.
 async fn clear_embedded_preview_state_holding_runtime_gate(
     data_dir: &Path,
+    leaving: Leaving,
 ) -> Result<(), IpcError> {
     if !crate::ipc::state::may_work_now(data_dir) {
         return Err(refusal(crate::ipc::state::locked_sentence()));
@@ -3642,7 +3735,7 @@ async fn clear_embedded_preview_state_holding_runtime_gate(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _ = crate::wire::state_opened(Duration::from_secs(2)).await;
     let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
-    clear_embedded_preview_state_holding_gates(data_dir).await
+    clear_embedded_preview_state_holding_gates(data_dir, leaving).await
 }
 
 /// Clears Story S2 preview state in embedded/mobile mode from callers that do
@@ -3650,7 +3743,7 @@ async fn clear_embedded_preview_state_holding_runtime_gate(
 #[cfg(test)]
 pub(crate) async fn clear_embedded_preview_state(data_dir: &Path) -> Result<(), IpcError> {
     let _sync_gate = RUNTIME.gate.lock().await;
-    clear_embedded_preview_state_holding_runtime_gate(data_dir).await
+    clear_embedded_preview_state_holding_runtime_gate(data_dir, Leaving::Forgotten).await
 }
 
 /// Clears Story S2 preview state in embedded/mobile mode AND executes `action`
@@ -3672,7 +3765,7 @@ where
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _ = crate::wire::state_opened(Duration::from_secs(2)).await;
     let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
-    clear_embedded_preview_state_holding_gates(data_dir).await?;
+    clear_embedded_preview_state_holding_gates(data_dir, Leaving::Forgotten).await?;
     RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
     bump_preview_consent_generation();
     let result = action.await;
@@ -3701,12 +3794,15 @@ where
 /// Clears Story S2 preview state across whichever execution mode (`daemon` or
 /// `embedded`/mobile) is active when an account signs out, is forgotten, or is
 /// replaced by another person (caller holds `RUNTIME.gate`).
-async fn clear_preview_state_for_account_change(data_dir: &Path) -> Result<(), IpcError> {
+async fn clear_preview_state_for_account_change(
+    data_dir: &Path,
+    leaving: Leaving,
+) -> Result<(), IpcError> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
-        return forget_daemon_preview_state().await;
+        return forget_daemon_preview_state(leaving).await;
     }
-    clear_embedded_preview_state_holding_runtime_gate(data_dir).await
+    clear_embedded_preview_state_holding_runtime_gate(data_dir, leaving).await
 }
 
 pub(crate) fn stop_embedded_opt_in_follower_for_forget() {
@@ -3770,6 +3866,299 @@ fn embedded_unsubscribe_settings_owner(hq: &keeper_hq_client::Hq) -> Result<(), 
         .replica
         .unsubscribe(keeper_ports::Unit::of("settings_owner", &link.source.actor))
         .map_err(|error| refusal(error.to_string()))
+}
+
+/// Who is signed in here and has this pairing, as the list of drives names them.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn arrivals_subject(
+    principal: &crate::account_move::PreviewPrincipal,
+    hq: Option<&keeper_hq_client::Hq>,
+) -> Option<String> {
+    use crate::account_move::PreviewPrincipal::SignedIn;
+    let ownership = hq.map(keeper_hq_client::Hq::pairing_ownership);
+    match (principal, &ownership) {
+        // Paired by a code: the actor's, also while somebody is signed in to an account
+        // the server does not take. What arrives goes by the pairing alone, as it did.
+        (SignedIn(_), Some(keeper_hq_client::PairingOwnership::Manual { server, actor_id })) => {
+            Some(keeper_daemon::arrivals_here::by_code(server, actor_id))
+        }
+        _ => expected_subject_for_pairing(principal, ownership.as_ref())?,
+    }
+}
+
+/// This device's list of drives as whoever is signed in here has it; empty for anybody
+/// else. Changes nothing.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn arrivals_list(
+    data_dir: &Path,
+    principal: &crate::account_move::PreviewPrincipal,
+    hq: Option<&keeper_hq_client::Hq>,
+) -> Result<keeper_daemon::arrivals_here::ArrivalsHere, String> {
+    let subject = arrivals_subject(principal, hq);
+    Ok(match crate::wire::arrivals_here(data_dir)? {
+        keeper_daemon::arrivals_here::Kept::List(list) if list.is_of(subject.as_deref()) => list,
+        _ => keeper_daemon::arrivals_here::ArrivalsHere::default(),
+    })
+}
+
+/// The list to show in Settings and in the preview, and why none of it runs, where that is
+/// so: whoever is signed in sees their own. While nobody is, and while the server has not
+/// said yet whose an older keeper's pairing is, what waits is shown as waiting. `None`
+/// while it is not known yet what this device did until now.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(clippy::type_complexity)]
+pub(crate) fn arrivals_list_to_show(
+    data_dir: &Path,
+    principal: &crate::account_move::PreviewPrincipal,
+    hq: Option<&keeper_hq_client::Hq>,
+) -> Result<
+    Option<(
+        keeper_daemon::arrivals_here::ArrivalsHere,
+        Option<&'static str>,
+    )>,
+    String,
+> {
+    use keeper_daemon::arrivals_here::{Kept, WAITS_FOR_ACCOUNT, WAITS_FOR_SIGN_IN};
+    let Kept::List(list) = crate::wire::arrivals_here(data_dir)? else {
+        // Without a server there is no account that could still say anything.
+        let nothing = hq.is_none_or(|hq| {
+            hq.pairing_ownership() == keeper_hq_client::PairingOwnership::Unpaired
+        });
+        return Ok(nothing.then(|| (keeper_daemon::arrivals_here::ArrivalsHere::default(), None)));
+    };
+    if *principal == crate::account_move::PreviewPrincipal::SignedOut {
+        return Ok(Some((list, Some(WAITS_FOR_SIGN_IN))));
+    }
+    let unverified = hq.is_some_and(|hq| {
+        hq.pairing_ownership() == keeper_hq_client::PairingOwnership::UnverifiedOidc
+    });
+    if unverified && list.subject.is_none() && list.any_on() {
+        return Ok(Some((list, Some(WAITS_FOR_ACCOUNT))));
+    }
+    Ok(Some((arrivals_list(data_dir, principal, hq)?, None)))
+}
+
+/// The person turns a drive on or off on this device. `device`: this one's id in their
+/// records, which `say` writes; without it their account is asked for the records, and
+/// the drive waits for them. It takes the account and nothing more, whatever they said
+/// of the preview. Turned on, the list comes first: a record without it would take the
+/// drive from another device while this one leaves it alone; one that is refused turns
+/// nothing on. Turned off, the record does: without the list the records may go before it
+/// is written, and the account would name this Mac for good.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn keep_arrivals_word(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    hq: &keeper_hq_client::Hq,
+    device: Option<&str>,
+    reference: &str,
+    on: bool,
+    say: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use keeper_daemon::arrivals_here::{ArrivalsHere, Kept, Place};
+    // The list is read, changed and written: one at a time, and never beside a sign-out or
+    // an account being forgotten. Runs off the async workers.
+    let _gate = EMBEDDED_OPT_IN_GATE.blocking_lock();
+    // What an older keeper did here is written down before the switch adds to it.
+    embedded_arrivals(platform, data_dir, hq).map_err(|error| error.message)?;
+    let subject = current_preview_principal_readonly(platform, data_dir)
+        .ok()
+        .and_then(|principal| arrivals_subject(&principal, Some(hq)))
+        .ok_or(
+            "Your account does not know this Mac yet. Try again once keeper has synced with it.",
+        )?;
+    let actor = personal_link(hq)
+        .map(|link| link.source.actor)
+        .ok_or("Your account's drives are not open here yet. Try again.")?;
+    let Kept::List(list) = crate::wire::arrivals_here(data_dir)? else {
+        // The records of before are on their way, and a list now would pass them over.
+        return Err("Your account's records have not come yet. Try again.".to_owned());
+    };
+    if let (Some(_), false) = (device, on) {
+        say()?;
+        let list = list.after(&subject, &actor, reference, None);
+        return crate::wire::keep_arrivals_here(data_dir, &list);
+    }
+    let before = list.clone();
+    let list = match device {
+        Some(device) => ArrivalsHere {
+            device: device.to_owned(),
+            ..list.after(&subject, &actor, reference, Some(Place::On))
+        },
+        None => {
+            let list = list.asking(&subject, &actor, reference, on);
+            // On a Mac paired by a code the record is the pairing's: the fingerprint is
+            // made with the account's sign-in, which may be another person's.
+            let machine = match hq.pairing_ownership() {
+                keeper_hq_client::PairingOwnership::Manual { .. } => None,
+                _ => arrivals_machine(platform, data_dir),
+            };
+            ArrivalsHere {
+                machine: machine.or(list.machine.clone()),
+                ..list
+            }
+        }
+    };
+    crate::wire::keep_arrivals_here(data_dir, &list)?;
+    if device.is_some() {
+        say().inspect_err(|_| {
+            if let Err(error) = crate::wire::keep_arrivals_here(data_dir, &before) {
+                tracing::warn!(%error, "a drive whose record was refused stays on this Mac's list");
+            }
+        })?;
+    } else {
+        with_embedded_subscribe_lock(|| embedded_hold_or_release(platform, data_dir, hq, true))
+            .map(drop)
+            .map_err(|error| error.message)?;
+    }
+    Ok(())
+}
+
+/// Tells this machine from another in the person's records ([`machine_fingerprint`]),
+/// for whoever is signed in.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn arrivals_machine(platform: &dyn Platform, data_dir: &Path) -> Option<String> {
+    let d = descriptor::load_readonly_nofollow(&descriptor_path(data_dir)).ok()??;
+    let stored = session::load_session_readonly(platform, &d.id).ok()??;
+    machine_fingerprint(&stored.sub)
+}
+
+fn personal_link(hq: &keeper_hq_client::Hq) -> Option<keeper_hq_client::DomainLink> {
+    let personal = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+        .map(|entry| entry.name.clone())?;
+    hq.domain_link(&personal)
+        .or_else(|| hq.domain_here(&personal))
+}
+
+/// Brings this device's list of drives up to date
+/// ([`keeper_daemon::arrivals_here::settle`]). Runs before anything binds this device or
+/// releases `settings_owner`. A phone transcribes nothing by itself and has none.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn embedded_arrivals(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    hq: &keeper_hq_client::Hq,
+) -> Result<keeper_daemon::arrivals_here::Settled, IpcError> {
+    let subject = current_preview_principal_readonly(platform, data_dir)
+        .ok()
+        .and_then(|principal| arrivals_subject(&principal, Some(hq)));
+    let link = personal_link(hq);
+    let kept = crate::wire::arrivals_here(data_dir).map_err(refusal)?;
+    keeper_daemon::arrivals_here::settle(
+        kept,
+        link.as_ref()
+            .map(|link| (&link.source, link.server.as_str())),
+        subject.as_deref(),
+        |list| crate::wire::keep_arrivals_here(data_dir, list),
+    )
+    .map_err(refusal)
+}
+
+/// Looks at what an older keeper did here, whoever is signed in; whether what it goes by
+/// may be released now ([`keeper_daemon::arrivals_here::Settled::NotYet`]).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn embedded_look(data_dir: &Path, hq: &keeper_hq_client::Hq) -> Result<bool, String> {
+    let link = personal_link(hq);
+    let settled = keeper_daemon::arrivals_here::settle(
+        crate::wire::arrivals_here(data_dir)?,
+        link.as_ref()
+            .map(|link| (&link.source, link.server.as_str())),
+        None,
+        |list| crate::wire::keep_arrivals_here(data_dir, list),
+    )?;
+    Ok(settled != keeper_daemon::arrivals_here::Settled::NotYet)
+}
+
+/// This device as its record among the person's names it.
+fn embedded_this_device(
+    data_dir: &Path,
+    machine: Option<String>,
+) -> Result<keeper_settings::device::ThisDevice, IpcError> {
+    let install_id = keeper_settings::identity::device_id(data_dir)
+        .map_err(|error| refusal(error.to_string()))?;
+    let label = keeper_core::config::read_host_label();
+    let system = if label == "unknown-host" {
+        String::new()
+    } else {
+        label
+    };
+    let name = device_name::read(data_dir, &system)
+        .map(|vm| vm.name)
+        .unwrap_or_else(|_| system.clone());
+    Ok(keeper_settings::device::ThisDevice {
+        device_id: install_id,
+        name: if name.trim().is_empty() {
+            "keeper".to_owned()
+        } else {
+            name
+        },
+        class: device_class().as_str().to_owned(),
+        platform: std::env::consts::OS.to_owned(),
+        version: KEEPER_VERSION.to_owned(),
+        machine,
+    })
+}
+
+/// Writes this device's record for the drives that waited for the person's records
+/// ([`keeper_daemon::arrivals_here::fulfil`]).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn embedded_fulfil_arrivals(
+    data_dir: &Path,
+    list: &keeper_daemon::arrivals_here::ArrivalsHere,
+    source: &keeper_ports::Source,
+) -> Result<(), IpcError> {
+    if !list.any_asked() {
+        return Ok(());
+    }
+    let this = embedded_this_device(data_dir, list.machine.clone())?;
+    match keeper_daemon::arrivals_here::fulfil(list, source, &this, now_ms()).map_err(refusal)? {
+        Some(after) => crate::wire::keep_arrivals_here(data_dir, &after).map_err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// Without the preview, `settings_owner` is here for what arrives alone: held where some
+/// drive on this device's list needs the person's records, released everywhere else. A
+/// drive that waited for them gets its record. `nudge` has the rows pulled at once when
+/// they had to be asked for. `false` where nothing could be decided yet: what an older
+/// keeper left is neither used nor released.
+fn embedded_hold_or_release(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    hq: &keeper_hq_client::Hq,
+    nudge: bool,
+) -> Result<bool, IpcError> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use keeper_daemon::arrivals_here::{hold_records, Settled};
+        match embedded_arrivals(platform, data_dir, hq)? {
+            Settled::Drives(list) => {
+                let Some(link) =
+                    personal_link(hq).and_then(|link| hq.domain_link(&link.source.database))
+                else {
+                    return Ok(false);
+                };
+                if hold_records(&link.source).map_err(refusal)? {
+                    if nudge {
+                        link.source.replica.sync_now();
+                    }
+                    return Ok(true);
+                }
+                embedded_fulfil_arrivals(data_dir, &list, &link.source)?;
+                return Ok(true);
+            }
+            Settled::NotYet => return Ok(false),
+            Settled::Nothing => {}
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = (platform, data_dir, nudge);
+    embedded_unsubscribe_settings_owner(hq).map(|()| true)
 }
 
 fn embedded_live_binding_matches(
@@ -3848,6 +4237,9 @@ fn try_embedded_opt_in_bind(
     let Some(link) = hq.domain_link(&domain) else {
         return Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain);
     };
+    // Before this device is bound: a record it takes over is not what it did until now.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let settled = embedded_arrivals(platform, data_dir, &hq)?;
     let _ = keeper_settings::identity::read_device_id_nofollow(data_dir)
         .map_err(|error| refusal(error.to_string()))?;
     with_embedded_subscribe_lock(|| {
@@ -3856,6 +4248,15 @@ fn try_embedded_opt_in_bind(
             .subscribe(keeper_ports::Unit::of("settings_owner", &link.source.actor))
     })
     .map_err(|error| refusal(error.to_string()))?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if settled == keeper_daemon::arrivals_here::Settled::NotYet {
+        // The records an older keeper asked for are on their way: what it did here is read
+        // from them before this device is bound anew.
+        if nudge_sync {
+            link.source.replica.sync_now();
+        }
+        return Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForGrant { domain });
+    }
     let granted = link
         .source
         .replica
@@ -3867,36 +4268,13 @@ fn try_embedded_opt_in_bind(
         }
         return Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForGrant { domain });
     }
-    let install_id = keeper_settings::identity::device_id(data_dir)
-        .map_err(|error| refusal(error.to_string()))?;
-    let label = keeper_core::config::read_host_label();
-    let system = if label == "unknown-host" {
-        String::new()
-    } else {
-        label
-    };
-    let name = device_name::read(data_dir, &system)
-        .map(|vm| vm.name)
-        .unwrap_or_else(|_| system.clone());
-    let name = if name.trim().is_empty() {
-        "keeper".to_owned()
-    } else {
-        name
-    };
     let cached_machine = crate::account_move::preview_machine_decision_for_expected(
         data_dir,
         expected_subject.as_deref(),
     )
     .map_err(refusal)?;
     let live_machine = explicit_machine.map(str::to_owned).or(cached_machine);
-    let this = keeper_settings::device::ThisDevice {
-        device_id: install_id,
-        name,
-        class: device_class().as_str().to_owned(),
-        platform: std::env::consts::OS.to_owned(),
-        version: KEEPER_VERSION.to_owned(),
-        machine: live_machine,
-    };
+    let this = embedded_this_device(data_dir, live_machine)?;
     // Fingerprint preservation is decided inside `link_preserving_machine` from
     // the exact same `devices()` row snapshot used for the binding write (B6).
     match keeper_settings::moved::link_preserving_machine(link.source.clone(), &this, now_ms())
@@ -3915,7 +4293,7 @@ fn try_embedded_opt_in_bind(
             {
                 tracing::warn!(
                     %error,
-                    "settings preview: bound device id could not be cached in wire/state.db"
+                    "settings preview: bound device id could not be cached in the wire state store"
                 );
             }
             if let Err(error) =
@@ -3925,6 +4303,12 @@ fn try_embedded_opt_in_bind(
                     %error,
                     "settings preview: bound device id could not be cached in keeper.db"
                 );
+            }
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let keeper_daemon::arrivals_here::Settled::Drives(list) =
+                embedded_arrivals(platform, data_dir, &hq)?
+            {
+                embedded_fulfil_arrivals(data_dir, &list, &link.source)?;
             }
             Ok(keeper_settings::live_preview::OptInBindStatus::Bound {
                 domain,
@@ -4434,7 +4818,7 @@ async fn run_embedded_preview_opt_in_holding_runtime_gate_at(
                 persist_embedded_preview_opt_in(&dir_off, false, None, None)?;
                 stop_embedded_opt_in_follower();
                 if let Some(hq) = crate::hq_ipc::service() {
-                    embedded_unsubscribe_settings_owner(&hq)?;
+                    embedded_hold_or_release(platform.as_ref(), &dir_off, &hq, true)?;
                 }
                 Ok::<(), IpcError>(())
             })?;
@@ -5000,17 +5384,12 @@ pub async fn account_settings_preview(
         // When effective consent is false (unopted, opted-out, descriptor
         // fault, subject mismatch, or active replica owned by another
         // principal/legacy OIDC), produce a strictly local-only report.
-        let replica_snapshot = if effective_opted_in {
-            match hq.as_ref().and_then(|hq| {
-                let domain = hq
-                    .domains()
-                    .borrow()
-                    .domains
-                    .iter()
-                    .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
-                    .map(|entry| entry.name.clone())?;
-                hq.domain_link(&domain).or_else(|| hq.domain_here(&domain))
-            }) {
+        let link = hq
+            .as_ref()
+            .filter(|_| effective_opted_in)
+            .and_then(|hq| personal_link(hq));
+        let mut replica_snapshot = if effective_opted_in {
+            match &link {
                 Some(link) => {
                     local.client_id = Some(link.source.client.clone());
                     keeper_settings::live_preview::inspect_open_replica(&link.source)
@@ -5035,6 +5414,8 @@ pub async fn account_settings_preview(
                 bound_devices: BTreeMap::new(),
             }
         };
+
+        keeper_settings::live_preview::without_arrivals(&mut replica_snapshot);
 
         let bound_for_client = local.client_id.as_deref().and_then(|cid| {
             replica_snapshot
@@ -5067,7 +5448,67 @@ pub async fn account_settings_preview(
 
         let report =
             keeper_settings::policy::diff_snapshot(&local, &replica_snapshot, policy, redaction);
-        let table = report.render_table(false);
+        let arrivals = {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let shown = match &principal_before {
+                Ok(principal) => arrivals_list_to_show(&data_dir, principal, hq.as_deref())
+                    .map_err(refusal)?
+                    .map(|(list, waits)| (list.turned_on(waits), waits)),
+                Err(()) => Some((BTreeMap::new(), None)),
+            };
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let (decided, (here, waits)) = (shown.is_some(), shown.unwrap_or_default());
+            // A phone transcribes nothing by itself.
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            let (decided, (here, waits)) = (true, (BTreeMap::new(), None::<&str>));
+            // Without the preview the person's records are here for these drives alone,
+            // and only of these is anything said by them.
+            let personal = hq
+                .as_deref()
+                .filter(|_| effective_opted_in || (waits.is_none() && !here.is_empty()))
+                .and_then(personal_link);
+            let device = match &personal {
+                Some(link) if !effective_opted_in => keeper_settings::device::devices(
+                    link.source.replica.as_ref(),
+                    &link.source.actor,
+                )
+                .map_err(|error| refusal(error.to_string()))?
+                .into_iter()
+                .find(|row| row.client_id == link.source.client)
+                .map(|row| row.device_id),
+                _ => bound_for_client.clone(),
+            };
+            let drives = personal
+                .as_ref()
+                .filter(|_| effective_opted_in)
+                .and_then(|link| {
+                    keeper_settings::live_preview::replica_files_references(&[(
+                        link.server.as_str(),
+                        &link.source,
+                    )])
+                })
+                .unwrap_or_default();
+            let account = personal
+                .as_ref()
+                .zip(device.as_deref())
+                .map(|(link, device)| (&link.source, device));
+            if decided {
+                keeper_settings::live_preview::arrivals_rows(
+                    &here,
+                    &drives,
+                    account,
+                    effective_opted_in,
+                )
+                .map_err(|error| refusal(error.to_string()))?
+            } else {
+                keeper_settings::live_preview::arrivals_undecided()
+            }
+        };
+        let table = format!(
+            "{}{}",
+            report.render_table(false),
+            keeper_settings::live_preview::render_arrivals(&arrivals)
+        );
         let opted_in = effective_opted_in;
         let bound_device_id = if !opted_in {
             None
@@ -5112,6 +5553,7 @@ pub async fn account_settings_preview(
                 opted_in,
                 bound_device_id,
                 report,
+                arrivals,
                 table,
             },
         )

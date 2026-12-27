@@ -138,6 +138,12 @@ impl Hq {
         self.live.subscribe()
     }
 
+    /// Something these views go by changed beside the replicas, as who is signed in to
+    /// the account: whoever follows [`Hq::changes`] reads again.
+    pub fn look_again(&self) {
+        self.touch();
+    }
+
     pub(crate) fn touch(&self) {
         self.changes
             .send_modify(|tick| *tick = tick.wrapping_add(1));

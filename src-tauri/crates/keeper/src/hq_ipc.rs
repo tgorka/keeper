@@ -293,6 +293,8 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     struct EmbeddedConsentPolicy {
         platform: Arc<dyn keeper_core::platform::Platform>,
         hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>>,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        arrivals: keeper_daemon::arrivals_here::Watch,
     }
     impl keeper_replica::UnitExclusionPolicy for EmbeddedConsentPolicy {
         fn generation(&self) -> u64 {
@@ -317,6 +319,25 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
                 if !crate::ipc::state::may_work_now(&dir) {
                     return false;
                 }
+                // What arrives is transcribed here by the same records, whatever the
+                // person said of the preview. Before the one look at what an older keeper
+                // did nothing is excluded, whoever is signed in: it would be gone.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let kept = self.arrivals.kept(|| crate::wire::arrivals_here(&dir));
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if kept == Some(keeper_daemon::arrivals_here::Kept::NotYet) {
+                    return true;
+                }
+                // Who is signed in is asked of the secret store: not where nothing turns
+                // on it.
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                let listed = kept.filter(keeper_daemon::arrivals_here::Kept::needs_records);
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if listed.is_none()
+                    && !matches!(crate::account_move::preview_opt_in_decision(&dir), Ok(Some(said)) if said == "1")
+                {
+                    return false;
+                }
                 let Some(hq) = self.hq.get().and_then(std::sync::Weak::upgrade) else {
                     return false;
                 };
@@ -326,6 +347,13 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
                 ) else {
                     return false;
                 };
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if listed.is_some_and(|kept| {
+                    let subject = crate::account_ipc::arrivals_subject(&principal, Some(&hq));
+                    kept.may_hold_records(subject.as_deref())
+                }) {
+                    return true;
+                }
                 crate::account_ipc::embedded_effective_opt_in(&dir, &principal, Some(&hq))
                     .unwrap_or(false)
             });
@@ -339,6 +367,8 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     let opener = SyncularOpener::with_exclusion_policy(Arc::new(EmbeddedConsentPolicy {
         platform: opt_in_platform,
         hq: policy_hq_for_policy,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        arrivals: keeper_daemon::arrivals_here::Watch::default(),
     }));
     let gate_platform = Arc::clone(&platform);
     let hq = Hq::new(
@@ -477,7 +507,16 @@ pub fn account_changed() {
         });
         return;
     }
-    reconcile();
+    let Some(hq) = HQ.get().cloned() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = hq.reconcile().await {
+            tracing::warn!(%error, "the agents server did not follow its setting");
+        }
+        // What waited for this sign-in goes on by itself.
+        hq.look_again();
+    });
 }
 
 /// How long keeper's end waits for what it has sent ([`settle_for_quit`]).

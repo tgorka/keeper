@@ -129,6 +129,8 @@ pub const COMMANDS: &[&str] = &[
     "recordings_in_drives",
     "arrivals_read",
     "arrivals_say",
+    "arrivals_unbound",
+    "arrivals_ask",
     "account_settings_bound_device",
     "account_settings_preview",
     "account_settings_preview_opt_in",
@@ -233,6 +235,11 @@ macro_rules! args {
 }
 
 args!(NoArgs {});
+args!(ArrivalsAskFor {
+    drive: String,
+    transcribes: bool,
+    machine: Option<String>,
+});
 args!(ArrivalsSay {
     device: String,
     drive: String,
@@ -586,7 +593,11 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
             // `hq_server_forget` never reports success while authoritative
             // consent or binding survives. Hold `opt_in_gate` across `forget`
             // so no concurrent opt-in or follower bind can rewrite state.
-            if let Err(error) = host.store.clear_account_settings_preview_state() {
+            if let Err(error) = host
+                .store
+                .set_arrivals_here(&crate::arrivals_here::ArrivalsHere::default())
+                .and_then(|()| host.store.clear_account_settings_preview_state())
+            {
                 return Ok(Err(refusal(
                     "settings_preview_forget",
                     error.to_string(),
@@ -655,14 +666,17 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
             // re-evaluates `DaemonConsentPolicy` (including the consenting
             // OIDC subject hash) before its next sync round.
             crate::state::bump_preview_consent_generation();
-            match host.hq() {
+            let answer = match host.hq() {
                 Ok(hq) => hq
                     .reconcile()
                     .await
                     .map(|()| Value::Null)
                     .map_err(|error| hq_refusal(&error)),
                 Err(error) => Err(error),
-            }
+            };
+            // What waited for this sign-in goes on by itself.
+            host.store.look_again();
+            answer
         }
         "jobs_placement" => {
             #[derive(serde::Deserialize)]
@@ -1292,18 +1306,14 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     subject_reader.as_ref(),
                 )
                 .map_err(|detail| refusal("arrivals", detail, false))?;
-                if current_device.as_deref() != Some(ask.device.as_str()) {
-                    return Err(refusal(
-                        "arrivals",
-                        "this device is not authorized for arrivals under the current account",
-                        false,
-                    ));
-                }
+                arrives_here(current_device.as_deref(), &ask.device)?;
                 // In daemon mode `settings_preview` (`set_opt_in` / `follow_opt_in`)
                 // is the sole owner of `settings_owner` subscriptions, so arrivals
                 // calls NEVER subscribe and can never race opt-out.
-                arrivals::read_with_subscribe(&hq, |domain| read_here(&hq, domain), &ask, false)
-                    .map_err(retry)
+                let list = settings_preview::arrivals_list(&hq, &store, subject_reader.as_ref())
+                    .map_err(|detail| refusal("arrivals", detail, false))?;
+                let open = |domain: &str| read_here(&hq, domain);
+                arrivals::read_with_subscribe(&hq, open, &ask, &list, false).map_err(retry)
             })
             .await
         }
@@ -1316,6 +1326,9 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             let subject_reader = host.subject_reader.clone();
+            // The list is read, changed and written: one at a time, and never beside a
+            // sign-out or an account being forgotten.
+            let _gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
             blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
@@ -1327,17 +1340,94 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     subject_reader.as_ref(),
                 )
                 .map_err(|detail| refusal("arrivals", detail, false))?;
-                if current_device.as_deref() != Some(device.as_str()) {
-                    return Err(refusal(
-                        "arrivals",
-                        "this device is not authorized for arrivals under the current account",
-                        false,
-                    ));
-                }
+                arrives_here(current_device.as_deref(), &device)?;
                 let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
                 let open = |domain: &str| read_here(&hq, domain);
-                arrivals::say_with_subscribe(&hq, open, &device, &drive, transcribes, now, false)
-                    .map_err(retry)
+                let reference = arrivals::reference_of(&hq, open, &drive).map_err(retry)?;
+                settings_preview::keep_arrivals_word(
+                    &hq,
+                    &store,
+                    subject_reader.as_ref(),
+                    &device,
+                    &reference,
+                    transcribes,
+                    || {
+                        arrivals::say_with_subscribe(
+                            &hq,
+                            open,
+                            &device,
+                            &drive,
+                            transcribes,
+                            now,
+                            false,
+                        )
+                        .map(drop)
+                    },
+                )
+                .map_err(retry)
+            })
+            .await
+        }
+        // The switch on a device without a record among the person's: their account is
+        // all it takes, whatever they said of the preview.
+        "arrivals_unbound" => {
+            read_args::<NoArgs>(args)?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
+            let subject_reader = host.subject_reader.clone();
+            blocking_with(host, move |hq| {
+                if !crate::state::may_work_now(&data_dir) {
+                    return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                let reader = subject_reader.as_ref();
+                let shown = settings_preview::arrivals_list_to_show(&hq, &store, reader)
+                    .map_err(|detail| refusal("arrivals", detail, false))?;
+                let Some((list, waits)) = shown else {
+                    return Err(retry(arrivals::NOT_KNOWN.to_owned()));
+                };
+                if waits.is_none() && !settings_preview::arrivals_can_be_asked(&hq, reader) {
+                    return Err(retry(arrivals::NOT_KNOWN.to_owned()));
+                }
+                let open = |domain: &str| read_here(&hq, domain);
+                let drives = arrivals::unbound(&hq, open, &list, waits.is_some());
+                Ok((waits, drives.map_err(retry)?))
+            })
+            .await
+        }
+        "arrivals_ask" => {
+            let ArrivalsAskFor {
+                drive,
+                transcribes,
+                machine,
+            } = read_args(args)?;
+            let machine = settings_preview::validate_machine_fingerprint(machine.as_deref())
+                .map_err(|detail| OpError::invalid_argument("machine", detail))?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
+            let subject_reader = host.subject_reader.clone();
+            let _gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
+            blocking_with(host, move |hq| {
+                if !crate::state::may_work_now(&data_dir) {
+                    return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                let reader = subject_reader.as_ref();
+                if !settings_preview::arrivals_can_be_asked(&hq, reader) {
+                    return Err(retry(arrivals::NOT_KNOWN.to_owned()));
+                }
+                let open = |domain: &str| read_here(&hq, domain);
+                let reference = arrivals::reference_of(&hq, open, &drive).map_err(retry)?;
+                let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
+                settings_preview::ask_for_arrivals(
+                    &hq,
+                    &store,
+                    &data_dir,
+                    reader,
+                    &reference,
+                    transcribes,
+                    machine,
+                    now,
+                )
+                .map_err(|detail| refusal("arrivals", detail, false))
             })
             .await
         }
@@ -1440,20 +1530,42 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             .await
         }
         "account_settings_preview_forget" => {
-            read_args::<NoArgs>(args)?;
+            let ask: settings_preview::ForgetAsk = read_args(args)?;
+            settings_preview::validate_subject_hash(ask.unless.as_deref())
+                .map_err(|detail| OpError::invalid_argument("unless", detail))?;
+            // Somebody signing in forgets no one: the list says itself whose it is.
+            let keeps_list = ask.signed_out || ask.unless.is_some();
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             // Hold `_gate` across BOTH epoch bumps AND the blocking forget so
             // no queued `account_settings_preview_opt_in` can acquire the gate
             // before the final epoch increment completes (P0 #3).
             let _gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
+            if let Some(subject) = ask.unless {
+                let held = Arc::clone(&host.store);
+                let held_dir = host.data_dir.clone();
+                let mine = blocking_with(host, move |_| {
+                    if !crate::state::may_work_now(&held_dir) {
+                        return Err(refusal("locked", crate::state::locked_sentence(), false));
+                    }
+                    settings_preview::consent_of_another(&held, &subject)
+                        .map(|another| !another)
+                        .map_err(|detail| refusal("settings_preview_forget", detail, false))
+                })
+                .await;
+                match mine {
+                    Ok(Value::Bool(true)) => return Ok(Ok(Value::Null)),
+                    Ok(_) => {}
+                    Err(refused) => return Ok(Err(refused)),
+                }
+            }
             host.opt_in_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let answer = blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
-                settings_preview::forget_preview_state(&hq, &store, &data_dir)
+                settings_preview::forget_preview_state(&hq, &store, &data_dir, keeps_list)
                     .map_err(|detail| refusal("settings_preview_forget", detail, false))
             })
             .await;
@@ -1862,6 +1974,20 @@ where
         call(&files).map_err(|error| retry(error.to_string()))
     })
     .await
+}
+
+/// Whether `asked` is the device the current account binds here. No binding yet is
+/// said as such, and may be asked again; another device's id is refused.
+fn arrives_here(bound: Option<&str>, asked: &str) -> Result<(), WindowError> {
+    match bound {
+        Some(bound) if bound == asked => Ok(()),
+        Some(_) => Err(refusal(
+            "arrivals",
+            "this device is not authorized for arrivals under the current account",
+            false,
+        )),
+        None => Err(retry(arrivals::NOT_KNOWN.to_owned())),
+    }
 }
 
 /// A files refusal in words, retryable (the Files view asks again).
@@ -2281,7 +2407,20 @@ fn read_staged(
 mod tests {
     use serde_json::json;
 
-    use super::{read_args, Agree, DriveAt, DriveListArgs, COMMANDS};
+    use super::{arrivals, arrives_here, read_args, Agree, DriveAt, DriveListArgs, COMMANDS};
+
+    /// A device the account does not know yet is told that it will be, and may ask
+    /// again; the id of another device is refused for good.
+    #[test]
+    fn arrivals_are_for_the_device_the_account_binds_here() {
+        assert_eq!(arrives_here(Some("01JDESK"), "01JDESK"), Ok(()));
+        let unknown = arrives_here(None, "01JDESK").expect_err("no binding yet");
+        assert_eq!(unknown.detail, arrivals::NOT_KNOWN);
+        assert!(unknown.retryable);
+        let other = arrives_here(Some("01JOTHER"), "01JDESK").expect_err("another device");
+        assert!(other.detail.contains("not authorized for arrivals"));
+        assert!(!other.retryable);
+    }
 
     /// What `drive_readers_ipc` sends over the pair is what is read here.
     #[test]

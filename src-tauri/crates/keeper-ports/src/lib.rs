@@ -634,6 +634,14 @@ pub trait Replica: Send + Sync {
     /// granted (revoked), or not pulled yet, is absent. Answers from the
     /// file.
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError>;
+    /// Whether `unit` was asked for here and its first pull has not come: whatever
+    /// [`Replica::granted`] does not name yet may still be granted. `false` for one that
+    /// was never asked for, one the server revoked, and by a replica that does not know.
+    /// Answers from the file.
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        let _ = unit;
+        Ok(false)
+    }
     /// The values of `base`'s window whose unit the server revoked.
     /// syncular-client never asks the server for such a unit again while it
     /// stays in the window; taking it out and putting it back

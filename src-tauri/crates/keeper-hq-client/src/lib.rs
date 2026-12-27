@@ -1625,7 +1625,10 @@ impl Hq {
                 pairing.as_ref().and_then(|pairing| pairing.bound),
                 authorization.removed,
             ) {
-                self.schedule_attest(&mut inner, bound);
+                let unverified = pairing
+                    .as_ref()
+                    .is_some_and(|pairing| pairing.subject_hash.is_none());
+                self.schedule_attest(&mut inner, bound, unverified);
             }
             inner.local_open = LocalOpen::Open;
         }

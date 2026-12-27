@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use keeper_core::platform::Platform;
 use keeper_core::vm::{IpcError, RecordingHitVm};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use keeper_daemon::{arrivals_here::Place, window::arrivals::UnboundDrive};
 use keeper_files::recordings::{Arrival, Holding};
 use keeper_hq_client::arrivals::{
     due, on_mains, only_ours, DriveArrivals, Due, Ended, Ledger, Moment, Step, Wrote,
@@ -42,6 +44,15 @@ const LEDGER_FILE: &str = "transcription-arrivals.json";
 /// The account has no record of this Mac yet.
 const NOT_BOUND: &str = "Your account does not know this Mac yet. It will once keeper has \
      synced with it.";
+
+/// Who transcribes for a drive is changed by its person alone.
+const SIGN_IN_FIRST: &str = "Sign in to your account first.";
+
+/// Whether this Mac has an account and nobody is signed in to it.
+fn signed_out(platform: &dyn Platform, dir: &Path) -> bool {
+    crate::account_ipc::current_preview_principal_readonly(platform, dir)
+        == Ok(crate::account_move::PreviewPrincipal::SignedOut)
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -203,14 +214,24 @@ fn resolve_embedded_device_for_principal(
     let hq = crate::hq_ipc::service();
     let ownership = hq.as_ref().map(|service| service.pairing_ownership());
     let expected_subject =
-        crate::account_ipc::expected_subject_for_pairing(principal, ownership.as_ref())?;
-    let opted_in =
-        crate::account_move::preview_opt_in_decision_for_expected(dir, expected_subject.as_deref())
+        crate::account_ipc::expected_subject_for_pairing(principal, ownership.as_ref());
+    let opted_in = expected_subject.as_ref().is_some_and(|expected| {
+        crate::account_move::preview_opt_in_decision_for_expected(dir, expected.as_deref())
             .ok()
             .flatten()
             .as_deref()
-            == Some("1");
-    if !opted_in {
+            == Some("1")
+    });
+    // A device that transcribes some drive by itself does so by its own list, without
+    // the preview.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let listed = crate::account_ipc::arrivals_list(dir, principal, hq.as_deref())
+        .ok()
+        .filter(keeper_daemon::arrivals_here::ArrivalsHere::any_on)
+        .map(|list| list.device);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let listed: Option<String> = None;
+    if !opted_in && listed.is_none() {
         return None;
     }
     if let Some(hq) = hq {
@@ -246,9 +267,12 @@ fn resolve_embedded_device_for_principal(
     // the active pairing's replica binding above or the subject-verified
     // `account.settings_bound_device_id` cache (Round 11, Finding #1).
     let _ = account;
+    if !opted_in {
+        return listed;
+    }
     crate::account_move::preview_bound_device_decision_for_expected(
         dir,
-        expected_subject.as_deref(),
+        expected_subject.flatten().as_deref(),
     )
     .ok()
     .flatten()
@@ -289,6 +313,8 @@ struct Drive {
     folder: PathBuf,
     words: Vec<Word>,
     named: Option<String>,
+    /// This Mac transcribes what arrives there.
+    here: bool,
     arrivals: Option<Vec<Arrival>>,
     holdings: BTreeMap<String, Vec<Holding>>,
 }
@@ -296,7 +322,7 @@ struct Drive {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod drives {
     use keeper_core::platform::Platform;
-    use keeper_daemon::window::arrivals::{self, ArrivalsAsk, ArrivalsDrive};
+    use keeper_daemon::window::arrivals::{self, ArrivalsAsk, ArrivalsDrive, UnboundDrive};
 
     use super::{this_device, Drive, NOT_BOUND};
 
@@ -320,6 +346,7 @@ mod drives {
             folder: of.folder,
             words: of.words,
             named: of.named,
+            here: of.here,
             arrivals: of.arrivals,
             holdings: of.holdings,
         });
@@ -347,7 +374,10 @@ mod drives {
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
         // Story S2: `settings_preview` / `try_embedded_opt_in_bind` is the sole
         // owner of `settings_owner` subscriptions; arrivals never subscribes.
-        arrivals::read_with_subscribe(&service, open, ask, false)
+        let principal = crate::account_ipc::current_preview_principal_readonly(platform, dir)
+            .map_err(|()| NOT_BOUND.to_owned())?;
+        let list = crate::account_ipc::arrivals_list(dir, &principal, Some(&service))?;
+        arrivals::read_with_subscribe(&service, open, ask, &list, false)
     }
 
     pub(super) fn say(
@@ -375,8 +405,157 @@ mod drives {
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
-        arrivals::say_with_subscribe(&service, open, device, drive, transcribes, now_ms, false)
+        let reference = arrivals::reference_of(&service, open, drive)?;
+        crate::account_ipc::keep_arrivals_word(
+            platform,
+            dir,
+            &service,
+            Some(device),
+            &reference,
+            transcribes,
+            || {
+                arrivals::say_with_subscribe(
+                    &service,
+                    open,
+                    device,
+                    drive,
+                    transcribes,
+                    now_ms,
+                    false,
+                )
+                .map(drop)
+            },
+        )
     }
+
+    /// The person's own drives where their account has no record of this Mac, and why
+    /// those turned on do not run, where that is so.
+    pub(super) fn unbound(
+        platform: &dyn Platform,
+        dir: &std::path::Path,
+    ) -> Result<(Option<String>, Vec<UnboundDrive>), String> {
+        if crate::hq_ipc::in_daemon_mode() {
+            return crate::relay::call_blocking_as("arrivals_unbound", serde_json::json!({}))
+                .map_err(|error| error.message);
+        }
+        let service = crate::hq_ipc::service()
+            .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
+        let principal = crate::account_ipc::current_preview_principal_readonly(platform, dir)
+            .map_err(|()| NOT_BOUND.to_owned())?;
+        let (list, waits) =
+            crate::account_ipc::arrivals_list_to_show(dir, &principal, Some(&service))?
+                .ok_or_else(|| NOT_BOUND.to_owned())?;
+        let can_ask = crate::account_ipc::arrivals_subject(&principal, Some(&service)).is_some();
+        if waits.is_none() && !can_ask {
+            return Err(NOT_BOUND.to_owned());
+        }
+        let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
+        let drives = arrivals::unbound(&service, open, &list, waits.is_some())?;
+        Ok((waits.map(str::to_owned), drives))
+    }
+
+    /// The switch where the person's account has no record of this Mac: it is asked for
+    /// what it takes to write one.
+    pub(super) fn ask(
+        platform: &dyn Platform,
+        dir: &std::path::Path,
+        drive: &str,
+        transcribes: bool,
+    ) -> Result<(), String> {
+        if crate::hq_ipc::in_daemon_mode() {
+            let args = serde_json::json!({
+                "drive": drive,
+                "transcribes": transcribes,
+                "machine": crate::account_ipc::arrivals_machine(platform, dir),
+            });
+            return crate::relay::call_blocking("arrivals_ask", args)
+                .map(drop)
+                .map_err(|error| error.message);
+        }
+        let service = crate::hq_ipc::service()
+            .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
+        let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
+        let reference = arrivals::reference_of(&service, open, drive)?;
+        crate::account_ipc::keep_arrivals_word(
+            platform,
+            dir,
+            &service,
+            None,
+            &reference,
+            transcribes,
+            || Ok(()),
+        )
+    }
+}
+
+/// The switches where the person's account has no record of this Mac.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn unbound_vm(platform: &dyn Platform, dir: &Path) -> Result<ArrivalsVm, String> {
+    let (all_wait, drives) = match drives::unbound(platform, dir) {
+        Ok((_, drives)) if drives.is_empty() && signed_out(platform, dir) => {
+            return Err(SIGN_IN_FIRST.to_owned());
+        }
+        Err(_) if signed_out(platform, dir) => return Err(SIGN_IN_FIRST.to_owned()),
+        read => read?,
+    };
+    let waiting = |drive: &UnboundDrive| {
+        // What it would do for these once somebody is signed in.
+        let mine = [transcriber::Word {
+            device: "here".to_owned(),
+            transcribes: true,
+            at_ms: 0,
+        }];
+        let of = [DriveArrivals {
+            drive: &drive.id,
+            words: &mine,
+            arrivals: drive.arrivals.as_deref()?,
+        }];
+        Some(with_ledger(dir, |ledger| {
+            due(&of, ledger, "here", now_ms()).len()
+        }))
+    };
+    let drives = drives
+        .iter()
+        .map(|drive| ArrivalsDriveVm {
+            profile_id: drive.id.clone(),
+            name: drive.name.clone(),
+            here: matches!(drive.place, Some(Place::On | Place::Asked { .. })),
+            elsewhere: match &drive.place {
+                Some(Place::Elsewhere { name }) => Some(name.clone()),
+                _ => None,
+            },
+            waits: match (&drive.place, &all_wait) {
+                (Some(Place::On | Place::Asked { .. }), Some(why)) => {
+                    Some(with_how_many(why, waiting(drive)))
+                }
+                (Some(Place::Asked { .. }), None) => {
+                    Some(keeper_daemon::arrivals_here::WAITS_FOR_ACCOUNT.to_owned())
+                }
+                _ => None,
+            },
+        })
+        .collect();
+    Ok(ArrivalsVm {
+        drives,
+        refusal: None,
+    })
+}
+
+/// Why the switch waits, with how many recordings wait for it, where that is known.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn with_how_many(waits: &str, recordings: Option<usize>) -> String {
+    match recordings {
+        None => waits.to_owned(),
+        Some(0) => format!("{waits} No recording waits."),
+        Some(1) => format!("{waits} 1 recording waits."),
+        Some(many) => format!("{waits} {many} recordings wait."),
+    }
+}
+
+/// Nothing transcribes there.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn unbound_vm(_platform: &dyn Platform, _dir: &Path) -> Result<ArrivalsVm, String> {
+    Err(NOT_BOUND.to_owned())
 }
 
 /// Nothing transcribes there, so nobody asks.
@@ -394,6 +573,15 @@ mod drives {
         _folders: Vec<(String, String)>,
     ) -> Result<Vec<Drive>, String> {
         Ok(Vec::new())
+    }
+
+    pub(super) fn ask(
+        _platform: &dyn Platform,
+        _dir: &std::path::Path,
+        _drive: &str,
+        _transcribes: bool,
+    ) -> Result<(), String> {
+        Err(super::NOT_BOUND.to_owned())
     }
 
     pub(super) fn say(
@@ -560,9 +748,9 @@ fn is_still_ours_at(
         return false;
     }
     match drives::read(platform, data_dir, &of.device, false, Vec::new()) {
-        Ok(drives) => drives.iter().any(|drive| {
-            drive.id == of.drive && transcriber::named(&drive.words) == Some(of.device.as_str())
-        }),
+        Ok(drives) => drives
+            .iter()
+            .any(|drive| drive.id == of.drive && drive.here),
         Err(error) => {
             tracing::info!(%error, "transcription: who transcribes for the drive is not known now");
             false
@@ -648,6 +836,7 @@ fn round(app: &AppHandle) -> Result<(), String> {
     }
     let of: Vec<DriveArrivals<'_>> = drives
         .iter()
+        .filter(|drive| drive.here)
         .filter_map(|drive| {
             Some(DriveArrivals {
                 drive: &drive.id,
@@ -816,12 +1005,7 @@ fn take_away(dir: &Path, drives: &[Drive], still_ok: &dyn Fn() -> bool) {
 }
 
 /// Whether nothing of what keeper wrote is left in the folder now. `false`: there is
-/// something else in it, so all of it stays.
-#[cfg(test)]
-fn clear(root: &Path, wrote: &Wrote, in_drive: &[Holding]) -> Result<bool, String> {
-    clear_checked(root, wrote, in_drive, &|| true)
-}
-
+/// something else in it, so all of it stays, or `still_ok` said no.
 fn clear_checked(
     root: &Path,
     wrote: &Wrote,
@@ -924,19 +1108,21 @@ fn settings_vm(platform: &dyn Platform, dir: &Path) -> ArrivalsVm {
         Err(_) => return refused(NOT_BOUND),
     }
     let Some(device) = this_device(platform, dir) else {
-        return refused(NOT_BOUND);
+        return unbound_vm(platform, dir).unwrap_or_else(|sentence| refused(&sentence));
     };
     match drives::read(platform, dir, &device, false, Vec::new()) {
         Ok(drives) => ArrivalsVm {
             drives: drives
                 .into_iter()
                 .map(|drive| {
-                    let here = transcriber::named(&drive.words) == Some(device.as_str());
+                    // A record of this Mac's own that it does not go by is nobody else's.
+                    let mine = transcriber::named(&drive.words) == Some(device.as_str());
                     ArrivalsDriveVm {
                         profile_id: drive.id,
                         name: drive.name,
-                        here,
-                        elsewhere: drive.named.filter(|_| !here),
+                        here: drive.here,
+                        elsewhere: drive.named.filter(|_| !mine),
+                        waits: None,
                     }
                 })
                 .collect(),
@@ -971,16 +1157,22 @@ pub async fn transcription_arrivals_set(
         if !crate::ipc::state::may_work_now(&dir) {
             return Err(jobs::refused(crate::ipc::state::locked_sentence()));
         }
-        let device =
-            this_device(platform.as_ref(), &dir).ok_or_else(|| jobs::refused(NOT_BOUND))?;
-        drives::say(
-            platform.as_ref(),
-            &dir,
-            &device,
-            &profile_id,
-            here,
-            now_ms(),
-        )
+        if signed_out(platform.as_ref(), &dir) {
+            return Err(jobs::refused(SIGN_IN_FIRST));
+        }
+        match this_device(platform.as_ref(), &dir) {
+            Some(device) => drives::say(
+                platform.as_ref(),
+                &dir,
+                &device,
+                &profile_id,
+                here,
+                now_ms(),
+            ),
+            // The switch takes the account and nothing more: a person who never agreed to
+            // the preview of their settings turns it on all the same.
+            None => drives::ask(platform.as_ref(), &dir, &profile_id, here),
+        }
         .map_err(jobs::refused)?;
         if here {
             come_back(Duration::from_secs(2));
@@ -997,6 +1189,11 @@ mod tests {
     use super::*;
 
     const FOLDER: &str = "media/recordings/2026/one";
+
+    /// [`clear_checked`] while nothing withdraws the consent.
+    fn clear(root: &Path, wrote: &Wrote, in_drive: &[Holding]) -> Result<bool, String> {
+        clear_checked(root, wrote, in_drive, &|| true)
+    }
 
     /// A drive's folder with a recording's folder in it, and what keeper wrote there.
     fn left() -> (tempfile::TempDir, PathBuf, Wrote) {
@@ -1178,6 +1375,51 @@ mod tests {
         );
     }
 
+    /// The embedded app goes by this Mac's own list as `keeperd` does: without the
+    /// preview, for its person alone, through a sign-out, and until it is forgotten.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_mac_transcribes_by_its_own_list_without_the_preview() {
+        use crate::account_move::PreviewPrincipal::{self, SignedIn, SignedOut};
+        use keeper_daemon::arrivals_here::{ArrivalsHere, Place};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let who = |name| crate::account_ipc::preview_subject_hash("https://id.example", name);
+        let device = |principal: &PreviewPrincipal| {
+            resolve_embedded_device_for_principal(dir.path(), "acme", principal)
+        };
+        let ana = SignedIn(who("ana"));
+        assert_eq!(device(&ana), None);
+
+        let reference = "files:https://hq.example/ana/notes";
+        let on = ArrivalsHere::default().after(&who("ana"), "ana", reference, Some(Place::On));
+        let on = ArrivalsHere {
+            device: "01JDESK".to_owned(),
+            ..on
+        };
+        crate::wire::keep_arrivals_here(dir.path(), &on).expect("kept");
+        assert_eq!(device(&ana).as_deref(), Some("01JDESK"));
+        assert_eq!(device(&SignedIn(who("bob"))), None);
+        assert_eq!(device(&SignedOut), None);
+
+        crate::wire::clear_preview_state(dir.path()).expect("signed out");
+        assert_eq!(device(&ana).as_deref(), Some("01JDESK"), "it waited");
+        crate::account_move::forget(dir.path(), "acme");
+        assert_eq!(device(&ana), None);
+    }
+
+    /// While nobody is signed in the switch says what waits, and for what.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_switch_that_waits_says_for_what_and_how_much() {
+        let says = |many| with_how_many(keeper_daemon::arrivals_here::WAITS_FOR_SIGN_IN, many);
+        assert!(says(None).starts_with("It waits until you sign in to your account"));
+        assert!(!says(None).contains("recording"));
+        assert!(says(Some(0)).ends_with("No recording waits."));
+        assert!(says(Some(1)).ends_with(" 1 recording waits."));
+        assert!(says(Some(3)).ends_with(" 3 recordings wait."));
+    }
+
     /// Round 7 (P1 #6): embedded `transcribe_arrivals` MUST validate
     /// principal-scoped consent BEFORE consulting legacy `account.<id>.device_id`
     /// or cached preview device bindings, so a mismatched principal or signed-out
@@ -1222,7 +1464,7 @@ mod tests {
         let alice_device_id = "01JALICESCOPEDDEV000000000";
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         crate::wire::persist_preview_bound_device(dir.path(), alice_device_id)
-            .expect("persist Alice subject-scoped bound device in wire/state.db");
+            .expect("persist Alice subject-scoped bound device");
         keeper_core::registry::set_setting(
             dir.path(),
             "account.settings_bound_device_id",
@@ -1434,7 +1676,7 @@ mod tests {
         let shared_device_id = "01JSHAREDINSTALLID00000000";
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         crate::wire::persist_preview_bound_device(dir_p.path(), shared_device_id)
-            .expect("persist Bob subject-scoped bound device in wire/state.db");
+            .expect("persist Bob subject-scoped bound device");
         keeper_core::registry::set_setting(
             dir_p.path(),
             "account.settings_bound_device_id",

@@ -882,10 +882,12 @@ pub(crate) fn forget(data_dir: &Path, account_id: &str) {
     crate::account_ipc::bump_preview_consent_generation();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if !crate::hq_ipc::in_daemon_mode() {
-        if let Err(error) = crate::wire::clear_preview_state(data_dir) {
+        let nothing = keeper_daemon::arrivals_here::ArrivalsHere::default();
+        let emptied = crate::wire::keep_arrivals_here(data_dir, &nothing);
+        if let Err(error) = emptied.and_then(|()| crate::wire::clear_preview_state(data_dir)) {
             tracing::warn!(
                 %error,
-                "account: could not clear previous person's preview state in wire/state.db"
+                "account: could not clear previous person's preview state in the wire state store"
             );
         }
         crate::account_ipc::embedded_unsubscribe_if_open();
@@ -1297,8 +1299,8 @@ mod tests {
 
         // 1. Daemon opt-in ("1" written only to wire/state.db) -> embedded sees "1".
         {
-            let lock = keeper_wire_api::DataLock::acquire(dir.path(), "daemon-test").expect("lock");
-            let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
+            let daemon = crate::wire::as_the_daemon(dir.path(), "daemon-test");
+            let store = daemon.store();
             store
                 .set_account_settings_preview_opt_in(true, Some(&"a".repeat(64)))
                 .expect("daemon opt-in");
@@ -1339,9 +1341,8 @@ mod tests {
             None
         );
         {
-            let lock =
-                keeper_wire_api::DataLock::acquire(dir.path(), "daemon-test-2").expect("lock");
-            let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
+            let daemon = crate::wire::as_the_daemon(dir.path(), "daemon-test-2");
+            let store = daemon.store();
             assert_eq!(
                 store
                     .try_account_settings_preview_opt_in_raw()
@@ -1361,9 +1362,8 @@ mod tests {
         )
         .expect("embedded opt-in");
         {
-            let lock =
-                keeper_wire_api::DataLock::acquire(dir.path(), "daemon-test-3").expect("lock");
-            let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
+            let daemon = crate::wire::as_the_daemon(dir.path(), "daemon-test-3");
+            let store = daemon.store();
             assert!(store.account_settings_preview_opted_in());
             // 4. Daemon opts out ("0", deletes machine) -> embedded sees "0" AND
             //    `machine == None` even though keeper.db still held "1" and "b".
@@ -1404,9 +1404,8 @@ mod tests {
         )
         .expect("stale keeper.db bound");
         {
-            let lock =
-                keeper_wire_api::DataLock::acquire(dir.path(), "daemon-forget-test").expect("lock");
-            let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
+            let daemon = crate::wire::as_the_daemon(dir.path(), "daemon-forget-test");
+            let store = daemon.store();
             store
                 .clear_account_settings_preview_state()
                 .expect("daemon forget");
@@ -1442,9 +1441,8 @@ mod tests {
             .expect("stale keeper.db opt-in");
         for blank in ["", "   "] {
             {
-                let lock =
-                    keeper_wire_api::DataLock::acquire(dir.path(), "blank-row-test").expect("lock");
-                let store = keeper_daemon::state::StateStore::open(&lock).expect("open state.db");
+                let daemon = crate::wire::as_the_daemon(dir.path(), "blank-row-test");
+                let store = daemon.store();
                 store
                     .set(keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN, blank)
                     .expect("write blank authoritative row");
@@ -1466,10 +1464,11 @@ mod tests {
         // 7. Finding #2: unreadable authoritative `wire/state.db` MUST fail
         //    closed (Err) and NEVER fall back to stale `"1"` in `keeper.db`.
         let state_db = dir.path().join(keeper_daemon::state::STATE_DB);
-        std::fs::write(&state_db, b"not a valid sqlite database").expect("corrupt wire/state.db");
+        std::fs::write(&state_db, b"not a valid sqlite database")
+            .expect("corrupt the wire state store");
         assert!(
             preview_opt_in_decision(dir.path()).is_err(),
-            "authoritative wire/state.db read error must NOT fall back to stale keeper.db '1'"
+            "authoritative wire state read error must NOT fall back to stale keeper.db '1'"
         );
     }
 
@@ -1531,12 +1530,13 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let state_db = dir_path.join(keeper_daemon::state::STATE_DB);
-            std::fs::write(&state_db, b"corrupt sqlite bytes").expect("corrupt state.db");
+            std::fs::write(&state_db, b"corrupt sqlite bytes")
+                .expect("corrupt the wire state store");
             assert!(
                 crate::account_ipc::clear_embedded_preview_state(&dir_path)
                     .await
                     .is_err(),
-                "clear_embedded_preview_state must fail loudly when authoritative wire/state.db cannot be cleared"
+                "clear_embedded_preview_state must fail loudly when the authoritative wire state cannot be cleared"
             );
         }
     }

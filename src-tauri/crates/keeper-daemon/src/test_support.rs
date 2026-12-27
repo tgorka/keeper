@@ -114,6 +114,27 @@ impl keeper_hq_client::signin::SignIn for SignedIn {
     }
 }
 
+/// [`SignedIn`], and the account can say whose sign-in it is, by this subject hash.
+pub struct SignedInAs(pub String);
+
+impl keeper_hq_client::signin::SignIn for SignedInAs {
+    fn account(&self) -> keeper_hq_client::signin::AccountState {
+        match SignedIn.account() {
+            keeper_hq_client::signin::AccountState::SignedIn(mut account) => {
+                account.subject_hash = Some(self.0.clone());
+                keeper_hq_client::signin::AccountState::SignedIn(account)
+            }
+            other => other,
+        }
+    }
+    fn fresh_token<'a>(
+        &'a self,
+        _: &'a keeper_hq_client::signin::AccountSignIn,
+    ) -> keeper_hq_client::signin::TokenAnswer<'a> {
+        Box::pin(async { Ok("signed in".to_owned()) })
+    }
+}
+
 /// [`holding_tgdrive_opened`] of the person `sign_in` tells.
 pub async fn holding_tgdrive_signed_in(
     data_dir: &Path,
@@ -518,6 +539,8 @@ pub struct Discovers {
     /// What a sign-in of [`SignedIn`]'s is answered: whether it is taken.
     takes: tokio::sync::watch::Sender<Option<bool>>,
     attest_calls: std::sync::atomic::AtomicUsize,
+    /// Whether an attestation is taken; unreachable for one otherwise.
+    vouches: std::sync::atomic::AtomicBool,
 }
 
 impl Discovers {
@@ -548,7 +571,14 @@ impl Discovers {
             more: std::sync::Mutex::default(),
             takes: tokio::sync::watch::Sender::new(None),
             attest_calls: std::sync::atomic::AtomicUsize::new(0),
+            vouches: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// From now on it takes attestations: this device's pairing came from the sign-in.
+    pub fn vouch(&self) {
+        self.vouches
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Number of `POST /clients/self/attest` requests received by this mock.
@@ -760,7 +790,15 @@ mod discovers {
         fn attest<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, Attested> {
             self.attest_calls
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            unreachable()
+            if !self.vouches.load(std::sync::atomic::Ordering::SeqCst) {
+                return unreachable();
+            }
+            Box::pin(async {
+                Ok(Attested {
+                    attested_at_ms: 1,
+                    lapses_at_ms: 604_800_001,
+                })
+            })
         }
         fn enrolments<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Vec<Enrolment>> {
             unreachable()

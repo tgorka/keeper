@@ -471,6 +471,98 @@ pub(crate) fn consent_matches_pairing(
     stored_subject == expected.as_deref()
 }
 
+/// Whose the list of what arrives here is ([`crate::arrivals_here`]): the person's who is
+/// signed in and has this pairing, as for the preview. A device paired by a code is its
+/// actor's, also while somebody is signed in to an account its server does not take: what
+/// arrives goes by the pairing alone, as it always did, and nothing of the account is told.
+pub(crate) fn arrivals_subject_for(
+    principal: &AccountPrincipalState,
+    ownership: &keeper_hq_client::PairingOwnership,
+) -> Option<String> {
+    match (principal, ownership) {
+        (
+            AccountPrincipalState::SignedIn(_),
+            keeper_hq_client::PairingOwnership::Manual { server, actor_id },
+        ) => Some(crate::arrivals_here::by_code(server, actor_id)),
+        _ => expected_subject_for_pairing(principal, ownership)?,
+    }
+}
+
+/// What `keeperd`'s replicas may hold of the person's own settings.
+pub(crate) struct DaemonConsentPolicy {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) subject_reader: SubjectReader,
+    pub(crate) hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>>,
+    pub(crate) arrivals: crate::arrivals_here::Watch,
+}
+
+impl DaemonConsentPolicy {
+    fn may_hold_settings(&self) -> bool {
+        if !crate::state::may_work_now(&self.data_dir) {
+            return false;
+        }
+        let read = |key: &str| crate::state::read_setting_readonly(&self.data_dir, key);
+        // What arrives is transcribed here by the same records, whatever the person said
+        // of the preview.
+        let kept = self
+            .arrivals
+            .kept(|| crate::arrivals_here::Kept::read(read));
+        if kept == Some(crate::arrivals_here::Kept::NotYet) {
+            return true;
+        }
+        let listed = kept.filter(crate::arrivals_here::Kept::needs_records);
+        let opted_in = read(crate::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN)
+            .ok()
+            .flatten()
+            .is_some_and(|raw| raw.trim() == "1");
+        // Who is signed in is asked of the secret store: not where nothing turns on it.
+        if !opted_in && listed.is_none() {
+            return false;
+        }
+        let Some(hq) = self.hq.get().and_then(std::sync::Weak::upgrade) else {
+            return false;
+        };
+        let Ok(principal) = (self.subject_reader)() else {
+            return false;
+        };
+        let ownership = hq.pairing_ownership();
+        let subject = arrivals_subject_for(&principal, &ownership);
+        if listed.is_some_and(|kept| kept.may_hold_records(subject.as_deref())) {
+            return true;
+        }
+        opted_in
+            && read(crate::state::ACCOUNT_SETTINGS_PREVIEW_SUBJECT).is_ok_and(|stored| {
+                let stored = stored
+                    .map(|v| v.trim().to_owned())
+                    .filter(|v| !v.is_empty());
+                consent_matches_pairing(stored.as_deref(), &principal, &ownership)
+            })
+    }
+}
+
+impl keeper_replica::UnitExclusionPolicy for DaemonConsentPolicy {
+    fn generation(&self) -> u64 {
+        let hq_gen = self
+            .hq
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .map_or(0, |hq| hq.pairing_generation());
+        crate::state::preview_consent_generation()
+            .wrapping_add(keeper_keyed::generation())
+            .wrapping_add(hq_gen)
+    }
+    fn may_work_now(&self) -> bool {
+        crate::state::may_work_now(&self.data_dir)
+    }
+    fn excluded_scope_keys(&self) -> Vec<String> {
+        if self.may_hold_settings() {
+            Vec::new()
+        } else {
+            vec!["settings_owner".to_owned()]
+        }
+    }
+}
+
 /// `keeperd`'s `Hq`, and whether its start has ended (opened, failed, or
 /// held back by [`preflight`]).
 #[derive(Clone)]
@@ -539,71 +631,12 @@ impl DaemonHq {
         // pull round whenever this device is locked, not explicitly opted in,
         // or signed in as a different OIDC principal than the consenting one
         // or the active agents-server pairing.
-        struct DaemonConsentPolicy {
-            data_dir: PathBuf,
-            subject_reader: SubjectReader,
-            hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>>,
-        }
-        impl keeper_replica::UnitExclusionPolicy for DaemonConsentPolicy {
-            fn generation(&self) -> u64 {
-                let hq_gen = self
-                    .hq
-                    .get()
-                    .and_then(std::sync::Weak::upgrade)
-                    .map_or(0, |hq| hq.pairing_generation());
-                crate::state::preview_consent_generation()
-                    .wrapping_add(keeper_keyed::generation())
-                    .wrapping_add(hq_gen)
-            }
-            fn may_work_now(&self) -> bool {
-                crate::state::may_work_now(&self.data_dir)
-            }
-            fn excluded_scope_keys(&self) -> Vec<String> {
-                let allowed = (|| -> bool {
-                    if !crate::state::may_work_now(&self.data_dir) {
-                        return false;
-                    }
-                    let Some(hq) = self.hq.get().and_then(std::sync::Weak::upgrade) else {
-                        return false;
-                    };
-                    let opted_in = crate::state::read_setting_readonly(
-                        &self.data_dir,
-                        crate::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some_and(|raw| raw.trim() == "1");
-                    if !opted_in {
-                        return false;
-                    }
-                    let stored_subject = match crate::state::read_setting_readonly(
-                        &self.data_dir,
-                        crate::state::ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
-                    ) {
-                        Ok(opt) => opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()),
-                        Err(_) => return false,
-                    };
-                    match (self.subject_reader)() {
-                        Ok(principal) => consent_matches_pairing(
-                            stored_subject.as_deref(),
-                            &principal,
-                            &hq.pairing_ownership(),
-                        ),
-                        Err(()) => false,
-                    }
-                })();
-                if allowed {
-                    Vec::new()
-                } else {
-                    vec!["settings_owner".to_owned()]
-                }
-            }
-        }
         let opener =
             keeper_replica::SyncularOpener::with_exclusion_policy(Arc::new(DaemonConsentPolicy {
                 data_dir: opt_in_dir,
                 subject_reader: policy_subject_reader,
                 hq: policy_hq_for_policy,
+                arrivals: crate::arrivals_here::Watch::default(),
             }));
         let hq = Hq::new(
             platform,

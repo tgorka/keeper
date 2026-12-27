@@ -723,6 +723,41 @@ pub(super) enum Attest {
     Stop,
 }
 
+/// Wait until an attestation can say whose a credential is: somebody is signed in whose
+/// name is known, and the protected store is open. At `due_ms` it is made in any case.
+/// Looked at when the account changes, and every [`ATTEST_RETRY`] for a store that was
+/// opened meanwhile. `false` when the `Hq` is gone.
+async fn until_owner_can_be_said(me: &Weak<Hq>, due_ms: i64) -> bool {
+    loop {
+        let (mut moved, look_ms) = {
+            let Some(hq) = me.upgrade() else {
+                return false;
+            };
+            let moved = hq.account_moved.subscribe();
+            let known = hq.may_work_now()
+                && matches!(hq.sign_in.account(), AccountState::SignedIn(account) if account.subject_hash.is_some());
+            let now = hq.wall_ms();
+            if known || now >= due_ms {
+                return true;
+            }
+            let retry = i64::try_from(ATTEST_RETRY.as_millis()).unwrap_or(i64::MAX);
+            (moved, due_ms.min(now.saturating_add(retry)))
+        };
+        tokio::select! {
+            still = sleep_until_wall(me, look_ms) => {
+                if !still {
+                    return false;
+                }
+            }
+            changed = moved.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
 /// Sleep until `hq`'s wall clock reads `at_ms`, never more than
 /// [`ATTEST_TICK`] at a time: a monotonic sleep stops while the computer
 /// sleeps, so each wake reads the wall clock again. `false` once the service
@@ -2261,16 +2296,26 @@ impl Hq {
     /// it (R1096-09), and an account that changed meanwhile ends one that
     /// follows a refusal. Held with the configuration's tasks, so a restart
     /// plans it again.
-    pub(super) fn schedule_attest(&self, inner: &mut Inner, bound: Bound) {
+    ///
+    /// `unverified`: an older keeper kept the credential and not whose sign-in it came
+    /// from ([`crate::PairingOwnership::UnverifiedOidc`]). The server says it with an
+    /// attestation, so the first is not waited six days for: it is made as soon as a
+    /// person is signed in whose name can be kept with it.
+    pub(super) fn schedule_attest(&self, inner: &mut Inner, bound: Bound, unverified: bool) {
         let generation = inner.generation;
         let me = self.me.clone();
         inner.tasks.push(tokio::spawn(async move {
             let mut bound = bound;
+            let mut unverified = unverified;
             let mut retry = ATTEST_RETRY;
             // The account an attestation last could not be made for, said once.
             let mut said: Option<AccountState> = None;
             'due: loop {
-                if !sleep_until_wall(&me, bound.due_at_ms()).await {
+                if unverified {
+                    if !until_owner_can_be_said(&me, bound.due_at_ms()).await {
+                        return;
+                    }
+                } else if !sleep_until_wall(&me, bound.due_at_ms()).await {
                     return;
                 }
                 let Some(hq) = me.upgrade() else { return };
@@ -2295,6 +2340,7 @@ impl Hq {
                     Attest::Kept(next) => {
                         bound = next;
                         retry = ATTEST_RETRY;
+                        unverified = false;
                     }
                     Attest::Later => {
                         let retry_ms = i64::try_from(retry.as_millis()).unwrap_or(i64::MAX);
@@ -2326,7 +2372,13 @@ impl Hq {
                                 }
                             }
                         }
-                        retry = (retry * 2).min(ATTEST_RETRY_MAX);
+                        // What waits for the owner's name waits an hour at most.
+                        let most = if unverified {
+                            ATTEST_TICK
+                        } else {
+                            ATTEST_RETRY_MAX
+                        };
+                        retry = (retry * 2).min(most);
                     }
                     Attest::Stop => return,
                 }
@@ -2440,7 +2492,16 @@ impl Hq {
                         self.note_attest(generation, None);
                         Attest::Kept(bound)
                     }
-                    Ok(false) => Attest::Stop,
+                    // Another attestation of this very credential was kept meanwhile: the
+                    // schedule goes on from that one.
+                    Ok(false) => {
+                        let inner = lock(&self.inner);
+                        let kept = inner.pairing.as_ref().filter(|now| {
+                            inner.generation == generation && now.token == pairing.token
+                        });
+                        kept.and_then(|now| now.bound)
+                            .map_or(Attest::Stop, Attest::Kept)
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "the attestation could not be kept");
                         Attest::Later
@@ -2544,7 +2605,14 @@ impl Hq {
         let ownership =
             crate::pairing_ownership_of(Some(server), Some(&record), inner.authorization.removed);
         inner.pairing = Some(record);
+        let said = self.pairing_ownership() != ownership;
         self.set_pairing_ownership_state(ownership);
+        drop(inner);
+        // Whose the credential is was not known before, and what waited for it has no
+        // other word of it.
+        if said {
+            self.touch();
+        }
         Ok(true)
     }
 

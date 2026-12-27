@@ -806,6 +806,11 @@ const TABLE_REFUSED: &str =
 const PULLED_UNITS: &str = "SELECT scopes, echo FROM _syncular_units \
      WHERE status = 'active' AND (cursor IS NULL OR (cursor >= 0 AND bootstrap_state IS NULL))";
 
+/// The scopes of every registered unit still to be pulled: the live ones that
+/// [`PULLED_UNITS`] passes over.
+const AWAITED_UNITS: &str = "SELECT scopes FROM _syncular_units \
+     WHERE status = 'active' AND NOT (cursor IS NULL OR (cursor >= 0 AND bootstrap_state IS NULL))";
+
 /// The window values whose unit the server revoked: syncular-client keeps
 /// the value in the window registry (`_syncular_windows`, keyed to its
 /// unit) and never pulls the unit again.
@@ -1481,6 +1486,12 @@ impl Owner {
         for _ in 0..4 {
             let gen_before = policy.generation();
             let excluded = policy.excluded_scope_keys();
+            // A lock that came meanwhile answers for every unit, and releases none.
+            if !policy.may_work_now() {
+                return Err(ReplicaError::Client(
+                    "this device's protected store is locked".to_owned(),
+                ));
+            }
             let _ = self
                 .client
                 .release_units_matching_scope_keys(&excluded)
@@ -3141,6 +3152,16 @@ impl Replica for SyncularReplica {
             .filter_map(|row| row.get("commit_id").and_then(Value::as_str))
             .map(str::to_owned)
             .collect())
+    }
+
+    fn awaited(&self, unit: &Unit) -> Result<bool, ReplicaError> {
+        for row in self.query(AWAITED_UNITS, &[])? {
+            let scopes = json_column::<std::collections::BTreeMap<String, String>>(&row, "scopes")?;
+            if scopes == unit.scopes {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
@@ -5689,6 +5710,16 @@ pub(crate) mod tests {
                 })
                 .expect("count windows");
             assert_eq!(window_rows, 2, "expected mixed + window-only window refs");
+        }
+        // What was asked for and not pulled is told from what was, and from what never was.
+        {
+            let opened = SyncularReplica::open(spec.clone()).expect("open");
+            let awaited = |unit: &Unit| Replica::awaited(&opened, unit).expect("answers");
+            assert!(awaited(&pending_unit));
+            assert!(!awaited(&completed_unit));
+            assert!(!awaited(&Unit::of("settings_owner", "nobody")));
+            opened.close();
+            opened.join();
         }
 
         // Reopen with `settings_owner` excluded (unopted S2 device): ALL FOUR

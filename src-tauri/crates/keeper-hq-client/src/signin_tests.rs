@@ -26,6 +26,8 @@ struct Account {
     signed_in: bool,
     /// keeper's sign-in marker: a new interactive sign-in moves it.
     sign_in: u32,
+    /// Whose sign-in it is, where the account can say it.
+    subject: Option<&'static str>,
 }
 
 /// The account: which one, signed in or not, and every token it minted. A
@@ -60,6 +62,7 @@ impl FakeSignIn {
                 issuer: ISSUER,
                 signed_in,
                 sign_in: 1,
+                subject: None,
             }),
             account_reads: AtomicUsize::new(0),
             minted: AtomicUsize::new(0),
@@ -104,7 +107,7 @@ fn snapshot(account: &Account) -> AccountSignIn {
         client_id: CLIENT.to_owned(),
         scopes: SCOPES.iter().map(|s| (*s).to_owned()).collect(),
         sign_in: account.signed_in.then(|| account.sign_in.to_string()),
-        subject_hash: None,
+        subject_hash: account.subject.map(str::to_owned),
     }
 }
 
@@ -600,6 +603,60 @@ async fn a_paired_device_is_adopted_under_its_client_id_with_its_token_in_the_bo
     assert_eq!(kept.client_id, "ana.1", "the client id stays");
     assert_eq!(kept.token, "device-token-1", "the token is rotated");
     assert_eq!(status.device.expect("device").client_id, "ana.1");
+}
+
+/// An older keeper kept a credential and not whose sign-in it came from. The server says
+/// it with an attestation, which is made as soon as somebody is signed in and not when it
+/// is due, days later; whoever follows the service hears of it. Once said it is kept: the
+/// next start is no attestation.
+#[tokio::test]
+async fn whose_an_older_credential_is_is_asked_at_once_and_once() {
+    let day = 24 * 60 * 60 * 1000;
+    let world = World::new(false);
+    let recent = Bound {
+        attested_at_ms: sessions::now_ms() - day,
+        window_ms: 7 * day,
+    };
+    world.holds("device-token-a", "ana.1", Some(recent), false);
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        hq.pairing_ownership(),
+        crate::PairingOwnership::UnverifiedOidc
+    );
+    assert!(world.asked("/clients/self/attest").is_empty());
+
+    let mut changes = hq.changes();
+    changes.borrow_and_update();
+    world.sign_in.set(|account| {
+        account.signed_in = true;
+        account.subject = Some("ana's");
+    });
+    hq.reconcile().await.expect("told of the sign-in");
+    let said = crate::PairingOwnership::VerifiedOidc {
+        subject_hash: "ana's".to_owned(),
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while hq.pairing_ownership() != said {
+            changes.changed().await.expect("a change");
+        }
+    })
+    .await
+    .expect("whoever follows is woken");
+    assert_eq!(world.asked("/clients/self/attest").len(), 1);
+    assert_eq!(
+        world.kept().expect("kept").subject_hash.as_deref(),
+        Some("ana's")
+    );
+    hq.shutdown().await;
+
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(hq.pairing_ownership(), said);
+    assert_eq!(world.asked("/clients/self/attest").len(), 1);
+    hq.shutdown().await;
 }
 
 #[tokio::test]
@@ -1455,6 +1512,34 @@ fn fresh() -> Bound {
         attested_at_ms: sessions::now_ms() - DAY_MS,
         window_ms: 7 * DAY_MS,
     }
+}
+
+/// Two attestations of one credential at once, as when a person turns something on while
+/// the first is under way: the one whose answer comes second finds the other kept, and
+/// the schedule goes on from it instead of ending.
+#[tokio::test]
+async fn two_attestations_at_once_leave_the_schedule_running() {
+    let world = World::new(true);
+    world.sign_in.set(|account| account.subject = Some("ana's"));
+    world.holds("device-token-a", "ana.1", Some(fresh()), false);
+    let release = world.hold("before", "/clients/self/attest");
+    let hq = world.hq();
+    hq.start().await.expect("starts");
+    world.until_asked("/clients/self/attest", 1).await;
+    let verified = hq.verify_pairing_subject().await;
+    assert_eq!(
+        verified.as_deref(),
+        Some("ana's"),
+        "the second is kept first"
+    );
+    drop(release);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(world.asked("/clients/self/attest").len(), 2);
+
+    let week = Duration::from_secs(7 * 24 * 60 * 60);
+    pass(&hq, week, Duration::from_secs(60 * 60 + 1)).await;
+    world.until_asked("/clients/self/attest", 3).await;
+    hq.shutdown().await;
 }
 
 /// R-HQ-94: `/clients/self/attest` takes no host, so a device renamed after
