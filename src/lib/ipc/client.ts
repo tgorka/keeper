@@ -80,6 +80,7 @@ import type { MediaRef } from "./gen/MediaRef";
 import type { MediaSpeakerVm } from "./gen/MediaSpeakerVm";
 import type { MediaWindowVm } from "./gen/MediaWindowVm";
 import type { NavState } from "./gen/NavState";
+import type { NodeMark } from "./gen/NodeMark";
 import type { NotificationPermission } from "./gen/NotificationPermission";
 import type { NotifyTarget } from "./gen/NotifyTarget";
 import type { OldAgentRoomsVm } from "./gen/OldAgentRoomsVm";
@@ -5231,6 +5232,14 @@ export async function syncBrowse(id: string, subpath: string): Promise<FilesList
  */
 export async function filesReadonlyRoots(): Promise<ReadOnlyRootVm[]> {
   return await invoke<ReadOnlyRootVm[]>("files_readonly_roots");
+}
+
+/**
+ * The graph node of a file or folder entry, from the drive's rows, on every system; `null` while it has none, as a file that was
+ * made this moment.
+ */
+export async function filesNodeOfEntry(domain: string, entryId: string): Promise<NodeMark | null> {
+  return await invoke<NodeMark | null>("files_node_of_entry", { domain, entryId });
 }
 
 /**

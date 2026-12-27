@@ -37,6 +37,7 @@ import {
   connectionsUnsubscribe,
   filesDelete,
   filesDeletePlan,
+  filesNodeOfEntry,
   filesReadonlyGet,
   filesReadonlyRoots,
   filesReadonlyText,
@@ -44,7 +45,6 @@ import {
   filesUploadCancel,
   filesUploadPlan,
   filesUploadRun,
-  graphNodeOfEntry,
   journeyOpenWindow,
   searchLeaveOut,
   searchLeftOut,
@@ -272,8 +272,11 @@ export const desktopJourneyShell: JourneyShell = {
   openAddress: openUrl,
   sources: { open: sourceOpen, askAgain: sourceAskAgain },
   places: { ...keptPlaces, history: keptHistory, feeds: publishedPlaces, showing: showPlaces },
-  nodeOfEntry: async (domain, entryId) =>
-    (await graphNodeOfEntry(domain, entryId)).node?.id ?? null,
+  nodeOfEntry: async (domain, entryId) => {
+    const node = await filesNodeOfEntry(domain, entryId);
+    // An archived node is not on the map.
+    return node?.lifecycle === "active" ? node.id : null;
+  },
   keeperbook: riverParts,
   playsMedia: true,
   LeafViewer,

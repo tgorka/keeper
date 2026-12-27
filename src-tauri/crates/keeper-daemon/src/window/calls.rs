@@ -124,6 +124,7 @@ pub const COMMANDS: &[&str] = &[
     "drive_readers",
     "drive_readers_agree",
     "files_readonly_list",
+    "files_node_of_entry",
     "logs_sent",
     "log_fetch",
     "recordings_in_drives",
@@ -432,6 +433,10 @@ args!(ReleaseModeArgs {
     domain: String,
     drive: String,
     mode: Option<ReleaseMode>,
+});
+args!(EntryAt {
+    domain: String,
+    entry_id: String,
 });
 args!(EntryGet {
     domain: String,
@@ -1218,6 +1223,16 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     .map_err(|error| retry(error.to_string()))?;
                 listing.card.write_back = drives.card(&domain, &listing.card.drive);
                 Ok(listing)
+            })
+            .await
+        }
+        "files_node_of_entry" => {
+            let EntryAt { domain, entry_id } = read_args(args)?;
+            blocking_with(host, move |hq| {
+                read_here(&hq, &domain)
+                    .map_err(retry)?
+                    .node_of_entry(&entry_id)
+                    .map_err(|error| retry(error.to_string()))
             })
             .await
         }
