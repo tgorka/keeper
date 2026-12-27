@@ -4706,7 +4706,9 @@ export function createA2uiMirror(
         const keys = Object.keys(a);
         return (
           keys.length === Object.keys(b).length &&
-          keys.every((key) => Object.hasOwn(b, key) && same(a[key], b[key]))
+          keys.every(
+            (key) => Object.getOwnPropertyDescriptor(b, key) !== undefined && same(a[key], b[key]),
+          )
         );
       }
       return Object.is(a, b);
