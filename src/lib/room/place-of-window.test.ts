@@ -142,9 +142,20 @@ describe("sanitizeRoomPlace & sanitizeWindowPlace", () => {
       openFile: null,
       tops: { entries: 0, matches: 0 },
       bankOffset: 0,
-      room: { view: "settings", place: { section: "sync" } },
+      room: { view: "keeperbook", place: { section: "sync" } },
     });
     expect(withNonRoom?.room).toBeNull();
+
+    const withSettingsRoom = sanitizeWindowPlace({
+      version: 1,
+      focus: null,
+      stand: { at: "map" },
+      openFile: null,
+      tops: { entries: 0, matches: 0 },
+      bankOffset: 0,
+      room: { view: "settings", place: { section: "sync" } },
+    });
+    expect(withSettingsRoom?.room).toEqual({ view: "settings", place: { section: "sync" } });
   });
 
   it("rejects Object.prototype keys, compound *Name keys, leading-space secrets, and lowercase bearer tokens", () => {
