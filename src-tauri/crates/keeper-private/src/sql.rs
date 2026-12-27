@@ -15,8 +15,12 @@ use crate::rows::TABLES;
 
 /// What a statement also needs to know that only some tables ask for.
 pub(crate) trait Told {
-    /// Every content judged to be open.
-    fn open_contents(&self) -> Vec<String>;
+    /// Every content judged to be open as plain text/markup.
+    fn open_text_contents(&self) -> Vec<String>;
+    /// Every content judged to be open as a recording JSON document.
+    fn open_recording_contents(&self) -> Vec<String>;
+    /// Every content judged to be open as a saved panel JSON document.
+    fn open_panel_contents(&self) -> Vec<String>;
     /// The rows of `table` whose JSON names nothing that is left out.
     fn telling_nothing(&self, table: &str) -> Vec<String>;
 }
@@ -100,7 +104,9 @@ const TAGS: &str = "private_tags";
 const MARKS: &str = "private_marks";
 const VEILED: &str = "private_veiled";
 const ROOMS: &str = "private_rooms";
-const OPEN: &str = "open_contents";
+const OPEN_TEXT: &str = "open_text_contents";
+const OPEN_RECORDING: &str = "open_recording_contents";
+const OPEN_PANEL: &str = "open_panel_contents";
 /// Nodes that had the mark once.
 const ONCE: &str = "private_once";
 
@@ -131,8 +137,14 @@ fn lists(
             lists.push((name.to_owned(), of(ids)));
         }
     }
-    if asked(OPEN) {
-        lists.push((OPEN.to_owned(), told.open_contents()));
+    if asked(OPEN_TEXT) {
+        lists.push((OPEN_TEXT.to_owned(), told.open_text_contents()));
+    }
+    if asked(OPEN_RECORDING) {
+        lists.push((OPEN_RECORDING.to_owned(), told.open_recording_contents()));
+    }
+    if asked(OPEN_PANEL) {
+        lists.push((OPEN_PANEL.to_owned(), told.open_panel_contents()));
     }
     for table in ["kg_proposals", "files_proposals", "jobs"] {
         let name = format!("open_{table}");
@@ -354,29 +366,57 @@ fn graph_operations(hidden: &Hidden) -> Vec<String> {
 }
 
 /// The operations of the drives' history that say nothing of what is left out. A
-/// version of a file that can hold a tag is shown once its text was judged open.
+/// version of a file that can hold a tag is shown once its bytes were judged open
+/// under every filename role it held (text/markup, recording JSON, or saved panel).
 fn file_operations() -> Vec<String> {
-    let readable = |name: &str| {
+    let is_text = |name: &str| {
         let ends = READ.map(|end| format!("lower({name}) LIKE '%{end}'"));
         format!("({})", ends.join(" OR "))
+    };
+    let is_recording = |name: &str| {
+        format!(
+            "(lower({name}) IN ('manifest.json', 'recording.json') \
+              OR lower({name}) LIKE '%/manifest.json' \
+              OR lower({name}) LIKE '%/recording.json')"
+        )
+    };
+    let is_panel = |name: &str| {
+        format!("(lower({name}) LIKE '%.json' AND instr(lower({name}), '.panel') > 0)")
+    };
+    let slot_open = |content: &str, name: &str| {
+        format!(
+            "(CASE \
+               WHEN {} THEN {content} IN (SELECT id FROM {OPEN_TEXT}) \
+               WHEN {} THEN {content} IN (SELECT id FROM {OPEN_RECORDING}) \
+               WHEN {} THEN {content} IN (SELECT id FROM {OPEN_PANEL}) \
+               ELSE 1 \
+             END)",
+            is_text(name),
+            is_recording(name),
+            is_panel(name),
+        )
     };
     let said = |value: &str| {
         format!(
             "coalesce(CASE WHEN json_valid({value}) THEN json_extract({value}, '$.name') END, '')"
         )
     };
-    let holds_no_tag = format!(
-        "(EXISTS (SELECT 1 FROM main.files_entries f \
-            WHERE f.id = main.files_event_ops.entity_id AND NOT {}) \
-          AND NOT {} AND NOT {})",
-        readable("f.name"),
-        readable(&said("before_value")),
-        readable(&said("after_value")),
-    );
+    let before_name = said("before_value");
+    let after_name = said("after_value");
     let mut only = vec![format!("entity_id NOT IN (SELECT id FROM {ENTRIES})")];
     for content in ["before_content_id", "after_content_id"] {
+        let entry_ok = format!(
+            "(EXISTS (SELECT 1 FROM main.files_entries f \
+                WHERE f.id = main.files_event_ops.entity_id AND {}) \
+              OR (NOT EXISTS (SELECT 1 FROM main.files_entries f \
+                WHERE f.id = main.files_event_ops.entity_id) \
+                AND {content} IN (SELECT id FROM {OPEN_TEXT})))",
+            slot_open(content, "f.name")
+        );
         only.push(format!(
-            "({content} IS NULL OR {content} IN (SELECT id FROM {OPEN}) OR {holds_no_tag})"
+            "({content} IS NULL OR ({entry_ok} AND {} AND {}))",
+            slot_open(content, &before_name),
+            slot_open(content, &after_name),
         ));
     }
     only
@@ -389,7 +429,13 @@ mod tests {
 
     struct Nothing;
     impl Told for Nothing {
-        fn open_contents(&self) -> Vec<String> {
+        fn open_text_contents(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn open_recording_contents(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn open_panel_contents(&self) -> Vec<String> {
             Vec::new()
         }
         fn telling_nothing(&self, _: &str) -> Vec<String> {

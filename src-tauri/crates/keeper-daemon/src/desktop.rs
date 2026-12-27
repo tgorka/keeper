@@ -470,10 +470,33 @@ fn bind(
             move || reached_vaults(slot, &relayed, host_vaults.as_ref())
         })
         .with_drives({
-            let (server, sources) = (server.clone(), sources.clone());
+            let (server, sources, hq, shell, drive_vaults) = (
+                server.clone(),
+                sources.clone(),
+                hq.clone(),
+                Arc::clone(shell),
+                Arc::clone(&vaults),
+            );
             move |vault| {
                 let (source, drive) = drive_of_vault(&server, &sources, vault)?;
-                Some((DomainRef::new(&server, &source.database), drive))
+                let subfolder = if let Some(sub) = drive_vaults.subfolder(vault) {
+                    sub
+                } else if let Some(hq) = hq.as_ref() {
+                    let files = shell.open_files_here(hq, &source.database).ok()?;
+                    let roles = files.roles(&drive).ok()?;
+                    roles
+                        .get(keeper_files_api::roles::NOTES)
+                        .map(str::to_owned)
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                Some(keeper_graph::wire_host::VaultPlace {
+                    domain: DomainRef::new(&server, &source.database),
+                    drive,
+                    subfolder,
+                    default_template: drive_vaults.default_template(vault),
+                })
             }
         })
         .behind(door.clone()),
@@ -581,11 +604,23 @@ fn bind(
         let relayed = Arc::clone(relayed);
         move || reached_vaults(slot, &relayed, reach_vaults.as_ref())
     });
+    let role_subfolder = hq.as_ref().map(|hq| {
+        let (hq, shell) = (Arc::clone(hq), Arc::clone(shell));
+        Arc::new(move |domain: &str, drive: &str| {
+            let files = shell.open_files_here(&hq, domain)?;
+            let roles = files.roles(drive).map_err(|error| error.to_string())?;
+            Ok(roles
+                .get(keeper_files_api::roles::NOTES)
+                .map(str::to_owned)
+                .unwrap_or_default())
+        }) as Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>
+    });
     let notes =
         keeper_core_adapter::notes::NotesModule::new(vaults, reach).behind(Arc::new(NotesDoor {
             door: door.clone(),
             server: server.clone(),
             sources: sources.clone(),
+            role_subfolder,
         }));
     let domains = Domains {
         graph,

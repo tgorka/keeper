@@ -581,44 +581,50 @@ same, and so is `keeper-cli --state`, which runs in its own process. keeper's wi
 - **What goes with a mark.** The file and its node, whichever has it; a node that was merged with
   one; all that lies in a folder or a collection that has it; a recording whole, its sound and its
   transcript; and every older version of the file. An older version that had the mark itself stays
-  out also when the file has lost it, and `notes.history` omits revisions whose content is private
-  or unreadable.
+  out also when the file has lost it (judged under every taggable filename its content held across
+  moves and mode changes), and `notes.history` omits revisions whose bytes are private, unreadable,
+  or invalid UTF-8.
 - **A list, a search, a walk or a count is without them**, and says nothing of it. The words a model
   wrote about a folder are left out while something private lies in it, for they were made of its
   members' words.
-- **Asked for one by its path, entry, node, or historical revision**, keeper answers `REFUSED`
-  (`private`) with one sentence, and neither a title nor a size or a date.
+- **Asked for one by its path, entry, node, or historical revision** (including either side of a
+  cross-entry `files.compare`), keeper answers `REFUSED` (`private`) with one sentence, and neither
+  a title nor a size or a date.
 - **A file keeper has not read yet counts as private**, for it cannot tell. It reads names that end
-  in `md`, `markdown`, `txt`, `org`, `rst`, `html` or `htm`, recording metadata documents
-  (`manifest.json`, `recording.json`, inspecting `tags`/`tag` up to depth 4 and the text rule), and
-  saved panels (`*.panel.json`, inspecting top-level `tags` only up to 2 MiB; unparseable or
-  oversized JSON documents count as private). Of any other file its node and its folders decide.
-  What each text said is kept by its content id in `private.db` in the data directory, which holds
-  no text and no name. What is on this device is read from there; a folder that is listed, a file or
-  a version that is asked for has a few more brought from the server. `files.ls` says in `unread`
-  how many files of the folder it does not list for that, never which.
+  in `md`, `markdown`, `txt`, `org`, `rst`, `html` or `htm` under the shared text rule, recording
+  metadata documents (`manifest.json`, `recording.json`, inspecting `tags`/`tag` up to depth 4 and
+  the text rule), and saved panels (`*.panel.json`, inspecting top-level `tags` only up to 2 MiB;
+  unparseable or oversized JSON documents count as private). Each content id stores separate
+  verdicts per filename role in `private.db` in the data directory, which holds no text and no
+  name. Of any other file its node and its folders decide. What is on this device is read from
+  there; a folder that is listed, a file or a version that is asked for has a few more brought from
+  the server. `files.ls` says in `unread` how many files of the folder it does not list for that,
+  never which.
 - **A change that touches a private note** (writing, moving, merging, untagging, deleting, restoring
-  a private historical revision, creating a note inside a private folder or from a private template,
-  or moving a folder it lies in) is a proposal for the person in every write mode, and `REFUSED`
-  (`private`) where the operation has no such form. Of such a request only what became of it is told.
+  a private historical revision, creating a note inside a private vault role folder or destination
+  folder or from a private explicit or default template, or moving a folder it lies in) is a
+  proposal for the person in every write mode, and `REFUSED` (`private`) where the operation has no
+  such form. Of such a request only what became of it is told.
 - `graph.query` reads a graph whole and cannot leave anything out: through the socket it is `REFUSED`
   (`reads_private`), and with `--state` it runs where nothing is left out. `graph.cypher` answers.
 - `keeper_context` answers from a snapshot that is written without these notes.
 
 Every operation, `kce.*` endpoint and MCP tool says what it does about them (`private`:
 `carries_none`, `leaves_out`, `proposes`, `refuses` or `not_reached`); one that says nothing is
-refused at runtime, and `keeper-daemon`'s `tests_private` and `keeper-cli`'s MCP guard test fail
-for it.
+refused at runtime before execution, and `keeper-daemon`'s `tests_private` and `keeper-cli`'s MCP
+guard test fail for it.
 
 In embedded mode (where keeper's window holds the domain replicas), `notes.vaults`, `notes.list`,
-`notes.query`, `notes.tags`, `notes.search`, `notes.read` and `notes.history` omit every private
-note before computing rows, counts and tag lists. In daemon mode (`keeperd` proxying `notes.*` to
-the window, which holds no domain replica), notes private by properties, text or unreadability are
-omitted before counting; notes marked private only on their graph node or drive folder have their
-rows, reads, history and writes blocked by `keeperd` and `notes.list`/`notes.query` `total`
-adjusted for rows stripped from the page, while `notes.vaults` counts, off-page totals and
-node-only tags in `notes.tags` still reflect the window's index until the notes index carries those
-marks.
+`notes.query`, `notes.tags`, `notes.search`, `notes.read`, `notes.history`, `notes.create`,
+`notes.rename` and `notes.trash` enforce every property, text, folder and graph-node mark before
+computing rows, counts, tag lists or writes. In daemon mode (`keeperd` proxying `notes.*` to the
+window, which holds no domain replica), the window omits notes private by properties, text or
+invalid/unreadable bytes before counting and checks its configured `default_template`; `keeperd`
+resolves each synced drive vault's `notes` role subfolder to block reads, history, creates (at the
+vault root, `dest`, or named `template`), renames and trashes that touch a private graph node or
+drive folder and adjusts `notes.list`/`notes.query` `total` for rows stripped from the page, while
+`notes.vaults` counts, off-page totals and node-only tags in `notes.tags` still reflect the
+window's index until the notes index carries those marks.
 
 Not covered: what somebody wrote into a conversation or a room is that person's message, whatever it
 quotes; and a program that can read the person's files on the disk needs no keeper for it.

@@ -929,6 +929,31 @@ impl NotesVaults for DirVaults {
         }
     }
 
+    fn revision_bytes(&self, vault: &str, path: &str, rev: &str) -> Option<Vec<u8>> {
+        let root = self.root(vault).ok()?;
+        let raw_file = root.join(".keeper").join("history_bytes").join(rev);
+        if raw_file.is_file() {
+            return std::fs::read(&raw_file).ok();
+        }
+        self.revision_text(vault, path, rev).map(String::into_bytes)
+    }
+
+    fn subfolder(&self, vault: &str) -> Option<String> {
+        let root = self.root(vault).ok()?;
+        std::fs::read_to_string(root.join(".keeper").join("subfolder"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn default_template(&self, vault: &str) -> Option<String> {
+        let root = self.root(vault).ok()?;
+        std::fs::read_to_string(root.join(".keeper").join("default_template"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
     /// As the shell's port: read from the folder opened without following a
     /// link (`vault_fs`), refused when one is on the way.
     fn siblings(&self, vault: &str, dir: &str) -> Result<Vec<String>, VaultError> {
@@ -1054,7 +1079,12 @@ impl keeper_core_adapter::notes::Shut for TestShut {
         keeper_core_adapter::notes::open_text(text)
     }
 
-    fn left_out(&self, _: &str, _: &[&str]) -> Result<std::collections::HashSet<String>, String> {
+    fn left_out(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: &[&str],
+    ) -> Result<std::collections::HashSet<String>, String> {
         Ok(std::collections::HashSet::new())
     }
 }
@@ -1065,6 +1095,17 @@ pub fn compose(
     world: &World,
     vaults: Arc<dyn NotesVaults>,
     host: Arc<TestHost>,
+) -> (Runtime, WireDispatcher) {
+    compose_with_shut(world, vaults, host, Arc::new(TestShut))
+}
+
+/// Like [`compose`], with a caller-provided [`keeper_core_adapter::notes::Shut`]
+/// for testing drive/graph-backed vault folder checks in embedded mode.
+pub fn compose_with_shut(
+    world: &World,
+    vaults: Arc<dyn NotesVaults>,
+    host: Arc<TestHost>,
+    shut: Arc<dyn keeper_core_adapter::notes::Shut>,
 ) -> (Runtime, WireDispatcher) {
     let info = AppInfo {
         version: "0.0.0-test".into(),
@@ -1091,7 +1132,7 @@ pub fn compose(
             Arc::clone(&world.hq),
             SERVER.to_owned(),
         )),
-        Arc::new(NotesModule::new(vaults, reach).behind(Arc::new(TestShut))),
+        Arc::new(NotesModule::new(vaults, reach).behind(shut)),
     ];
     let (runtime, _) = Runtime::build(info, modules).expect("the composition starts");
     let dispatcher = runtime.wire_dispatcher(host);

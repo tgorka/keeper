@@ -1188,8 +1188,10 @@ impl For {
                     .filter(|count| *count > 0)
                     .map(|count| u32::try_from(count).unwrap_or(u32::MAX));
             }
-            Asked::Versions(at, first) => {
-                admit_historical_revisions(&files, door, at, first)?;
+            Asked::Versions(pairs) => {
+                for (at, first) in pairs {
+                    admit_historical_revisions(&files, door, at, first)?;
+                }
             }
         }
         Ok((files.behind(door), unread))
@@ -1200,8 +1202,9 @@ impl For {
 enum Asked {
     Nothing,
     Folder(Target),
-    /// The versions of a file, those of these revisions first.
-    Versions(Target, Vec<String>),
+    /// One or more `(target, requested_revisions)` pairs whose versions are
+    /// admitted independently.
+    Versions(Vec<(Target, Vec<String>)>),
 }
 
 /// Uniform `private` refusal for files/versions.
@@ -1216,7 +1219,7 @@ fn private_refusal() -> OpError {
 /// Judge a few versions of the file `at` (requested `first` revisions first),
 /// and refuse with the uniform `private` error if any explicitly requested
 /// revision in `first` exists in the file's history and is private or
-/// unreadable.
+/// unreadable under any taggable filename its content held.
 fn admit_historical_revisions(
     files: &Files,
     door: &Door,
@@ -1230,10 +1233,6 @@ fn admit_historical_revisions(
             return Ok(());
         }
     };
-    let taggable = keeper_private::can_hold_a_tag(&entry.name);
-    if !taggable && first.is_empty() {
-        return Ok(());
-    }
     let history = match files.versions_and_revisions(&entry, first) {
         Ok(found) => found,
         Err(error) => {
@@ -1244,44 +1243,71 @@ fn admit_historical_revisions(
             return Ok(());
         }
     };
-    let mut versions = history.versions;
-    let matched = history.matched;
-    let any_taggable = taggable
-        || matched.iter().any(|item| {
-            item.name
-                .as_deref()
-                .is_some_and(keeper_private::can_hold_a_tag)
-        });
-    if any_taggable {
-        let matched_revs: Vec<&str> = matched
+    let domain_at = files.at();
+    // Judge explicitly requested revisions first (using the widest taggable
+    // size bound among the filenames each revision's content held).
+    for item in &history.matched {
+        let Some(size) = item.version.size else {
+            continue;
+        };
+        if let Some(name) = item
+            .names
             .iter()
-            .map(|item| item.version.revision.as_str())
-            .collect();
-        versions.sort_by_key(|version| {
-            !first.contains(&version.revision) && !matched_revs.contains(&version.revision.as_str())
-        });
-        let to_read: Vec<(String, u64)> = versions
-            .iter()
-            .filter_map(|version| Some((version.content_id.clone(), version.size?)))
-            .collect();
-        let domain_at = files.at();
-        door.read_versions(
-            &domain_at.server,
-            &domain_at.domain,
-            &entry.id,
-            &entry.name,
-            &to_read,
-        );
-    }
-    for item in &matched {
-        let check_name = item
-            .name
-            .as_deref()
+            .map(String::as_str)
             .filter(|name| keeper_private::can_hold_a_tag(name))
-            .unwrap_or(&entry.name);
-        let check_taggable = taggable || keeper_private::can_hold_a_tag(check_name);
-        let blocked = if check_taggable {
-            !door.is_content_open(check_name, &item.version.content_id, item.version.size)
+            .max_by_key(|name| keeper_private::max_bytes_for(name))
+        {
+            door.read_versions(
+                &domain_at.server,
+                &domain_at.domain,
+                &entry.id,
+                name,
+                &[(item.version.content_id.clone(), size)],
+            );
+        }
+    }
+    // For listings without explicit revisions, warm taggable versions using
+    // their own historical filenames.
+    if first.is_empty() {
+        let mut by_name: std::collections::BTreeMap<&str, Vec<(String, u64)>> =
+            std::collections::BTreeMap::new();
+        for (version, names) in &history.versions {
+            let Some(size) = version.size else {
+                continue;
+            };
+            if let Some(name) = names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| keeper_private::can_hold_a_tag(name))
+                .max_by_key(|name| keeper_private::max_bytes_for(name))
+            {
+                by_name
+                    .entry(name)
+                    .or_default()
+                    .push((version.content_id.clone(), size));
+            }
+        }
+        for (name, to_read) in by_name {
+            door.read_versions(
+                &domain_at.server,
+                &domain_at.domain,
+                &entry.id,
+                name,
+                &to_read,
+            );
+        }
+    }
+    for item in &history.matched {
+        let taggable_names: Vec<&str> = item
+            .names
+            .iter()
+            .map(String::as_str)
+            .filter(|name| keeper_private::can_hold_a_tag(name))
+            .collect();
+        let blocked = if !taggable_names.is_empty() {
+            taggable_names.iter().any(|name| {
+                !door.is_content_open(name, &item.version.content_id, item.version.size)
+            })
         } else {
             door.is_content_known_private(&item.version.content_id)
         };
@@ -1299,7 +1325,7 @@ fn versions_asked(
     first: impl IntoIterator<Item = String>,
 ) -> Asked {
     target(drive, entry, path).map_or(Asked::Nothing, |at| {
-        Asked::Versions(at, first.into_iter().collect())
+        Asked::Versions(vec![(at, first.into_iter().collect())])
     })
 }
 
@@ -1705,7 +1731,17 @@ impl Module for FilesModule {
                 input.entry.as_ref(),
                 input.path.as_ref(),
             );
-            versions_asked(at, [input.from.clone(), input.to.clone()])
+            match &input.to_entry {
+                None => versions_asked(at, [input.from.clone(), input.to.clone()]),
+                Some(other) => {
+                    let mut pairs = Vec::new();
+                    if let Ok(from_at) = target(at.0, at.1, at.2) {
+                        pairs.push((from_at, vec![input.from.clone()]));
+                    }
+                    pairs.push((Target::Entry(other.clone()), vec![input.to.clone()]));
+                    Asked::Versions(pairs)
+                }
+            }
         });
         // A wire caller may not directly restore a private or unreadable
         // historical revision of a currently open file.
@@ -2595,5 +2631,260 @@ mod tests {
             .await
             .expect_err("missing rev not found");
         assert_eq!(missing.code, ErrorCode::NotFound, "{missing}");
+    }
+
+    #[tokio::test]
+    async fn historical_moves_mode_changes_and_cross_entry_compare_enforce_private_rule() {
+        use std::collections::BTreeMap;
+
+        use keeper_accounts_api::Role;
+        use keeper_files_api::caller::Caller as FilesCaller;
+        use keeper_ports::Replica as _;
+        use keeper_runtime::{AppInfo, Relayed, Runtime};
+        use keeper_runtime_api::{Door as WireDoor, Module};
+        use keeper_testkit::files::{FilesReplica, FilesServer};
+        use sha2::{Digest as _, Sha256};
+
+        let domain = "mine";
+        let server_url = "https://hq.example";
+        let bin_bytes: &[u8] = &[0xff, 0x00, 0xfe, 0x01];
+        let priv_bytes: &[u8] = b"Moved secret #private\n";
+        let open_bin_bytes: &[u8] = b"\x89PNG\r\n\x1a\nopen";
+        let b_priv_bytes: &[u8] = b"Second entry #private\n";
+        let b_open_bytes: &[u8] = b"Second entry open now\n";
+        let cid = |b: &[u8]| format!("sha256:{:x}", Sha256::digest(b));
+        let (bin_cid, priv_cid, open_bin_cid, b_priv_cid, b_open_cid) = (
+            cid(bin_bytes),
+            cid(priv_bytes),
+            cid(open_bin_bytes),
+            cid(b_priv_bytes),
+            cid(b_open_bytes),
+        );
+
+        let server = FilesServer::new(domain);
+        server.set_objects(|_| true);
+        let root = server.create_drive("ana", "notes");
+
+        // Entry A: pure binary rev 1 (`a.bin`, control) -> private text rev 2
+        // (`a.bin`) -> move to `a.md` (rev 3) -> mode change (rev 4) -> move
+        // back to `a.bin` (rev 5) -> open binary rev 6 (`a.bin`).
+        let entry_a = server.create_file("ana", &root, "a.bin", &bin_cid, bin_bytes.len() as u64);
+        server.replace_file("ana", &entry_a, &priv_cid, priv_bytes.len() as u64);
+        server.move_entry("ana", &entry_a, &root, "a.md");
+        let rev_after_move_to_md = server.entry(&entry_a).expect("entry_a").revision;
+        server
+            .apply(
+                &FilesCaller::Person {
+                    actor_id: "ana".to_owned(),
+                    role: Role::Editor,
+                    domain_person: true,
+                },
+                "ana.1",
+                "files.put",
+                json!({
+                    "version": 1,
+                    "request_id": ulid::Ulid::new().to_string(),
+                    "context_id": null,
+                    "payload": {
+                        "operation": {
+                            "op": "replace",
+                            "id": entry_a,
+                            "expected_revision": rev_after_move_to_md,
+                            "content_id": priv_cid,
+                            "size": priv_bytes.len() as u64,
+                            "mode": "executable"
+                        }
+                    }
+                }),
+            )
+            .expect("mode change");
+        server.move_entry("ana", &entry_a, &root, "a.bin");
+        server.replace_file("ana", &entry_a, &open_bin_cid, open_bin_bytes.len() as u64);
+
+        // Entry B: private historical rev 1 (`b.md`) -> open rev 2 (`b.md`).
+        let entry_b =
+            server.create_file("ana", &root, "b.md", &b_priv_cid, b_priv_bytes.len() as u64);
+        server.replace_file("ana", &entry_b, &b_open_cid, b_open_bytes.len() as u64);
+
+        // Collect every revision of entry_a and entry_b in chronological order.
+        let revisions_of = |id: &str| -> Vec<String> {
+            server
+                .events()
+                .into_iter()
+                .flat_map(|(_, ops)| ops)
+                .filter(|op| op.entity_id == id)
+                .filter_map(|op| op.after_revision)
+                .collect()
+        };
+        let a_revs = revisions_of(&entry_a);
+        assert_eq!(
+            a_revs.len(),
+            6,
+            "expected 6 revisions for entry_a: {a_revs:?}"
+        );
+        let (a_bin_rev, a_priv_create, a_md_rev, a_mode_rev, a_back_bin_rev, a_open_rev) = (
+            &a_revs[0], &a_revs[1], &a_revs[2], &a_revs[3], &a_revs[4], &a_revs[5],
+        );
+        let b_revs = revisions_of(&entry_b);
+        assert_eq!(
+            b_revs.len(),
+            2,
+            "expected 2 revisions for entry_b: {b_revs:?}"
+        );
+        let (b_priv_rev, b_open_rev) = (&b_revs[0], &b_revs[1]);
+
+        let replica = FilesReplica::new(Arc::clone(&server), "ana", "ana.1", Role::Editor);
+        for unit in crate::units(domain, "ana", "ana.1") {
+            replica.subscribe(unit).expect("subscribe");
+        }
+        replica.pull();
+
+        let state = tempfile::tempdir().expect("state");
+        let layout = crate::Layout::under(state.path());
+        let source = replica.source(domain);
+        let open_files = {
+            let (source, layout) = (source.clone(), layout.clone());
+            move || Files::new(server_url, source.clone(), None, &layout).map_err(|e| e.to_string())
+        };
+        let files = open_files().expect("files");
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        for bytes in [
+            bin_bytes,
+            priv_bytes,
+            open_bin_bytes,
+            b_priv_bytes,
+            b_open_bytes,
+        ] {
+            files.stage_bytes(bytes).expect("staged");
+        }
+
+        let target_json = json!({"server": server_url, "domain": domain});
+        let wire = Relayed::Wire(WireDoor::Cli);
+
+        // Fresh runtime with an empty judgement cache for every check so no
+        // prior cache hit masks missing historical filename recovery.
+        let build_runtime = |db_name: &str| {
+            let module = FilesModule::new(vec![FilesBinding {
+                server: server_url.to_owned(),
+                domain: domain.to_owned(),
+                open: Arc::new(open_files.clone()),
+            }]);
+            let door = module.door(Some(&state.path().join(db_name)));
+            let module = module.behind(door);
+            let info = AppInfo {
+                version: "test".to_owned(),
+                build: "test".to_owned(),
+                snapshot_digest: String::new(),
+                module_digests: BTreeMap::new(),
+                domains: Vec::new(),
+                reserved_actions: Vec::new(),
+            };
+            Runtime::build(info, vec![Arc::new(module) as Arc<dyn Module>])
+                .expect("runtime")
+                .1
+        };
+
+        // Finding 3: every revision holding `priv_bytes` (before move, after
+        // move to `a.md`, after mode change, and after move back to `a.bin`)
+        // is refused across `files.get`, `files.compare`, and `files.restore`
+        // even with an initially empty `private.db`.
+        for (idx, rev) in [a_back_bin_rev, a_mode_rev, a_md_rev, a_priv_create]
+            .into_iter()
+            .enumerate()
+        {
+            for (op_idx, (op, input)) in [
+                (
+                    "files.get",
+                    json!({"target": target_json, "entry": entry_a, "revision": rev}),
+                ),
+                (
+                    "files.compare",
+                    json!({"target": target_json, "entry": entry_a, "from": rev, "to": a_open_rev}),
+                ),
+                (
+                    "files.restore",
+                    json!({"target": target_json, "entry": entry_a, "revision": rev, "over": a_open_rev}),
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let local = build_runtime(&format!("empty-{idx}-{op_idx}.db"));
+                let err = local.relayed(wire, op, input).await.expect_err(op);
+                assert_eq!(err.code, ErrorCode::Refused, "{op} rev={rev}: {err}");
+                assert_eq!(
+                    err.reason,
+                    keeper_private::CODE,
+                    "{op} rev={rev}: {err}"
+                );
+                assert_eq!(
+                    err.detail,
+                    keeper_private::SENTENCE,
+                    "{op} rev={rev}: {err}"
+                );
+                assert!(!err.detail.contains(rev), "{op} echoed revision id");
+            }
+        }
+        // Restore never mutated entry_a.
+        assert_eq!(
+            server
+                .entry(&entry_a)
+                .expect("entry_a")
+                .content_id
+                .as_deref(),
+            Some(open_bin_cid.as_str())
+        );
+
+        // Control: pure-binary rev 1 never held a taggable filename, so it
+        // stays open even though a later revision of the same entry was `a.md`.
+        let local = build_runtime("control-bin.db");
+        local
+            .relayed(
+                wire,
+                "files.get",
+                json!({"target": target_json, "entry": entry_a, "revision": a_bin_rev}),
+            )
+            .await
+            .expect("unrelated pure-binary revision must stay open");
+
+        // Finding 4: cross-entry `files.compare` admits `to_entry`/`to`
+        // independently and returns uniform `REFUSED` (`private`) without
+        // echoing `to` when `to_entry` names a private historical revision.
+        let local = build_runtime("cross-entry.db");
+        let err = local
+            .relayed(
+                wire,
+                "files.compare",
+                json!({
+                    "target": target_json,
+                    "entry": entry_a,
+                    "to_entry": entry_b,
+                    "from": a_open_rev,
+                    "to": b_priv_rev,
+                }),
+            )
+            .await
+            .expect_err("cross-entry private historical revision");
+        assert_eq!(err.code, ErrorCode::Refused, "{err}");
+        assert_eq!(err.reason, keeper_private::CODE, "{err}");
+        assert_eq!(err.detail, keeper_private::SENTENCE, "{err}");
+        assert!(!err.detail.contains(b_priv_rev), "echoed to revision id");
+
+        // Control: cross-entry compare against entry_b's open revision succeeds.
+        local
+            .relayed(
+                wire,
+                "files.compare",
+                json!({
+                    "target": target_json,
+                    "entry": entry_a,
+                    "to_entry": entry_b,
+                    "from": a_open_rev,
+                    "to": b_open_rev,
+                }),
+            )
+            .await
+            .expect("cross-entry open revision admitted");
     }
 }

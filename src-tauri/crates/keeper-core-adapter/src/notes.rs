@@ -82,6 +82,17 @@ pub trait NotesVaults: Send + Sync {
     fn revision_text(&self, _vault: &str, _path: &str, _rev: &str) -> Option<String> {
         None
     }
+    /// The raw bytes the note at `path` held at revision `rev`, or `None` when
+    /// they cannot be read. Used for strict UTF-8 privacy judgement so invalid
+    /// UTF-8 revisions fail closed rather than passing after lossy decoding.
+    fn revision_bytes(&self, vault: &str, path: &str, rev: &str) -> Option<Vec<u8>> {
+        self.revision_text(vault, path, rev).map(String::into_bytes)
+    }
+    /// The vault's configured subfolder relative to its backing drive root, if
+    /// any (`None` for the drive root or a local-only vault).
+    fn subfolder(&self, _vault: &str) -> Option<String> {
+        None
+    }
     /// The vault's configured default template path, if any, used when
     /// `CreateInput::template` is absent.
     fn default_template(&self, _vault: &str) -> Option<String> {

@@ -559,38 +559,51 @@ impl McpDoor {
         Ok(result)
     }
 
+    /// Refuse any tool without a privacy declaration BEFORE executing it.
+    async fn run_if_declared<F, Fut>(name: &str, run: F) -> CallToolResult
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Value, ToolError>>,
+    {
+        if let Err(detail) = surface::ensure_declared(name) {
+            return failed(&ToolError::new(Code::Refused, detail));
+        }
+        match run().await {
+            Ok(structured) => answer(structured),
+            Err(error) => failed(&error),
+        }
+    }
+
     async fn tool(&self, request: CallToolRequestParams) -> Result<CallToolResult, McpError> {
         let args = request.arguments.unwrap_or_default();
         let name = request.name.as_ref();
-        let outcome = match name {
-            SEARCH => self.search(&args).await,
-            DESCRIBE => self.describe(&args).await,
-            CALL => self.call(&args).await,
-            atlas::SHOW_ATLAS if self.surface.card => atlas::show_atlas(&self.door, &args).await,
-            atlas::OPEN_IN_ATLAS if self.surface.card => {
-                atlas::open_in_atlas(&self.door, &args).await
-            }
+        let pinned = match name {
+            SEARCH | DESCRIBE | CALL => None,
+            atlas::SHOW_ATLAS | atlas::OPEN_IN_ATLAS if self.surface.card => None,
+            // Only an unknown tool is a protocol error.
             name => match self.surface.pinned_operation(name) {
-                Some(entry) => {
-                    if let Err(detail) = surface::ensure_declared(name) {
-                        Err(ToolError::new(Code::Refused, detail))
-                    } else {
-                        self.pinned(entry, args).await
-                    }
-                }
-                // Only an unknown tool is a protocol error.
+                Some(entry) => Some(entry),
                 None => return Err(McpError::invalid_params("unknown tool", None)),
             },
         };
-        if outcome.is_ok() {
-            if let Err(detail) = surface::ensure_declared(name) {
-                return Ok(failed(&ToolError::new(Code::Refused, detail)));
+        Ok(Self::run_if_declared(name, || async move {
+            match name {
+                SEARCH => self.search(&args).await,
+                DESCRIBE => self.describe(&args).await,
+                CALL => self.call(&args).await,
+                atlas::SHOW_ATLAS if self.surface.card => {
+                    atlas::show_atlas(&self.door, &args).await
+                }
+                atlas::OPEN_IN_ATLAS if self.surface.card => {
+                    atlas::open_in_atlas(&self.door, &args).await
+                }
+                _ => match pinned {
+                    Some(entry) => self.pinned(entry, args).await,
+                    None => Err(ToolError::new(Code::Refused, keeper_private::SENTENCE)),
+                },
             }
-        }
-        Ok(match outcome {
-            Ok(structured) => answer(structured),
-            Err(error) => failed(&error),
         })
+        .await)
     }
 }
 
@@ -675,5 +688,27 @@ mod tests {
     #[test]
     fn the_search_note_is_short() {
         assert!(PRESENT_NOTE.len() <= 60, "{}", PRESENT_NOTE.len());
+    }
+
+    #[tokio::test]
+    async fn undeclared_tool_is_refused_before_execution() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let executed = AtomicBool::new(false);
+        let result = super::McpDoor::run_if_declared("undeclared_tool", || async {
+            executed.store(true, Ordering::SeqCst);
+            Ok(serde_json::json!({"ok": true}))
+        })
+        .await;
+        assert!(
+            !executed.load(Ordering::SeqCst),
+            "undeclared tool handler must never execute"
+        );
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_string(&result.content).expect("content json");
+        assert!(
+            text.contains(keeper_private::SENTENCE),
+            "refusal message missing: {text}"
+        );
     }
 }

@@ -857,19 +857,94 @@ fn names_note_checks_dest_and_template_and_without_notes_adjusts_total() {
     world.file("open", "root", OPEN, true);
     world.file("marked", "root", "Secret #private\n", true);
 
-    let names = |input: Value| {
+    let names = |input: Value, changes: bool| {
         world
             .door
-            .names_note(SERVER, &world.source, "notes", &input)
+            .names_note(
+                SERVER,
+                &world.source,
+                crate::NoteVault {
+                    drive: "notes",
+                    subfolder: "",
+                    default_template: None,
+                },
+                &input,
+                changes,
+            )
             .expect("names_note")
     };
-    assert!(names(json!({"dest": "secret"})));
-    assert!(names(json!({"dest": "secret/nested/sub"})));
-    assert!(!names(json!({"dest": "public"})));
-    assert!(names(json!({"template": "priv.md"})));
-    assert!(names(json!({"template": "templates/priv.md"})));
-    assert!(names(json!({"template": "secret/any.md"})));
-    assert!(!names(json!({"template": "open.md"})));
+    assert!(names(json!({"dest": "secret"}), true));
+    assert!(names(json!({"dest": "secret/nested/sub"}), true));
+    assert!(!names(json!({"dest": "public"}), true));
+    assert!(names(json!({"template": "priv.md"}), true));
+    assert!(names(json!({"template": "templates/priv.md"}), true));
+    assert!(names(json!({"template": "secret/any.md"}), true));
+    assert!(!names(json!({"template": "open.md"}), true));
+
+    // A vault rooted in an initially empty private role subfolder refuses
+    // writes even when neither `dest` nor `template` is passed.
+    world.folder("emptypriv", "root", "SecretVault");
+    world.node_of("emptypriv", "Collection");
+    world.tag("emptypriv", "private");
+    assert!(
+        world
+            .door
+            .names_note(
+                SERVER,
+                &world.source,
+                crate::NoteVault {
+                    drive: "notes",
+                    subfolder: "SecretVault",
+                    default_template: None,
+                },
+                &json!({"title": "Hello"}),
+                true,
+            )
+            .expect("names_note"),
+        "write at initially empty private role subfolder must be refused"
+    );
+    assert!(
+        world
+            .door
+            .names_note(
+                SERVER,
+                &world.source,
+                crate::NoteVault {
+                    drive: "notes",
+                    subfolder: "SecretVault/Notes",
+                    default_template: None,
+                },
+                &json!({"title": "Hello"}),
+                true,
+            )
+            .expect("names_note"),
+        "write under private ancestor role subfolder must be refused"
+    );
+    assert!(
+        world
+            .door
+            .names_note(
+                SERVER,
+                &world.source,
+                crate::NoteVault {
+                    drive: "notes",
+                    subfolder: "",
+                    default_template: Some("priv.md"),
+                },
+                &json!({"title": "Hello"}),
+                true,
+            )
+            .expect("names_note"),
+        "write with private default_template must be refused"
+    );
+    assert!(
+        world
+            .door
+            .notes_left_out(SERVER, &world.source, "notes", "SecretVault", &[""])
+            .expect("left_out")
+            .contains(""),
+        "notes_left_out must flag vault root when role subfolder is private"
+    );
 
     let page = json!({
         "vault": "v",
@@ -881,12 +956,136 @@ fn names_note_checks_dest_and_template_and_without_notes_adjusts_total() {
     });
     let filtered = world
         .door
-        .without_notes(SERVER, &world.source, "notes", page)
+        .without_notes(SERVER, &world.source, "notes", "", page)
         .expect("without")
         .expect("page stays");
     assert_eq!(filtered["rows"].as_array().expect("rows").len(), 1);
     assert_eq!(filtered["rows"][0]["note"], "o");
     assert_eq!(filtered["total"], 1);
+}
+
+#[test]
+fn same_panel_shaped_payload_uses_filename_role_across_entries_and_history() {
+    let world = World::new();
+    let payload = r##"{"format":1,"panel_id":"p1","tags":["work"],"meta":{"tags":["private"]},"body":"#private"}"##;
+    let cid = content_id(payload.as_bytes());
+    world.named("p_panel", "x.panel.json", "root", payload, true);
+    world.named("p_md", "note.md", "root", payload, true);
+    world.named("p_htm", "page.htm", "root", payload, true);
+    world.named("p_manifest", "manifest.json", "root", payload, true);
+    world.named("p_rec", "recording.json", "root", payload, true);
+
+    assert!(world.sees("p_panel"), "saved panel stays open");
+    for name in ["p_md", "p_htm", "p_manifest", "p_rec"] {
+        assert!(!world.sees(name), "{name} must stay private");
+    }
+
+    // Historical ops on an open file whose earlier content was the same
+    // panel-shaped payload must respect each filename role too.
+    world.named("hist_md", "hist.md", "root", OPEN, true);
+    world.named(
+        "hist_panel",
+        "hist.panel.json",
+        "root",
+        r#"{"format":1,"panel_id":"p2","tags":["work"]}"#,
+        true,
+    );
+    world.tables.put(
+        "files_event_ops",
+        json!({"id": "op_md", "event_id": "e1", "ordinal": 0, "entity_type": "entry",
+            "entity_id": id("hist_md"), "operation": "replace", "after_content_id": cid}),
+    );
+    world.tables.put(
+        "files_event_ops",
+        json!({"id": "op_panel", "event_id": "e2", "ordinal": 0, "entity_type": "entry",
+            "entity_id": id("hist_panel"), "operation": "replace", "after_content_id": cid}),
+    );
+    assert_eq!(world.ids("files_event_ops"), ["op_panel"]);
+}
+
+#[test]
+fn evidence_snapshot_filtering_removes_private_nodes_and_linked_files_consistently() {
+    let world = World::five();
+    // Mark `nfolder` as model-generated so it enters `hidden.veiled`.
+    world.tables.run(&format!(
+        "UPDATE kg_nodes SET properties = '{{\"okf:generator\":\"model\"}}' WHERE id = '{}'",
+        id("nfolder")
+    ));
+    // Snapshot-only ids not present in local replica, plus locally-private and veiled ids.
+    let snap_open_node = id("snapopennode");
+    let snap_priv_node = id("snapprivnode");
+    let snap_child_node = id("snapchildnode");
+    let snap_open_entry = id("snapopenentry");
+    let snap_priv_entry = id("snappriventry");
+    let local_priv_entry = id("props");
+    let local_priv_node = id("nprops");
+    let veiled_folder = id("nfolder");
+
+    let snapshot = json!({
+        "version": 1,
+        "domain": DOMAIN,
+        "revision": "0".repeat(64),
+        "partition": "default",
+        "profile": "v1",
+        "query_enabled": false,
+        "max_tokens": 512,
+        "graph": {
+            "domain": DOMAIN,
+            "revision": "00000000-0000-4000-8000-000000000001",
+            "nodes": [
+                {"id": snap_open_node, "revision": "1", "kind": "Resource", "title": "Open", "description": "Safe", "tags": ["work"]},
+                {"id": snap_priv_node, "revision": "1", "kind": "Collection", "title": "Snap Secret", "description": "Secret", "tags": ["private"]},
+                {"id": snap_child_node, "revision": "1", "kind": "Resource", "title": "Child", "description": "Inside secret", "tags": []},
+                {"id": veiled_folder, "revision": "1", "kind": "Collection", "title": "Folder", "description": "Derived from private", "tags": []}
+            ],
+            "edges": [
+                {"id": id("e1"), "revision": "1", "from_id": snap_priv_node, "to_id": snap_child_node, "type": "contains"},
+                {"id": id("e2"), "revision": "1", "from_id": veiled_folder, "to_id": snap_open_node, "type": "contains"}
+            ],
+            "vocabulary": []
+        },
+        "files": [
+            {"entry_id": snap_open_entry, "node_id": snap_open_node, "source": {"excerpt": "Open text"}, "manifest": {}},
+            {"entry_id": snap_priv_entry, "node_id": snap_priv_node, "source": {"excerpt": "Unmarked excerpt linked to private node"}, "manifest": {}},
+            {"entry_id": local_priv_entry, "node_id": local_priv_node, "source": {"excerpt": "Open looking"}, "manifest": {}}
+        ],
+        "memories": [
+            {"citation": {"entry_id": snap_priv_entry, "revision": "1", "content_id": "sha256:aaa", "byte_start": 0, "byte_end": 4}}
+        ]
+    });
+
+    *world.tables.remote.lock().expect("remote") =
+        vec![snapshot.as_object().expect("snapshot object").clone()];
+    let rows = world
+        .lesser()
+        .replica
+        .remote_query("context.evidence_snapshot", json!({}))
+        .expect("filtered snapshot");
+    assert_eq!(rows.len(), 1);
+    let filtered = &rows[0];
+    let nodes = filtered["graph"]["nodes"].as_array().expect("nodes");
+    let node_ids: Vec<&str> = nodes
+        .iter()
+        .filter_map(|n| n.get("id").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        node_ids,
+        vec![snap_open_node.as_str(), veiled_folder.as_str()]
+    );
+    assert!(
+        nodes[1]["description"].is_null(),
+        "veiled folder description must be nulled"
+    );
+    let edges = filtered["graph"]["edges"].as_array().expect("edges");
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0]["id"], id("e2"));
+    let files = filtered["files"].as_array().expect("files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["entry_id"], snap_open_entry);
+    assert!(
+        !filtered.contains_key("memories"),
+        "empty memories array must be removed to preserve Snapshot round-trip"
+    );
 }
 
 #[test]

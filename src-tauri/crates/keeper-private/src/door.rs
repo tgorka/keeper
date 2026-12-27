@@ -16,7 +16,7 @@ use crate::hidden::{Hidden, Unread};
 use crate::judged::{Judgements, MOST};
 use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
-use crate::told::{all_ids, Sight};
+use crate::told::{all_ids, filter_evidence_snapshot, Sight};
 use crate::{let_in, Agreement};
 
 /// Reads texts of a domain's files, for judging them alone.
@@ -34,6 +34,14 @@ pub struct At<'a> {
     pub server: &'a str,
     pub domain: &'a str,
     pub entry: &'a str,
+}
+
+/// Where a synced notes vault lives inside a domain's drive.
+#[derive(Clone, Copy, Debug)]
+pub struct NoteVault<'a> {
+    pub drive: &'a str,
+    pub subfolder: &'a str,
+    pub default_template: Option<&'a str>,
 }
 
 /// Of a composition without files: nothing can be read, so whatever can hold a
@@ -243,10 +251,12 @@ impl Door {
         self.inner.judged.open(content) == Some(false)
     }
 
-    /// [`Door::names`] of a note of `drive` that `input` names by its `path`,
-    /// destination folder (`dest`), or `template`. The notes of a vault are told
-    /// by their paths below the vault's own folder, which lies somewhere in the
-    /// drive.
+    /// [`Door::names`] of a note of `vault` that `input` names by its `path`,
+    /// destination folder (`dest`), or effective `template` (explicit or
+    /// `vault.default_template`). When `changes` is true, the vault root
+    /// (`vault.subfolder` and its ancestors) is always checked as well so
+    /// creating a note inside an initially empty private role folder is refused
+    /// even without `dest`.
     ///
     /// # Errors
     /// The rows could not be read: then nobody knows.
@@ -254,11 +264,16 @@ impl Door {
         &self,
         server: &str,
         source: &Source,
-        drive: &str,
+        vault: NoteVault<'_>,
         input: &Value,
+        changes: bool,
     ) -> Result<bool, ReplicaError> {
         self.look(server, source, |sight| {
-            let matches = |path: &str| sight.hidden.ends_at_or_below(drive, path);
+            let matches =
+                |rel: &str| note_is_private(sight.hidden, vault.drive, vault.subfolder, rel);
+            if changes && matches("") {
+                return true;
+            }
             if input
                 .get("path")
                 .and_then(Value::as_str)
@@ -274,11 +289,18 @@ impl Door {
             {
                 return true;
             }
-            if let Some(tpl) = input
+            let template = input
                 .get("template")
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|tpl| !tpl.is_empty())
-            {
+                .or_else(|| {
+                    vault
+                        .default_template
+                        .map(str::trim)
+                        .filter(|tpl| !tpl.is_empty())
+                });
+            if let Some(tpl) = template {
                 if matches(tpl) {
                     return true;
                 }
@@ -290,7 +312,8 @@ impl Door {
         })
     }
 
-    /// [`Door::without`] of an answer about the notes of a vault in `drive`.
+    /// [`Door::without`] of an answer about the notes of a vault in `drive`
+    /// rooted at `subfolder` (`""` for the drive root).
     ///
     /// # Errors
     /// The rows could not be read: then nobody knows.
@@ -299,14 +322,18 @@ impl Door {
         server: &str,
         source: &Source,
         drive: &str,
+        subfolder: &str,
         answer: Value,
     ) -> Result<Option<Value>, ReplicaError> {
         self.look(server, source, |sight| {
-            without_notes(&answer, &|path| sight.hidden.ends_at_or_below(drive, path))
+            without_notes(&answer, &|path| {
+                note_is_private(sight.hidden, drive, subfolder, path)
+            })
         })
     }
 
-    /// Which of `notes`, paths below a folder of `drive`, are left out.
+    /// Which of `notes`, vault-relative paths under `subfolder` of `drive`, are
+    /// left out.
     ///
     /// # Errors
     /// The rows could not be read: then nobody knows.
@@ -315,12 +342,13 @@ impl Door {
         server: &str,
         source: &Source,
         drive: &str,
+        subfolder: &str,
         notes: &[&str],
     ) -> Result<HashSet<String>, ReplicaError> {
         self.look(server, source, |sight| {
             let left = notes
                 .iter()
-                .filter(|path| sight.hidden.ends_at_or_below(drive, path));
+                .filter(|path| note_is_private(sight.hidden, drive, subfolder, path));
             left.map(|path| (*path).to_owned()).collect()
         })
     }
@@ -716,6 +744,26 @@ fn marks(value: &Value) -> bool {
     }
 }
 
+/// Whether vault-relative `rel` inside `drive`'s `subfolder` is left out.
+///
+/// When `subfolder` is known (non-empty), resolves the exact drive path
+/// (`subfolder` for `rel == ""`, `subfolder/rel` otherwise) and checks every
+/// ancestor up to the drive root via [`Hidden::at_path`]. When `subfolder` is
+/// empty, falls back to [`Hidden::ends_at_or_below`].
+fn note_is_private(hidden: &Hidden, drive: &str, subfolder: &str, rel: &str) -> bool {
+    let sub = subfolder.trim().trim_matches('/');
+    let rel = rel.trim().trim_matches('/');
+    if sub.is_empty() {
+        return hidden.ends_at_or_below(drive, rel);
+    }
+    let full = if rel.is_empty() {
+        sub.to_owned()
+    } else {
+        format!("{sub}/{rel}")
+    };
+    hidden.at_path(Some(drive), &full).is_some()
+}
+
 /// `answer` without the members of its lists whose `path` is `left` out; `None`
 /// when it is about such a one itself.
 fn without_notes(answer: &Value, left: &impl Fn(&str) -> bool) -> Option<Value> {
@@ -859,8 +907,16 @@ struct Asked<'a> {
 }
 
 impl Told for Asked<'_> {
-    fn open_contents(&self) -> Vec<String> {
-        self.judged.all_open()
+    fn open_text_contents(&self) -> Vec<String> {
+        self.judged.all_open_text()
+    }
+
+    fn open_recording_contents(&self) -> Vec<String> {
+        self.judged.all_open_recording()
+    }
+
+    fn open_panel_contents(&self) -> Vec<String> {
+        self.judged.all_open_panel()
     }
 
     fn telling_nothing(&self, table: &str) -> Vec<String> {
@@ -1084,15 +1140,18 @@ impl Replica for Lesser {
         for value in rows.iter().flat_map(Map::values) {
             all_ids(value, &mut ids);
         }
+        let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
+        if operation_id == "context.evidence_snapshot" {
+            return Ok(rows
+                .into_iter()
+                .filter_map(|row| filter_evidence_snapshot(row, &hidden, &self.door.judged, &also))
+                .collect());
+        }
         let sight = Sight {
             hidden: &hidden,
             judged: &self.door.judged,
-            also: hidden_among(self.inner.as_ref(), &hidden, &ids)?,
-            // `context.evidence_snapshot` carries full inline excerpts and node
-            // tags judged directly by `keeper_notes::evidence::assemble`, so
-            // snapshot-only ids not in this device's replica are not dropped as
-            // unheard; anything locally known private is still filtered out.
-            from_elsewhere: operation_id != "context.evidence_snapshot",
+            also,
+            from_elsewhere: true,
         };
         Ok(rows
             .into_iter()

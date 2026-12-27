@@ -103,9 +103,21 @@ impl NotesVaults for ShellVaults {
     }
 
     fn revision_text(&self, vault: &str, path: &str, rev: &str) -> Option<String> {
-        let app = APP.get()?;
+        let bytes = self.revision_bytes(vault, path, rev)?;
+        String::from_utf8(bytes).ok()
+    }
+
+    fn revision_bytes(&self, vault: &str, path: &str, rev: &str) -> Option<Vec<u8>> {
         let held = notes_vault::vault(vault)?;
-        notes_vault::revision_text(app, &held, path, rev)
+        crate::notes_files::is_files_vault(&held)
+            .then(|| crate::notes_files::revision_bytes(&held, path, rev))
+            .flatten()
+    }
+
+    fn subfolder(&self, vault: &str) -> Option<String> {
+        notes_vault::vault(vault)
+            .map(|held| held.config.subfolder)
+            .filter(|sub| !sub.is_empty())
     }
 
     fn default_template(&self, vault: &str) -> Option<String> {

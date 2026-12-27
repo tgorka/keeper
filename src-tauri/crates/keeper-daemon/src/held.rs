@@ -71,12 +71,18 @@ pub(crate) fn drive_of_vault<'a>(
     })
 }
 
+/// Optional lookup for a drive's configured `notes` role subfolder.
+pub(crate) type RoleSubfolder = Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
 /// Tells the notes module which notes are marked private: each text by itself, and
 /// the rest by the rows of the drive whose folder the vault is.
 pub(crate) struct NotesDoor {
     pub(crate) door: Door,
     pub(crate) server: String,
     pub(crate) sources: Vec<Source>,
+    /// Optional lookup for a drive's configured `notes` role subfolder when the
+    /// vault port does not supply one.
+    pub(crate) role_subfolder: Option<RoleSubfolder>,
 }
 
 impl keeper_core_adapter::notes::Shut for NotesDoor {
@@ -84,7 +90,12 @@ impl keeper_core_adapter::notes::Shut for NotesDoor {
         self.door.open_text(text)
     }
 
-    fn left_out(&self, vault: &str, notes: &[&str]) -> Result<HashSet<String>, String> {
+    fn left_out(
+        &self,
+        vault: &str,
+        subfolder: Option<&str>,
+        notes: &[&str],
+    ) -> Result<HashSet<String>, String> {
         // The window `keeperd` serves holds no domain. Every caller comes through
         // `keeperd` then, whose host looks the answer through by these rows.
         if self.sources.is_empty() || !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
@@ -92,8 +103,15 @@ impl keeper_core_adapter::notes::Shut for NotesDoor {
         }
         let (source, drive) = drive_of_vault(&self.server, &self.sources, vault)
             .ok_or("no drive of this device is this vault")?;
+        let resolved = match subfolder.filter(|s| !s.is_empty()) {
+            Some(sub) => sub.to_owned(),
+            None => match &self.role_subfolder {
+                Some(lookup) => lookup(&source.database, &drive)?,
+                None => String::new(),
+            },
+        };
         self.door
-            .notes_left_out(&self.server, source, &drive, notes)
+            .notes_left_out(&self.server, source, &drive, &resolved, notes)
             .map_err(|error| error.to_string())
     }
 }

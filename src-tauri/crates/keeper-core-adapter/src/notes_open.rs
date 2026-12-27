@@ -25,12 +25,18 @@ pub fn open_text(text: &str) -> bool {
 pub trait Shut: Send + Sync {
     /// Whether a note whose file holds `text` has no mark, and that can be told.
     fn open_text(&self, text: &str) -> bool;
-    /// Which of `notes`, paths in `vault`, are private by the folder they lie in or
-    /// by what the map says of them.
+    /// Which of `notes`, paths in `vault` (rooted under `subfolder` inside the
+    /// backing drive when `Some`), are private by the folder they lie in or by
+    /// what the map says of them.
     ///
     /// # Errors
     /// Why that is not known: then none of them is given out.
-    fn left_out(&self, vault: &str, notes: &[&str]) -> Result<HashSet<String>, String>;
+    fn left_out(
+        &self,
+        vault: &str,
+        subfolder: Option<&str>,
+        notes: &[&str],
+    ) -> Result<HashSet<String>, String>;
 }
 
 /// Of a composition that says nothing: no note is given out.
@@ -40,7 +46,7 @@ impl Shut for AllShut {
     fn open_text(&self, _: &str) -> bool {
         false
     }
-    fn left_out(&self, _: &str, _: &[&str]) -> Result<HashSet<String>, String> {
+    fn left_out(&self, _: &str, _: Option<&str>, _: &[&str]) -> Result<HashSet<String>, String> {
         Err("this keeper cannot tell".to_owned())
     }
 }
@@ -96,10 +102,11 @@ impl OpenVaults {
     /// The notes of `vault` that are given out.
     fn open(&self, vault: &str) -> Result<Vec<IndexEntry>, VaultError> {
         let index = self.inner.index(vault)?;
+        let subfolder = self.inner.subfolder(vault);
         let all: Vec<&str> = index.entries().iter().map(|e| e.path.as_str()).collect();
         let left = self
             .shut
-            .left_out(vault, &all)
+            .left_out(vault, subfolder.as_deref(), &all)
             .map_err(VaultError::Unavailable)?;
         let open = index
             .entries()
@@ -119,11 +126,12 @@ impl OpenVaults {
         Ok(())
     }
 
-    /// Refuse `notes.create` when `dest` lies in a private folder or when the
-    /// requested (or vault default) `template` is private by folder, node,
-    /// index tags, or content.
+    /// Refuse `notes.create` when the vault root (including its configured
+    /// subfolder), `dest`, or the requested (or vault default) `template` is
+    /// private by folder, node, index tags, or content.
     pub(crate) fn admit_create(&self, input: &CreateInput) -> Result<(), OpError> {
         let vault = &input.vault;
+        let subfolder = self.inner.subfolder(vault);
         let mut check_dest = vec![String::new()];
         if let Some(dest) = input
             .dest
@@ -136,7 +144,7 @@ impl OpenVaults {
         let dest_refs: Vec<&str> = check_dest.iter().map(String::as_str).collect();
         let left = self
             .shut
-            .left_out(vault, &dest_refs)
+            .left_out(vault, subfolder.as_deref(), &dest_refs)
             .map_err(|_| private())?;
         if !left.is_empty() {
             return Err(private());
@@ -165,7 +173,10 @@ impl OpenVaults {
             }
             let refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
             if !refs.is_empty() {
-                let left = self.shut.left_out(vault, &refs).map_err(|_| private())?;
+                let left = self
+                    .shut
+                    .left_out(vault, subfolder.as_deref(), &refs)
+                    .map_err(|_| private())?;
                 if !left.is_empty() {
                     return Err(private());
                 }
@@ -269,7 +280,8 @@ impl NotesVaults for OpenVaults {
             .into_iter()
             .filter(|rev| {
                 self.inner
-                    .revision_text(vault, path, &rev.rev)
+                    .revision_bytes(vault, path, &rev.rev)
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
                     .is_some_and(|text| self.shut.open_text(&text))
             })
             .collect();
@@ -277,8 +289,17 @@ impl NotesVaults for OpenVaults {
     }
 
     fn revision_text(&self, vault: &str, path: &str, rev: &str) -> Option<String> {
-        let text = self.inner.revision_text(vault, path, rev)?;
+        let bytes = self.inner.revision_bytes(vault, path, rev)?;
+        let text = String::from_utf8(bytes).ok()?;
         self.shut.open_text(&text).then_some(text)
+    }
+
+    fn revision_bytes(&self, vault: &str, path: &str, rev: &str) -> Option<Vec<u8>> {
+        self.revision_text(vault, path, rev).map(String::into_bytes)
+    }
+
+    fn subfolder(&self, vault: &str) -> Option<String> {
+        self.inner.subfolder(vault)
     }
 
     fn default_template(&self, vault: &str) -> Option<String> {

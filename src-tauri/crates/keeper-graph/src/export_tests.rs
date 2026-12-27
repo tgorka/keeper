@@ -1549,6 +1549,54 @@ async fn taggable_assets_and_oversized_panels_are_judged_before_export() {
     }
 }
 
+/// The same panel-shaped JSON payload with `#private` and nested private tags
+/// is judged strictly by each file's filename role during export: only the
+/// saved panel (`*.panel.json`) is exported, while `.md`, `.htm`,
+/// `manifest.json`, and `recording.json` stay omitted.
+#[tokio::test(flavor = "current_thread")]
+async fn export_judges_panel_shaped_json_by_filename_role() {
+    const P_MD: u32 = 8_201;
+    const P_HTM: u32 = 8_202;
+    const P_MANIFEST: u32 = 8_203;
+    const P_RECORDING: u32 = 8_204;
+    const P_PANEL: u32 = 8_205;
+    let payload = br##"{"format":1,"panel_id":"p1","tags":["work"],"meta":{"tags":["private"]},"body":"#private"}"##;
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let ops = vec![
+            entry(E + P_MD, E + CHARTS, "panel_note.md", false, true),
+            entry(E + P_HTM, E + CHARTS, "panel_page.htm", false, true),
+            entry(E + P_MANIFEST, E + CHARTS, "manifest.json", false, true),
+            entry(E + P_RECORDING, E + CHARTS, "recording.json", false, true),
+            entry(E + P_PANEL, E + CHARTS, "board.panel.json", false, true),
+        ];
+        replica.mutate(ops).expect("role entries");
+    });
+    for n in [P_MD, P_HTM, P_MANIFEST, P_RECORDING, P_PANEL] {
+        w.shelf.put(E + n, payload);
+    }
+
+    let (answer, bundle) = w.export_without(HARBOUR).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(
+        bundle.holds("charts/board.panel.json"),
+        "saved panel should be exported: {:?}",
+        bundle.names()
+    );
+    for omitted in [
+        "charts/panel_note.md",
+        "charts/panel_page.htm",
+        "charts/manifest.json",
+        "charts/recording.json",
+    ] {
+        assert!(
+            !bundle.holds(omitted),
+            "{omitted} must be omitted: {:?}",
+            bundle.names()
+        );
+    }
+}
+
 /// A topic brings what carries its tag; each page stands once, and every listing
 /// that has it leads there.
 #[tokio::test(flavor = "current_thread")]

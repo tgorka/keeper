@@ -12,7 +12,7 @@ use keeper_core_adapter::notes::{NoteBody, NotesModule, NotesVaults, VaultError}
 use keeper_files::module::{FilesBinding, FilesModule, TextAccess};
 use keeper_files::{Files, Layout};
 use keeper_graph::module::{DomainBinding, GraphConfig, GraphModule};
-use keeper_graph::wire_host::{GraphWireHost, HeldDomain};
+use keeper_graph::wire_host::{GraphWireHost, HeldDomain, VaultPlace};
 use keeper_graph_api::{SearchIndex, SearchQuestion, SearchRanked, SearchRanking};
 use keeper_jobs::module::{JobsBinding, JobsModule};
 use keeper_notes::index::{IndexBuilder, IndexEntry, IndexSnapshot};
@@ -376,6 +376,7 @@ impl World {
             door: door.clone(),
             server: URL.to_owned(),
             sources: vec![source.clone()],
+            role_subfolder: None,
         });
         let notes = NotesModule::new(Arc::new(Vault), reach).behind(shut);
         let modules: Vec<Arc<dyn Module>> = vec![
@@ -402,7 +403,14 @@ impl World {
             Arc::new(keeper_runtime::system_now_ms),
         )
         .with_vaults(|| vec![vault()])
-        .with_drives(move |_| Some((domain.clone(), "notes".to_owned())))
+        .with_drives(move |_| {
+            Some(VaultPlace {
+                domain: domain.clone(),
+                drive: "notes".to_owned(),
+                subfolder: String::new(),
+                default_template: None,
+            })
+        })
         .behind(door);
         let info = AppInfo {
             version: "test".to_owned(),
@@ -1041,4 +1049,335 @@ fn the_state_of_the_judgements_holds_no_text_and_no_name() {
     bytes.extend(kept(&world._dir.path().join("private.db-wal")));
     assert!(!bytes.is_empty());
     quiet("private.db", &String::from_utf8_lossy(&bytes));
+}
+
+/// Daemon hosting mode: the window holds no domain replicas (`NotesDoor` has
+/// empty `sources`), while `keeperd`'s `GraphWireHost` holds the replica and
+/// resolves the synced vault's `notes` role subfolder. Creating a note in an
+/// initially empty private role folder (with or without explicit `dest` or
+/// `template`) or with a private `default_template` is refused before reaching
+/// the vault.
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_create_in_initially_empty_private_role_folder_is_refused() {
+    struct RecordingVault(Arc<AtomicUsize>);
+    impl NotesVaults for RecordingVault {
+        fn vaults(&self) -> Vec<String> {
+            vec![vault()]
+        }
+        fn search(&self, _: &str, _: &str, _: usize) -> Result<Vec<NoteHit>, VaultError> {
+            Ok(Vec::new())
+        }
+        fn read(&self, _: &str, _: &str) -> Result<NoteBody, VaultError> {
+            Err(VaultError::NotFound)
+        }
+        fn name(&self, _: &str) -> Option<String> {
+            Some("Notes".to_owned())
+        }
+        fn index(&self, _: &str) -> Result<Arc<IndexSnapshot>, VaultError> {
+            Ok(IndexBuilder::from_entries(Vec::new()).snapshot())
+        }
+        fn source(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn history(&self, _: &str, _: &str, _: u32) -> Result<Vec<Revision>, VaultError> {
+            Ok(Vec::new())
+        }
+        fn siblings(&self, _: &str, _: &str) -> Result<Vec<String>, VaultError> {
+            Ok(Vec::new())
+        }
+        fn today(&self) -> String {
+            "2026-12-26".to_owned()
+        }
+        fn now_ms(&self) -> i64 {
+            1
+        }
+        fn create(&self, _: &str, _: &CreateInput) -> Result<CreateAnswer, VaultError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(VaultError::Refused("must not reach vault".to_owned()))
+        }
+        fn trash(&self, _: &str, _: &str) -> Result<(), VaultError> {
+            Err(VaultError::NotFound)
+        }
+        fn rename(&self, _: &str, _: &str, _: &str) -> Result<(), VaultError> {
+            Err(VaultError::NotFound)
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("dir");
+    let tables = Arc::new(five());
+    // An initially empty folder under drive `notes` marked private on its node.
+    tables.put(
+        "files_entries",
+        json!({"id": id("emptyrole"), "parent_id": id("root"), "name": "SecretRole",
+            "name_fold": "secretrole", "domain": DOMAIN, "drive_key": "mine/notes",
+            "lifecycle": "live", "revision": "1", "updated_seq": "1", "mode": "normal",
+            "mtime_ms": 1, "kind": "dir"}),
+    );
+    tables.put(
+        "kg_nodes",
+        json!({"id": node("emptyrole"), "graph": DOMAIN, "kind": "Collection",
+            "title": "SecretRole", "description": "",
+            "properties": {"okf:directory": format!("files:{DOMAIN}/{}", id("emptyrole"))},
+            "lifecycle": "active", "revision": "1", "lifecycle_revision": "1"}),
+    );
+    tables.put(
+        "kg_file_refs",
+        json!({"entry_id": id("emptyrole"), "graph": DOMAIN, "node_id": node("emptyrole"),
+            "node_kind": "Collection"}),
+    );
+    tables.put(
+        "kg_node_tags",
+        json!({"id": "emptyrole/private", "graph": DOMAIN, "node_id": node("emptyrole"),
+            "tag_id": id("tprivate")}),
+    );
+
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: Arc::clone(&tables) as _,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let layout = Layout::under(&dir.path().join("files"));
+    let open = {
+        let (source, layout) = (source.clone(), layout.clone());
+        move || Files::new(URL, source.clone(), None, &layout).map_err(|e| e.to_string())
+    };
+    let files = FilesModule::new(vec![FilesBinding {
+        server: URL.to_owned(),
+        domain: DOMAIN.to_owned(),
+        open: Arc::new(open),
+    }]);
+    let door = files.door(Some(&dir.path().join("private.db")));
+
+    let creates = Arc::new(AtomicUsize::new(0));
+    // Replica-less window: `NotesDoor` has empty `sources`, matching daemon mode.
+    let window_shut = Arc::new(NotesDoor {
+        door: door.clone(),
+        server: URL.to_owned(),
+        sources: Vec::new(),
+        role_subfolder: None,
+    });
+    let notes = NotesModule::new(
+        Arc::new(RecordingVault(Arc::clone(&creates))),
+        Arc::new(|| vec![vault()]),
+    )
+    .behind(window_shut);
+
+    let domain = DomainRef::new(URL, DOMAIN);
+    let policy = WirePolicy {
+        domains: vec![domain.clone()],
+        writes: WriteMode::Apply,
+        ..WirePolicy::closed(Listener::App)
+    };
+    let host = GraphWireHost::new(
+        move || policy.clone(),
+        vec![HeldDomain {
+            domain: domain.clone(),
+            source,
+        }],
+        |_| Ok(()),
+        dir.path().to_path_buf(),
+        Arc::new(keeper_runtime::system_now_ms),
+    )
+    .with_vaults(|| vec![vault()])
+    .with_drives(move |_| {
+        Some(VaultPlace {
+            domain: domain.clone(),
+            drive: "notes".to_owned(),
+            subfolder: "SecretRole".to_owned(),
+            default_template: None,
+        })
+    })
+    .behind(door);
+    let info = AppInfo {
+        version: "test".to_owned(),
+        build: "test".to_owned(),
+        snapshot_digest: String::new(),
+        module_digests: BTreeMap::new(),
+        domains: Vec::new(),
+        reserved_actions: Vec::new(),
+    };
+    let (runtime, _) =
+        Runtime::build(info, vec![Arc::new(notes) as Arc<dyn Module>]).expect("runtime");
+    let wire = runtime.wire_dispatcher(Arc::new(host));
+
+    for (i, (label, input)) in [
+        (
+            "no dest or template",
+            json!({"vault": vault(), "title": "New Note"}),
+        ),
+        (
+            "explicit dest",
+            json!({"vault": vault(), "title": "New Note", "dest": "sub/nested"}),
+        ),
+        (
+            "explicit template",
+            json!({"vault": vault(), "title": "New Note", "template": "open.md"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err = wire
+            .call(Door::Cli, &format!("c{i}"), "notes.create", input)
+            .await
+            .expect_err(label);
+        assert_eq!(err.code, ErrorCode::Refused, "{label}: {err}");
+        assert_eq!(err.reason, "private", "{label}: {err}");
+    }
+    assert_eq!(
+        creates.load(Ordering::SeqCst),
+        0,
+        "notes.create must be refused by daemon host before reaching window vault"
+    );
+}
+
+/// Mixed open + private `context.evidence_snapshot` through `Lesser` and
+/// `keeper_notes::evidence::assemble`: removing a snapshot-only private node
+/// also removes its linked file, edges, and citing memories so the snapshot
+/// remains valid and returns all open evidence intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_evidence_snapshot_assembles_open_items_without_private_references() {
+    let world = World::new();
+    let open_node = id("evopennode");
+    let snap_priv_node = id("evprivnode");
+    let open_entry = id("evopenentry");
+    let snap_priv_entry = id("evpriventry");
+    let open_body = "Harbour timetable opens at dawn";
+    let open_cid = format!("sha256:{:x}", Sha256::digest(open_body));
+    let open_chunk = &keeper_notes::chunk::chunk_body(open_body)[0];
+    let open_input = keeper_notes::chunk::embedding_text("Harbour", open_chunk);
+    let priv_body = "Harbour internal draft without inline hash";
+    let priv_cid = format!("sha256:{:x}", Sha256::digest(priv_body));
+    let priv_chunk = &keeper_notes::chunk::chunk_body(priv_body)[0];
+    let priv_input = keeper_notes::chunk::embedding_text("Secret", priv_chunk);
+
+    let profile = keeper_notes::derivation::V1;
+    let budget = keeper_files_api::evidence::MAX_BUDGET;
+    let snapshot = json!({
+        "version": 1,
+        "domain": DOMAIN,
+        "revision": "1".repeat(64),
+        "partition": "default",
+        "profile": profile,
+        "query_enabled": false,
+        "max_tokens": budget,
+        "graph": {
+            "domain": DOMAIN,
+            "revision": "00000000-0000-4000-8000-000000000001",
+            "nodes": [
+                {"id": open_node, "revision": "1", "kind": "Concept", "title": "Harbour", "description": "Open schedule", "tags": ["work"]},
+                {"id": snap_priv_node, "revision": "1", "kind": "Concept", "title": "Secret", "description": "Confidential", "tags": ["private"]},
+                {"id": node("folder"), "revision": "1", "kind": "Collection", "title": "Folder", "description": "words-folder", "tags": []}
+            ],
+            "edges": [
+                {"id": id("evepriv"), "revision": "1", "from_id": node("folder"), "to_id": snap_priv_node, "type": "contains"},
+                {"id": id("eveopen"), "revision": "1", "from_id": node("folder"), "to_id": open_node, "type": "contains"}
+            ],
+            "vocabulary": []
+        },
+        "files": [
+            {
+                "entry_id": open_entry,
+                "node_id": open_node,
+                "source": {
+                    "partition": "default", "profile": profile, "excerpt": open_body,
+                    "citation": {"domain": DOMAIN, "entry_id": open_entry, "revision": "1", "content_id": open_cid, "byte_start": 0, "byte_end": open_body.len()}
+                },
+                "manifest": {
+                    "version": 1, "domain": DOMAIN, "partition": "default", "entry_id": open_entry,
+                    "revision": "1", "content_id": open_cid, "title": "Harbour", "profile": profile,
+                    "can_publish": false,
+                    "bindings": [{"ordinal": 1, "byte_start": 0, "byte_end": open_body.len(),
+                        "input_digest": format!("{:x}", Sha256::digest(open_input)),
+                        "status": "missing", "vector_digest": null, "vector": null}]
+                }
+            },
+            {
+                "entry_id": snap_priv_entry,
+                "node_id": snap_priv_node,
+                "source": {
+                    "partition": "default", "profile": profile, "excerpt": priv_body,
+                    "citation": {"domain": DOMAIN, "entry_id": snap_priv_entry, "revision": "1", "content_id": priv_cid, "byte_start": 0, "byte_end": priv_body.len()}
+                },
+                "manifest": {
+                    "version": 1, "domain": DOMAIN, "partition": "default", "entry_id": snap_priv_entry,
+                    "revision": "1", "content_id": priv_cid, "title": "Secret", "profile": profile,
+                    "can_publish": false,
+                    "bindings": [{"ordinal": 1, "byte_start": 0, "byte_end": priv_body.len(),
+                        "input_digest": format!("{:x}", Sha256::digest(priv_input)),
+                        "status": "missing", "vector_digest": null, "vector": null}]
+                }
+            }
+        ],
+        "memories": [
+            {
+                "id": "00000000-0000-4000-8000-000000000010",
+                "kind": "preference",
+                "topic": "harbour",
+                "statement": "Open harbour note.",
+                "citation": {"entry_id": open_entry, "revision": "1", "content_id": open_cid, "byte_start": 0, "byte_end": 7}
+            },
+            {
+                "id": "00000000-0000-4000-8000-000000000011",
+                "kind": "preference",
+                "topic": "harbour",
+                "statement": "Private harbour memory.",
+                "citation": {"entry_id": snap_priv_entry, "revision": "1", "content_id": priv_cid, "byte_start": 0, "byte_end": 7}
+            }
+        ]
+    });
+    *world
+        .tables
+        .remote
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) =
+        vec![snapshot.as_object().expect("snapshot object").clone()];
+
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: Arc::clone(&world.tables) as _,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let door = keeper_private::Door::unread();
+    let lesser = door.source(URL, &source);
+    let rows = lesser
+        .replica
+        .remote_query("context.evidence_snapshot", json!({}))
+        .expect("lesser remote_query");
+    assert_eq!(rows.len(), 1, "one filtered snapshot row");
+    let filtered_row = Value::Object(rows.into_iter().next().expect("row"));
+    let filtered_str = filtered_row.to_string();
+    assert!(
+        !filtered_str.contains("words-folder"),
+        "veiled folder description must be stripped before assembly: {filtered_str}"
+    );
+
+    let request = keeper_files_api::evidence::Request::Assemble {
+        query: "harbour".to_owned(),
+        limit: 5,
+        budget,
+    };
+    let packet = keeper_notes::evidence::assemble(DOMAIN, EXECUTION, &request, filtered_row)
+        .expect("mixed snapshot must assemble cleanly for open items");
+    let said = json!(packet).to_string();
+    assert!(
+        said.contains(&open_entry) && said.contains("Harbour timetable"),
+        "open evidence item missing: {said}"
+    );
+    assert!(
+        said.contains("Open harbour note."),
+        "open memory missing: {said}"
+    );
+    for forbidden in [
+        snap_priv_node.as_str(),
+        snap_priv_entry.as_str(),
+        "Confidential",
+        "Private harbour memory.",
+        "Harbour internal draft",
+        "words-folder",
+    ] {
+        assert!(!said.contains(forbidden), "forbidden {forbidden}: {said}");
+    }
 }

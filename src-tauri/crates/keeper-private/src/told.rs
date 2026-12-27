@@ -87,7 +87,7 @@ impl Sight<'_> {
 
     /// Whether the fields of one object say something of what is left out,
     /// without its own lists and objects.
-    fn object(&self, fields: &Map<String, Value>) -> bool {
+    fn object(&self, fields: &Map<String, Value>, inherited_holds_none: bool) -> bool {
         let of = |key: &str| fields.get(key).and_then(Value::as_str);
         for (key, value) in fields {
             match value {
@@ -115,40 +115,134 @@ impl Sight<'_> {
             if unheard("node_id") || unheard("entry_id") || operation || (image && unheard("id")) {
                 return true;
             }
-            return self.unread_version(fields);
+            return self.unread_version(fields, inherited_holds_none);
         }
         false
     }
 
-    /// Whether the object is of a version nobody has judged, of a file that can
-    /// hold a tag.
-    fn unread_version(&self, fields: &Map<String, Value>) -> bool {
+    /// Whether `fields` names a known non-taggable entry on this device.
+    fn entry_holds_none(&self, fields: &Map<String, Value>) -> bool {
         let of = |key: &str| fields.get(key).and_then(Value::as_str);
         let entry = of("entry_id")
             .or_else(|| of("entity_id"))
             .or_else(|| of("id"));
-        let holds_none = entry.is_some_and(|entry| {
+        entry.is_some_and(|entry| {
             self.hidden.known.contains(entry) && !self.hidden.readable.contains(entry)
-        });
-        if holds_none {
-            return false;
+        })
+    }
+
+    /// Whether `content` is blocked given an optional filename, size, and
+    /// whether the owning entry cannot hold a tag.
+    fn content_blocked(
+        &self,
+        content: &str,
+        name: Option<&str>,
+        size: Option<u64>,
+        holds_none: bool,
+    ) -> bool {
+        if self.hidden.contents.contains(content) {
+            return true;
         }
+        match name {
+            Some(name) if crate::hidden::can_hold_a_tag(name) => {
+                self.judged.open_for(name, content, size) != Some(true)
+            }
+            Some(_) => self.judged.open(content) == Some(false),
+            None if holds_none => self.judged.open(content) == Some(false),
+            None => self.judged.open(content) != Some(true),
+        }
+    }
+
+    /// Whether the object is of a version nobody has judged, of a file that can
+    /// hold a tag.
+    fn unread_version(&self, fields: &Map<String, Value>, inherited_holds_none: bool) -> bool {
+        let of = |key: &str| fields.get(key).and_then(Value::as_str);
+        let name = of("name");
+        let size = fields.get("size").and_then(Value::as_u64);
+        let holds_none = inherited_holds_none || self.entry_holds_none(fields);
         ["content_id", "before_content_id", "after_content_id"]
             .into_iter()
             .filter_map(of)
-            .any(|content| self.judged.open(content) != Some(true))
+            .any(|content| self.content_blocked(content, name, size, holds_none))
+    }
+
+    /// On a `replace` file-history op whose new `after_content_id` is open,
+    /// scrub `before_revision`, `before_content_id`, and `before_value` when
+    /// the overwritten prior version was private or unread, so an open file's
+    /// current revision stays usable without exposing its private predecessor.
+    fn scrub_replaced_before(&self, fields: &mut Map<String, Value>, holds_none: bool) {
+        if !self.from_elsewhere {
+            return;
+        }
+        let is_replace = fields.get("operation").and_then(Value::as_str) == Some("replace");
+        let Some(after_cid) = fields
+            .get("after_content_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        if !is_replace {
+            return;
+        }
+        let after_name = fields
+            .get("after_value")
+            .and_then(|v| v.get("name"))
+            .and_then(Value::as_str);
+        let after_size = fields
+            .get("after_value")
+            .and_then(|v| v.get("size"))
+            .and_then(Value::as_u64);
+        if self.content_blocked(&after_cid, after_name, after_size, holds_none) {
+            return;
+        }
+        let before_name = fields
+            .get("before_value")
+            .and_then(|v| v.get("name"))
+            .and_then(Value::as_str);
+        let before_size = fields
+            .get("before_value")
+            .and_then(|v| v.get("size"))
+            .and_then(Value::as_u64);
+        let before_cid_blocked = fields
+            .get("before_content_id")
+            .and_then(Value::as_str)
+            .is_some_and(|cid| self.content_blocked(cid, before_name, before_size, holds_none));
+        let before_val_blocked = fields
+            .get("before_value")
+            .is_some_and(|val| !val.is_null() && self.tells_in(val, holds_none));
+        if before_cid_blocked || before_val_blocked {
+            if fields.contains_key("before_revision") {
+                fields.insert("before_revision".to_owned(), Value::Null);
+            }
+            if fields.contains_key("before_content_id") {
+                fields.insert("before_content_id".to_owned(), Value::Null);
+            }
+            if fields.contains_key("before_value") {
+                fields.insert("before_value".to_owned(), Value::Null);
+            }
+        }
     }
 
     /// Whether anything in `value` says something of what is left out.
     pub(crate) fn tells(&self, value: &Value) -> bool {
+        self.tells_in(value, false)
+    }
+
+    fn tells_in(&self, value: &Value, inherited_holds_none: bool) -> bool {
         match value {
             Value::String(text) => self.text("", text),
-            Value::Array(all) => all.iter().any(|value| self.tells(value)),
+            Value::Array(all) => all
+                .iter()
+                .any(|value| self.tells_in(value, inherited_holds_none)),
             Value::Object(fields) => {
-                self.object(fields)
+                let holds_none = inherited_holds_none || self.entry_holds_none(fields);
+                self.object(fields, holds_none)
                     || fields.iter().any(|(key, value)| match value {
                         Value::String(_) => false,
-                        value => !PAGING.contains(&key.as_str()) && self.tells(value),
+                        value => {
+                            !PAGING.contains(&key.as_str()) && self.tells_in(value, holds_none)
+                        }
                     })
             }
             _ => false,
@@ -158,24 +252,34 @@ impl Sight<'_> {
     /// `value` without the members of its lists that say something of what is
     /// left out; `None` when it is itself about that.
     pub(crate) fn without(&self, value: Value) -> Option<Value> {
+        self.without_in(value, false)
+    }
+
+    fn without_in(&self, value: Value, inherited_holds_none: bool) -> Option<Value> {
         match value {
             Value::String(text) if self.text("", &text) => None,
             Value::Array(all) => Some(Value::Array(
                 all.into_iter()
-                    .filter_map(|value| self.without(value))
+                    .filter_map(|value| self.without_in(value, inherited_holds_none))
                     .collect(),
             )),
-            Value::Object(fields) => {
-                if self.object(&fields) {
+            Value::Object(mut fields) => {
+                let holds_none = inherited_holds_none || self.entry_holds_none(&fields);
+                self.scrub_replaced_before(&mut fields, holds_none);
+                if self.object(&fields, holds_none) {
                     return None;
                 }
-                self.fields(fields).map(Value::Object)
+                self.fields(fields, holds_none).map(Value::Object)
             }
             other => Some(other),
         }
     }
 
-    fn fields(&self, fields: Map<String, Value>) -> Option<Map<String, Value>> {
+    fn fields(
+        &self,
+        fields: Map<String, Value>,
+        inherited_holds_none: bool,
+    ) -> Option<Map<String, Value>> {
         let of = |key: &str| fields.get(key).and_then(Value::as_str);
         // Generated content owned by a veiled folder (whose members include
         // something private) is left out as a whole.
@@ -212,12 +316,12 @@ impl Sight<'_> {
                 }
                 if key == "properties" {
                     let stripped = strip_generated_properties(value);
-                    kept.insert(key, self.without(stripped)?);
+                    kept.insert(key, self.without_in(stripped, inherited_holds_none)?);
                     continue;
                 }
             }
             let had = value.as_array().map(Vec::len);
-            let value = self.without(value)?;
+            let value = self.without_in(value, inherited_holds_none)?;
             if let (true, Some(had), Some(now)) = (
                 key == "ops" || key == "operations",
                 had,
@@ -235,6 +339,236 @@ impl Sight<'_> {
         }
         Some(kept)
     }
+}
+
+/// Filter a `context.evidence_snapshot` row consistently so private nodes,
+/// contained children, linked files, dangling edges, and citing memories are
+/// removed together while open items remain valid for `evidence::assemble`.
+pub(crate) fn filter_evidence_snapshot(
+    mut row: Map<String, Value>,
+    hidden: &Hidden,
+    judged: &Judgements,
+    also: &HashSet<String>,
+) -> Option<Map<String, Value>> {
+    let is_out =
+        |id: &str| hidden.nodes.contains(id) || hidden.entries.contains(id) || also.contains(id);
+
+    let mut priv_nodes: HashSet<String> = HashSet::new();
+    let mut priv_entries: HashSet<String> = HashSet::new();
+    let mut collections: HashSet<String> = HashSet::new();
+
+    if let Some(nodes) = row
+        .get("graph")
+        .and_then(|g| g.get("nodes"))
+        .and_then(Value::as_array)
+    {
+        for node in nodes {
+            let Some(fields) = node.as_object() else {
+                continue;
+            };
+            let Some(id) = fields.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            if fields.get("kind").and_then(Value::as_str) == Some("Collection") {
+                collections.insert(id.to_owned());
+            }
+            let tagged_private = fields
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(is_private));
+            let words_private = ["title", "description"]
+                .into_iter()
+                .filter_map(|k| fields.get(k).and_then(Value::as_str))
+                .any(|text| judge(text) == Judged::Private);
+            if is_out(id) || tagged_private || words_private {
+                priv_nodes.insert(id.to_owned());
+            }
+        }
+    }
+
+    if let Some(files) = row.get("files").and_then(Value::as_array) {
+        for file in files {
+            let Some(fields) = file.as_object() else {
+                continue;
+            };
+            let Some(entry_id) = fields.get("entry_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let node_id = fields.get("node_id").and_then(Value::as_str);
+            let excerpt_open = fields
+                .get("source")
+                .and_then(|s| s.get("excerpt"))
+                .and_then(Value::as_str)
+                .is_some_and(|text| judge(text) == Judged::Open);
+            let content_private = ["source", "manifest"]
+                .into_iter()
+                .filter_map(|k| fields.get(k)?.get("content_id")?.as_str())
+                .any(|cid| hidden.contents.contains(cid) || judged.open(cid) == Some(false));
+            let file_private = is_out(entry_id)
+                || node_id.is_some_and(|nid| is_out(nid) || priv_nodes.contains(nid))
+                || !excerpt_open
+                || content_private;
+            if file_private {
+                priv_entries.insert(entry_id.to_owned());
+                if let Some(nid) = node_id {
+                    priv_nodes.insert(nid.to_owned());
+                }
+            }
+        }
+    }
+
+    // Propagate containment across Collection `contains` edges inside the snapshot.
+    if let Some(edges) = row
+        .get("graph")
+        .and_then(|g| g.get("edges"))
+        .and_then(Value::as_array)
+    {
+        loop {
+            let before = priv_nodes.len();
+            for edge in edges {
+                let Some(fields) = edge.as_object() else {
+                    continue;
+                };
+                if fields.get("type").and_then(Value::as_str) != Some("contains") {
+                    continue;
+                }
+                let (Some(from_id), Some(to_id)) = (
+                    fields.get("from_id").and_then(Value::as_str),
+                    fields.get("to_id").and_then(Value::as_str),
+                ) else {
+                    continue;
+                };
+                if collections.contains(from_id) && priv_nodes.contains(from_id) {
+                    priv_nodes.insert(to_id.to_owned());
+                }
+            }
+            if priv_nodes.len() == before {
+                break;
+            }
+        }
+    }
+
+    // Drop any file whose linked node was marked private (including via containment).
+    if let Some(files) = row.get("files").and_then(Value::as_array) {
+        for file in files {
+            let Some(fields) = file.as_object() else {
+                continue;
+            };
+            let Some(entry_id) = fields.get("entry_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if fields
+                .get("node_id")
+                .and_then(Value::as_str)
+                .is_some_and(|nid| priv_nodes.contains(nid))
+            {
+                priv_entries.insert(entry_id.to_owned());
+            }
+        }
+    }
+
+    let mut kept_nodes: HashSet<String> = HashSet::new();
+    if let Some(graph) = row.get_mut("graph").and_then(Value::as_object_mut) {
+        if let Some(nodes) = graph.get_mut("nodes").and_then(Value::as_array_mut) {
+            nodes.retain_mut(|node| {
+                let Some(fields) = node.as_object_mut() else {
+                    return false;
+                };
+                let Some(id) = fields.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                    return false;
+                };
+                if priv_nodes.contains(&id) {
+                    return false;
+                }
+                if hidden.veiled.contains(&id) {
+                    fields.insert("description".to_owned(), Value::Null);
+                }
+                kept_nodes.insert(id);
+                true
+            });
+        }
+        if let Some(edges) = graph.get_mut("edges").and_then(Value::as_array_mut) {
+            edges.retain(|edge| {
+                let Some(fields) = edge.as_object() else {
+                    return false;
+                };
+                let edge_id = fields.get("id").and_then(Value::as_str);
+                let (Some(from_id), Some(to_id)) = (
+                    fields.get("from_id").and_then(Value::as_str),
+                    fields.get("to_id").and_then(Value::as_str),
+                ) else {
+                    return false;
+                };
+                !edge_id.is_some_and(is_out)
+                    && kept_nodes.contains(from_id)
+                    && kept_nodes.contains(to_id)
+            });
+        }
+        if let Some(vocab) = graph.get_mut("vocabulary").and_then(Value::as_array_mut) {
+            vocab.retain(|def| {
+                def.get("id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| !is_out(id))
+            });
+        }
+    }
+
+    let mut kept_entries: HashSet<String> = HashSet::new();
+    if let Some(files) = row.get_mut("files").and_then(Value::as_array_mut) {
+        files.retain(|file| {
+            let Some(fields) = file.as_object() else {
+                return false;
+            };
+            let Some(entry_id) = fields.get("entry_id").and_then(Value::as_str) else {
+                return false;
+            };
+            if priv_entries.contains(entry_id) {
+                return false;
+            }
+            if fields
+                .get("node_id")
+                .and_then(Value::as_str)
+                .is_some_and(|nid| !kept_nodes.contains(nid))
+            {
+                return false;
+            }
+            kept_entries.insert(entry_id.to_owned());
+            true
+        });
+    }
+
+    let memories_empty =
+        if let Some(memories) = row.get_mut("memories").and_then(Value::as_array_mut) {
+            memories.retain(|memory| {
+                let Some(citation) = memory.get("citation").and_then(Value::as_object) else {
+                    return false;
+                };
+                let Some(entry_id) = citation.get("entry_id").and_then(Value::as_str) else {
+                    return false;
+                };
+                if !kept_entries.contains(entry_id) {
+                    return false;
+                }
+                if citation
+                    .get("content_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|cid| hidden.contents.contains(cid))
+                {
+                    return false;
+                }
+                true
+            });
+            memories.is_empty()
+        } else {
+            false
+        };
+    // `Snapshot.memories` uses `skip_serializing_if = "Vec::is_empty"`, and
+    // `evidence::assemble` requires round-trip equality with the raw row.
+    if memories_empty {
+        row.remove("memories");
+    }
+
+    Some(row)
 }
 
 /// Remove model-generated folder summary/title keys from a veiled node's

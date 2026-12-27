@@ -12,11 +12,11 @@ use rusqlite::{params, Connection};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
-use crate::hidden::{can_hold_a_tag, is_json_document, max_bytes_for};
+use crate::hidden::{can_hold_a_tag, is_recording_document, is_saved_panel, max_bytes_for};
 
 /// The number of the rule ([`keeper_graph_protocol::private`]) the answers were
 /// made by. It rises when the rule's answers change.
-pub const RULE: i64 = 2;
+pub const RULE: i64 = 3;
 
 /// A longer text is not read: nobody can say that it carries no mark.
 pub const MOST: u64 = 16 * 1024 * 1024;
@@ -31,63 +31,70 @@ const JSON_DEPTH: usize = 4;
 const EMPTY: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS judged (content TEXT PRIMARY KEY, \
-     rule INTEGER NOT NULL, open INTEGER NOT NULL, document INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID";
+     rule INTEGER NOT NULL, open INTEGER NOT NULL, recording INTEGER NOT NULL DEFAULT 0, \
+     panel INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID";
 
-/// What one content's bytes said of themselves.
+/// What one content's bytes said of themselves under each filename role.
+///
+/// Storing separate role verdicts per content id ensures the same bytes cached
+/// under one filename role never bypass another role's rule (for example,
+/// panel-shaped JSON carrying `#private` or nested `meta.tags: ["private"]`
+/// stays private as `.md`, `.htm`, `manifest.json`, or `recording.json`, while
+/// remaining open only as a saved panel `*.panel.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Verdict {
-    /// Whether the text carries no private mark under the rule.
-    pub(crate) open: bool,
-    /// Whether the bytes parsed as a JSON object (required for JSON documents).
-    pub(crate) document: bool,
+    /// Shared text classifier (`judge`), up to [`MOST`] bytes, strict UTF-8.
+    pub(crate) text: bool,
+    /// Recording JSON (`manifest.json` / `recording.json`): valid JSON object,
+    /// no private `tags`/`tag` within depth [`JSON_DEPTH`], and `text == true`.
+    pub(crate) recording: bool,
+    /// Saved panel JSON (`*.panel.json`): at most [`PANEL_MAX_BYTES`], valid
+    /// JSON object; checks top-level `tags` only for a saved-panel object
+    /// (numeric `format` and string `panel_id`), and otherwise falls back to
+    /// `recording`.
+    pub(crate) panel: bool,
 }
 
-/// Read `bytes` for the private mark:
-/// - A JSON object whose top-level has numeric `format` and string `panel_id`
-///   (a saved panel) checks top-level `tags` only, up to [`PANEL_MAX_BYTES`].
-/// - Any other JSON object (recording manifests) checks `tags`/`tag` members
-///   recursively up to depth [`JSON_DEPTH`] and also [`judge`].
-/// - Any other text goes by [`judge`].
+/// Read `bytes` for the private mark under every filename role.
 ///
 /// Oversized or invalid UTF-8 bytes fail closed.
 pub(crate) fn read_bytes(bytes: &[u8]) -> Verdict {
+    let closed = Verdict {
+        text: false,
+        recording: false,
+        panel: false,
+    };
     let Ok(len) = u64::try_from(bytes.len()) else {
-        return Verdict {
-            open: false,
-            document: false,
-        };
+        return closed;
     };
     if len > MOST {
-        return Verdict {
-            open: false,
-            document: false,
-        };
+        return closed;
     }
     let Ok(text) = std::str::from_utf8(bytes) else {
-        return Verdict {
-            open: false,
-            document: false,
-        };
+        return closed;
     };
+    let text_open = judge(text) == Judged::Open;
     let trimmed = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
-    if trimmed.starts_with('{') {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-            let is_panel = map.get("format").is_some_and(Value::is_number)
-                && map.get("panel_id").is_some_and(Value::is_string);
-            let open = if is_panel {
-                len <= PANEL_MAX_BYTES && !map.get("tags").is_some_and(is_marked_value)
-            } else {
-                !holds_tag(&Value::Object(map), 0) && judge(text) == Judged::Open
-            };
-            return Verdict {
-                open,
-                document: true,
-            };
+    let (recording, panel) = if trimmed.starts_with('{') {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(map)) => {
+                let is_panel = map.get("format").is_some_and(Value::is_number)
+                    && map.get("panel_id").is_some_and(Value::is_string);
+                let top_open = !map.get("tags").is_some_and(is_marked_value);
+                let recording_open = !holds_tag(&Value::Object(map), 0) && text_open;
+                let panel_open =
+                    len <= PANEL_MAX_BYTES && if is_panel { top_open } else { recording_open };
+                (recording_open, panel_open)
+            }
+            _ => (false, false),
         }
-    }
+    } else {
+        (false, false)
+    };
     Verdict {
-        open: judge(text) == Judged::Open,
-        document: false,
+        text: text_open,
+        recording,
+        panel,
     }
 }
 
@@ -117,7 +124,7 @@ fn holds_tag(value: &Value, depth: usize) -> bool {
 /// Whether `bytes` of a file named `name` are open under the shared rule.
 /// Non-taggable files return `true` (their node and folders decide). Taggable
 /// files fail closed when oversized, non-UTF-8, unparseable JSON (for JSON
-/// documents), or marked private/unknown.
+/// documents), or marked private/unknown under their filename's role.
 #[must_use]
 pub fn judge_bytes(name: &str, bytes: &[u8]) -> bool {
     if !can_hold_a_tag(name) {
@@ -127,10 +134,12 @@ pub fn judge_bytes(name: &str, bytes: &[u8]) -> bool {
         return false;
     }
     let verdict = read_bytes(bytes);
-    if is_json_document(name) {
-        verdict.open && verdict.document
+    if is_saved_panel(name) {
+        verdict.panel
+    } else if is_recording_document(name) {
+        verdict.recording
     } else {
-        verdict.open
+        verdict.text
     }
 }
 
@@ -180,31 +189,62 @@ impl Judgements {
         if content == EMPTY {
             return Some(true);
         }
-        self.known().get(content).map(|verdict| verdict.open)
+        self.known().get(content).map(|verdict| verdict.text)
     }
 
     /// Whether `content` is open for a file named `name` with known `size`.
-    /// Enforces per-type size bounds and requires a valid JSON object for JSON
-    /// documents (`manifest.json`, `recording.json`, saved panels).
+    /// Dispatches strictly by filename role (`*.panel.json`, recording JSON, or
+    /// text/markup) and enforces per-type size bounds.
     pub(crate) fn open_for(&self, name: &str, content: &str, size: Option<u64>) -> Option<bool> {
         if size.is_some_and(|bytes| bytes > max_bytes_for(name)) {
             return Some(false);
         }
-        let json = is_json_document(name);
-        if content == EMPTY {
-            return Some(!json);
+        if is_saved_panel(name) {
+            if content == EMPTY {
+                return Some(false);
+            }
+            return self.known().get(content).map(|verdict| verdict.panel);
         }
-        self.known()
-            .get(content)
-            .map(|verdict| verdict.open && (!json || verdict.document))
+        if is_recording_document(name) {
+            if content == EMPTY {
+                return Some(false);
+            }
+            return self.known().get(content).map(|verdict| verdict.recording);
+        }
+        if content == EMPTY {
+            return Some(true);
+        }
+        self.known().get(content).map(|verdict| verdict.text)
     }
 
-    /// Every content judged to be open.
-    pub(crate) fn all_open(&self) -> Vec<String> {
+    /// Every content judged to be open as plain text/markup.
+    pub(crate) fn all_open_text(&self) -> Vec<String> {
         let known = self.known();
-        let open = known.iter().filter(|(_, verdict)| verdict.open);
-        open.map(|(content, _)| content.clone())
+        known
+            .iter()
+            .filter(|(_, verdict)| verdict.text)
+            .map(|(content, _)| content.clone())
             .chain([EMPTY.to_owned()])
+            .collect()
+    }
+
+    /// Every content judged to be open as a recording JSON document.
+    pub(crate) fn all_open_recording(&self) -> Vec<String> {
+        let known = self.known();
+        known
+            .iter()
+            .filter(|(_, verdict)| verdict.recording)
+            .map(|(content, _)| content.clone())
+            .collect()
+    }
+
+    /// Every content judged to be open as a saved panel JSON document.
+    pub(crate) fn all_open_panel(&self) -> Vec<String> {
+        let known = self.known();
+        known
+            .iter()
+            .filter(|(_, verdict)| verdict.panel)
+            .map(|(content, _)| content.clone())
             .collect()
     }
 
@@ -214,7 +254,7 @@ impl Judgements {
     }
 
     /// Judge `bytes`, when they are those of `content`. A text the rule cannot
-    /// read to the end of its tags is not open.
+    /// read to the end of its tags is not open. Returns the plain-text verdict.
     pub(crate) fn judge(&self, content: &str, bytes: &[u8]) -> Option<bool> {
         if content != content_id(bytes) {
             return None;
@@ -234,15 +274,22 @@ impl Judgements {
             }
             if let Some(file) = slot.as_ref() {
                 let kept = file.execute(
-                    "INSERT OR REPLACE INTO judged (content, rule, open, document) VALUES (?1, ?2, ?3, ?4)",
-                    params![content, RULE, verdict.open, verdict.document],
+                    "INSERT OR REPLACE INTO judged (content, rule, open, recording, panel) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        content,
+                        RULE,
+                        verdict.text,
+                        verdict.recording,
+                        verdict.panel
+                    ],
                 );
                 if let Err(error) = kept {
                     tracing::warn!(%error, "an answer about a text is not kept on this device");
                 }
             }
         }
-        Some(verdict.open)
+        Some(verdict.text)
     }
 }
 
@@ -259,20 +306,25 @@ fn open(path: &Path) -> Result<(Connection, HashMap<String, Verdict>), Box<dyn s
     file.busy_timeout(std::time::Duration::from_secs(2))?;
     file.pragma_update(None, "journal_mode", "WAL")?;
     file.execute_batch(SCHEMA)?;
-    // Upgrade a v1 table created before `document` existed.
+    // Upgrade v1/v2 tables created before per-role columns existed.
     let _ = file.execute(
-        "ALTER TABLE judged ADD COLUMN document INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE judged ADD COLUMN recording INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = file.execute(
+        "ALTER TABLE judged ADD COLUMN panel INTEGER NOT NULL DEFAULT 0",
         [],
     );
     let known = {
         let mut rows =
-            file.prepare("SELECT content, open, document FROM judged WHERE rule = ?1")?;
+            file.prepare("SELECT content, open, recording, panel FROM judged WHERE rule = ?1")?;
         let rows = rows.query_map([RULE], |row| {
             Ok((
                 row.get(0)?,
                 Verdict {
-                    open: row.get(1)?,
-                    document: row.get(2)?,
+                    text: row.get(1)?,
+                    recording: row.get(2)?,
+                    panel: row.get(3)?,
                 },
             ))
         })?;
@@ -318,12 +370,14 @@ mod tests {
     }
 
     #[test]
-    fn v1_database_upgrades_and_rejudges_under_rule_2() {
-        const { assert!(RULE >= 2) };
+    fn v1_and_v2_databases_upgrade_and_rejudge_under_rule_3() {
+        const { assert!(RULE >= 3) };
         let home = tempfile::tempdir().expect("home");
-        let path = home.path().join("state").join("private.db");
-        std::fs::create_dir_all(path.parent().expect("dir")).expect("dir");
-        let db = Connection::open(&path).expect("v1 db");
+
+        // v1 schema (no document/recording/panel columns)
+        let v1_path = home.path().join("state").join("v1.db");
+        std::fs::create_dir_all(v1_path.parent().expect("dir")).expect("dir");
+        let db = Connection::open(&v1_path).expect("v1 db");
         db.execute_batch(
             "CREATE TABLE judged (content TEXT PRIMARY KEY, rule INTEGER NOT NULL, open INTEGER NOT NULL) WITHOUT ROWID",
         )
@@ -337,9 +391,133 @@ mod tests {
         .expect("v1 row");
         drop(db);
 
-        let upgraded = Judgements::at(Some(&path));
+        let upgraded = Judgements::at(Some(&v1_path));
         assert_eq!(upgraded.open(&cid), None, "v1 row must be invalidated");
         assert_eq!(upgraded.judge(&cid, bytes), Some(false));
+
+        // v2 schema (had `document` column and cached a single verdict for panel-shaped JSON)
+        let v2_path = home.path().join("state").join("v2.db");
+        let db = Connection::open(&v2_path).expect("v2 db");
+        db.execute_batch(
+            "CREATE TABLE judged (content TEXT PRIMARY KEY, rule INTEGER NOT NULL, \
+             open INTEGER NOT NULL, document INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID",
+        )
+        .expect("v2 schema");
+        let panel_payload = br##"{"format":1,"panel_id":"p1","tags":["work"],"meta":{"tags":["private"]},"body":"#private"}"##;
+        let pcid = content_id(panel_payload);
+        db.execute(
+            "INSERT INTO judged (content, rule, open, document) VALUES (?1, 2, 1, 1)",
+            params![pcid],
+        )
+        .expect("v2 row");
+        drop(db);
+
+        let upgraded_v2 = Judgements::at(Some(&v2_path));
+        assert_eq!(
+            upgraded_v2.open_for("note.md", &pcid, Some(panel_payload.len() as u64)),
+            None,
+            "v2 row must be invalidated"
+        );
+        assert_eq!(upgraded_v2.judge(&pcid, panel_payload), Some(false));
+        assert_eq!(
+            upgraded_v2.open_for("note.md", &pcid, Some(panel_payload.len() as u64)),
+            Some(false)
+        );
+        assert_eq!(
+            upgraded_v2.open_for("x.panel.json", &pcid, Some(panel_payload.len() as u64)),
+            Some(true)
+        );
+        drop(upgraded_v2);
+
+        // Reload from disk and verify per-role verdicts persisted cleanly.
+        let reloaded = Judgements::at(Some(&v2_path));
+        assert_eq!(
+            reloaded.open_for("note.md", &pcid, Some(panel_payload.len() as u64)),
+            Some(false)
+        );
+        assert_eq!(
+            reloaded.open_for("page.htm", &pcid, Some(panel_payload.len() as u64)),
+            Some(false)
+        );
+        assert_eq!(
+            reloaded.open_for("manifest.json", &pcid, Some(panel_payload.len() as u64)),
+            Some(false)
+        );
+        assert_eq!(
+            reloaded.open_for("recording.json", &pcid, Some(panel_payload.len() as u64)),
+            Some(false)
+        );
+        assert_eq!(
+            reloaded.open_for("x.panel.json", &pcid, Some(panel_payload.len() as u64)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn panel_shaped_json_never_bypasses_non_panel_filename_roles() {
+        let payload = br##"{"format":1,"panel_id":"p1","tags":["work"],"meta":{"tags":["private"]},"body":"#private"}"##;
+        let cid = content_id(payload);
+        let size = Some(payload.len() as u64);
+
+        // Direct judge_bytes checks across all five filename roles.
+        for private_name in ["note.md", "page.htm", "manifest.json", "recording.json"] {
+            assert!(
+                !judge_bytes(private_name, payload),
+                "{private_name} must classify as Private"
+            );
+        }
+        assert!(
+            judge_bytes("x.panel.json", payload),
+            "x.panel.json must classify as Open"
+        );
+
+        // Order-independence against the same persistent private.db cache.
+        for order in [
+            [
+                "x.panel.json",
+                "note.md",
+                "page.htm",
+                "manifest.json",
+                "recording.json",
+            ],
+            [
+                "note.md",
+                "x.panel.json",
+                "manifest.json",
+                "page.htm",
+                "recording.json",
+            ],
+            [
+                "manifest.json",
+                "recording.json",
+                "page.htm",
+                "note.md",
+                "x.panel.json",
+            ],
+        ] {
+            let home = tempfile::tempdir().expect("home");
+            let path = home.path().join("private.db");
+            let judged = Judgements::at(Some(&path));
+            let _ = judged.judge(&cid, payload);
+            for name in order {
+                let expected = name == "x.panel.json";
+                assert_eq!(
+                    judged.open_for(name, &cid, size),
+                    Some(expected),
+                    "in-memory order {order:?}, name {name}"
+                );
+            }
+            drop(judged);
+            let reopened = Judgements::at(Some(&path));
+            for name in order {
+                let expected = name == "x.panel.json";
+                assert_eq!(
+                    reopened.open_for(name, &cid, size),
+                    Some(expected),
+                    "reopened order {order:?}, name {name}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -398,7 +576,7 @@ mod tests {
         assert_eq!(judged.open(&content_id(b"")), Some(true));
         assert_eq!(judged.judge(&content_id(b"a"), b"a"), Some(true));
         assert_eq!(judged.open(&content_id(b"a")), Some(true));
-        let mut open = judged.all_open();
+        let mut open = judged.all_open_text();
         open.sort();
         let mut both = vec![content_id(b""), content_id(b"a")];
         both.sort();

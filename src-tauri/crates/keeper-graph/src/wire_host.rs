@@ -340,8 +340,19 @@ pub struct GraphWireHost {
     drive_of: Box<DriveOf>,
 }
 
-/// The domain and the drive whose folder a vault is, by the vault's id.
-pub type DriveOf = dyn Fn(&str) -> Option<(DomainRef, String)> + Send + Sync;
+/// Where a synced notes vault lives inside a domain's drive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VaultPlace {
+    pub domain: DomainRef,
+    pub drive: String,
+    /// Vault root subfolder relative to the drive root (`""` for the drive root).
+    pub subfolder: String,
+    /// Vault's configured default template, when known to this host.
+    pub default_template: Option<String>,
+}
+
+/// The domain, drive, subfolder and optional default template of a vault, by id.
+pub type DriveOf = dyn Fn(&str) -> Option<VaultPlace> + Send + Sync;
 
 impl GraphWireHost {
     /// Creates a new [`GraphWireHost`] from a policy supplier, held domains,
@@ -386,12 +397,13 @@ impl GraphWireHost {
         self
     }
 
-    /// The same host, telling of a vault's notes by the drive they are of. A note
-    /// of a vault that is no drive's counts as private: nothing here can tell.
+    /// The same host, telling of a vault's notes by the drive and subfolder they
+    /// are of. A note of a synced vault whose drive cannot be resolved counts as
+    /// private: nothing here can tell.
     #[must_use]
     pub fn with_drives(
         mut self,
-        drive_of: impl Fn(&str) -> Option<(DomainRef, String)> + Send + Sync + 'static,
+        drive_of: impl Fn(&str) -> Option<VaultPlace> + Send + Sync + 'static,
     ) -> Self {
         self.drive_of = Box::new(drive_of);
         self
@@ -415,10 +427,18 @@ impl GraphWireHost {
         &self.data_dir
     }
 
-    /// `read` with the server, the replica and the drive the notes of `vault` are of.
-    fn of_vault<T>(&self, vault: &str, read: impl FnOnce(&str, &Source, &str) -> T) -> Option<T> {
-        let (domain, drive) = (self.drive_of)(vault)?;
-        Some(read(&domain.server, self.source(&domain)?, &drive))
+    /// `read` with the server, the replica and the drive place the notes of `vault` are of.
+    fn of_vault<T>(
+        &self,
+        vault: &str,
+        read: impl FnOnce(&str, &Source, &VaultPlace) -> T,
+    ) -> Option<T> {
+        let place = (self.drive_of)(vault)?;
+        Some(read(
+            &place.domain.server,
+            self.source(&place.domain)?,
+            &place,
+        ))
     }
 
     /// Returns the local replica [`Source`] for `domain`, if this device holds it.
@@ -578,8 +598,18 @@ impl WireHost for GraphWireHost {
             Addressed::Domain(domain) => self
                 .source(domain)
                 .map(|source| self.door.names(&domain.server, source, input, changes)),
-            Addressed::Vault(vault) => match self.of_vault(vault, |server, source, drive| {
-                self.door.names_note(server, source, drive, input)
+            Addressed::Vault(vault) => match self.of_vault(vault, |server, source, place| {
+                self.door.names_note(
+                    server,
+                    source,
+                    keeper_private::NoteVault {
+                        drive: &place.drive,
+                        subfolder: &place.subfolder,
+                        default_template: place.default_template.as_deref(),
+                    },
+                    input,
+                    changes,
+                )
             }) {
                 Some(result) => Some(result),
                 None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
@@ -603,9 +633,14 @@ impl WireHost for GraphWireHost {
             Addressed::Domain(domain) => self
                 .source(domain)
                 .map(|source| self.door.without(&domain.server, source, answer)),
-            Addressed::Vault(vault) => match self.of_vault(vault, |server, source, drive| {
-                self.door
-                    .without_notes(server, source, drive, answer.clone())
+            Addressed::Vault(vault) => match self.of_vault(vault, |server, source, place| {
+                self.door.without_notes(
+                    server,
+                    source,
+                    &place.drive,
+                    &place.subfolder,
+                    answer.clone(),
+                )
             }) {
                 Some(result) => Some(result),
                 None if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) => {
