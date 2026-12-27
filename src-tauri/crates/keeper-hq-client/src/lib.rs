@@ -1551,7 +1551,17 @@ impl Hq {
                         .filter(|name| !found_set.contains(*name))
                         .map(str::to_owned)
                         .collect();
+                    let preserved_left_unreadable =
+                        matches!(stale_state, WaitingStaleState::Unreadable(_))
+                            .then(|| inner.domains.left.clone());
                     inner.domains.discovered(&found.entries, sessions::now_ms());
+                    // Never drop `domains.left` fallback markers while
+                    // `waiting-stale.json` is unreadable: a restart while
+                    // unreadable discards in-memory pending state, so `domains.left`
+                    // must survive until readability returns and draining succeeds.
+                    if let Some(preserved_left) = preserved_left_unreadable {
+                        inner.domains.left = preserved_left;
+                    }
                     // Keep each rejoining domain's departure marker in
                     // `domains.left` until its stale `settings_waiting` files
                     // are drained and cleared on disk.
@@ -1708,10 +1718,7 @@ impl Hq {
                             }
                         }
                         if any_left {
-                            let view = lock(&self.inner).domains.clone();
-                            if databases::save_domains(&data_dir, &server, &view).is_ok() {
-                                *lock(&self.domains_kept) = Some(view);
-                            }
+                            let _ = self.persist_domains(&data_dir, &server, Some(generation));
                         }
                         let mut inner = lock(&self.inner);
                         if inner.generation != generation {
@@ -1790,23 +1797,14 @@ impl Hq {
                         .iter()
                         .any(|(_, departed)| departed.as_ref().is_some_and(|left| left.kept));
                     if clears_left {
-                        let candidate_view = {
-                            let inner = lock(&self.inner);
-                            if inner.generation != generation {
-                                return Ok(());
-                            }
-                            let mut view = inner.domains.clone();
-                            view.left.retain(|left| {
-                                !cleared_rejoins
-                                    .iter()
-                                    .any(|(cleared, _)| cleared == &left.name)
-                            });
-                            view
-                        };
-                        match databases::save_domains(&data_dir, &server, &candidate_view) {
-                            Ok(()) => {
-                                *lock(&self.domains_kept) = Some(candidate_view);
-                            }
+                        match self.clear_left_and_persist(
+                            &data_dir,
+                            &server,
+                            generation,
+                            &cleared_rejoins,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(()),
                             Err(error) => {
                                 tracing::warn!(
                                     %error,
@@ -1827,7 +1825,7 @@ impl Hq {
                     // on rejoin!
                     if !stale_saved && !departing_names.is_empty() {
                         let left_at = sessions::now_ms();
-                        let fallback_view = {
+                        {
                             let mut inner = lock(&self.inner);
                             if inner.generation != generation {
                                 return Ok(());
@@ -1843,11 +1841,8 @@ impl Hq {
                                     left_at,
                                 );
                             }
-                            inner.domains.clone()
-                        };
-                        if databases::save_domains(&data_dir, &server, &fallback_view).is_ok() {
-                            *lock(&self.domains_kept) = Some(fallback_view);
                         }
+                        let _ = self.persist_domains(&data_dir, &server, Some(generation));
                     }
                     {
                         let mut inner = lock(&self.inner);
@@ -2156,18 +2151,9 @@ impl Hq {
         }
         let any_retained = drop_results.iter().any(|(_, _, exists)| *exists);
         let domains_saved = if !left.is_empty() || crashed_domains_changed || any_retained {
-            let view = {
-                let inner = lock(&self.inner);
-                if inner.generation != generation {
-                    return Ok(());
-                }
-                inner.domains.clone()
-            };
-            match databases::save_domains(&data_dir, &server, &view) {
-                Ok(()) => {
-                    *lock(&self.domains_kept) = Some(view);
-                    true
-                }
+            match self.persist_domains(&data_dir, &server, Some(generation)) {
+                Ok(true) => true,
+                Ok(false) => return Ok(()),
                 Err(error) => {
                     tracing::warn!(%error, "departed domains could not persist domains.json; keeping waiting-stale markers for retained replicas");
                     false
@@ -2575,26 +2561,89 @@ impl Hq {
             *current = status;
             changed
         });
-        let kept_view = view.clone();
         self.domains.send_if_modified(|current| {
             let changed = *current != view;
             *current = view;
             changed
         });
         if let (Some(server), Ok(data_dir)) = (keep_at, self.data_dir()) {
-            let mut kept = lock(&self.domains_kept);
-            if kept.as_ref() != Some(&kept_view) {
-                match databases::save_domains(&data_dir, &server, &kept_view) {
-                    Ok(()) => *kept = Some(kept_view),
-                    Err(error) => {
-                        tracing::warn!(%error, "the person's domains could not be kept")
-                    }
-                }
+            if let Err(error) = self.persist_domains(&data_dir, &server, None) {
+                tracing::warn!(%error, "the person's domains could not be kept");
             }
         }
         self.follow_figures();
         // A replica's rows or the replicas themselves changed.
         self.touch();
+    }
+
+    /// Serialize every `domains.json` write through `self.domains_kept`,
+    /// reading the current authoritative `inner.domains` while holding that
+    /// lock so a concurrent `publish()` can never overwrite a newer departure
+    /// or rejoin state with an obsolete snapshot.
+    fn persist_domains(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        expected_generation: Option<u64>,
+    ) -> std::io::Result<bool> {
+        let mut kept = lock(&self.domains_kept);
+        let view = {
+            let inner = lock(&self.inner);
+            if expected_generation.is_some_and(|gen| inner.generation != gen) {
+                return Ok(false);
+            }
+            if inner.server.as_ref() != Some(server) || inner.pairing.is_none() {
+                return Ok(false);
+            }
+            inner.domains.clone()
+        };
+        if kept.as_ref() == Some(&view) {
+            return Ok(true);
+        }
+        databases::save_domains(data_dir, server, &view)?;
+        *kept = Some(view);
+        Ok(true)
+    }
+
+    /// Atomically remove `cleared` from `inner.domains.left` and persist
+    /// `domains.json` under `self.domains_kept`, rolling back `inner.domains.left`
+    /// before releasing the lock if persistence fails.
+    fn clear_left_and_persist(
+        &self,
+        data_dir: &std::path::Path,
+        server: &ServerUrl,
+        generation: u64,
+        cleared: &[(String, Option<keeper_accounts::LeftDomainVm>)],
+    ) -> std::io::Result<bool> {
+        let mut kept = lock(&self.domains_kept);
+        let (view, prev_left) = {
+            let mut inner = lock(&self.inner);
+            if inner.generation != generation {
+                return Ok(false);
+            }
+            if inner.server.as_ref() != Some(server) || inner.pairing.is_none() {
+                return Ok(false);
+            }
+            let prev_left = inner.domains.left.clone();
+            inner
+                .domains
+                .left
+                .retain(|left| !cleared.iter().any(|(name, _)| name == &left.name));
+            (inner.domains.clone(), prev_left)
+        };
+        match databases::save_domains(data_dir, server, &view) {
+            Ok(()) => {
+                *kept = Some(view);
+                Ok(true)
+            }
+            Err(error) => {
+                let mut inner = lock(&self.inner);
+                if inner.generation == generation {
+                    inner.domains.left = prev_left;
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Set `agents.server_url` and follow it. A refused address is returned
@@ -3024,12 +3073,17 @@ impl Hq {
         Ok(directory)
     }
     /// Must be called ONLY while holding `self.publishing`. Returns `true`
-    /// when `database` for `actor` is still an active held domain (not
-    /// departed, not marked stale in `waiting-stale.json`, and matching the
-    /// current pairing), preventing a concurrent Save or `send_waiting` that
-    /// raced with departure cleanup from recreating or publishing a drained
-    /// waiting file (INV-2).
-    pub(crate) fn waiting_write_allowed(&self, database: &str, actor: &str) -> bool {
+    /// when `database` for `actor` is still the exact live replica instance
+    /// held in `inner.dbs` (checked via `Arc::ptr_eq`, not departed, not
+    /// marked stale in `waiting-stale.json`, and matching the current pairing),
+    /// preventing a concurrent Save or `send_waiting` from recreating a drained
+    /// file or withdrawing a newer Save after rejoin (INV-2).
+    pub(crate) fn waiting_write_allowed(
+        &self,
+        database: &str,
+        actor: &str,
+        replica: &Arc<dyn Replica>,
+    ) -> bool {
         let inner = lock(&self.inner);
         let Some(pairing) = &inner.pairing else {
             return false;
@@ -3040,7 +3094,10 @@ impl Hq {
         if inner.waiting_stale.is_stale(database, actor) {
             return false;
         }
-        inner.dbs.iter().any(|db| db.name == database)
+        inner
+            .dbs
+            .iter()
+            .any(|db| db.name == database && Arc::ptr_eq(&db.replica, replica))
     }
 
     /// INV-2 guard shared by re-pairing (`pair_with_code`) and re-enrollment
@@ -3137,6 +3194,7 @@ impl Hq {
         for name in &cleared {
             updated.clear(name, actor_id);
         }
+        let mut stale_persisted = true;
         if updated != disk_stale {
             match updated.save(data_dir, server) {
                 Ok(()) => {
@@ -3152,26 +3210,55 @@ impl Hq {
                         %error,
                         "updated waiting-stale.json could not be saved before re-authorization; deferring cleared domains"
                     );
+                    stale_persisted = false;
                     deferred.extend(cleared.iter().cloned());
                     cleared.clear();
                 }
             }
         }
-        if same_actor && !cleared.is_empty() {
+        if !same_actor && (!prev_domains.left.is_empty() || !prev_domains.domains.is_empty()) {
+            // Switching actors on the same server: once the previous actor's
+            // kept `domains.left` markers are safely migrated into
+            // `waiting-stale.json`, reset shared `domains.json` so the incoming
+            // actor's restart/discovery never inherits the previous actor's
+            // `domains.left` and drains the incoming actor's waiting settings!
+            if !stale_persisted {
+                authorization.open.clear();
+                return;
+            }
+            let _kept_guard = lock(&self.domains_kept);
+            let reset = DomainsVm::default();
+            if let Err(error) = databases::save_domains(data_dir, server, &reset) {
+                tracing::warn!(
+                    %error,
+                    "domains.json could not be reset on actor switch; deferring all domains"
+                );
+                authorization.open.clear();
+                return;
+            }
+        } else if same_actor && !cleared.is_empty() {
             let had_left = prev_domains
                 .left
                 .iter()
                 .any(|left| cleared.iter().any(|c| c == &left.name));
             if had_left {
+                let mut kept_guard = lock(&self.domains_kept);
                 prev_domains
                     .left
                     .retain(|left| !cleared.iter().any(|c| c == &left.name));
-                if let Err(error) = databases::save_domains(data_dir, server, &prev_domains) {
-                    tracing::warn!(
-                        %error,
-                        "updated domains.json could not be saved before re-authorization; deferring cleared domains"
-                    );
-                    deferred.extend(cleared);
+                match databases::save_domains(data_dir, server, &prev_domains) {
+                    Ok(()) => {
+                        if same_server {
+                            *kept_guard = Some(prev_domains);
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "updated domains.json could not be saved before re-authorization; deferring cleared domains"
+                        );
+                        deferred.extend(cleared);
+                    }
                 }
             }
         }

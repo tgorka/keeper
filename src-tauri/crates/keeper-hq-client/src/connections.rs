@@ -148,7 +148,11 @@ impl Hq {
         }
         let (before, made) = {
             let _one = lock(&self.publishing);
-            if !self.waiting_write_allowed(&held.source.database, &held.source.actor) {
+            if !self.waiting_write_allowed(
+                &held.source.database,
+                &held.source.actor,
+                &held.source.replica,
+            ) {
                 return Some(ConnectionRefusedVm::of(
                     "This drive is no longer on this device.",
                 ));

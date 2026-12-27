@@ -114,7 +114,13 @@ impl Hq {
             waiting: &to.waiting,
         };
         let _one = lock(&self.publishing);
-        if writes && !self.waiting_write_allowed(&to.source.database, &to.source.actor) {
+        if writes
+            && !self.waiting_write_allowed(
+                &to.source.database,
+                &to.source.actor,
+                &to.source.replica,
+            )
+        {
             return NotPublished::NotHere.into();
         }
         act(&target, to.key).unwrap_or_else(|error| {
@@ -218,7 +224,7 @@ impl Hq {
         };
         let sent = {
             let _one = lock(&self.publishing);
-            if !self.waiting_write_allowed(&source.database, &source.actor) {
+            if !self.waiting_write_allowed(&source.database, &source.actor, &source.replica) {
                 return;
             }
             send_waiting(&source, &waiting, sessions::now_ms())

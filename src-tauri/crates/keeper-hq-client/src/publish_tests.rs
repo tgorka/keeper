@@ -1483,9 +1483,68 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
                 .is_stale("crew", "ana"),
             "ana's pending waiting-stale marker must survive bob's re-pairing"
         );
+        let ana_pairing_json = world
+            .platform
+            .keychain_get(&keychain_key(&address))
+            .expect("read ana pairing")
+            .expect("ana paired");
         bob_auth
             .save(&world.data_dir(), &address)
             .expect("save bob auth");
+        assert!(
+            databases::load_domains(&world.data_dir(), &address)
+                .left
+                .is_empty(),
+            "actor switch must reset shared domains.json so bob never inherits ana's domains.left"
+        );
+        // Actually restart and discover as `bob` on this server: `bob`'s
+        // legitimate waiting doc must survive restart+discovery and publish,
+        // while `ana`'s marker remains in `waiting-stale.json`!
+        hq.shutdown().await;
+        let bob_pairing = Pairing {
+            token: "bob-token".to_owned(),
+            actor_id: "bob".to_owned(),
+            client_id: "bob.1".to_owned(),
+            name: "desk".to_owned(),
+            bound: None,
+            host: Some("desk".to_owned()),
+            enrolled_host: Some("desk".to_owned()),
+        };
+        world
+            .platform
+            .keychain_set(
+                &keychain_key(&address),
+                &serde_json::to_string(&bob_pairing).expect("json"),
+            )
+            .expect("pair as bob");
+        let bob_hq = device(&world, &server, Some(hers())).await;
+        until("bob crew links and publishes bob's waiting doc", || {
+            linked(&bob_hq, "crew")
+                && server
+                    .card("crew")
+                    .is_some_and(|(text, _)| text == "version = 1\n")
+        })
+        .await;
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "ana"),
+            "ana's stale marker still survives bob's full restart + discovery"
+        );
+        bob_hq.shutdown().await;
+        // Re-seed a fresh offline waiting doc for `bob` and restore `ana`
+        // pairing so we also verify draining `ana` leaves `bob`'s files alone.
+        std::fs::create_dir_all(&bob_waiting).expect("mkdir bob waiting");
+        std::fs::write(
+            &bob_card,
+            br#"{"key":"drive/card.toml","text":"version = 1\n","base_version":1}"#,
+        )
+        .expect("re-seed bob waiting doc");
+        world
+            .platform
+            .keychain_set(&keychain_key(&address), &ana_pairing_json)
+            .expect("restore ana pairing");
+        let hq = device(&world, &server, None).await;
 
         let mut ana_auth = Authorization::listed(
             vec!["own".into(), "crew".into(), "makidrive".into()],
@@ -1795,17 +1854,26 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
             .await
             .expect("depart crew while waiting-stale.json is corrupt");
-        // Restore readability of `waiting-stale.json` (empty) and `stale_card`:
+        // Re-listing `crew` while `waiting-stale.json` is STILL corrupt MUST
+        // NOT clear `domains.left` fallback, even across a restart!
+        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
+            .await
+            .expect("re-list crew while waiting-stale.json is still corrupt");
+        assert!(
+            databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
+            "re-listing crew while waiting-stale.json is corrupt must preserve domains.left fallback"
+        );
+        hq.shutdown().await;
+        // Now repair `waiting-stale.json` (empty) and restore `stale_card`,
+        // then restart (in-memory pending set discarded!) and rejoin:
         std::fs::write(&stale_path, b"{\"entries\":[]}").expect("repair waiting-stale.json");
         std::fs::set_permissions(&stale_card, std::fs::Permissions::from_mode(0o600))
             .expect("restore 0600 stale card");
-        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
-            .await
-            .expect("rejoin crew after readability returns");
+        let hq = device(&world, &server, Some(hers())).await;
         until("crew links cleanly", || linked(&hq, "crew")).await;
         assert!(
             !stale_card.exists(),
-            "departure observed while waiting-stale.json was unreadable must still drain stale doc on rejoin"
+            "departure observed while waiting-stale.json was unreadable must still drain stale doc after restart + rejoin"
         );
         assert_eq!(
             server.card("crew"),
@@ -1814,23 +1882,28 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         );
         hq.shutdown().await;
 
-        // 23. Round-12 Blocker #4: a concurrent Save that resolved its
-        //     `Destination` BEFORE departure and resumes AFTER departure
-        //     cleanup MUST NOT recreate the drained waiting file!
+        // 23. Round-12/13 Blocker #4: a concurrent Save that resolved its
+        //     `Destination` BEFORE departure and resumes AFTER departure (or
+        //     even AFTER `crew` rejoins with a NEW legitimate waiting Save!)
+        //     MUST be refused via `Arc::ptr_eq` and MUST NOT touch waiting files!
         let world = World::new();
         let server = Server::of(&["own", "crew", "makidrive"]);
         world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
         let hq = device(&world, &server, Some(hers())).await;
         until("crew links", || linked(&hq, "crew")).await;
         lock(&server.open)["crew"].set_online(false);
-        let pre_departure_dest = hq
+        let pre_departure_dest_1 = hq
             .destination("own", &DriveFile::Path("settings/crew-card.toml".into()))
             .expect("is settings file")
             .expect("destination resolved before departure");
+        let pre_departure_dest_2 = hq
+            .destination("own", &DriveFile::Path("settings/crew-card.toml".into()))
+            .expect("is settings file")
+            .expect("second destination resolved before departure");
         hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
             .await
             .expect("depart crew");
-        let raced = hq.act_on_destination(pre_departure_dest, true, |target, key| {
+        let raced = hq.act_on_destination(pre_departure_dest_1, true, |target, key| {
             keeper_settings::publish::save(target, key, CARD, sessions::now_ms())?;
             keeper_settings::publish::publication(target, key, CARD)
         });
@@ -1843,6 +1916,39 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         assert!(
             !crew_waiting.exists(),
             "raced Save must NEVER recreate a departed domain's waiting directory (INV-2)"
+        );
+        // Now rejoin `crew`, make a NEW legitimate offline Save, and resume
+        // `pre_departure_dest_2` (which holds the RETIRED pre-departure replica):
+        // `Arc::ptr_eq` MUST refuse it and leave the NEW Save untouched!
+        lock(&server.open)["crew"].set_online(true);
+        hq.apply_discovery(generation(&hq), Ok(described(&hers())))
+            .await
+            .expect("rejoin crew");
+        until("crew links again", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        let new_card = "version = 1\npurpose = \"After rejoin.\"\n";
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", new_card)
+                .expect("new post-rejoin save")
+                .state,
+            State::Waiting
+        );
+        let waiting_file = crew_waiting.join("drive-card.toml.json");
+        let before_bytes = std::fs::read(&waiting_file).expect("new waiting file exists");
+        let raced_after_rejoin =
+            hq.act_on_destination(pre_departure_dest_2, true, |target, key| {
+                keeper_settings::publish::save(target, key, CARD, sessions::now_ms())?;
+                keeper_settings::publish::publication(target, key, CARD)
+            });
+        assert_eq!(
+            raced_after_rejoin.state,
+            State::NotPublished,
+            "stale pre-departure Save resuming after rejoin must be refused via Arc::ptr_eq"
+        );
+        assert_eq!(
+            std::fs::read(&waiting_file).expect("new waiting file preserved"),
+            before_bytes,
+            "stale pre-departure Save must NEVER withdraw or overwrite a post-rejoin Save"
         );
         hq.shutdown().await;
     }
