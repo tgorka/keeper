@@ -3981,7 +3981,7 @@ pub struct RecordingFoldersVm {
     /// By where they lie, each `<profile id>/<path below that profile's recordings folder>`, in whatever
     /// capitals and Unicode form.
     pub of: Vec<String>,
-    /// And by their ids, where their documents say one.
+    /// And by their ids, where their documents say one, each `<profile id>/<id>`.
     #[serde(default)]
     pub sessions: Vec<String>,
 }

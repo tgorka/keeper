@@ -768,6 +768,11 @@ describe("what Recordings says", () => {
     const just = here({ status: ended, only: "spoken", saved: spoken });
     expect(just.face.rows[0]?.detail).toBe("Just saved");
     expect(just.reading.text).toBe("3 saved");
+    // Said to be silent since: it is left out like any other, however long ago nothing new was recorded.
+    const silent = { ...spoken, leftOut: [`40-Media/recordings/${FOLDER.slice(ROOT.length + 1)}`] };
+    const hidden = here({ status: ended, only: "spoken", saved: silent });
+    expect(hidden.face.rows).toHaveLength(1);
+    expect(hidden.reading.text).toBe("2 saved");
     const talk = { ...spoken, only: "conversation" as const };
     expect(here({ status: ended, only: "conversation", saved: talk }).face.rows).toHaveLength(1);
     expect(none.face.choices?.[0]?.options[0]?.id).toBe("all");
@@ -807,6 +812,7 @@ const device = vi.hoisted(() => ({
   recordingDestinationProfiles: vi.fn(),
   searchRecordings: vi.fn(),
   recordingsInDrives: vi.fn(),
+  recordingsSorted: vi.fn(),
   recordingsReconcileNow: vi.fn(),
   listenRecordingsReconciled: vi.fn(),
   listenRecordingRemoved: vi.fn(),

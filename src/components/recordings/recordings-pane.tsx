@@ -187,8 +187,10 @@ export function RecordingsPane() {
   const [folders, setFolders] = useState<RecordingFoldersVm | undefined>(undefined);
   // What could not be read of the kinds, said beside the count.
   const [kindNote, setKindNote] = useState<string | null>(null);
-  // The kind a person pressed last, which may still be on its way.
+  // The kind a person pressed last, which may still be on its way, and the one that is listed.
   const wanted = useRef<RecordingsOf | undefined>(undefined);
+  const listed = useRef<RecordingsOf | undefined>(undefined);
+  listed.current = kind;
   const kindSeq = useRef(0);
   const askKind = useCallback(async (only: RecordingsOf | undefined) => {
     kindSeq.current += 1;
@@ -214,7 +216,9 @@ export function RecordingsPane() {
     } catch (raw) {
       logFailure("recordings.kinds")(raw);
       // What was listed stands, under the kind it is of.
-      if (seq === kindSeq.current && only !== undefined) setKindNote(KINDS_UNREAD);
+      if (seq !== kindSeq.current || only === undefined) return;
+      wanted.current = listed.current;
+      setKindNote(KINDS_UNREAD);
     }
   }, []);
   useEffect(() => void askKind(undefined), [askKind]);

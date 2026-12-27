@@ -25,6 +25,7 @@ import {
 } from "@/hooks/use-recording-session";
 import type { NodeSlotProps } from "@/lib/contributions/nodes";
 import { logFailure } from "@/lib/failure";
+import { spelled } from "@/lib/folder-spelling";
 import { goToView } from "@/lib/go-to-view";
 import {
   type RecordingHitVm,
@@ -106,6 +107,8 @@ export interface SavedRecordings {
   /** The one kind these are of, where not every one was asked for; and how many there are of all. */
   only?: RecordingsOf;
   all?: number;
+  /** The folders left out of `rows` by that, as the drives name them. */
+  leftOut?: readonly string[];
   /** Something has said of a recording here what kind it is. */
   sorted?: boolean;
   /** Whose could not be read, as one sentence; nothing when all were. */
@@ -335,6 +338,10 @@ function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
 /** Whether only what is said to be of a kind is listed. Where silence is hidden, what nobody sorted stands. */
 const isOfOneKind = ({ only }: SavedRecordings) => only !== undefined && only !== "spoken";
 
+/** Whether the session in folder `path` is not listed because of its kind, and not because it is new. */
+const isLeftOut = ({ leftOut = [] }: SavedRecordings, path: string) =>
+  leftOut.some((folder) => `/${spelled(path)}`.endsWith(`/${spelled(folder)}`));
+
 /** The archive as rows, the session that just ended first and marked, one that runs left out. */
 function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
   const { status, saved } = state;
@@ -370,6 +377,8 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
     return { rows: [row, ...(own.under ?? []), ...others], total };
   }
   if (failed) return { rows: others, total };
+  if (saved !== null && saved !== "failed" && isLeftOut(saved, status.outputPath))
+    return { rows: others, total };
   // Saved a moment ago: the archive does not hold it yet, the disk does.
   const just: PlaceRow = {
     id: `session:${status.outputPath}`,
@@ -787,6 +796,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     saved !== "failed" &&
     // Of one kind it is not listed, saved or not.
     !isOfOneKind(saved) &&
+    !isLeftOut(saved, outputPath) &&
     // Its drive's rows may know it first: what plays it is the archive's to say.
     !saved.rows.some((hit) => hit.absolutePath !== "" && isSession(hit, status));
   useEffect(() => list?.expect(missing ? outputPath : null), [list, missing, outputPath]);

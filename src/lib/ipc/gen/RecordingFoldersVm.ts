@@ -14,6 +14,6 @@ stay: boolean,
  */
 of: Array<string>, 
 /**
- * And by their ids, where their documents say one.
+ * And by their ids, where their documents say one, each `<profile id>/<id>`.
  */
 sessions: Array<string>, };

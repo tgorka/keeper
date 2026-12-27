@@ -208,6 +208,12 @@ describe("RecordingsPane", () => {
     expect(await screen.findByText(/could not be read/)).toBeInTheDocument();
     expect(button("All")).toHaveAttribute("aria-pressed", "true");
 
+    // It is not asked for again behind the person's back.
+    recordingsSorted.mockImplementation(async (only?: string) => told(only));
+    await act(async () => reconciled?.());
+    expect(recordingsSorted).toHaveBeenLastCalledWith(undefined);
+    expect(button("All")).toHaveAttribute("aria-pressed", "true");
+
     // The index moves while the answer to a press is on its way: the press counts.
     let answer = (_: unknown) => {};
     recordingsSorted.mockImplementation(async (only?: string) => told(only));

@@ -28,7 +28,7 @@ describe("foldersOf", () => {
     expect(foldersOf(said, profiles)).toEqual({
       stay: true,
       of: ["tg/2026/one", "root/2026/three"],
-      sessions: ["outside.two"],
+      sessions: ["tg/outside.two"],
     });
     expect(foldersOf({ ...said, stay: false, drives: [] }, profiles)).toEqual({
       stay: false,

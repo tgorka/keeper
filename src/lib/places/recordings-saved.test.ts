@@ -14,6 +14,7 @@ const device = vi.hoisted(() => ({
   searchRecordings: vi.fn(),
   recordingDestinationProfiles: vi.fn(),
   recordingsInDrives: vi.fn(),
+  recordingsSorted: vi.fn(),
   listenRecordingsReconciled: vi.fn(async () => () => {}),
   listenRecordingRemoved: vi.fn(async () => () => {}),
   recordingsReconcileNow: vi.fn(async () => true),
@@ -460,6 +461,43 @@ describe("where the two do not agree", () => {
       "2026/2026-12-22 1703 plain",
     ]);
     expect(saved).toMatchObject({ total: 120, all: 121 });
+  });
+
+  it("counts what the index has of a drive that is behind, also where silence is hidden", () => {
+    const rows = [{ ...hit("alpha", "2026-12-22 1403 one"), profileId: "files-alpha" }];
+    const index = { rows, total: 120, inDrive: new Map([["files-alpha", 120]]) };
+    const behind = drive("alpha", [], { unread: true, ofAll: 0, leftOut: [] });
+    const { saved } = joined(index, [behind], PROFILES, "spoken");
+    expect(saved).toMatchObject({ total: 120, all: 120 });
+  });
+
+  it("asks the index for its newest without the silent ones, and for all of them again after", async () => {
+    device.recordingDestinationProfiles.mockResolvedValue(PROFILES);
+    device.recordingsInDrives.mockResolvedValue([drive("alpha", [], { sorted: true })]);
+    device.recordingsSorted.mockResolvedValue({
+      sorted: true,
+      stay: false,
+      drives: [{ profileId: PROFILES[0].id, recordings: [{ folder: `${KEPT}/2026/quiet` }] }],
+      unread: false,
+    });
+    device.searchRecordings.mockResolvedValue({ rows: [], total: 0 });
+    calendar.readMeetings.mockResolvedValue([]);
+    let latest: unknown = null;
+    const follow = followSaved(
+      () => {},
+      (next) => {
+        latest = next(latest as never);
+      },
+    );
+    const asked = () => device.searchRecordings.mock.lastCall?.[0];
+    await vi.waitFor(() => expect(latest).toMatchObject({ total: 0 }));
+    expect(asked()).not.toHaveProperty("folders");
+    follow.only("spoken");
+    const folders = { stay: false, of: [`${PROFILES[0].id}/2026/quiet`], sessions: [] };
+    await vi.waitFor(() => expect(asked()).toMatchObject({ folders }));
+    follow.only(undefined);
+    await vi.waitFor(() => expect(asked()).not.toHaveProperty("folders"));
+    follow.stop();
   });
 
   it("asks for a kind at once, and goes on saying how many there are of all", async () => {

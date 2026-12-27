@@ -672,11 +672,18 @@ pub fn search_recordings(
     conn: &Connection,
     filter: &RecordingFilter,
 ) -> Result<Vec<RecordingHit>, ArchiveError> {
+    page_of(conn, filter, &Predicates::of(conn, filter)?)
+}
+
+fn page_of(
+    conn: &Connection,
+    filter: &RecordingFilter,
+    predicates: &Predicates,
+) -> Result<Vec<RecordingHit>, ArchiveError> {
     let limit = filter
         .limit
         .unwrap_or(DEFAULT_LIMIT)
         .clamp(1, DEFAULT_LIMIT);
-    let predicates = Predicates::of(conn, filter)?;
     // `limit` is an i64 this function clamped, never caller text.
     let sql = format!(
         "SELECT {HIT_COLUMNS} FROM recordings{join}{where_sql} \
@@ -734,7 +741,10 @@ pub fn search_recordings(
 /// unfiltered count is a single covering scan of the `recordings` table rather
 /// than a walk through the index.
 pub fn count_recordings(conn: &Connection, filter: &RecordingFilter) -> Result<u32, ArchiveError> {
-    let predicates = Predicates::of(conn, filter)?;
+    count_of(conn, &Predicates::of(conn, filter)?)
+}
+
+fn count_of(conn: &Connection, predicates: &Predicates) -> Result<u32, ArchiveError> {
     let sql = format!(
         "SELECT COUNT(*) FROM recordings{join}{where_sql}",
         join = predicates.join,
@@ -780,9 +790,10 @@ fn sessions_named(
     for row in rows {
         let (session, profile, path) = row.map_err(unread)?;
         // One in a plain folder is in no drive, so no drive's word is of it.
-        let lies =
-            || profile.is_some_and(|profile| of.contains(&fold(&format!("{profile}/{path}"))));
-        if ids.contains(session.as_str()) || lies() {
+        let Some(profile) = profile else { continue };
+        let is_named = ids.contains(format!("{profile}/{session}").as_str())
+            || of.contains(&fold(&format!("{profile}/{path}")));
+        if is_named {
             named.push(session);
         }
     }
@@ -929,8 +940,9 @@ pub fn search_recording_vms(
             total: 0,
         });
     }
-    let total = count_recordings(conn, filter)?;
-    let hits = search_recordings(conn, filter)?;
+    let predicates = Predicates::of(conn, filter)?;
+    let total = count_of(conn, &predicates)?;
+    let hits = page_of(conn, filter, &predicates)?;
     // The camera runs beside the screen: its bytes count, its minutes do not.
     let mut totals_stmt = conn
         .prepare(
@@ -2469,8 +2481,13 @@ mod tests {
         // As a role spells the folder, or as the drive does.
         assert_eq!(days(true, &["alpha//2026/One"]), "A");
         // Of two folders that hold one recording the index took the other: its id says it.
-        assert_eq!(days_by(true, &["alpha/2026/copy"], &["01DEVICE-02B"]), "B");
-        assert_eq!(days_by(false, &[], &["01DEVICE-02B"]), "DCA");
+        assert_eq!(
+            days_by(true, &["alpha/2026/copy"], &["alpha/01DEVICE-02B"]),
+            "B"
+        );
+        assert_eq!(days_by(false, &[], &["alpha/01DEVICE-02B"]), "DCA");
+        // What one drive says of a recording is not said of another drive's.
+        assert_eq!(days_by(false, &[], &["beta/01DEVICE-02B"]), "DCBA");
         assert_eq!(days(false, &["alpha/2026/one"]), "DCB");
         assert_eq!(days(true, &[]), "");
         assert_eq!(days(false, &[]), "DCBA");

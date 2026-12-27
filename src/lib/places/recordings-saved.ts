@@ -18,11 +18,14 @@ import {
   recordingDestinationProfiles,
   recordingsInDrives,
   recordingsReconcileNow,
+  recordingsSorted,
   searchRecordings,
 } from "@/lib/ipc/client";
 import type { DriveRecordingVm } from "@/lib/ipc/gen/DriveRecordingVm";
+import type { RecordingFoldersVm } from "@/lib/ipc/gen/RecordingFoldersVm";
 import type { RecordingsOf } from "@/lib/ipc/gen/RecordingsOf";
 import { onTied, type RecordingOf, readMeetings, tieTo, untie } from "@/lib/meetings";
+import { foldersOf } from "@/lib/recording-kinds";
 import { AGAIN_MS } from "./drive-folders";
 import { driveName } from "./drive-name";
 import type { RecordingsState, SavedRecording, SavedRecordings } from "./recordings";
@@ -55,9 +58,16 @@ const EVERY = {
   limit: ROWS_READ,
 };
 
-/** The index's newest and which drive each is in: it answers that a drive at a time. */
-export async function readIndex(profiles: readonly RecordingProfileVm[]): Promise<Indexed> {
-  const { rows, total } = await searchRecordings(EVERY);
+/**
+ * The index's newest and which drive each is in: it answers that a drive at a time. `folders` narrows it: of
+ * hundreds that are silent it would answer nothing else.
+ */
+export async function readIndex(
+  profiles: readonly RecordingProfileVm[],
+  folders?: RecordingFoldersVm,
+): Promise<Indexed> {
+  const every = folders === undefined ? EVERY : { ...EVERY, folders };
+  const { rows, total } = await searchRecordings(every);
   const keptIn = new Map<string, string>();
   const inDrive = new Map<string, number>();
   const byDrive = new Map<string, SavedRecording[]>();
@@ -65,7 +75,7 @@ export async function readIndex(profiles: readonly RecordingProfileVm[]): Promis
     await Promise.all(
       profiles.map(async ({ id }) => {
         try {
-          const found = await searchRecordings({ ...EVERY, profileId: id });
+          const found = await searchRecordings({ ...every, profileId: id });
           inDrive.set(id, found.total);
           byDrive.set(
             id,
@@ -271,7 +281,9 @@ export function joined(
     const inIndex = index.inDrive.get(at.profileId) ?? found + nowhere + left;
     // The index lists a page: it may hold more of the drive than was compared here.
     total += Math.max((at.ofAll ?? at.total) + unsent, inIndex - nowhere) - inIndex;
-    shown += at.total + (kindless ? unsent : 0);
+    // The index may have more of a drive that is behind or was not read.
+    const more = Math.max(unsent, inIndex - nowhere - (at.ofAll ?? at.total));
+    shown += at.total + (kindless ? more : 0);
     compared += inIndex;
   }
   for (const hit of kindless ? index.rows : [])
@@ -285,7 +297,12 @@ export function joined(
     saved: {
       rows: list.slice(0, ROWS_READ).map(({ hit }) => hit),
       total: Math.max(only === undefined ? total : shown, least),
-      ...(only === undefined ? {} : { all: Math.max(total, least) }),
+      ...(only === undefined
+        ? {}
+        : {
+            all: Math.max(total, least),
+            leftOut: drives.flatMap((at) => (at.leftOut ?? []).map(({ folder }) => folder)),
+          }),
       unread: unreadSaid(drives),
       sorted: drives.some(({ sorted }) => sorted === true),
     },
@@ -355,7 +372,12 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
   let tries = 0;
   let readAtMs: number | null = null;
   /** What the index said last, and the drives that keep recordings then: it says itself when it moved. */
-  let held: { index: Indexed; profiles: readonly RecordingProfileVm[] } | null = null;
+  let held: {
+    index: Indexed;
+    profiles: readonly RecordingProfileVm[];
+    /** The index left out what the drives call silent. */
+    isSpoken: boolean;
+  } | null = null;
   let kind: RecordingsOf | undefined;
   let turn = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -426,9 +448,23 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
       return null;
     }
   };
-  const readHeld = async (current: () => boolean) => {
+  /** The folders of the silent ones; nothing where no drive says, and the rows leave out what they know. */
+  const readSilent = async (profiles: readonly RecordingProfileVm[]) => {
+    try {
+      return foldersOf(await recordingsSorted("spoken"), profiles);
+    } catch (raw) {
+      logFailure("places.recordings.silent")(raw);
+      return undefined;
+    }
+  };
+  const readHeld = async (current: () => boolean, isSpoken: boolean) => {
     const profiles = await readProfiles(current);
-    const read = { index: await readIndex(profiles ?? []), profiles: profiles ?? [] };
+    const silent = isSpoken ? await readSilent(profiles ?? []) : undefined;
+    const read = {
+      index: await readIndex(profiles ?? [], silent),
+      profiles: profiles ?? [],
+      isSpoken,
+    };
     if (current() && profiles !== null) held = read;
     return read;
   };
@@ -442,7 +478,7 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
     let whole = false;
     try {
       const [{ index, profiles }, drives] = await Promise.all([
-        held ?? readHeld(current),
+        held ?? readHeld(current, only === "spoken"),
         recordingsInDrives(only).catch((raw: unknown) => {
           logFailure("places.recordings.drives")(raw);
           return null;
@@ -499,6 +535,7 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
     only(next) {
       if (next === kind) return;
       kind = next;
+      if (held !== null && held.isSpoken !== (next === "spoken")) held = null;
       void again();
     },
     expect(folder) {

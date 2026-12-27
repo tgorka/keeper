@@ -35,8 +35,8 @@ export function foldersOf(
       .filter((path) => spelled(path.slice(0, deep).join("/")) === spelled(subfolder))
       .map((path) => [profileId, ...path.slice(deep)].join("/"));
   });
-  const sessions = drives.flatMap(({ recordings }) =>
-    recordings.flatMap(({ sessionId }) => sessionId ?? []),
+  const sessions = drives.flatMap(({ profileId, recordings }) =>
+    recordings.flatMap(({ sessionId }) => (sessionId ? [`${profileId}/${sessionId}`] : [])),
   );
   return { stay, of, sessions };
 }
