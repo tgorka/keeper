@@ -2352,8 +2352,21 @@ async fn signing_in_again_never_takes_the_persons_own_consent() {
     drop(shut);
     assert_eq!(raw().as_deref(), Some("1"), "and it still stays");
 
+    // Somebody else's sign-in drops the consent, and forgets nobody: the drives this device
+    // transcribes for ana wait on that list.
+    let place = Some(crate::arrivals_here::Place::On);
+    let list = crate::arrivals_here::ArrivalsHere::default().after(
+        &ana,
+        ACTOR,
+        "files:https://hq.example/alpha/notes",
+        place,
+    );
+    let kept = Ok(crate::arrivals_here::Kept::List(list.clone()));
+    let store = headless.store();
+    store.set_arrivals_here(&list).expect("a list");
     signs_in(&bob).await.expect("bob signs in");
     assert_eq!(raw().as_deref(), Some("unset"));
+    assert_eq!(store.arrivals_here(), kept);
     let nobody = json!({
         "command": "account_settings_preview_forget",
         "args": { "unless": "not a hash" },
