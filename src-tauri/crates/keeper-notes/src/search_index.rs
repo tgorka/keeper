@@ -439,12 +439,16 @@ impl SearchIndex {
             .map_or(true, |value| value.unwrap_or(0) != 0);
 
         if !has_vectors && !vectors_dirty && version >= VECTORS_SCRUBBED {
-            self.scrub = ScrubState::Clean;
+            // Even when logical state is clean, an interrupted or rolled-back
+            // older writer may have spilled vector pages into the WAL without
+            // committing `vectors_dirty`. Attempt a non-blocking truncate and
+            // fall back to persistent deferred retry if a reader holds the WAL.
+            self.try_finish_wal_truncate(true);
             return;
         }
         if !has_vectors && !vectors_dirty && version == SCRUB_WAL_PENDING {
             self.scrub = ScrubState::WalTruncatePending;
-            self.try_finish_wal_truncate();
+            self.try_finish_wal_truncate(false);
             return;
         }
         self.run_full_scrub(has_vectors, vectors_dirty, version);
@@ -491,10 +495,10 @@ impl SearchIndex {
         let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
         tracing::info!(took, "notes search index vectors and free pages scrubbed");
         self.scrub = ScrubState::WalTruncatePending;
-        self.try_finish_wal_truncate();
+        self.try_finish_wal_truncate(false);
     }
 
-    fn try_finish_wal_truncate(&mut self) {
+    fn try_finish_wal_truncate(&mut self, already_scrubbed: bool) {
         // Non-blocking checkpoint so a concurrent reader never stalls opening
         // or writes for `BUSY`; any `busy != 0` result stays pending on disk.
         let _ = self.conn.busy_timeout(Duration::ZERO);
@@ -505,6 +509,10 @@ impl SearchIndex {
 
         match result {
             Ok((0, log, _)) if log <= 0 => {
+                if already_scrubbed {
+                    self.scrub = ScrubState::Clean;
+                    return;
+                }
                 match self
                     .conn
                     .pragma_update(None, "user_version", VECTORS_SCRUBBED)
@@ -532,10 +540,24 @@ impl SearchIndex {
                     checkpointed,
                     "notes search index WAL truncate deferred while reader holds snapshot"
                 );
+                if already_scrubbed {
+                    let _ = self.conn.busy_timeout(Duration::ZERO);
+                    let _ = self
+                        .conn
+                        .pragma_update(None, "user_version", SCRUB_WAL_PENDING);
+                    let _ = self.conn.busy_timeout(BUSY);
+                }
                 self.scrub = ScrubState::WalTruncatePending;
             }
             Err(error) => {
                 tracing::warn!(%error, "notes search index WAL truncate failed; will retry");
+                if already_scrubbed {
+                    let _ = self.conn.busy_timeout(Duration::ZERO);
+                    let _ = self
+                        .conn
+                        .pragma_update(None, "user_version", SCRUB_WAL_PENDING);
+                    let _ = self.conn.busy_timeout(BUSY);
+                }
                 self.scrub = ScrubState::WalTruncatePending;
             }
         }
@@ -2329,6 +2351,168 @@ mod tests {
             drop(reopened);
             assert_eq!(occurrences_on_disk(&scratch, frag), (0, 0, 0));
             assert_eq!(occurrences_on_disk(&scratch, overflow), (0, 0, 0));
+        }
+    }
+
+    /// An interrupted or rolled-back older writer at `VECTORS_SCRUBBED` can
+    /// spill uncommitted vector pages into the WAL while rolling back
+    /// `vectors_dirty`. Reopening must still attempt a non-blocking WAL
+    /// truncate (and defer/retry on contention) so spilled bytes never persist.
+    #[test]
+    fn interrupted_older_writer_spilled_wal_is_truncated_on_reopen_and_retry() {
+        // Simulates an older build spilling uncommitted vector pages into `-wal`
+        // and rolling back (or crashing) without auto-checkpointing on clean
+        // last-connection close: snapshots `.db` + `-wal` while `old_writer` is
+        // still open, matching a SIGKILL or another open handle.
+        let spill_uncommitted_vectors = |target: &Scratch| -> Vec<u8> {
+            let source = Scratch::new();
+            let mut index = source.index();
+            for i in 0..16 {
+                add(
+                    &mut index,
+                    &format!("n{i}"),
+                    &format!("Harbour beacon note {i}"),
+                );
+            }
+            drop(index);
+
+            let mut raw = vec![0.0_f32; 16_384];
+            for (i, slot) in raw.iter_mut().enumerate() {
+                let x = i as f32 + 1.0;
+                *slot = (x * 0.371).sin() + (x * 0.013).cos();
+            }
+            let norm = normalize_vector(&raw).expect("norm");
+            let vec_bytes: Vec<u8> = norm.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let probe = vec_bytes[1024..2048].to_vec();
+
+            let old_writer = Connection::open(source.path()).expect("older writer");
+            old_writer
+                .execute_batch(
+                    "PRAGMA foreign_keys = ON;
+                     PRAGMA secure_delete = OFF;
+                     PRAGMA cache_size = 4;
+                     PRAGMA wal_autocheckpoint = 0;",
+                )
+                .expect("older pragmas");
+            let rowids: Vec<i64> = {
+                let mut stmt = old_writer
+                    .prepare("SELECT rowid FROM chunks ORDER BY rowid")
+                    .expect("chunk rowids");
+                stmt.query_map([], |r| r.get(0))
+                    .expect("query rowids")
+                    .map(|r| r.expect("rowid"))
+                    .collect()
+            };
+            assert!(rowids.len() >= 16, "need enough chunks to spill WAL pages");
+
+            // Commit one ordinary lexical frame into `-wal` first so a concurrent
+            // reader holds a real WAL read mark (mxFrame >= 1), then spill
+            // uncommitted vector pages past it and roll back.
+            old_writer
+                .execute(
+                    "UPDATE notes SET title = 'Committed before spill' WHERE id = 'n0'",
+                    [],
+                )
+                .expect("committed wal frame");
+
+            old_writer
+                .execute_batch("BEGIN IMMEDIATE;")
+                .expect("begin spill tx");
+            for chunk_rowid in rowids {
+                old_writer
+                    .execute(
+                        "INSERT INTO vectors(chunk_rowid, model, dim, vec) VALUES(?1, 'old-m', ?2, ?3)
+                         ON CONFLICT(chunk_rowid) DO UPDATE SET model=excluded.model, dim=excluded.dim, vec=excluded.vec",
+                        params![chunk_rowid, norm.len(), &vec_bytes],
+                    )
+                    .expect("spill insert");
+            }
+            // Rollback leaves 0 rows in `vectors`, `vectors_dirty == 0`,
+            // `user_version == VECTORS_SCRUBBED`, and spilled pages in `-wal`.
+            old_writer.execute_batch("ROLLBACK;").expect("rollback");
+            let ver = old_writer
+                .query_row("PRAGMA user_version", [], whole)
+                .expect("version");
+            assert_eq!(ver, VECTORS_SCRUBBED);
+            let vec_count: i64 = old_writer
+                .query_row("SELECT count(*) FROM vectors", [], |r| r.get(0))
+                .expect("count");
+            assert_eq!(vec_count, 0);
+            let dirty: Option<i64> = old_writer
+                .query_row(
+                    "SELECT value FROM scrub_meta WHERE key = 'vectors_dirty'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .expect("dirty");
+            assert_ne!(dirty, Some(1));
+
+            // Snapshot `.db` and `-wal` before `old_writer` closes cleanly.
+            std::fs::copy(source.path(), target.path()).expect("copy db");
+            std::fs::copy(
+                beside(&source.path(), "-wal"),
+                beside(&target.path(), "-wal"),
+            )
+            .expect("copy spilled wal");
+            drop(old_writer);
+
+            assert!(
+                occurrences_on_disk(target, &probe).1 > 0,
+                "expected spilled vector bytes in -wal after rollback/crash"
+            );
+            probe
+        };
+
+        // Case 1: uncontended reopen truncates the spilled WAL immediately.
+        {
+            let scratch = Scratch::new();
+            let probe = spill_uncommitted_vectors(&scratch);
+            let reopened = scratch.index();
+            assert_eq!(reopened.scrub, ScrubState::Clean);
+            assert_eq!(occurrences_on_disk(&scratch, &probe), (0, 0, 0));
+            let wal_len = std::fs::metadata(beside(&scratch.path(), "-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            assert_eq!(wal_len, 0, "spilled WAL must be truncated to 0 bytes");
+            assert!(!reopened.query("beacon", 10).expect("fts intact").is_empty());
+        }
+
+        // Case 2: reader holding a snapshot defers truncation; once released,
+        // the next lexical write retries and truncates the spilled WAL.
+        {
+            let scratch = Scratch::new();
+            let probe = spill_uncommitted_vectors(&scratch);
+            let reader = Connection::open_with_flags(
+                scratch.path(),
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .expect("reader");
+            reader
+                .execute_batch("BEGIN DEFERRED; SELECT count(*) FROM notes;")
+                .expect("hold snapshot");
+
+            let mut reopened = scratch.index();
+            assert_eq!(reopened.scrub, ScrubState::WalTruncatePending);
+            assert!(
+                occurrences_on_disk(&scratch, &probe).1 > 0,
+                "reader snapshot holds WAL until released"
+            );
+
+            reader.execute_batch("COMMIT;").expect("release snapshot");
+            drop(reader);
+
+            add(
+                &mut reopened,
+                "after",
+                "Fresh lexical write triggers WAL retry",
+            );
+            assert_eq!(reopened.scrub, ScrubState::Clean);
+            assert_eq!(occurrences_on_disk(&scratch, &probe), (0, 0, 0));
+            assert!(!reopened
+                .query("triggers", 10)
+                .expect("fts intact")
+                .is_empty());
         }
     }
 

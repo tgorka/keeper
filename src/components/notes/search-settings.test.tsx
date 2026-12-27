@@ -1,14 +1,13 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { EmbeddingModelVm } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { notesSearchStateStore } from "@/lib/stores/notes-search-state";
 import { NOTES_MEANING_OFF_NOTICE, SearchSettingsSection } from "./search-settings";
 
 const mocks = vi.hoisted(() => ({
   names: ["index.md", "agents.md"],
-  model: { provider: "p", model: "nomic" } as EmbeddingModelVm | null,
   setNames: vi.fn(),
+  getModel: vi.fn(),
   setModel: vi.fn(),
   providersList: vi.fn(),
   providerModels: vi.fn(),
@@ -20,7 +19,7 @@ vi.mock("@/lib/ipc/client", () => ({
     mocks.setNames(names);
     mocks.names = names.length ? ["custom.md", "log.md"] : [];
   },
-  notesEmbeddingModelGet: async () => mocks.model,
+  notesEmbeddingModelGet: async () => mocks.getModel(),
   notesEmbeddingModelSet: async (model: unknown) => {
     mocks.setModel(model);
   },
@@ -30,7 +29,6 @@ vi.mock("@/lib/ipc/client", () => ({
 beforeEach(() => {
   capabilitiesStore.getState().applySnapshot({ ...DEFAULT_CAPABILITIES, trayIcon: true });
   mocks.names = ["index.md", "agents.md"];
-  mocks.model = { provider: "p", model: "nomic" };
   vi.clearAllMocks();
   notesSearchStateStore.setState({ byVault: {} });
 });
@@ -45,24 +43,15 @@ it("round-trips comma-separated names, dropping empty and padded segments", asyn
   fireEvent.keyDown(input, { key: "Enter" });
   await waitFor(() => expect(mocks.setNames).toHaveBeenLastCalledWith([]));
 });
-it("disables the embedding selector, states Notes is words-only, and never queries providers", async () => {
-  render(<SearchSettingsSection open />);
-  expect(await screen.findByText(NOTES_MEANING_OFF_NOTICE)).toBeInTheDocument();
-  expect(
-    await screen.findByText("Saved model p · nomic is kept in settings but not used."),
-  ).toBeInTheDocument();
-  expect(screen.getByRole("combobox", { name: "Embedding model" })).toBeDisabled();
-  expect(mocks.providersList).not.toHaveBeenCalled();
-  expect(mocks.providerModels).not.toHaveBeenCalled();
-  expect(mocks.setModel).not.toHaveBeenCalled();
-});
-it("omits the saved-model status when no embedding model is saved", async () => {
-  mocks.model = null;
+it("disables the embedding selector, states Notes is words-only, and never reads embedding settings or providers", async () => {
   render(<SearchSettingsSection open />);
   expect(await screen.findByDisplayValue("index.md, agents.md")).toBeInTheDocument();
   expect(screen.getByText(NOTES_MEANING_OFF_NOTICE)).toBeInTheDocument();
-  expect(screen.queryByText(/Saved model/)).not.toBeInTheDocument();
   expect(screen.getByRole("combobox", { name: "Embedding model" })).toBeDisabled();
+  expect(mocks.getModel).not.toHaveBeenCalled();
+  expect(mocks.setModel).not.toHaveBeenCalled();
+  expect(mocks.providersList).not.toHaveBeenCalled();
+  expect(mocks.providerModels).not.toHaveBeenCalled();
 });
 it("shows search refusal sentences", () => {
   notesSearchStateStore.getState().apply({

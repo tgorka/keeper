@@ -10,12 +10,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { logFailure } from "@/lib/failure";
-import {
-  type EmbeddingModelVm,
-  notesEmbeddingModelGet,
-  notesServiceFileNamesGet,
-  notesServiceFileNamesSet,
-} from "@/lib/ipc/client";
+import { notesServiceFileNamesGet, notesServiceFileNamesSet } from "@/lib/ipc/client";
 import { useCapabilitiesStore, useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useSettingLocked } from "@/lib/stores/config-layers";
 import { useNotesSearchState } from "@/lib/stores/notes-search-state";
@@ -28,7 +23,6 @@ const NONE = "none";
 export function SearchSettingsSection({ open }: { open: boolean }) {
   const [names, setNames] = useState("");
   const [savedNames, setSavedNames] = useState("");
-  const [model, setModel] = useState<EmbeddingModelVm | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
   const serviceFilesLocked = useSettingLocked("notes.service_file_names");
@@ -42,12 +36,11 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
     let live = true;
     setLoaded(false);
     setError(null);
-    void Promise.all([notesServiceFileNamesGet(), notesEmbeddingModelGet()])
-      .then(([files, value]) => {
+    void notesServiceFileNamesGet()
+      .then((files) => {
         if (!live) return;
         setNames(files.join(", "));
         setSavedNames(files.join(", "));
-        setModel(value);
         setLoaded(true);
       })
       .catch((raw: unknown) => {
@@ -79,7 +72,6 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
       setSaving(false);
     }
   };
-  const selected = model ? JSON.stringify([model.provider, model.model]) : NONE;
   const refusals = [
     ...new Set(
       Object.values(states)
@@ -119,25 +111,15 @@ export function SearchSettingsSection({ open }: { open: boolean }) {
       {showEmbedding && (
         <div className="flex flex-col gap-1.5">
           <Label htmlFor="notes-embedding-model">Embedding model</Label>
-          <Select value={selected} disabled>
+          <Select value={NONE} disabled>
             <SelectTrigger id="notes-embedding-model">
               <SelectValue placeholder="None — search by words only" />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={NONE}>None — search by words only</SelectItem>
-              {model && (
-                <SelectItem value={selected}>
-                  {model.provider} · {model.model} (inactive)
-                </SelectItem>
-              )}
             </SelectContent>
           </Select>
           <p className="text-muted-foreground text-sm">{NOTES_MEANING_OFF_NOTICE}</p>
-          {model && (
-            <p role="status" className="text-muted-foreground text-sm">
-              Saved model {model.provider} · {model.model} is kept in settings but not used.
-            </p>
-          )}
           {refusals.map((sentence) => (
             <p key={sentence} role="status" className="text-destructive text-sm">
               {sentence}

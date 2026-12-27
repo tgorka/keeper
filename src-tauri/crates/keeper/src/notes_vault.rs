@@ -5492,7 +5492,9 @@ mod tests {
         // `providers :: embed` or `embed :: embed (` cannot slip past.
         let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         let embed_call = concat!("embed", "::embed(");
+        let discover_call = concat!("discover", "::models(");
         let providers_embed = concat!("providers", "::embed");
+        let providers_discover = concat!("providers", "::discover");
         let providers_glob = concat!("providers", "::*");
         let providers_group = concat!("providers", "::{");
         let embeddings_route = concat!("v1/", "embeddings");
@@ -5503,8 +5505,14 @@ mod tests {
         if compact.contains(embed_call) {
             found.push("embed::embed(");
         }
+        if compact.contains(discover_call) {
+            found.push("discover::models(");
+        }
         if compact.contains(providers_embed) {
             found.push("providers::embed");
+        }
+        if compact.contains(providers_discover) {
+            found.push("providers::discover");
         }
         if compact.contains(providers_glob) {
             found.push("providers::*");
@@ -5538,7 +5546,7 @@ mod tests {
                     _ => {}
                 }
             }
-            let mentions_embed = top_level_entries.into_iter().any(|entry| {
+            let mentions_blocked = top_level_entries.into_iter().any(|entry| {
                 let head = entry
                     .split('{')
                     .next()
@@ -5546,10 +5554,14 @@ mod tests {
                     .split("as")
                     .next()
                     .unwrap_or(entry);
-                head == "embed" || head.starts_with("embed::") || head == "*"
+                head == "embed"
+                    || head.starts_with("embed::")
+                    || head == "discover"
+                    || head.starts_with("discover::")
+                    || head == "*"
             });
-            if mentions_embed {
-                found.push("providers::{..., embed}");
+            if mentions_blocked {
+                found.push("providers::{..., embed|discover}");
                 break;
             }
             let Some(close) = end else {
@@ -5607,6 +5619,10 @@ mod tests {
         assert!(notes_embed_violations(&benign_providers, false).is_empty());
         let spaced = format!("fn f() {{ {} :: embed (c, e, r); }}", "embed");
         assert!(!notes_embed_violations(&spaced, false).is_empty());
+        let discover_direct = format!("fn f() {{ {}::models(c, e); }}", "discover");
+        assert!(!notes_embed_violations(&discover_direct, false).is_empty());
+        let discover_grouped = format!("use keeper_core::{}::{{store, discover}};", "providers");
+        assert!(!notes_embed_violations(&discover_grouped, false).is_empty());
         let in_test_only = format!(
             "// {}::embed(comment)\nfn prod() {{}}\n#[cfg(test)]\nmod tests {{\n    fn t() {{ let _ = \"}}\"; {}::embed(c, e, r); }}\n}}\n",
             "providers", "embed"
