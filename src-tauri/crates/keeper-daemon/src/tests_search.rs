@@ -1175,8 +1175,9 @@ async fn background_warmer_populates_private_db_without_transfers_and_stops_clea
     tokio::task::spawn_blocking(move || stop_ref.stop_search())
         .await
         .expect("stop");
-    // Stress rapid bind + stop cycles on a fresh warmer to verify worker join
-    // deterministically releases every Arc<Hq> and Arc<dyn Replica> capture.
+    // Stress rapid bind + concurrent dual-caller stop cycles on a fresh warmer
+    // to verify shutdown serialization and deterministic release of every
+    // Arc<Hq> and Arc<dyn Replica> handle before ANY caller of `stop()` returns.
     let sources = hq.sources();
     let baseline_hq = Arc::strong_count(&hq);
     let baseline_replica = Arc::strong_count(&sources[0].replica);
@@ -1193,10 +1194,44 @@ async fn background_warmer_populates_private_db_without_transfers_and_stops_clea
                 Arc::clone(&shell),
             );
         }
-        let w = Arc::clone(&warmer);
-        tokio::task::spawn_blocking(move || w.stop())
-            .await
-            .expect("join stop");
+        let w1 = Arc::clone(&warmer);
+        let w2 = Arc::clone(&warmer);
+        let hq1 = Arc::clone(&hq);
+        let hq2 = Arc::clone(&hq);
+        let r1 = Arc::clone(&sources[0].replica);
+        let r2 = Arc::clone(&sources[0].replica);
+        let ((), ()) = tokio::join!(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    w1.stop();
+                    assert!(
+                        Arc::strong_count(&hq1) <= baseline_hq + 2,
+                        "caller 1 saw unreleased Hq handles after stop"
+                    );
+                    assert!(
+                        Arc::strong_count(&r1) <= baseline_replica + 2,
+                        "caller 1 saw unreleased replica handles after stop"
+                    );
+                })
+                .await
+                .expect("join stop 1");
+            },
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    w2.stop();
+                    assert!(
+                        Arc::strong_count(&hq2) <= baseline_hq + 2,
+                        "caller 2 saw unreleased Hq handles after stop"
+                    );
+                    assert!(
+                        Arc::strong_count(&r2) <= baseline_replica + 2,
+                        "caller 2 saw unreleased replica handles after stop"
+                    );
+                })
+                .await
+                .expect("join stop 2");
+            },
+        );
         assert_eq!(
             Arc::strong_count(&hq),
             baseline_hq,

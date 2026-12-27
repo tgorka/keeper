@@ -25,6 +25,7 @@
 //! are shown.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use keeper_files_api::rules::is_reserved_drive_key;
 use keeper_graph_api::{
@@ -32,9 +33,14 @@ use keeper_graph_api::{
     GraphSearchMode, GraphSearchPartVm, GraphSearchReason, GraphSearchVm, Search, SearchIndex,
     SearchQuestion, SearchRanked, Until, NEAREST,
 };
-use keeper_ports::{LinkState, Source};
+use keeper_ports::{
+    BlobBody, CommandResult, Covered, Delivery, LinkState, Peer, RefusedCommit, Replica,
+    ReplicaError, ReplicaState, RowOp, RowWrites, Source, Unit, UploadRefusal, WindowBase,
+    WindowState,
+};
 use keeper_runtime_api::OpError;
 use serde_json::{Map, Value};
+use tokio::sync::watch;
 
 use crate::find::{self, Parsed, Scope};
 use crate::module::river_error;
@@ -60,6 +66,202 @@ const FURTHER: usize = 10;
 /// Without a filter an index is asked for this many of the nearest: some are
 /// gone since it read them, and some are the graph's own definitions.
 const NEAREST_ASKED: usize = 2 * NEAREST;
+
+/// Wraps a [`Replica`] so every SQL query anywhere inside `graph.search`
+/// aborts immediately with zero inner queries once `until` expires.
+struct UntilReplica {
+    inner: Arc<dyn Replica>,
+    until: Until,
+}
+
+impl UntilReplica {
+    fn check(&self) -> Result<(), ReplicaError> {
+        if self.until.over() {
+            return Err(ReplicaError::Client("search_too_long".to_owned()));
+        }
+        Ok(())
+    }
+}
+
+impl Replica for UntilReplica {
+    fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+        self.inner.mutate(ops)
+    }
+
+    fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.check()?;
+        self.inner.query(sql, params)
+    }
+
+    fn query_at(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<(Vec<Map<String, Value>>, Option<String>), ReplicaError> {
+        self.check()?;
+        self.inner.query_at(sql, params)
+    }
+
+    fn query_covered(
+        &self,
+        sql: &str,
+        params: &[Value],
+        base: &WindowBase,
+        units: &[String],
+    ) -> Result<Covered, ReplicaError> {
+        self.check()?;
+        self.inner.query_covered(sql, params, base, units)
+    }
+
+    fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.inner.subscribe(unit)
+    }
+
+    fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+        self.inner.set_window(base, units)
+    }
+
+    fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+        self.inner.window_state(base)
+    }
+
+    fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+        self.inner.set_presence(scope_key, doc)
+    }
+
+    fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+        self.inner.presence(scope_key)
+    }
+
+    fn commit_with_blobs(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.commit_with_blobs(blobs, ops)
+    }
+
+    fn commit_with_blobs_superseding(
+        &self,
+        blobs: Vec<BlobBody>,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner
+            .commit_with_blobs_superseding(blobs, ops, earlier)
+    }
+
+    fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.fetch_blob(blob)
+    }
+
+    fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.cached_blob(blob)
+    }
+
+    fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+        self.inner.delivery(commit_id)
+    }
+
+    fn row_writes(
+        &self,
+        table: &str,
+        row_id: &str,
+        field: Option<&str>,
+    ) -> Result<RowWrites, ReplicaError> {
+        self.inner.row_writes(table, row_id, field)
+    }
+
+    fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.row_unheard(table, row_id)
+    }
+
+    fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+        self.inner.refused_commits(table)
+    }
+
+    fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+        self.inner.granted(table, variable)
+    }
+
+    fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+        self.inner.revoked_units(base)
+    }
+
+    fn upload_refusals(&self) -> Vec<UploadRefusal> {
+        self.inner.upload_refusals()
+    }
+
+    fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+        self.inner.blob_cache_bytes()
+    }
+
+    fn mutate_superseding(
+        &self,
+        ops: Vec<RowOp>,
+        earlier: Vec<String>,
+    ) -> Result<String, ReplicaError> {
+        self.inner.mutate_superseding(ops, earlier)
+    }
+
+    fn remote_query(
+        &self,
+        operation_id: &str,
+        params: Value,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        self.check()?;
+        self.inner.remote_query(operation_id, params)
+    }
+
+    fn remote_command(
+        &self,
+        operation_id: &str,
+        request_id: &str,
+        params: Value,
+    ) -> Result<CommandResult, ReplicaError> {
+        self.inner.remote_command(operation_id, request_id, params)
+    }
+
+    fn sync_now(&self) {
+        self.inner.sync_now();
+    }
+
+    fn state(&self) -> ReplicaState {
+        self.inner.state()
+    }
+
+    fn watch(&self) -> watch::Receiver<ReplicaState> {
+        self.inner.watch()
+    }
+
+    fn close(&self) {
+        self.inner.close();
+    }
+
+    fn join(&self) -> bool {
+        self.inner.join()
+    }
+}
+
+fn bounded_source(source: &Source, until: Option<&Until>) -> Source {
+    match until {
+        Some(until) => Source {
+            replica: Arc::new(UntilReplica {
+                inner: Arc::clone(&source.replica),
+                until: until.clone(),
+            }),
+            ..source.clone()
+        },
+        None => source.clone(),
+    }
+}
+
+fn search_error(error: RiverError, until: Option<&Until>) -> OpError {
+    if until.is_some_and(Until::over) {
+        return asked::too_long();
+    }
+    river_error(error)
+}
 
 /// One page of `input` over `source`.
 ///
@@ -108,10 +310,11 @@ pub fn search(
         nearest: (!filters.of_nodes()).then_some(NEAREST_ASKED),
         until: until.cloned(),
     };
-    let graph = Graph::new(source.replica.as_ref(), &source.database);
+    let bounded = bounded_source(source, until);
+    let graph = Graph::new(bounded.replica.as_ref(), &bounded.database);
     let reader = Reader {
         graph: &graph,
-        domain: &source.database,
+        domain: &bounded.database,
     };
     let mut scope = None;
     let there = loop {
@@ -122,7 +325,7 @@ pub fn search(
             return Err(asked::too_long());
         }
         let Some(ranking) = ranking else {
-            let mut answer = by_name(source, input, text, until)?;
+            let mut answer = by_name(&bounded, input, text, until)?;
             answer.index.problem =
                 index.and_then(|index| index.problem(&input.target.server, &source.database));
             if until.is_some_and(Until::over) {
@@ -131,7 +334,7 @@ pub fn search(
             return Ok(answer);
         };
         if scope.is_none() {
-            scope = find::scope(&reader, &filters).map_err(river_error)?;
+            scope = find::scope(&reader, &filters).map_err(|e| search_error(e, until))?;
             if until.is_some_and(Until::over) {
                 return Err(asked::too_long());
             }
@@ -145,7 +348,7 @@ pub fn search(
             ranking.ranked,
             until,
         )
-        .map_err(river_error)?
+        .map_err(|e| search_error(e, until))?
         else {
             return Err(asked::too_long());
         };
@@ -161,8 +364,8 @@ pub fn search(
     if until.is_some_and(Until::over) {
         return Err(asked::too_long());
     }
-    let Some(page) =
-        Page::of(&reader, &filters, scope.as_ref(), there, until).map_err(river_error)?
+    let Some(page) = Page::of(&reader, &filters, scope.as_ref(), there, until)
+        .map_err(|e| search_error(e, until))?
     else {
         return Err(asked::too_long());
     };
@@ -475,7 +678,8 @@ fn by_name(
     }
     let text: String = text.chars().take(find::MAX_TEXT).collect();
     let asked = find::parse(&narrowed(input, Some(text.clone())))?.no_definitions();
-    let Some(page) = find::find_until(source, &asked, until).map_err(river_error)? else {
+    let Some(page) = find::find_until(source, &asked, until).map_err(|e| search_error(e, until))?
+    else {
         return Err(asked::too_long());
     };
     if until.is_some_and(Until::over) {

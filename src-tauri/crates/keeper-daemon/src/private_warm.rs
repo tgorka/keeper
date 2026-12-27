@@ -386,18 +386,19 @@ impl Warmer {
 
     /// Stop background warming for good and join the managed worker thread so
     /// every replica, `Hq`, and shell handle is released before returning.
+    /// Serialized on `worker` (after releasing `state`) so concurrent callers
+    /// never return before the join completes.
     pub(crate) fn stop(&self) {
-        let handle = {
-            let mut worker = lock(&self.worker);
+        let mut worker = lock(&self.worker);
+        {
             let mut state = lock(&self.state);
             state.stopped = true;
             state.binding += 1;
             state.cancel.store(true, Ordering::Release);
             state.pending = None;
             self.moved.notify_all();
-            worker.take()
-        };
-        if let Some(handle) = handle {
+        }
+        if let Some(handle) = worker.take() {
             let _ = handle.join();
         }
     }

@@ -1519,6 +1519,234 @@ fn chunked_candidate_validation_stops_promptly_when_until_expires() {
     assert!(name_matched.load(Ordering::SeqCst), "name query ran");
     assert_eq!(err.code, ErrorCode::DeadlineExceeded);
     assert_eq!(err.reason, "search_too_long");
+
+    // 3. Deep collection hierarchy: cancelling on the 2nd parent query during
+    // `Reader::path` must execute ZERO additional SQL queries in both ranked
+    // pagination and name-only fallback.
+    let deep_dir = tempdir().expect("dir");
+    let deep_replica = open(deep_dir.path());
+    let mut ops = vec![node(
+        ROOT,
+        "Collection",
+        "Harbour",
+        json!({"okf:profile_version": 2}),
+    )];
+    let mut prev = ROOT;
+    for depth in 1..=50u32 {
+        let col = 10_000 + depth;
+        ops.push(node(
+            col,
+            "Collection",
+            &format!("Depth {depth}"),
+            json!({}),
+        ));
+        ops.push(edge(20_000 + depth, "contains", prev, col, json!({})));
+        prev = col;
+    }
+    let leaf = 30_001u32;
+    ops.push(node(leaf, "Resource", "Deep Tide Chart", json!({})));
+    ops.push(edge(40_001, "contains", prev, leaf, json!({})));
+    deep_replica.mutate(ops).expect("seeded deep tree");
+
+    struct DeepPathReplica {
+        inner: Arc<dyn Replica>,
+        off: Arc<AtomicBool>,
+        parent_queries: Arc<AtomicUsize>,
+        after_cancel: Arc<AtomicUsize>,
+    }
+    impl Replica for DeepPathReplica {
+        fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            if self.off.load(Ordering::SeqCst) {
+                self.after_cancel.fetch_add(1, Ordering::SeqCst);
+            }
+            if sql.contains("AS child") && sql.contains("n.kind = 'Collection'") {
+                let seen = self.parent_queries.fetch_add(1, Ordering::SeqCst) + 1;
+                if seen == 2 {
+                    self.off.store(true, Ordering::SeqCst);
+                }
+            }
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn commit_with_blobs_superseding(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner
+                .commit_with_blobs_superseding(blobs, ops, earlier)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.row_unheard(table, row_id)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let deep_index = Told {
+        ranked: Mutex::new(Some(vec![hit(
+            Some(leaf),
+            None,
+            1_000_000,
+            "Deep Tide Chart",
+        )])),
+        asked: Mutex::default(),
+    };
+    for (label, idx) in [
+        ("ranked", Some(&deep_index as &dyn SearchIndex)),
+        ("name-only", None),
+    ] {
+        let off = Arc::new(AtomicBool::new(false));
+        let parent_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let deep_source = Source {
+            database: DB.to_owned(),
+            replica: Arc::new(DeepPathReplica {
+                inner: Arc::clone(&deep_replica) as Arc<dyn Replica>,
+                off: Arc::clone(&off),
+                parent_queries: Arc::clone(&parent_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let deep_until = Until {
+            at: Instant::now() + Duration::from_secs(60),
+            off,
+        };
+        let err = search(&deep_source, &input, idx, Some(&deep_until))
+            .expect_err("deep path cancellation must fail");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{label}");
+        assert_eq!(err.reason, "search_too_long", "{label}");
+        assert_eq!(
+            parent_queries.load(Ordering::SeqCst),
+            2,
+            "{label}: expected cancellation on 2nd parent query"
+        );
+        assert_eq!(
+            after_cancel.load(Ordering::SeqCst),
+            0,
+            "{label}: must execute zero SQL queries after cancellation"
+        );
+    }
 }
 
 /// An index that is there and cannot be read.

@@ -509,11 +509,12 @@ pub(crate) fn find_until(
             Some(index) => *index,
             None => {
                 let path: Vec<GraphRiverNodeVm> = match holder {
-                    Some(holder) => reader
-                        .path(root.as_ref(), holder)?
-                        .into_iter()
-                        .map(|item| item.node)
-                        .collect(),
+                    Some(holder) => {
+                        let Some(items) = reader.path_until(root.as_ref(), holder, until)? else {
+                            return Ok(None);
+                        };
+                        items.into_iter().map(|item| item.node).collect()
+                    }
                     None => Vec::new(),
                 };
                 groups.push(GraphFindGroupVm {
@@ -671,7 +672,9 @@ pub(crate) fn placed(
         }
         let holder = holders.get(item.id());
         if let Some(holder) = holder.filter(|holder| !paths.contains_key(holder.id())) {
-            let path = reader.path(root.as_ref(), holder)?;
+            let Some(path) = reader.path_until(root.as_ref(), holder, until)? else {
+                return Ok(None);
+            };
             paths.insert(
                 holder.id(),
                 path.into_iter().map(|item| item.node).collect(),

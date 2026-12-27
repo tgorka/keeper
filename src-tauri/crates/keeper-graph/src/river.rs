@@ -50,7 +50,7 @@ use keeper_graph_api::{
     GraphInspectorPropertyVm, GraphLocatorVm, GraphLock, GraphPropertyVm, GraphRiverBankVm,
     GraphRiverEdgeVm, GraphRiverFrameVm, GraphRiverLayout, GraphRiverLinkVm, GraphRiverNodeVm,
     GraphRiverPriority, GraphRiverRole, GraphRiverRowVm, GraphRiverStoneVm, GraphStandsFor,
-    GraphStoneMode, GraphStoneViewVm, GraphValueKind, GraphViewNodeVm, GraphWriter, River,
+    GraphStoneMode, GraphStoneViewVm, GraphValueKind, GraphViewNodeVm, GraphWriter, River, Until,
     RIVER_LIMITS,
 };
 use keeper_ports::server::ServerUrl;
@@ -844,9 +844,23 @@ impl Reader<'_> {
     /// From `root` to `focus` by `contains` edges, the shortest way; a focus
     /// not under the root has the chain of its first collections.
     pub(crate) fn path(&self, root: Option<&Item>, focus: &Item) -> Result<Vec<Item>, ReadError> {
+        Ok(self.path_until(root, focus, None)?.unwrap_or_default())
+    }
+
+    /// [`Reader::path`], stopping early and returning `Ok(None)` when `until`
+    /// has passed before a parent traversal step.
+    pub(crate) fn path_until(
+        &self,
+        root: Option<&Item>,
+        focus: &Item,
+        until: Option<&Until>,
+    ) -> Result<Option<Vec<Item>>, ReadError> {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
         if let Some(root) = root {
             if root.id() == focus.id() {
-                return Ok(vec![focus.clone()]);
+                return Ok(Some(vec![focus.clone()]));
             }
             // Each collection reached, with the member it was reached from.
             let mut toward: HashMap<String, (Item, String)> = HashMap::new();
@@ -855,6 +869,9 @@ impl Reader<'_> {
             for _ in 0..MAX_DEPTH {
                 if frontier.is_empty() {
                     break;
+                }
+                if until.is_some_and(Until::over) {
+                    return Ok(None);
                 }
                 let mut next = Vec::new();
                 for (child, parent) in self.parents(&frontier)? {
@@ -874,7 +891,7 @@ impl Reader<'_> {
                             at = child.clone();
                         }
                         out.push(focus.clone());
-                        return Ok(out);
+                        return Ok(Some(out));
                     }
                     next.push(id);
                 }
@@ -886,6 +903,9 @@ impl Reader<'_> {
         let mut seen: HashSet<String> = HashSet::from([focus.node.id.clone()]);
         let mut at = focus.node.id.clone();
         for _ in 0..MAX_DEPTH {
+            if until.is_some_and(Until::over) {
+                return Ok(None);
+            }
             let Some((_, parent)) = self.parents(std::slice::from_ref(&at))?.into_iter().next()
             else {
                 break;
@@ -897,7 +917,7 @@ impl Reader<'_> {
             chain.push(parent);
         }
         chain.reverse();
-        Ok(chain)
+        Ok(Some(chain))
     }
 
     /// `owner`'s active members of `which` kind at or above `threshold`,
