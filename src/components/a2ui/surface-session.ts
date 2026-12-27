@@ -28,6 +28,7 @@ import type { A2uiMessage } from "@/lib/ipc/gen/A2uiMessage";
 import {
   type A2uiListenMeta,
   type A2uiMirror,
+  isNumericDraftRoot,
   mixedDraftContainersOf,
   prepareSurfaceDraft,
   useA2uiSurfaceEntry,
@@ -175,7 +176,8 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const entry = mirror.store.getState().surfaces[surfaceId];
       const mixed =
         entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
-      const draft = prepareSurfaceDraft(mirror.draft(surfaceId), mixed);
+      const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
+      const draft = prepareSurfaceDraft(mirror.draft(surfaceId), mixed, numericRoot);
       if (draft !== undefined && processor.getSurface(surfaceId) !== undefined) {
         applyingHydratedDraft = true;
         try {
@@ -257,7 +259,9 @@ export function useSurfaceSession(mirror: A2uiMirror, surfaceId: string): Surfac
       const entry = mirror.store.getState().surfaces[surfaceId];
       const mixed =
         entry !== undefined ? mixedDraftContainersOf(entry.components) : new Set<string>();
-      const nextDraft = prepareSurfaceDraft(hydrated, mixed) ?? {};
+      const numericRoot = entry !== undefined && isNumericDraftRoot(entry.components);
+      const nextDraft =
+        prepareSurfaceDraft(hydrated, mixed, numericRoot) ?? (numericRoot ? [] : {});
       applyingHydratedDraft = true;
       try {
         process([

@@ -253,4 +253,50 @@ describe("the A2UI transport over the Core API (E01-REQ-08, E01-REQ-18)", () => 
     });
     expect(answer).toEqual({ surface_id: "triage_1" });
   });
+
+  it("propagates per-watch opening status across automatic fell_behind reconnects so equal-revision owner switches replace drafts", async () => {
+    logged.length = 0;
+    const fake = core();
+    const surfaceId = "reconnect_form";
+    const components = [
+      { id: "root", component: "Column", children: ["first"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+    ];
+    let turn = 1;
+    vi.mocked(fake.transport.call).mockImplementation(async () => ({
+      surface_id: surfaceId,
+      typed: { "/draft/a": turn === 1 ? "alpha-only" : "beta-saved" },
+      turn,
+    }));
+    const openingBatch = (batchTurn: number): A2uiBatchVm => ({
+      surfaceId,
+      revision: 1,
+      turn: batchTurn,
+      messages: [
+        { version: "1.0", createSurface: { surfaceId, catalogId: "keeper:a2ui/v1" } },
+        { version: "1.0", updateComponents: { surfaceId, components } },
+        { version: "1.0", updateDataModel: { surfaceId, path: "/state", value: {} } },
+      ],
+    });
+
+    const mirror = createA2uiMirror(createCoreA2uiTransport(fake.client), { report: vi.fn() });
+    mirror.start();
+    await flush();
+    fake.answer(1);
+    fake.event(openingBatch(1));
+    fake.boundary(1);
+    await flush();
+    expect(mirror.draft(surfaceId)).toEqual({ a: "alpha-only" });
+
+    fake.end(FELL_BEHIND);
+    await flush();
+    expect(fake.watches).toHaveLength(2);
+    turn = 2;
+    fake.answer(2);
+    fake.event(openingBatch(2));
+    fake.boundary(1);
+    await flush();
+    expect(mirror.draft(surfaceId)).toEqual({ a: "beta-saved" });
+    mirror.dispose();
+  });
 });

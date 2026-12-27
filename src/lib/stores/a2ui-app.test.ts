@@ -637,5 +637,52 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
     } finally {
       vi.useRealTimers();
     }
+
+    // 6. Dismissal or shutdown begun before edit 2 must fail if edit 2 is discarded at owner switch.
+    for (const mode of ["dismiss", "shutdown"] as const) {
+      vi.useFakeTimers();
+      try {
+        const form = [
+          { id: "root", component: "Column", children: ["first"] },
+          { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/a" } },
+        ];
+        const base = createMemoryA2uiTransport();
+        base.setOwner("alpha");
+        base.agent.upsert("dismiss_edit2_discard", { components: form });
+        let releaseKeep!: () => void;
+        const keepGate = new Promise<void>((resolve) => {
+          releaseKeep = resolve;
+        });
+        let keeps = 0;
+        resetA2uiAppForTest({
+          subscribe: base.transport.subscribe,
+          call: async (op, input) => {
+            const answer = await base.transport.call(op, input);
+            if (op === "a2ui.typed_keep" && ++keeps === 1) {
+              await keepGate;
+            }
+            return answer;
+          },
+        });
+        startA2uiSurfaces();
+        await vi.advanceTimersByTimeAsync(0);
+        const app = a2uiApp();
+        app.rememberDraft("dismiss_edit2_discard", { a: "first" });
+        const waiter =
+          mode === "dismiss" ? dismissA2uiSurface("dismiss_edit2_discard") : writeAllNow();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(base.peekTyped("dismiss_edit2_discard", "alpha")).toEqual({ "/draft/a": "first" });
+        app.rememberDraft("dismiss_edit2_discard", { a: "second" });
+        base.setOwner("beta");
+        base.agent.patch("dismiss_edit2_discard", [{ path: "/state/item", value: 1 }]);
+        await vi.advanceTimersByTimeAsync(0);
+        releaseKeep();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(await waiter).toBe(false);
+        expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
   });
 });

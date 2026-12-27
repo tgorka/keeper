@@ -614,6 +614,23 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::Storage`].
     fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError>;
 
+    /// As [`StateBackend::remove_kept`], evaluating `guard` inside the write
+    /// transaction immediately before `COMMIT` and rolling back if `guard`
+    /// fails.
+    ///
+    /// # Errors
+    /// Any [`PortError`] returned by `guard` or [`StateBackend::remove_kept`];
+    /// nothing is removed on error.
+    fn remove_kept_guarded(
+        &self,
+        kept_id: &str,
+        owner: &TypedOwner,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<u64, PortError> {
+        guard()?;
+        self.remove_kept(kept_id, owner)
+    }
+
     /// Remove every kept state of `panel_id` on behalf of `owner`, preserving
     /// any kept row carrying another account's `kept_typed` (clearing only
     /// `owner`'s own `kept_typed` from shared rows). Returns the number of
@@ -625,6 +642,23 @@ pub trait StateBackend: Send + Sync {
     /// [`PortError::UnknownKept`], [`PortError::OtherOwnerTyped`], or
     /// [`PortError::Storage`].
     fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError>;
+
+    /// As [`StateBackend::remove_kept_of`], evaluating `guard` inside the write
+    /// transaction immediately before `COMMIT` and rolling back if `guard`
+    /// fails.
+    ///
+    /// # Errors
+    /// Any [`PortError`] returned by `guard` or [`StateBackend::remove_kept_of`];
+    /// nothing is removed on error.
+    fn remove_kept_of_guarded(
+        &self,
+        panel_id: &str,
+        owner: &TypedOwner,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<u64, PortError> {
+        guard()?;
+        self.remove_kept_of(panel_id, owner)
+    }
 
     /// Rewrite what is on the disk without the pieces of kept states that were
     /// removed, if any were since it was done last. It takes as long as the whole

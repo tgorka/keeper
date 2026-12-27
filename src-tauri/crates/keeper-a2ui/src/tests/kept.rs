@@ -4011,8 +4011,24 @@ fn erasure_pending_aba_race_never_clears_newer_failure_and_completes_wipe() {
         fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
             self.inner.remove_kept(kept_id, owner)
         }
+        fn remove_kept_guarded(
+            &self,
+            kept_id: &str,
+            owner: &TypedOwner,
+            guard: &dyn Fn() -> Result<(), PortError>,
+        ) -> Result<u64, PortError> {
+            self.inner.remove_kept_guarded(kept_id, owner, guard)
+        }
         fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
             self.inner.remove_kept_of(panel_id, owner)
+        }
+        fn remove_kept_of_guarded(
+            &self,
+            panel_id: &str,
+            owner: &TypedOwner,
+            guard: &dyn Fn() -> Result<(), PortError>,
+        ) -> Result<u64, PortError> {
+            self.inner.remove_kept_of_guarded(panel_id, owner, guard)
         }
         fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
             let step = {

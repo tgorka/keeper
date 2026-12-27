@@ -1225,6 +1225,7 @@ impl Store {
             });
         }
         if let Some(typed) = restored_typed {
+            validate::typed_map(&typed)?;
             let json =
                 serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
             let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
@@ -1331,6 +1332,7 @@ impl Store {
             covered: 0,
         });
         if let Some(typed) = restored_typed {
+            validate::typed_map(&typed)?;
             let json =
                 serde_json::to_string(&typed).map_err(|e| A2uiError::internal(e.to_string()))?;
             let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);

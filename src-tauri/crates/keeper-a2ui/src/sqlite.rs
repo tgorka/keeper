@@ -317,6 +317,44 @@ impl LocalSqliteBackend {
         Ok(())
     }
 
+    fn remove_kept_with_guard(
+        &self,
+        kept_id: &str,
+        owner: &TypedOwner,
+        guard: Option<&dyn Fn() -> Result<(), PortError>>,
+    ) -> Result<u64, PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let removed = kept::remove(&tx, kept_id, owner)?;
+        if let Some(guard) = guard {
+            guard()?;
+        }
+        tx.commit().map_err(storage)?;
+        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        Ok(removed)
+    }
+
+    fn remove_kept_of_with_guard(
+        &self,
+        panel_id: &str,
+        owner: &TypedOwner,
+        guard: Option<&dyn Fn() -> Result<(), PortError>>,
+    ) -> Result<u64, PortError> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        let removed = kept::remove_of(&tx, panel_id, owner)?;
+        if let Some(guard) = guard {
+            guard()?;
+        }
+        tx.commit().map_err(storage)?;
+        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
+        Ok(removed)
+    }
+
     /// [`StateBackend::commit`] at `now_ms`: the deltas it appends record it,
     /// so a replicating backend sends each one with the same
     /// `created_at_ms` every time.
@@ -1014,25 +1052,29 @@ impl StateBackend for LocalSqliteBackend {
     }
 
     fn remove_kept(&self, kept_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
-        let mut conn = self.conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let removed = kept::remove(&tx, kept_id, owner)?;
-        tx.commit().map_err(storage)?;
-        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
-        Ok(removed)
+        self.remove_kept_with_guard(kept_id, owner, None)
+    }
+
+    fn remove_kept_guarded(
+        &self,
+        kept_id: &str,
+        owner: &TypedOwner,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<u64, PortError> {
+        self.remove_kept_with_guard(kept_id, owner, Some(guard))
     }
 
     fn remove_kept_of(&self, panel_id: &str, owner: &TypedOwner) -> Result<u64, PortError> {
-        let mut conn = self.conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage)?;
-        let removed = kept::remove_of(&tx, panel_id, owner)?;
-        tx.commit().map_err(storage)?;
-        self.log_owed.store(!cut_the_log(&conn), Ordering::SeqCst);
-        Ok(removed)
+        self.remove_kept_of_with_guard(panel_id, owner, None)
+    }
+
+    fn remove_kept_of_guarded(
+        &self,
+        panel_id: &str,
+        owner: &TypedOwner,
+        guard: &dyn Fn() -> Result<(), PortError>,
+    ) -> Result<u64, PortError> {
+        self.remove_kept_of_with_guard(panel_id, owner, Some(guard))
     }
 
     /// `secure_delete` overwrites a cell that is deleted, and not what is left of

@@ -183,7 +183,7 @@ export function createMemoryA2uiTransport(
   } = {},
 ): MemoryA2uiTransport {
   const surfaces = new Map<string, MemorySurface>();
-  const subscribers = new Set<(batch: A2uiBatchVm) => void>();
+  const subscribers = new Set<(batch: A2uiBatchVm, meta?: { opening: boolean }) => void>();
   const calls: MemoryA2uiCall[] = [];
   const actions: MemoryA2uiAction[] = [];
   const answered = new Map<string, A2uiActionEmitOutput>();
@@ -226,7 +226,7 @@ export function createMemoryA2uiTransport(
 
   const deliver = (batch: A2uiBatchVm) => {
     for (const subscriber of [...subscribers]) {
-      subscriber(batch);
+      subscriber(batch, { opening: false });
     }
   };
 
@@ -461,7 +461,7 @@ export function createMemoryA2uiTransport(
     subscribe(onBatch, onOpened, onFailed) {
       if (options.startAsync !== true) {
         for (const [surfaceId, surface] of surfaces) {
-          onBatch(fullBatch(surfaceId, surface));
+          onBatch(fullBatch(surfaceId, surface), { opening: true });
         }
         onOpened?.();
         subscribers.add(onBatch);
@@ -470,9 +470,9 @@ export function createMemoryA2uiTransport(
         };
       }
       let live = true;
-      const gated = (batch: A2uiBatchVm) => {
+      const gated = (batch: A2uiBatchVm, meta?: { opening: boolean }) => {
         if (live) {
-          onBatch(batch);
+          onBatch(batch, meta);
         }
       };
       const failure = failStart;
@@ -486,7 +486,7 @@ export function createMemoryA2uiTransport(
             return;
           }
           for (const [surfaceId, surface] of surfaces) {
-            gated(fullBatch(surfaceId, surface));
+            gated(fullBatch(surfaceId, surface), { opening: true });
           }
           if (live) {
             onOpened?.();

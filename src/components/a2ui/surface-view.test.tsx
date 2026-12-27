@@ -1328,5 +1328,45 @@ describe("a rendered A2UI surface over the mirror", () => {
       unmount();
       mirror.dispose();
     }
+
+    // 5. Pure numeric /draft root stays an array after switching to an empty owner, and root-bound actions emit an array.
+    {
+      const numericComponents = [
+        { id: "root", component: "Column", children: ["first", "second", "send"] },
+        { id: "first", component: "TextField", label: "First", value: { "@path": "/draft/0" } },
+        { id: "second", component: "TextField", label: "Second", value: { "@path": "/draft/1" } },
+        {
+          id: "send",
+          component: "Button",
+          label: "Send",
+          action: { event: { name: "send", context: { data: { "@path": "/draft" } } } },
+        },
+      ];
+      const fake = createMemoryA2uiTransport();
+      const surfaceId = "numeric_root_reset";
+      fake.setOwner("alpha");
+      fake.agent.upsert(surfaceId, { components: numericComponents });
+      fake.seedTyped(surfaceId, { "/draft/0": "old" });
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, surfaceId)));
+      expect(screen.getByLabelText("First")).toHaveValue("old");
+      await act(async () => {
+        fake.setOwner("beta");
+        fake.agent.patch(surfaceId, [{ path: "/state/item", value: 1 }]);
+        await flushTick();
+      });
+      expect(screen.getByLabelText("First")).toHaveValue("");
+      await type("First", "new");
+      expect(mirror.draft(surfaceId)).toEqual(["new"]);
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        await flushTick();
+      });
+      expect(fake.actions[0]?.context).toEqual({ data: ["new"] });
+      unmount();
+      mirror.dispose();
+    }
   });
 });

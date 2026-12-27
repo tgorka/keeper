@@ -467,11 +467,11 @@ pub(super) fn all(
             "SELECT {COLUMNS}, \
              EXISTS (SELECT 1 FROM kept_typed kt \
                      WHERE kt.kept_seq = kept.seq \
-                       AND kt.owner_server = ?1 \
-                       AND kt.owner_person = ?2), \
+                       AND kt.owner_server IS ?1 \
+                       AND kt.owner_person IS ?2), \
              COALESCE((SELECT SUM(length(CAST(kt2.typed AS BLOB))) FROM kept_typed kt2 \
                        WHERE kt2.kept_seq = kept.seq \
-                         AND (kt2.owner_server != ?1 OR kt2.owner_person != ?2)), 0) \
+                         AND (kt2.owner_server IS NOT ?1 OR kt2.owner_person IS NOT ?2)), 0) \
              FROM kept ORDER BY seq"
         ))
         .map_err(storage)?
@@ -513,7 +513,7 @@ pub(super) fn whole(
                 "SELECT {COLUMNS}, title IS NOT NULL, seq, \
                  COALESCE((SELECT SUM(length(CAST(kt2.typed AS BLOB))) FROM kept_typed kt2 \
                            WHERE kt2.kept_seq = kept.seq \
-                             AND (kt2.owner_server != ?2 OR kt2.owner_person != ?3)), 0) \
+                             AND (kt2.owner_server IS NOT ?2 OR kt2.owner_person IS NOT ?3)), 0) \
                  FROM kept WHERE kept_id = ?1"
             ),
             params![kept_id, owner.server, owner.person],
@@ -536,7 +536,7 @@ pub(super) fn whole(
     let typed_col = conn
         .query_row(
             "SELECT typed FROM kept_typed \
-             WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+             WHERE kept_seq = ?1 AND owner_server IS ?2 AND owner_person IS ?3",
             params![seq, owner.server, owner.person],
             |row| Ok(text_column(row, 0)),
         )
@@ -636,7 +636,7 @@ pub(super) fn typed_get(
 ) -> Result<Option<String>, PortError> {
     conn.query_row(
         "SELECT typed FROM typed \
-         WHERE surface_id = ?1 AND owner_server = ?2 AND owner_person = ?3",
+         WHERE surface_id = ?1 AND owner_server IS ?2 AND owner_person IS ?3",
         params![surface_id, owner.server, owner.person],
         |row| Ok(text_column(row, 0)),
     )
@@ -665,7 +665,7 @@ pub(super) fn put_typed(
     let previous = tx
         .query_row(
             "SELECT typed FROM typed \
-             WHERE surface_id = ?1 AND owner_server = ?2 AND owner_person = ?3",
+             WHERE surface_id = ?1 AND owner_server IS ?2 AND owner_person IS ?3",
             params![surface_id, owner.server, owner.person],
             |row| Ok(text_column(row, 0)),
         )
@@ -816,10 +816,18 @@ fn strip_live_typed_secrets(
         } else {
             let ordered = crate::store::keys_in_order(map);
             let json = serde_json::to_string(&ordered).map_err(storage)?;
-            let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+            let (stored_json, stored_bytes) = if crate::validate::typed_map(&ordered).is_ok()
+                && u64::try_from(json.len()).unwrap_or(u64::MAX) <= LIMITS.typed_max_bytes
+            {
+                let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+                (json, bytes)
+            } else {
+                let bytes = u64::try_from(DAMAGED_TYPED_SENTINEL.len()).unwrap_or(u64::MAX);
+                (DAMAGED_TYPED_SENTINEL.to_owned(), bytes)
+            };
             tx.execute(
                 "UPDATE typed SET typed = ?2, bytes = ?3 WHERE rowid = ?1",
-                params![rowid, json, to_sql(bytes)],
+                params![rowid, stored_json, to_sql(stored_bytes)],
             )
             .map_err(storage)?;
         }
@@ -903,13 +911,22 @@ fn strip_kept_typed_secrets(
                 } else {
                     let ordered = crate::store::keys_in_order(map);
                     let json = serde_json::to_string(&ordered).map_err(storage)?;
-                    let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+                    let (stored_json, stored_bytes) = if crate::validate::typed_map(&ordered)
+                        .is_ok()
+                        && u64::try_from(json.len()).unwrap_or(u64::MAX) <= LIMITS.typed_max_bytes
+                    {
+                        let bytes = u64::try_from(json.len()).unwrap_or(u64::MAX);
+                        (json, bytes)
+                    } else {
+                        let bytes = u64::try_from(DAMAGED_TYPED_SENTINEL.len()).unwrap_or(u64::MAX);
+                        (DAMAGED_TYPED_SENTINEL.to_owned(), bytes)
+                    };
                     tx.execute(
                         "UPDATE kept_typed SET typed = ?2, bytes = ?3 WHERE rowid = ?1",
-                        params![rowid, json, to_sql(bytes)],
+                        params![rowid, stored_json, to_sql(stored_bytes)],
                     )
                     .map_err(storage)?;
-                    bytes
+                    stored_bytes
                 }
             }
             None => {
@@ -951,7 +968,7 @@ pub(super) fn typed_dropped(conn: &Connection, owner: &TypedOwner) -> Result<u64
     let count: Option<u64> = conn
         .query_row(
             "SELECT count FROM kept_typed_dropped \
-             WHERE owner_server = ?1 AND owner_person = ?2",
+             WHERE owner_server IS ?1 AND owner_person IS ?2",
             params![owner.server, owner.person],
             |row| match row.get_ref(0)? {
                 ValueRef::Integer(n) if n > 0 => Ok(u64::try_from(n).unwrap_or(0)),
@@ -973,7 +990,7 @@ pub(super) fn delete_typed(
     remove_by(
         tx,
         BY_THE_PERSON,
-        "DELETE FROM typed WHERE surface_id = ?1 AND owner_server = ?2 AND owner_person = ?3",
+        "DELETE FROM typed WHERE surface_id = ?1 AND owner_server IS ?2 AND owner_person IS ?3",
         params![surface_id, owner.server, owner.person],
     )
 }
@@ -1647,7 +1664,7 @@ fn record_typed_drops(tx: &Transaction<'_>, seqs: &[i64]) -> Result<(), PortErro
     let mut read_count = tx
         .prepare(
             "SELECT count FROM kept_typed_dropped \
-             WHERE owner_server = ?1 AND owner_person = ?2",
+             WHERE owner_server IS ?1 AND owner_person IS ?2",
         )
         .map_err(storage)?;
     let mut write_count = tx
@@ -1720,7 +1737,8 @@ pub(super) fn expire(tx: &Transaction<'_>, now_ms: u64) -> Result<(), PortError>
     let_go_of_old(tx, seen)
 }
 
-/// Whether any account other than `owner` holds a `kept_typed` row on `seq`.
+/// Whether any account other than `owner` (including malformed `NULL` owner
+/// columns on a non-STRICT table) holds a `kept_typed` row on `seq`.
 fn has_other_owner_typed(
     tx: &Transaction<'_>,
     seq: i64,
@@ -1728,7 +1746,7 @@ fn has_other_owner_typed(
 ) -> Result<bool, PortError> {
     tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM kept_typed \
-         WHERE kept_seq = ?1 AND (owner_server != ?2 OR owner_person != ?3))",
+         WHERE kept_seq = ?1 AND (owner_server IS NOT ?2 OR owner_person IS NOT ?3))",
         params![seq, owner.server, owner.person],
         |r| r.get(0),
     )
@@ -1746,8 +1764,8 @@ fn delete_own_kept_typed(
 ) -> Result<bool, PortError> {
     let own_bytes: Option<i64> = tx
         .query_row(
-            "SELECT length(CAST(typed AS BLOB)) FROM kept_typed \
-             WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+            "SELECT COALESCE(length(CAST(typed AS BLOB)), 0) FROM kept_typed \
+             WHERE kept_seq = ?1 AND owner_server IS ?2 AND owner_person IS ?3",
             params![seq, owner.server, owner.person],
             |r| r.get(0),
         )
@@ -1759,7 +1777,7 @@ fn delete_own_kept_typed(
     let deleted = tx
         .execute(
             "DELETE FROM kept_typed \
-             WHERE kept_seq = ?1 AND owner_server = ?2 AND owner_person = ?3",
+             WHERE kept_seq = ?1 AND owner_server IS ?2 AND owner_person IS ?3",
             params![seq, owner.server, owner.person],
         )
         .map_err(storage)?;

@@ -127,6 +127,15 @@ export interface A2uiCalls {
   "a2ui.typed_get": { input: A2uiTypedGetInput; output: A2uiTypedGetOutput };
 }
 
+/** Metadata passed with each batch delivered by {@link A2uiTransport.subscribe}. */
+export interface A2uiSubscribeBatchMeta {
+  /**
+   * Whether this batch belongs to an underlying watch stream's opening replay (either the initial
+   * opening or an automatic reconnect after `fell_behind`), before that watch's opening boundary.
+   */
+  opening: boolean;
+}
+
 /** What the mirror needs from the store: one call, and one stream of batches. */
 export interface A2uiTransport {
   call<K extends keyof A2uiCalls>(
@@ -148,13 +157,14 @@ export interface A2uiTransport {
    * `onOpened` marks the opening boundary: it is called once, right after the last of the opening
    * batches (one per surface live when the subscription opened) has reached `onBatch`, and at once
    * when there were none. Every batch after it is a live change. Never called after the unsubscribe
-   * or when the start fails.
+   * or when the start fails. Transports that reconnect automatically (e.g. after `fell_behind`)
+   * propagate per-watch opening status via `meta.opening` without firing `onOpened` a second time.
    *
    * `onFailed` is called once when the start fails (after the implementation logged it): no
    * opening will come. Never called after the unsubscribe.
    */
   subscribe(
-    onBatch: (batch: A2uiBatchVm) => void,
+    onBatch: (batch: A2uiBatchVm, meta?: A2uiSubscribeBatchMeta) => void,
     onOpened?: () => void,
     onFailed?: (error: unknown) => void,
   ): () => void;

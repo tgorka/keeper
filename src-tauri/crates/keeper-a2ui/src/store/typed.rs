@@ -89,6 +89,7 @@ impl Store {
                     (input.turn, revision, true)
                 } else {
                     let ordered = keys_in_order(typed);
+                    validate::typed_map(&ordered)?;
                     let removed_or_replaced =
                         match self.backend.typed_get(&input.surface_id, &owner) {
                             Ok(None) => false,

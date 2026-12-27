@@ -79,6 +79,7 @@ export function createCoreA2uiTransport(client: () => CoreClient = coreClient): 
       let live = true;
       let opened = false;
       let current: CoreWatch | null = null;
+      let watchSeq = 0;
       /** A `fell_behind` end was watched again, and no event has come since. */
       let rewatched = false;
 
@@ -107,33 +108,40 @@ export function createCoreA2uiTransport(client: () => CoreClient = coreClient): 
       };
 
       const start = () => {
+        const mySeq = ++watchSeq;
+        let watchOpened = false;
         const watch = client().watch(
           "a2ui.state_watch",
           {},
           {
             onEvent: (batch) => {
-              if (!live) {
+              if (!live || mySeq !== watchSeq) {
                 return;
               }
               rewatched = false;
-              onBatch(batch);
+              onBatch(batch, { opening: !watchOpened });
             },
             onOpeningComplete: () => {
-              if (!live) {
+              if (!live || mySeq !== watchSeq) {
                 return;
               }
+              watchOpened = true;
               rewatched = false;
               if (!opened) {
                 opened = true;
                 onOpened?.();
               }
             },
-            onEnd,
+            onEnd: (error) => {
+              if (mySeq === watchSeq) {
+                onEnd(error);
+              }
+            },
           },
         );
         current = watch;
         watch.started.catch((error: unknown) => {
-          if (live && current === watch) {
+          if (live && mySeq === watchSeq) {
             fail(error);
           }
         });

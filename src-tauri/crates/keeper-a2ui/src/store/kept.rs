@@ -672,10 +672,20 @@ impl Store {
     ) -> Result<KeptRemoveOutput, A2uiError> {
         self.retry_erasure();
         let now_ms = self.clock.now_ms();
-        let owner = self.owner_snapshot()?.owner;
+        let initial_owner = self.owner_snapshot()?;
         let removed = match (&input.kept_id, &input.panel_id, &input.surface_id) {
-            (Some(kept_id), None, None) => self.backend.remove_kept(kept_id, &owner)?,
-            (None, Some(panel_id), None) => self.backend.remove_kept_of(panel_id, &owner)?,
+            (Some(kept_id), None, None) => {
+                self.backend
+                    .remove_kept_guarded(kept_id, &initial_owner.owner, &|| {
+                        self.guard_owner_snapshot(&initial_owner)
+                    })?
+            }
+            (None, Some(panel_id), None) => {
+                self.backend
+                    .remove_kept_of_guarded(panel_id, &initial_owner.owner, &|| {
+                        self.guard_owner_snapshot(&initial_owner)
+                    })?
+            }
             (None, None, Some(surface_id)) => {
                 self.remove_left(surface_id)?;
                 1

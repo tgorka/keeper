@@ -634,7 +634,10 @@ fn remove_nested_path(value: &mut Value, rest: &[String]) -> bool {
             };
             if tail.is_empty() || remove_nested_path(item, tail) {
                 *item = Value::Null;
-                items.iter().all(Value::is_null)
+                while items.last().is_some_and(Value::is_null) {
+                    items.pop();
+                }
+                items.is_empty()
             } else {
                 false
             }
@@ -643,9 +646,180 @@ fn remove_nested_path(value: &mut Value, rest: &[String]) -> bool {
     }
 }
 
+fn contains_array_null(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .any(|item| item.is_null() || contains_array_null(item)),
+        Value::Object(map) => map.values().any(contains_array_null),
+        _ => false,
+    }
+}
+
+fn entry_serialized_len(key: &str, value: &Value) -> Option<usize> {
+    let key_len = serde_json::to_vec(key).ok()?.len();
+    let val_len = serde_json::to_vec(value).ok()?.len();
+    key_len.checked_add(1)?.checked_add(val_len)
+}
+
+fn entries_serialized_len(entries: &[(String, Value)]) -> Option<usize> {
+    let mut total = 0usize;
+    for (idx, (key, val)) in entries.iter().enumerate() {
+        if idx > 0 {
+            total = total.checked_add(1)?;
+        }
+        total = total.checked_add(entry_serialized_len(key, val)?)?;
+    }
+    Some(total)
+}
+
+/// Find the smallest valid pointer-map representation of `(segs, value)`,
+/// promoting sparse `null`-padded arrays (and enclosing objects) to direct
+/// child pointers whenever doing so strictly shrinks the serialized bytes.
+fn minimal_pointer_entries(segs: &[String], value: &Value) -> Option<Vec<(String, Value)>> {
+    let direct_key = encode_pointer(segs);
+    let mut best = if draft_pointer(&direct_key).is_ok() {
+        let cost = entry_serialized_len(&direct_key, value)?;
+        Some((cost, vec![(direct_key, value.clone())]))
+    } else {
+        None
+    };
+
+    let expanded = match value {
+        Value::Array(items)
+            if items
+                .iter()
+                .any(|item| item.is_null() || contains_array_null(item)) =>
+        {
+            let mut out = Vec::new();
+            let mut ok = true;
+            for (idx, item) in items.iter().enumerate() {
+                if item.is_null() {
+                    continue;
+                }
+                let mut child_segs = segs.to_vec();
+                child_segs.push(idx.to_string());
+                match minimal_pointer_entries(&child_segs, item) {
+                    Some(parts) => out.extend(parts),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            (ok && !out.is_empty()).then_some(out)
+        }
+        Value::Object(map) if map.values().any(contains_array_null) => {
+            let mut out = Vec::new();
+            let mut ok = true;
+            for (child_key, child) in map {
+                let mut child_segs = segs.to_vec();
+                child_segs.push(child_key.clone());
+                match minimal_pointer_entries(&child_segs, child) {
+                    Some(parts) => out.extend(parts),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            (ok && !out.is_empty()).then_some(out)
+        }
+        _ => None,
+    };
+
+    if let Some(candidate) = expanded {
+        if let Some(cost) = entries_serialized_len(&candidate) {
+            if best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost) {
+                best = Some((cost, candidate));
+            }
+        }
+    }
+    best.map(|(_, entries)| entries)
+}
+
+/// Compact sparse `null`-padded array entries into smaller child pointer
+/// entries when `null` placeholder substitution pushed `typed` past
+/// `a2uiTypedMaxBytes`.
+fn compact_stripped_typed(typed: &mut Map<String, Value>) {
+    let keys: Vec<String> = typed.keys().cloned().collect();
+    for key in keys {
+        let Some(val) = typed.get(&key) else {
+            continue;
+        };
+        if !contains_array_null(val) {
+            continue;
+        }
+        let Ok(segs) = segments(&key) else {
+            continue;
+        };
+        let Some(current_len) = entry_serialized_len(&key, val) else {
+            continue;
+        };
+        let Some(replacement) = minimal_pointer_entries(&segs, val) else {
+            continue;
+        };
+        if replacement.len() == 1 && replacement[0].0 == key {
+            continue;
+        }
+        let Some(new_len) = entries_serialized_len(&replacement) else {
+            continue;
+        };
+        if new_len >= current_len {
+            continue;
+        }
+        let mut unique = BTreeSet::new();
+        let safe = replacement.iter().all(|(new_key, _)| {
+            unique.insert(new_key.as_str())
+                && (new_key == &key || !typed.contains_key(new_key))
+                && draft_pointer(new_key).is_ok()
+        });
+        if !safe {
+            continue;
+        }
+        typed.remove(&key);
+        for (new_key, new_val) in replacement {
+            typed.insert(new_key, new_val);
+        }
+    }
+}
+
+/// Replace `Value::Null` placeholders created at secret array slots with `""`
+/// (2 bytes instead of `null`'s 4 bytes) as a last-resort size-preserving
+/// fallback when a multi-element array would otherwise exceed
+/// `a2uiTypedMaxBytes`.
+fn replace_secret_array_nulls_with_empty_string(value: &mut Value, rest: &[String]) {
+    let Some((head, tail)) = rest.split_first() else {
+        return;
+    };
+    match value {
+        Value::Object(map) => {
+            if let Some(child) = map.get_mut(head) {
+                replace_secret_array_nulls_with_empty_string(child, tail);
+            }
+        }
+        Value::Array(items) => {
+            let Some(index) = parse_array_index(head) else {
+                return;
+            };
+            let Some(item) = items.get_mut(index) else {
+                return;
+            };
+            if item.is_null() {
+                *item = Value::String(String::new());
+            } else if !tail.is_empty() {
+                replace_secret_array_nulls_with_empty_string(item, tail);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Strip every entry (exact path, root `/draft`, descendant path, or nested
 /// object/array descendant under an ancestor pointer) matching `secret_paths`
-/// from `typed`.
+/// from `typed`. Compacts sparse `null`-padded arrays into child pointers (and
+/// falls back to `""` placeholders on remaining secret array slots) when
+/// `null` placeholder substitution would otherwise exceed `a2uiTypedMaxBytes`.
 pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &BTreeSet<String>) {
     if secret_paths.is_empty() || typed.is_empty() {
         return;
@@ -658,6 +832,7 @@ pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &
     if secrets.is_empty() {
         return;
     }
+    let mut nested_array_touched = false;
     typed.retain(|key, value| {
         let Ok(key_segs) = segments(key) else {
             return false;
@@ -666,15 +841,39 @@ pub(crate) fn strip_secret_typed(typed: &mut Map<String, Value>, secret_paths: &
             if key_segs.len() >= sec.len() && key_segs[..sec.len()] == sec[..] {
                 return false;
             }
-            if key_segs.len() < sec.len()
-                && sec[..key_segs.len()] == key_segs[..]
-                && remove_nested_path(value, &sec[key_segs.len()..])
-            {
-                return false;
+            if key_segs.len() < sec.len() && sec[..key_segs.len()] == key_segs[..] {
+                if remove_nested_path(value, &sec[key_segs.len()..]) {
+                    return false;
+                }
+                if contains_array_null(value) {
+                    nested_array_touched = true;
+                }
             }
         }
         true
     });
+    if nested_array_touched {
+        let is_oversized = |map: &Map<String, Value>| {
+            serde_json::to_vec(map).ok().is_some_and(|b| {
+                u64::try_from(b.len()).unwrap_or(u64::MAX) > LIMITS.typed_max_bytes
+            })
+        };
+        if is_oversized(typed) {
+            compact_stripped_typed(typed);
+        }
+        if is_oversized(typed) {
+            for (key, value) in typed.iter_mut() {
+                let Ok(key_segs) = segments(key) else {
+                    continue;
+                };
+                for sec in &secrets {
+                    if key_segs.len() < sec.len() && sec[..key_segs.len()] == key_segs[..] {
+                        replace_secret_array_nulls_with_empty_string(value, &sec[key_segs.len()..]);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A pointer key in a panel's unsent typed map: `/draft/` and at least one
