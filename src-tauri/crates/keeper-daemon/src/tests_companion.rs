@@ -7544,24 +7544,32 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
         }
     });
 
-    // Wait until the first visibility query is paused inside the worker.
+    // Wait until BOTH the first visibility query is paused inside the worker
+    // AND the watcher has established its first in-scan `switch_changed`
+    // subscription, so the upcoming unrelated write cannot precede it.
     tokio::time::timeout(Duration::from_secs(5), entered_rx)
         .await
         .expect("first visibility query entered")
         .expect("entered channel open");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        resubscribed_rx.wait_for(|&n| n >= 1),
+    )
+    .await
+    .expect("watch_drives must create initial in-scan switch subscription")
+    .expect("watch_switch_resubscribed alive");
     assert_eq!(
         host.watch_worker_permit.available_permits(),
         0,
         "single-worker permit must be held while scan is in progress"
     );
 
-    // An unrelated settings write must wake the switch select, re-subscribe,
-    // and NOT cancel the in-progress scan.
-    let resub_before = *resubscribed_rx.borrow();
+    // An unrelated settings write must wake the switch select, re-create the
+    // in-scan switch subscription (count >= 2), and NOT cancel the scan.
     store.set("unrelated.test.setting", "1").unwrap();
     tokio::time::timeout(
         Duration::from_secs(5),
-        resubscribed_rx.wait_for(|&n| n > resub_before),
+        resubscribed_rx.wait_for(|&n| n >= 2),
     )
     .await
     .expect("watch_drives must process unrelated settings write and re-subscribe")
@@ -7662,8 +7670,42 @@ async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_moun
         }
     }
 
+    struct QuietSyncularOpener;
+    impl keeper_ports::Opener for QuietSyncularOpener {
+        fn open(
+            &self,
+            spec: keeper_ports::ReplicaSpec,
+        ) -> Result<Arc<dyn keeper_ports::Replica>, keeper_ports::ReplicaError> {
+            keeper_replica::SyncularOpener.open(keeper_ports::ReplicaSpec { link: None, ..spec })
+        }
+
+        fn remove(&self, replica: &Path) -> std::io::Result<()> {
+            keeper_replica::SyncularOpener.remove(replica)
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    // Real SQLite Syncular replica with transport disabled (`link: None`) so
+    // background unreachable-endpoint retries cannot advance `replica.state().rows`
+    // and race the strict warm-cache assertion below.
+    let hq = crate::test_support::holding_opened(
+        (crate::test_support::TEST_SERVER, "keeper-test"),
+        dir.path(),
+        "work",
+        seed_work_neighbours,
+        crate::test_support::Discovers::of("work"),
+        Arc::new(QuietSyncularOpener),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+    let link_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while hq.domain_link("work").is_none() {
+        assert!(
+            std::time::Instant::now() < link_deadline,
+            "work was not linked"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (server, state_dir) = hq.files_state("work").expect("files_state");
     let layout = keeper_files::Layout::under(&state_dir);
 
@@ -7929,6 +7971,30 @@ async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_moun
         .await
         .expect("warm cache hit must remain intact across stable passes");
     assert_eq!(warm_hit, fresh);
+
+    // 7. Directly verify the pre-notification `watcher_commit_seq` guard: even
+    //    while `cancelled == false`, a stale `watcher_seq_before` cannot
+    //    overwrite the watcher's settled digest, sequence, or pending bit.
+    let stale_seq = host.drives.current_watcher_commit_seq().wrapping_sub(1);
+    let not_cancelled = AtomicBool::new(false);
+    let (cur_gen, Some((_, cur_hq))) = host.drives.shell_state() else {
+        panic!("expected bound hq");
+    };
+    assert!(
+        !host.drives.record_foreground_mount(
+            cur_gen,
+            &cur_hq,
+            [0xAA; 32],
+            stale_seq,
+            &not_cancelled,
+        ),
+        "stale watcher_commit_seq must reject foreground overwrite even when cancelled is still false"
+    );
+    assert_eq!(
+        host.drives.mount_observation_snapshot(),
+        settled_obs,
+        "rejected stale-sequence write must leave settled mount observation untouched"
+    );
 
     quit.send_replace(true);
     tokio::time::timeout(Duration::from_secs(5), watch_task)

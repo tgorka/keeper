@@ -341,6 +341,9 @@ impl CompanionHost {
                     if !self.companion.switched_on() {
                         break ScanOutcome::CancelledOff;
                     }
+                    #[cfg(test)]
+                    self.watch_switch_resubscribed
+                        .send_modify(|n| *n = n.wrapping_add(1));
                     let step = tokio::select! {
                         biased;
                         _ = quit.wait_for(|done| *done) => Some(ScanOutcome::Quit),
@@ -353,11 +356,6 @@ impl CompanionHost {
                     };
                     if let Some(outcome) = step {
                         break outcome;
-                    }
-                    #[cfg(test)]
-                    if self.companion.switched_on() {
-                        self.watch_switch_resubscribed
-                            .send_modify(|n| *n = n.wrapping_add(1));
                     }
                 };
                 let next_fp = match outcome {
