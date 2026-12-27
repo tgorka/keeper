@@ -566,11 +566,13 @@ impl Door {
                     )
                 });
             let counts = |r: &dyn Replica| -> Result<[Option<i64>; 3], ReplicaError> {
+                cancel::check()?;
                 let rows = r.query(&sql, std::slice::from_ref(&ids_json))?;
                 let many = rows.first().and_then(|row| row.get("many")?.as_i64());
                 let ops = rows.first().and_then(|row| row.get("ops")?.as_i64());
                 let op_rows = match &ops_sql {
                     Some(q) => {
+                        cancel::check()?;
                         let rows = r.query(q, std::slice::from_ref(&ids_json))?;
                         rows.first().and_then(|row| row.get("many")?.as_i64())
                     }
@@ -1193,12 +1195,15 @@ impl Inner {
         let started = Instant::now();
         let look_limit = budget.min(FETCH_LOOKS);
         let mut judged = false;
+        let mut seen_contents: HashSet<&str> = HashSet::new();
         let few = unread
             .iter()
             .filter(|unread| {
                 unread
                     .size
                     .is_some_and(|size| size <= most.min(unread.max_bytes))
+                    && !self.judged.has(&unread.content)
+                    && seen_contents.insert(unread.content.as_str())
             })
             .take(count);
         for unread in few {
@@ -2103,6 +2108,276 @@ impl Lesser {
             })
             .collect())
     }
+
+    /// Warm `unread` batches locally first (`read_here`) and then via bounded
+    /// fetches (`bring`), returning `true` when at least one new verdict was
+    /// recorded.
+    fn warm_unread_batch(&self, unread: &[Unread]) -> Result<bool, ReplicaError> {
+        if unread.is_empty() {
+            return Ok(false);
+        }
+        cancel::check()?;
+        let looked = self.door.read_here(&self.server, &self.domain, unread);
+        if looked.cancelled {
+            return Err(cancel::too_long());
+        }
+        let mut warmed = looked.judged;
+        let still_unread: Vec<Unread> = unread
+            .iter()
+            .filter(|u| !self.door.judged.has(&u.content))
+            .cloned()
+            .collect();
+        if !still_unread.is_empty() {
+            cancel::check()?;
+            warmed |= self.door.bring(
+                &self.server,
+                &self.domain,
+                &still_unread,
+                FETCH_MOST,
+                FETCHES,
+            );
+            cancel::check()?;
+        }
+        Ok(warmed)
+    }
+
+    /// Atomically validate, warm, and filter a `files.preview_reversal` or
+    /// `graph.preview_reversal` response. Fails closed with `CODE` on empty,
+    /// multi-row, malformed, unheard, private, or historically unprovable
+    /// previews.
+    fn filter_preview_reversal(
+        &self,
+        operation_id: &str,
+        params: &Value,
+        rows: Vec<Map<String, Value>>,
+    ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        let private = || ReplicaError::Rejected {
+            code: crate::CODE.to_owned(),
+            message: crate::SENTENCE.to_owned(),
+        };
+        if rows.len() != 1 {
+            return Err(private());
+        }
+        let Some(row) = rows.into_iter().next() else {
+            return Err(private());
+        };
+        let mut hidden = self
+            .door
+            .current(&self.server, &self.domain, self.inner.as_ref())?;
+        cancel::check()?;
+        let value = Value::Object(row);
+        if operation_id == "files.preview_reversal" {
+            if !validate_files_preview(&value, params, &hidden.meta.entry_meta) {
+                return Err(private());
+            }
+            let ops = value
+                .get("plan")
+                .and_then(Value::as_array)
+                .ok_or_else(private)?;
+            let mut plan_entries: HashSet<&str> = HashSet::new();
+            let mut plan_contents: HashSet<&str> = HashSet::new();
+            for op in ops {
+                let Some(op_map) = op.as_object() else {
+                    return Err(private());
+                };
+                if let Some(id) = op_map.get("id").and_then(Value::as_str) {
+                    plan_entries.insert(id);
+                }
+                if let Some(parent) = op_map.get("parent_id").and_then(Value::as_str) {
+                    plan_entries.insert(parent);
+                }
+                if let Some(cid) = op_map.get("content_id").and_then(Value::as_str) {
+                    plan_contents.insert(cid);
+                }
+            }
+            // Warm live unread files touched directly by the plan or sharing content with it.
+            let live_unread: Vec<Unread> = hidden
+                .unread
+                .iter()
+                .filter(|u| {
+                    plan_entries.contains(u.entry.as_str())
+                        || plan_contents.contains(u.content.as_str())
+                })
+                .cloned()
+                .collect();
+            if self.warm_unread_batch(&live_unread)? {
+                hidden = self
+                    .door
+                    .current(&self.server, &self.domain, self.inner.as_ref())?;
+                cancel::check()?;
+            }
+
+            // Reconstruct historical filename roles for every file entry touched by the plan
+            // so renamed historical revisions (e.g. private .md -> .bin -> replaced) cannot
+            // bypass privacy and open historical revisions can be warmed before judgement.
+            let mut histories: HashMap<String, Arc<EntryHistory>> = HashMap::new();
+            let mut checked_contents: Vec<(String, String, Roles, Option<u64>)> = Vec::new();
+            for op in ops {
+                let Some(op_map) = op.as_object() else {
+                    return Err(private());
+                };
+                let Some(entry_id) = op_map.get("id").and_then(Value::as_str) else {
+                    return Err(private());
+                };
+                let meta = hidden.meta.entry_meta.get(entry_id);
+                let op_content = op_map.get("content_id").and_then(Value::as_str);
+                let op_name = op_map.get("name").and_then(Value::as_str);
+                let op_size = op_map.get("size").and_then(Value::as_u64);
+                let is_file = meta.is_some_and(|m| m.file) || op_content.is_some();
+                if !is_file {
+                    continue;
+                }
+                if !histories.contains_key(entry_id) {
+                    cancel::check()?;
+                    let cached = lock(&self.door.history_roles)
+                        .get(&(
+                            self.server.clone(),
+                            self.domain.clone(),
+                            entry_id.to_owned(),
+                        ))
+                        .cloned();
+                    let (replay, last_event) = self.fetch_entry_history(entry_id, cached);
+                    cancel::check()?;
+                    let snap = Arc::new(replay.snapshot(meta));
+                    if let (Some(last_event), false) = (last_event, replay.is_incomplete()) {
+                        self.cache_history(entry_id, CachedHistory { replay, last_event });
+                    } else {
+                        self.evict_history(entry_id);
+                    }
+                    histories.insert(entry_id.to_owned(), snap);
+                }
+                let hist = histories.get(entry_id).ok_or_else(private)?;
+                if hist.incomplete {
+                    return Err(private());
+                }
+                let mut current_and_op_roles = Roles::NONE;
+                if let Some(meta) = meta.filter(|m| m.file) {
+                    current_and_op_roles.union(Roles::of_name(&meta.name));
+                }
+                if let Some(name) = op_name {
+                    current_and_op_roles.union(Roles::of_name(name));
+                }
+                if let Some(cid) = op_content {
+                    let Some((hist_roles, hist_size)) = hist.content_roles.get(cid) else {
+                        // A Replace (or other file op carrying content_id) must match a
+                        // content revision proved by the entry's validated history.
+                        return Err(private());
+                    };
+                    let mut roles = *hist_roles;
+                    roles.union(current_and_op_roles);
+                    checked_contents.push((
+                        entry_id.to_owned(),
+                        cid.to_owned(),
+                        roles,
+                        op_size.or(*hist_size),
+                    ));
+                }
+                if let Some(meta) = meta.filter(|m| m.file) {
+                    if let Some(meta_cid) = meta.content.as_deref() {
+                        if Some(meta_cid) != op_content {
+                            let Some((hist_roles, hist_size)) = hist.content_roles.get(meta_cid)
+                            else {
+                                return Err(private());
+                            };
+                            let mut roles = *hist_roles;
+                            roles.union(current_and_op_roles);
+                            checked_contents.push((
+                                entry_id.to_owned(),
+                                meta_cid.to_owned(),
+                                roles,
+                                meta.size.or(*hist_size),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let mut to_warm: Vec<Unread> = Vec::new();
+            let mut seen_warm: HashSet<String> = HashSet::new();
+            for (eid, cid, roles, size) in &checked_contents {
+                if roles.is_none() || !seen_warm.insert(cid.clone()) {
+                    continue;
+                }
+                if self
+                    .door
+                    .judged
+                    .open_for_roles(*roles, cid, *size)
+                    .is_none()
+                {
+                    to_warm.push(Unread {
+                        entry: eid.clone(),
+                        drive: None,
+                        parent: None,
+                        content: cid.clone(),
+                        size: *size,
+                        max_bytes: roles.max_bytes(),
+                    });
+                }
+            }
+            if self.warm_unread_batch(&to_warm)? {
+                hidden = self
+                    .door
+                    .current(&self.server, &self.domain, self.inner.as_ref())?;
+                cancel::check()?;
+            }
+            for (_, cid, roles, size) in &checked_contents {
+                if hidden.contents.contains(cid) {
+                    return Err(private());
+                }
+                if !roles.is_none() {
+                    if self.door.judged.open_for_roles(*roles, cid, *size) != Some(true) {
+                        return Err(private());
+                    }
+                } else if self.door.judged.is_all_private(cid) {
+                    return Err(private());
+                }
+            }
+        } else {
+            if !validate_graph_preview(&value, params, &hidden.meta.known) {
+                return Err(private());
+            }
+            // Warm any live unread open file referenced directly or via a bound node.
+            if !hidden.unread.is_empty() {
+                let mut ref_ids = HashSet::new();
+                all_ids(&value, &mut ref_ids);
+                let bound_entries =
+                    bound_entries_for_nodes(self.inner.as_ref(), &hidden, &ref_ids)?;
+                let live_unread: Vec<Unread> = hidden
+                    .unread
+                    .iter()
+                    .filter(|u| {
+                        ref_ids.contains(u.entry.as_str())
+                            || bound_entries.contains(u.entry.as_str())
+                    })
+                    .cloned()
+                    .collect();
+                if self.warm_unread_batch(&live_unread)? {
+                    hidden = self
+                        .door
+                        .current(&self.server, &self.domain, self.inner.as_ref())?;
+                    cancel::check()?;
+                }
+            }
+        }
+
+        let mut ids = HashSet::new();
+        all_ids(&value, &mut ids);
+        let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
+        cancel::check()?;
+        let sight = Sight {
+            hidden: &hidden,
+            judged: &self.door.judged,
+            also,
+            from_elsewhere: true,
+        };
+        if sight.tells(&value) {
+            return Err(private());
+        }
+        match value {
+            Value::Object(row) => Ok(vec![row]),
+            _ => Err(private()),
+        }
+    }
 }
 
 impl Replica for Lesser {
@@ -2238,6 +2513,12 @@ impl Replica for Lesser {
         cancel::check()?;
         let rows = self.inner.remote_query(operation_id, params.clone())?;
         cancel::check()?;
+        if matches!(
+            operation_id,
+            "graph.preview_reversal" | "files.preview_reversal"
+        ) {
+            return self.filter_preview_reversal(operation_id, &params, rows);
+        }
         if rows.is_empty() {
             return Ok(rows);
         }
@@ -2266,34 +2547,6 @@ impl Replica for Lesser {
             also,
             from_elsewhere: true,
         };
-        if matches!(
-            operation_id,
-            "graph.preview_reversal" | "files.preview_reversal"
-        ) {
-            let private = || ReplicaError::Rejected {
-                code: crate::CODE.to_owned(),
-                message: crate::SENTENCE.to_owned(),
-            };
-            if rows.len() != 1 {
-                return Err(private());
-            }
-            let Some(row) = rows.into_iter().next() else {
-                return Err(private());
-            };
-            let value = Value::Object(row);
-            let unheard = match operation_id {
-                "files.preview_reversal" => unheard_files_preview(&value, &hidden.meta.known),
-                "graph.preview_reversal" => unheard_graph_preview(&value, &hidden.meta.known),
-                _ => false,
-            };
-            if unheard || sight.tells(&value) {
-                return Err(private());
-            }
-            return match value {
-                Value::Object(row) => Ok(vec![row]),
-                _ => Err(private()),
-            };
-        }
         Ok(rows
             .into_iter()
             .filter_map(|row| match sight.without(Value::Object(row)) {
@@ -2355,62 +2608,200 @@ impl Replica for Lesser {
     }
 }
 
-/// Whether `value` is a `files.preview_reversal` row referencing any `WireOp`
-/// entry/parent or conflict detail id absent from `known` (or malformed `plan`).
-fn unheard_files_preview(value: &Value, known: &HashSet<String>) -> bool {
+/// Entry ids bound via `kg_file_refs` to any node id in `ids`.
+fn bound_entries_for_nodes(
+    replica: &dyn Replica,
+    hidden: &Hidden,
+    ids: &HashSet<String>,
+) -> Result<HashSet<String>, ReplicaError> {
+    let mut out = HashSet::new();
+    if ids.is_empty() || !hidden.meta.columns.contains_key("kg_file_refs") {
+        return Ok(out);
+    }
+    cancel::check()?;
+    let list: Vec<&String> = ids.iter().collect();
+    let ids_json = json!(json!(list).to_string());
+    let rows = replica.query(
+        "SELECT entry_id FROM kg_file_refs WHERE node_id IN (SELECT value FROM json_each(?1))",
+        &[ids_json],
+    )?;
+    for row in rows {
+        if let Some(eid) = row.get("entry_id").and_then(Value::as_str) {
+            out.insert(eid.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// Validate a `files.preview_reversal` row structurally and reject any `WireOp`
+/// entry/parent or conflict detail id absent from `entries`.
+fn validate_files_preview(
+    value: &Value,
+    params: &Value,
+    entries: &HashMap<String, crate::hidden::EntryMeta>,
+) -> bool {
     let Some(fields) = value.as_object() else {
-        return true;
+        return false;
     };
-    if let Some(plan) = fields.get("plan").filter(|v| !v.is_null()) {
-        let Some(ops) = plan.as_array() else {
-            return true;
+    let Some(target_event_id) = fields
+        .get("target_event_id")
+        .and_then(Value::as_str)
+        .filter(|id| keeper_graph_protocol::is_ulid(id))
+    else {
+        return false;
+    };
+    if let Some(req_id) = params.get("event_id").and_then(Value::as_str) {
+        if target_event_id != req_id {
+            return false;
+        }
+    }
+    let Some(status) = fields.get("status").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(status, "ready" | "conflict" | "rejected") {
+        return false;
+    }
+    let Some(ops) = fields.get("plan").and_then(Value::as_array) else {
+        return false;
+    };
+    if status == "ready" && ops.is_empty() {
+        return false;
+    }
+    for op in ops {
+        let Some(op_map) = op.as_object() else {
+            return false;
         };
-        for op in ops {
-            let Some(op_map) = op.as_object() else {
-                return true;
-            };
-            match op_map.get("id").and_then(Value::as_str) {
-                Some(id) if known.contains(id) => {}
-                _ => return true,
+        match op_map.get("id").and_then(Value::as_str) {
+            Some(id) if entries.contains_key(id) => {}
+            _ => return false,
+        }
+        if let Some(parent) = op_map.get("parent_id").filter(|v| !v.is_null()) {
+            match parent.as_str() {
+                Some(id) if entries.contains_key(id) => {}
+                _ => return false,
             }
-            if let Some(parent) = op_map.get("parent_id").filter(|v| !v.is_null()) {
-                match parent.as_str() {
-                    Some(id) if known.contains(id) => {}
-                    _ => return true,
-                }
-            }
+        }
+        if unheard_entry_fields(op, entries) {
+            return false;
         }
     }
     if let Some(detail) = fields.get("detail").filter(|v| !v.is_null()) {
-        if unheard_entry_fields(detail, known) {
-            return true;
+        // Exempt only the exact two-key absent-event shape emitted by
+        // `keeper_files_api::rules::commit::absent_event`, whose `entity_id`
+        // echoes `target_event_id` rather than a file entry.
+        let is_absent_event = status == "conflict"
+            && fields.get("code").and_then(Value::as_str) == Some("conflict")
+            && ops.is_empty()
+            && detail.as_object().is_some_and(|map| {
+                map.len() == 2
+                    && map.get("precondition").and_then(Value::as_str) == Some("absent")
+                    && map.get("entity_id").and_then(Value::as_str) == Some(target_event_id)
+            });
+        if !is_absent_event && unheard_entry_fields(detail, entries) {
+            return false;
         }
     }
-    false
+    true
 }
 
-/// Recursively check `files.preview_reversal` detail fields for unheard entry ULIDs.
-fn unheard_entry_fields(value: &Value, known: &HashSet<String>) -> bool {
+/// Recursively check `files.preview_reversal` fields for unheard entry ULIDs.
+fn unheard_entry_fields(
+    value: &Value,
+    entries: &HashMap<String, crate::hidden::EntryMeta>,
+) -> bool {
     match value {
-        Value::Array(items) => items.iter().any(|v| unheard_entry_fields(v, known)),
+        Value::Array(items) => items.iter().any(|v| unheard_entry_fields(v, entries)),
         Value::Object(map) => {
             for key in ["id", "entity_id", "entry_id", "parent_id", "target_id"] {
                 if let Some(id) = map.get(key).and_then(Value::as_str) {
-                    if keeper_graph_protocol::is_ulid(id) && !known.contains(id) {
+                    if keeper_graph_protocol::is_ulid(id) && !entries.contains_key(id) {
                         return true;
                     }
                 }
             }
-            map.values().any(|v| unheard_entry_fields(v, known))
+            map.values().any(|v| unheard_entry_fields(v, entries))
         }
         _ => false,
     }
 }
 
-/// Whether a `graph.preview_reversal` row names any node/entry id (including
-/// edge endpoints and content owners) absent from `known`.
+/// Validate a `graph.preview_reversal` row structurally and reject any unheard
+/// node/entry id (including `Expected`, conflict `detail.entity`, `$ref`, edge
+/// endpoints, content owners, and `files:` locators).
+fn validate_graph_preview(value: &Value, params: &Value, known: &HashSet<String>) -> bool {
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    let Some(target_event_id) = fields
+        .get("target_event_id")
+        .and_then(Value::as_str)
+        .filter(|id| keeper_graph_protocol::is_ulid(id))
+    else {
+        return false;
+    };
+    if let Some(req_id) = params.get("event_id").and_then(Value::as_str) {
+        if target_event_id != req_id {
+            return false;
+        }
+    }
+    let Some(outcome) = fields.get("outcome").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(
+        outcome,
+        "ready" | "approval_required" | "conflict" | "rejected"
+    ) {
+        return false;
+    }
+    let Some(expected) = fields.get("expected").and_then(Value::as_array) else {
+        return false;
+    };
+    if !expected.iter().all(Value::is_object) {
+        return false;
+    }
+    match (outcome, fields.get("plan")) {
+        ("ready" | "approval_required" | "conflict", Some(Value::Object(plan))) => {
+            let Some(ops) = plan.get("ops").and_then(Value::as_array) else {
+                return false;
+            };
+            if !ops.iter().all(Value::is_object) {
+                return false;
+            }
+            if matches!(outcome, "ready" | "approval_required") && ops.is_empty() {
+                return false;
+            }
+        }
+        ("rejected", None | Some(Value::Null)) => {}
+        ("rejected", Some(Value::Object(plan))) => {
+            let Some(ops) = plan.get("ops").and_then(Value::as_array) else {
+                return false;
+            };
+            if !ops.iter().all(Value::is_object) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    match (outcome, fields.get("detail")) {
+        ("conflict", Some(Value::Object(_))) => {}
+        ("conflict", _) => return false,
+        (_, None | Some(Value::Null)) => {}
+        _ => return false,
+    }
+    !unheard_graph_preview(value, known)
+}
+
+/// Whether a `graph.preview_reversal` value names any node/entry id (including
+/// `entity_type: "node"|"entry"` under either `entity_id` or `id`, node images,
+/// edge endpoints, content owners, and `files:` locators) absent from `known`.
 fn unheard_graph_preview(value: &Value, known: &HashSet<String>) -> bool {
     match value {
+        Value::String(text) => {
+            text.starts_with("files:")
+                && crate::told::ids(text)
+                    .into_iter()
+                    .any(|id| keeper_graph_protocol::is_ulid(id) && !known.contains(id))
+        }
         Value::Array(items) => items.iter().any(|v| unheard_graph_preview(v, known)),
         Value::Object(map) => {
             for key in [
@@ -2431,10 +2822,25 @@ fn unheard_graph_preview(value: &Value, known: &HashSet<String>) -> bool {
                 map.get("entity_type").and_then(Value::as_str),
                 Some("node" | "entry")
             ) {
-                if let Some(id) = map.get("entity_id").and_then(Value::as_str) {
-                    if keeper_graph_protocol::is_ulid(id) && !known.contains(id) {
-                        return true;
+                let mut saw_id = false;
+                for key in ["entity_id", "id"] {
+                    if let Some(raw) = map.get(key).filter(|v| !v.is_null()) {
+                        saw_id = true;
+                        match raw.as_str() {
+                            Some(id)
+                                if keeper_graph_protocol::is_ulid(id) && known.contains(id) => {}
+                            _ => return true,
+                        }
                     }
+                }
+                if !saw_id {
+                    return true;
+                }
+            }
+            if map.contains_key("title") && map.contains_key("lifecycle") {
+                match map.get("id").and_then(Value::as_str) {
+                    Some(id) if keeper_graph_protocol::is_ulid(id) && known.contains(id) => {}
+                    _ => return true,
                 }
             }
             map.values().any(|v| unheard_graph_preview(v, known))

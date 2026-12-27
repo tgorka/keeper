@@ -559,7 +559,15 @@ pub fn op_error(error: &FilesError) -> OpError {
         | FilesError::Reentrant(_)
         | FilesError::Replica(_) => ErrorCode::Internal,
     };
-    let op = OpError::new(code, code_of(error), error.to_string());
+    let detail = match error {
+        FilesError::Replica(ReplicaError::Rejected { code, message })
+            if code == keeper_private::CODE =>
+        {
+            message.clone()
+        }
+        _ => error.to_string(),
+    };
+    let op = OpError::new(code, code_of(error), detail);
     match detail_of(error) {
         Some(detail) => op.with_data(json!({ "detail": detail })),
         None => op,
@@ -6113,5 +6121,16 @@ mod tests {
                 "subscribe_drives must not update window after cancel"
             );
         }
+    }
+
+    #[test]
+    fn op_error_uses_uniform_sentence_for_private_rejection() {
+        let err = op_error(&FilesError::Replica(ReplicaError::Rejected {
+            code: keeper_private::CODE.to_owned(),
+            message: keeper_private::SENTENCE.to_owned(),
+        }));
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
+        assert_eq!(err.detail, keeper_private::SENTENCE);
     }
 }

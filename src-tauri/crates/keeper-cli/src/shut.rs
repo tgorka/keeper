@@ -206,8 +206,8 @@ pub(crate) async fn warm_for_door(door: &Door, url: &str, sources: &[Source], li
         let (door, server, source) = (door.clone(), url.to_owned(), (*source).clone());
         let off = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let off_thread = Arc::clone(&off);
+        let until = std::time::Instant::now() + slice;
         let handle = tokio::task::spawn_blocking(move || {
-            let until = std::time::Instant::now() + slice;
             if let Err(error) = keeper_private::with_deadline(until, off_thread, || {
                 door.read_all(&server, &source, slice)
             }) {
@@ -323,7 +323,7 @@ impl Shut {
             if let Some(event_id) = input
                 .get("event_id")
                 .and_then(Value::as_str)
-                .filter(|id| id.len() == 26 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .filter(|id| keeper_files_api::ids::is_ulid(id))
             {
                 let (preview_op, preview_params) = if spec.id == "files.reverse" {
                     (
@@ -337,17 +337,47 @@ impl Shut {
                     )
                 };
                 let lesser = door.source(server, source);
-                if let Err(error) = lesser.replica.remote_query(preview_op, preview_params) {
-                    return match error {
-                        keeper_ports::ReplicaError::Rejected { ref code, .. } if code == CODE => {
-                            Err(refused())
-                        }
-                        other => Err(unknown(&other)),
-                    };
+                match lesser.replica.remote_query(preview_op, preview_params) {
+                    Ok(rows) if rows.len() == 1 => {}
+                    Ok(_) => return Err(refused()),
+                    Err(error) => return Err(preview_error(spec.id, preview_op, &error)),
                 }
             }
         }
         Ok(())
+    }
+}
+
+/// Map a `preview_reversal` admission error to the same `OpError` code/reason
+/// that the underlying `files.reverse` or `graph.reverse` verb produces, while
+/// always failing closed so no unverified reversal can proceed.
+fn preview_error(verb_id: &str, preview_op: &str, error: &keeper_ports::ReplicaError) -> OpError {
+    match error {
+        keeper_ports::ReplicaError::Rejected { code, .. } if code == CODE => refused(),
+        keeper_ports::ReplicaError::NotSyncing
+        | keeper_ports::ReplicaError::Unheard { .. }
+        | keeper_ports::ReplicaError::Closed
+        | keeper_ports::ReplicaError::Remote {
+            retryable: true, ..
+        } => {
+            let reason = if verb_id == "files.reverse" {
+                "offline"
+            } else {
+                "unavailable"
+            };
+            OpError::new(
+                ErrorCode::Unavailable,
+                reason,
+                format!("{preview_op}: {error}"),
+            )
+        }
+        keeper_ports::ReplicaError::Rejected { code, message }
+        | keeper_ports::ReplicaError::Remote {
+            code,
+            message,
+            retryable: false,
+        } => OpError::new(ErrorCode::Refused, code.clone(), message.clone()),
+        other => unknown(other),
     }
 }
 
@@ -503,6 +533,7 @@ mod tests {
         .as_object()
         .expect("preview")
         .clone()];
+        let tables_ref = Arc::clone(&tables);
         let source = Source {
             database: "mine".to_owned(),
             replica: tables,
@@ -542,5 +573,255 @@ mod tests {
             .expect_err("unsynced private/unheard files.reverse must be refused");
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.reason, keeper_private::CODE);
+
+        // Zero-row preview must also fail closed.
+        tables_ref.remote.lock().expect("remote").clear();
+        let zero_err = shut
+            .admit(&spec, &source, &json!({"event_id": event_id}))
+            .expect_err("zero-row preview must fail closed");
+        assert_eq!(zero_err.code, ErrorCode::Refused);
+        assert_eq!(zero_err.reason, keeper_private::CODE);
+
+        // Non-ULID 26-alnum event_id must NOT trigger preview or remap to "replica".
+        shut.admit(
+            &spec,
+            &source,
+            &json!({"event_id": "zzzzzzzzzzzzzzzzzzzzzzzzzz"}),
+        )
+        .expect("invalid ULID skips preview so verb returns invalid_change");
+    }
+
+    #[test]
+    fn preview_error_preserves_offline_and_refusal_codes() {
+        let off = preview_error(
+            "files.reverse",
+            "files.preview_reversal",
+            &keeper_ports::ReplicaError::NotSyncing,
+        );
+        assert_eq!(off.code, ErrorCode::Unavailable);
+        assert_eq!(off.reason, "offline");
+
+        let graph_off = preview_error(
+            "graph.reverse",
+            "graph.preview_reversal",
+            &keeper_ports::ReplicaError::NotSyncing,
+        );
+        assert_eq!(graph_off.code, ErrorCode::Unavailable);
+        assert_eq!(graph_off.reason, "unavailable");
+
+        let forbidden = preview_error(
+            "files.reverse",
+            "files.preview_reversal",
+            &keeper_ports::ReplicaError::Rejected {
+                code: "forbidden".to_owned(),
+                message: "not allowed".to_owned(),
+            },
+        );
+        assert_eq!(forbidden.code, ErrorCode::Refused);
+        assert_eq!(forbidden.reason, "forbidden");
+
+        let priv_err = preview_error(
+            "files.reverse",
+            "files.preview_reversal",
+            &keeper_ports::ReplicaError::Rejected {
+                code: keeper_private::CODE.to_owned(),
+                message: keeper_private::SENTENCE.to_owned(),
+            },
+        );
+        assert_eq!(priv_err.code, ErrorCode::Refused);
+        assert_eq!(priv_err.reason, keeper_private::CODE);
+        assert_eq!(priv_err.detail, keeper_private::SENTENCE);
+    }
+
+    #[tokio::test]
+    async fn warm_for_door_bounds_slow_connected_domains() {
+        struct SlowConnectedReplica {
+            inner: Arc<keeper_testkit::tables::Tables>,
+            delay: Duration,
+        }
+        impl keeper_ports::Replica for SlowConnectedReplica {
+            fn mutate(
+                &self,
+                ops: Vec<keeper_ports::RowOp>,
+            ) -> Result<String, keeper_ports::ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<serde_json::Map<String, Value>>, keeper_ports::ReplicaError>
+            {
+                std::thread::sleep(self.delay);
+                self.inner.query(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &keeper_ports::WindowBase,
+                units: &[String],
+            ) -> Result<keeper_ports::Covered, keeper_ports::ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(
+                &self,
+                unit: keeper_ports::Unit,
+            ) -> Result<(), keeper_ports::ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(
+                &self,
+                base: &keeper_ports::WindowBase,
+                units: &[String],
+            ) -> Result<(), keeper_ports::ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(
+                &self,
+                base: &keeper_ports::WindowBase,
+            ) -> Result<keeper_ports::WindowState, keeper_ports::ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), keeper_ports::ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(
+                &self,
+                scope_key: &str,
+            ) -> Result<Vec<keeper_ports::Peer>, keeper_ports::ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<keeper_ports::BlobBody>,
+                ops: Vec<keeper_ports::RowOp>,
+            ) -> Result<String, keeper_ports::ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn commit_with_blobs_superseding(
+                &self,
+                blobs: Vec<keeper_ports::BlobBody>,
+                ops: Vec<keeper_ports::RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, keeper_ports::ReplicaError> {
+                self.inner
+                    .commit_with_blobs_superseding(blobs, ops, earlier)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<serde_json::Map<String, Value>>, keeper_ports::ReplicaError>
+            {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<keeper_ports::CommandResult, keeper_ports::ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now();
+            }
+            fn state(&self) -> keeper_ports::ReplicaState {
+                keeper_ports::ReplicaState {
+                    link: LinkState::Connected,
+                    ..self.inner.state()
+                }
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close();
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+            fn delivery(
+                &self,
+                id: &str,
+            ) -> Result<keeper_ports::Delivery, keeper_ports::ReplicaError> {
+                self.inner.delivery(id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                key: &str,
+                after: Option<&str>,
+            ) -> Result<keeper_ports::RowWrites, keeper_ports::ReplicaError> {
+                self.inner.row_writes(table, key, after)
+            }
+            fn refused_commits(
+                &self,
+                id: &str,
+            ) -> Result<Vec<keeper_ports::RefusedCommit>, keeper_ports::ReplicaError> {
+                self.inner.refused_commits(id)
+            }
+            fn granted(
+                &self,
+                table: &str,
+                variable: &str,
+            ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(
+                &self,
+                base: &keeper_ports::WindowBase,
+            ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, keeper_ports::ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<keeper_ports::RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, keeper_ports::ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+        }
+
+        let make = |name: &str| Source {
+            database: name.to_owned(),
+            replica: Arc::new(SlowConnectedReplica {
+                inner: Arc::new(keeper_testkit::tables::Tables::new()),
+                delay: Duration::from_millis(250),
+            }),
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let sources = vec![make("a"), make("b")];
+        let started = std::time::Instant::now();
+        warm_for_door(
+            &Door::unread(),
+            "https://hq.example",
+            &sources,
+            Duration::from_millis(80),
+        )
+        .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(220),
+            "warm_for_door must time out promptly across multiple connected domains, elapsed={:?}",
+            started.elapsed()
+        );
     }
 }

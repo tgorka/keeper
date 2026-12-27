@@ -3824,13 +3824,13 @@ fn read_all_fails_closed_on_double_encoded_sources_and_dedupes_shared_content() 
 #[test]
 fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
     let world = World::five();
-    let assert_private = |op: &str, rows: Vec<serde_json::Map<String, Value>>| {
+    let assert_private = |op: &str, params: Value, rows: Vec<serde_json::Map<String, Value>>| {
         *world.tables.remote.lock().expect("remote") = rows;
         let err = world
             .lesser()
             .replica
-            .remote_query(op, json!({}))
-            .expect_err("private preview_reversal must reject");
+            .remote_query(op, params)
+            .expect_err("private or malformed preview_reversal must reject");
         assert!(
             matches!(
                 err,
@@ -3858,17 +3858,17 @@ fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
     .as_object()
     .expect("preview")
     .clone();
-    assert_private("graph.preview_reversal", vec![graph_priv]);
+    assert_private("graph.preview_reversal", json!({}), vec![graph_priv]);
 
-    // Mixed (open + private) graph.preview_reversal must reject atomically
+    // Mixed (open + private) graph.preview_reversal with real wire `Expected` (`id`)
     let graph_mixed = json!({
         "target_event_id": id("evmix"),
         "outcome": "ready",
         "reason": null,
         "detail": null,
         "expected": [
-            {"entity_type": "node", "entity_id": id("nopen"), "revision": "1"},
-            {"entity_type": "node", "entity_id": id("nprops"), "revision": "1"}
+            {"entity_type": "node", "id": id("nopen"), "revision": "1", "lifecycle_revision": "1"},
+            {"entity_type": "node", "id": id("nprops"), "revision": "1", "lifecycle_revision": "1"}
         ],
         "plan": {
             "target_event_id": id("evmix"),
@@ -3884,7 +3884,113 @@ fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
     .as_object()
     .expect("mixed")
     .clone();
-    assert_private("graph.preview_reversal", vec![graph_mixed]);
+    assert_private("graph.preview_reversal", json!({}), vec![graph_mixed]);
+
+    // Unheard node ULIDs via wire `id` in `expected`, `detail.entity` (file_ref conflict), and `$ref`
+    let graph_unheard_expected = json!({
+        "target_event_id": id("evunh1"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [
+            {"entity_type": "node", "id": id("nheard"), "revision": "1", "lifecycle_revision": "1"}
+        ],
+        "plan": {
+            "target_event_id": id("evunh1"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "2",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    })
+    .as_object()
+    .expect("unheard expected")
+    .clone();
+    assert_private(
+        "graph.preview_reversal",
+        json!({}),
+        vec![graph_unheard_expected],
+    );
+
+    let graph_unheard_conflict_entity = json!({
+        "target_event_id": id("evunh2"),
+        "outcome": "conflict",
+        "reason": null,
+        "detail": {
+            "entity": {"entity_type": "node", "id": id("nheard")},
+            "precondition": "file_ref",
+            "current_revision": "1"
+        },
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evunh2"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "2",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    })
+    .as_object()
+    .expect("unheard conflict")
+    .clone();
+    assert_private(
+        "graph.preview_reversal",
+        json!({}),
+        vec![graph_unheard_conflict_entity],
+    );
+
+    let graph_unheard_ref = json!({
+        "target_event_id": id("evunh3"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [],
+        "plan": {
+            "target_event_id": id("evunh3"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "2",
+            "retained": [],
+            "ops": [{
+                "entity_type": "node",
+                "entity_id": id("nopen"),
+                "operation": "update",
+                "before_value": {
+                    "properties": {
+                        "ref": {"$ref": {"entity_type": "node", "id": id("nheard")}}
+                    }
+                }
+            }]
+        }
+    })
+    .as_object()
+    .expect("unheard ref")
+    .clone();
+    assert_private("graph.preview_reversal", json!({}), vec![graph_unheard_ref]);
+
+    // Malformed missing/null/non-array `plan` / `plan.ops` fail closed on both previews
+    for bad_graph in [
+        json!({"target_event_id": id("evbad1"), "outcome": "ready", "expected": []}),
+        json!({"target_event_id": id("evbad2"), "outcome": "ready", "expected": [], "plan": null}),
+        json!({"target_event_id": id("evbad3"), "outcome": "ready", "expected": [], "plan": {"ops": "bad"}}),
+    ] {
+        assert_private(
+            "graph.preview_reversal",
+            json!({}),
+            vec![bad_graph.as_object().expect("obj").clone()],
+        );
+    }
+    for bad_files in [
+        json!({"target_event_id": id("evfbad1"), "status": "ready"}),
+        json!({"target_event_id": id("evfbad2"), "status": "ready", "plan": null}),
+        json!({"target_event_id": id("evfbad3"), "status": "ready", "plan": []}),
+        json!({"target_event_id": id("evfbad4"), "status": "ready", "plan": "bad"}),
+    ] {
+        assert_private(
+            "files.preview_reversal",
+            json!({}),
+            vec![bad_files.as_object().expect("obj").clone()],
+        );
+    }
 
     // Real keeper_files_api::reversal::Preview shape: purely private, mixed, and unheard WireOp
     let files_priv = json!({
@@ -3897,7 +4003,7 @@ fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
     .as_object()
     .expect("files priv")
     .clone();
-    assert_private("files.preview_reversal", vec![files_priv]);
+    assert_private("files.preview_reversal", json!({}), vec![files_priv]);
 
     let files_mixed = json!({
         "target_event_id": id("evfmix"),
@@ -3912,7 +4018,7 @@ fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
     .as_object()
     .expect("files mixed")
     .clone();
-    assert_private("files.preview_reversal", vec![files_mixed]);
+    assert_private("files.preview_reversal", json!({}), vec![files_mixed]);
 
     let files_unheard = json!({
         "target_event_id": id("evfunh"),
@@ -3924,39 +4030,278 @@ fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
     .as_object()
     .expect("files unheard")
     .clone();
-    assert_private("files.preview_reversal", vec![files_unheard]);
+    assert_private("files.preview_reversal", json!({}), vec![files_unheard]);
 
-    // Purely open files.preview_reversal passes through untouched
-    let files_open = json!({
-        "target_event_id": id("evfopen"),
+    // Purely open graph.preview_reversal passes through untouched
+    let graph_open = json!({
+        "target_event_id": id("evgopen"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [
+            {"entity_type": "node", "id": id("nopen"), "revision": "1", "lifecycle_revision": "1"}
+        ],
+        "plan": {
+            "target_event_id": id("evgopen"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "1",
+            "retained": [],
+            "ops": [{"entity_type": "node", "entity_id": id("nopen"), "operation": "update"}]
+        }
+    })
+    .as_object()
+    .expect("graph open")
+    .clone();
+    *world.tables.remote.lock().expect("remote") = vec![graph_open.clone()];
+    let open_graph = world
+        .lesser()
+        .replica
+        .remote_query(
+            "graph.preview_reversal",
+            json!({"version": 1, "context_id": null, "event_id": id("evgopen")}),
+        )
+        .expect("open graph.preview_reversal passes");
+    assert_eq!(open_graph.len(), 1);
+
+    // Absent event in files.preview_reversal passes through (not falsely rejected as private)
+    let absent_ev = id("evabsent");
+    let files_absent = json!({
+        "target_event_id": absent_ev,
+        "status": "conflict",
+        "plan": [],
+        "code": "conflict",
+        "detail": {"entity_id": absent_ev, "precondition": "absent"}
+    })
+    .as_object()
+    .expect("absent")
+    .clone();
+    *world.tables.remote.lock().expect("remote") = vec![files_absent.clone()];
+    let got_absent = world
+        .lesser()
+        .replica
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": absent_ev}),
+        )
+        .expect("absent-event files.preview_reversal must pass through");
+    assert_eq!(got_absent.len(), 1);
+
+    // Entry-absent conflict (3-key detail / unheard entry_id) is still rejected as private
+    let files_unheard_absent = json!({
+        "target_event_id": absent_ev,
+        "status": "conflict",
+        "plan": [],
+        "code": "conflict",
+        "detail": {"entity_id": id("nheard"), "precondition": "absent", "current_revision": "1"}
+    })
+    .as_object()
+    .expect("unheard absent")
+    .clone();
+    assert_private(
+        "files.preview_reversal",
+        json!({"version": 1, "event_id": absent_ev}),
+        vec![files_unheard_absent],
+    );
+
+    // Multi-row and zero-row preview responses both fail closed
+    assert_private(
+        "graph.preview_reversal",
+        json!({}),
+        vec![graph_open.clone(), graph_open],
+    );
+    assert_private("graph.preview_reversal", json!({}), Vec::new());
+    assert_private("files.preview_reversal", json!({}), Vec::new());
+}
+
+#[test]
+fn files_preview_reversal_catches_historical_rename_and_warms_open_revisions() {
+    let tables = Arc::new(Tables::new());
+    let shelf = Arc::new(Shelf::default());
+    let door = Door::new(None, shelf.clone());
+
+    let root = id("root");
+    let renamed_id = id("renpriv");
+    let open_id = id("openrev");
+
+    let priv_bytes = b"Secret #private\n";
+    let bin_bytes = b"\x89PNG\r\n\x1a\nopen";
+    let open_v1 = b"Open revision 1\n";
+    let open_v2 = b"Open revision 2\n";
+    let priv_cid = content_id(priv_bytes);
+    let bin_cid = content_id(bin_bytes);
+    let open_v1_cid = content_id(open_v1);
+    let open_v2_cid = content_id(open_v2);
+
+    for (cid, bytes) in [
+        (&priv_cid, priv_bytes.as_slice()),
+        (&bin_cid, bin_bytes.as_slice()),
+        (&open_v1_cid, open_v1.as_slice()),
+        (&open_v2_cid, open_v2.as_slice()),
+    ] {
+        shelf
+            .there
+            .lock()
+            .expect("there")
+            .insert(cid.clone(), bytes.to_vec());
+    }
+
+    tables.put(
+        "files_entries",
+        json!({"id": root, "parent_id": root, "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    // Entry 1: was `note.md` with `#private`, renamed to `note.bin`, then replaced with open bytes.
+    tables.put(
+        "files_entries",
+        json!({"id": renamed_id, "parent_id": root, "name": "note.bin", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": bin_cid, "size": bin_bytes.len()}),
+    );
+    // Entry 2: `open.md` created at v1 and replaced with v2; neither revision judged yet.
+    tables.put(
+        "files_entries",
+        json!({"id": open_id, "parent_id": root, "name": "open.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": open_v2_cid, "size": open_v2.len()}),
+    );
+
+    let ev_priv_replace = id("evren3");
+    let ev_open_replace = id("evopn2");
+    let replica = Arc::new(ScriptedHistoryReplica {
+        tables: tables.clone(),
+        events: Mutex::new(vec![
+            history_ev(
+                1,
+                &id("evren1"),
+                json!([op_create_file(
+                    &renamed_id,
+                    &root,
+                    "note.md",
+                    &priv_cid,
+                    priv_bytes.len(),
+                )]),
+            ),
+            history_ev(
+                2,
+                &id("evren2"),
+                json!([op_move_file(
+                    &renamed_id,
+                    &root,
+                    1,
+                    2,
+                    "note.md",
+                    "note.bin",
+                    &priv_cid,
+                )]),
+            ),
+            history_ev(
+                3,
+                &ev_priv_replace,
+                json!([op_replace_file(
+                    &renamed_id,
+                    2,
+                    3,
+                    &priv_cid,
+                    priv_bytes.len(),
+                    &bin_cid,
+                    bin_bytes.len(),
+                )]),
+            ),
+            history_ev(
+                4,
+                &id("evopn1"),
+                json!([op_create_file(
+                    &open_id,
+                    &root,
+                    "open.md",
+                    &open_v1_cid,
+                    open_v1.len(),
+                )]),
+            ),
+            history_ev(
+                5,
+                &ev_open_replace,
+                json!([op_replace_file(
+                    &open_id,
+                    1,
+                    2,
+                    &open_v1_cid,
+                    open_v1.len(),
+                    &open_v2_cid,
+                    open_v2.len(),
+                )]),
+            ),
+        ]),
+        head_seq: Mutex::new(5),
+        empty_refresh: Mutex::new(false),
+        trace: Mutex::new(Vec::new()),
+        restore_on_second_page: Mutex::new(None),
+        malformed_limit_49: Mutex::new(false),
+    });
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica,
+        actor: "ana".to_owned(),
+        client: "cli".to_owned(),
+    };
+    let lesser = door.source(SERVER, &source);
+
+    // Case 1 (historical rename bypass): restoring `priv_cid` onto `note.bin` MUST reject as private.
+    *tables.remote.lock().expect("remote") = vec![json!({
+        "target_event_id": ev_priv_replace,
         "status": "ready",
-        "plan": [{"op": "delete", "id": id("open"), "expected_revision": "1"}],
+        "plan": [{
+            "op": "replace",
+            "id": renamed_id,
+            "expected_revision": "3",
+            "content_id": priv_cid,
+            "size": priv_bytes.len(),
+        }],
         "code": null,
         "detail": null
     })
     .as_object()
-    .expect("files open")
-    .clone();
-    *world.tables.remote.lock().expect("remote") = vec![files_open.clone()];
-    let open_got = world
-        .lesser()
+    .expect("preview")
+    .clone()];
+    let err = lesser
         .replica
-        .remote_query("files.preview_reversal", json!({}))
-        .expect("open files.preview_reversal passes");
-    assert_eq!(open_got.len(), 1);
-
-    // Malformed multi-row response fails closed
-    assert_private(
-        "files.preview_reversal",
-        vec![files_open.clone(), files_open],
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": ev_priv_replace}),
+        )
+        .expect_err("restoring formerly-markdown private content onto .bin must reject");
+    assert!(
+        matches!(
+            err,
+            keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+        ),
+        "expected private rejection, got {err:?}"
     );
 
-    // Genuinely empty server answer stays empty (not disguised as private).
-    world.tables.remote.lock().expect("remote").clear();
-    let empty = world
-        .lesser()
+    // Case 2 (cold open historical revision): restoring unjudged open v1 onto unjudged open v2
+    // warms both revisions and passes.
+    *tables.remote.lock().expect("remote") = vec![json!({
+        "target_event_id": ev_open_replace,
+        "status": "ready",
+        "plan": [{
+            "op": "replace",
+            "id": open_id,
+            "expected_revision": "2",
+            "content_id": open_v1_cid,
+            "size": open_v1.len(),
+        }],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("preview")
+    .clone()];
+    let rows = lesser
         .replica
-        .remote_query("graph.preview_reversal", json!({}))
-        .expect("empty server answer passes through");
-    assert!(empty.is_empty());
+        .remote_query(
+            "files.preview_reversal",
+            json!({"version": 1, "event_id": ev_open_replace}),
+        )
+        .expect("cold open historical Replace must warm and pass");
+    assert_eq!(rows.len(), 1);
 }
