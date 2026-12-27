@@ -181,6 +181,11 @@ impl Companion {
         self.lent.switch.on()
     }
 
+    /// Resolves the next time this device's companion switch changes.
+    pub fn switch_changed(&self) -> keeper_ports::companion::BoxFuture<'static, ()> {
+        self.lent.switch.changed()
+    }
+
     /// The home of the server found since the switch went on: what history
     /// remembers is kept under it.
     #[must_use]

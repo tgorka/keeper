@@ -183,12 +183,15 @@ impl Subscriber {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
+    use std::sync::Arc;
+
     use super::Notices;
 
     #[tokio::test]
     async fn drives_moved_advances_drives_revision_before_waking_page_waiters() {
-        let notices = Notices::default();
+        let notices = Arc::new(Notices::default());
         assert_eq!(notices.revision(), 0);
         assert_eq!(notices.drives_revision(), 0);
 
@@ -196,9 +199,26 @@ mod tests {
         assert_eq!(notices.revision(), 1);
         assert_eq!(notices.drives_revision(), 0);
 
-        let waiter = notices.passes(1);
+        let waiting = Arc::clone(&notices);
+        let waiter = tokio::spawn(async move {
+            let revision = waiting.passes(1).await;
+            (revision, waiting.drives_revision())
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(
+            notices.revision.receiver_count(),
+            1,
+            "page waiter must subscribe before drives_moved"
+        );
+        assert!(
+            !waiter.is_finished(),
+            "page waiter must remain parked before drives_moved"
+        );
+
         assert_eq!(notices.drives_moved(), 1);
-        assert_eq!(waiter.await, 2);
+        let (woke_revision, observed_drives_revision) = waiter.await.expect("waiter join");
+        assert_eq!(woke_revision, 2);
+        assert_eq!(observed_drives_revision, 1);
         assert_eq!(notices.revision(), 2);
         assert_eq!(notices.drives_revision(), 1);
     }

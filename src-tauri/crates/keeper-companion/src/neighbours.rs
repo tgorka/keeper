@@ -26,7 +26,7 @@ use keeper_ports::companion::{
     NeighbourNoteRequest, NeighbourNoteTarget, ProjectRecord, ResolvedNeighbourKind, ThreadRecord,
     WorktreeBase, THREAD_ID_MAX,
 };
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::history::render;
 use crate::{lock, Companion, Connection, Fault};
@@ -147,6 +147,8 @@ struct StampFlight {
     key: StampKey,
     done: watch::Sender<Option<Result<String, Fault>>>,
     cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 struct CachedEntry {
@@ -159,6 +161,8 @@ struct InFlight {
     key: CacheKey,
     done: watch::Sender<Option<Outcome>>,
     cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    waiters: std::sync::atomic::AtomicUsize,
 }
 
 struct StartRecord {
@@ -192,6 +196,12 @@ pub struct Slot {
     state: Mutex<State>,
     /// Monotonic generation incremented on every drive/shell rebind (B2).
     drives_gen: AtomicU64,
+    /// Monotonic counter advanced on every fence/refusal so an earlier
+    /// in-flight positive grant check cannot clear a later refusal (B3).
+    refusal_seq: AtomicU64,
+    /// Single blocking permit held inside the `spawn_blocking` closure running
+    /// `neighbours_stamp` until that closure actually exits (S2).
+    blocking_stamp_permit: Arc<Semaphore>,
     /// Bumped on stop, connect, disconnect, stream loss, row/project change,
     /// drive rebind, or server environment switch to wake and cancel in-flight work.
     invalidated: watch::Sender<u64>,
@@ -202,6 +212,8 @@ impl Default for Slot {
         Self {
             state: Mutex::new(State::default()),
             drives_gen: AtomicU64::new(0),
+            refusal_seq: AtomicU64::new(0),
+            blocking_stamp_permit: Arc::new(Semaphore::new(1)),
             invalidated: watch::Sender::new(0),
         }
     }
@@ -227,7 +239,7 @@ enum Plan {
 }
 
 enum StampPlan {
-    Lead(Arc<StampFlight>),
+    Lead(Arc<StampFlight>, OwnedSemaphorePermit),
     Wait(watch::Receiver<Option<Result<String, Fault>>>),
 }
 
@@ -353,6 +365,7 @@ impl Slot {
             let mut state = lock(&self.state);
             state.hold_fence = state.hold_fence.saturating_add(1);
             state.fenced = Some(reason);
+            self.refusal_seq.fetch_add(1, Ordering::SeqCst);
             state.cached = None;
             state.starts.clear();
             (state.in_flight.take(), state.stamp_in_flight.take())
@@ -379,6 +392,7 @@ impl Slot {
         let (active, stamp) = {
             let mut state = lock(&self.state);
             state.fenced = Some(reason);
+            self.refusal_seq.fetch_add(1, Ordering::SeqCst);
             state.cached = None;
             state.starts.clear();
             (state.in_flight.take(), state.stamp_in_flight.take())
@@ -434,6 +448,7 @@ impl Slot {
                 return false;
             }
             state.fenced = Some(reason);
+            self.refusal_seq.fetch_add(1, Ordering::SeqCst);
             state.cached = None;
             state.starts.clear();
             (state.in_flight.take(), state.stamp_in_flight.take())
@@ -453,6 +468,25 @@ impl Slot {
                 .send_replace(Some(Err(Fault::Unavailable(reason))));
         }
         self.invalidated.send_modify(|n| *n = n.saturating_add(1));
+        true
+    }
+
+    /// Monotonic counter advanced on every fence/refusal so an earlier in-flight
+    /// positive grant check cannot clear a later refusal.
+    #[must_use]
+    pub(crate) fn refusal_seq(&self) -> u64 {
+        self.refusal_seq.load(Ordering::SeqCst)
+    }
+
+    /// Reopen admission only when no teardown hold is active AND no refusal
+    /// intervened since `seq_at_start`. Returns `true` when admission is open
+    /// (cleared or already unfenced) and `false` if a later refusal or hold won.
+    pub(crate) fn unfence_if_unchanged(&self, seq_at_start: u64) -> bool {
+        let mut state = lock(&self.state);
+        if state.hold_fence > 0 || self.refusal_seq.load(Ordering::SeqCst) != seq_at_start {
+            return false;
+        }
+        state.fenced = None;
         true
     }
 
@@ -566,8 +600,28 @@ impl Slot {
     }
 
     /// Clear cached VM and cancel any in-flight read for a conversation whose
-    /// freshness snapshot changed while live.
-    pub(crate) fn invalidate_thread_changed(&self, thread_id: &str, now_ms: u64) {
+    /// freshness snapshot changed while live, without cancelling a newer lookup
+    /// that already read `row`'s updated freshness fields.
+    pub(crate) fn invalidate_thread_changed(
+        &self,
+        row: &keeper_ports::companion::ThreadRecord,
+        now_ms: u64,
+    ) {
+        let finished_run_id = row.finished.as_ref().map(|run| run.id.as_str());
+        let stale_cache_key = |key: &CacheKey| {
+            key.thread_id == row.id
+                && (key.project_id != row.project_id
+                    || key.updated_at_ms != row.updated_at_ms
+                    || key.active != row.active
+                    || key.finished_run_id.as_deref() != finished_run_id)
+        };
+        let stale_stamp_key = |key: &StampKey| {
+            key.thread_id == row.id
+                && (key.project_id != row.project_id
+                    || key.updated_at_ms != row.updated_at_ms
+                    || key.active != row.active
+                    || key.finished_run_id.as_deref() != finished_run_id)
+        };
         let (touched, active, stamp) = {
             let mut state = lock(&self.state);
             prune_starts(&mut state.starts, now_ms);
@@ -575,7 +629,7 @@ impl Slot {
             if state
                 .cached
                 .as_ref()
-                .is_some_and(|entry| entry.key.thread_id == thread_id)
+                .is_some_and(|entry| stale_cache_key(&entry.key))
             {
                 state.cached = None;
                 touched = true;
@@ -583,7 +637,7 @@ impl Slot {
             let active = if state
                 .in_flight
                 .as_ref()
-                .is_some_and(|active| active.key.thread_id == thread_id)
+                .is_some_and(|active| stale_cache_key(&active.key))
             {
                 touched = true;
                 state.in_flight.take()
@@ -593,7 +647,7 @@ impl Slot {
             let stamp = if state
                 .stamp_in_flight
                 .as_ref()
-                .is_some_and(|stamp| stamp.key.thread_id == thread_id)
+                .is_some_and(|stamp| stale_stamp_key(&stamp.key))
             {
                 touched = true;
                 state.stamp_in_flight.take()
@@ -670,6 +724,8 @@ impl Slot {
             }
             if let Some(sf) = &state.stamp_in_flight {
                 if sf.key == caller_key {
+                    #[cfg(test)]
+                    sf.waiters.fetch_add(1, Ordering::SeqCst);
                     return Ok(StampPlan::Wait(sf.done.subscribe()));
                 }
                 return Err(Fault::Busy);
@@ -695,18 +751,25 @@ impl Slot {
                 && sf.key.drives_gen == ctx.drives_gen_before
                 && sf.key.binding_rev == ctx.binding_rev_before
             {
+                #[cfg(test)]
+                sf.waiters.fetch_add(1, Ordering::SeqCst);
                 return Ok(StampPlan::Wait(sf.done.subscribe()));
             }
             return Err(Fault::Busy);
         }
 
+        let Ok(permit) = Arc::clone(&self.blocking_stamp_permit).try_acquire_owned() else {
+            return Err(Fault::Busy);
+        };
         let flight = Arc::new(StampFlight {
             key: caller_key,
             done: watch::Sender::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            waiters: std::sync::atomic::AtomicUsize::new(0),
         });
         state.stamp_in_flight = Some(Arc::clone(&flight));
-        Ok(StampPlan::Lead(flight))
+        Ok(StampPlan::Lead(flight, permit))
     }
 
     fn acquire(
@@ -769,6 +832,8 @@ fn acquire_miss_under_lock(
 ) -> Result<(Plan, bool), Fault> {
     if let Some(active) = &state.in_flight {
         if active.key == *key {
+            #[cfg(test)]
+            active.waiters.fetch_add(1, Ordering::SeqCst);
             return Ok((Plan::Wait(active.done.subscribe()), false));
         }
         return Err(Fault::Busy);
@@ -800,6 +865,8 @@ fn acquire_miss_under_lock(
         key: key.clone(),
         done: watch::Sender::new(None),
         cancelled: Arc::new(AtomicBool::new(false)),
+        #[cfg(test)]
+        waiters: std::sync::atomic::AtomicUsize::new(0),
     });
     state.in_flight = Some(Arc::clone(&in_flight));
     Ok((Plan::Lead(in_flight), should_schedule))
@@ -1180,13 +1247,13 @@ async fn acquire_and_read_drives_stamp<'a>(
             let stamp = wait_for_stamp(companion, ctx, rx, invalidated).await?;
             Ok((stamp, None))
         }
-        StampPlan::Lead(flight) => {
+        StampPlan::Lead(flight, permit) => {
             let guard = StampFlightGuard {
                 slot: companion.neighbours(),
                 flight: Arc::clone(&flight),
                 finished: false,
             };
-            match run_stamp_lead(companion, ctx, &flight, invalidated).await {
+            match run_stamp_lead(companion, ctx, &flight, permit, invalidated).await {
                 Ok(stamp) => {
                     if verification_only {
                         guard.finish_ok(stamp.clone());
@@ -1212,11 +1279,17 @@ async fn run_stamp_lead(
     companion: &Companion,
     ctx: &CallContext<'_>,
     flight: &Arc<StampFlight>,
+    permit: OwnedSemaphorePermit,
     invalidated: &mut watch::Receiver<u64>,
 ) -> Result<String, Fault> {
     let drives = companion.drives();
     let flag = Arc::clone(&flight.cancelled);
-    let handle = tokio::task::spawn_blocking(move || drives.neighbours_stamp(&flag));
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let result = drives.neighbours_stamp(&flag);
+        drop(_permit);
+        result
+    });
     let work = tokio::time::timeout_at(ctx.deadline, companion.until_off(handle));
     tokio::pin!(work);
     let res = loop {
@@ -6062,7 +6135,7 @@ mod tests {
                 while lock(&bench.companion.neighbours().state)
                     .in_flight
                     .as_ref()
-                    .map_or(0, |active| active.done.receiver_count())
+                    .map_or(0, |active| active.waiters.load(Ordering::SeqCst))
                     < 1
                 {
                     tokio::time::sleep(Duration::from_millis(2)).await;
@@ -6414,7 +6487,7 @@ mod tests {
             while lock(&companion.neighbours().state)
                 .stamp_in_flight
                 .as_ref()
-                .map_or(0, |sf| sf.done.receiver_count())
+                .map_or(0, |sf| sf.waiters.load(Ordering::SeqCst))
                 < 2
             {
                 tokio::time::sleep(Duration::from_millis(2)).await;
@@ -6441,13 +6514,14 @@ mod tests {
             while lock(&companion.neighbours().state)
                 .in_flight
                 .as_ref()
-                .map_or(0, |active| active.done.receiver_count())
+                .map_or(0, |active| active.waiters.load(Ordering::SeqCst))
                 < 2
             {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
         .await;
+        settle().await;
         assert_eq!(
             stamp_calls.load(Ordering::SeqCst),
             1,
@@ -6562,5 +6636,315 @@ mod tests {
             );
             assert!(!state.prune_scheduled);
         }
+    }
+
+    /// B3: a delayed positive `status::status` (`GrantState::Valid`) that began
+    /// before an intervening authoritative refusal must not clear that later
+    /// refusal's fence when it finishes; only a fresh `status::status` initiated
+    /// after the refusal reopens admission.
+    #[tokio::test]
+    async fn b3_delayed_positive_status_check_does_not_clear_later_refusal_fence() {
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("thread-a", "p1", 100), thread("thread-b", "p1", 100)];
+        script.neighbour_facts.insert(
+            "thread-a".to_owned(),
+            NeighbourFacts {
+                pulls: vec![NeighbourPull {
+                    host: Some("github.com".to_owned()),
+                    repository: "tgorka/keeper".to_owned(),
+                    number: 205,
+                    url: "https://github.com/tgorka/keeper/pull/205".to_owned(),
+                    at_ms: 100,
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+        script
+            .neighbour_facts
+            .insert("thread-b".to_owned(), NeighbourFacts::default());
+
+        let bench = ready_bench(script, Vec::new()).await;
+
+        // Warm thread A first so we also prove the refusal evicts warm cache.
+        let vm_a = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+            .await
+            .expect("warm thread A");
+        assert_eq!(vm_a.pulls.len(), 1);
+        assert_eq!(bench.fake.neighbour_calls().len(), 1);
+        bench.clock.advance(GLOBAL_COOLDOWN_MS);
+
+        // 1. Start `status::status` while `server.check()` is held (positive
+        //    `GrantState::Valid` queued in `Script::connected()`).
+        let well = bench.companion.notices().well();
+        let hold_check = bench.fake.hold("check");
+        let c_status = Arc::clone(&bench.companion);
+        let delayed_status = tokio::spawn(async move { status::status(&c_status).await });
+        soon(bench.fake.called("check", 1)).await;
+
+        // 2. While that earlier positive check is in flight, a concurrent
+        //    neighbours call receives `NotConnected` and fences admission.
+        bench
+            .fake
+            .fail_next("neighbour_facts", CompanionError::NotConnected);
+        assert_eq!(
+            neighbours(&bench.companion, input(ENVIRONMENT, "thread-b")).await,
+            Err(Fault::Unavailable(CompanionReason::NotConnected))
+        );
+        assert_eq!(bench.fake.neighbour_calls().len(), 2);
+        assert_eq!(
+            bench.companion.neighbours().fenced_reason(),
+            Some(CompanionReason::NotConnected)
+        );
+        assert!(lock(&bench.companion.neighbours().state).cached.is_none());
+
+        // 3. Release the earlier held positive `status::status` and let it finish:
+        //    it must NOT clear the later refusal fence or signal `found_well`.
+        hold_check.release();
+        let delayed = soon(delayed_status).await.expect("delayed status join");
+        assert!(delayed.connected);
+        assert_eq!(
+            bench.companion.neighbours().fenced_reason(),
+            Some(CompanionReason::NotConnected)
+        );
+        assert!(
+            !well.has_changed().expect("well channel open"),
+            "delayed positive check must not emit found_well after a later refusal"
+        );
+
+        // 4. Admission stays fenced with ZERO transport calls.
+        assert_eq!(
+            neighbours(&bench.companion, input(ENVIRONMENT, "thread-a")).await,
+            Err(Fault::Unavailable(CompanionReason::NotConnected))
+        );
+        assert_eq!(
+            neighbours(&bench.companion, input(ENVIRONMENT, "thread-b")).await,
+            Err(Fault::Unavailable(CompanionReason::NotConnected))
+        );
+        assert_eq!(
+            bench.fake.neighbour_calls().len(),
+            2,
+            "fenced admission must make zero transport calls after delayed positive status"
+        );
+
+        // 5. A fresh `status::status` initiated AFTER the refusal reopens
+        //    admission and lets the next neighbours call succeed.
+        let fresh = status::status(&bench.companion).await;
+        assert!(fresh.connected);
+        assert_eq!(bench.companion.neighbours().fenced_reason(), None);
+        assert!(well.has_changed().expect("well channel open"));
+
+        let reopened = neighbours(&bench.companion, input(ENVIRONMENT, "thread-a"))
+            .await
+            .expect("reopened after fresh post-refusal status");
+        assert_eq!(reopened, vm_a);
+        assert_eq!(bench.fake.neighbour_calls().len(), 3);
+    }
+
+    /// S2: when a blocking `neighbours_stamp` worker stalls without observing
+    /// cancellation and the awaiting request is cancelled/rebound, the single
+    /// blocking stamp permit stays held inside the `spawn_blocking` closure
+    /// until that worker actually returns; subsequent cold calls fail
+    /// `Fault::Busy` immediately with zero overlapping workers, and once the
+    /// stalled worker exits, a fresh cold call succeeds.
+    #[tokio::test]
+    async fn s2_cancelled_stalled_stamp_blocks_overlapping_worker_until_exit() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Condvar, PoisonError};
+
+        use keeper_testkit::companion::FixedDrives;
+        use tokio::sync::Notify;
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                *lock(m) = true;
+                cv.notify_all();
+            }
+        }
+
+        struct StalledStampDrives {
+            inner: Arc<FixedDrives>,
+            stamp_calls: Arc<AtomicUsize>,
+            entered: Arc<Notify>,
+            exited: Arc<Notify>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+
+        impl Drives for StalledStampDrives {
+            fn drives(&self) -> Vec<DriveFacts> {
+                self.inner.drives()
+            }
+            fn keeps_path(&self, id: &str, path: &str) -> Result<bool, DriveError> {
+                self.inner.keeps_path(id, path)
+            }
+            fn session_template(&self, title: &str, date: &str, stamp: &str) -> Vec<SessionFile> {
+                self.inner.session_template(title, date, stamp)
+            }
+            fn resolve_neighbours(
+                &self,
+                query: &NeighbourDriveQuery,
+                expected_stamp: &str,
+                cancelled: &AtomicBool,
+            ) -> NeighbourDriveReply {
+                self.inner
+                    .resolve_neighbours(query, expected_stamp, cancelled)
+            }
+            fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+                let call = self.stamp_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    // Deliberately ignore `cancelled` until the test releases
+                    // `gate`, simulating a blocking filesystem call stuck
+                    // between cancellation checks.
+                    self.entered.notify_one();
+                    let (m, cv) = &*self.gate;
+                    let mut released = lock(m);
+                    while !*released {
+                        released = cv.wait(released).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    self.exited.notify_one();
+                    return None;
+                }
+                self.inner.neighbours_stamp(cancelled)
+            }
+            fn binding_revision(&self) -> u64 {
+                self.inner.binding_revision()
+            }
+        }
+
+        let stamp_calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let exited = Arc::new(Notify::new());
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let _release_on_drop = ReleaseOnDrop(Arc::clone(&gate));
+        let inner_drives = Arc::new(FixedDrives::default());
+        inner_drives.set_neighbours_stamp("stamp-after-stall");
+        let drives = Arc::new(StalledStampDrives {
+            inner: Arc::clone(&inner_drives),
+            stamp_calls: Arc::clone(&stamp_calls),
+            entered: Arc::clone(&entered),
+            exited: Arc::clone(&exited),
+            gate: Arc::clone(&gate),
+        });
+
+        let mut script = Script::connected();
+        script.projects = vec![project("p1", Some("/drives/work/repo"))];
+        script.threads = vec![thread("t-a", "p1", 100), thread("t-b", "p1", 100)];
+        script.neighbour_facts.insert(
+            "t-a".to_owned(),
+            NeighbourFacts {
+                pulls: vec![NeighbourPull {
+                    host: Some("github.com".to_owned()),
+                    repository: "tgorka/keeper".to_owned(),
+                    number: 302,
+                    url: "https://github.com/tgorka/keeper/pull/302".to_owned(),
+                    at_ms: 100,
+                }],
+                ..NeighbourFacts::default()
+            },
+        );
+        script
+            .neighbour_facts
+            .insert("t-b".to_owned(), NeighbourFacts::default());
+
+        let fake = FakeCompanionServer::new(script);
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(fake.clone())),
+            switch: Arc::new(FakeSwitch::new(true)),
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::new(FakeClock::at(100_000)),
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&drives) as Arc<dyn Drives>,
+        });
+        companion.probe().await.expect("probe");
+        companion.listing(|l| {
+            l.replace(
+                Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1", Some("/drives/work/repo"))],
+                    threads: vec![thread("t-a", "p1", 100), thread("t-b", "p1", 100)],
+                    ..Snapshot::default()
+                },
+                100_000,
+            );
+            l.set_live(true, 100_000);
+        });
+
+        // 1. Launch cold call 1 for `t-a` and wait until it enters the stalled
+        //    blocking `neighbours_stamp` closure.
+        let c1 = Arc::clone(&companion);
+        let call1 = tokio::spawn(async move { neighbours(&c1, input(ENVIRONMENT, "t-a")).await });
+        soon(entered.notified()).await;
+        assert_eq!(stamp_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            companion
+                .neighbours()
+                .blocking_stamp_permit
+                .available_permits(),
+            0
+        );
+
+        // 2. Trigger `neighbours_rebound()` so call 1 exits immediately while
+        //    its blocking closure remains stuck inside `neighbours_stamp`.
+        companion.neighbours_rebound();
+        assert_eq!(soon(call1).await.expect("call1 join"), Err(Fault::Busy));
+        assert!(lock(&companion.neighbours().state)
+            .stamp_in_flight
+            .is_none());
+        assert_eq!(
+            companion
+                .neighbours()
+                .blocking_stamp_permit
+                .available_permits(),
+            0,
+            "stalled blocking closure must keep holding the single stamp permit"
+        );
+
+        // 3. Cold calls 2 and 3 while the stalled closure is still stuck fail
+        //    immediately with `Fault::Busy` and spawn ZERO overlapping workers.
+        assert_eq!(
+            neighbours(&companion, input(ENVIRONMENT, "t-a")).await,
+            Err(Fault::Busy)
+        );
+        assert_eq!(
+            neighbours(&companion, input(ENVIRONMENT, "t-b")).await,
+            Err(Fault::Busy)
+        );
+        assert_eq!(
+            stamp_calls.load(Ordering::SeqCst),
+            1,
+            "no overlapping blocking worker may start while the stalled one is running"
+        );
+        assert_eq!(fake.neighbour_calls().len(), 0);
+
+        // 4. Release the stalled closure and wait for both exit and permit
+        //    release; cold call 4 now succeeds with `stamp_calls == 2`.
+        {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        soon(exited.notified()).await;
+        soon(async {
+            while companion
+                .neighbours()
+                .blocking_stamp_permit
+                .available_permits()
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await;
+
+        let vm = neighbours(&companion, input(ENVIRONMENT, "t-a"))
+            .await
+            .expect("call4 succeeds after stalled worker returns");
+        assert_eq!(vm.pulls.len(), 1);
+        assert_eq!(stamp_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(fake.neighbour_calls().len(), 1);
     }
 }

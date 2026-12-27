@@ -3630,12 +3630,29 @@ fn snapshot_dir_tree(root: &Path) -> Vec<(String, bool, Vec<u8>)> {
     entries
 }
 
-/// Deterministic snapshot of only `*.graph-queue` files under `root`: filters
-/// by filename BEFORE reading so unrelated live SQLite files are never touched,
-/// and panics if any matching queue file cannot be read.
+fn is_queue_file_name(name: &str) -> bool {
+    name.ends_with(".graph-queue")
+        || name.ends_with(".graph-queue-wal")
+        || name.ends_with(".graph-queue-shm")
+        || name.ends_with(".graph-queue-journal")
+        || name.ends_with(".graph-queue.tmp")
+}
+
+/// Deterministic snapshot of only `*.graph-queue` files and known SQLite/temp
+/// sidecars under `root`: filters by exact suffix BEFORE reading so unrelated
+/// live SQLite files are never touched, returns empty only when `root` is
+/// absent (`NotFound`), and panics on any other metadata or read error.
 fn snapshot_queue_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
-    if !root.exists() {
-        return Vec::new();
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) => {
+            assert!(
+                meta.is_dir(),
+                "queue root {} is not a directory",
+                root.display()
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => panic!("queue root metadata {}: {err}", root.display()),
     }
     let mut entries = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -3650,7 +3667,7 @@ fn snapshot_queue_tree(root: &Path) -> Vec<(String, Vec<u8>)> {
             let is_queue = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains(".graph-queue"));
+                .is_some_and(is_queue_file_name);
             if !is_queue {
                 continue;
             }
@@ -5812,7 +5829,11 @@ async fn watch_drives_bumps_drives_revision_when_newly_held_domain_appears() {
         hq.sources().len()
     );
 
-    let host = Arc::new(CompanionHost::new(None, None));
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let host = Arc::new(CompanionHost::new(Some(slot), None));
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -5857,7 +5878,7 @@ async fn watch_drives_bumps_drives_revision_when_newly_held_domain_appears() {
 
     // Part B: Unbound `CompanionHost` (0 domains) transitions via `bound()` to
     // holding `work`, bumping `drives_revision()`.
-    let unbound_host = Arc::new(CompanionHost::new(None, None));
+    let unbound_host = Arc::new(CompanionHost::new(Some(slot), None));
     let (quit_b, watching_b) = tokio::sync::watch::channel(false);
     let mut synced_b = unbound_host.watch_synced();
     let watch_b = tokio::spawn({
@@ -5879,4 +5900,648 @@ async fn watch_drives_bumps_drives_revision_when_newly_held_domain_appears() {
     quit_b.send_replace(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), watch_b).await;
     hq.shutdown().await;
+}
+
+async fn assert_no_drives_changed_notice(notices: &mut keeper_companion::Subscriber) {
+    while let Ok(notice) = tokio::time::timeout(Duration::from_millis(25), notices.next()).await {
+        assert_ne!(
+            notice,
+            Notice::DrivesChanged,
+            "pure replica visibility change must not emit Notice::DrivesChanged"
+        );
+    }
+}
+
+/// Story 3.3 · Exact Per-Row Visibility Hashing Proof:
+/// 1. Renaming `Repo/CaseFile.rs` -> `Repo/CaneFile.rs` (same length 11, diff
+///    at position 3) MUST advance `drives_revision`, invalidate cached
+///    neighbours, stop resolving the old path, and NOT emit
+///    `Notice::DrivesChanged`.
+/// 2. Swapping `[]` and `["src"]` between two existing ASCII ids in
+///    `files_entry_sources` in ONE batch MUST advance `drives_revision`, flip
+///    visibility of both files, and NOT emit `Notice::DrivesChanged`.
+/// 3. An unrelated `actors` mutation MUST NOT advance `drives_revision`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_detects_same_length_position_3_rename_and_single_batch_label_swap() {
+    use keeper_ports::companion::{NeighbourCheckpointFile, NeighbourFacts, WorktreeBase};
+    use keeper_runtime::Runtime;
+    use keeper_testkit::companion::ENVIRONMENT as FAKE_ENV;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", |path| {
+        seed_work_neighbours(path);
+        let conn = rusqlite::Connection::open(path).expect("open seeded replica");
+        conn.execute(
+            "UPDATE files_entry_sources SET sources = '[\"src\"]' WHERE id = 'e_labelled'",
+            [],
+        )
+        .expect("update e_labelled sources");
+        conn.execute(
+            "INSERT INTO files_entry_sources (id, domain, revision, sources, author_actor, \
+             author_client, _syncular_version) VALUES ('e_blank', 'work', 'r1', '[]', 'ana', \
+             'dev1', 1)",
+            [],
+        )
+        .expect("seed e_blank empty sources");
+    })
+    .await;
+
+    let drive_dir = dir.path().join("watch-exact-files");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open files");
+        files.set_folder("files", &drive_dir).expect("bind drive");
+    }
+    let repo_base_str = drive_dir
+        .canonicalize()
+        .unwrap()
+        .join("Repo")
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let thread_id = "watch-rename-label-swap-1";
+    let row = ThreadRecord {
+        id: thread_id.to_owned(),
+        project_id: "p1".to_owned(),
+        title: "Rename and Label Swap".to_owned(),
+        created_at_ms: 1_766_400_000_000,
+        updated_at_ms: 1_766_400_100_000,
+        ..ThreadRecord::default()
+    };
+    let facts = NeighbourFacts {
+        worktree: WorktreeBase::Absent,
+        checkpoint_files: vec![NeighbourCheckpointFile {
+            scope_cwd: repo_base_str.clone(),
+            path: "CaseFile.rs".to_owned(),
+            at_ms: 1_766_400_100_000,
+        }],
+        pulls: Vec::new(),
+        note_tokens: Vec::new(),
+        partial: false,
+    };
+    let server = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Work".to_owned(),
+            workspace_root: Some(repo_base_str.clone()),
+            pinned_at_ms: None,
+            archived: false,
+        }],
+        threads: vec![row.clone()],
+        neighbour_facts: std::collections::BTreeMap::from([(row.id.clone(), facts)]),
+        ..Script::connected()
+    });
+
+    let host = Arc::new(CompanionHost::new(Some(slot), Some(Arc::new(server))));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let (_, dispatcher) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![keeper_runtime::app_module(), host.module()],
+    )
+    .expect("runtime builds");
+
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    let follow_task = tokio::spawn({
+        let companion = Arc::clone(host.companion());
+        let mut stop = watching.clone();
+        async move {
+            companion
+                .follow(async move {
+                    let _ = stop.wait_for(|done| *done).await;
+                })
+                .await;
+        }
+    });
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move { host.watch_drives(watching).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("initial watch_drives pass completed")
+        .expect("watch_synced alive");
+    wait_until_live_indexed(host.companion(), thread_id).await;
+
+    // Warm `companion.neighbours` on `Repo/CaseFile.rs` -> `n_case`.
+    let input = json!({"environmentId": FAKE_ENV, "threadId": thread_id});
+    let first = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect("initial companion.neighbours");
+    assert!(
+        first["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .any(|n| n["nodeId"] == "n_case"),
+        "expected n_case before rename: {first}"
+    );
+    let cached = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input.clone())
+        .await
+        .expect("warm cache hit");
+    assert_eq!(cached, first);
+
+    let mut notices = host.companion().notices().subscribe();
+    let source = hq.sources()[0].clone();
+
+    // 1. Same-length rename with diff at 1-based position 3 (`CaseFile.rs` -> `CaneFile.rs`),
+    //    leaving graph rows and local bindings completely untouched.
+    let rev_before_rename = host.companion().notices().drives_revision();
+    let synced_before_rename = *synced.borrow();
+    let mut renamed = serde_json::Map::new();
+    renamed.insert("id".to_owned(), json!("e_case"));
+    renamed.insert("domain".to_owned(), json!("work"));
+    renamed.insert("drive_key".to_owned(), json!("work/files"));
+    renamed.insert("parent_id".to_owned(), json!("dir_repo"));
+    renamed.insert("name".to_owned(), json!("CaneFile.rs"));
+    renamed.insert("name_fold".to_owned(), json!("canefile.rs"));
+    renamed.insert("kind".to_owned(), json!("file"));
+    renamed.insert(
+        "content_id".to_owned(),
+        json!("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+    );
+    renamed.insert("size".to_owned(), json!(16));
+    renamed.insert("media_type".to_owned(), Value::Null);
+    renamed.insert("mtime_ms".to_owned(), json!(1));
+    renamed.insert("mode".to_owned(), json!("normal"));
+    renamed.insert("revision".to_owned(), json!("r2"));
+    renamed.insert("lifecycle".to_owned(), json!("live"));
+    renamed.insert("created_event_id".to_owned(), json!("e1"));
+    renamed.insert("updated_event_id".to_owned(), json!("e2"));
+    renamed.insert("updated_seq".to_owned(), json!("2"));
+    renamed.insert("author_actor".to_owned(), json!("ana"));
+    renamed.insert("author_client".to_owned(), json!("dev1"));
+    source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "files_entries".to_owned(),
+            values: renamed,
+            base_version: None,
+        }])
+        .expect("rename CaseFile.rs to CaneFile.rs");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n > synced_before_rename),
+    )
+    .await
+    .expect("watch_drives processed rename tick")
+    .expect("watch_synced alive");
+    assert!(
+        host.companion().notices().drives_revision() > rev_before_rename,
+        "same-length position-3 rename must advance drives_revision"
+    );
+    assert_no_drives_changed_notice(&mut notices).await;
+
+    let after_rename = dispatcher
+        .call(keeper_companion_api::NEIGHBOURS, input)
+        .await;
+    assert!(
+        after_rename.is_err(),
+        "cached neighbours must be invalidated after rename: {after_rename:?}"
+    );
+
+    let not_cancelled = AtomicBool::new(false);
+    let stamp_after_rename = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp after rename");
+    let rename_query = NeighbourDriveQuery {
+        files: vec![
+            NeighbourFileRequest {
+                base: repo_base_str.clone(),
+                relative_path: "CaseFile.rs".to_owned(),
+            },
+            NeighbourFileRequest {
+                base: repo_base_str.clone(),
+                relative_path: "CaneFile.rs".to_owned(),
+            },
+        ],
+        notes: Vec::new(),
+    };
+    let rename_resolved =
+        host.drives
+            .resolve_neighbours(&rename_query, &stamp_after_rename, &not_cancelled);
+    assert!(!rename_resolved.stale && !rename_resolved.partial);
+    assert_eq!(
+        rename_resolved.files[0], None,
+        "old CaseFile.rs must no longer resolve"
+    );
+    assert_eq!(
+        rename_resolved.files[1]
+            .as_ref()
+            .map(|node| node.node_id.as_str()),
+        Some("n_case"),
+        "renamed CaneFile.rs must resolve to n_case"
+    );
+
+    // 2. Single-batch label swap between two existing ASCII ids (`e_blank` and `e_labelled`):
+    //    before swap, `blank-title.rs` is visible (`[]`) and `labelled.rs` is excluded (`["src"]`).
+    let swap_query = NeighbourDriveQuery {
+        files: vec![
+            NeighbourFileRequest {
+                base: repo_base_str.clone(),
+                relative_path: "blank-title.rs".to_owned(),
+            },
+            NeighbourFileRequest {
+                base: repo_base_str,
+                relative_path: "labelled.rs".to_owned(),
+            },
+        ],
+        notes: Vec::new(),
+    };
+    let before_swap =
+        host.drives
+            .resolve_neighbours(&swap_query, &stamp_after_rename, &not_cancelled);
+    assert!(!before_swap.stale && !before_swap.partial);
+    assert_eq!(
+        before_swap.files[0]
+            .as_ref()
+            .map(|node| node.node_id.as_str()),
+        Some("n_blank")
+    );
+    assert_eq!(before_swap.files[1], None);
+
+    let rev_before_swap = host.companion().notices().drives_revision();
+    let synced_before_swap = *synced.borrow();
+    let mut blank_labelled = serde_json::Map::new();
+    blank_labelled.insert("id".to_owned(), json!("e_blank"));
+    blank_labelled.insert("domain".to_owned(), json!("work"));
+    blank_labelled.insert("revision".to_owned(), json!("r1"));
+    blank_labelled.insert("sources".to_owned(), json!("[\"src\"]"));
+    blank_labelled.insert("author_actor".to_owned(), json!("ana"));
+    blank_labelled.insert("author_client".to_owned(), json!("dev1"));
+
+    let mut unlabelled = serde_json::Map::new();
+    unlabelled.insert("id".to_owned(), json!("e_labelled"));
+    unlabelled.insert("domain".to_owned(), json!("work"));
+    unlabelled.insert("revision".to_owned(), json!("r1"));
+    unlabelled.insert("sources".to_owned(), json!("[]"));
+    unlabelled.insert("author_actor".to_owned(), json!("ana"));
+    unlabelled.insert("author_client".to_owned(), json!("dev1"));
+
+    source
+        .replica
+        .mutate(vec![
+            keeper_ports::RowOp::Upsert {
+                table: "files_entry_sources".to_owned(),
+                values: blank_labelled,
+                base_version: None,
+            },
+            keeper_ports::RowOp::Upsert {
+                table: "files_entry_sources".to_owned(),
+                values: unlabelled,
+                base_version: None,
+            },
+        ])
+        .expect("single-batch label swap");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n > synced_before_swap),
+    )
+    .await
+    .expect("watch_drives processed label swap tick")
+    .expect("watch_synced alive");
+    assert!(
+        host.companion().notices().drives_revision() > rev_before_swap,
+        "single-batch label swap must advance drives_revision"
+    );
+    assert_no_drives_changed_notice(&mut notices).await;
+
+    let stamp_after_swap = host
+        .drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp after swap");
+    let after_swap = host
+        .drives
+        .resolve_neighbours(&swap_query, &stamp_after_swap, &not_cancelled);
+    assert!(!after_swap.stale && !after_swap.partial);
+    assert_eq!(
+        after_swap.files[0], None,
+        "newly labelled blank-title.rs must be excluded"
+    );
+    assert_eq!(
+        after_swap.files[1]
+            .as_ref()
+            .map(|node| node.node_id.as_str()),
+        Some("n_labelled"),
+        "newly unlabelled labelled.rs must become visible"
+    );
+
+    // 3. Negative control: unrelated `actors` mutation must NOT move `drives_revision`.
+    let rev_before_actor = host.companion().notices().drives_revision();
+    let synced_before_actor = *synced.borrow();
+    let mut actor_row = serde_json::Map::new();
+    actor_row.insert("id".to_owned(), json!("unrelated_person_exact"));
+    actor_row.insert("kind".to_owned(), json!("person"));
+    actor_row.insert("display_name".to_owned(), json!("Unrelated"));
+    actor_row.insert("family".to_owned(), Value::Null);
+    actor_row.insert("dir".to_owned(), json!("work"));
+    actor_row.insert("created_at_ms".to_owned(), json!(2));
+    actor_row.insert("author_actor".to_owned(), json!("ana"));
+    actor_row.insert("author_client".to_owned(), json!("dev1"));
+    source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "actors".to_owned(),
+            values: actor_row,
+            base_version: None,
+        }])
+        .expect("mutate unrelated actors row");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n > synced_before_actor),
+    )
+    .await
+    .expect("watch_drives processed actors tick")
+    .expect("watch_synced alive");
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        rev_before_actor,
+        "unrelated actors mutation must not move drives_revision"
+    );
+    assert_no_drives_changed_notice(&mut notices).await;
+
+    quit.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), follow_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
+}
+
+/// Story 3.3 · Direct Local Binding Wakeup Proof:
+/// With `watch_drives` running and ZERO HQ tick (`hq.changes()` and
+/// `hq.domains()` untouched), `LocalStore::set_volume` and
+/// `keeper_files::read_only::clear_bindings_cache` MUST wake `watch_drives`
+/// promptly via `subscribe_bindings_revision()` (well before
+/// `EXTERNAL_BINDINGS_POLL`) and advance `drives_revision`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_wakes_on_local_only_invalidation_without_hq_tick() {
+    use keeper_files::local::LocalStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let drive_dir = dir.path().join("watch-local-wake");
+    {
+        let files = crate::ports::open_files(&hq, "work").expect("open files");
+        files.set_folder("files", &drive_dir).expect("bind drive");
+    }
+    let (server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    let local = LocalStore::open(&layout.local_db, &server, "work").expect("open LocalStore");
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let host = Arc::new(CompanionHost::new(Some(slot), None));
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.bound(&shell);
+
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move { host.watch_drives(watching).await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("initial baseline sync")
+        .expect("watch_synced alive");
+
+    let mut hq_changes = hq.changes();
+    let mut hq_domains = hq.domains();
+    hq_changes.mark_unchanged();
+    hq_domains.mark_unchanged();
+    let mut notices = host.companion().notices().subscribe();
+
+    // 1. Local volume binding mutation on an open `LocalStore` (zero HQ tick).
+    let rev_before_vol = host.companion().notices().drives_revision();
+    let synced_before_vol = *synced.borrow();
+    local
+        .set_volume("files", "vol-local-test")
+        .expect("set_volume");
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        synced.wait_for(|&n| n > synced_before_vol),
+    )
+    .await
+    .expect("watch_drives must wake promptly on set_volume")
+    .expect("watch_synced alive");
+    assert!(
+        host.companion().notices().drives_revision() > rev_before_vol,
+        "set_volume must advance drives_revision"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), notices.next())
+            .await
+            .expect("DrivesChanged notice on set_volume"),
+        Notice::DrivesChanged
+    );
+    assert!(
+        !hq_changes.has_changed().unwrap(),
+        "hq.changes() must remain untouched"
+    );
+    assert!(
+        !hq_domains.has_changed().unwrap(),
+        "hq.domains() must remain untouched"
+    );
+
+    // 2. Local bindings cache invalidation (zero HQ tick).
+    let rev_before_clear = host.companion().notices().drives_revision();
+    let synced_before_clear = *synced.borrow();
+    keeper_files::read_only::clear_bindings_cache();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        synced.wait_for(|&n| n > synced_before_clear),
+    )
+    .await
+    .expect("watch_drives must wake promptly on clear_bindings_cache")
+    .expect("watch_synced alive");
+    assert!(
+        host.companion().notices().drives_revision() > rev_before_clear,
+        "clear_bindings_cache must advance drives_revision"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), notices.next())
+            .await
+            .expect("DrivesChanged notice on clear_bindings_cache"),
+        Notice::DrivesChanged
+    );
+    assert!(
+        !hq_changes.has_changed().unwrap(),
+        "hq.changes() must remain untouched"
+    );
+    assert!(
+        !hq_domains.has_changed().unwrap(),
+        "hq.domains() must remain untouched"
+    );
+
+    quit.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
+    drop(local);
+}
+
+/// Story 3.3 · Switch Suspension & Baseline-on-Enable Proof:
+/// When Companion is OFF, `watch_drives` suspends completely (zero SQL passes
+/// and `drives_revision` stays `0` across replica mutations). Turning the
+/// switch ON establishes a fresh baseline without a spurious bump, and a
+/// subsequent `files_entries` mutation then advances `drives_revision`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watch_drives_suspends_when_companion_is_off_and_baselines_on_enable() {
+    let dir = tempfile::tempdir().unwrap();
+    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
+
+    let host = Arc::new(CompanionHost::new(Some(slot), None));
+    assert!(!host.companion().switched_on());
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    host.drives.set_shell(shell);
+
+    let (quit, watching) = tokio::sync::watch::channel(false);
+    let mut synced = host.watch_synced();
+    let watch_task = tokio::spawn({
+        let host = Arc::clone(&host);
+        async move { host.watch_drives(watching).await }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(*synced.borrow(), 0, "no watch pass while switched off");
+    assert_eq!(host.companion().notices().drives_revision(), 0);
+
+    // Mutate `files_entries` while Companion is OFF: watcher must stay suspended.
+    let source = hq.sources()[0].clone();
+    let rename_case = |name: &str, fold: &str, rev: &str, seq: &str| {
+        let mut row = serde_json::Map::new();
+        row.insert("id".to_owned(), json!("e_case"));
+        row.insert("domain".to_owned(), json!("work"));
+        row.insert("drive_key".to_owned(), json!("work/files"));
+        row.insert("parent_id".to_owned(), json!("dir_repo"));
+        row.insert("name".to_owned(), json!(name));
+        row.insert("name_fold".to_owned(), json!(fold));
+        row.insert("kind".to_owned(), json!("file"));
+        row.insert(
+            "content_id".to_owned(),
+            json!("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        );
+        row.insert("size".to_owned(), json!(16));
+        row.insert("media_type".to_owned(), Value::Null);
+        row.insert("mtime_ms".to_owned(), json!(1));
+        row.insert("mode".to_owned(), json!("normal"));
+        row.insert("revision".to_owned(), json!(rev));
+        row.insert("lifecycle".to_owned(), json!("live"));
+        row.insert("created_event_id".to_owned(), json!("e1"));
+        row.insert("updated_event_id".to_owned(), json!(format!("e{seq}")));
+        row.insert("updated_seq".to_owned(), json!(seq));
+        row.insert("author_actor".to_owned(), json!("ana"));
+        row.insert("author_client".to_owned(), json!("dev1"));
+        row
+    };
+    source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "files_entries".to_owned(),
+            values: rename_case("OffEdit01.rs", "offedit01.rs", "r2", "2"),
+            base_version: None,
+        }])
+        .expect("mutate files_entries while off");
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *synced.borrow(),
+        0,
+        "watcher must perform zero passes while switched off"
+    );
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        0,
+        "drives_revision must stay 0 while switched off"
+    );
+
+    // Turn Companion ON: establishes fresh baseline without a spurious bump.
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), synced.wait_for(|&n| n >= 1))
+        .await
+        .expect("baseline sync after enable")
+        .expect("watch_synced alive");
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        0,
+        "establishing baseline on enable must not spuriously bump drives_revision"
+    );
+
+    // Mutate `files_entries` while Companion is ON: must advance `drives_revision`
+    // without emitting `Notice::DrivesChanged`.
+    let mut notices = host.companion().notices().subscribe();
+    let synced_after_enable = *synced.borrow();
+    source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "files_entries".to_owned(),
+            values: rename_case("OnEdit002.rs", "onedit002.rs", "r3", "3"),
+            base_version: None,
+        }])
+        .expect("mutate files_entries while on");
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        synced.wait_for(|&n| n > synced_after_enable),
+    )
+    .await
+    .expect("watch_drives processed on-state mutation")
+    .expect("watch_synced alive");
+    assert!(
+        host.companion().notices().drives_revision() > 0,
+        "mutation while enabled must advance drives_revision"
+    );
+    assert_no_drives_changed_notice(&mut notices).await;
+
+    // Turning Companion back OFF suspends the watcher again.
+    store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let rev_after_off = host.companion().notices().drives_revision();
+    let synced_after_off = *synced.borrow();
+    source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "files_entries".to_owned(),
+            values: rename_case("OffEdit03.rs", "offedit03.rs", "r4", "4"),
+            base_version: None,
+        }])
+        .expect("mutate files_entries after disable");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        *synced.borrow(),
+        synced_after_off,
+        "watcher must suspend again after switch turns off"
+    );
+    assert_eq!(
+        host.companion().notices().drives_revision(),
+        rev_after_off,
+        "drives_revision must stay unchanged after switch turns off"
+    );
+
+    quit.send_replace(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), watch_task).await;
 }

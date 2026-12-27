@@ -115,14 +115,19 @@ pub(crate) async fn seen(companion: &Companion) -> Seen {
             choices: Vec::new(),
         };
     }
+    let refusal_seq_before = companion.neighbours().refusal_seq();
     let grant = companion.ask(|server| server.check()).await;
     if grant == Err(Fault::Unavailable(CompanionReason::Off)) {
         return Seen::nothing(companion, &Fault::Unavailable(CompanionReason::Off));
     }
     match &grant {
         Ok(GrantState::Valid { .. }) => {
-            companion.neighbours().unfence();
-            companion.notices().found_well();
+            if companion
+                .neighbours()
+                .unfence_if_unchanged(refusal_seq_before)
+            {
+                companion.notices().found_well();
+            }
         }
         Ok(GrantState::Revoked) | Err(Fault::Unavailable(CompanionReason::Revoked)) => {
             companion

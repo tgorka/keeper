@@ -21,7 +21,7 @@ use keeper_ports::Source;
 use rusqlite::{params, TransactionBehavior};
 
 use crate::folder::{DirHandle, Marker};
-use crate::local::store::{db_err, LocalStore};
+use crate::local::store::{db_err, LocalStore, BUSY_TIMEOUT};
 use crate::local::{query_labelled_entries, DOMAIN_WIDE};
 use crate::tree::{
     is_for_logs, path_through_in, query_drives, query_entry, resolve_path_in, Folders,
@@ -62,6 +62,12 @@ pub enum DomainBindings {
 static BINDINGS_REVISION: AtomicU64 = AtomicU64::new(0);
 static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+fn bindings_revision_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    static TX: LazyLock<tokio::sync::watch::Sender<u64>> =
+        LazyLock::new(|| tokio::sync::watch::Sender::new(BINDINGS_REVISION.load(Ordering::SeqCst)));
+    &TX
+}
+
 /// Cheap, non-blocking monotonic revision bumped whenever an in-process
 /// [`LocalStore`] opens a new/changed store, mutates drive bindings or domain
 /// departure state, or invalidates the bindings cache.
@@ -70,8 +76,21 @@ pub fn bindings_revision() -> u64 {
     BINDINGS_REVISION.load(Ordering::SeqCst)
 }
 
+/// Subscribe to notifications whenever [`bindings_revision`] advances.
+#[must_use]
+pub fn subscribe_bindings_revision() -> tokio::sync::watch::Receiver<u64> {
+    bindings_revision_tx().subscribe()
+}
+
+pub(crate) fn current_cache_epoch() -> u64 {
+    CACHE_EPOCH.load(Ordering::SeqCst)
+}
+
 fn bump_bindings_revision() {
-    BINDINGS_REVISION.fetch_add(1, Ordering::SeqCst);
+    let next = BINDINGS_REVISION
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1);
+    bindings_revision_tx().send_replace(next);
 }
 
 /// Clear every cached [`LocalStore`] binding snapshot and advance both the
@@ -135,8 +154,9 @@ impl FileStat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DbStat {
     db: FileStat,
-    /// Non-empty `-wal` sidecar metadata (`None` when absent or 0 bytes, since
-    /// a 0-byte WAL carries zero frames).
+    /// `-wal` sidecar metadata (`None` only when `-wal` is absent; a 0-byte
+    /// `-wal` is preserved as `Some(...)` so truncation, reuse, and creation
+    /// transitions remain visible).
     wal: Option<FileStat>,
 }
 
@@ -277,6 +297,23 @@ fn read_db_stat(db_path: &Path) -> Result<Option<DbStat>, FilesError> {
     }))
 }
 
+struct ZeroBusyTimeoutGuard<'a> {
+    conn: &'a mut rusqlite::Connection,
+}
+
+impl<'a> ZeroBusyTimeoutGuard<'a> {
+    fn new(conn: &'a mut rusqlite::Connection) -> Result<Self, rusqlite::Error> {
+        conn.busy_timeout(Duration::ZERO)?;
+        Ok(Self { conn })
+    }
+}
+
+impl Drop for ZeroBusyTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.conn.busy_timeout(BUSY_TIMEOUT);
+    }
+}
+
 fn data_version(conn: &rusqlite::Connection) -> Result<i64, FilesError> {
     conn.pragma_query_value(None, "data_version", |row| row.get(0))
         .map_err(db_err)
@@ -284,30 +321,49 @@ fn data_version(conn: &rusqlite::Connection) -> Result<i64, FilesError> {
 
 fn capture_coherent_snapshot(
     key: &Path,
+    owner_epoch: u64,
     conn: &mut rusqlite::Connection,
-) -> Option<(u64, DbStat, RawFileBindings)> {
-    for _ in 0..3 {
-        let epoch_before = CACHE_EPOCH.load(Ordering::SeqCst);
-        let dv_before = data_version(conn).ok()?;
+) -> Option<(DbStat, RawFileBindings)> {
+    if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+        return None;
+    }
+    let guard = ZeroBusyTimeoutGuard::new(conn).ok()?;
+    for _ in 0..2 {
+        if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+            return None;
+        }
+        // Reserve SQLite's `WAL_WRITE_LOCK` without blocking so no external
+        // writer can be mid-commit (including between writing WAL commit
+        // frames and publishing `mxFrame` in the shared wal-index header)
+        // while we capture both the rows and file metadata.
+        let tx = guard
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .ok()?;
+        let dv_before = data_version(&tx).ok()?;
+        let raw = read_all_bindings_tx(&tx).ok()?;
         let stat_before = read_db_stat(key).ok()??;
-        let raw = read_all_bindings(conn).ok()?;
+        // Read-only transaction: rollback writes zero bytes to the database or
+        // WAL and immediately releases `WAL_WRITE_LOCK`.
+        tx.rollback().ok()?;
         #[cfg(test)]
         tests::invoke_after_read_hook(key);
+        if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+            return None;
+        }
         let stat_after = read_db_stat(key).ok()??;
-        let dv_after = data_version(conn).ok()?;
-        let epoch_after = CACHE_EPOCH.load(Ordering::SeqCst);
-        if epoch_before == epoch_after && dv_before == dv_after && stat_before == stat_after {
-            return Some((epoch_after, stat_after, raw));
+        let dv_after = data_version(guard.conn).ok()?;
+        if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+            return None;
+        }
+        if dv_before == dv_after && stat_before == stat_after {
+            return Some((stat_after, raw));
         }
     }
     None
 }
 
-fn read_all_bindings(conn: &mut rusqlite::Connection) -> Result<RawFileBindings, FilesError> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Deferred)
-        .map_err(db_err)?;
-
+fn read_all_bindings_tx(tx: &rusqlite::Transaction<'_>) -> Result<RawFileBindings, FilesError> {
     let left_keys: HashSet<String> = {
         let mut stmt = tx
             .prepare("SELECT key FROM meta WHERE key >= 'left:' AND key < 'left;'")
@@ -380,22 +436,38 @@ fn read_all_bindings(conn: &mut rusqlite::Connection) -> Result<RawFileBindings,
 /// be verified (in which case the cached entry is invalidated).
 pub(crate) fn refresh_bindings_from_conn(
     path: &Path,
+    owner_epoch: u64,
     conn: &mut rusqlite::Connection,
     force_bump: bool,
 ) {
     let key = cache_path_key(path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let snapshot = capture_coherent_snapshot(&key, conn);
+    if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+        bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        bump_bindings_revision();
+        return;
+    }
+    let snapshot = capture_coherent_snapshot(&key, owner_epoch, conn);
     let mut cache = bindings_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let changed = match snapshot {
-        Some((epoch, stat, raw)) if CACHE_EPOCH.load(Ordering::SeqCst) == epoch => {
+        Some((stat, raw)) if CACHE_EPOCH.load(Ordering::SeqCst) == owner_epoch => {
             let changed = cache
                 .get(&key)
-                .is_none_or(|prev| prev.epoch != epoch || prev.raw != raw);
-            cache.insert(key, CachedFileBindings { epoch, stat, raw });
+                .is_none_or(|prev| prev.epoch != owner_epoch || prev.raw != raw);
+            cache.insert(
+                key,
+                CachedFileBindings {
+                    epoch: owner_epoch,
+                    stat,
+                    raw,
+                },
+            );
             changed
         }
         _ => {
@@ -418,12 +490,26 @@ pub(crate) fn invalidate_bindings_on_error(path: &Path) {
 /// Checkpoint (non-blocking) and snapshot bindings from `conn` before closing
 /// it, drop `conn`, and publish the post-close [`DbStat`] only when on-disk
 /// metadata matches the pre-close snapshot (or an expected clean unlink of an
-/// empty WAL). Otherwise invalidate the cached entry so subsequent reads fail
-/// closed.
-pub(crate) fn sync_bindings_on_close(path: &Path, mut conn: rusqlite::Connection) {
+/// empty WAL) and `owner_epoch` is still current. Otherwise invalidate the
+/// cached entry so subsequent reads fail closed.
+pub(crate) fn sync_bindings_on_close(
+    path: &Path,
+    owner_epoch: u64,
+    mut conn: rusqlite::Connection,
+) {
     let key = cache_path_key(path);
     let lock = path_lock(&key);
     let _guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+    if CACHE_EPOCH.load(Ordering::SeqCst) != owner_epoch {
+        drop(conn);
+        bindings_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+        bump_bindings_revision();
+        return;
+    }
 
     let _ = conn.busy_timeout(Duration::ZERO);
     let (checkpoint_ok, busy, log) =
@@ -438,7 +524,7 @@ pub(crate) fn sync_bindings_on_close(path: &Path, mut conn: rusqlite::Connection
             Err(_) => (false, 1, 1),
         };
 
-    let Some((epoch, stat_mid, raw)) = capture_coherent_snapshot(&key, &mut conn) else {
+    let Some((stat_mid, raw)) = capture_coherent_snapshot(&key, owner_epoch, &mut conn) else {
         drop(conn);
         bindings_cache()
             .lock()
@@ -462,7 +548,7 @@ pub(crate) fn sync_bindings_on_close(path: &Path, mut conn: rusqlite::Connection
     let mut cache = bindings_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let epoch_ok = CACHE_EPOCH.load(Ordering::SeqCst) == epoch;
+    let epoch_ok = CACHE_EPOCH.load(Ordering::SeqCst) == owner_epoch;
     let changed = match stat_after {
         Some(after)
             if epoch_ok
@@ -471,11 +557,11 @@ pub(crate) fn sync_bindings_on_close(path: &Path, mut conn: rusqlite::Connection
         {
             let changed = cache
                 .get(&key)
-                .is_none_or(|prev| prev.epoch != epoch || prev.raw != raw);
+                .is_none_or(|prev| prev.epoch != owner_epoch || prev.raw != raw);
             cache.insert(
                 key,
                 CachedFileBindings {
-                    epoch,
+                    epoch: owner_epoch,
                     stat: after,
                     raw,
                 },
@@ -730,7 +816,8 @@ mod tests {
 
     use super::{
         bindings_revision, cache_path_key, clear_bindings_cache, invalidate_bindings, sidecar_path,
-        verified_drives, verified_drives_cancellable, DomainBindings, ReadOnlyDrives,
+        subscribe_bindings_revision, verified_drives, verified_drives_cancellable, DomainBindings,
+        ReadOnlyDrives,
     };
     use crate::folder::{marker_name, write_marker, DirHandle, Marker};
     use crate::local::{LocalStore, PendingRow, Row, Seen};
@@ -1341,10 +1428,13 @@ mod tests {
             let _store_b =
                 LocalStore::open(&layout.local_db, server, domain).expect("open store_b");
         }
-        assert!(matches!(
-            verified_drives(&layout, server, domain),
-            Ok(DomainBindings::Active(ro)) if ro.drives.len() == 1
-        ));
+        assert!(
+            matches!(
+                verified_drives(&layout, server, domain),
+                Err(FilesError::Storage(_))
+            ),
+            "contended publication while another writer holds BEGIN IMMEDIATE must fail closed"
+        );
 
         run_child_probe(&layout.local_db, "wal");
 
@@ -1482,7 +1572,7 @@ mod tests {
                 .expect("set_cursor");
             drop(hook);
 
-            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
             assert!(
                 bindings_revision() > rev_before,
                 "cache invalidation on unstable publication must bump binding revision"
@@ -1495,5 +1585,225 @@ mod tests {
                 "persistent contention must invalidate cache and fail closed"
             );
         }
+    }
+
+    #[test]
+    fn conflicting_wal_writer_prevents_publication_and_post_commit_cannot_report_active() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let layout = Layout::under(dir.path());
+        let server = "https://srv.example";
+        let domain = "work";
+        let folder = dir.path().join("drive-files");
+
+        let store_a = LocalStore::open(&layout.local_db, server, domain).expect("open store_a");
+        bind_verified_drive(&store_a, server, domain, "files", &folder);
+        assert!(matches!(
+            verified_drives(&layout, server, domain),
+            Ok(DomainBindings::Active(ro)) if ro.drives.len() == 1
+        ));
+
+        // Second WAL connection simulates an external departure writer holding
+        // `WAL_WRITE_LOCK` after staging the departure row and before
+        // committing (`mxFrame` publication).
+        let writer = rusqlite::Connection::open(&layout.local_db).expect("open writer");
+        let left_key = LocalStore::left_key_for(server, domain);
+        writer
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("writer BEGIN IMMEDIATE");
+        writer
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![&left_key, domain],
+            )
+            .expect("writer stage departure");
+
+        // Attempting to refresh via another `LocalStore` handle must observe
+        // contention on `BEGIN IMMEDIATE`, invalidate the cache, and fail
+        // closed rather than publishing stale `Active`.
+        let rev_before = bindings_revision();
+        let store_b = LocalStore::open(&layout.local_db, server, domain).expect("open store_b");
+        assert!(
+            bindings_revision() > rev_before,
+            "contended publication must invalidate cache and bump binding revision"
+        );
+        assert!(
+            matches!(
+                verified_drives(&layout, server, domain),
+                Err(FilesError::Storage(_))
+            ),
+            "conflicting WAL writer must prevent publication and fail closed"
+        );
+
+        // Commit the departure and keep the writer open without checkpointing.
+        // Subsequent lookups must still fail closed and never report `Active`.
+        writer.execute_batch("COMMIT;").expect("writer COMMIT");
+        assert!(
+            matches!(
+                verified_drives(&layout, server, domain),
+                Err(FilesError::Storage(_))
+            ),
+            "post-commit lookup with open writer must fail closed, never Active"
+        );
+
+        drop(store_b);
+        drop(store_a);
+        drop(writer);
+    }
+
+    #[test]
+    fn clear_bindings_cache_invalidates_old_owner_drop_and_mid_capture_clear() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let server = "https://srv.example";
+        let domain = "work";
+
+        // (a) Clearing the cache while a `LocalStore` is open must prevent the
+        // old handle's drop from republishing under the new cache epoch.
+        {
+            let dir = TempDir::new().expect("tempdir a");
+            let layout = Layout::under(dir.path());
+            let folder = dir.path().join("drive-files");
+
+            let store = LocalStore::open(&layout.local_db, server, domain).expect("open");
+            bind_verified_drive(&store, server, domain, "files", &folder);
+            assert!(matches!(
+                verified_drives(&layout, server, domain),
+                Ok(DomainBindings::Active(ro)) if ro.drives.len() == 1
+            ));
+
+            clear_bindings_cache();
+            assert!(matches!(
+                verified_drives(&layout, server, domain),
+                Err(FilesError::Storage(_))
+            ));
+
+            drop(store);
+            assert!(
+                matches!(
+                    verified_drives(&layout, server, domain),
+                    Err(FilesError::Storage(_))
+                ),
+                "dropping an old-epoch LocalStore must not republish under the new epoch"
+            );
+        }
+
+        // (b) Clearing the cache mid-capture must abort without retrying under
+        // the new epoch and leave the store uncached.
+        {
+            let dir = TempDir::new().expect("tempdir b");
+            let layout = Layout::under(dir.path());
+            let folder = dir.path().join("drive-files");
+
+            let store = LocalStore::open(&layout.local_db, server, domain).expect("open");
+            bind_verified_drive(&store, server, domain, "files", &folder);
+            assert!(matches!(
+                verified_drives(&layout, server, domain),
+                Ok(DomainBindings::Active(ro)) if ro.drives.len() == 1
+            ));
+
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_clone = Arc::clone(&calls);
+            let hook = on_after_read(
+                &layout.local_db,
+                Arc::new(move |_| {
+                    calls_clone.fetch_add(1, Ordering::SeqCst);
+                    clear_bindings_cache();
+                }),
+            );
+
+            store
+                .set_cursor("files", Some("cursor-mid-clear"))
+                .expect("set_cursor");
+            drop(hook);
+
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "mid-capture cache clear must not retry under the new epoch"
+            );
+            assert!(
+                matches!(
+                    verified_drives(&layout, server, domain),
+                    Err(FilesError::Storage(_))
+                ),
+                "mid-capture cache clear must leave the store uncached and fail closed"
+            );
+
+            // Subsequent writes and drop on that stale handle must also refuse
+            // to republish.
+            store
+                .set_cursor("files", Some("cursor-after-clear"))
+                .expect("set_cursor after clear");
+            assert!(matches!(
+                verified_drives(&layout, server, domain),
+                Err(FilesError::Storage(_))
+            ));
+            drop(store);
+            assert!(matches!(
+                verified_drives(&layout, server, domain),
+                Err(FilesError::Storage(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn subscribe_bindings_revision_wakes_on_local_invalidation() {
+        let _serial = test_serial_lock()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir = TempDir::new().expect("tempdir");
+        let layout = Layout::under(dir.path());
+
+        let mut rx = subscribe_bindings_revision();
+        let rev0 = *rx.borrow_and_update();
+        assert!(
+            !rx.has_changed().expect("watch open"),
+            "fresh subscriber starts without pending change"
+        );
+
+        clear_bindings_cache();
+        assert!(
+            rx.has_changed().expect("watch open"),
+            "clear_bindings_cache must mark subscriber changed immediately"
+        );
+        let rev1 = *rx.borrow_and_update();
+        assert!(rev1 > rev0);
+        assert!(!rx.has_changed().expect("watch open"));
+
+        invalidate_bindings(&layout.local_db);
+        assert!(
+            rx.has_changed().expect("watch open"),
+            "invalidate_bindings must mark subscriber changed immediately"
+        );
+        let rev2 = *rx.borrow_and_update();
+        assert!(rev2 > rev1);
+        assert!(bindings_revision() >= rev2);
+        assert!(!rx.has_changed().expect("watch open"));
+
+        // Verify a parked async waiter also wakes immediately on invalidation.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let mut waiter = subscribe_bindings_revision();
+            let task = tokio::spawn(async move {
+                waiter.changed().await.expect("watch open");
+                *waiter.borrow_and_update()
+            });
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            assert!(
+                !task.is_finished(),
+                "waiter must remain parked before invalidation"
+            );
+            let rev_before = bindings_revision();
+            invalidate_bindings(&layout.local_db);
+            let observed = task.await.expect("waiter task");
+            assert!(observed > rev_before);
+        });
     }
 }

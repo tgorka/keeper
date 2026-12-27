@@ -125,6 +125,7 @@ impl Follow {
             Connection::Unsaid => true,
             Connection::Connected => self.doubted,
         };
+        let refusal_seq_before = companion.neighbours().refusal_seq();
         if asks {
             let held = match self.unless_told(server.check()).await {
                 Ok(held) => held,
@@ -179,7 +180,9 @@ impl Follow {
         }
         if !self.stop.told() && companion.switched_on() {
             if asks {
-                companion.neighbours().unfence();
+                companion
+                    .neighbours()
+                    .unfence_if_unchanged(refusal_seq_before);
             } else {
                 companion.neighbours().unfence_transient();
             }
@@ -445,7 +448,7 @@ async fn changed(companion: &Companion, sequence: u64, change: Change) {
             if snapshot_changed {
                 companion
                     .neighbours()
-                    .invalidate_thread_changed(&row.id, now_ms);
+                    .invalidate_thread_changed(&row, now_ms);
             }
             companion.notices().moved();
             if root(&row) {

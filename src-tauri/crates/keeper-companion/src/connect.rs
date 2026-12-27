@@ -18,9 +18,12 @@ pub async fn connect(companion: &Companion) -> Result<CompanionStatusVm, Fault> 
         companion.bump_connection_generation();
         return Err(Fault::Unavailable(CompanionReason::WrongVersion));
     }
+    let refusal_seq_before = companion.neighbours().refusal_seq();
     companion.ask(|server| server.issue()).await?;
     companion.bump_connection_generation();
-    companion.neighbours().unfence();
+    companion
+        .neighbours()
+        .unfence_if_unchanged(refusal_seq_before);
     companion.notices().connection_is(Connection::Connected);
     Ok(status(companion).await)
 }

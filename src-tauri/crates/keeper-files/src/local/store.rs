@@ -10,7 +10,7 @@ use crate::moved::NamedPlaces;
 use crate::FilesError;
 
 const LOCAL_STORE_SCHEMA_VERSION: i64 = 3;
-const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
+pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
 /// How long between two looks at a store that another opener is creating.
 const BUSY_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
 
@@ -248,6 +248,7 @@ pub struct PendingRow {
 #[derive(Debug)]
 pub struct LocalStore {
     path: PathBuf,
+    owner_epoch: u64,
     conn: Option<Mutex<rusqlite::Connection>>,
     server: String,
     domain: String,
@@ -259,7 +260,7 @@ impl Drop for LocalStore {
             return;
         };
         let conn = mutex.into_inner().unwrap_or_else(PoisonError::into_inner);
-        crate::read_only::sync_bindings_on_close(&self.path, conn);
+        crate::read_only::sync_bindings_on_close(&self.path, self.owner_epoch, conn);
     }
 }
 
@@ -277,6 +278,7 @@ impl LocalStore {
                     .map_err(|e| FilesError::Storage(format!("local: {e}")))?;
             }
         }
+        let owner_epoch = crate::read_only::current_cache_epoch();
         let mut conn = rusqlite::Connection::open(path).map_err(db_err)?;
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")
@@ -293,9 +295,10 @@ impl LocalStore {
             }
             std::thread::sleep(BUSY_AGAIN);
         }
-        crate::read_only::refresh_bindings_from_conn(&cache_path, &mut conn, false);
+        crate::read_only::refresh_bindings_from_conn(&cache_path, owner_epoch, &mut conn, false);
         Ok(Self {
             path: cache_path,
+            owner_epoch,
             conn: Some(Mutex::new(conn)),
             server: server.to_owned(),
             domain: domain.to_owned(),
@@ -2912,7 +2915,12 @@ impl LocalStore {
         match work(&mut conn) {
             Ok(value) => {
                 if wrote(&value) {
-                    crate::read_only::refresh_bindings_from_conn(&self.path, &mut conn, force_bump);
+                    crate::read_only::refresh_bindings_from_conn(
+                        &self.path,
+                        self.owner_epoch,
+                        &mut conn,
+                        force_bump,
+                    );
                 }
                 Ok(value)
             }

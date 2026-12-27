@@ -13,7 +13,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, PoisonError, RwLock, Weak};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use keeper_companion::module::CompanionModule;
@@ -104,12 +104,20 @@ impl CompanionHost {
         self.drives_changed();
     }
 
-    /// Local drive bindings, held domains, or file visibility changed:
+    /// Structural local drive bindings, held domains, or shell binding changed:
     /// invalidate companion neighbour work, tell history, and raise the
     /// companion drives revision.
     pub(crate) fn drives_changed(&self) {
         self.companion.neighbours_rebound();
         self.companion.notices().say(Notice::DrivesChanged);
+        let _ = self.companion.notices().drives_moved();
+    }
+
+    /// Pure replica file/graph visibility changed: invalidate companion
+    /// neighbour work and raise the companion drives revision without waking
+    /// the companion history sweep.
+    pub(crate) fn visibility_changed(&self) {
+        self.companion.neighbours_rebound();
         let _ = self.companion.notices().drives_moved();
     }
 
@@ -126,23 +134,39 @@ impl CompanionHost {
         self.watch_synced.subscribe()
     }
 
-    /// Watch the bound `Hq` for held-domain additions/removals and replica-only
-    /// file/graph visibility changes (parent lifecycle, move/rename, source
-    /// labels, `files_head`, `kg_file_refs`, `kg_nodes`) so viewing windows
+    /// Watch the bound `Hq` for held-domain additions/removals, local binding
+    /// changes, external local-store metadata changes, and replica-only
+    /// file/graph visibility changes (`files_head`, `files_entries`,
+    /// `files_entry_sources`, `kg_file_refs`, `kg_nodes`) so viewing windows
     /// receive a distinct `drives_revision` bump even when `held_drives` and
-    /// `kg_nodes` did not change.
+    /// `kg_nodes` did not change. Suspends completely while Companion is off.
     pub(crate) async fn watch_drives(&self, mut quit: tokio::sync::watch::Receiver<bool>) {
         let mut bound_rx = self.bound_notify.subscribe();
-        let mut last_fp: Option<[u8; 32]> = None;
+        let mut last_fp: Option<VisibilityFingerprint> = None;
 
         loop {
             if *quit.borrow() {
                 return;
             }
+            // Subscribe before reading `switched_on()` so no toggle falls between.
+            let switch_changed = self.companion.switch_changed();
+            if !self.companion.switched_on() {
+                last_fp = None;
+                tokio::select! {
+                    biased;
+                    _ = quit.wait_for(|done| *done) => return,
+                    () = switch_changed => continue,
+                }
+            }
+
             bound_rx.mark_unchanged();
             let Some((_, hq)) = self.drives.bound() else {
-                if last_fp.is_some_and(|prev| prev != UNBOUND_VISIBILITY_FP) {
-                    self.drives_changed();
+                if let Some(prev) = last_fp {
+                    if prev.structural != UNBOUND_VISIBILITY_FP.structural {
+                        self.drives_changed();
+                    } else if prev.replica_visibility != UNBOUND_VISIBILITY_FP.replica_visibility {
+                        self.visibility_changed();
+                    }
                 }
                 last_fp = Some(UNBOUND_VISIBILITY_FP);
                 #[cfg(test)]
@@ -151,6 +175,7 @@ impl CompanionHost {
                 tokio::select! {
                     biased;
                     _ = quit.wait_for(|done| *done) => return,
+                    () = switch_changed => {}
                     changed = bound_rx.changed() => {
                         if changed.is_err() {
                             return;
@@ -160,19 +185,27 @@ impl CompanionHost {
                 }
                 continue;
             };
+            drop(switch_changed);
 
             let mut hq_domains = hq.domains();
             let mut hq_changes = hq.changes();
             let mut hq_status = hq.status();
+            let mut bindings_rx = keeper_files::read_only::subscribe_bindings_revision();
             let mut source_cache: HashMap<SourceVisibilityKey, CachedSourceSig> = HashMap::new();
 
             loop {
                 if *quit.borrow() {
                     return;
                 }
+                let switch_changed = self.companion.switch_changed();
+                if !self.companion.switched_on() {
+                    last_fp = None;
+                    break;
+                }
                 hq_domains.mark_unchanged();
                 hq_changes.mark_unchanged();
                 hq_status.mark_unchanged();
+                bindings_rx.mark_unchanged();
 
                 let hq_for_fp = Arc::clone(&hq);
                 let drives_for_fp = Arc::clone(&self.drives);
@@ -193,8 +226,16 @@ impl CompanionHost {
                 if *quit.borrow() {
                     return;
                 }
-                if last_fp.is_some_and(|prev| prev != next_fp) {
-                    self.drives_changed();
+                if !self.companion.switched_on() {
+                    last_fp = None;
+                    break;
+                }
+                if let Some(prev) = last_fp {
+                    if prev.structural != next_fp.structural {
+                        self.drives_changed();
+                    } else if prev.replica_visibility != next_fp.replica_visibility {
+                        self.visibility_changed();
+                    }
                 }
                 last_fp = Some(next_fp);
                 #[cfg(test)]
@@ -203,6 +244,12 @@ impl CompanionHost {
                 tokio::select! {
                     biased;
                     _ = quit.wait_for(|done| *done) => return,
+                    () = switch_changed => {
+                        if !self.companion.switched_on() {
+                            last_fp = None;
+                            break;
+                        }
+                    }
                     changed = bound_rx.changed() => {
                         if changed.is_err() {
                             return;
@@ -224,6 +271,12 @@ impl CompanionHost {
                             break;
                         }
                     }
+                    changed = bindings_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(EXTERNAL_BINDINGS_POLL) => {}
                 }
             }
         }
@@ -269,6 +322,10 @@ impl Secrets for KeeperSecrets {
 /// How often an embedded app that does not hold the data directory yet looks
 /// whether it does now.
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
+/// How often an active companion drive watcher checks for external-process
+/// local binding store metadata changes and keyed lock generation changes.
+const EXTERNAL_BINDINGS_POLL: Duration = Duration::from_secs(5);
 
 /// `companion.enabled` in `wire/state.db`, read at every call: off while the
 /// slot is empty (the lock is not held) or this process has none (CO/AD-2).
@@ -1052,217 +1109,394 @@ impl Drives for HqDrives {
     }
 }
 
+/// Two-part visibility fingerprint separating structural drive/binding/domain
+/// changes (which also wake companion history via `Notice::DrivesChanged`)
+/// from pure replica visibility changes (which invalidate neighbours and bump
+/// `drives_revision` without waking history).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VisibilityFingerprint {
+    structural: [u8; 32],
+    replica_visibility: [u8; 32],
+}
+
 /// Sentinel visibility fingerprint when no `Hq` is bound.
-const UNBOUND_VISIBILITY_FP: [u8; 32] = [0_u8; 32];
+const UNBOUND_VISIBILITY_FP: VisibilityFingerprint = VisibilityFingerprint {
+    structural: [0_u8; 32],
+    replica_visibility: [0_u8; 32],
+};
+
+const VIS_BATCH_LIMIT: usize = 1000;
+const VIS_MAX_ROWS_PER_TABLE: usize = 100_000;
 
 type SourceVisibilityKey = (String, String, String);
 
 struct CachedSourceSig {
     replica: Weak<dyn Replica>,
     rows: u64,
+    outbox: usize,
+    conservative: bool,
     digest: [u8; 32],
 }
 
-enum VisibilityQueryResult {
-    Rows(Vec<Map<String, Value>>),
+enum TableHashOutcome {
+    Hashed,
     MissingTable,
-    Error,
+    Conservative,
 }
 
-fn sql_text_sig(col: &str, weights: [u32; 6]) -> String {
-    let expr = format!("CAST(COALESCE({col}, '') AS TEXT)");
-    format!(
-        "(length({expr}) * {} \
-         + coalesce(unicode(substr({expr}, 1, 1)), 0) * {} \
-         + coalesce(unicode(substr({expr}, 2, 1)), 0) * {} \
-         + coalesce(unicode(substr({expr}, (length({expr}) + 1) / 2, 1)), 0) * {} \
-         + coalesce(unicode(substr({expr}, -2, 1)), 0) * {} \
-         + coalesce(unicode(substr({expr}, -1, 1)), 0) * {})",
-        weights[0], weights[1], weights[2], weights[3], weights[4], weights[5]
-    )
+enum SourceVisibilityDigest {
+    Exact([u8; 32]),
+    Conservative {
+        digest: [u8; 32],
+        state: keeper_ports::ReplicaState,
+    },
+    Torn([u8; 32]),
 }
 
-const VIS_SQL_FILES_HEAD: &str = "SELECT id, domain, CAST(COALESCE(drives, '') AS TEXT) AS drives \
-     FROM files_head WHERE domain = ?1 ORDER BY id";
+const VIS_SQL_FILES_HEAD_FIRST: &str =
+    "SELECT id, domain, seq, drives FROM files_head WHERE domain = ?1 ORDER BY id LIMIT ?2";
+const VIS_SQL_FILES_HEAD_NEXT: &str =
+    "SELECT id, domain, seq, drives FROM files_head WHERE domain = ?1 AND id > ?2 ORDER BY id LIMIT ?3";
 
-static VIS_SQL_FILES_ENTRIES: LazyLock<String> = LazyLock::new(|| {
-    let h1 = format!(
-        "({} + {} + {} + {} + {} \
-          + CASE lifecycle WHEN 'live' THEN 1 WHEN 'deleted' THEN 2 ELSE 3 END * 131 \
-          + CASE kind WHEN 'dir' THEN 1 WHEN 'file' THEN 2 ELSE 3 END * 137) % 1000000007",
-        sql_text_sig("id", [3, 5, 7, 11, 13, 17]),
-        sql_text_sig("parent_id", [19, 23, 29, 31, 37, 41]),
-        sql_text_sig("drive_key", [43, 47, 53, 59, 61, 67]),
-        sql_text_sig("name", [71, 73, 79, 83, 89, 97]),
-        sql_text_sig("name_fold", [101, 103, 107, 109, 113, 127]),
-    );
-    let h2 = format!(
-        "({} + {} + {} + {} + {} \
-          + CASE lifecycle WHEN 'live' THEN 1 WHEN 'deleted' THEN 2 ELSE 3 END * 139 \
-          + CASE kind WHEN 'dir' THEN 1 WHEN 'file' THEN 2 ELSE 3 END * 149) % 1000000009",
-        sql_text_sig("id", [5, 7, 11, 13, 17, 19]),
-        sql_text_sig("parent_id", [23, 29, 31, 37, 41, 43]),
-        sql_text_sig("drive_key", [47, 53, 59, 61, 67, 71]),
-        sql_text_sig("name", [73, 79, 83, 89, 97, 101]),
-        sql_text_sig("name_fold", [103, 107, 109, 113, 127, 131]),
-    );
-    format!(
-        "SELECT COUNT(*) AS n, \
-                SUM(CASE WHEN lifecycle = 'live' THEN 1 ELSE 0 END) AS live_n, \
-                SUM(CASE WHEN kind = 'dir' THEN 1 ELSE 0 END) AS dir_n, \
-                SUM(CASE WHEN kind = 'dir' AND lifecycle = 'live' THEN 1 ELSE 0 END) AS live_dir_n, \
-                SUM({h1}) AS h1, \
-                SUM({h2}) AS h2 \
-         FROM files_entries WHERE domain = ?1"
-    )
-});
+const VIS_SQL_FILES_ENTRIES_FIRST: &str =
+    "SELECT id, parent_id, drive_key, name, name_fold, kind, lifecycle, revision, updated_seq \
+     FROM files_entries WHERE domain = ?1 ORDER BY id LIMIT ?2";
+const VIS_SQL_FILES_ENTRIES_NEXT: &str =
+    "SELECT id, parent_id, drive_key, name, name_fold, kind, lifecycle, revision, updated_seq \
+     FROM files_entries WHERE domain = ?1 AND id > ?2 ORDER BY id LIMIT ?3";
 
-static VIS_SQL_FILES_SOURCES: LazyLock<String> = LazyLock::new(|| {
-    let h1 = format!(
-        "({} + {}) % 1000000007",
-        sql_text_sig("id", [3, 5, 7, 11, 13, 17]),
-        sql_text_sig("sources", [19, 23, 29, 31, 37, 41]),
-    );
-    let h2 = format!(
-        "({} + {}) % 1000000009",
-        sql_text_sig("id", [5, 7, 11, 13, 17, 19]),
-        sql_text_sig("sources", [23, 29, 31, 37, 41, 43]),
-    );
-    format!(
-        "SELECT COUNT(*) AS n, \
-                SUM(CASE WHEN TRIM(CAST(COALESCE(sources, '') AS TEXT)) NOT IN ('', '[]', 'null') \
-                         THEN 1 ELSE 0 END) AS labelled_n, \
-                SUM({h1}) AS h1, \
-                SUM({h2}) AS h2 \
-         FROM files_entry_sources WHERE domain = ?1"
-    )
-});
+const VIS_SQL_FILES_SOURCES_FIRST: &str =
+    "SELECT id, sources FROM files_entry_sources WHERE domain = ?1 ORDER BY id LIMIT ?2";
+const VIS_SQL_FILES_SOURCES_NEXT: &str =
+    "SELECT id, sources FROM files_entry_sources WHERE domain = ?1 AND id > ?2 ORDER BY id LIMIT ?3";
 
-static VIS_SQL_KG_FILE_REFS: LazyLock<String> = LazyLock::new(|| {
-    let h1 = format!(
-        "({} + {} + CASE node_kind WHEN 'Resource' THEN 1 WHEN 'Collection' THEN 2 ELSE 3 END * 43) % 1000000007",
-        sql_text_sig("entry_id", [3, 5, 7, 11, 13, 17]),
-        sql_text_sig("node_id", [19, 23, 29, 31, 37, 41]),
-    );
-    let h2 = format!(
-        "({} + {} + CASE node_kind WHEN 'Resource' THEN 1 WHEN 'Collection' THEN 2 ELSE 3 END * 47) % 1000000009",
-        sql_text_sig("entry_id", [5, 7, 11, 13, 17, 19]),
-        sql_text_sig("node_id", [23, 29, 31, 37, 41, 43]),
-    );
-    format!(
-        "SELECT COUNT(*) AS n, \
-                SUM(CASE WHEN node_kind = 'Resource' THEN 1 ELSE 0 END) AS res_n, \
-                SUM({h1}) AS h1, \
-                SUM({h2}) AS h2 \
-         FROM kg_file_refs WHERE graph = ?1"
-    )
-});
+const VIS_SQL_KG_FILE_REFS_FIRST: &str = "SELECT entry_id, node_id, node_kind FROM kg_file_refs \
+     WHERE graph = ?1 ORDER BY entry_id, node_id LIMIT ?2";
+const VIS_SQL_KG_FILE_REFS_NEXT: &str = "SELECT entry_id, node_id, node_kind FROM kg_file_refs \
+     WHERE graph = ?1 AND (entry_id > ?2 OR (entry_id = ?2 AND node_id > ?3)) \
+     ORDER BY entry_id, node_id LIMIT ?4";
 
-static VIS_SQL_KG_NODES: LazyLock<String> = LazyLock::new(|| {
-    let h1 = format!(
-        "({} + {} + {} + {} + CASE lifecycle WHEN 'active' THEN 1 ELSE 2 END * 101) % 1000000007",
-        sql_text_sig("id", [3, 5, 7, 11, 13, 17]),
-        sql_text_sig("title", [19, 23, 29, 31, 37, 41]),
-        sql_text_sig("properties", [43, 47, 53, 59, 61, 67]),
-        sql_text_sig("merged_into_id", [71, 73, 79, 83, 89, 97]),
-    );
-    let h2 = format!(
-        "({} + {} + {} + {} + CASE lifecycle WHEN 'active' THEN 1 ELSE 2 END * 103) % 1000000009",
-        sql_text_sig("id", [5, 7, 11, 13, 17, 19]),
-        sql_text_sig("title", [23, 29, 31, 37, 41, 43]),
-        sql_text_sig("properties", [47, 53, 59, 61, 67, 71]),
-        sql_text_sig("merged_into_id", [73, 79, 83, 89, 97, 101]),
-    );
-    format!(
-        "SELECT COUNT(*) AS n, \
-                SUM(CASE WHEN lifecycle = 'active' AND (merged_into_id IS NULL OR merged_into_id = '') \
-                         THEN 1 ELSE 0 END) AS active_n, \
-                SUM({h1}) AS h1, \
-                SUM({h2}) AS h2 \
-         FROM kg_nodes WHERE graph = ?1 AND kind = 'Resource'"
-    )
-});
+const VIS_SQL_KG_NODES_FIRST: &str =
+    "SELECT id, lifecycle, merged_into_id, title, properties FROM kg_nodes \
+     WHERE graph = ?1 AND kind = 'Resource' ORDER BY id LIMIT ?2";
+const VIS_SQL_KG_NODES_NEXT: &str =
+    "SELECT id, lifecycle, merged_into_id, title, properties FROM kg_nodes \
+     WHERE graph = ?1 AND kind = 'Resource' AND id > ?2 ORDER BY id LIMIT ?3";
 
-fn query_visibility(source: &Source, sql: &str) -> VisibilityQueryResult {
-    match source.replica.query(sql, &[json!(&source.database)]) {
-        Ok(rows) => VisibilityQueryResult::Rows(rows),
-        Err(error) if absent_graph_table(&error) => VisibilityQueryResult::MissingTable,
-        Err(_) => VisibilityQueryResult::Error,
+fn feed_bytes(hasher: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    hasher.update(tag);
+    hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn feed_value(hasher: &mut Sha256, value: Option<&Value>) {
+    match value {
+        None | Some(Value::Null) => hasher.update(b"0"),
+        Some(Value::String(text)) => feed_bytes(hasher, b"S", text.as_bytes()),
+        Some(other) => {
+            let encoded = other.to_string();
+            feed_bytes(hasher, b"J", encoded.as_bytes());
+        }
     }
 }
 
-fn feed_visibility_rows(hasher: &mut Sha256, tag: &[u8], result: VisibilityQueryResult) {
+fn sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+    let mut os = db.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Hash pure `symlink_metadata` for `path` without opening any file descriptor
+/// or touching SQLite.
+fn feed_file_stat(hasher: &mut Sha256, tag: &[u8], path: &Path) {
     hasher.update(tag);
-    match result {
-        VisibilityQueryResult::MissingTable => hasher.update(b"A"),
-        VisibilityQueryResult::Error => hasher.update(b"E"),
-        VisibilityQueryResult::Rows(rows) => {
-            hasher.update(b"R");
-            hasher.update(u64::try_from(rows.len()).unwrap_or(u64::MAX).to_le_bytes());
-            for row in rows {
-                let encoded = Value::Object(row).to_string();
-                hasher.update(
-                    u64::try_from(encoded.len())
-                        .unwrap_or(u64::MAX)
-                        .to_le_bytes(),
-                );
-                hasher.update(encoded.as_bytes());
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            hasher.update(b"N");
+        }
+        Err(err) => {
+            hasher.update(b"E");
+            let kind = format!("{:?}", err.kind());
+            feed_bytes(hasher, b"K", kind.as_bytes());
+            if let Some(code) = err.raw_os_error() {
+                hasher.update(b"C");
+                hasher.update(code.to_le_bytes());
+            }
+        }
+        Ok(meta) => {
+            hasher.update(b"O");
+            hasher.update([u8::from(meta.is_file()), u8::from(meta.is_dir())]);
+            hasher.update(meta.len().to_le_bytes());
+            match meta.modified() {
+                Ok(mtime) => {
+                    hasher.update(b"T");
+                    match mtime.duration_since(std::time::UNIX_EPOCH) {
+                        Ok(delta) => {
+                            hasher.update(b"+");
+                            hasher.update(delta.as_secs().to_le_bytes());
+                            hasher.update(delta.subsec_nanos().to_le_bytes());
+                        }
+                        Err(err) => {
+                            let delta = err.duration();
+                            hasher.update(b"-");
+                            hasher.update(delta.as_secs().to_le_bytes());
+                            hasher.update(delta.subsec_nanos().to_le_bytes());
+                        }
+                    }
+                }
+                Err(_) => hasher.update(b"U"),
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                hasher.update(meta.ino().to_le_bytes());
+                hasher.update(meta.dev().to_le_bytes());
+                hasher.update(meta.ctime().to_le_bytes());
+                hasher.update(meta.ctime_nsec().to_le_bytes());
+                hasher.update(meta.mode().to_le_bytes());
             }
         }
     }
 }
 
-fn compute_source_visibility_hash(source: &Source) -> [u8; 32] {
+fn conservative_visibility_digest(state: keeper_ports::ReplicaState) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    feed_visibility_rows(
-        &mut hasher,
-        b"H",
-        query_visibility(source, VIS_SQL_FILES_HEAD),
-    );
-    feed_visibility_rows(
-        &mut hasher,
-        b"E",
-        query_visibility(source, &VIS_SQL_FILES_ENTRIES),
-    );
-    feed_visibility_rows(
-        &mut hasher,
-        b"S",
-        query_visibility(source, &VIS_SQL_FILES_SOURCES),
-    );
-    feed_visibility_rows(
-        &mut hasher,
-        b"R",
-        query_visibility(source, &VIS_SQL_KG_FILE_REFS),
-    );
-    feed_visibility_rows(
-        &mut hasher,
-        b"N",
-        query_visibility(source, &VIS_SQL_KG_NODES),
+    hasher.update(b"CONSERVATIVE");
+    hasher.update(state.rows.to_le_bytes());
+    hasher.update(
+        u64::try_from(state.outbox)
+            .unwrap_or(u64::MAX)
+            .to_le_bytes(),
     );
     hasher.finalize().into()
+}
+
+fn hash_keyset_by_id(
+    source: &Source,
+    hasher: &mut Sha256,
+    first_sql: &str,
+    next_sql: &str,
+    cols: &[&str],
+) -> TableHashOutcome {
+    let mut cursor: Option<String> = None;
+    let mut total_rows: usize = 0;
+
+    loop {
+        let remaining_plus_one = VIS_MAX_ROWS_PER_TABLE
+            .saturating_sub(total_rows)
+            .saturating_add(1);
+        let limit = VIS_BATCH_LIMIT.min(remaining_plus_one);
+        let rows = match &cursor {
+            None => source
+                .replica
+                .query(first_sql, &[json!(&source.database), json!(limit)]),
+            Some(last_id) => source.replica.query(
+                next_sql,
+                &[json!(&source.database), json!(last_id), json!(limit)],
+            ),
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) if absent_graph_table(&error) => return TableHashOutcome::MissingTable,
+            Err(_) => return TableHashOutcome::Conservative,
+        };
+        if rows.is_empty() {
+            break;
+        }
+        if total_rows.saturating_add(rows.len()) > VIS_MAX_ROWS_PER_TABLE {
+            return TableHashOutcome::Conservative;
+        }
+        for row in &rows {
+            hasher.update(b"R");
+            for col in cols {
+                feed_value(hasher, row.get(*col));
+            }
+        }
+        total_rows += rows.len();
+        if rows.len() < limit {
+            break;
+        }
+        let Some(last_id) = rows
+            .last()
+            .and_then(|row| row.get("id"))
+            .and_then(Value::as_str)
+        else {
+            return TableHashOutcome::Conservative;
+        };
+        if cursor.as_deref().is_some_and(|prev| last_id <= prev) {
+            return TableHashOutcome::Conservative;
+        }
+        cursor = Some(last_id.to_owned());
+    }
+    hasher.update(b"N");
+    hasher.update(u64::try_from(total_rows).unwrap_or(u64::MAX).to_le_bytes());
+    TableHashOutcome::Hashed
+}
+
+fn hash_keyset_kg_file_refs(source: &Source, hasher: &mut Sha256) -> TableHashOutcome {
+    let mut cursor: Option<(String, String)> = None;
+    let mut total_rows: usize = 0;
+
+    loop {
+        let remaining_plus_one = VIS_MAX_ROWS_PER_TABLE
+            .saturating_sub(total_rows)
+            .saturating_add(1);
+        let limit = VIS_BATCH_LIMIT.min(remaining_plus_one);
+        let rows = match &cursor {
+            None => source.replica.query(
+                VIS_SQL_KG_FILE_REFS_FIRST,
+                &[json!(&source.database), json!(limit)],
+            ),
+            Some((last_entry_id, last_node_id)) => source.replica.query(
+                VIS_SQL_KG_FILE_REFS_NEXT,
+                &[
+                    json!(&source.database),
+                    json!(last_entry_id),
+                    json!(last_node_id),
+                    json!(limit),
+                ],
+            ),
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) if absent_graph_table(&error) => return TableHashOutcome::MissingTable,
+            Err(_) => return TableHashOutcome::Conservative,
+        };
+        if rows.is_empty() {
+            break;
+        }
+        if total_rows.saturating_add(rows.len()) > VIS_MAX_ROWS_PER_TABLE {
+            return TableHashOutcome::Conservative;
+        }
+        for row in &rows {
+            hasher.update(b"R");
+            feed_value(hasher, row.get("entry_id"));
+            feed_value(hasher, row.get("node_id"));
+            feed_value(hasher, row.get("node_kind"));
+        }
+        total_rows += rows.len();
+        if rows.len() < limit {
+            break;
+        }
+        let Some((last_entry_id, last_node_id)) = rows.last().and_then(|row| {
+            Some((
+                row.get("entry_id")?.as_str()?,
+                row.get("node_id")?.as_str()?,
+            ))
+        }) else {
+            return TableHashOutcome::Conservative;
+        };
+        if cursor.as_ref().is_some_and(|(prev_entry, prev_node)| {
+            (last_entry_id, last_node_id) <= (prev_entry.as_str(), prev_node.as_str())
+        }) {
+            return TableHashOutcome::Conservative;
+        }
+        cursor = Some((last_entry_id.to_owned(), last_node_id.to_owned()));
+    }
+    hasher.update(b"N");
+    hasher.update(u64::try_from(total_rows).unwrap_or(u64::MAX).to_le_bytes());
+    TableHashOutcome::Hashed
+}
+
+fn compute_source_visibility_hash(
+    source: &Source,
+    state_before: keeper_ports::ReplicaState,
+) -> SourceVisibilityDigest {
+    let mut hasher = Sha256::new();
+    hasher.update(b"EXACT");
+
+    let tables_by_id: [(&[u8], &str, &str, &[&str]); 4] = [
+        (
+            b"H",
+            VIS_SQL_FILES_HEAD_FIRST,
+            VIS_SQL_FILES_HEAD_NEXT,
+            &["id", "domain", "seq", "drives"],
+        ),
+        (
+            b"E",
+            VIS_SQL_FILES_ENTRIES_FIRST,
+            VIS_SQL_FILES_ENTRIES_NEXT,
+            &[
+                "id",
+                "parent_id",
+                "drive_key",
+                "name",
+                "name_fold",
+                "kind",
+                "lifecycle",
+                "revision",
+                "updated_seq",
+            ],
+        ),
+        (
+            b"S",
+            VIS_SQL_FILES_SOURCES_FIRST,
+            VIS_SQL_FILES_SOURCES_NEXT,
+            &["id", "sources"],
+        ),
+        (
+            b"N",
+            VIS_SQL_KG_NODES_FIRST,
+            VIS_SQL_KG_NODES_NEXT,
+            &["id", "lifecycle", "merged_into_id", "title", "properties"],
+        ),
+    ];
+
+    for (tag, first_sql, next_sql, cols) in tables_by_id {
+        hasher.update(tag);
+        match hash_keyset_by_id(source, &mut hasher, first_sql, next_sql, cols) {
+            TableHashOutcome::Hashed => hasher.update(b"H"),
+            TableHashOutcome::MissingTable => hasher.update(b"A"),
+            TableHashOutcome::Conservative => {
+                let state = source.replica.state();
+                return SourceVisibilityDigest::Conservative {
+                    digest: conservative_visibility_digest(state),
+                    state,
+                };
+            }
+        }
+    }
+
+    hasher.update(b"R");
+    match hash_keyset_kg_file_refs(source, &mut hasher) {
+        TableHashOutcome::Hashed => hasher.update(b"H"),
+        TableHashOutcome::MissingTable => hasher.update(b"A"),
+        TableHashOutcome::Conservative => {
+            let state = source.replica.state();
+            return SourceVisibilityDigest::Conservative {
+                digest: conservative_visibility_digest(state),
+                state,
+            };
+        }
+    }
+
+    let state_after = source.replica.state();
+    if state_after.rows != state_before.rows {
+        return SourceVisibilityDigest::Torn(conservative_visibility_digest(state_after));
+    }
+
+    SourceVisibilityDigest::Exact(hasher.finalize().into())
 }
 
 fn compute_visibility_fingerprint(
     drives: &HqDrives,
     hq: &Hq,
     source_cache: &mut HashMap<SourceVisibilityKey, CachedSourceSig>,
-) -> [u8; 32] {
+) -> VisibilityFingerprint {
     let keyed_gen = drives.sync_keyed_generation();
     let bindings_rev = keeper_files::read_only::bindings_revision();
     let server = hq.status().borrow().server.clone().unwrap_or_default();
 
-    let mut hasher = Sha256::new();
-    let feed = |hasher: &mut Sha256, tag: &[u8], bytes: &[u8]| {
-        hasher.update(tag);
-        hasher.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-        hasher.update(bytes);
-    };
-    hasher.update(b"B");
-    hasher.update(b"K");
-    hasher.update(keyed_gen.to_le_bytes());
-    hasher.update(b"F");
-    hasher.update(bindings_rev.to_le_bytes());
-    feed(&mut hasher, b"S", server.as_bytes());
+    let mut structural_hasher = Sha256::new();
+    structural_hasher.update(b"BOUND");
+    structural_hasher.update(b"K");
+    structural_hasher.update(keyed_gen.to_le_bytes());
+    structural_hasher.update(b"F");
+    structural_hasher.update(bindings_rev.to_le_bytes());
+    feed_bytes(&mut structural_hasher, b"S", server.as_bytes());
+
+    let mut replica_hasher = Sha256::new();
+    replica_hasher.update(b"VIS");
 
     let mut sources = hq.sources();
     sources.sort_by(|a, b| {
@@ -1276,11 +1510,34 @@ fn compute_visibility_fingerprint(
             source.client.clone(),
         );
         seen_keys.insert(key.clone());
-        let rows = source.replica.state().rows;
+
+        feed_bytes(&mut structural_hasher, b"D", source.database.as_bytes());
+        feed_bytes(&mut structural_hasher, b"A", source.actor.as_bytes());
+        feed_bytes(&mut structural_hasher, b"C", source.client.as_bytes());
+        match hq.files_state(&source.database) {
+            Some((files_server, state_dir)) => {
+                let layout = Layout::under(&state_dir);
+                structural_hasher.update(b"S");
+                feed_bytes(&mut structural_hasher, b"V", files_server.as_bytes());
+                structural_hasher.update([u8::from(keeper_keyed::is_dir_shut(&state_dir))]);
+                feed_file_stat(&mut structural_hasher, b"B", &layout.local_db);
+                feed_file_stat(
+                    &mut structural_hasher,
+                    b"W",
+                    &sidecar_path(&layout.local_db, "-wal"),
+                );
+            }
+            None => {
+                structural_hasher.update(b"M");
+            }
+        }
+
+        let state = source.replica.state();
         let cached = source_cache
             .get(&key)
             .filter(|entry| {
-                entry.rows == rows
+                entry.rows == state.rows
+                    && (!entry.conservative || entry.outbox == state.outbox)
                     && entry
                         .replica
                         .upgrade()
@@ -1289,27 +1546,50 @@ fn compute_visibility_fingerprint(
             .map(|entry| entry.digest);
         let digest = match cached {
             Some(digest) => digest,
-            None => {
-                let digest = compute_source_visibility_hash(&source);
-                source_cache.insert(
-                    key,
-                    CachedSourceSig {
-                        replica: Arc::downgrade(&source.replica),
-                        rows,
-                        digest,
-                    },
-                );
-                digest
-            }
+            None => match compute_source_visibility_hash(&source, state) {
+                SourceVisibilityDigest::Exact(digest) => {
+                    source_cache.insert(
+                        key,
+                        CachedSourceSig {
+                            replica: Arc::downgrade(&source.replica),
+                            rows: state.rows,
+                            outbox: state.outbox,
+                            conservative: false,
+                            digest,
+                        },
+                    );
+                    digest
+                }
+                SourceVisibilityDigest::Conservative { digest, state } => {
+                    source_cache.insert(
+                        key,
+                        CachedSourceSig {
+                            replica: Arc::downgrade(&source.replica),
+                            rows: state.rows,
+                            outbox: state.outbox,
+                            conservative: true,
+                            digest,
+                        },
+                    );
+                    digest
+                }
+                SourceVisibilityDigest::Torn(digest) => {
+                    source_cache.remove(&key);
+                    digest
+                }
+            },
         };
-        feed(&mut hasher, b"D", source.database.as_bytes());
-        feed(&mut hasher, b"A", source.actor.as_bytes());
-        feed(&mut hasher, b"C", source.client.as_bytes());
-        hasher.update(b"H");
-        hasher.update(digest);
+        feed_bytes(&mut replica_hasher, b"D", source.database.as_bytes());
+        feed_bytes(&mut replica_hasher, b"A", source.actor.as_bytes());
+        feed_bytes(&mut replica_hasher, b"C", source.client.as_bytes());
+        replica_hasher.update(b"H");
+        replica_hasher.update(digest);
     }
     source_cache.retain(|k, _| seen_keys.contains(k));
-    hasher.finalize().into()
+    VisibilityFingerprint {
+        structural: structural_hasher.finalize().into(),
+        replica_visibility: replica_hasher.finalize().into(),
+    }
 }
 
 enum DomainDrivesState {
