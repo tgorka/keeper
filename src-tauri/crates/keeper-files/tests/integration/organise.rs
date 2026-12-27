@@ -12,7 +12,7 @@ use keeper_accounts_api::Role;
 use keeper_files::organise::{
     Collide, OrganiseError, UploadOutcomeKind, UploadProgressVm, UploadRunVm, NO_FOLDER_SENTENCE,
 };
-use keeper_files::picked::{Left, Picked};
+use keeper_files::picked::{left_vm, Left, Picked, PickedAskVm, PickedCopyVm};
 use keeper_files::readonly::{Writes, SHADOW_REASON};
 use keeper_files::{Files, Layout};
 use keeper_ports::transfer::ScopedFileTransfer;
@@ -606,6 +606,114 @@ fn a_put_that_begins_to_wait_while_the_drives_are_asked_keeps_its_copy() {
     assert_ne!(fs::read(&queue).expect("the queue"), b"[]", "it began then");
     fs::write(&queue, b"[]").expect("write");
     assert!(settled(&dev, &picked, &states).is_empty());
+}
+
+/// What the page asks of each copy that is left, by its name.
+fn asks(left: &[Left]) -> std::collections::BTreeMap<String, PickedAskVm> {
+    let vm = left_vm(left, None);
+    let named = |copy: PickedCopyVm| {
+        let name = copy.text.split(',').next()?.to_owned();
+        Some((name, copy.ask?))
+    };
+    vm.files.into_iter().filter_map(named).collect()
+}
+
+#[test]
+fn a_person_deletes_a_copy_and_what_was_true_when_asked_is_looked_at_again() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    let domains = std::slice::from_ref(&dev.files);
+    for (name, bytes) in [("kept.txt", b"1234"), ("moved.txt", b"5678")] {
+        write(dev.picks.path(), name, bytes);
+        upload(&dev, &picked, &[source(&dev, name)]);
+    }
+    let caches = |name: &str| dev.picks.path().join("Caches").join(name);
+    for (name, bytes) in [
+        ("a.jpg", b"1234"),
+        ("b.jpg", b"5678"),
+        ("c.jpg", b"9999"),
+        ("d.jpg", b"8888"),
+    ] {
+        fs::write(caches(name), bytes).expect("write");
+    }
+    // Nobody can be asked, so none goes by itself; where the second one lies is known all the same.
+    dev.replica.set_online(false);
+    let left = picked.settle(picked.left(), domains, &[]);
+    assert_eq!(left.len(), 4);
+    let each = asks(&left);
+    assert!(each["a.jpg"].known && each["a.jpg"].says.contains("“Docs/kept.txt” of"));
+    assert!(!each["c.jpg"].known && each["c.jpg"].says.contains("knows no second copy"));
+    let all = left_vm(&left, None).all.expect("two have a second copy");
+    assert_eq!(all.ids.len(), 2);
+    assert!(all.says.contains("2 without one"), "{}", all.says);
+
+    // Two without a second copy never go together, whoever asks.
+    let both = [each["c.jpg"].ids.clone(), each["d.jpg"].ids.clone()].concat();
+    let (left, said) = picked.delete_asked(left, &both, false, domains, &[]);
+    assert!(said.is_some() && left.len() == 4 && caches("c.jpg").exists());
+    // Nor does one that is said to have a second copy and has none.
+    let (left, said) = picked.delete_asked(left, &both, true, domains, &[]);
+    assert!(said.is_some() && left.len() == 4 && caches("c.jpg").exists());
+    // One of them, by itself.
+    let (left, said) = picked.delete_asked(left, &each["c.jpg"].ids, false, domains, &[]);
+    assert_eq!((said, left.len()), (None, 3));
+    assert!(!caches("c.jpg").exists() && caches("d.jpg").exists());
+
+    // The second copy of one is deleted while the question is open: that one stays.
+    dev.replica.set_online(true);
+    dev.files
+        .delete_entry(OPEN, DRIVE, "Docs/moved.txt")
+        .expect("delete");
+    dev.replica.pull();
+    let (left, said) = picked.delete_asked(left, &all.ids, true, domains, &[]);
+    assert!(said.expect("why").contains("“b.jpg” is not there any more"));
+    assert!(!caches("a.jpg").exists() && caches("b.jpg").exists());
+    assert_eq!(left.len(), 2);
+
+    // Another file under the old name is not what was asked about.
+    fs::remove_file(caches("d.jpg")).expect("remove");
+    fs::write(caches("d.jpg"), b"a newer pick").expect("write");
+    let (left, said) = picked.delete_asked(left, &each["d.jpg"].ids, false, domains, &[]);
+    assert_eq!((said, left.len()), (None, 1));
+    assert_eq!(fs::read(caches("d.jpg")).expect("read"), b"a newer pick");
+}
+
+#[test]
+fn a_person_cannot_delete_a_copy_that_an_upload_still_needs() {
+    let world = World::new();
+    let dev = device(&world);
+    let other = device(&world);
+    let picked = phone_picks(&dev);
+    let domains = std::slice::from_ref(&dev.files);
+    let copy = pick(&dev, &picked, "a.txt", b"same");
+    let states = [other.state.path().to_path_buf()];
+    let queue = Layout::under(&states[0]).queue_file;
+    // Asked before the upload of a domain that is not open began to wait for it.
+    let left = picked.settle(picked.left(), domains, &states);
+    let ids = asks(&left)["a.txt"].ids.clone();
+    world.store.set_reachable(false);
+    assert_eq!(
+        upload(&other, &picked, std::slice::from_ref(&copy)).waiting,
+        1
+    );
+    let waits = fs::read(&queue).expect("the queue");
+    for bytes in [&waits[..], b"not a queue"] {
+        fs::write(&queue, bytes).expect("write");
+        let (left, said) = picked.delete_asked(left.clone(), &ids, false, domains, &states);
+        assert!(said.is_some() && left.len() == 1);
+        assert_eq!(fs::read(&copy).expect("copy"), b"same");
+    }
+    // Once that is known it is said, and there is no button.
+    fs::write(&queue, &waits).expect("write");
+    let left = picked.settle(left, domains, &states);
+    let vm = left_vm(&left, None);
+    assert!(vm.files[0].ask.is_none() && vm.files[0].text.contains("still needs it"));
+
+    fs::write(&queue, b"[]").expect("write");
+    let (left, said) = picked.delete_asked(left, &ids, false, domains, &states);
+    assert_eq!((said, left.len()), (None, 0));
+    assert!(!Path::new(&copy).exists());
 }
 
 #[test]

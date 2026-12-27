@@ -13222,7 +13222,8 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
   files_set_release_mode: (): null => null,
   files_phone_round: (): string[] => [],
   picked_take: (payload) => payload.paths,
-  picked_left: () => ({ sentence: null, files: [] }),
+  picked_left: () => ({ sentence: null, files: [], all: null, said: null }),
+  picked_delete: () => ({ sentence: null, files: [], all: null, said: null }),
   // The Sync pane's drives; see `mockDrivesSync`.
   files_sync_overview: (): DrivesSyncVm => mockDrivesSync(),
   files_sync_now: (payload): SyncNowVm => mockSyncNow(String(payload.domain ?? "")),

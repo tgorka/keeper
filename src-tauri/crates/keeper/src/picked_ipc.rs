@@ -180,7 +180,40 @@ pub async fn picked_take(paths: Vec<String>) -> Result<Vec<String>, IpcError> {
 pub async fn picked_left() -> Result<PickedLeftVm, IpcError> {
     #[cfg(not(desktop))]
     settle();
-    Ok(left_vm(&locked(&LEFT)))
+    Ok(left_vm(&locked(&LEFT), None))
+}
+
+/// Delete the copies `ids` of what is left, which the person confirmed: `known` as copies that have a
+/// second one. What is left then, and why something of it stayed.
+#[tauri::command]
+pub async fn picked_delete(ids: Vec<String>, known: bool) -> Result<PickedLeftVm, IpcError> {
+    #[cfg(not(desktop))]
+    {
+        blocking(move || delete(&ids, known)).await
+    }
+    #[cfg(desktop)]
+    {
+        let _ = (ids, known);
+        Ok(PickedLeftVm::default())
+    }
+}
+
+#[cfg(not(desktop))]
+fn delete(ids: &[String], known: bool) -> PickedLeftVm {
+    let Some((picked, data_dir)) = HERE.get() else {
+        return PickedLeftVm::default();
+    };
+    // Which uploads wait is known only from all of their queues.
+    let Some(states) = states(data_dir) else {
+        let why = "keeper could not see what still waits to be sent, so it deleted nothing.";
+        return left_vm(&locked(&LEFT), Some(why.to_owned()));
+    };
+    let _one = locked(&SETTLING);
+    let asked = locked(&LEFT).clone();
+    let (stay, said) = picked.delete_asked(asked.clone(), ids, known, &domains(), &states);
+    let mut left = locked(&LEFT);
+    settled(&mut left, &asked, stay);
+    left_vm(&left, said)
 }
 
 async fn blocking<T: Send + 'static>(

@@ -29,6 +29,7 @@ use keeper_ports::transfer::DownloadReference;
 use keeper_ports::{LinkState, ReplicaError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use ts_rs::TS;
 
 use crate::cache::digest_file;
@@ -63,6 +64,10 @@ pub struct Left {
     stamp: Option<Stamp>,
     /// A put of a domain this device has open still waits to send it, and its drive says so.
     pub waits: bool,
+    /// A put of any domain, account or server it ever held one for does.
+    needed: bool,
+    /// Where a live file of the very same content lies, as this device last heard of it.
+    second: Option<String>,
 }
 
 impl Left {
@@ -79,7 +84,30 @@ impl Left {
             size,
             stamp,
             waits: false,
+            needed: false,
+            second: None,
         })
+    }
+
+    /// What the page calls it by: this file, and no other that takes its place.
+    fn id(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.path.as_os_str().as_encoded_bytes());
+        hasher.update(format!("\0{:?}", self.stamp));
+        hex::encode(&hasher.finalize()[..12])
+    }
+
+    /// Whether it lies there as it did.
+    fn stands(&self) -> bool {
+        match &self.stamp {
+            Some(stamp) => Stamp::of(&self.path).as_ref() == Some(stamp),
+            None => is_folder(&self.path),
+        }
+    }
+
+    fn name(&self) -> String {
+        let name = self.path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
     }
 }
 
@@ -245,7 +273,7 @@ impl Picked {
         left.into_iter()
             .filter_map(|copy| {
                 let again = || Wanted::read(domains, states);
-                self.settled(copy, &wanted, &mut asked, &again)
+                self.settled(copy, &wanted, domains, &mut asked, &again)
             })
             .collect()
     }
@@ -255,22 +283,24 @@ impl Picked {
         &self,
         mut copy: Left,
         wanted: &Wanted,
+        domains: &[Files],
         asked: &mut Vec<&Files>,
         again: &dyn Fn() -> Result<Wanted, FilesError>,
     ) -> Option<Left> {
-        let Some(stamp) = copy.stamp.clone() else {
-            return is_folder(&copy.path).then_some(copy);
-        };
         // It went meanwhile, or another file has its name now, which is somebody's newer pick.
-        if Stamp::of(&copy.path).as_ref() != Some(&stamp) {
+        if !copy.stands() {
             return None;
         }
         copy.waits = wanted.here.contains(&tail(&copy.path));
-        if wanted.names(&copy.path) {
+        copy.needed = wanted.names(&copy.path);
+        let Some(stamp) = copy.stamp.clone() else {
             return Some(copy);
-        }
+        };
         let mut gone = || -> Result<bool, FilesError> {
-            if !held(asked, &copy.path, stamp.size)? {
+            copy.second = None;
+            let same = same_as(domains, &copy.path, stamp.size)?;
+            copy.second = same.first().map(Same::place);
+            if copy.needed || !held(asked, &same)? {
                 return Ok(false);
             }
             // The server took its time, and a put may have begun to wait for this very copy.
@@ -289,6 +319,96 @@ impl Picked {
                 Some(copy)
             }
         }
+    }
+
+    /// Delete of `left` what the person confirmed: the copies `ids`, asked about as such with a second
+    /// copy (`known`) or as one without. What is so no more stays, and so does all a put waits for;
+    /// one without a second copy goes only alone. Answers what is left and what is to be said.
+    #[must_use]
+    pub fn delete_asked(
+        &self,
+        left: Vec<Left>,
+        ids: &[String],
+        known: bool,
+        domains: &[Files],
+        states: &[PathBuf],
+    ) -> (Vec<Left>, Option<String>) {
+        if !known && ids.len() > 1 {
+            return (left, Some(ONE_BY_ONE.to_owned()));
+        }
+        let mut said = None;
+        let left = left.into_iter().filter_map(|mut copy| {
+            if !ids.contains(&copy.id()) {
+                return Some(copy);
+            }
+            if !copy.stands() {
+                return None;
+            }
+            match self.deleted(&mut copy, known, domains, states) {
+                Ok(None) => return None,
+                Ok(Some(why)) => said = Some(why),
+                Err(error) => {
+                    tracing::warn!(%error, "files: a picked copy could not be deleted");
+                    said = Some(format!("“{}” could not be deleted.", copy.name()));
+                }
+            }
+            Some(copy)
+        });
+        (left.collect(), said)
+    }
+
+    /// `None` once it is off the disk, else why it stays.
+    fn deleted(
+        &self,
+        copy: &mut Left,
+        known: bool,
+        domains: &[Files],
+        states: &[PathBuf],
+    ) -> Result<Option<String>, FilesError> {
+        let failed = |error: std::io::Error| FilesError::storage("picked copy", &error);
+        if known {
+            let Some(stamp) = &copy.stamp else {
+                return Ok(Some(format!("“{}” has no second copy.", copy.name())));
+            };
+            let same = same_as(domains, &copy.path, stamp.size)?;
+            copy.second = same.first().map(Same::place);
+            if copy.second.is_none() {
+                let name = copy.name();
+                return Ok(Some(format!(
+                    "The second copy of “{name}” is not there any more, so this one stays."
+                )));
+            }
+        }
+        // Right before it goes, as a put may have begun to wait for it.
+        copy.needed = Wanted::read(domains, states)?.names(&copy.path);
+        if copy.needed {
+            return Ok(Some(format!(
+                "An upload still needs “{}”, so it stays.",
+                copy.name()
+            )));
+        }
+        match &copy.stamp {
+            Some(stamp) => self.remove(&copy.path, stamp).map_err(failed)?,
+            None => self.remove_folder(&copy.path).map_err(failed)?,
+        }
+        Ok(None)
+    }
+
+    /// Delete the document at `path` that is a folder, out of the chooser's reach first.
+    fn remove_folder(&self, path: &Path) -> std::io::Result<()> {
+        let Some(name) = path.file_name() else {
+            return Ok(());
+        };
+        let at = if self.owns(path) {
+            path.to_path_buf()
+        } else {
+            self.moved(path, name)?
+        };
+        std::fs::remove_dir_all(&at)?;
+        if let Some(folder) = at.parent() {
+            let _ = std::fs::remove_dir(folder);
+        }
+        Ok(())
     }
 
     /// Delete the copy at `path` and no other file that may have taken its name: one of the system's
@@ -430,29 +550,60 @@ fn read_by(queue: &Queue, wanted: &mut HashSet<Tail>) -> Result<(), FilesError> 
     Ok(())
 }
 
-/// Whether one of the `asked` domains is sure to have the content of the `size` bytes at `path`. One
-/// whose server does not answer is asked no more.
-fn held(asked: &mut Vec<&Files>, path: &Path, size: u64) -> Result<bool, FilesError> {
-    let mut content = None;
-    let mut at = 0;
-    while let Some(files) = asked.get(at) {
+/// A live file, as this device knows it, of the very content of a copy.
+struct Same<'f> {
+    files: &'f Files,
+    entry: String,
+    content: String,
+}
+
+impl Same<'_> {
+    /// Where it lies, for the person.
+    fn place(&self) -> String {
+        let entry = self.files.entry(&self.entry).ok().flatten();
+        match entry.and_then(|entry| self.files.path_of(&entry).ok()) {
+            Some((drive, path)) => format!("“{path}” of {drive}"),
+            None => "one of your drives".to_owned(),
+        }
+    }
+}
+
+/// The live files in `domains` with the content of the `size` bytes at `path`.
+fn same_as<'f>(domains: &'f [Files], path: &Path, size: u64) -> Result<Vec<Same<'f>>, FilesError> {
+    let mut of_size = Vec::new();
+    for files in domains {
         let rows = files.live_of_size(size)?;
-        // A long file is read only when there is something to hold it against.
-        if !rows.is_empty() {
-            let content = match &content {
-                Some(content) => content,
-                None => content.insert(content_of(path)?),
-            };
-            match files.server_has(&rows, content)? {
-                Some(true) => return Ok(true),
-                Some(false) => {}
-                None => {
-                    asked.remove(at);
-                    continue;
-                }
+        of_size.extend(rows.into_iter().map(|(entry, content)| Same {
+            files,
+            entry,
+            content,
+        }));
+    }
+    // A long file is read only when there is something to hold it against.
+    if !of_size.is_empty() {
+        let content = content_of(path)?;
+        of_size.retain(|one| one.content == content);
+    }
+    Ok(of_size)
+}
+
+/// Whether one of the `asked` domains is sure to have one of `same`. One whose server does not answer
+/// is asked no more.
+fn held(asked: &mut Vec<&Files>, same: &[Same<'_>]) -> Result<bool, FilesError> {
+    for one in same {
+        let Some(at) = asked
+            .iter()
+            .position(|files| std::ptr::eq(*files, one.files))
+        else {
+            continue;
+        };
+        match one.files.server_has(&one.entry, &one.content)? {
+            Some(true) => return Ok(true),
+            Some(false) => {}
+            None => {
+                asked.remove(at);
             }
         }
-        at += 1;
     }
     Ok(false)
 }
@@ -485,32 +636,23 @@ impl Files {
             .collect())
     }
 
-    /// Whether the server says now that one of `rows` names `content` and its store holds it, as
-    /// before a file kept here is let go: what this device knows may be old. `None` when it does not
-    /// answer.
-    fn server_has(
-        &self,
-        rows: &[(String, String)],
-        content: &str,
-    ) -> Result<Option<bool>, FilesError> {
-        for (entry, _) in rows.iter().filter(|(_, theirs)| theirs == content) {
-            let Some(transfer) = self.transfer.as_ref().filter(|_| self.linked()) else {
-                return Ok(None);
-            };
-            match transfer.prove_held(content, DownloadReference::Entry { entry_id: entry }) {
-                // An older version is granted too: the row again, which may be newer by now.
-                Ok(()) if self.is_live_with(entry, content)? => return Ok(Some(true)),
-                Ok(())
-                | Err(
-                    ReplicaError::Rejected { .. }
-                    | ReplicaError::Remote {
-                        retryable: false, ..
-                    },
-                ) => {}
-                Err(_) => return Ok(None),
-            }
+    /// Whether the server says now that `entry` names `content` and its store holds it, as before a
+    /// file kept here is let go: what this device knows may be old. `None` when it does not answer.
+    fn server_has(&self, entry: &str, content: &str) -> Result<Option<bool>, FilesError> {
+        let Some(transfer) = self.transfer.as_ref().filter(|_| self.linked()) else {
+            return Ok(None);
+        };
+        match transfer.prove_held(content, DownloadReference::Entry { entry_id: entry }) {
+            // An older version is granted too: the row again, which may be newer by now.
+            Ok(()) => self.is_live_with(entry, content).map(Some),
+            Err(
+                ReplicaError::Rejected { .. }
+                | ReplicaError::Remote {
+                    retryable: false, ..
+                },
+            ) => Ok(Some(false)),
+            Err(_) => Ok(None),
         }
-        Ok(Some(false))
     }
 
     fn is_live_with(&self, entry: &str, content: &str) -> Result<bool, FilesError> {
@@ -585,6 +727,9 @@ impl Files {
     }
 }
 
+/// Said when several copies without a second one are asked to go at once.
+const ONE_BY_ONE: &str = "A copy keeper knows no second one of is deleted only by itself.";
+
 /// The picked copies keeper leaves alone, for the person.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -592,38 +737,130 @@ impl Files {
 pub struct PickedLeftVm {
     /// What there is to say; `null` when there is none.
     pub sentence: Option<String>,
-    /// Each one's name and size, the longest first, as many as are worth naming.
-    pub files: Vec<String>,
+    /// The longest first, as many as are worth naming.
+    pub files: Vec<PickedCopyVm>,
+    /// All that have a second copy, when there are several.
+    pub all: Option<PickedAskVm>,
+    /// Why something the person asked to delete stays.
+    pub said: Option<String>,
 }
 
-/// What to tell the person of `left`; one a put waits to send is told by its drive.
+/// One copy that is left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PickedCopyVm {
+    /// Its name and size.
+    pub text: String,
+    /// How it is deleted; `null` while an upload needs it, which `text` says then.
+    pub ask: Option<PickedAskVm>,
+}
+
+/// What the person confirms before copies go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct PickedAskVm {
+    pub label: String,
+    pub question: String,
+    /// Whether keeper knows a second copy, and what that means.
+    pub says: String,
+    pub ids: Vec<String>,
+    /// It was asked with a second copy: without one now, nothing goes.
+    pub known: bool,
+}
+
+fn ask_of(copy: &Left) -> PickedAskVm {
+    let name = copy.name();
+    PickedAskVm {
+        label: format!("Delete the copy of {name}"),
+        question: format!("Delete the copy of “{name}”?"),
+        says: match (&copy.second, &copy.stamp) {
+            (Some(place), _) => format!(
+                "The same content is in {place}, as this device last heard. Only the copy goes."
+            ),
+            (None, Some(_)) => {
+                "keeper knows no second copy of it. It may be in a chat you sent it \
+                                to; if not, this can be the last one. This cannot be undone."
+                    .to_owned()
+            }
+            (None, None) => {
+                "It is a folder, which keeper cannot compare with your drives, so this \
+                             can be the last one. This cannot be undone."
+                    .to_owned()
+            }
+        },
+        ids: vec![copy.id()],
+        known: copy.second.is_some(),
+    }
+}
+
+/// What to tell the person of `left`; one a put waits to send is told by its drive. `said` is what
+/// came of the last delete.
 #[must_use]
-pub fn left_vm(left: &[Left]) -> PickedLeftVm {
-    let mut kept: Vec<&Left> = left.iter().filter(|copy| !copy.waits).collect();
+pub fn left_vm(left: &[Left], said: Option<String>) -> PickedLeftVm {
+    let mut kept: Vec<&Left> = left
+        .iter()
+        .filter(|copy| !copy.waits && copy.stands())
+        .collect();
     if kept.is_empty() {
-        return PickedLeftVm::default();
+        return PickedLeftVm {
+            said,
+            ..PickedLeftVm::default()
+        };
     }
     kept.sort_by_key(|copy| std::cmp::Reverse(copy.size));
+    let size = |copies: &[&Left]| size_text(copies.iter().map(|copy| copy.size).sum());
     let copies = count_text(
         kept.len(),
         "copy of a file you picked is",
         "copies of files you picked are",
     );
-    let size = size_text(kept.iter().map(|copy| copy.size).sum());
+    let twice: Vec<&Left> = kept
+        .iter()
+        .copied()
+        .filter(|copy| copy.second.is_some() && !copy.needed)
+        .collect();
+    let others = kept.len() - twice.len();
+    let all = (twice.len() > 1).then(|| PickedAskVm {
+        label: format!("Delete the {} with a second copy", twice.len()),
+        question: format!("Delete {} copies ({})?", twice.len(), size(&twice)),
+        says: format!(
+            "The same content of each is in one of your drives, as this device last heard.{}",
+            if others == 0 {
+                String::new()
+            } else {
+                format!(" {others} without one, or still needed, will stay.")
+            }
+        ),
+        ids: twice.iter().map(|copy| copy.id()).collect(),
+        known: true,
+    });
     PickedLeftVm {
         // Whatever kept it: no drive has it, one could not be asked, or a folder has no one content.
         sentence: Some(format!(
-            "{copies} still on this device ({size}). keeper deletes such a copy only when it is sure \
-             that one of your drives has the same content. What you sent in a chat is counted here too."
+            "{copies} still on this device ({}). keeper deletes such a copy by itself only when it is \
+             sure that one of your drives has the same content. What you sent in a chat is counted \
+             here too.",
+            size(&kept)
         )),
         files: kept
             .iter()
             .take(NAMED)
             .map(|copy| {
-                let name = copy.path.file_name().unwrap_or_default().to_string_lossy();
-                format!("{name}, {}", size_text(copy.size))
+                let text = format!("{}, {}", copy.name(), size_text(copy.size));
+                PickedCopyVm {
+                    text: if copy.needed {
+                        format!("{text}. An upload still needs it.")
+                    } else {
+                        text
+                    },
+                    ask: (!copy.needed).then(|| ask_of(copy)),
+                }
             })
             .collect(),
+        all,
+        said,
     }
 }
 
@@ -667,6 +904,10 @@ mod tests {
             };
             left.iter().filter_map(name).collect()
         }
+    }
+
+    fn texts(vm: &PickedLeftVm) -> Vec<&str> {
+        vm.files.iter().map(|copy| copy.text.as_str()).collect()
     }
 
     #[test]
@@ -779,8 +1020,15 @@ mod tests {
         assert!(phone.picked.owns(&taken) && taken.join("Data/a.jpg").exists());
         phone.picked.let_go(&taken);
         let left = phone.picked.settle(phone.picked.left(), &[], &[]);
-        assert_eq!(left_vm(&left).files, ["Talk.key, 6 bytes"]);
+        let vm = left_vm(&left, None);
+        assert_eq!(texts(&vm), ["Talk.key, 6 bytes"]);
+        let ask = vm.files[0].ask.clone().expect("it can be deleted");
+        assert!(!ask.known && ask.says.contains("It is a folder"));
         assert!(taken.join("Data/a.jpg").exists());
+        // The person can, and the folder keeper made for it goes too.
+        let (left, said) = phone.picked.delete_asked(left, &ask.ids, false, &[], &[]);
+        assert_eq!((left.len(), said), (0, None));
+        assert!(!taken.exists() && !taken.parent().expect("folder").exists());
         // A folder of the caches is nobody's document.
         let caches = phone.dir.path().join("Caches/web");
         assert_eq!(phone.picked.take(&caches), caches);
@@ -794,24 +1042,25 @@ mod tests {
         let left = phone.picked.settle(phone.picked.left(), &[], &[]);
         assert_eq!(left.len(), 2);
         assert_eq!(phone.names().len(), 2);
-        let vm = left_vm(&left);
-        assert_eq!(vm.files, ["a.pdf, 1.5 KB", "b.jpg, 1 byte"]);
+        let vm = left_vm(&left, None);
+        assert_eq!(texts(&vm), ["a.pdf, 1.5 KB", "b.jpg, 1 byte"]);
+        assert_eq!(vm.all, None);
         assert_eq!(
             vm.sentence.as_deref(),
             Some(
                 "2 copies of files you picked are still on this device (1.5 KB). keeper deletes \
-                 such a copy only when it is sure that one of your drives has the same content. \
-                 What you sent in a chat is counted here too."
+                 such a copy by itself only when it is sure that one of your drives has the same \
+                 content. What you sent in a chat is counted here too."
             )
         );
-        let one = left_vm(&left[..1]).sentence.expect("a sentence");
+        let one = left_vm(&left[..1], None).sentence.expect("a sentence");
         assert!(one.starts_with("1 copy of a file you picked is still on this device ("));
 
         let waiting = Left {
             waits: true,
             ..left[0].clone()
         };
-        assert_eq!(left_vm(&[waiting]), PickedLeftVm::default());
+        assert_eq!(left_vm(&[waiting], None), PickedLeftVm::default());
     }
 
     #[test]
