@@ -24,10 +24,12 @@ const HOLDS_WORDS = [
   "components/approval/approval-pane.tsx",
   "components/chat/composer.tsx",
   "components/graph-journey/leaf-viewer.tsx",
+  "components/graph-journey/rules-dialog.tsx",
   "components/graph/node-panel.tsx",
   "components/keeperbook/page/keeperbook-page.tsx",
   "components/notes/note-editor.tsx",
   "components/recording/recording-note-stub.tsx",
+  "components/rooms/create-room-form.tsx",
   "components/viewers/comments/comments-panel.tsx",
   "components/viewers/use-text-file.ts",
 ];

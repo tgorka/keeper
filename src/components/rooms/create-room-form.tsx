@@ -6,6 +6,7 @@
 import { FileText, ShieldAlert } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useUnkeptFile } from "@/lib/close-edits";
 import { type CoreOutput, coreClient, isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
@@ -61,9 +62,11 @@ export function CreateRoomForm({
 
   const [actors, setActors] = useState<RoomActor[]>([]);
   const [selfActorId, setSelfActorId] = useState<string>("");
-  const [title, setTitle] = useState(() => initialTitle ?? fileName ?? "");
+  const [firstTitle] = useState(() => initialTitle ?? fileName ?? "");
+  const [title, setTitle] = useState(firstTitle);
   const [selectedInvites, setSelectedInvites] = useState<string[]>([]);
   const [openingMessage, setOpeningMessage] = useState("");
+  useUnkeptFile(title !== firstTitle || openingMessage !== "", undefined, "room");
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 

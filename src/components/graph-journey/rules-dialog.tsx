@@ -10,6 +10,7 @@
  */
 import { FileText, Loader2, ScrollText, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
+import { useUnkeptFile } from "@/lib/close-edits";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRulesOutput } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -82,6 +83,7 @@ function Asked({
   const isUnsaved = (one: Written) =>
     one.typed !== null && one.typed !== (one.read?.written?.text ?? "");
   const unsaved = all.some(isUnsaved);
+  useUnkeptFile(unsaved, undefined, "rules");
   const put = useCallback(
     (index: number, more: Partial<Written>) =>
       setAll((now) => now.map((one, i) => (i === index ? { ...one, ...more } : one))),

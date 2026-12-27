@@ -567,9 +567,9 @@ promises that nothing else is in the way: where a change waits and one of the ot
 
 - A fact that is not known is `null`.
 - `unsaved_files` are texts of files, pages, graph nodes, recordings and transcripts that nobody saved;
-  `unsaved_drafts` are session texts, threads, message edits, files not sent with a message and approval edits. They
-  are the counts the quit question goes by. A normal stop puts texts on the disk and offers them at the next start; a
-  kill may not.
+  `unsaved_drafts` are session texts, threads, message edits, files not sent with a message, approval edits and a room
+  that is not made yet. They are the counts the quit question goes by. What is typed into a field that keeps nothing
+  (the name of a new group, a setting) is not counted.
 - `waits` has one entry for each domain this device works in, without its name: file changes, graph changes, jobs,
   commits, and live files that owe their server something. One change can be in two of these counts. Domains that are
   not in the socket's reach are in it too. A domain that should be open and is not has five `null`s. A domain the person

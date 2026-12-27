@@ -16,7 +16,12 @@ export type EditKind =
   | "attachments"
   | "transcript"
   | "recording"
-  | "approval";
+  | "approval"
+  | "rules"
+  | "room";
+
+/** What somebody still has to send or to make; the rest is text of something that is there. */
+const UNSENT = new Set<EditKind>(["message", "attachments", "session", "approval", "room"]);
 
 const held = new Map<symbol, { key: string | symbol; kind: EditKind }>();
 const sessions = new Map<symbol, string>();
@@ -102,8 +107,7 @@ export function editCounts() {
   }
   const add = (key: string | symbol, kind: EditKind) => {
     kinds.add(kind);
-    if (kind === "message" || kind === "attachments" || kind === "session" || kind === "approval")
-      unsent.add(key);
+    if (UNSENT.has(kind)) unsent.add(key);
     else files.add(key);
   };
   for (const { key, kind } of held.values()) add(key, kind);

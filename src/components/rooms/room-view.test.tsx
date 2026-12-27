@@ -19,6 +19,7 @@
  */
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { editCounts } from "@/lib/close-edits";
 import type { CoreWatchHandlers } from "@/lib/core";
 import { CreateRoomForm } from "./create-room-form";
 import { clearAllRoomDraftsForTest } from "./room-draft-storage";
@@ -429,7 +430,8 @@ describe("RoomView", () => {
       throw new Error(`unexpected call: ${op}`);
     });
 
-    render(<CreateRoomForm domains={[TARGET]} onCreated={onCreated} />);
+    const form = render(<CreateRoomForm domains={[TARGET]} onCreated={onCreated} />);
+    expect(editCounts().drafts).toBe(0);
 
     // Non-E2EE notice visible before creating.
     expect(screen.getByText(/not end-to-end encrypted/i)).toBeInTheDocument();
@@ -442,6 +444,7 @@ describe("RoomView", () => {
     fireEvent.change(screen.getByLabelText("Opening message"), {
       target: { value: "First line offline" },
     });
+    expect(editCounts()).toMatchObject({ drafts: 1, kinds: ["room"] });
     fireEvent.click(screen.getByRole("button", { name: "Create room" }));
 
     await waitFor(() => {
@@ -455,6 +458,8 @@ describe("RoomView", () => {
       });
       expect(onCreated).toHaveBeenCalledWith(TARGET, "dev-ana.1", "Offline room");
     });
+    form.unmount();
+    expect(editCounts().drafts).toBe(0);
   });
 
   it("extractMentionIds matches whole names longest-first with Polish letters and spaces, and skips ambiguous names", () => {

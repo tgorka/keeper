@@ -43,6 +43,8 @@ pub enum Kind {
     Transcript,
     Recording,
     Approval,
+    Rules,
+    Room,
 }
 
 /// What one page holds now, and what changed in its texts since it was heard last.
@@ -939,6 +941,8 @@ pub(crate) fn at_risk() -> Vec<&'static str> {
             Kind::Transcript => "transcript edits",
             Kind::Recording => "recording details",
             Kind::Approval => "approval edits",
+            Kind::Rules => "rules for agents",
+            Kind::Room => "a room that is not made yet",
         })
         .collect()
 }
