@@ -3025,7 +3025,16 @@ fn a_last_word_does_not_close_a_session_with_an_open_file() {
     let manifest = SessionManifest::load(&made.folder).expect("a manifest");
     let mut sink = recording_sink_in(&place.path().join("sink"), None);
     sink.manifest = manifest;
-    sink.finalize();
+    // Its recorder says that all is finished, and one file is not.
+    for word in [
+        RecordingEvent::PreflightStarted,
+        RecordingEvent::CaptureStarted,
+        RecordingEvent::Stopping,
+        RecordingEvent::Finalized,
+    ] {
+        sink.handle(word);
+    }
+    assert_eq!(status_lock(&sink.status).state, RecordingUiState::Finalized);
     let status = || {
         SessionManifest::load(&made.folder)
             .expect("a manifest")

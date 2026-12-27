@@ -18,6 +18,7 @@ import type { ArrivalsVm } from "./gen/ArrivalsVm";
 import type { AutoUpdateRestartVm } from "./gen/AutoUpdateRestartVm";
 import type { AutoUpdateVm } from "./gen/AutoUpdateVm";
 import type { ChatNotifyMode } from "./gen/ChatNotifyMode";
+import type { ClaimedTextVm } from "./gen/ClaimedTextVm";
 import type { Collide } from "./gen/Collide";
 import type { ConnectionChange } from "./gen/ConnectionChange";
 import type { ConnectionOriginVm } from "./gen/ConnectionOriginVm";
@@ -39,7 +40,6 @@ import type { DomainsVm } from "./gen/DomainsVm";
 import type { DriveOfVm } from "./gen/DriveOfVm";
 import type { DrivesSyncVm } from "./gen/DrivesSyncVm";
 import type { EgressEndpointVm } from "./gen/EgressEndpointVm";
-import type { EndingVm } from "./gen/EndingVm";
 import type { ExportReceiptVm } from "./gen/ExportReceiptVm";
 import type { FailureStateVm } from "./gen/FailureStateVm";
 import type { FilesListingVm } from "./gen/FilesListingVm";
@@ -941,6 +941,7 @@ import type { ConnectionStatusBatch } from "./gen/ConnectionStatusBatch";
 import type { CouplingCaveatVm } from "./gen/CouplingCaveatVm";
 import type { DeviceNameVm } from "./gen/DeviceNameVm";
 import type { DraftMirrorBatch } from "./gen/DraftMirrorBatch";
+import type { EditsWordVm } from "./gen/EditsWordVm";
 import type { EditVersionVm } from "./gen/EditVersionVm";
 import type { EmbeddingModelVm } from "./gen/EmbeddingModelVm";
 import type { EncryptionStatusBatch } from "./gen/EncryptionStatusBatch";
@@ -956,6 +957,7 @@ import type { HqPairCodeVm } from "./gen/HqPairCodeVm";
 import type { HqStatusVm } from "./gen/HqStatusVm";
 import type { InboxBatch } from "./gen/InboxBatch";
 import type { IncognitoVm } from "./gen/IncognitoVm";
+import type { KeptTextVm } from "./gen/KeptTextVm";
 import type { MenuSectionVm } from "./gen/MenuSectionVm";
 import type { ModelProviderSaveReq } from "./gen/ModelProviderSaveReq";
 import type { ModelProviderVm } from "./gen/ModelProviderVm";
@@ -1005,6 +1007,7 @@ import type { NoteTemplateVm } from "./gen/NoteTemplateVm";
 import type { NoteTextVm } from "./gen/NoteTextVm";
 import type { NoteVaultVm } from "./gen/NoteVaultVm";
 import type { NoteWriteVm } from "./gen/NoteWriteVm";
+import type { OpenedEditsVm } from "./gen/OpenedEditsVm";
 import type { OrgAccountVm } from "./gen/OrgAccountVm";
 import type { OutboxVm } from "./gen/OutboxVm";
 import type { PaletteMode } from "./gen/PaletteMode";
@@ -1040,12 +1043,12 @@ import type { ShownApprovalVm } from "./gen/ShownApprovalVm";
 import type { SourceAgreedVm } from "./gen/SourceAgreedVm";
 import type { SourceOpenedVm } from "./gen/SourceOpenedVm";
 import type { SpacesSnapshot } from "./gen/SpacesSnapshot";
-
 import type { TagVocabularyVm } from "./gen/TagVocabularyVm";
 import type { TccPermission } from "./gen/TccPermission";
 import type { TemplateUpdateApplyReq } from "./gen/TemplateUpdateApplyReq";
 import type { TemplateUpdateOfferVm } from "./gen/TemplateUpdateOfferVm";
 import type { TemplateUpdateResultVm } from "./gen/TemplateUpdateResultVm";
+import type { TextEndVm } from "./gen/TextEndVm";
 import type { TimelineBatch } from "./gen/TimelineBatch";
 import type { TypingBatch } from "./gen/TypingBatch";
 import type { VerificationFlowVm } from "./gen/VerificationFlowVm";
@@ -3876,45 +3879,68 @@ export async function windowFullscreenSet(fullscreen: boolean): Promise<boolean>
   return await invoke<boolean>("window_fullscreen_set", { fullscreen });
 }
 
-/** Hear, for as long as this page is there, that keeper ends. The answer is the page's number. */
-export async function windowEndFollow(onEnding: (word: EndingVm) => void): Promise<number> {
-  const channel = new Channel<EndingVm>();
-  channel.onmessage = onEnding;
-  return await invoke<number>("window_end_follow", { channel });
+/** One report of what this page holds unsaved (`close-report.ts`). */
+export interface EditReport {
+  page: number;
+  seq: number;
+  /** The turn all of it began in. */
+  turn: number;
+  files: number;
+  drafts: number;
+  kinds: readonly string[];
+  texts: readonly KeptTextVm[];
+  ended: readonly TextEndVm[];
+  /** Offered texts that the person needs no more. */
+  refused: readonly TextEndVm[];
+  /** Texts of this page that no editor holds any more, by their ids. */
+  loose: readonly string[];
 }
 
-/** Hand over the texts of files nobody saved: keeper ends, and asks nobody. */
-export async function windowEndKeep(
+/** This page begins: what happens to keeper it hears on `onWord`. Answers with its number, and what waits for the person here. */
+export async function windowEditsOpen(onWord: (word: EditsWordVm) => void): Promise<OpenedEditsVm> {
+  const channel = new Channel<EditsWordVm>();
+  channel.onmessage = onWord;
+  return await invoke<OpenedEditsVm>("window_edits_open", { channel });
+}
+
+/** {@link windowEditsOpen}'s answer as it is now. */
+export async function windowEditsLook(page: number): Promise<OpenedEditsVm> {
+  return await invoke<OpenedEditsVm>("window_edits_look", { page });
+}
+
+/** Settles once the texts of `report` are on the disk; rejects with a sentence for the person where they are not. */
+export async function windowReportEdits(report: EditReport): Promise<void> {
+  await invoke<void>("window_report_edits", { report });
+}
+
+/** Put an offered text into an editor of this window: nobody else goes on with it then. `null` where another window has it. */
+export async function windowClaimText(
   page: number,
-  token: number,
-  texts: readonly UnsavedText[],
+  turn: number,
+  id: string,
+  version: number,
+): Promise<ClaimedTextVm | null> {
+  return await invoke<ClaimedTextVm | null>("window_claim_text", { page, turn, id, version });
+}
+
+/** A claimed text is of no use here after all, and is offered again if `claimToken` still owns the claim. */
+export async function windowUnclaimText(
+  page: number,
+  turn: number,
+  id: string,
+  claimToken: number,
 ): Promise<void> {
-  await invoke<void>("window_end_keep", { page, token, texts });
+  await invoke<void>("window_unclaim_text", { page, turn, id, claimToken });
 }
 
-/** The text of a file nobody saved, as its editor has it. */
-export interface UnsavedText {
-  domain: string;
-  entryId: string;
-  nodeId: string;
-  name: string;
-  text: string;
-  baseText: string;
+/** This page wrote what it had when it heard `token`; `all` where every write succeeded. */
+export async function windowEditsTold(page: number, token: number, all: boolean): Promise<void> {
+  await invoke<void>("window_edits_told", { page, token, all });
 }
 
-/** This page has written all it had when it heard of the end `token`. */
-export async function windowEndSaid(page: number, token: number): Promise<void> {
-  await invoke<void>("window_end_said", { page, token });
-}
-
-/** Start keeper anew for an update that is installed, as at any end and without a question. */
+/** Start keeper anew, for an update that is installed: everything is written and put away first. */
 export async function windowRelaunch(): Promise<void> {
   await invoke<void>("window_relaunch");
-}
-
-/** Report open/kept unsaved file names so quitting keeper asks before discarding them (INV-3). */
-export async function windowUnsavedFilesSet(names: string[]): Promise<void> {
-  await invoke<void>("window_unsaved_files_set", { names });
 }
 
 /**

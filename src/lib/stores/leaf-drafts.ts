@@ -6,6 +6,9 @@
  * stay free of shell commands (`check:web-extension`). Keyed by `(domain, entryId)` so switching
  * primary views or opening a second file never drops unsaved edits, and storing `baseText` so
  * external changes while away are caught and routed through the conflict path.
+ *
+ * Drafts and comments are only read here. They are written by the value an editor holds (`holdFile` in
+ * `kept-texts.ts`), so that nobody replaces or clears another one's by the name of a file.
  */
 import { createStore } from "zustand/vanilla";
 import type { DomainVm, GraphRiverNodeVm } from "@/lib/core/gen/operations";
@@ -53,14 +56,8 @@ export interface LeafDraftsState {
   comments: Readonly<Record<string, KeptLeafComments>>;
   openLeaf: KeptOpenLeaf | null;
   getDraft: (domain: string, entryId: string) => KeptLeafDraft | null;
-  setDraft: (entry: KeptLeafDraft) => void;
-  renameDraft: (domain: string, entryId: string, name: string) => void;
-  clearDraft: (domain: string, entryId: string) => void;
   listDrafts: () => KeptLeafDraft[];
   getComments: (domain: string, entryId: string) => readonly PassageComment[];
-  setComments: (entry: KeptLeafComments) => void;
-  clearComments: (domain: string, entryId: string) => void;
-  moveComments: (domain: string, fromEntryId: string, toEntryId: string, nodeId: string) => void;
   setOpenLeaf: (leaf: KeptOpenLeaf | null) => void;
   setOpenLeafEntryId: (
     domain: string,
@@ -80,58 +77,9 @@ export const leafDraftsStore = createStore<LeafDraftsState>()((set, get) => ({
   comments: {},
   openLeaf: null,
   getDraft: (domain, entryId) => get().drafts[leafDraftKey(domain, entryId)] ?? null,
-  setDraft: (entry) =>
-    set((state) => ({
-      drafts: { ...state.drafts, [leafDraftKey(entry.domain, entry.entryId)]: entry },
-    })),
-  renameDraft: (domain, entryId, name) =>
-    set((state) => {
-      const key = leafDraftKey(domain, entryId);
-      const current = state.drafts[key];
-      if (current === undefined || current.name === name) return state;
-      return { drafts: { ...state.drafts, [key]: { ...current, name } } };
-    }),
-  clearDraft: (domain, entryId) =>
-    set((state) => {
-      const key = leafDraftKey(domain, entryId);
-      if (!(key in state.drafts)) return state;
-      const next = { ...state.drafts };
-      delete next[key];
-      return { drafts: next };
-    }),
   listDrafts: () => Object.values(get().drafts),
   getComments: (domain, entryId) =>
     get().comments[leafDraftKey(domain, entryId)]?.items ?? EMPTY_COMMENTS,
-  setComments: (entry) =>
-    set((state) => {
-      const key = leafDraftKey(entry.domain, entry.entryId);
-      if (entry.items.length === 0) {
-        if (!(key in state.comments)) return state;
-        const next = { ...state.comments };
-        delete next[key];
-        return { comments: next };
-      }
-      return { comments: { ...state.comments, [key]: entry } };
-    }),
-  clearComments: (domain, entryId) =>
-    set((state) => {
-      const key = leafDraftKey(domain, entryId);
-      if (!(key in state.comments)) return state;
-      const next = { ...state.comments };
-      delete next[key];
-      return { comments: next };
-    }),
-  moveComments: (domain, fromEntryId, toEntryId, nodeId) =>
-    set((state) => {
-      if (fromEntryId === toEntryId) return state;
-      const fromKey = leafDraftKey(domain, fromEntryId);
-      const current = state.comments[fromKey];
-      if (current === undefined) return state;
-      const next = { ...state.comments };
-      delete next[fromKey];
-      next[leafDraftKey(domain, toEntryId)] = { ...current, entryId: toEntryId, nodeId };
-      return { comments: next };
-    }),
   setOpenLeaf: (openLeaf) =>
     set((state) => {
       if (

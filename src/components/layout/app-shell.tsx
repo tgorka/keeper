@@ -26,11 +26,11 @@ import { useNewChatShortcut } from "@/hooks/use-new-chat-shortcut";
 import { useNotesShortcut } from "@/hooks/use-notes-shortcut";
 import { usePinnedCompanionSync } from "@/hooks/use-pinned-companion";
 import { useQuickSwitcher } from "@/hooks/use-quick-switcher";
-import { useQuitting } from "@/hooks/use-quitting";
 import { useRecordingHotkey } from "@/hooks/use-recording-hotkey";
 import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import { useSearchShortcuts } from "@/hooks/use-search-shortcuts";
 import { useShellLayout } from "@/hooks/use-shell-layout";
+import { useEditorsKey } from "@/hooks/use-turn";
 import { useUnreadJump } from "@/hooks/use-unread-jump";
 import { useVerification } from "@/hooks/use-verification";
 import { useViewShortcuts } from "@/hooks/use-view-shortcuts";
@@ -154,8 +154,6 @@ export function AppShell() {
   useNotesShortcut();
   // Wire ⌘3 to the Approval Pane (Story 7.3).
   useApprovalShortcut();
-  // A quit asks about the files with unsaved text.
-  useQuitting();
   // What leads to Approvals from a chat may do so here, where they are (D-53).
   useHasApprovals();
   // Keep main-window full-screen state synced and bind F11 / Ctrl+Cmd+F on desktops (C1-REQ-09).
@@ -364,6 +362,9 @@ export function AppShell() {
     void beginTitleBarDrag();
   }, []);
 
+  // Settings stand there too, and are where somebody signs in.
+  const editors = useEditorsKey(primaryView === "settings");
+
   return (
     <TooltipProvider>
       {/* `h-dvh`, not `h-screen` (Epic 65, AD-189): on a phone `100vh` is the
@@ -442,7 +443,7 @@ export function AppShell() {
         {capabilityState.capabilities.recording && hidden.includes("recording") && (
           <HiddenRecordingBanner />
         )}
-        <div className="flex min-h-0 min-w-0 flex-1">
+        <div className="flex min-h-0 min-w-0 flex-1" key={editors}>
           {phoneLayout ? (
             // The single-pane stack replaces the sidebar + panes row (Story
             // 13.1) — on a reduced-capability platform at every width, and

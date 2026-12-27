@@ -15,6 +15,7 @@
  */
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { settleNoteEditorBoot } from "@/test/note-editor-boot";
 
@@ -72,6 +73,12 @@ beforeEach(() => {
 afterEach(settleNoteEditorBoot);
 
 describe("CapturePanel", () => {
+  it("shows what keeper has to say of the note that is written in it", async () => {
+    render(<CapturePanel search="" />);
+    act(() => void toast.error("The disk is full."));
+    expect(await screen.findByText("The disk is full.")).toBeVisible();
+  });
+
   it("follows OS dark appearance in the secondary document", () => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const matchMedia = window.matchMedia;

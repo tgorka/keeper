@@ -454,7 +454,7 @@ describe("which viewer (E02-REQ-33)", () => {
       view?.dispatch({ changes: { from: 0, insert: "# unsaved\n" } });
     });
     await waitFor(() => expect(journeyHoldClose).toHaveBeenCalledTimes(1));
-    // it is handed over when keeper ends (`last-words.ts`).
+    // keeper hears of the text (`kept-texts.ts`): it keeps it when the system ends it.
     const [kept] = leafDraftsStore.getState().listDrafts();
     expect(kept.draft).toBe(`# unsaved\n${kept.baseText}`);
     // The person closes the window: the page asks, and the window is still there.
