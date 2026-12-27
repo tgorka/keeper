@@ -292,25 +292,29 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     impl keeper_replica::UnitExclusionPolicy for EmbeddedConsentPolicy {
         fn generation(&self) -> u64 {
             crate::account_ipc::preview_consent_generation()
+                .wrapping_add(keeper_keyed::transition_count())
+        }
+        fn may_work_now(&self) -> bool {
+            self.platform
+                .data_dir()
+                .ok()
+                .is_some_and(|dir| crate::ipc::state::may_work_now(&dir))
         }
         fn excluded_scope_keys(&self) -> Vec<String> {
             let allowed = self.platform.data_dir().ok().is_some_and(|dir| {
                 if !crate::ipc::state::may_work_now(&dir) {
                     return false;
                 }
-                let Ok(current_subject) = crate::account_ipc::current_preview_subject_for_policy(
+                let Ok(principal) = crate::account_ipc::current_preview_principal_for_policy(
                     self.platform.as_ref(),
                     &dir,
                 ) else {
                     return false;
                 };
-                crate::account_move::preview_opt_in_decision_for_subject(
-                    &dir,
-                    current_subject.as_deref(),
-                )
-                .ok()
-                .flatten()
-                .as_deref()
+                crate::account_move::preview_opt_in_decision_for_subject(&dir, &principal)
+                    .ok()
+                    .flatten()
+                    .as_deref()
                     == Some("1")
             });
             if allowed {
@@ -813,7 +817,13 @@ pub async fn hq_server_forget(
     if in_daemon_mode() {
         // Forgetting keeps the address; keeperd's own store already holds it
         // and clears Story S2 preview state atomically under `opt_in_gate`.
-        let status = crate::relay::call("hq_server_forget", serde_json::json!({})).await?;
+        // Also serialize under `RUNTIME.gate` and bump the window's lifecycle
+        // generation so any queued `account_settings_preview_opt_in` is
+        // invalidated instead of restoring consent after forget (P0 #4).
+        let status = crate::account_ipc::with_daemon_server_forget(async move {
+            crate::relay::call("hq_server_forget", serde_json::json!({})).await
+        })
+        .await?;
         held_left().await;
         return Ok(Relayed::Pair(status));
     }

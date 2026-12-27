@@ -72,9 +72,14 @@ pub struct WindowHost {
     /// Serializes Story S2 opt-in, opt-out, and background follower binding
     /// so `set_opt_in` and `follow_opt_in` never interleave or race opt-out.
     pub(crate) opt_in_gate: Arc<tokio::sync::Mutex<()>>,
-    /// Read-only OIDC subject hash reader bound to `keeperd`'s descriptor and
-    /// secret store so subject-scoped Story S2 consent is disqualified if
-    /// another person is signed in.
+    /// Monotonic epoch bumped by `hq_server_forget` and
+    /// `account_settings_preview_forget` under `opt_in_gate` so any queued
+    /// `account_settings_preview_opt_in` that entered before or during a
+    /// server/account forget is rejected instead of restoring consent.
+    pub(crate) opt_in_epoch: std::sync::atomic::AtomicU64,
+    /// Read-only OIDC principal state reader bound to `keeperd`'s descriptor
+    /// and secret store so Story S2 consent is disqualified whenever an
+    /// account is configured without a matching signed-in principal.
     pub(crate) subject_reader: Option<crate::daemon_hq::SubjectReader>,
 }
 
@@ -221,6 +226,7 @@ impl WindowHost {
             held_moved: tokio::sync::watch::channel(0).0,
             drive_settings: tokio::sync::watch::channel(keeper_core::config::drive_layers()).0,
             opt_in_gate: Arc::new(tokio::sync::Mutex::new(())),
+            opt_in_epoch: std::sync::atomic::AtomicU64::new(0),
             subject_reader: None,
         }
     }

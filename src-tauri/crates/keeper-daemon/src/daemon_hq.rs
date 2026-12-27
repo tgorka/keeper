@@ -377,37 +377,66 @@ impl keeper_hq_client::approvals::card::DriveFiles for CardFiles {
     }
 }
 
-/// Read-only lookup of the currently signed-in OIDC principal's SHA-256
-/// subject hash (`preview_subject_hash(iss, sub)`), or `Ok(None)` when no
-/// bound session exists, or `Err(())` when the descriptor or secret store
-/// could not be read.
-pub type SubjectReader = Arc<dyn Fn() -> Result<Option<String>, ()> + Send + Sync>;
+/// Read-only view of whether an OIDC account descriptor is configured on this
+/// installation and, if so, which principal `(iss, sub)` is currently signed
+/// in. Accountless consent (`stored_subject == None`) is ONLY eligible under
+/// [`AccountPrincipalState::NoAccountConfigured`]; once an account descriptor
+/// exists, consent MUST match the exact signed-in principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountPrincipalState {
+    /// No `account.toml` descriptor exists on this device.
+    NoAccountConfigured,
+    /// An `account.toml` descriptor exists, but no bound session is signed in.
+    SignedOut,
+    /// An `account.toml` descriptor exists and this exact SHA-256 `(iss, sub)`
+    /// principal hash is currently signed in.
+    SignedIn(String),
+}
 
-/// Reads the current signed-in OIDC subject hash strictly read-only from
-/// `account_toml` and `secrets` (verifying `Binding::session` so a stale
-/// session from another descriptor is never trusted).
-pub(crate) fn read_subject_hash_readonly(
+/// Read-only lookup of this daemon's current [`AccountPrincipalState`], or
+/// `Err(())` when the descriptor or secret store could not be read.
+pub type SubjectReader = Arc<dyn Fn() -> Result<AccountPrincipalState, ()> + Send + Sync>;
+
+/// Returns `true` ONLY when `stored_subject` is eligible for `principal`:
+/// - `None` (accountless opt-in) is ONLY eligible when `NoAccountConfigured`.
+/// - `Some(expected)` is ONLY eligible when `SignedIn(cur)` with `cur == expected`.
+#[must_use]
+pub(crate) fn subject_matches_principal(
+    stored_subject: Option<&str>,
+    principal: &AccountPrincipalState,
+) -> bool {
+    match (stored_subject, principal) {
+        (None, AccountPrincipalState::NoAccountConfigured) => true,
+        (Some(expected), AccountPrincipalState::SignedIn(cur)) => cur == expected,
+        _ => false,
+    }
+}
+
+/// Reads the current [`AccountPrincipalState`] strictly read-only from
+/// `account_toml` (bounded, symlink-refusing via `load_readonly_nofollow`) and
+/// `secrets` (verifying `Binding::session` so a stale session from another
+/// descriptor is never trusted).
+pub(crate) fn read_principal_state_readonly(
     account_toml: &Path,
     secrets: &dyn Secrets,
-) -> Result<Option<String>, ()> {
-    let d = match descriptor::load(account_toml) {
+) -> Result<AccountPrincipalState, ()> {
+    let d = match descriptor::load_readonly_nofollow(account_toml) {
         Ok(Some(d)) => d,
-        Ok(None) => return Ok(None),
+        Ok(None) => return Ok(AccountPrincipalState::NoAccountConfigured),
         Err(_) => return Err(()),
     };
     let key = keeper_core::org_account::session::session_key(&d.id);
     let Some(raw) = secrets.get(&key).map_err(|_| ())? else {
-        return Ok(None);
+        return Ok(AccountPrincipalState::SignedOut);
     };
     let session: keeper_core::org_account::session::StoredSession =
         serde_json::from_str(&raw).map_err(|_| ())?;
     if !session.matches_binding(&keeper_core::org_account::session::Binding::session(&d)) {
-        return Ok(None);
+        return Ok(AccountPrincipalState::SignedOut);
     }
-    Ok(Some(crate::state::preview_subject_hash(
-        &session.iss,
-        &session.sub,
-    )))
+    Ok(AccountPrincipalState::SignedIn(
+        crate::state::preview_subject_hash(&session.iss, &session.sub),
+    ))
 }
 
 /// `keeperd`'s `Hq`, and whether its start has ended (opened, failed, or
@@ -454,7 +483,7 @@ impl DaemonHq {
         let opt_in_account_toml = account_toml.clone();
         let opt_in_secrets = Arc::clone(&secrets);
         let subject_reader: SubjectReader = Arc::new(move || {
-            read_subject_hash_readonly(&opt_in_account_toml, opt_in_secrets.as_ref())
+            read_principal_state_readonly(&opt_in_account_toml, opt_in_secrets.as_ref())
         });
         let descriptor = Descriptor::new(account_toml);
         let http = std::sync::OnceLock::new();
@@ -481,6 +510,10 @@ impl DaemonHq {
         impl keeper_replica::UnitExclusionPolicy for DaemonConsentPolicy {
             fn generation(&self) -> u64 {
                 crate::state::preview_consent_generation()
+                    .wrapping_add(keeper_keyed::transition_count())
+            }
+            fn may_work_now(&self) -> bool {
+                crate::state::may_work_now(&self.data_dir)
             }
             fn excluded_scope_keys(&self) -> Vec<String> {
                 let allowed = (|| -> bool {
@@ -504,10 +537,11 @@ impl DaemonHq {
                         Ok(opt) => opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()),
                         Err(_) => return false,
                     };
-                    if let Some(expected) = stored_subject {
-                        matches!((self.subject_reader)(), Ok(Some(cur)) if cur == expected)
-                    } else {
-                        true
+                    match (self.subject_reader)() {
+                        Ok(principal) => {
+                            subject_matches_principal(stored_subject.as_deref(), &principal)
+                        }
+                        Err(()) => false,
                     }
                 })();
                 if allowed {
@@ -543,7 +577,7 @@ impl DaemonHq {
             hq,
             data_dir,
             Arc::new(NoSecrets),
-            Arc::new(|| Ok(None)),
+            Arc::new(|| Ok(AccountPrincipalState::NoAccountConfigured)),
             true,
         )
     }

@@ -178,6 +178,14 @@ pub fn is_dir_shut(dir: &Path) -> bool {
     }
 }
 
+/// Monotonic count of protected-store state transitions (`lock`, `unlock`,
+/// initial standing) in this process. Checked by transport admission guards so
+/// an in-flight sync round detects locking even if unlocked again before the
+/// round finishes.
+pub fn transition_count() -> u64 {
+    HELD.read().unwrap_or_else(PoisonError::into_inner).told
+}
+
 /// Whether the core databases have to be there already.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Core {

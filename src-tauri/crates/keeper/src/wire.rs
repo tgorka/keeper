@@ -310,20 +310,32 @@ pub(crate) async fn open_state(lock: Arc<DataLock>) {
             ) {
                 match raw.trim() {
                     "1" => {
-                        let machine =
-                            keeper_core::org_account::settings_sync::read_setting_readonly(
-                                lock.data_dir(),
-                                keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_MACHINE,
-                            )
-                            .ok()
-                            .flatten();
-                        let subject =
-                            keeper_core::org_account::settings_sync::read_setting_readonly(
-                                lock.data_dir(),
-                                keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
-                            )
-                            .ok()
-                            .flatten();
+                        let machine = match keeper_core::org_account::settings_sync::read_setting_readonly(
+                            lock.data_dir(),
+                            keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+                        ) {
+                            Ok(val) => val,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "settings preview: skipping startup migration because machine fingerprint could not be read"
+                                );
+                                return Ok::<_, keeper_daemon::state::StateError>(store);
+                            }
+                        };
+                        let subject = match keeper_core::org_account::settings_sync::read_setting_readonly(
+                            lock.data_dir(),
+                            keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
+                        ) {
+                            Ok(val) => val,
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "settings preview: skipping startup migration because consenting subject could not be read"
+                                );
+                                return Ok::<_, keeper_daemon::state::StateError>(store);
+                            }
+                        };
                         let _ = store.seed_account_settings_preview_opt_in_if_absent_with_subject(
                             true,
                             machine.as_deref(),

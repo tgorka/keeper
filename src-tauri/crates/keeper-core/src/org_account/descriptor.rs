@@ -1293,6 +1293,42 @@ pub fn load(path: &Path) -> Result<Option<AccountDescriptor>, LayerFault> {
         .map_err(|error| fault(LayerFaultKind::Malformed, error.message, error.line))
 }
 
+/// Read `account.toml` strictly read-only without following symbolic links on
+/// either its parent directory or the file itself, bounded at
+/// [`MAX_DESCRIPTOR_BYTES`]. Returns `Ok(None)` only when the file (or its
+/// parent directory) does not exist; any symlink, non-regular file, oversized
+/// file, invalid UTF-8, or parse error returns `Err`.
+pub fn load_readonly_nofollow(path: &Path) -> Result<Option<AccountDescriptor>, LayerFault> {
+    let fault = |kind, message: String, line| LayerFault {
+        tier: Some(LayerTier::AccountDescriptor),
+        line,
+        ..LayerFault::late(kind, path, message)
+    };
+    let Some(bytes) =
+        keeper_paths::identity::read_regular_file_nofollow(path, MAX_DESCRIPTOR_BYTES).map_err(
+            |error| {
+                fault(
+                    LayerFaultKind::Unreadable,
+                    format!("could not read {FILE_NAME}: {error}"),
+                    None,
+                )
+            },
+        )?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(bytes).map_err(|error| {
+        fault(
+            LayerFaultKind::Unreadable,
+            format!("could not decode {FILE_NAME}: {error}"),
+            None,
+        )
+    })?;
+    parse_toml(&text)
+        .map(Some)
+        .map_err(|error| fault(LayerFaultKind::Malformed, error.message, error.line))
+}
+
 /// Write `account.toml` atomically: a reader sees the old file or the new
 /// one, never half of either.
 pub fn store(path: &Path, d: &AccountDescriptor) -> Result<(), CoreError> {
@@ -2107,5 +2143,49 @@ mod tests {
             fetch(&reqwest::Client::new(), &url).await,
             Err(AccountError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn load_readonly_nofollow_refuses_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join(".keeper").join(FILE_NAME);
+        assert_eq!(load_readonly_nofollow(&missing).expect("missing"), None);
+
+        let valid_dir = dir.path().join("valid");
+        std::fs::create_dir_all(&valid_dir).expect("mkdir");
+        let valid_path = valid_dir.join(FILE_NAME);
+        let parsed = parse_json(MINIMAL).expect("parse minimal");
+        store(&valid_path, &parsed).expect("store");
+        let loaded = load_readonly_nofollow(&valid_path)
+            .expect("load valid")
+            .expect("descriptor");
+        assert_eq!(loaded.id, parsed.id);
+
+        // Oversized (> 64 KiB) descriptor refused.
+        let big_path = valid_dir.join("big-account.toml");
+        let mut big = to_toml(&parsed);
+        big.push('\n');
+        big.push_str(&"#".repeat(MAX_DESCRIPTOR_BYTES + 16));
+        std::fs::write(&big_path, big).expect("write oversized");
+        let big_err = load_readonly_nofollow(&big_path).expect_err("oversized must fail");
+        assert_eq!(big_err.kind, LayerFaultKind::Unreadable);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // Symlinked file refused.
+            let linked_file = valid_dir.join("linked-account.toml");
+            symlink(&valid_path, &linked_file).expect("symlink file");
+            let err = load_readonly_nofollow(&linked_file).expect_err("symlinked file refused");
+            assert_eq!(err.kind, LayerFaultKind::Unreadable);
+
+            // Symlinked parent directory refused.
+            let linked_dir = dir.path().join("linked-parent");
+            symlink(&valid_dir, &linked_dir).expect("symlink parent");
+            let err = load_readonly_nofollow(&linked_dir.join(FILE_NAME))
+                .expect_err("symlinked parent refused");
+            assert_eq!(err.kind, LayerFaultKind::Unreadable);
+        }
     }
 }

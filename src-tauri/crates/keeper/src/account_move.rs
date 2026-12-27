@@ -192,51 +192,68 @@ pub(crate) fn preview_subject_decision(data_dir: &Path) -> Result<Option<String>
     .map_err(|error| error.to_string())
 }
 
-/// Returns `Ok(true)` if there is no recorded consenting principal hash OR
-/// `current_subject` matches the recorded consenting principal hash.
-pub(crate) fn preview_subject_matches(
-    data_dir: &Path,
-    current_subject: Option<&str>,
-) -> Result<bool, String> {
-    match preview_subject_decision(data_dir)? {
-        None => Ok(true),
-        Some(expected) => Ok(current_subject == Some(expected.as_str())),
-    }
+/// Read-only view of whether an OIDC account descriptor is configured on this
+/// installation and, if so, which principal `(iss, sub)` is currently signed
+/// in. Accountless consent (`stored_subject == None`) is ONLY eligible under
+/// [`PreviewPrincipal::NoAccountConfigured`]; once an account descriptor
+/// exists, consent MUST match the exact signed-in principal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PreviewPrincipal {
+    NoAccountConfigured,
+    SignedOut,
+    SignedIn(String),
 }
 
-/// Subject-verified Story S2 preview opt-in lookup: if `opt_in` is `"1"` but a
-/// stored consenting principal hash disagrees with `current_subject` (for
-/// example after a hard crash mid-account-switch), returns `Ok(None)` fail-closed.
+/// Returns `Ok(true)` ONLY when the stored consenting principal hash is
+/// eligible for `principal`:
+/// - `None` (accountless opt-in) is ONLY eligible under `NoAccountConfigured`.
+/// - `Some(expected)` is ONLY eligible under `SignedIn(cur)` with `cur == expected`.
+pub(crate) fn preview_subject_matches(
+    data_dir: &Path,
+    principal: &PreviewPrincipal,
+) -> Result<bool, String> {
+    let stored = preview_subject_decision(data_dir)?;
+    Ok(match (stored.as_deref(), principal) {
+        (None, PreviewPrincipal::NoAccountConfigured) => true,
+        (Some(expected), PreviewPrincipal::SignedIn(cur)) => cur == expected,
+        _ => false,
+    })
+}
+
+/// Principal-verified Story S2 preview opt-in lookup: if `opt_in` is `"1"`
+/// but the stored consenting principal hash is ineligible for `principal`
+/// (wrong person, signed out, or accountless opt-in after an account was
+/// configured), returns `Ok(None)` fail-closed.
 pub(crate) fn preview_opt_in_decision_for_subject(
     data_dir: &Path,
-    current_subject: Option<&str>,
+    principal: &PreviewPrincipal,
 ) -> Result<Option<String>, String> {
     let raw = preview_opt_in_decision(data_dir)?;
-    if raw.as_deref() == Some("1") && !preview_subject_matches(data_dir, current_subject)? {
+    if raw.as_deref() == Some("1") && !preview_subject_matches(data_dir, principal)? {
         return Ok(None);
     }
     Ok(raw)
 }
 
-/// Subject-verified Story S2 machine fingerprint lookup: returns `Ok(None)`
-/// whenever a stored consenting principal hash disagrees with `current_subject`.
+/// Principal-verified Story S2 machine fingerprint lookup: returns `Ok(None)`
+/// whenever the stored consenting principal hash is ineligible for `principal`.
 pub(crate) fn preview_machine_decision_for_subject(
     data_dir: &Path,
-    current_subject: Option<&str>,
+    principal: &PreviewPrincipal,
 ) -> Result<Option<String>, String> {
-    if !preview_subject_matches(data_dir, current_subject)? {
+    if !preview_subject_matches(data_dir, principal)? {
         return Ok(None);
     }
     preview_machine_decision(data_dir)
 }
 
-/// Subject-verified Story S2 bound device ID lookup: returns `Ok(None)`
-/// whenever a stored consenting principal hash disagrees with `current_subject`.
+/// Principal-verified Story S2 bound device ID lookup: returns `Ok(None)`
+/// whenever the stored consenting principal hash is ineligible for `principal`.
 pub(crate) fn preview_bound_device_decision_for_subject(
     data_dir: &Path,
-    current_subject: Option<&str>,
+    principal: &PreviewPrincipal,
 ) -> Result<Option<String>, String> {
-    if !preview_subject_matches(data_dir, current_subject)? {
+    if !preview_subject_matches(data_dir, principal)? {
         return Ok(None);
     }
     preview_bound_device_decision(data_dir)
@@ -1553,44 +1570,120 @@ mod tests {
         .expect("mirror bound id");
 
         // Person A matches -> all three read back cleanly.
+        let principal_a = PreviewPrincipal::SignedIn(subject_a);
+        let principal_b = PreviewPrincipal::SignedIn(subject_b);
         assert_eq!(
-            preview_opt_in_decision_for_subject(dir.path(), Some(&subject_a))
+            preview_opt_in_decision_for_subject(dir.path(), &principal_a)
                 .expect("Person A opt-in")
                 .as_deref(),
             Some("1")
         );
         assert_eq!(
-            preview_machine_decision_for_subject(dir.path(), Some(&subject_a))
+            preview_machine_decision_for_subject(dir.path(), &principal_a)
                 .expect("Person A machine")
                 .as_deref(),
             Some(fp_a.as_str())
         );
         assert_eq!(
-            preview_bound_device_decision_for_subject(dir.path(), Some(&subject_a))
+            preview_bound_device_decision_for_subject(dir.path(), &principal_a)
                 .expect("Person A bound")
                 .as_deref(),
             Some("01JPERSONADEV0000000000000")
         );
 
-        // Simulated hard crash: Person B is now signed in (or nobody), while
-        // Person A's rows still sit on disk. Every helper MUST fail closed!
+        // Simulated hard crash: Person B is now signed in (or signed out /
+        // account removed), while Person A's rows still sit on disk. Every
+        // helper MUST fail closed!
+        for other in [
+            &principal_b,
+            &PreviewPrincipal::SignedOut,
+            &PreviewPrincipal::NoAccountConfigured,
+        ] {
+            assert_eq!(
+                preview_opt_in_decision_for_subject(dir.path(), other)
+                    .expect("disqualified opt-in"),
+                None
+            );
+            assert_eq!(
+                preview_machine_decision_for_subject(dir.path(), other)
+                    .expect("disqualified machine"),
+                None
+            );
+            assert_eq!(
+                preview_bound_device_decision_for_subject(dir.path(), other)
+                    .expect("disqualified bound"),
+                None
+            );
+        }
+
+        // Round 7 (P0 #2): an accountless opt-in (`subject == None`) is ONLY
+        // eligible under `NoAccountConfigured`, and immediately becomes
+        // ineligible once an account is configured (`SignedOut` or `SignedIn`).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::account_ipc::persist_embedded_preview_opt_in_for_test(dir.path(), true, None, None)
+            .expect("accountless opt-in");
         assert_eq!(
-            preview_opt_in_decision_for_subject(dir.path(), Some(&subject_b))
-                .expect("Person B opt-in"),
+            preview_opt_in_decision_for_subject(dir.path(), &PreviewPrincipal::NoAccountConfigured)
+                .expect("accountless under no account")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            preview_opt_in_decision_for_subject(dir.path(), &PreviewPrincipal::SignedOut)
+                .expect("accountless under signed out"),
             None
         );
         assert_eq!(
-            preview_machine_decision_for_subject(dir.path(), Some(&subject_b))
-                .expect("Person B machine"),
+            preview_opt_in_decision_for_subject(dir.path(), &principal_b)
+                .expect("accountless under signed in"),
             None
         );
-        assert_eq!(
-            preview_bound_device_decision_for_subject(dir.path(), Some(&subject_b))
-                .expect("Person B bound"),
-            None
+
+        // Round 7 (P0 #4): a queued embedded opt-in waiting behind
+        // `with_embedded_server_forget` MUST be rejected once server forget
+        // completes, persisting ZERO consent.
+        let dir_forget = tempfile::tempdir().expect("tempdir forget");
+        let dir_forget_path = dir_forget.path().to_path_buf();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let forget_dir = dir_forget_path.clone();
+        let forget_task = tokio::spawn(async move {
+            crate::account_ipc::with_embedded_server_forget(&forget_dir, async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                Ok::<(), keeper_core::vm::IpcError>(())
+            })
+            .await
+        });
+        entered_rx.await.expect("forget entered RUNTIME.gate");
+        let (gen_before_forget, id_before_forget) =
+            crate::account_ipc::capture_account_opt_in_epoch();
+        let opt_dir = dir_forget_path.clone();
+        let queued_opt_in = tokio::spawn(async move {
+            crate::account_ipc::run_embedded_preview_opt_in_checked(
+                opt_dir,
+                true,
+                gen_before_forget,
+                id_before_forget,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert!(
+            !queued_opt_in.is_finished(),
+            "queued opt-in must wait for with_embedded_server_forget"
         );
+        let _ = release_tx.send(());
+        forget_task
+            .await
+            .expect("join forget")
+            .expect("server forget succeeds");
+        queued_opt_in
+            .await
+            .expect("join queued opt-in")
+            .expect_err("queued opt-in must be rejected after server forget");
         assert_eq!(
-            preview_opt_in_decision_for_subject(dir.path(), None).expect("signed-out opt-in"),
+            preview_opt_in_decision(&dir_forget_path).expect("still cleared after server forget"),
             None
         );
 

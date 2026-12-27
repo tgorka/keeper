@@ -1634,18 +1634,24 @@ async fn s2_forget_preview_state_clears_authoritative_opt_in_binding_and_fingerp
     hq.shutdown().await;
 }
 
-/// Round 6 (P1 #4): consenting principal hash (`ACCOUNT_SETTINGS_PREVIEW_SUBJECT`)
-/// durably binds Story S2 consent to the signed-in person. Even if a hard crash
-/// leaves Person A's `opt_in = "1"`, `bound_device_id`, and `machine` in
-/// `wire/state.db` while Person B's session is now in the secret store,
-/// `keeperd`'s `try_opt_in_bind`, `bound_device_id`, `preview_live`, and
-/// `set_opt_in` ALL fail closed and refuse to subscribe, bind, or leak Person
-/// A's state under Person B.
+/// Round 6 & Round 7 (P0 #1, #2, #4): consenting principal hash durably binds
+/// Story S2 consent to the signed-in person. Even if a hard crash leaves
+/// Person A's `opt_in = "1"`, `bound_device_id`, `machine`, AND a live granted
+/// `settings_owner` replica with Person A's `settings_values` rows on disk:
+/// - Under Person B: `try_opt_in_bind` returns `NotOptedIn`, `bound_device_id`
+///   returns `None`, `preview_live` returns a strictly local-only report
+///   (`UnknownNotSynced`, zero remote records, no `Bound` status, and never
+///   Person A's bound device ID).
+/// - Accountless consent (`subject = None`) becomes ineligible once an account
+///   is configured (`SignedOut` or `SignedIn(_)`), and `set_opt_in` refuses
+///   `subject: None` whenever an account is configured.
 #[tokio::test]
 async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon() {
+    use crate::daemon_hq::AccountPrincipalState;
+
     let hub = Hub::new();
     let dir = private_dir();
-    let (opener, opened) = FaithfulHubOpener::new(hub, "dev1");
+    let (opener, opened) = FaithfulHubOpener::new(hub.clone(), "dev1");
     let hq = holding_opened(
         (TEST_SERVER, "keeper-test"),
         dir.path(),
@@ -1669,7 +1675,9 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
 
     let subject_a = crate::state::preview_subject_hash("https://id.example", "alice");
     let subject_b = crate::state::preview_subject_hash("https://id.example", "bob");
-    let current = Arc::new(std::sync::Mutex::new(Some(subject_a.clone())));
+    let current = Arc::new(std::sync::Mutex::new(AccountPrincipalState::SignedIn(
+        subject_a.clone(),
+    )));
     let reader: crate::daemon_hq::SubjectReader = {
         let current = Arc::clone(&current);
         Arc::new(move || {
@@ -1680,7 +1688,8 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         })
     };
 
-    // Person A opts in and binds cleanly.
+    // Person A opts in and binds cleanly, and has a synced remote setting row
+    // in the granted personal domain replica.
     crate::window::settings_preview::set_opt_in(
         &hq,
         &store,
@@ -1710,27 +1719,65 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         Some(&reader),
     )
     .expect("Person A bind");
+    let person_a_device_id = match bound {
+        keeper_settings::live_preview::OptInBindStatus::Bound { device_id, .. } => device_id,
+        other => panic!("expected Person A Bound, got {other:?}"),
+    };
+    {
+        let mut row = serde_json::Map::new();
+        row.insert("id".into(), Value::String("*/ui.start_view".into()));
+        row.insert("owner_actor".into(), Value::String(ACTOR.into()));
+        row.insert("device".into(), Value::String("*".into()));
+        row.insert("key".into(), Value::String("ui.start_view".into()));
+        row.insert("value".into(), Value::String("chat".into()));
+        row.insert("value_blob".into(), Value::Null);
+        row.insert("revision".into(), json!(1));
+        row.insert("updated_by_client".into(), Value::String("dev1".into()));
+        row.insert("updated_at_ms".into(), json!(102));
+        hub.put(VALUES, row);
+    }
+    for rep in opened
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        rep.sync_now();
+    }
+    let preview_a = crate::window::settings_preview::preview_live(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        Some(&reader),
+    )
+    .expect("preview_live under Person A");
+    assert!(preview_a.opted_in);
     assert!(matches!(
-        bound,
-        keeper_settings::live_preview::OptInBindStatus::Bound { .. }
+        preview_a.report.account_state,
+        keeper_settings::policy::AccountState::Synced
     ));
-    assert_eq!(
-        store
-            .try_account_settings_preview_subject()
-            .expect("read subject"),
-        Some(subject_a.clone())
+    assert!(
+        preview_a
+            .report
+            .entries
+            .iter()
+            .any(|e| e.key == "ui.start_view" && e.value_on_account == "chat"),
+        "Person A preview should include Person A's synced remote row, got {:?}",
+        preview_a.report.entries
     );
 
     // Simulate a hard crash after Person B's session replaced Person A's in
-    // the keychain while `wire/state.db` still holds Person A's opt-in + bind.
-    *current.lock().unwrap_or_else(PoisonError::into_inner) = Some(subject_b);
+    // the keychain while `wire/state.db` and the granted replica still hold
+    // Person A's opt-in, binding, and remote settings_values rows.
+    *current.lock().unwrap_or_else(PoisonError::into_inner) =
+        AccountPrincipalState::SignedIn(subject_b.clone());
 
     assert_eq!(
         crate::window::settings_preview::try_opt_in_bind(
             &hq,
             &store,
             dir.path(),
-            102,
+            103,
             true,
             Some(&reader),
         )
@@ -1739,16 +1786,18 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         "mismatched subject must disqualify consent in try_opt_in_bind"
     );
     assert_eq!(
-        crate::window::settings_preview::bound_device_id(&hq, &store, dir.path(), Some(&reader),)
+        crate::window::settings_preview::bound_device_id(&hq, &store, dir.path(), Some(&reader))
             .expect("bound_device_id under Person B"),
         None,
         "mismatched subject must never return Person A's bound device ID"
     );
+    let mut ask_b = crate::window::settings_preview::AccountSettingsPreviewAsk::default();
+    ask_b.local.device_id = Some("01JSTALEWINDOWID0000000000".to_owned());
     let preview = crate::window::settings_preview::preview_live(
         &hq,
         &store,
         dir.path(),
-        crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        ask_b,
         Some(&reader),
     )
     .expect("preview_live under Person B");
@@ -1760,9 +1809,45 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         preview.bound_device_id, None,
         "mismatched subject must report bound_device_id = None in preview_live"
     );
+    assert!(
+        matches!(
+            preview.report.account_state,
+            keeper_settings::policy::AccountState::UnknownNotSynced(_)
+        ),
+        "disqualified preview must be local-only UnknownNotSynced, got {:?}",
+        preview.report.account_state
+    );
+    assert_eq!(
+        preview.report.device_binding,
+        keeper_settings::policy::DeviceBindingStatus::Unknown,
+        "disqualified preview must report Unknown device binding, never Person A's Bound status"
+    );
+    assert!(
+        preview
+            .report
+            .entries
+            .iter()
+            .all(|e| e.key != "ui.start_view" && e.value_on_account == "absent"),
+        "disqualified preview must expose ZERO remote account records: {:?}",
+        preview.report.entries
+    );
+    assert!(
+        !preview.table.contains("ui.start_view") && !preview.table.contains("chat"),
+        "disqualified preview table must not mention Person A's synced records"
+    );
+    assert!(
+        preview.report.other_device_records_skipped.is_empty(),
+        "disqualified preview must not leak other-device record counts"
+    );
+    assert_ne!(
+        preview.report.device_id.as_deref(),
+        Some("01JSTALEWINDOWID0000000000"),
+        "disqualified preview must not echo a stale cached window device ID"
+    );
+    let _ = person_a_device_id;
 
-    // Defense in depth: a stale opt-in RPC carrying Person A's subject is
-    // rejected when the active keychain session belongs to Person B.
+    // Defense in depth: stale opt-in RPC carrying Person A's subject OR
+    // omitting subject while an account is configured MUST be rejected.
     let err = crate::window::settings_preview::set_opt_in(
         &hq,
         &store,
@@ -1772,7 +1857,7 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
             machine: Some("a".repeat(64)),
             subject: Some(subject_a),
         },
-        103,
+        104,
         Some(&reader),
     )
     .expect_err("stale opt-in RPC for Person A must be rejected under Person B");
@@ -1780,6 +1865,159 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         err.contains("signed-in account changed"),
         "expected account-changed rejection, got: {err}"
     );
+    crate::window::settings_preview::set_opt_in(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: None,
+            subject: None,
+        },
+        105,
+        Some(&reader),
+    )
+    .expect_err("subject-less opt-in RPC must be rejected when an account is signed in");
 
+    // Accountless opt-in persisted while NoAccountConfigured MUST become
+    // ineligible the moment an account is configured (SignedOut or SignedIn).
+    *current.lock().unwrap_or_else(PoisonError::into_inner) =
+        AccountPrincipalState::NoAccountConfigured;
+    crate::window::settings_preview::set_opt_in(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: None,
+            subject: None,
+        },
+        106,
+        Some(&reader),
+    )
+    .expect("accountless opt-in allowed when no account configured");
+    assert!(
+        crate::window::settings_preview::preview_live(
+            &hq,
+            &store,
+            dir.path(),
+            crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+            Some(&reader),
+        )
+        .expect("preview while no account configured")
+        .opted_in
+    );
+    for configured_state in [
+        AccountPrincipalState::SignedOut,
+        AccountPrincipalState::SignedIn(subject_b),
+    ] {
+        *current.lock().unwrap_or_else(PoisonError::into_inner) = configured_state;
+        assert_eq!(
+            crate::window::settings_preview::try_opt_in_bind(
+                &hq,
+                &store,
+                dir.path(),
+                107,
+                true,
+                Some(&reader),
+            )
+            .expect("accountless opt-in under configured account"),
+            keeper_settings::live_preview::OptInBindStatus::NotOptedIn,
+            "accountless opt-in must become ineligible once an account is configured"
+        );
+        assert!(
+            !crate::window::settings_preview::preview_live(
+                &hq,
+                &store,
+                dir.path(),
+                crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+                Some(&reader),
+            )
+            .expect("preview under configured account")
+            .opted_in
+        );
+    }
+
+    // SignedOut must also reject opt-in RPCs.
+    *current.lock().unwrap_or_else(PoisonError::into_inner) = AccountPrincipalState::SignedOut;
+    crate::window::settings_preview::set_opt_in(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: None,
+            subject: None,
+        },
+        108,
+        Some(&reader),
+    )
+    .expect_err("signed-out account must reject opt-in");
+
+    hq.shutdown().await;
+}
+
+/// Round 7 (P0 #4): a queued daemon `window.call("account_settings_preview_opt_in")`
+/// that entered before or during `hq_server_forget` MUST be invalidated by
+/// `WindowHost::opt_in_epoch` and persist ZERO consent once `opt_in_gate` is
+/// released.
+#[tokio::test]
+async fn s2_daemon_queued_opt_in_is_rejected_after_server_forget() {
+    let hub = Hub::new();
+    let dir = private_dir();
+    let (headless, hq, _opened) = start_keeperd_for_alpha(dir.path(), hub, &[]).await;
+    let channel = attach(&headless, report()).await;
+    let host = Arc::clone(headless.window_host());
+
+    // Hold `opt_in_gate` as `hq_server_forget` does while a concurrent
+    // `window.call("account_settings_preview_opt_in")` arrives over the real
+    // shell channel and blocks on the gate.
+    let forget_guard = Arc::clone(&host.opt_in_gate).lock_owned().await;
+    let queued = tokio::spawn(async move {
+        call(
+            &channel,
+            "account_settings_preview_opt_in",
+            json!({ "enabled": true }),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        !queued.is_finished(),
+        "opt-in call must wait behind opt_in_gate held by server forget"
+    );
+
+    // Server forget clears state, bumps opt_in_epoch, and releases gate.
+    headless
+        .store()
+        .clear_account_settings_preview_state()
+        .expect("clear state");
+    host.opt_in_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    drop(forget_guard);
+
+    let err = queued
+        .await
+        .expect("join queued call")
+        .expect_err("queued opt-in must be refused after server forget");
+    let detail = err["detail"].as_str().unwrap_or("");
+    assert!(
+        detail.contains("server or account state changed"),
+        "unexpected refusal detail: {err}"
+    );
+    assert!(
+        !headless.store().account_settings_preview_opted_in(),
+        "rejected queued opt-in must not restore consent"
+    );
+    assert_eq!(
+        headless
+            .store()
+            .try_account_settings_preview_opt_in_raw()
+            .expect("read opt_in")
+            .as_deref(),
+        Some("unset")
+    );
+
+    drop(headless.stop().await);
     hq.shutdown().await;
 }

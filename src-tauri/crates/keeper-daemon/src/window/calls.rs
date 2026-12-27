@@ -593,14 +593,19 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
                     false,
                 )));
             }
-            match host.hq() {
+            host.opt_in_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = match host.hq() {
                 Ok(hq) => hq
                     .forget()
                     .await
                     .map_err(|error| hq_refusal(&error))
                     .and_then(output),
                 Err(error) => Err(error),
-            }
+            };
+            host.opt_in_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer
         }
         "hq_pair_start" => {
             read_args::<NoArgs>(args)?;
@@ -1334,10 +1339,18 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 .map_err(|detail| OpError::invalid_argument("machine", detail))?;
             settings_preview::validate_subject_hash(ask.subject.as_deref())
                 .map_err(|detail| OpError::invalid_argument("subject", detail))?;
+            let epoch_at_entry = host.opt_in_epoch.load(std::sync::atomic::Ordering::SeqCst);
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             let subject_reader = host.subject_reader.clone();
             let gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
+            if host.opt_in_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch_at_entry {
+                return Ok(Err(refusal(
+                    "settings_preview_opt_in",
+                    "server or account state changed while updating settings preview; try again",
+                    false,
+                )));
+            }
             blocking_with(host, move |hq| {
                 let _held = gate;
                 if !crate::state::may_work_now(&data_dir) {
@@ -1361,7 +1374,9 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             let gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
-            blocking_with(host, move |hq| {
+            host.opt_in_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let answer = blocking_with(host, move |hq| {
                 let _held = gate;
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
@@ -1369,7 +1384,10 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 settings_preview::forget_preview_state(&hq, &store, &data_dir)
                     .map_err(|detail| refusal("settings_preview_forget", detail, false))
             })
-            .await
+            .await;
+            host.opt_in_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer
         }
         "recordings_in_drives" => {
             read_args::<NoArgs>(args)?;

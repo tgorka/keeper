@@ -88,6 +88,51 @@ mod unix_io {
         Ok(())
     }
 
+    pub(super) fn read_regular_file(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        let (parent, name) = split(path)?;
+        let parent_fd = match fs::open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "refusing symbolic link or non-directory parent",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let fd = match fs::openat(&parent_fd, name, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "refusing symbolic link",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        ensure_regular(&fd)?;
+        let file = File::from(fd);
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(limit).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("file exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        Ok(Some(buf))
+    }
+
     pub(super) fn found_in(dir_fd: Option<&OwnedFd>, path: &Path) -> io::Result<Found> {
         let (parent, name) = split(path)?;
         let opened_parent;
@@ -290,6 +335,73 @@ fn found(path: &Path) -> io::Result<Found> {
 #[cfg(unix)]
 fn found(path: &Path) -> io::Result<Found> {
     unix_io::found_in(None, path)
+}
+
+/// Reads a regular file strictly read-only without following symbolic links on
+/// either the immediate parent directory or the target file, verifying via
+/// `fstat` that the opened descriptor is a regular file and capping the read
+/// at `max_bytes`.
+///
+/// Returns `Ok(None)` ONLY when the parent directory or file does not exist.
+///
+/// # Errors
+///
+/// Returns `Err` if the immediate parent directory or file is a symbolic link
+/// (live or dangling), is not a regular file, exceeds `max_bytes`, or cannot
+/// be read.
+pub fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+    #[cfg(unix)]
+    {
+        unix_io::read_regular_file(path, max_bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read as _;
+
+        if let Some(parent) = path.parent() {
+            match fs::symlink_metadata(parent) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "refusing symbolic link or non-directory parent",
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "refusing symbolic link or non-regular file",
+            ));
+        }
+        let file = fs::File::open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular file",
+            ));
+        }
+        let limit = u64::try_from(max_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let mut buf = Vec::new();
+        file.take(limit).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("file exceeds maximum size of {max_bytes} bytes"),
+            ));
+        }
+        Ok(Some(buf))
+    }
 }
 
 /// The device id `data_dir`'s identity file holds, or `None` when the file is

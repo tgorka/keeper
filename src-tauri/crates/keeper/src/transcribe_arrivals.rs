@@ -162,20 +162,22 @@ fn content_id(bytes: &[u8]) -> String {
 /// row in `keeper.db`) and adopted bindings work immediately. In embedded mode,
 /// prefers the live `settings_devices` binding on the open personal domain
 /// replica before falling back to `keeper.db`'s cached binding.
-fn this_device(dir: &Path) -> Option<String> {
-    if !crate::ipc::state::may_work_now(dir) {
+fn resolve_embedded_device_for_principal(
+    dir: &Path,
+    account: &str,
+    principal: &crate::account_move::PreviewPrincipal,
+) -> Option<String> {
+    // Validate principal-scoped consent FIRST before inspecting either a live
+    // `settings_owner` replica grant or any legacy cached `account.<id>.device_id`
+    // row, so a surviving grant or cached ID after an account switch/crash can
+    // never leak the previous person's device binding (P1 #6).
+    let opted_in = crate::account_move::preview_opt_in_decision_for_subject(dir, principal)
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1");
+    if !opted_in {
         return None;
-    }
-    let account = crate::account_ipc::descriptor()?.id;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if crate::hq_ipc::in_daemon_mode() {
-        return match crate::relay::call_blocking_as::<Option<String>>(
-            "account_settings_bound_device",
-            serde_json::json!({}),
-        ) {
-            Ok(Some(id)) if !id.trim().is_empty() => Some(id),
-            _ => None,
-        };
     }
     if let Some(hq) = crate::hq_ipc::service() {
         let personal = hq
@@ -206,26 +208,31 @@ fn this_device(dir: &Path) -> Option<String> {
             }
         }
     }
-    if let Some(id) = crate::account_move::bound_id(dir, &account) {
+    if let Some(id) = crate::account_move::bound_id(dir, account) {
         return Some(id);
     }
-    let current_subject = crate::account_ipc::current_preview_subject();
-    let opted_in =
-        crate::account_move::preview_opt_in_decision_for_subject(dir, current_subject.as_deref())
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some("1");
-    if opted_in {
-        crate::account_move::preview_bound_device_decision_for_subject(
-            dir,
-            current_subject.as_deref(),
-        )
+    crate::account_move::preview_bound_device_decision_for_subject(dir, principal)
         .ok()
         .flatten()
-    } else {
-        None
+}
+
+fn this_device(dir: &Path) -> Option<String> {
+    if !crate::ipc::state::may_work_now(dir) {
+        return None;
     }
+    let account = crate::account_ipc::descriptor()?.id;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return match crate::relay::call_blocking_as::<Option<String>>(
+            "account_settings_bound_device",
+            serde_json::json!({}),
+        ) {
+            Ok(Some(id)) if !id.trim().is_empty() => Some(id),
+            _ => None,
+        };
+    }
+    let principal = crate::account_ipc::current_preview_principal();
+    resolve_embedded_device_for_principal(dir, &account, &principal)
 }
 
 /// One drive as it was read: [`keeper_daemon::window::arrivals::ArrivalsDrive`], which
@@ -930,6 +937,59 @@ mod tests {
         assert_eq!(
             said,
             [Some("It could not be read."), None, None, None, None]
+        );
+    }
+
+    /// Round 7 (P1 #6): embedded `transcribe_arrivals` MUST validate
+    /// principal-scoped consent BEFORE consulting legacy `account.<id>.device_id`
+    /// or cached preview device bindings, so a mismatched principal or signed-out
+    /// state never receives the previous person's device ID.
+    #[test]
+    fn embedded_arrivals_device_resolution_blocks_mismatched_and_signed_out_principals() {
+        use crate::account_move::PreviewPrincipal;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let subject_a = crate::account_ipc::preview_subject_hash("https://id.example", "alice");
+        let subject_b = crate::account_ipc::preview_subject_hash("https://id.example", "bob");
+        keeper_core::registry::set_setting(
+            dir.path(),
+            "account.acme.device_id",
+            "01JLEGACYALICEDEV000000000",
+        )
+        .expect("seed legacy device id");
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        crate::account_ipc::persist_embedded_preview_opt_in_for_test(
+            dir.path(),
+            true,
+            None,
+            Some(&subject_a),
+        )
+        .expect("opt in Alice");
+
+        // Matching principal (Alice) resolves her bound device ID.
+        assert_eq!(
+            resolve_embedded_device_for_principal(
+                dir.path(),
+                "acme",
+                &PreviewPrincipal::SignedIn(subject_a),
+            )
+            .as_deref(),
+            Some("01JLEGACYALICEDEV000000000")
+        );
+
+        // Mismatched principal (Bob) or signed-out state MUST return None
+        // even though `account.acme.device_id` is still on disk.
+        assert_eq!(
+            resolve_embedded_device_for_principal(
+                dir.path(),
+                "acme",
+                &PreviewPrincipal::SignedIn(subject_b),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_embedded_device_for_principal(dir.path(), "acme", &PreviewPrincipal::SignedOut),
+            None
         );
     }
 }

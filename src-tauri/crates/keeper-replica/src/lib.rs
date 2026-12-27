@@ -102,14 +102,22 @@ const CLOSED: &str = "transport.closed";
 const CONSENT_CHANGED: &str = "transport.consent_changed";
 
 /// Live, generation-checked policy controlling which unit scope keys a replica
-/// must exclude before admitting or sending any pull round.
+/// must exclude before admitting or sending any pull round, and whether this
+/// device's protected store is currently admitted to sync.
 pub trait UnitExclusionPolicy: Send + Sync {
-    /// Monotonic generation bumped whenever consent/exclusion policy changes
-    /// (opt-out, forget, lock).
+    /// Monotonic generation bumped whenever consent/exclusion policy or
+    /// protected-store lock state changes (opt-out, forget, lock, unlock).
     fn generation(&self) -> u64;
     /// Scope keys that must not be registered or pulled under the current
     /// decision (e.g. `["settings_owner"]` when unopted/opted-out/locked).
     fn excluded_scope_keys(&self) -> Vec<String>;
+    /// Whether this device's protected store is currently admitted to sync
+    /// (`false` when locked/shut). Re-evaluated at the transport boundary
+    /// before sending any network request AND before returning any response
+    /// payload to `SyncClient`.
+    fn may_work_now(&self) -> bool {
+        true
+    }
 }
 
 /// The client's transport behind a gate and an origin check.
@@ -148,6 +156,12 @@ impl GatedTransport {
             ));
         }
         if let Some((policy, expected_gen)) = &self.consent_guard {
+            if !policy.may_work_now() {
+                return Err(TransportError::new(
+                    CLOSED,
+                    "this device's protected store is locked",
+                ));
+            }
             if policy.generation() != *expected_gen {
                 return Err(TransportError::new(
                     CONSENT_CHANGED,
@@ -339,7 +353,9 @@ impl Transport for GatedTransport {
         byte_length: Option<u64>,
     ) -> Result<BlobDownload, TransportError> {
         self.check()?;
-        self.inner.blob_download(blob_id, byte_length)
+        let downloaded = self.inner.blob_download(blob_id, byte_length)?;
+        self.check()?;
+        Ok(downloaded)
     }
     fn fetch_blob_url(
         &mut self,
@@ -347,7 +363,9 @@ impl Transport for GatedTransport {
         byte_length: Option<u64>,
     ) -> Result<Vec<u8>, TransportError> {
         self.check_blob_url(url)?;
-        self.inner.fetch_blob_url(url, byte_length)
+        let bytes = self.inner.fetch_blob_url(url, byte_length)?;
+        self.check()?;
+        Ok(bytes)
     }
     fn blob_upload_grant(
         &mut self,
@@ -377,7 +395,12 @@ impl Transport for GatedTransport {
     }
     fn realtime_connect(&mut self, client_id: &str) -> Result<(), TransportError> {
         self.check()?;
-        self.inner.realtime_connect(client_id)
+        self.inner.realtime_connect(client_id)?;
+        if let Err(err) = self.check() {
+            let _ = self.inner.realtime_close();
+            return Err(err);
+        }
+        Ok(())
     }
     fn round_deadline(&self) -> Option<Duration> {
         self.inner.round_deadline()
@@ -1390,6 +1413,11 @@ impl Owner {
         let Some(policy) = self.exclusion_policy.as_ref().map(Arc::clone) else {
             return Ok(());
         };
+        if !policy.may_work_now() {
+            return Err(ReplicaError::Client(
+                "this device's protected store is locked".to_owned(),
+            ));
+        }
         for _ in 0..4 {
             let gen_before = policy.generation();
             let excluded = policy.excluded_scope_keys();
@@ -1397,6 +1425,11 @@ impl Owner {
                 .client
                 .release_units_matching_scope_keys(&excluded)
                 .map_err(ReplicaError::Client)?;
+            if !policy.may_work_now() {
+                return Err(ReplicaError::Client(
+                    "this device's protected store is locked".to_owned(),
+                ));
+            }
             if policy.generation() == gen_before {
                 self.transport.consent_guard = Some((policy, gen_before));
                 return Ok(());
@@ -5651,6 +5684,96 @@ pub(crate) mod tests {
                 .iter()
                 .all(|(_, _, _, body)| !body.contains("settings_owner")),
             "server must NEVER receive a pull request containing settings_owner after opt-out: {requests:?}"
+        );
+        owner.stop();
+    }
+
+    /// Round 7 (P1 #7): locking the protected store mid-round MUST invalidate
+    /// transport admission immediately (both before sending and before
+    /// returning an in-flight response to `SyncClient`), even when the consent
+    /// generation itself has not changed; and `Owner::round()` MUST skip
+    /// network sync completely while locked.
+    #[test]
+    fn in_flight_protected_store_lock_rejects_transport_response_and_blocks_round() {
+        struct LockablePolicy {
+            unlocked: Arc<AtomicBool>,
+        }
+        impl UnitExclusionPolicy for LockablePolicy {
+            fn generation(&self) -> u64 {
+                1
+            }
+            fn excluded_scope_keys(&self) -> Vec<String> {
+                if self.unlocked.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    vec!["settings_owner".to_owned()]
+                }
+            }
+            fn may_work_now(&self) -> bool {
+                self.unlocked.load(Ordering::SeqCst)
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unlocked = Arc::new(AtomicBool::new(true));
+        let policy: Arc<dyn UnitExclusionPolicy> = Arc::new(LockablePolicy {
+            unlocked: Arc::clone(&unlocked),
+        });
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let seen = Arc::new(Mutex::new(0usize));
+        let seen_srv = Arc::clone(&seen);
+        let unlocked_srv = Arc::clone(&unlocked);
+        std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                *seen_srv.lock().expect("seen") += 1;
+                // Simulate the protected store locking WHILE the HTTP request
+                // is in flight on the server, before the response arrives back
+                // at `GatedTransport`!
+                unlocked_srv.store(false, Ordering::SeqCst);
+                let body = br#"{"ok":true,"results":[]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let spec = linked(dir.path(), port);
+        let base = format!("http://127.0.0.1:{port}");
+        let (wake, _woken) = mpsc::channel();
+        let mut owner = Owner::open_with_policy(
+            &spec,
+            Arc::new(AtomicBool::new(true)),
+            wake,
+            Some(Arc::clone(&policy)),
+        )
+        .expect("open");
+
+        // Direct transport test: request goes out while unlocked, store locks
+        // before response returns -> GatedTransport MUST discard the payload
+        // with CLOSED instead of handing it back to SyncClient.
+        let err = owner
+            .transport
+            .fetch_url(&format!("{base}/sync"), 0, &mut |_| ())
+            .expect_err("mid-flight protected-store lock must discard response");
+        assert_eq!(err.code, CLOSED);
+        assert_eq!(*seen.lock().expect("seen count"), 1);
+
+        // Reset counter: while locked, `Owner::round()` MUST skip sending any
+        // network request completely.
+        *seen.lock().expect("clear seen") = 0;
+        owner.round();
+        assert_eq!(
+            *seen.lock().expect("seen after locked round"),
+            0,
+            "Owner::round() must send zero network requests while protected store is locked"
         );
         owner.stop();
     }

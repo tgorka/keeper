@@ -32,13 +32,16 @@ use keeper_settings::{identity, moved, Translate};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::daemon_hq::SubjectReader;
+use crate::daemon_hq::{subject_matches_principal, AccountPrincipalState, SubjectReader};
 use crate::state::{locked_sentence, may_work_now, StateStore};
 
 /// Returns `Ok(true)` ONLY when `wire/state.db` explicitly records opt-in
-/// (`"1"`) AND any stored consenting subject hash matches the currently
-/// signed-in OIDC principal read via `subject_reader` (fail-closed on mismatch
-/// or read error).
+/// (`"1"`) AND the stored consenting subject hash is eligible for the current
+/// [`AccountPrincipalState`] read via `subject_reader`:
+/// - `stored_subject == None` is ONLY eligible under `NoAccountConfigured`.
+/// - `stored_subject == Some(expected)` is ONLY eligible under `SignedIn(cur)`
+///   with `cur == expected`.
+/// - Any read error or missing reader for a subject-scoped row fails closed.
 fn effective_opt_in(
     store: &StateStore,
     subject_reader: Option<&SubjectReader>,
@@ -54,13 +57,16 @@ fn effective_opt_in(
     let stored_subject = store
         .try_account_settings_preview_subject()
         .map_err(|error| error.to_string())?;
-    let Some(expected) = stored_subject else {
-        return Ok(true);
-    };
-    let Some(reader) = subject_reader else {
-        return Ok(false);
-    };
-    Ok(matches!(reader(), Ok(Some(cur)) if cur == expected))
+    match subject_reader {
+        Some(reader) => match reader() {
+            Ok(principal) => Ok(subject_matches_principal(
+                stored_subject.as_deref(),
+                &principal,
+            )),
+            Err(()) => Ok(false),
+        },
+        None => Ok(stored_subject.is_none()),
+    }
 }
 
 /// Arguments to `window.call("account_settings_preview_opt_in")`.
@@ -407,15 +413,49 @@ pub fn set_opt_in(
     if ask.enabled {
         // Validate identity path (no symlink) before persisting opt-in.
         let _ = read_device_id_nofollow(data_dir)?;
-        // Defense in depth: when the caller supplies a consenting OIDC subject
-        // hash and `keeperd` has a subject reader, verify the current Keychain
-        // session still belongs to that exact principal before persisting.
-        if let (Some(expected), Some(reader)) = (subject.as_deref(), subject_reader) {
-            if !matches!(reader(), Ok(Some(cur)) if cur == expected) {
-                return Err(
-                    "signed-in account changed before settings preview opt-in completed; try again"
-                        .to_owned(),
-                );
+        // Enforce strict principal binding before persisting opt-in:
+        // - If an OIDC account is configured and signed in, `subject` MUST be
+        //   present and match that exact principal.
+        // - If an OIDC account is configured and signed out, opt-in is refused.
+        // - If no account is configured, `subject` MUST be absent.
+        match subject_reader {
+            Some(reader) => match reader() {
+                Ok(AccountPrincipalState::NoAccountConfigured) => {
+                    if subject.is_some() {
+                        return Err(
+                            "signed-in account changed before settings preview opt-in completed; try again"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Ok(AccountPrincipalState::SignedOut) => {
+                    return Err(
+                        "Sign in to your account before enabling account settings preview."
+                            .to_owned(),
+                    );
+                }
+                Ok(AccountPrincipalState::SignedIn(cur)) => {
+                    if subject.as_deref() != Some(cur.as_str()) {
+                        return Err(
+                            "signed-in account changed before settings preview opt-in completed; try again"
+                                .to_owned(),
+                        );
+                    }
+                }
+                Err(()) => {
+                    return Err(
+                        "could not verify the signed-in account before enabling settings preview"
+                            .to_owned(),
+                    );
+                }
+            },
+            None => {
+                if subject.is_some() {
+                    return Err(
+                        "could not verify the signed-in account before enabling settings preview"
+                            .to_owned(),
+                    );
+                }
             }
         }
     }
@@ -517,7 +557,16 @@ pub fn preview_live(
         }
     }
 
-    let (client_id, replica_snapshot) =
+    // Always validate and read `settings-device-id` atomically without
+    // following symlinks (NEVER call `identity::device_id`, which creates
+    // `settings-device-id` on disk!).
+    let read_only_file_id = read_device_id_nofollow(data_dir)?;
+
+    // When effective consent is false (unopted, opted-out, or disqualified by
+    // a subject mismatch / configured account), produce a strictly local-only
+    // report: NEVER inspect the personal domain replica and NEVER expose a
+    // previous person's account records, client ID, or bound device ID.
+    let (client_id, replica_snapshot) = if opted_in {
         match personal_domain(hq).and_then(|d| hq.domain_link(&d).or_else(|| hq.domain_here(&d))) {
             Some(link) => {
                 let client_id = Some(link.source.client.clone());
@@ -534,22 +583,35 @@ pub fn preview_live(
                     bound_devices: BTreeMap::new(),
                 },
             ),
-        };
+        }
+    } else {
+        (
+            None,
+            ReplicaSnapshot {
+                account_state: AccountState::UnknownNotSynced(
+                    "account settings preview is not enabled for the current account on this device"
+                        .to_owned(),
+                ),
+                records: Vec::new(),
+                bound_devices: BTreeMap::new(),
+            },
+        )
+    };
 
-    // Always validate and read `settings-device-id` atomically without
-    // following symlinks (NEVER call `identity::device_id`, which creates
-    // `settings-device-id` on disk!). When `AccountState::Synced`, prefer the
-    // live replica's verified binding for this client FIRST so adopted rows
-    // never collide with a stale cached ID from `keeper.db` or `wire/state.db`.
-    let read_only_file_id = read_device_id_nofollow(data_dir)?;
     let bound_for_client = client_id.as_deref().and_then(|cid| {
         replica_snapshot
             .bound_devices
             .iter()
             .find_map(|(did, row_cid)| (row_cid == cid).then(|| did.clone()))
     });
-    let cached_window_id = ask.local.device_id.filter(|id| !id.trim().is_empty());
-    let device_id = if matches!(replica_snapshot.account_state, AccountState::Synced) {
+    let cached_window_id = if opted_in {
+        ask.local.device_id.filter(|id| !id.trim().is_empty())
+    } else {
+        None
+    };
+    let device_id = if !opted_in {
+        read_only_file_id
+    } else if matches!(replica_snapshot.account_state, AccountState::Synced) {
         bound_for_client
             .clone()
             .or(read_only_file_id)
