@@ -716,6 +716,7 @@ function DrawnStone({
           <Face
             title={title}
             links={face.links}
+            note={face.note}
             Glyph={PlaceGlyph}
             onTarget={onTarget}
             kept={kept?.at?.threadId ? kept.at : null}
@@ -1324,7 +1325,7 @@ export function PlaceBank({
             >
               <span className="sr-only">{link.verb}: </span>
               <PlaceGlyph icon={link.icon} className="journey-kind" />
-              <span className="journey-title-text" title={link.title}>
+              <span className="journey-title-text" dir="auto" title={link.title}>
                 {link.title}
               </span>
             </button>
@@ -1341,7 +1342,7 @@ export function PlaceBank({
                 </>
               )}
               {link.detail && (
-                <span className="place-link-said" title={link.detail}>
+                <span className="place-link-said" dir="auto" title={link.detail}>
                   {link.detail}
                 </span>
               )}

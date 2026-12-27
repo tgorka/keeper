@@ -29,12 +29,62 @@ pub fn app_data_dir() -> Option<PathBuf> {
 /// anything of protection stands, or where that cannot be told, the databases
 /// below are locked for it: nothing is opened, made or taken for damaged.
 ///
-/// It asks for the vault's files alone, by their names. The first bytes of a
-/// database would tell too, but keeper-cli opens nothing of the app's, not even
-/// to look: a keeper may be at work there.
+/// For the app's own data directory, it asks for the vault's files alone by
+/// name and never opens any database there (a keeper may be at work there).
+/// For an explicit `--state`/`--data-dir`/`--data` outside the app's directory,
+/// it also probes known encrypted stores so a partial restore without envelope
+/// or latch enters recovery rather than being claimed as plain (B1, INV-6).
 pub fn tell(args: &[std::ffi::OsString]) -> Result<(), keeper_keyed::Failed> {
     let untold = keeper_keyed::begin()?;
     untold.without_a_key(&places(args)).map(drop)
+}
+
+/// Whether a directory stands closed under protection (`D-118`, `E02-REQ-14`,
+/// `INV-6`), kept inside `state` so no other module of `keeper-cli` names
+/// `keeper_keyed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosedState {
+    /// Protected and locked; opening keeper unlocks this device.
+    Locked,
+    /// Protected but damaged or incomplete; recovery is needed before opening.
+    Recovery,
+}
+
+fn device_for(dir: &Path) -> keeper_keyed::Device {
+    let device = keeper_keyed::Device::new(dir, &[]);
+    // Never open any database inside the app's own data directory; for explicit
+    // standalone state dirs outside it, scan known encrypted stores (B1, INV-6).
+    let inside_app = refuse_app_dir_beside(dir, app_data_dir().as_deref()).is_err();
+    if inside_app {
+        device
+    } else {
+        device.with_store_scan()
+    }
+}
+
+/// Vault-filename-only protection check on `dir` (opens zero databases; safe
+/// before acquiring `keeper.lock` so a second process never opens a database
+/// while another process holds the lock).
+#[must_use]
+pub fn closed_vault_only(dir: &Path) -> Option<ClosedState> {
+    match keeper_keyed::inspect(&keeper_keyed::Device::new(dir, &[])) {
+        keeper_keyed::ProtectionStanding::Never => None,
+        keeper_keyed::ProtectionStanding::Locked => Some(ClosedState::Locked),
+        keeper_keyed::ProtectionStanding::Recovery => Some(ClosedState::Recovery),
+    }
+}
+
+/// How protection stands on `dir` (`D-118`, `E02-REQ-14`, `INV-6`): vault
+/// filenames only for the app's data directory; vault filenames plus known
+/// encrypted-store headers for explicit standalone state directories outside it.
+/// Returns `None` when unprotected (`INV-2`).
+#[must_use]
+pub fn closed(dir: &Path) -> Option<ClosedState> {
+    match keeper_keyed::inspect(&device_for(dir)) {
+        keeper_keyed::ProtectionStanding::Never => None,
+        keeper_keyed::ProtectionStanding::Locked => Some(ClosedState::Locked),
+        keeper_keyed::ProtectionStanding::Recovery => Some(ClosedState::Recovery),
+    }
 }
 
 /// Root-directory flags whose value must be checked even when the directory
@@ -76,6 +126,10 @@ fn places(args: &[std::ffi::OsString]) -> Vec<keeper_keyed::Device> {
             dirs.push(path);
         }
     }
+    // Startup `tell` runs before any lock is taken; keep it vault-filename-only
+    // so a second process never opens databases while another process holds
+    // `keeper.lock`. Standalone commands run `closed()` (with store scan)
+    // before claiming or opening a state.
     dirs.into_iter()
         .map(|dir| keeper_keyed::Device::new(dir, &[]))
         .collect()

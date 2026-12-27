@@ -226,39 +226,38 @@ fn nine() -> u32 {
 #[serde(deny_unknown_fields)]
 pub struct River {
     pub target: Target,
-    /// The collection to frame (a member: its collection); else the root.
+    /// Collection to frame (member: its collection); else root.
     #[serde(default)]
     pub focus: Option<String>,
-    /// The row whose incoming links are drawn.
+    /// Row whose incoming links are drawn.
     #[serde(default)]
     pub selected: Option<String>,
-    /// `journey` (one level) or `chart` (unfolded banks).
+    /// `journey` (one level) or `chart` (unfolded).
     #[serde(default)]
     pub layout: GraphRiverLayout,
-    /// The most stones: 1 to `graphRiverMaxStones`.
+    /// Max stones: 1 to `graphRiverMaxStones`.
     #[serde(default = "nine")]
     pub budget: u32,
-    /// Journey's page, from 0.
+    /// Journey page, from 0.
     #[serde(default)]
     pub page: u32,
-    /// Journey's child stones per page: 1 to 5; 4 when absent.
+    /// Child stones per page: 1 to 5 (default 4).
     #[serde(default)]
     pub page_size: Option<u32>,
-    /// Chart: collections drawn unfolded.
+    /// Chart: unfolded collections.
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "unfold"))]
     pub unfold: Vec<String>,
-    /// The lowest priority drawn.
+    /// Lowest priority drawn.
     #[serde(default)]
     pub min_priority: GraphRiverPriority,
     /// Rows per stone: 1 to `graphRiverMaxRows`.
     #[serde(default)]
     pub rows_per_stone: Option<u32>,
-    /// A sort for every stone, after priority: `title`, `order`, `date` or a
-    /// property key.
+    /// Sort after priority: `updated`, `date`, `title`, `order` or property.
     #[serde(default)]
     pub sort: Option<String>,
-    /// A display mode for every stone, over its stored view.
+    /// Display mode for every stone, over stored view.
     #[serde(default)]
     pub mode: Option<GraphStoneMode>,
 }
@@ -326,11 +325,11 @@ pub struct Find {
     #[serde(default)]
     #[schemars(extend("x-cli-flag" = "property"))]
     pub properties: Vec<String>,
-    /// `title`, `order` (the drive's own order), `date` (newest first) or a
-    /// property key (ascending), always after priority: lower first, and what
-    /// has none last. When absent, `title` in a search; a collection's own
-    /// members stand as `graph.river` lists them: by the sort saved on it,
-    /// else `title`, but `order` while none of them has a priority.
+    /// `updated` (default, D-126), `date`, `title`, `order` or a property key, after priority.
+    // `updated` (most recently updated first), `date` (newest first), `title`, `order` (the
+    // drive's own order) or a property key (ascending), always after priority: lower first, and
+    // what has none last. When absent, `updated` in a search; a collection's own members stand as
+    // `graph.river` lists them: by the sort saved on it, else `updated` (D-126).
     #[serde(default)]
     pub sort: Option<String>,
     /// 1 to `graphFindPage`.

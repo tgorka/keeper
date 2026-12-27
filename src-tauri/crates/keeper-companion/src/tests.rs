@@ -4,9 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_companion_api::{
-    CompanionReason, HistoryState, KeepInput, KeepScope, NextInput, OrganizeChange, OrganizeInput,
-    SaveInput, SendInput, Shelf, StopInput, ThreadsInput, TranscriptInput, WindowInput,
-    WindowSignInInput,
+    CompanionReason, HistoryState, KeepInput, KeepScope, NeighboursInput, NextInput,
+    OrganizeChange, OrganizeInput, SaveInput, SendInput, Shelf, StopInput, ThreadsInput,
+    TranscriptInput, WindowInput, WindowSignInInput,
 };
 use keeper_ports::companion::{
     Change, CompanionError, CompanionServer as _, Consent, ConsentScope, DriveFacts, GrantState,
@@ -21,8 +21,8 @@ use keeper_testkit::companion::{
 use crate::bench::{settle, soon, Bench, Planted};
 use crate::health::Stopped;
 use crate::{
-    connect, history, index, organize, send, settings, status, transcript, window, workflows,
-    Companion, Connection, Fault, Listing, Notice, Notices,
+    connect, history, index, neighbours, organize, send, settings, status, transcript, window,
+    workflows, Companion, Connection, Fault, Listing, Notice, Notices,
 };
 
 /// Every operation other than `status` and `settings`, each answered. A yes
@@ -75,6 +75,10 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
     };
     let place = WindowInput::default();
     let sign_in = WindowSignInInput { confirmed: true };
+    let linked = NeighboursInput {
+        environment_id: ENVIRONMENT.to_owned(),
+        thread_id: "t1".to_owned(),
+    };
     vec![
         (
             "threads",
@@ -101,6 +105,10 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
         (
             "window_sign_in",
             window::sign_in(companion, sign_in).await.map(drop),
+        ),
+        (
+            "neighbours",
+            neighbours::neighbours(companion, linked).await.map(drop),
         ),
     ]
 }

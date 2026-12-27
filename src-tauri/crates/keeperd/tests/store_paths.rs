@@ -272,6 +272,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
             "unfinished-recordings/*.lock".into()
         }
         "wire.sock" | "key.sock" => format!("wire/{name}"),
+        "folder.json" if file == "keeper-paths/src/protection.rs" => {
+            "protection/folder.json".into()
+        }
         "a2ui.db" => "a2ui/a2ui.db".into(),
         "notes.json" | "notes.part" => format!("device-source/{name}"),
         "account/*.lock" => {
@@ -449,7 +452,7 @@ fn computed(found: &mut Patterns) {
         "hq/servers/*/*/*.days/",
         "hq/servers/*/*/*.files/cache/sha256/",
         "hq/servers/*/*/*.files/cache/sha256/.evicting/.lock", "hq/servers/*/*.projection/current",
-        "hq/servers/*/*/*.projection/current",
+        "hq/servers/*/*/*.projection/current", "protection/pair.kseal",
     ] {
         found.insert(path.to_owned());
     }

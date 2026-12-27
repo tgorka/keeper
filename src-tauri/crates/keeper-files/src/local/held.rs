@@ -233,7 +233,7 @@ impl LocalStore {
     /// When this run of the system started.
     pub(crate) fn start(&self) -> Result<Start, FilesError> {
         let known: Option<String> = self
-            .conn()
+            .conn()?
             .query_row("SELECT value FROM meta WHERE key = ?1", [KNOWN], |r| {
                 r.get(0)
             })
@@ -258,30 +258,32 @@ impl LocalStore {
 
     /// Keeper ends: the disks are flushed next.
     pub(crate) fn begin_end(&self) -> Result<(), FilesError> {
-        self.conn()
-            .execute(
+        self.with_write(false, |conn| {
+            conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, '1')",
                 [ENDING],
             )
             .map(|_| ())
             .map_err(db_err)
+        })
     }
 
     /// Mark, for good, that all this store speaks of is on the disk: its files were flushed
     /// since [`Self::begin_end`], and nothing was written meanwhile.
     pub(crate) fn mark_whole(&self) -> Result<(), FilesError> {
-        self.conn()
-            .execute_batch(&format!(
+        self.with_write(false, |conn| {
+            conn.execute_batch(&format!(
                 "PRAGMA fullfsync = ON; PRAGMA synchronous = FULL; \
                  UPDATE OR REPLACE meta SET key = '{ENDED}' WHERE key = '{ENDING}'; \
                  PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF;"
             ))
             .map_err(db_err)
+        })
     }
 
     /// The rows of `drive` whose files were not looked at since the stop, as they were.
     pub(crate) fn unsure(&self, drive: &str) -> Result<Vec<Seen>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut found = conn
             .prepare_cached(
                 "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM unsure \
@@ -296,7 +298,7 @@ impl LocalStore {
 
     /// All unsure rows across every drive of this `(server, domain)`.
     pub(crate) fn unsure_all(&self) -> Result<Vec<Seen>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut found = conn
             .prepare_cached(
                 "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM unsure \
@@ -376,7 +378,7 @@ impl LocalStore {
         let upper = prefix
             .strip_suffix(':')
             .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2")
             .map_err(db_err)?;
@@ -408,58 +410,63 @@ impl LocalStore {
     /// Remove all remembered `held_id:` identities for this `(server, domain)` once every
     /// bound drive has finished its post-stop walk and no unsure or held rows remain.
     pub(crate) fn clear_remembered_holds(&self) -> Result<usize, FilesError> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        if let Some(drive) = tx
-            .query_row(
-                "SELECT u.drive FROM unwalked AS u WHERE u.server = ?1 AND u.domain = ?2 \
-                 AND EXISTS (SELECT 1 FROM drives AS d WHERE d.server = u.server \
-                  AND d.domain = u.domain AND d.drive = u.drive AND d.folder IS NOT NULL) \
-                 ORDER BY u.drive LIMIT 1",
-                params![self.server(), self.domain()],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(db_err)?
-        {
-            return Err(FilesError::Local(LocalRefusal::Looking { drive }));
-        }
-        if let Some(drive) = tx
-            .query_row(
-                "SELECT drive FROM unsure WHERE server = ?1 AND domain = ?2 \
-                 ORDER BY drive LIMIT 1",
-                params![self.server(), self.domain()],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(db_err)?
-        {
-            return Err(FilesError::Local(LocalRefusal::Looking { drive }));
-        }
-        if let Some(path) = tx
-            .query_row(
-                "SELECT path FROM held WHERE server = ?1 AND domain = ?2 \
-                 ORDER BY drive, path LIMIT 1",
-                params![self.server(), self.domain()],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(db_err)?
-        {
-            return Err(FilesError::Local(LocalRefusal::ToCheck { path }));
-        }
-        let prefix = self.held_id_prefix();
-        let upper = prefix
-            .strip_suffix(':')
-            .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
-        let removed = tx
-            .execute(
-                "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
-                params![prefix, upper],
-            )
-            .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(removed)
+        self.with_write_if(
+            false,
+            |&removed| removed > 0,
+            |conn| {
+                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                if let Some(drive) = tx
+                    .query_row(
+                        "SELECT u.drive FROM unwalked AS u WHERE u.server = ?1 AND u.domain = ?2 \
+                         AND EXISTS (SELECT 1 FROM drives AS d WHERE d.server = u.server \
+                          AND d.domain = u.domain AND d.drive = u.drive AND d.folder IS NOT NULL) \
+                         ORDER BY u.drive LIMIT 1",
+                        params![self.server(), self.domain()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                {
+                    return Err(FilesError::Local(LocalRefusal::Looking { drive }));
+                }
+                if let Some(drive) = tx
+                    .query_row(
+                        "SELECT drive FROM unsure WHERE server = ?1 AND domain = ?2 \
+                         ORDER BY drive LIMIT 1",
+                        params![self.server(), self.domain()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                {
+                    return Err(FilesError::Local(LocalRefusal::Looking { drive }));
+                }
+                if let Some(path) = tx
+                    .query_row(
+                        "SELECT path FROM held WHERE server = ?1 AND domain = ?2 \
+                         ORDER BY drive, path LIMIT 1",
+                        params![self.server(), self.domain()],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?
+                {
+                    return Err(FilesError::Local(LocalRefusal::ToCheck { path }));
+                }
+                let prefix = self.held_id_prefix();
+                let upper = prefix
+                    .strip_suffix(':')
+                    .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
+                let removed = tx
+                    .execute(
+                        "DELETE FROM meta WHERE key >= ?1 AND key < ?2",
+                        params![prefix, upper],
+                    )
+                    .map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+                Ok(removed)
+            },
+        )
     }
 
     /// The files of `looked` were looked at, and `holds` came of it, while `drive` is still
@@ -479,60 +486,67 @@ impl LocalStore {
         displaced: &[(u64, u64, &str)],
         verified_in_place: &[(u64, u64)],
     ) -> Result<bool, FilesError> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let same: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
-                params![self.generation_key(drive), generation],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if !same {
-            return Ok(false);
-        }
-        for table in ["seen", "materialized"] {
-            let gone =
-                format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND entry_id = ?3");
-            let mut gone = tx.prepare_cached(&gone).map_err(db_err)?;
-            for id in lost {
-                gone.execute(params![self.server(), self.domain(), id])
+        self.with_write_if(
+            false,
+            |&wrote| wrote,
+            |conn| {
+                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let same: bool = tx
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
+                        params![self.generation_key(drive), generation],
+                        |r| r.get(0),
+                    )
                     .map_err(db_err)?;
-            }
-        }
-        for seen in seen_updates {
-            let size = u64_to_i64(seen.size)?;
-            tx.prepare_cached(
-                "INSERT OR REPLACE INTO seen \
-                 (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            )
-            .and_then(|mut row| {
-                row.execute(params![
-                    self.server(),
-                    self.domain(),
-                    &seen.entry_id,
-                    &seen.drive,
-                    &seen.path,
-                    &seen.content_id,
-                    size,
-                    seen.mtime_ns.to_string(),
-                    seen.inode.to_string(),
-                ])
-            })
-            .map_err(db_err)?;
-        }
-        self.write_looks(&tx, looked, holds, displaced, verified_in_place)?;
-        tx.commit().map_err(db_err)?;
-        Ok(true)
+                if !same {
+                    return Ok(false);
+                }
+                for table in ["seen", "materialized"] {
+                    let gone = format!(
+                        "DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND entry_id = ?3"
+                    );
+                    let mut gone = tx.prepare_cached(&gone).map_err(db_err)?;
+                    for id in lost {
+                        gone.execute(params![self.server(), self.domain(), id])
+                            .map_err(db_err)?;
+                    }
+                }
+                for seen in seen_updates {
+                    let size = u64_to_i64(seen.size)?;
+                    tx.prepare_cached(
+                        "INSERT OR REPLACE INTO seen \
+                         (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )
+                    .and_then(|mut row| {
+                        row.execute(params![
+                            self.server(),
+                            self.domain(),
+                            &seen.entry_id,
+                            &seen.drive,
+                            &seen.path,
+                            &seen.content_id,
+                            size,
+                            seen.mtime_ns.to_string(),
+                            seen.inode.to_string(),
+                        ])
+                    })
+                    .map_err(db_err)?;
+                }
+                self.write_looks(&tx, looked, holds, displaced, verified_in_place)?;
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            },
+        )
     }
 
     /// The files of `looked` were looked at, and `holds` came of it.
     pub(crate) fn looked_at(&self, looked: &[&str], holds: &[Hold]) -> Result<(), FilesError> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        self.write_looks(&tx, looked, holds, &[], &[])?;
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            self.write_looks(&tx, looked, holds, &[], &[])?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     fn write_looks(
@@ -610,7 +624,7 @@ impl LocalStore {
 
     /// What is held of `drive`.
     pub(crate) fn holds(&self, drive: &str) -> Result<Vec<Hold>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut found = conn
             .prepare_cached(
                 "SELECT coalesce(entry_id, ''), drive, path, content_id, size_bytes, mtime_ns, \
@@ -633,7 +647,7 @@ impl LocalStore {
 
     /// The rows whose file is the very one `file` names, wherever it was.
     pub(crate) fn rows_of(&self, file: &Seen) -> Result<Vec<Seen>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut found = conn
             .prepare_cached(
                 "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM seen \
@@ -666,36 +680,41 @@ impl LocalStore {
     /// that was written anew since it was read.
     pub(crate) fn rehold(&self, hold: &Hold, why: Option<HeldWhy>) -> Result<bool, FilesError> {
         let file = &hold.file;
-        let conn = self.conn();
         let what = match why {
             Some(_) => "UPDATE held SET why = ?6, failed = NULL",
             None => "DELETE FROM held",
         };
-        conn.execute(
-            &format!(
-                "{what} WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND path = ?4 \
-                 AND why = ?5 AND ?6 = ?6 AND mtime_ns = ?7 AND inode = ?8"
-            ),
-            params![
-                self.server(),
-                self.domain(),
-                &file.drive,
-                &file.path,
-                word(hold.why),
-                word(why.unwrap_or(hold.why)),
-                file.mtime_ns.to_string(),
-                file.inode.to_string(),
-            ],
+        self.with_write_if(
+            false,
+            |&changed| changed,
+            |conn| {
+                conn.execute(
+                    &format!(
+                        "{what} WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND path = ?4 \
+                         AND why = ?5 AND ?6 = ?6 AND mtime_ns = ?7 AND inode = ?8"
+                    ),
+                    params![
+                        self.server(),
+                        self.domain(),
+                        &file.drive,
+                        &file.path,
+                        word(hold.why),
+                        word(why.unwrap_or(hold.why)),
+                        file.mtime_ns.to_string(),
+                        file.inode.to_string(),
+                    ],
+                )
+                .map(|changed| changed > 0)
+                .map_err(db_err)
+            },
         )
-        .map(|changed| changed > 0)
-        .map_err(db_err)
     }
 
     /// Note what went wrong last with `hold`.
     pub(crate) fn note_failure(&self, hold: &Hold, failed: Option<&str>) -> Result<(), FilesError> {
         let (file, why) = (&hold.file, word(hold.why));
-        self.conn()
-            .execute(
+        self.with_write(false, |conn| {
+            conn.execute(
                 "UPDATE held SET failed = coalesce(?6, failed) WHERE server = ?1 AND domain = ?2 \
                  AND drive = ?3 AND path = ?4 AND why = ?5",
                 params![
@@ -709,6 +728,7 @@ impl LocalStore {
             )
             .map(|_| ())
             .map_err(db_err)
+        })
     }
 
     /// Apply a person's choice to `hold` in one transaction: `rehold`, and only where that
@@ -723,45 +743,81 @@ impl LocalStore {
         file_dev: u64,
     ) -> Result<bool, FilesError> {
         let file = &hold.file;
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let what = match why {
-            Some(_) => "UPDATE held SET why = ?6, failed = NULL",
-            None => "DELETE FROM held",
-        };
-        let changed = tx
-            .execute(
-                &format!(
-                    "{what} WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND path = ?4 \
-                     AND why = ?5 AND ?6 = ?6 AND mtime_ns = ?7 AND inode = ?8"
-                ),
-                params![
-                    self.server(),
-                    self.domain(),
-                    &file.drive,
-                    &file.path,
-                    word(hold.why),
-                    word(why.unwrap_or(hold.why)),
-                    file.mtime_ns.to_string(),
-                    file.inode.to_string(),
-                ],
-            )
-            .map_err(db_err)?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        if doubt {
-            tx.execute(
-                "UPDATE seen SET mtime_ns = '0' \
-                 WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
-                params![self.server(), self.domain(), &file.entry_id],
-            )
-            .map_err(db_err)?;
-        }
-        if let_go {
+        self.with_write_if(
+            false,
+            |&changed| changed,
+            |conn| {
+                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let what = match why {
+                    Some(_) => "UPDATE held SET why = ?6, failed = NULL",
+                    None => "DELETE FROM held",
+                };
+                let changed = tx
+                    .execute(
+                        &format!(
+                            "{what} WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND path = ?4 \
+                             AND why = ?5 AND ?6 = ?6 AND mtime_ns = ?7 AND inode = ?8"
+                        ),
+                        params![
+                            self.server(),
+                            self.domain(),
+                            &file.drive,
+                            &file.path,
+                            word(hold.why),
+                            word(why.unwrap_or(hold.why)),
+                            file.mtime_ns.to_string(),
+                            file.inode.to_string(),
+                        ],
+                    )
+                    .map_err(db_err)?;
+                if changed == 0 {
+                    return Ok(false);
+                }
+                if doubt {
+                    tx.execute(
+                        "UPDATE seen SET mtime_ns = '0' \
+                         WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+                        params![self.server(), self.domain(), &file.entry_id],
+                    )
+                    .map_err(db_err)?;
+                }
+                if let_go {
+                    tx.execute(
+                        "UPDATE held SET mtime_ns = '0', inode = '0' WHERE server = ?1 AND domain = ?2 \
+                         AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6, ?7)",
+                        params![
+                            self.server(),
+                            self.domain(),
+                            file.inode.to_string(),
+                            file.mtime_ns.to_string(),
+                            word(HeldWhy::Missing),
+                            word(HeldWhy::Back),
+                            word(HeldWhy::Copy),
+                        ],
+                    )
+                    .map_err(db_err)?;
+                    self.delete_matching_held_ids(
+                        &tx,
+                        file_dev,
+                        file.inode,
+                        file.mtime_ns,
+                        file.size,
+                    )?;
+                }
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            },
+        )
+    }
+
+    /// A person has sent the held `file`, or keeper handled it in place: nothing else that
+    /// was said of it holds it again.
+    pub(crate) fn release_held_note(&self, file: &Seen, file_dev: u64) -> Result<(), FilesError> {
+        self.with_write(false, |conn| {
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
             tx.execute(
                 "UPDATE held SET mtime_ns = '0', inode = '0' WHERE server = ?1 AND domain = ?2 \
-                 AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6, ?7)",
+                 AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6)",
                 params![
                     self.server(),
                     self.domain(),
@@ -769,36 +825,12 @@ impl LocalStore {
                     file.mtime_ns.to_string(),
                     word(HeldWhy::Missing),
                     word(HeldWhy::Back),
-                    word(HeldWhy::Copy),
                 ],
             )
             .map_err(db_err)?;
             self.delete_matching_held_ids(&tx, file_dev, file.inode, file.mtime_ns, file.size)?;
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(true)
-    }
-
-    /// A person has sent the held `file`, or keeper handled it in place: nothing else that
-    /// was said of it holds it again.
-    pub(crate) fn release_held_note(&self, file: &Seen, file_dev: u64) -> Result<(), FilesError> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        tx.execute(
-            "UPDATE held SET mtime_ns = '0', inode = '0' WHERE server = ?1 AND domain = ?2 \
-             AND inode = ?3 AND mtime_ns = ?4 AND why IN (?5, ?6)",
-            params![
-                self.server(),
-                self.domain(),
-                file.inode.to_string(),
-                file.mtime_ns.to_string(),
-                word(HeldWhy::Missing),
-                word(HeldWhy::Back),
-            ],
-        )
-        .map_err(db_err)?;
-        self.delete_matching_held_ids(&tx, file_dev, file.inode, file.mtime_ns, file.size)?;
-        tx.commit().map_err(db_err)
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// In `tx`, the rows of `drive` in `tables` go, and with them what is known of its files
@@ -831,19 +863,20 @@ impl LocalStore {
 
     /// A fetch of `entry_id` that was begun is given up; its row is what it was before.
     pub(crate) fn end_flight(&self, entry_id: &str) -> Result<(), FilesError> {
-        self.conn()
-            .execute(
+        self.with_write(false, |conn| {
+            conn.execute(
                 "UPDATE materialized SET fetch_tmp = NULL, fetch_done = NULL \
                  WHERE server = ?1 AND domain = ?2 AND entry_id = ?3 AND fetch_tmp IS NOT NULL",
                 params![self.server(), self.domain(), entry_id],
             )
             .map(|_| ())
             .map_err(db_err)
+        })
     }
 
     /// The drives with a folder here whose files were not all looked at since the stop.
     pub(crate) fn unwalked(&self) -> Result<Vec<String>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut found = conn
             .prepare_cached(
                 "SELECT drive FROM unwalked AS u WHERE server = ?1 AND domain = ?2 \
@@ -864,25 +897,26 @@ impl LocalStore {
     /// `hold` is held no more, and its drive's files are looked at once more: this one, and
     /// those no row speaks of.
     pub(crate) fn look_again(&self, hold: &Hold) -> Result<(), FilesError> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let file = &hold.file;
-        let of = params![self.server(), self.domain(), &file.drive];
-        tx.execute("INSERT OR IGNORE INTO unwalked VALUES (?1, ?2, ?3)", of)
+        self.with_write(false, |conn| {
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            let file = &hold.file;
+            let of = params![self.server(), self.domain(), &file.drive];
+            tx.execute("INSERT OR IGNORE INTO unwalked VALUES (?1, ?2, ?3)", of)
+                .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO unsure SELECT server, domain, entry_id, drive, path, \
+                  content_id, size_bytes, mtime_ns, inode FROM seen \
+                 WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+                params![self.server(), self.domain(), &file.entry_id],
+            )
             .map_err(db_err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO unsure SELECT server, domain, entry_id, drive, path, \
-              content_id, size_bytes, mtime_ns, inode FROM seen \
-             WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
-            params![self.server(), self.domain(), &file.entry_id],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM held WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND path = ?4",
-            params![self.server(), self.domain(), &file.drive, &file.path],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)
+            tx.execute(
+                "DELETE FROM held WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND path = ?4",
+                params![self.server(), self.domain(), &file.drive, &file.path],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// Record `holds` from a walk of `drive` and, when `done`, mark `drive` walked — only while
@@ -894,35 +928,40 @@ impl LocalStore {
         holds: &[Hold],
         done: bool,
     ) -> Result<bool, FilesError> {
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let same: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
-                params![self.generation_key(drive), generation],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if !same {
-            return Ok(false);
-        }
-        self.write_looks(&tx, &[], holds, &[], &[])?;
-        if done {
-            tx.execute(
-                "DELETE FROM unwalked WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-                params![self.server(), self.domain(), drive],
-            )
-            .map_err(db_err)?;
-            self.clear_stop_folders(&tx, drive).map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(true)
+        self.with_write_if(
+            false,
+            |&wrote| wrote,
+            |conn| {
+                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let same: bool = tx
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
+                        params![self.generation_key(drive), generation],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                if !same {
+                    return Ok(false);
+                }
+                self.write_looks(&tx, &[], holds, &[], &[])?;
+                if done {
+                    tx.execute(
+                        "DELETE FROM unwalked WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+                        params![self.server(), self.domain(), drive],
+                    )
+                    .map_err(db_err)?;
+                    self.clear_stop_folders(&tx, drive).map_err(db_err)?;
+                }
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            },
+        )
     }
 
     /// The entries of `drive` a fetch of which was begun, and whether a row speaks of a file
     /// of theirs that was here before.
     pub(crate) fn flights(&self, drive: &str) -> Result<Vec<(String, bool)>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut found = conn
             .prepare_cached(
                 "SELECT entry_id, EXISTS (SELECT 1 FROM seen AS s WHERE s.server = m.server \

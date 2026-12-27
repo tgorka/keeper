@@ -367,6 +367,11 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
             _ => EXIT_OK,
         };
     }
+    match answer["reason"].as_str() {
+        Some(keeper_wire_api::STATE_LOCKED) => return crate::EXIT_LOCKED,
+        Some(keeper_wire_api::STATE_RECOVERY) => return crate::EXIT_RECOVERY,
+        _ => {}
+    }
     match answer["code"].as_str().unwrap_or_default() {
         "unanswered" => EXIT_FAILURE,
         "usage"
@@ -683,6 +688,9 @@ fn open_as(
     extra: &[keeper_ports::Unit],
     opener: fn(ReplicaSpec) -> Result<SyncularReplica, ReplicaError>,
 ) -> Result<Source, Value> {
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&args.state)) {
+        return Err(refusal.document());
+    }
     std::fs::create_dir_all(&args.state).map_err(|e| failure("storage", &e.to_string()))?;
     let url = args.url.trim_end_matches('/');
     let replica = opener(ReplicaSpec {
@@ -1239,6 +1247,16 @@ fn sentence_with_actors(
     actors: &std::collections::BTreeMap<String, String>,
 ) -> String {
     if answer["ok"] != true {
+        if matches!(
+            answer["reason"].as_str(),
+            Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+        ) {
+            return format!(
+                "Failed: {} ({}).",
+                answer["error"].as_str().unwrap_or("UNAVAILABLE"),
+                answer["detail"].as_str().unwrap_or_default()
+            );
+        }
         return format!(
             "{}: {}",
             answer["code"].as_str().unwrap_or("error"),
@@ -1482,6 +1500,9 @@ pub(crate) fn fixed(args: &[OsString], printer: &Printer) -> Option<u8> {
         Ok(args) => args,
         Err(sentence) => return Some(crate::usage_text(printer, &sentence)),
     };
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&args.state)) {
+        return Some(refusal.print(printer));
+    }
     match &command {
         Command::Keep(keep) => return Some(keep::run(&args, keep, printer)),
         Command::Mirror(mirror) => return Some(mirror::run(&args, mirror, printer)),

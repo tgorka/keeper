@@ -17,6 +17,7 @@
 //! ([`keeper_graph_protocol::private`]). A text that was not read counts as
 //! private; what each said is kept by its content id in this device's own state.
 
+mod cancel;
 mod door;
 mod hidden;
 mod judged;
@@ -27,7 +28,8 @@ mod sql;
 mod tests;
 mod told;
 
-pub use door::{At, Door, NoteVault, Texts};
+pub use cancel::{deadline_over, with_deadline};
+pub use door::{At, Door, NoteVault, Texts, Warmed};
 pub use hidden::{can_hold_a_tag, is_json_document, is_saved_panel, max_bytes_for};
 pub use judged::{judge_bytes, MOST, PANEL_MAX_BYTES, RULE};
 

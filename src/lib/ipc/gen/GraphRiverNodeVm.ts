@@ -40,4 +40,8 @@ source?: string,
  * What it stands for in its drive (D-109). Absent for what `source` says,
  * and where that cannot be told here.
  */
-stands_for?: GraphStandsFor, };
+stands_for?: GraphStandsFor, 
+/**
+ * Last update in ms since 1970 (D-126).
+ */
+updated_ms?: number, };

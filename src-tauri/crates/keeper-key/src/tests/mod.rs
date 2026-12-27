@@ -1,6 +1,7 @@
 //! Every key in these tests is made up, and every bus is a test's own.
 #![allow(clippy::unwrap_used)]
 
+mod folder;
 mod holding;
 mod lines;
 mod on_a_bus;

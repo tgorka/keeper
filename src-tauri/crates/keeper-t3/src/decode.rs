@@ -51,7 +51,7 @@ pub(crate) fn iso(ms: u64) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+pub(crate) fn text<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value.get(field).and_then(Value::as_str)
 }
 
@@ -59,7 +59,7 @@ fn owned(value: &Value, field: &str) -> Option<String> {
     text(value, field).map(str::to_owned)
 }
 
-fn time(value: &Value, field: &str) -> Option<u64> {
+pub(crate) fn time(value: &Value, field: &str) -> Option<u64> {
     ms(text(value, field))
 }
 
@@ -470,7 +470,7 @@ fn tool_status(status: Option<&str>) -> ToolCallStatus {
     }
 }
 
-fn item_time(item: &Value) -> u64 {
+pub(crate) fn item_time(item: &Value) -> u64 {
     ["createdAt", "startedAt", "completedAt", "updatedAt"]
         .iter()
         .find_map(|field| time(item, field))

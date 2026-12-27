@@ -91,6 +91,7 @@ mod page_lines;
 mod put;
 pub mod queue;
 pub mod quiet;
+pub mod read_only;
 pub mod readers;
 pub mod readonly;
 pub mod recordings;
@@ -473,17 +474,40 @@ impl Files {
         transfer: Option<Arc<dyn ScopedFileTransfer>>,
         layout: &Layout,
     ) -> Result<Self, FilesError> {
+        let too_long = || {
+            FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            ))
+        };
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         let local = Arc::new(LocalStore::open(
             &layout.local_db,
             server,
             &source.database,
         )?);
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         local::finish_rejoin(layout, &local)?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         let membership = Membership::now(&local)?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         let queue = Queue::new(layout.queue_file.clone()).of(membership.clone());
         queue.purge_stale(&layout.live_drafts_dir())?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         #[cfg(feature = "module")]
         live_draft::LiveDrafts::new(layout, &local, membership.clone()).purge_stale(&queue);
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         Ok(Self {
             at: DomainRef {
                 server: server.to_owned(),
@@ -647,15 +671,32 @@ impl Files {
     /// subscription keeps a drive's rows when a later head no longer names
     /// it, as before.
     pub fn subscribe_drives(&self) -> Result<Vec<keeper_files_api::view::DriveVm>, FilesError> {
+        let too_long = || {
+            FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            ))
+        };
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         let drives = self.drives()?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
         let keys: Vec<String> = drives
             .iter()
             .map(|drive| keeper_files_api::ids::drive_key(&self.at.domain, &drive.name))
             .collect();
         for key in &keys {
+            if keeper_private::deadline_over() {
+                return Err(too_long());
+            }
             self.source
                 .replica
                 .subscribe(Unit::of(DRIVE_VARIABLE, key))?;
+        }
+        if keeper_private::deadline_over() {
+            return Err(too_long());
         }
         self.source
             .replica

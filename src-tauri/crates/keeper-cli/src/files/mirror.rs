@@ -123,7 +123,11 @@ fn bring(args: &Args, mirror: &MirrorArgs) -> Result<Value, Value> {
 
 /// Why a state cannot be held, as an answer: another command on it ends, but
 /// one a listener serves, or that is somebody else's, never becomes this one's.
+/// Protection refusals keep their exact wire document (`reason: "locked" | "recovery"`).
 pub(crate) fn busy(refusal: &crate::modes::Refusal) -> Value {
+    if refusal.is_protection() {
+        return refusal.document();
+    }
     let code = match refusal.error.as_str() {
         "state_not_ours" | "served_here" => "config",
         _ => "busy",

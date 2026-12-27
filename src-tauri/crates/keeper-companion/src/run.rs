@@ -6,10 +6,11 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use keeper_companion_api::CompanionReason;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::{history, index, lock, transcript, workflows, Companion};
+use crate::{history, index, lock, neighbours, transcript, workflows, Companion};
 
 /// How long a stop waits for the index and history to end by themselves
 /// before it ends them: with the switch off every connection is closed within
@@ -53,6 +54,7 @@ impl Companion {
     /// The start hook: run the index and history. Each hears every notice
     /// from the first one the other says.
     pub fn start(self: &Arc<Self>) -> Running {
+        self.neighbours.unfence();
         let stop = watch::Sender::new(false);
         let (for_index, for_history) = (self.notices.subscribe(), self.notices.subscribe());
         let told = || Stop(stop.subscribe());
@@ -71,6 +73,8 @@ impl Companion {
     pub async fn stop(&self, running: Running) {
         let Running { stop, tasks } = running;
         stop.send_replace(true);
+        let _hold = self.neighbours.hold_fence_and_clear(CompanionReason::Off);
+        neighbours::stopped(self);
         let until = tokio::time::Instant::now() + STOP_WITHIN;
         for mut task in tasks {
             if tokio::time::timeout_at(until, &mut task).await.is_err() {
@@ -83,8 +87,9 @@ impl Companion {
         history::stopped(self);
         transcript::stopped(self);
         workflows::stopped(self);
-        *lock(&self.facts) = None;
-        *lock(&self.listing) = crate::Listing::default();
+        neighbours::stopped(self);
+        *lock(self.facts.as_ref()) = None;
+        *lock(self.listing.as_ref()) = crate::Listing::default();
         self.health.forget();
         // A page waiting for a change is told that there is nothing here now.
         self.notices.moved();
