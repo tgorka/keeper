@@ -3896,6 +3896,15 @@
               "null"
             ]
           },
+          "excluded_tags": {
+            "default": [],
+            "description": "Only nodes that carry none of these tags, nor a tag below them. One\n`--exclude-tag` per tag.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-cli-flag": "exclude-tag"
+          },
           "incoming": {
             "default": [],
             "description": "Only nodes an active edge of each of these types ends on. One\n`--incoming` per type.",
@@ -7328,6 +7337,15 @@
               "string",
               "null"
             ]
+          },
+          "excluded_tags": {
+            "default": [],
+            "description": "Exclude nodes that carry any of these tags, or a tag below them. One\n`--exclude-tag` per tag.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "x-cli-flag": "exclude-tag"
           },
           "kind": {
             "description": "Only nodes of this kind.",

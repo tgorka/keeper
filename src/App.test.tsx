@@ -36,6 +36,20 @@ const mockCoreWatch = vi.hoisted(() =>
 const mockHqStatusSubscribe = vi.hoisted(() => vi.fn());
 const mockStartViewGet = vi.hoisted(() => vi.fn(async () => "journey" as const));
 const mockWindowFullscreenGet = vi.hoisted(() => vi.fn(async () => false));
+const mockLockStateGet = vi.hoisted(() =>
+  vi.fn(async () => ({
+    locked: false,
+    reason: null as "started_locked" | "idle" | "manual" | null,
+    unlockAvailable: false,
+  })),
+);
+const mockLockWindowUnlock = vi.hoisted(() =>
+  vi.fn(async () => ({
+    unlocked: false,
+    message: "System unlock is not enabled in this build." as string | null,
+  })),
+);
+const mockListenWindowLockChanged = vi.hoisted(() => vi.fn(async () => () => {}));
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/ipc/client")>();
@@ -67,6 +81,9 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
     homeSubscribe: mockHomeSubscribe,
     uiStartViewGet: mockStartViewGet,
     windowFullscreenGet: mockWindowFullscreenGet,
+    lockStateGet: mockLockStateGet,
+    lockWindowUnlock: mockLockWindowUnlock,
+    listenWindowLockChanged: mockListenWindowLockChanged,
   };
 });
 
@@ -121,6 +138,16 @@ function hqOffers(offer: string | null) {
 
 describe("App", () => {
   beforeEach(() => {
+    delete window.__KEEPER_WINDOW_LOCKED__;
+    mockLockStateGet.mockReset();
+    mockLockStateGet.mockResolvedValue({ locked: false, reason: null, unlockAvailable: false });
+    mockLockWindowUnlock.mockReset();
+    mockLockWindowUnlock.mockResolvedValue({
+      unlocked: false,
+      message: "System unlock is not enabled in this build.",
+    });
+    mockListenWindowLockChanged.mockReset();
+    mockListenWindowLockChanged.mockResolvedValue(() => {});
     accountsStore.getState().clear();
     accountsStore.setState({ hydrated: false });
     hqPairOfferStore.getState().close();
@@ -142,6 +169,7 @@ describe("App", () => {
   });
 
   afterEach(() => {
+    delete window.__KEEPER_WINDOW_LOCKED__;
     accountsStore.getState().clear();
     accountsStore.setState({ hydrated: false });
     hqPairOfferStore.getState().close();
@@ -663,5 +691,46 @@ describe("App", () => {
     act(() => {
       hqPairOfferStore.getState().close();
     });
+  });
+
+  it("mounts LockGate on frame 0 and runs zero app boot hooks when booted locked (E02-REQ-26)", async () => {
+    mockHomeSubscribe.mockClear();
+    mockCoreWatch.mockClear();
+    window.__KEEPER_WINDOW_LOCKED__ = true;
+    mockLockStateGet.mockResolvedValue({
+      locked: true,
+      reason: "started_locked",
+      unlockAvailable: false,
+    });
+    accountsStore.getState().addAccount(account);
+    accountsStore.getState().markHydrated();
+    const { container } = render(<App />);
+
+    // Frame 0: Screen 09 is shown, shell never mounts, zero password inputs.
+    expect(screen.getByRole("heading", { level: 1, name: "Window locked" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Unlock window" })).toBeInTheDocument();
+    expect(container.querySelectorAll("input, textarea")).toHaveLength(0);
+    expect(screen.queryByRole("main", { name: "Views" })).not.toBeInTheDocument();
+
+    await act(async () => {});
+    expect(mockLockStateGet).toHaveBeenCalledTimes(1);
+    expect(mockEncryptionPosture).not.toHaveBeenCalled();
+    expect(mockFirstRunSetupDone).not.toHaveBeenCalled();
+    expect(mockCapabilities).not.toHaveBeenCalled();
+    expect(mockHomeSubscribe).not.toHaveBeenCalled();
+    expect(mockCoreWatch).not.toHaveBeenCalled();
+    expect(mockListenNotesOpenNote).not.toHaveBeenCalled();
+
+    // Clicking Unlock window hits the honest Story 2.5 refusal and keeps UnlockedApp unmounted.
+    fireEvent.click(screen.getByRole("button", { name: "Unlock window" }));
+    expect(
+      await screen.findByText("System unlock is not enabled in this build."),
+    ).toBeInTheDocument();
+    expect(mockEncryptionPosture).not.toHaveBeenCalled();
+
+    // When the unlock seam returns unlocked: true (Story 2.6), UnlockedApp mounts cleanly.
+    mockLockWindowUnlock.mockResolvedValueOnce({ unlocked: true, message: null });
+    fireEvent.click(screen.getByRole("button", { name: "Unlock window" }));
+    expect(await screen.findByRole("navigation", { name: "Views" })).toBeInTheDocument();
   });
 });

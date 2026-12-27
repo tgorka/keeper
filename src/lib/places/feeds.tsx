@@ -20,24 +20,26 @@ import {
   NODE_VIEW_SLOT,
   type NodeSlotProps,
 } from "@/lib/contributions/nodes";
+import { useAccountsStore } from "@/lib/stores/accounts";
 import { useCapabilitiesStore } from "@/lib/stores/capabilities";
 import { lookAtCompanion, useCompanion } from "@/lib/stores/companion";
+import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { hydratePinnedCompanion, usePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { usePlatformStore } from "@/lib/stores/platform";
 import { presentFills, useShellRegistry } from "@/lib/stores/shell-registry";
 import {
   COMPANION_SIGN,
   laterFeed,
+  MESSAGES_SIGN,
   PEOPLE_SIGN,
   PINNED_COMPANION_SIGN,
   ROOMS_SIGN,
+  SETTINGS_SIGN,
   WINDOWS_SIGN,
   WORKFLOWS_SIGN,
 } from "./later";
-import { MessagesPlace } from "./messages";
 import { useModuleNodes, useSettingsNodes } from "./module-nodes";
 import { areOpen, offerSettings, settingsStore } from "./module-settings";
-import { SettingsPlace } from "./settings";
 
 /** Whether the companion is on; where the switch could not be read its feed asks on by itself. */
 function useCompanionWanted(): boolean {
@@ -58,7 +60,19 @@ function usePinnedCompanionWanted(): boolean {
   return pinned !== null;
 }
 
+/** Whether there can be a message here: of the chats of an account, or of an agent. */
+function useMessagesWanted(): boolean {
+  const hidden = useHiddenViews();
+  const account = useAccountsStore((s) => s.accounts.length > 0);
+  return (account && !hidden.includes("inbox")) || !hidden.includes("agents");
+}
+
 /** The code of these comes once the map has drawn. */
+export const LateMessagesPlace = laterFeed(
+  MESSAGES_SIGN,
+  async () => ({ default: (await import("./messages")).MessagesPlace }),
+  useMessagesWanted,
+);
 export const LateCompanionPlace = laterFeed(
   COMPANION_SIGN,
   async () => ({ default: (await import("./companion")).CompanionPlace }),
@@ -78,6 +92,12 @@ const LateRoomsPlace = laterFeed(ROOMS_SIGN, async () => ({
 const LateWorkflowsPlace = laterFeed(WORKFLOWS_SIGN, async () => ({
   default: (await import("./workflows")).WorkflowsPlace,
 }));
+const useSettingsWanted = (): boolean => !useHiddenViews().includes("settings");
+export const LateSettingsPlace = laterFeed(
+  SETTINGS_SIGN,
+  async () => ({ default: (await import("./settings")).SettingsPlace }),
+  useSettingsWanted,
+);
 /** Where keeper has windows to list: a phone has one, and no command that lists it. */
 const useHasWindows = (): boolean => usePlatformStore((s) => s.disclosure === null);
 export const LateWindowsPlace = laterFeed(
@@ -88,13 +108,13 @@ export const LateWindowsPlace = laterFeed(
 
 /** The places that are no module yet. Each renders nothing and publishes one place. */
 export const PLACE_FEEDS: readonly (readonly [string, ComponentType])[] = [
-  ["messages", MessagesPlace],
+  ["messages", LateMessagesPlace],
   ["rooms", LateRoomsPlace],
   ["companion", LateCompanionPlace],
   ["pinned-companion", LatePinnedCompanionPlace],
   ["workflows", LateWorkflowsPlace],
   ["people", LatePeoplePlace],
-  ["settings", SettingsPlace],
+  ["settings", LateSettingsPlace],
   ["windows", LateWindowsPlace],
 ];
 
@@ -174,8 +194,8 @@ export default function PlaceFeeds() {
 export function PhonePlaceFeeds() {
   return (
     <>
-      <MessagesPlace />
-      <SettingsPlace />
+      <LateMessagesPlace />
+      <LateSettingsPlace />
     </>
   );
 }

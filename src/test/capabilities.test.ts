@@ -65,6 +65,10 @@ const GRANTED: Record<string, { windows: string[]; permissions: Record<string, s
         "it says that the page is laid out; it is off screen, on macOS alone, for the time of one export",
     },
   },
+  unlock: {
+    windows: ["unlock"],
+    permissions: {},
+  },
 };
 
 const files = readdirSync(resolve(SHELL, "capabilities"));

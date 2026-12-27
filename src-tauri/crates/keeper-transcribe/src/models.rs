@@ -35,6 +35,9 @@ struct List {
     speakers: String,
     /// The voice model's folder, `model.onnx`; its name is the bank's id for its vectors.
     voice: String,
+    /// Optional speech-activity model folder: `model.onnx`.
+    #[serde(default)]
+    vad: Option<String>,
     /// Path below the models' folder, and its sha256.
     files: BTreeMap<String, String>,
 }
@@ -45,6 +48,7 @@ pub struct Checked {
     pub speech: PathBuf,
     pub speakers: PathBuf,
     pub voice: PathBuf,
+    pub vad: Option<PathBuf>,
     /// What a transcript says of the engine that wrote it.
     pub set: ModelSet,
 }
@@ -81,7 +85,8 @@ pub fn check(root: &Path, expected: &str) -> Result<Checked, ModelsError> {
     ]
     .map(|file| format!("{}/{file}", list.speech))
     .into_iter()
-    .chain([&list.speakers, &list.voice].map(|dir| format!("{dir}/model.onnx")));
+    .chain([&list.speakers, &list.voice].map(|dir| format!("{dir}/model.onnx")))
+    .chain(list.vad.as_deref().map(|dir| format!("{dir}/model.onnx")));
     for file in needed {
         if !list.files.contains_key(&file) {
             return Err(ModelsError::List(format!("it does not name {file}")));
@@ -104,6 +109,10 @@ pub fn check(root: &Path, expected: &str) -> Result<Checked, ModelsError> {
         speech: root.join(&list.speech),
         speakers: root.join(&list.speakers).join("model.onnx"),
         voice: root.join(&list.voice).join("model.onnx"),
+        vad: list
+            .vad
+            .as_deref()
+            .map(|dir| root.join(dir).join("model.onnx")),
         set: ModelSet {
             asr_dir: list.speech,
             diarizer_dir: list.speakers,
@@ -143,6 +152,37 @@ mod tests {
         let checked = check(dir.path(), &sum).expect("checked");
         assert_eq!(checked.set.embedding_model, "v");
         assert_eq!(checked.voice, dir.path().join("v/model.onnx"));
+        assert_eq!(checked.vad, None);
+    }
+
+    #[test]
+    fn an_optional_vad_model_is_checked_like_the_others() {
+        let dir = tempfile::tempdir().expect("dir");
+        let _ = set(dir.path());
+        let vad_file = dir.path().join("a/model.onnx");
+        std::fs::create_dir_all(vad_file.parent().expect("parent")).expect("dir");
+        std::fs::write(&vad_file, "a/model.onnx").expect("write");
+        let base = std::fs::read_to_string(dir.path().join(LIST)).expect("list");
+        let with_vad = format!(
+            "vad = \"a\"\n{base}\"a/model.onnx\" = \"{}\"\n",
+            hex::encode(Sha256::digest("a/model.onnx"))
+        );
+        std::fs::write(dir.path().join(LIST), &with_vad).expect("write");
+        let sum = hex::encode(Sha256::digest(&with_vad));
+        let checked = check(dir.path(), &sum).expect("checked");
+        assert_eq!(checked.vad, Some(vad_file.clone()));
+
+        std::fs::write(&vad_file, "tampered").expect("write");
+        assert!(
+            matches!(check(dir.path(), &sum), Err(ModelsError::Changed(f)) if f == "a/model.onnx")
+        );
+
+        let missing_entry = format!("vad = \"a\"\n{base}");
+        std::fs::write(dir.path().join(LIST), &missing_entry).expect("write");
+        assert!(matches!(
+            check(dir.path(), &hex::encode(Sha256::digest(&missing_entry))),
+            Err(ModelsError::List(_))
+        ));
     }
 
     #[test]

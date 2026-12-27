@@ -162,3 +162,146 @@ fn a_single_key_is_of_its_own_kind_alone() {
         assert_eq!(refused(vault.single(&name)), NoSuchKey, "{name:?}");
     }
 }
+
+/// Read-only folder that refuses every write or sync operation so a test proves
+/// `unwrap_read_only` writes zero bytes under every outcome.
+struct ReadOnlyWrapper<F>(F);
+
+impl<F: crate::Folder> crate::Folder for ReadOnlyWrapper<F> {
+    type New = ();
+
+    fn names(&self) -> std::io::Result<Vec<std::ffi::OsString>> {
+        self.0.names()
+    }
+
+    fn read(&self, name: &str, most: usize) -> std::io::Result<Option<Vec<u8>>> {
+        self.0.read(name, most)
+    }
+
+    fn create(&self, _: &str) -> std::io::Result<Self::New> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read-only",
+        ))
+    }
+
+    fn write(&self, _: &mut Self::New, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read-only",
+        ))
+    }
+
+    fn sync(&self, _: Self::New) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read-only",
+        ))
+    }
+
+    fn sync_file(&self, _: &str) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read-only",
+        ))
+    }
+
+    fn rename(&self, _: &str, _: &str) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read-only",
+        ))
+    }
+
+    fn remove(&self, _: &str) -> std::io::Result<bool> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read-only",
+        ))
+    }
+
+    fn sync_folder(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "read-only",
+        ))
+    }
+}
+
+#[test]
+fn unwrap_read_only_returns_root_without_writing_even_when_latch_is_missing_or_behind() {
+    let (world, mut opens, unlocked) = protected();
+    let expected = raw(&unlocked.vault);
+    let [envelopes, latches] = world.folders();
+    let ro = crate::Protection::new(
+        Platform::Linux,
+        crate::Folders {
+            envelopes: ReadOnlyWrapper(envelopes),
+            latches: ReadOnlyWrapper(latches),
+        },
+    );
+
+    // 1. Fitting latch: both P and R unwrap cleanly without writing.
+    let before = world.snapshot();
+    for key in [
+        PersonKey::Entry(&entry(4)),
+        PersonKey::Recovery(&recovery(5)),
+    ] {
+        let root = ro.unwrap_read_only(&key).unwrap();
+        assert!(unlocked.vault.holds(&root));
+        assert_eq!(world.snapshot(), before);
+    }
+
+    // 2. Wrong P and wrong R are refused with zero writes.
+    for wrong in [
+        PersonKey::Entry(&entry(99)),
+        PersonKey::Recovery(&recovery(99)),
+    ] {
+        let err = refused(ro.unwrap_read_only(&wrong));
+        assert!(matches!(err, VaultError::KeyRefused), "{err}");
+        assert_eq!(world.snapshot(), before);
+    }
+
+    // 3. Latch behind (envelope seq 2, latch seq 1): still unwraps read-only without writing latch.
+    let latch_seq1 = world.snapshot()[1]["latch"].clone();
+    let mut vault = unlocked.vault;
+    let again = opens
+        .give_again(&vault, &PersonKey::Entry(&entry(4)))
+        .unwrap();
+    opens.add_recovery(&mut vault, &recovery(6), again).unwrap();
+    let env_seq2 = world.snapshot()[0]["envelope"].clone();
+    world.put(1, "latch", &latch_seq1);
+    let behind_snap = world.snapshot();
+    let root = ro
+        .unwrap_read_only(&PersonKey::Recovery(&recovery(6)))
+        .unwrap();
+    assert!(vault.holds(&root));
+    assert_eq!(world.snapshot(), behind_snap, "latch must stay untouched");
+
+    // 4. Missing latch: still unwraps read-only without settling or writing latch.
+    world.take_away(1, "latch");
+    let missing_snap = world.snapshot();
+    let root = ro.unwrap_read_only(&PersonKey::Entry(&entry(4))).unwrap();
+    assert!(vault.holds(&root));
+    assert_eq!(world.snapshot(), missing_snap, "missing latch not created");
+
+    // 5. Handing that root to `take_over` opens the vault and restores the latch.
+    let mut keeps = protection(&world, Platform::Linux, 2);
+    let (taken, found) = keeps.take_over(root).unwrap();
+    assert_eq!(raw(&taken), expected);
+    assert_eq!(found, LatchFound::Missing);
+
+    // 6. Older envelope or differing latch is refused read-only.
+    let latch_seq2 = world.snapshot()[1]["latch"].clone();
+    world.put(0, "envelope", &before[0]["envelope"]);
+    let err = refused(ro.unwrap_read_only(&PersonKey::Entry(&entry(4))));
+    assert!(matches!(err, VaultError::Recovery(Recovery::EnvelopeOlder)));
+
+    world.put(0, "envelope", &env_seq2);
+    let mut corrupt_latch = latch_seq2;
+    let last = corrupt_latch.len() - 1;
+    corrupt_latch[last] ^= 1;
+    world.put(1, "latch", &corrupt_latch);
+    let err = refused(ro.unwrap_read_only(&PersonKey::Entry(&entry(4))));
+    assert!(matches!(err, VaultError::Recovery(Recovery::LatchDiffers)));
+}

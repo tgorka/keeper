@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "unlock",
+  "description": "Capability for keeper's standalone unlock window (Story 2.5, E02-REQ-23..25). Runs in its own isolated process (`unlock_mode`) with zero plugins, zero app stores, ephemeral webview storage (`incognito(true)`), and zero Tauri core permissions — only the three unlock-mode app commands (`unlock_state`, `unlock_submit`, `unlock_retry`) are registered on its builder.",
+  "windows": ["unlock"],
+  "platforms": ["macOS", "windows", "linux"],
+  "permissions": []
+}

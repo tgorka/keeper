@@ -874,3 +874,78 @@ fn more_than_a_sealed_file_holds_is_refused_and_leaves_no_folder() {
 fn the_port_and_the_vault_have_one_limit() {
     assert_eq!(MOST_CONTENT, keeper_vault::MOST_CONTENT);
 }
+
+#[test]
+fn unlock_keys_opens_from_derived_keys_and_refuses_bad_sets() {
+    use keeper_vault::Purpose as Vp;
+
+    let v1 = vault();
+    let v2 = vault();
+    let dir = tempfile::tempdir().unwrap();
+    let place = queue(dir.path());
+
+    // Duplicate purpose is refused.
+    let port = SealedPort::locked();
+    let dup = [
+        v1.sealing_key(Vp::Queue).unwrap(),
+        v1.sealing_key(Vp::Queue).unwrap(),
+        v1.sealing_key(Vp::Draft).unwrap(),
+        v1.sealing_key(Vp::Settings).unwrap(),
+        v1.sealing_key(Vp::State).unwrap(),
+    ];
+    assert_eq!(port.unlock_keys(dup), Err(NotUnlocked::Keys));
+
+    // Unexpected purpose (`CutDrives`) is refused.
+    let bad_purpose = [
+        v1.sealing_key(Vp::Queue).unwrap(),
+        v1.sealing_key(Vp::Plan).unwrap(),
+        v1.sealing_key(Vp::Draft).unwrap(),
+        v1.sealing_key(Vp::Settings).unwrap(),
+        v1.sealing_key(Vp::CutDrives).unwrap(),
+    ];
+    assert_eq!(port.unlock_keys(bad_purpose), Err(NotUnlocked::Keys));
+
+    // Mismatched header across two vaults is refused.
+    let mixed = [
+        v1.sealing_key(Vp::Queue).unwrap(),
+        v1.sealing_key(Vp::Plan).unwrap(),
+        v1.sealing_key(Vp::Draft).unwrap(),
+        v1.sealing_key(Vp::Settings).unwrap(),
+        v2.sealing_key(Vp::State).unwrap(),
+    ];
+    assert_eq!(port.unlock_keys(mixed), Err(NotUnlocked::Keys));
+
+    // Complete 5-purpose set (even out of canonical order) unlocks cleanly and
+    // round-trips identically to `unlock(&vault)`.
+    let good = [
+        v1.sealing_key(Vp::State).unwrap(),
+        v1.sealing_key(Vp::Settings).unwrap(),
+        v1.sealing_key(Vp::Draft).unwrap(),
+        v1.sealing_key(Vp::Plan).unwrap(),
+        v1.sealing_key(Vp::Queue).unwrap(),
+    ];
+    port.unlock_keys(good).unwrap();
+    assert_eq!(port.write(&place, b"from-derived-keys"), Ok(Kept::Within));
+    assert_eq!(
+        answer(port.read(&place)),
+        Ok(Some(b"from-derived-keys".to_vec()))
+    );
+
+    // Calling unlock_keys while already Open fails with `NotUnlocked::Open`.
+    let again = [
+        v1.sealing_key(Vp::Queue).unwrap(),
+        v1.sealing_key(Vp::Plan).unwrap(),
+        v1.sealing_key(Vp::Draft).unwrap(),
+        v1.sealing_key(Vp::Settings).unwrap(),
+        v1.sealing_key(Vp::State).unwrap(),
+    ];
+    assert_eq!(port.unlock_keys(again), Err(NotUnlocked::Open));
+
+    // A port unlocked with `&v1` reads what `unlock_keys` wrote.
+    let peer = SealedPort::locked();
+    peer.unlock(&v1).unwrap();
+    assert_eq!(
+        answer(peer.read(&place)),
+        Ok(Some(b"from-derived-keys".to_vec()))
+    );
+}

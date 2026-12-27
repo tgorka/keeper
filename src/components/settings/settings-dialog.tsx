@@ -164,7 +164,12 @@ export function SettingsBody({
   onOpenChange,
   layout,
   owner,
-}: SettingsDialogProps & { layout: SettingsLayout; owner?: SettingsDrillOwner }) {
+  within,
+}: SettingsDialogProps & {
+  layout: SettingsLayout;
+  owner?: SettingsDrillOwner;
+  within?: (step: () => boolean) => () => void;
+}) {
   useTelemetryOpening("settingsOpened", open);
   const capabilityState = useCapabilitiesStore((s) => s);
   const registry = useShellRegistry((s) => s.registry);
@@ -185,7 +190,7 @@ export function SettingsBody({
     ]),
   );
 
-  return <SettingsCategories layout={layout} sections={sections} owner={owner} />;
+  return <SettingsCategories layout={layout} sections={sections} owner={owner} within={within} />;
 }
 
 /**

@@ -18,8 +18,14 @@ export interface RecentSearch {
   found: number;
 }
 
+const normalised = (q: SearchQuestion): SearchQuestion => ({
+  ...NO_QUESTION,
+  ...q,
+  excludedTags: q.excludedTags ?? [],
+});
+
 const same = (a: SearchQuestion, b: SearchQuestion): boolean =>
-  JSON.stringify({ ...NO_QUESTION, ...a }) === JSON.stringify({ ...NO_QUESTION, ...b });
+  JSON.stringify(normalised(a)) === JSON.stringify(normalised(b));
 
 type Is = (value: unknown) => boolean;
 const isText: Is = (value) => typeof value === "string";
@@ -52,6 +58,7 @@ const FIELDS: Record<keyof SearchQuestion, Is> = {
   kind: isOneOf(null, "Collection", "Resource"),
   priorities: isListOf(isOneOf("high", "normal", "low")),
   tags: isListOf(isText),
+  excludedTags: (value) => value === undefined || isListOf(isText)(value),
   properties: isListOf(isText),
   literal: (value) => value === undefined || typeof value === "boolean",
 };

@@ -140,9 +140,14 @@ describe("useViewShortcuts", () => {
     expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
     expect(alt7.defaultPrevented).toBe(true);
 
-    // Non-room views (Settings/Keeperbook/Companion) unmount Ground: Alt+1..2 stay live.
-    riverGroundStore.getState().setMounted(false);
+    // Settings in a room keeps Ground mounted: Linux Alt+1..2 still yield to River flags.
     primaryViewStore.setState({ view: "settings" });
+    expect(press("1", { alt: true }).defaultPrevented).toBe(false);
+    expect(primaryViewStore.getState().view).toBe("settings");
+
+    // Non-room views (Keeperbook/Companion) unmount Ground: Alt+1..2 stay live.
+    riverGroundStore.getState().setMounted(false);
+    primaryViewStore.setState({ view: "keeperbook" });
     expect(press("1", { alt: true }).defaultPrevented).toBe(true);
     expect(primaryViewStore.getState().view).toBe("inbox");
     expect(press("2", { alt: true }).defaultPrevented).toBe(true);

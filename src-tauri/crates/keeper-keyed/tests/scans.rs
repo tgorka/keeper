@@ -252,15 +252,19 @@ const PROGRAMS: [&[&str]; 3] = [
     &["keeper-cli/src/state.rs"],
 ];
 
-/// Every program tells, and none can yet say that the data is open: there is no
-/// vault to give a key.
+/// Every program tells; only the two hosts (`keeper` and `keeperd`) may hold a
+/// vault key and unlock encrypted stores, and no program may bypass protection
+/// with `never_protected`.
 #[test]
 fn every_program_tells_and_none_opens() {
     let mut all: Vec<&str> = PROGRAMS.concat();
-    // They ask whether the data is protected, or say that they made a file.
+    // They ask whether the data is protected, hold the protection handle for
+    // shell mode, isolate the unlock window, or say that they made a file.
     all.extend([
         "keeper/src/launch.rs",
         "keeper/src/notes_vault.rs",
+        "keeper/src/shell_mode.rs",
+        "keeper/src/unlock_mode.rs",
         "keeper-cli/src/search.rs",
         "keeper-daemon/src/companion.rs",
         "keeper-daemon/src/daemon_hq.rs",
@@ -273,6 +277,17 @@ fn every_program_tells_and_none_opens() {
         .filter(|name| !name.starts_with("keeper-keyed/"))
         .collect();
     assert_eq!(elsewhere, Vec::<String>::new());
+
+    // Only `keeper/src/lib.rs` and `keeperd/src/main.rs` may construct a
+    // `keeper_keyed::Key` or choose `never_protected` (after inspecting).
+    let privileged = ["keeper/src/lib.rs", "keeperd/src/main.rs"];
+    let privileged_elsewhere: Vec<_> =
+        naming(&["keeper_keyed::Key", "never_protected"], &privileged)
+            .into_iter()
+            .filter(|name| !name.starts_with("keeper-keyed/"))
+            .collect();
+    assert_eq!(privileged_elsewhere, Vec::<String>::new());
+
     let code = shipped();
     for files in PROGRAMS {
         let text: String = code
@@ -281,14 +296,52 @@ fn every_program_tells_and_none_opens() {
             .map(|(_, code)| code.as_str())
             .collect();
         assert!(text.contains("keeper_keyed::begin()"), "{files:?}");
-        assert!(text.contains(".without_a_key("), "{files:?}");
+        assert!(
+            text.contains(".without_a_key(") || text.contains("keeper_keyed::inspect"),
+            "{files:?}"
+        );
+    }
+
+    // Both hosts that can unlock or call `never_protected` must inspect first.
+    for file in privileged {
+        let text: String = code
+            .iter()
+            .filter(|(name, _)| name == file)
+            .map(|(_, code)| code.as_str())
+            .collect();
+        assert!(text.contains("keeper_keyed::inspect"), "{file}");
+    }
+
+    // `keeper-cli` and the isolated unlock window stay keyless (`without_a_key`).
+    for file in ["keeper-cli/src/state.rs", "keeper/src/unlock_mode.rs"] {
+        let text: String = code
+            .iter()
+            .filter(|(name, _)| name == file)
+            .map(|(_, code)| code.as_str())
+            .collect();
+        assert!(text.contains(".without_a_key("), "{file}");
         for word in [
-            "locked(",
+            ".locked(",
             "unlock(",
             "never_protected(",
             "keeper_keyed::Key",
         ] {
-            assert!(!text.contains(word), "{files:?} says {word}");
+            assert!(!text.contains(word), "{file} says {word}");
+        }
+    }
+    for file in ["keeper/src/ipc/state.rs"] {
+        let text: String = code
+            .iter()
+            .filter(|(name, _)| name == file)
+            .map(|(_, code)| code.as_str())
+            .collect();
+        for word in [
+            ".locked(",
+            "unlock(",
+            "never_protected(",
+            "keeper_keyed::Key",
+        ] {
+            assert!(!text.contains(word), "{file} says {word}");
         }
     }
 }

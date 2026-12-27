@@ -44,8 +44,8 @@ way off it, a stone, a flag, the path, a link, Back, or another file: save it, l
 who wrote nothing, not even when others wrote in the file meanwhile. An answer in the search only covers the file, which
 stands there again when the answer goes. While the focus or the pointer is in the file, the map's keys mean nothing.
 
-**Chats, Archive, Agents, Files, Notes, Graph, Sync, Home, Approvals, Bridges, Recording and Recordings open on the stone too**
-(every desktop view besides Settings, Keeperbook and Companion), which grows for them, whether you came by the menu, a flag, a stone, a
+**Chats, Archive, Agents, Files, Notes, Graph, Sync, Home, Approvals, Bridges, Recording, Recordings and Settings open on the stone too**
+(every desktop view besides Keeperbook and Companion), which grows for them, whether you came by the menu, a flag, a stone, a
 shortcut or a link. Graph is offered only where its commands are linked (macOS); elsewhere it is absent from the menu, Places and palette
 and `keeper://view/graph` lands on the map. Two-column views (Chats, Archive, Agents, Graph) open in full screen on a map too short for
 420 px under the bar; Chats details float below 960 px of room width and pin at 960 px or wider. Files carries its panel strip beside the
@@ -61,14 +61,27 @@ what you wrote in it. keeper remembers for each view which you chose, on this de
 panel or composer step inside the view, then full screen, then the view; `Back to river` closes it at once, and the map is as you left it,
 with an open file on its stone. **Alt 1** to **Alt 5** are the flags everywhere while the River stands — on the map, inside rooms, on
 surrounding shell chrome such as the sidebar and banners, and on non-editing open files in stone or full screen (routing through the
-file's save guard). On Linux they belong to the flags whenever the River ground is mounted (non-room views such as Settings,
-Keeperbook, and Companion keep view chords, and macOS keeps **⌘1** to **⌘5** for views and **Alt 1** to **Alt 5** for flags). Every
+file's save guard). On Linux they belong to the flags whenever the River ground is mounted (non-room views such as
+Keeperbook and Companion keep view chords, and macOS keeps **⌘1** to **⌘5** for views and **Alt 1** to **Alt 5** for flags). Every
 room, the River itself, and Settings can be opened by name from the command palette (**⌘K** on a Mac, **Alt+K** on Linux; Notes keeps
 **⌘6** / **Alt+6**) and the macOS menu bar, gated by this device's capabilities and home. Raising keeper with its global summon
 hotkey leaves the window on the River or whichever room you were in; links (`keeper://`), notifications, tray note actions, start
 views, and an agent's `window.show` (whose **Back** restores the room that was open) all land over the River without losing drafts
 or mutating state when a room refuses to leave, and a room hidden by this device's home closes back to the River. On a map too small
 for the stone a view has full screen from the start.
+
+**Settings stays on the River.** Opening the Settings stone lists the categories available on this device after any
+unapplied-setting warnings and their folder links, keeping the map's light, motion and pinned flags at the top level.
+Choosing a category with short sections (`Account & device`, `Notifications & dock`, `Agents & voice`, `Notes`,
+`Recording & transcription`, `Privacy & diagnostics`) or `Updates & about` drills into `Settings › <Category>` right
+on the ordinary Settings stone (same width, `Pin`, `Ask` beside and visit history), rendering the live controls and
+device notes inline and listing `"Open …"` rows for that category's wider or sensitive sections; `Sync & drives` lists
+`"Open Drives"`, `"Open Connections"` and `"Open Jobs"` on the stone, while single-section room-only categories
+(`Shortcuts`, `Advanced`) open the Settings room directly on that section and return focus to the category row on
+close. **All settings** (or **Escape** outside a text field — inside a text field, the first **Escape** leaves the
+field first) returns to the category list at the exact scroll position and category button. Wide or sensitive sections
+open in the Settings room over the River (`drill` on narrow stones under 768 px, `rail` when wide or full screen,
+keeping one mounted form across resizes), and when the River is absent or failed Settings still opens directly.
 
 **A notebook of Keeperbook** is a folder like any other, with its pages marked `PAGE` in the list. Beside its name stand
 `New page` and `Shelf`, which shows the pages by their first lines; `List` leads back, and each notebook stays as you left it.
@@ -90,7 +103,7 @@ together on the right bank.
 | Conversation | a stone of its own, while one is open in keeper's window | nothing: it has no flag of its own | T3 Code's own client, under keeper's bar, with its saved file, changed files, pull requests, named notes, people and sessions beside it ([companion.md](companion.md)) |
 | Companion | the drives' sessions folder, when they are one stone | who needs you, else how many work | the person's conversations with their coding agents: active, settled or archived; each opens in the companion window. Only while the companion is on (Settings › Companion) and connected |
 | People | a stone of its own | how many people the drives' notes name | the people of one drive, found by name; one of them with their note, rooms, sessions and conversations. Only where a drive on this device holds a note of `type: person` |
-| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, every section of Settings |
+| Settings | the home drive's `settings` folder | the map's light, changed in place | light, motion, the pins that have a flag, live Settings categories; short sections and update status open inline on the stone, and wide or sensitive sections open in the Settings room over the River |
 | Activity | the drives' module `activity`, whatever each calls it; a stone of its own where none has it | what a job or a drive needs, agents at work | a line for each module below it with what it says now, which leads there; the agents at work |
 | Sync | the drives' module `sync`, else a stone of its own | up to date, working, conflicts, offline | each drive; a file in two versions leads to the file; what the drives follow outside keeper, with each one's runs ([connections.md](connections.md)); what this device keeps of each drive, with whose choice that is |
 | Devices | the module `devices` of your own drive, else a stone of its own | what the processor does | your devices, this one first with what it and keeper use of it and how old that is, another with what it shares, a removed one last; this one's name, and whether it shares |
@@ -109,6 +122,11 @@ together on the right bank.
   00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector shows the number and sets high,
   normal or low (20, 50, 80); a stone's Sort (`Updated`, `Date`, `Title`, `Order`) says what follows the priority, and a
   saved sort stays as chosen.
+- **Tag filters autocomplete and negate.** Focusing the `#tag` field on any stone or in the search bar lists every
+  available tag across the visible drives (with counts, most used first) and narrows live as you type, ignoring a leading
+  `#`, `-` or `!`. Typing `-tag` or `!tag` (or picking a suggestion while negating) adds an excluding chip (`−#tag`),
+  which leaves out that tag and any tag below it; clicking a tag chip switches between `#tag` and `−#tag`, and its `×`
+  removes the filter.
 - **The Inspector says when a thing was made and changed.** The summary shows the local day and age of both `Created`
   and `Modified`. **All properties** adds the time and, where this device knows it, whether it was you, another
   person, an agent or a program. This device cannot yet name who changed a file itself. A date the document gives

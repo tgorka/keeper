@@ -187,7 +187,7 @@ describe("currentRiverState, riverFlagsOwnNumberChords, and shownActionShortcut 
     platformStore.setState({ desktop: { chord: "linux" } as DesktopVm });
     expect(riverFlagsOwnNumberChords()).toBe(true);
 
-    // Linux + River present + Ground UNMOUNTED (Settings/Keeperbook/Companion/PhoneShell):
+    // Linux + River present + Ground UNMOUNTED (Keeperbook/Companion/PhoneShell):
     // view chords stay live so Alt+1..5 never become dead keys.
     riverGroundStore.getState().setMounted(false);
     expect(riverFlagsOwnNumberChords()).toBe(false);

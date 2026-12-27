@@ -20,7 +20,7 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
 - **One mount, two sizes,** as an open file has (D-115). The choice is kept for each view on this device, by its id. What a small map
   forces is never kept, and Escape out of full screen says nothing of what is preferred.
 - **One rock, or several stones in one room.** `stoneRoom` takes what has to have room as a parameter. A conversation keeps its numbers (D-122). A view folds the bank
-  away and needs at least 640 × 320 under the bar for one column (648 × 320 for Files and Notes, widened dynamically for split panels or
+  away and needs at least 640 × 320 under the bar for one column (640 × 320 preferring 721 px for Settings, 648 × 320 for Files and Notes, widened dynamically for split panels or
   the Notes assistant dock) and 720–768 × 420 for two columns (Agents, Chats, Archive, Graph; Chats, Archive and Graph prefer 900 px
   where the map fits it and fall back to 768 px), on a map of 700 px at least. Views with distinct panes can also declare ordered
   multi-stone tiers (`RoomAsked.stones`, `multiStoneRoom`, `Room.faces`) inside the same single room and React mount: Notes stands on
@@ -44,7 +44,7 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
   `useApprovalShortcut`, `useBridgesShortcut`, and `useRecordingShortcut`, and `river-view.tsx`'s capture listener owns `Alt+1..5`
   everywhere while `<Ground>` stands — on the map, inside rooms, on surrounding shell chrome (sidebar/banners), and on non-editing
   open files (stone and full screen, through `file.leave`), while blocking under dialogs, typing fields, map modals, or a covered
-  shell. Non-room views (`Settings`, `Keeperbook`, `Companion`), narrowed `<768px` PhoneShell layouts, and `not-here`/`not-yet` River
+  shell. Non-room views (`Keeperbook`, `Companion`), narrowed `<768px` PhoneShell layouts, and `not-here`/`not-yet` River
   states unmount `<Ground>` and keep `Alt+1..5` live as view chords (macOS always keeps `⌘1..5` for views and `Alt+1..5` for flags;
   `Alt+7` for Companion and `⌘6`/`Alt+6` for Notes stay active everywhere). The command palette and cheat sheet withhold `Alt+1..5`
   shortcut badges only while River flags own them.
@@ -93,8 +93,23 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
 - **Against the design's text:** below 780 px of height the design had the ordinary writing face, else full screen. The enlarged rock is as
   high there and wider, and one column needs no more, so there is one stone and not two. And as a map that has not come yet could not say
   where its stone is, the view waits 0.7 s for it and then has full screen until it does.
+- **Settings on the ordinary stone and in a room over the River (all-in-river Epic 2, Story 2.1).** One authoritative surface table
+  (`src/lib/settings-surface.ts`) partitions all 29 registered `SettingsSectionId`s between the ordinary Settings stone (11 short
+  sections plus read-only version and update status in `Updates & about`) and the Settings room over the River (18 wide or sensitive
+  sections; `settings` joins `ROOMS` at `width: 640, prefer: 721, height: 320`). On the Settings stone, live category rows replace the
+  old `Open Settings` action; drilling into a category uses a dedicated lazy `PlaceFace.body` slot inside the ordinary `Stone` (never
+  `PlaceFace.draw`, which stays reserved for D-122 conversations), preserving constant stone width (578 px at 1416×910), Pin (`P`),
+  `Ask` beside, and visit history, while hiding top-level Light/Motion and pinned rows while drilled in. Rendered sections reuse the
+  real `SETTINGS_SECTIONS` bindings wrapped in `.dark` + `.room-river` dark surface tokens for Light and Dark theme legibility; `Escape`
+  inside typing fields blurs the field before returning to **All settings** (which restores exact category row focus and scroll offset).
+  Multi-section room-only categories (`Sync & drives`) list `"Open …"` rows on the stone; single-section room-only categories
+  (`Shortcuts`, `Advanced`) open the Settings room directly on that section and return focus to the category row on close. Inside the
+  Settings room, `SettingsPane` adapts between `drill` (`< 768 px`) and `rail` (`>= 768 px`) in a single mounted `SettingsBody`, wires
+  `room.within` only for in-room category drill-ins (so direct `revealSection` arrivals close on one `Escape`), and still opens directly
+  without `<Ground>` whenever `riverState !== "there"` (Story 1.6 failure recovery untouched).
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
-  Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes and Graph (all desktop views besides Settings, Keeperbook and
+  Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
-  rooms in Back/Forward and the pure `WindowPlace` contract ready for D-118. Open: Settings on stone/room, Keeperbook/Companion migrations,
-  the room's bar with a view's own search.
+  rooms in Back/Forward, Settings categories and short sections on the ordinary stone, and the pure `WindowPlace` contract ready for
+  D-118. Open: external `revealSection` routing (Story 2.2), D-118 device encryption stone component (Story 2.3), Home controls migration
+  (Story 2.4), Keeperbook/Companion migrations, the room's bar with a view's own search.
