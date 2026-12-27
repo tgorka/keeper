@@ -1133,13 +1133,20 @@ fn recording_manifest_and_saved_panel_and_htm_are_filtered_in_replica() {
 
 /// Replica wrapper serving contract-accurate `files.history` pages (`scanned_through =
 /// max(after, head_seq)` on short pages) with switches to simulate server rollback,
-/// divergent event IDs at the same sequence, and an empty/missing refresh response.
+/// divergent event IDs at the same sequence, restore between multi-page refresh pages,
+/// malformed initial cursors, and an empty/missing refresh response.
 struct ScriptedHistoryReplica {
     tables: Arc<Tables>,
     events: Mutex<Vec<Value>>,
     head_seq: Mutex<u128>,
     /// When `true`, refresh queries (`limit == 100` with `entity_id` filter) return `Ok(vec![])`.
     empty_refresh: Mutex<bool>,
+    /// Recorded `after` cursors for refresh queries (`limit == 100` with `entity_id` filter).
+    trace: Mutex<Vec<u128>>,
+    /// Optional server state `(head_seq, events)` swapped in right before the 2nd refresh page.
+    restore_on_second_page: Mutex<Option<(u128, Vec<Value>)>>,
+    /// When `true`, a `limit == 49` request returns a truncated page with `scanned_through = "9"`.
+    malformed_limit_49: Mutex<bool>,
 }
 
 impl keeper_ports::Replica for ScriptedHistoryReplica {
@@ -1291,6 +1298,18 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
             .get("filter")
             .and_then(|f| f.get("entity_id"))
             .and_then(Value::as_str);
+        if limit == 100 && entity_filter.is_some() {
+            let mut trace = self.trace.lock().expect("trace");
+            trace.push(after);
+            if trace.len() == 2 {
+                if let Some((head, events)) =
+                    self.restore_on_second_page.lock().expect("restore").take()
+                {
+                    *self.events.lock().expect("restored") = events;
+                    *self.head_seq.lock().expect("restored") = head;
+                }
+            }
+        }
         if *self.empty_refresh.lock().expect("empty") && limit == 100 && entity_filter.is_some() {
             return Ok(Vec::new());
         }
@@ -1316,7 +1335,11 @@ impl keeper_ports::Replica for ScriptedHistoryReplica {
             .collect();
         matched.truncate(limit);
         let head = *self.head_seq.lock().expect("head");
-        let scanned_through = if matched.len() == limit {
+        let scanned_through = if *self.malformed_limit_49.lock().expect("malformed") && limit == 49
+        {
+            matched.retain(|e| e["event"]["seq"] == "10" || e["event"]["seq"] == "13");
+            "9".to_owned()
+        } else if matched.len() == limit {
             matched
                 .last()
                 .and_then(|i| i["event"]["seq"].as_str())
@@ -1425,6 +1448,9 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
         ]),
         head_seq: Mutex::new(99),
         empty_refresh: Mutex::new(false),
+        trace: Mutex::new(Vec::new()),
+        restore_on_second_page: Mutex::new(None),
+        malformed_limit_49: Mutex::new(false),
     });
     let source = Source {
         database: DOMAIN.to_owned(),
@@ -1628,4 +1654,168 @@ fn history_cache_rebuilds_on_sequence_rollback_and_fails_closed_on_empty_refresh
         1,
         "valid refresh after empty response must recover open history"
     );
+}
+
+#[test]
+fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_pages() {
+    let run_case = |restore_mid_refresh: bool, malformed_initial: bool, extra_moves: u128| {
+        let tables = Arc::new(Tables::new());
+        let shelf = Arc::new(Shelf::default());
+        let door = Door::new(None, shelf.clone());
+
+        let root = id("root");
+        let eid = id("multipage");
+        let priv_bytes = b"Secret across pages #private\n";
+        let open_bin = b"\x89PNG\r\n\x1a\nopen-mp";
+        let priv_cid = content_id(priv_bytes);
+        let open_cid = content_id(open_bin);
+        shelf
+            .here
+            .lock()
+            .expect("here")
+            .insert(priv_cid.clone(), priv_bytes.to_vec());
+        shelf
+            .here
+            .lock()
+            .expect("here")
+            .insert(open_cid.clone(), open_bin.to_vec());
+
+        tables.put(
+            "files_entries",
+            json!({"id": root, "parent_id": root, "name": "notes", "kind": "dir",
+                "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+        );
+        tables.put(
+            "files_entries",
+            json!({"id": eid, "parent_id": root, "name": "a.bin", "kind": "file",
+                "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+                "content_id": open_cid, "size": open_bin.len()}),
+        );
+
+        let ev = |seq: u128, event_id: &str, ops: Value| {
+            json!({
+                "event": {"id": event_id, "seq": seq.to_string()},
+                "ops": ops
+            })
+        };
+        let initial_ev = ev(
+            10,
+            "01MP0000000000000000000010",
+            json!([{"entity_type": "entry", "entity_id": eid, "operation": "create",
+                "after_revision": "1", "after_content_id": priv_cid,
+                "after_value": {"name": "a.bin", "size": priv_bytes.len()}}]),
+        );
+
+        let make_branch = |moves: u128, tag: &str| {
+            let mut events = vec![initial_ev.clone()];
+            let mut name = "a.bin".to_owned();
+            for i in 1..=moves {
+                let next = if i == moves - 1 {
+                    "a.md".to_owned()
+                } else if i == moves {
+                    "a.bin".to_owned()
+                } else {
+                    format!("a{i}.bin")
+                };
+                events.push(ev(
+                    10 + i,
+                    &id(&format!("{tag}{i}")),
+                    json!([{
+                        "entity_type": "entry", "entity_id": eid, "operation": "move",
+                        "before_revision": i.to_string(),
+                        "after_revision": (i + 1).to_string(),
+                        "before_value": {"name": name},
+                        "after_value": {"name": next}
+                    }]),
+                ));
+                name = next;
+            }
+            events.push(ev(
+                11 + moves,
+                &id(&format!("{tag}END")),
+                json!([{
+                    "entity_type": "entry", "entity_id": eid, "operation": "replace",
+                    "before_revision": (moves + 1).to_string(),
+                    "after_revision": (moves + 2).to_string(),
+                    "before_content_id": priv_cid, "after_content_id": open_cid,
+                    "before_value": {"size": priv_bytes.len()},
+                    "after_value": {"size": open_bin.len()}
+                }]),
+            ));
+            (11 + moves, events)
+        };
+
+        let replica = Arc::new(ScriptedHistoryReplica {
+            tables: tables.clone(),
+            events: Mutex::new(vec![initial_ev.clone()]),
+            head_seq: Mutex::new(10),
+            empty_refresh: Mutex::new(false),
+            trace: Mutex::new(Vec::new()),
+            restore_on_second_page: Mutex::new(None),
+            malformed_limit_49: Mutex::new(malformed_initial),
+        });
+        let source = Source {
+            database: DOMAIN.to_owned(),
+            replica: replica.clone(),
+            actor: "ana".to_owned(),
+            client: "device".to_owned(),
+        };
+        let lesser = door.source(SERVER, &source);
+
+        let query = |limit: u32| {
+            let rows = lesser
+                .replica
+                .remote_query(
+                    "files.history",
+                    json!({"version": 1, "after": "0", "limit": limit, "filter": {"entity_id": eid}}),
+                )
+                .expect("query");
+            rows[0]["events"].as_array().expect("events").clone()
+        };
+
+        // Warm cache at seq 10 (binary-only so far).
+        assert_eq!(query(50).len(), 1);
+
+        let shorter = make_branch(2, "B");
+        if restore_mid_refresh {
+            *replica.restore_on_second_page.lock().expect("restore") = Some(shorter.clone());
+        }
+        let (head, events) = if malformed_initial {
+            shorter
+        } else {
+            make_branch(extra_moves, "A")
+        };
+        *replica.events.lock().expect("events") = events;
+        *replica.head_seq.lock().expect("head") = head;
+
+        if malformed_initial {
+            // Malformed short initial page (events 10 & 13 with scanned_through = "9") must
+            // NOT populate the cache; filtering falls back to live validated refresh and hides rev 1.
+            let bad = query(49);
+            assert!(
+                !Value::Array(bad).to_string().contains(&priv_cid),
+                "malformed short initial page must not leak rev 1"
+            );
+        }
+
+        let page = query(1);
+        let trace = replica.trace.lock().expect("trace").clone();
+        assert!(
+            page.is_empty(),
+            "rev 1 must be hidden (restore={restore_mid_refresh}, malformed={malformed_initial}, moves={extra_moves}), got {page:?}, trace={trace:?}"
+        );
+        trace
+    };
+
+    // Multi-page stable refresh (103 events: page 1 after=9 -> 10..=109, page 2 after=108 -> 109..=112).
+    assert_eq!(run_case(false, false, 101), vec![9, 108]);
+    // Exact full page (100 events: page 1 after=9 -> 10..=109, page 2 after=108 -> [109]).
+    assert_eq!(run_case(false, false, 98), vec![9, 108]);
+    // Restore between page 1 and page 2: page 2 at after=108 misses anchor 109 -> restarts at 0.
+    assert_eq!(run_case(true, false, 101), vec![9, 108, 0]);
+    // Pagination cap (64 full pages without finishing): fails closed and hides rev 1.
+    assert_eq!(run_case(false, false, 6398).len(), 64);
+    // Malformed initial short page (scanned_through < last event): does not poison cache;
+    // falls back to live refresh (after=9 -> caches seq 13), then next query verifies anchor 13 (after=12).
+    assert_eq!(run_case(false, true, 2), vec![9, 12]);
 }

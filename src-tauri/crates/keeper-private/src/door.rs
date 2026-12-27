@@ -99,11 +99,23 @@ struct CachedHistory {
     last_event: (u128, String),
 }
 
+/// Parses a canonical decimal sequence number (`"0"` or `[1-9][0-9]*`).
+fn canonical_seq(raw: &str) -> Option<u128> {
+    if raw == "0" {
+        return Some(0);
+    }
+    if raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u128>().ok()
+}
+
 /// Extracts `(seq, event_id)` from one `files.history` event item when valid
-/// (`seq >= 1` and non-empty `id`), used to prove continuity on incremental refresh.
+/// (canonical `seq >= 1` and non-empty `id`), used to prove continuity across
+/// page boundaries and incremental cache refreshes.
 fn event_anchor(item: &Value) -> Option<(u128, String)> {
     let event = item.get("event")?;
-    let seq = event.get("seq")?.as_str()?.parse::<u128>().ok()?;
+    let seq = canonical_seq(event.get("seq")?.as_str()?)?;
     if seq == 0 {
         return None;
     }
@@ -112,6 +124,42 @@ fn event_anchor(item: &Value) -> Option<(u128, String)> {
         return None;
     }
     Some((seq, id.to_owned()))
+}
+
+/// Validates a single `files.history` response page against the contract:
+/// `events` array within `limit`, canonical `scanned_through >= after_seq`,
+/// strictly ascending event sequences `> after_seq` with valid `(seq, id)` and
+/// `ops` arrays, `scanned_through >= last_event.seq`, and `scanned_through ==
+/// last_event.seq` when full (`events.len() == limit`).
+fn validate_history_page(
+    page: &Map<String, Value>,
+    after_seq: u128,
+    limit: usize,
+) -> Option<(&[Value], u128)> {
+    let events = page.get("events")?.as_array()?;
+    if events.len() > limit {
+        return None;
+    }
+    let scanned_seq = canonical_seq(page.get("scanned_through")?.as_str()?)?;
+    if scanned_seq < after_seq {
+        return None;
+    }
+    let mut prev_seq = after_seq;
+    for item in events {
+        let (seq, _) = event_anchor(item)?;
+        if seq <= prev_seq {
+            return None;
+        }
+        item.get("ops")?.as_array()?;
+        prev_seq = seq;
+    }
+    if scanned_seq < prev_seq {
+        return None;
+    }
+    if events.len() == limit && (events.is_empty() || scanned_seq != prev_seq) {
+        return None;
+    }
+    Some((events.as_slice(), scanned_seq))
 }
 
 type Held = Arc<Mutex<Option<Kept>>>;
@@ -1066,12 +1114,13 @@ impl Lesser {
 
     /// Reconstruct or incrementally advance chronological filename-role history
     /// for `entity_id` through the live server's head via the raw inner replica.
-    /// When `base` is provided, starts at `after = base.last_event.0 - 1` and
-    /// requires the first returned event to match `base.last_event` exactly
-    /// (`(seq, event_id)`), restarting cleanly from `"0"` if continuity cannot
-    /// be proved (for example after a server restore where `scanned_through` is
-    /// `max(after, head.seq)`). Marks `incomplete` on transport/malformed/empty
-    /// page errors or pagination caps so filtering fails closed.
+    /// Continuity is anchored to `(seq, event_id)` on BOTH cache refreshes and
+    /// every multi-page boundary: each anchored request starts at `after = seq - 1`
+    /// and requires `events[0]` to match `(seq, event_id)` exactly, restarting
+    /// cleanly from `"0"` if continuity cannot be proved (e.g. a server restore
+    /// under `scanned_through = max(after, head.seq)` or divergent event ID).
+    /// Marks `incomplete` on transport/malformed/empty page errors, repeated
+    /// continuity breaks, or pagination caps so filtering fails closed.
     fn fetch_entry_history(
         &self,
         entity_id: &str,
@@ -1079,21 +1128,21 @@ impl Lesser {
     ) -> (HistoryReplay, Option<(u128, String)>) {
         let mut attempt = base;
         for _ in 0..2 {
-            let (mut replay, mut after, mut expected_anchor, mut last_event) = match attempt.take()
-            {
-                Some(cached) if !cached.replay.is_incomplete() && cached.last_event.0 >= 1 => {
-                    let after = (cached.last_event.0 - 1).to_string();
-                    let anchor = cached.last_event.clone();
-                    (cached.replay, after, Some(anchor.clone()), Some(anchor))
-                }
-                _ => (HistoryReplay::default(), "0".to_owned(), None, None),
-            };
+            let (mut replay, mut after_seq, mut expected_anchor, mut last_event) =
+                match attempt.take() {
+                    Some(cached) if !cached.replay.is_incomplete() && cached.last_event.0 >= 1 => {
+                        let anchor = cached.last_event;
+                        let after_seq = anchor.0 - 1;
+                        (cached.replay, after_seq, Some(anchor.clone()), Some(anchor))
+                    }
+                    _ => (HistoryReplay::default(), 0_u128, None, None),
+                };
             let mut complete = false;
             let mut restarted = false;
             for _ in 0..HISTORY_PAGES {
                 let params = json!({
                     "version": 1,
-                    "after": after,
+                    "after": after_seq.to_string(),
                     "limit": HISTORY_LIMIT,
                     "filter": { "entity_id": entity_id },
                 });
@@ -1101,49 +1150,31 @@ impl Lesser {
                     replay.mark_incomplete();
                     return (replay, None);
                 };
-                let Some(page) = pages.first() else {
-                    // Empty row collection is a malformed response (matches `keeper-files`),
-                    // never proof of completion; fail closed.
-                    replay.mark_incomplete();
-                    return (replay, None);
-                };
-                let Some(events) = page.get("events").and_then(Value::as_array) else {
-                    replay.mark_incomplete();
-                    return (replay, None);
-                };
-                let Some(scanned) = page.get("scanned_through").and_then(Value::as_str) else {
-                    replay.mark_incomplete();
-                    return (replay, None);
-                };
-                let Ok(scanned_seq) = scanned.parse::<u128>() else {
-                    replay.mark_incomplete();
-                    return (replay, None);
-                };
-                let after_seq = after.parse::<u128>().ok().unwrap_or(0);
-                if scanned_seq < after_seq {
-                    if expected_anchor.is_some() {
-                        restarted = true;
-                        break;
-                    }
+                if pages.len() != 1 {
+                    // Empty or multi-row collection is a malformed response (matches
+                    // `keeper-files`), never proof of completion; fail closed.
                     replay.mark_incomplete();
                     return (replay, None);
                 }
-
-                let mut max_item_seq = 0_u128;
-                for item in events {
-                    if let Some(seq) = item
-                        .get("event")
-                        .and_then(|e| e.get("seq"))
+                let page = &pages[0];
+                // Detect non-contract server rollback where `scanned_through < after_seq`
+                // before rejecting malformed pages.
+                if expected_anchor.is_some()
+                    && page
+                        .get("scanned_through")
                         .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<u128>().ok())
-                    {
-                        max_item_seq = max_item_seq.max(seq);
-                    }
+                        .and_then(canonical_seq)
+                        .is_some_and(|scanned_seq| scanned_seq < after_seq)
+                {
+                    restarted = true;
+                    break;
                 }
-                if scanned_seq < max_item_seq {
+                let Some((events, _scanned_seq)) =
+                    validate_history_page(page, after_seq, HISTORY_LIMIT)
+                else {
                     replay.mark_incomplete();
                     return (replay, None);
-                }
+                };
 
                 let mut start_idx = 0;
                 if let Some(anchor) = expected_anchor.take() {
@@ -1183,12 +1214,20 @@ impl Lesser {
                     complete = true;
                     break;
                 }
-                if scanned_seq <= after_seq {
-                    // Full page did not advance cursor: cannot prove completion.
+                // Full page: carry the last event's `(seq, event_id)` as the
+                // continuity anchor into the next page (`after = seq - 1`) so a
+                // restore or divergence between pages is detected and rebuilt.
+                let Some(next_anchor) = events.last().and_then(event_anchor) else {
+                    replay.mark_incomplete();
+                    return (replay, None);
+                };
+                let next_after = next_anchor.0.saturating_sub(1);
+                if next_after <= after_seq {
                     replay.mark_incomplete();
                     return (replay, None);
                 }
-                after = scanned.to_owned();
+                after_seq = next_after;
+                expected_anchor = Some(next_anchor);
             }
             if restarted {
                 continue;
@@ -1263,22 +1302,22 @@ impl Lesser {
         let single_entity = filter
             .and_then(|f| f.get("entity_id"))
             .and_then(Value::as_str);
-        let first_events = rows
-            .first()
-            .and_then(|row| row.get("events"))
-            .and_then(Value::as_array);
-        let page_is_complete = rows.len() == 1
-            && after_is_zero
-            && !has_narrow_filter
-            && limit
-                .zip(first_events)
-                .is_some_and(|(lim, events)| events.len() < lim);
+        let valid_complete_events = if rows.len() == 1 && after_is_zero && !has_narrow_filter {
+            limit
+                .and_then(|lim| {
+                    validate_history_page(&rows[0], 0, lim).filter(|(events, _)| events.len() < lim)
+                })
+                .map(|(events, _)| events)
+        } else {
+            None
+        };
+        let page_is_complete = valid_complete_events.is_some();
 
         let mut histories: HashMap<String, Arc<EntryHistory>> = HashMap::new();
-        if page_is_complete && single_entity.is_none() {
+        if let (Some(first_events), None) = (valid_complete_events, single_entity) {
             let mut replays: HashMap<String, HistoryReplay> = HashMap::new();
             let mut anchors: HashMap<String, Option<(u128, String)>> = HashMap::new();
-            for item in first_events.into_iter().flatten() {
+            for item in first_events {
                 let item_anchor = event_anchor(item);
                 for op in item
                     .get("ops")
@@ -1310,10 +1349,13 @@ impl Lesser {
             }
         } else {
             for eid in &observed {
-                if page_is_complete && single_entity == Some(eid.as_str()) {
+                if let (true, Some(first_events)) = (
+                    page_is_complete && single_entity == Some(eid.as_str()),
+                    valid_complete_events,
+                ) {
                     let mut replay = HistoryReplay::default();
                     let mut last_event = None;
-                    for item in first_events.into_iter().flatten() {
+                    for item in first_events {
                         let mut matched = false;
                         for op in item
                             .get("ops")
