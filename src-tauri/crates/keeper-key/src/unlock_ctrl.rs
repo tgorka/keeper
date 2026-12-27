@@ -189,7 +189,7 @@ pub async fn send_ctrl_timeout<T: Serialize>(
         let mut offset = 0;
         let mut fd_to_send = attached_fd;
         while offset < frame.len() {
-            let written = stream
+            let written = match stream
                 .async_io(Interest::WRITABLE, || {
                     let slice = [IoSlice::new(&frame[offset..])];
                     let fds = fd_to_send.map(|fd| [fd]);
@@ -211,7 +211,12 @@ pub async fn send_ctrl_timeout<T: Serialize>(
                     )
                     .map_err(io::Error::from)
                 })
-                .await?;
+                .await
+            {
+                Ok(written) => written,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
             if written == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,

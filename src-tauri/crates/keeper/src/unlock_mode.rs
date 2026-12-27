@@ -251,26 +251,53 @@ struct DirIdentity {
     uid: u32,
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ParentIdentity {
+    dev: u64,
+    ino: u64,
+}
+
 static EPHEMERAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Validate `$XDG_RUNTIME_DIR` (absolute, non-symlink directory owned by the
 /// current effective UID with exact mode `0700`) or fall back cleanly to
 /// `std::env::temp_dir()`.
+///
+/// Strips trailing `/` separators before `symlink_metadata` (and rejects `"/"`
+/// itself) so a symlink spelled with a trailing slash (e.g. `"/tmp/link/"`) is
+/// inspected as the symlink itself rather than traversing into its target.
 #[cfg(unix)]
 fn resolve_ephemeral_base(xdg_runtime_dir: Option<&OsStr>) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::MetadataExt as _;
 
     let euid = rustix::process::geteuid().as_raw();
     xdg_runtime_dir
-        .map(PathBuf::from)
-        .filter(|dir| {
-            dir.is_absolute()
-                && std::fs::symlink_metadata(dir).is_ok_and(|meta| {
-                    meta.is_dir()
-                        && !meta.file_type().is_symlink()
-                        && meta.uid() == euid
-                        && (meta.mode() & 0o7777) == 0o700
-                })
+        .and_then(|raw| {
+            let bytes = raw.as_bytes();
+            if !bytes.starts_with(b"/") {
+                return None;
+            }
+            let last_non_slash = bytes.iter().rposition(|&b| b != b'/')?;
+            let trimmed = &bytes[..=last_non_slash];
+            if trimmed.is_empty() {
+                return None;
+            }
+            let dir = PathBuf::from(OsStr::from_bytes(trimmed));
+            if !dir.is_absolute() {
+                return None;
+            }
+            let meta = std::fs::symlink_metadata(&dir).ok()?;
+            if meta.is_dir()
+                && !meta.file_type().is_symlink()
+                && meta.uid() == euid
+                && (meta.mode() & 0o7777) == 0o700
+            {
+                Some(dir)
+            } else {
+                None
+            }
         })
         .unwrap_or_else(std::env::temp_dir)
 }
@@ -278,6 +305,28 @@ fn resolve_ephemeral_base(xdg_runtime_dir: Option<&OsStr>) -> PathBuf {
 #[cfg(not(unix))]
 fn resolve_ephemeral_base(_xdg_runtime_dir: Option<&OsStr>) -> PathBuf {
     std::env::temp_dir()
+}
+
+#[cfg(unix)]
+fn stat_matches_parent(st: &rustix::fs::Stat, expected: ParentIdentity) -> bool {
+    #[allow(clippy::useless_conversion)]
+    let dev_ok = u64::try_from(st.st_dev).ok() == Some(expected.dev);
+    #[allow(clippy::useless_conversion)]
+    let ino_ok = u64::try_from(st.st_ino).ok() == Some(expected.ino);
+    dev_ok && ino_ok
+}
+
+#[cfg(unix)]
+fn stat_matches_leaf(st: &rustix::fs::Stat, expected: DirIdentity, euid: u32) -> bool {
+    #[allow(clippy::useless_conversion)]
+    let dev_ok = u64::try_from(st.st_dev).ok() == Some(expected.dev);
+    #[allow(clippy::useless_conversion)]
+    let ino_ok = u64::try_from(st.st_ino).ok() == Some(expected.ino);
+    rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory
+        && dev_ok
+        && ino_ok
+        && st.st_uid == expected.uid
+        && st.st_uid == euid
 }
 
 #[cfg(unix)]
@@ -329,11 +378,18 @@ fn remove_dir_contents_at(dir_fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()>
 /// `WebKitCache`, `hsts-storage.sqlite`, or `storage/salt` into the real
 /// `data_dir` (`INV-6`, `INV-7`).
 ///
-/// Cleanup is idempotent (`AtomicBool`) and identity-guarded (`(dev, ino, uid)`,
-/// `O_NOFOLLOW | O_DIRECTORY`, and `fstat`) so swapped or already-cleaned paths
-/// are never removed.
+/// Cleanup is parent-FD anchored (`open`/`fstat` on parent, `openat`/`statat`/
+/// `unlinkat` with `O_NOFOLLOW | O_DIRECTORY` on leaf) and marks `cleaned` ONLY
+/// upon confirmed removal, already-absent leaf, or definitive identity refusal,
+/// so transient errors while WebKit is still tearing down retry on exit/drop.
 struct EphemeralWebviewDir {
     path: PathBuf,
+    #[cfg(unix)]
+    parent_path: PathBuf,
+    #[cfg(unix)]
+    parent_identity: ParentIdentity,
+    #[cfg(unix)]
+    leaf_name: std::ffi::CString,
     #[cfg(unix)]
     identity: DirIdentity,
     cleaned: AtomicBool,
@@ -347,129 +403,286 @@ impl EphemeralWebviewDir {
     }
 
     fn create_in(base: &Path) -> io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-
         let pid = std::process::id();
         let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        for attempt in 0..64u32 {
-            let candidate = base.join(format!("keeper-unlock-{pid}-{seq:x}-{nonce:x}-{attempt}"));
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            builder.mode(0o700);
-            match builder.create(&candidate) {
-                Ok(()) => {
-                    #[cfg(unix)]
-                    {
-                        let euid = rustix::process::geteuid().as_raw();
-                        let meta = std::fs::symlink_metadata(&candidate)?;
-                        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != euid {
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{fstat, mkdirat, open, statat, AtFlags, FileType, Mode, OFlags};
+
+            let parent_path = std::fs::canonicalize(base)?;
+            let parent_fd = open(
+                &parent_path,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io::Error::from)?;
+            let parent_st = fstat(&parent_fd).map_err(io::Error::from)?;
+            #[allow(clippy::useless_conversion)]
+            let parent_dev = u64::try_from(parent_st.st_dev)
+                .map_err(|_| io::Error::other("parent st_dev out of range"))?;
+            #[allow(clippy::useless_conversion)]
+            let parent_ino = u64::try_from(parent_st.st_ino)
+                .map_err(|_| io::Error::other("parent st_ino out of range"))?;
+            let parent_identity = ParentIdentity {
+                dev: parent_dev,
+                ino: parent_ino,
+            };
+            let euid = rustix::process::geteuid().as_raw();
+
+            for attempt in 0..64u32 {
+                let leaf_str = format!("keeper-unlock-{pid}-{seq:x}-{nonce:x}-{attempt}");
+                let leaf_name = std::ffi::CString::new(leaf_str.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "invalid ephemeral leaf name")
+                })?;
+                match mkdirat(
+                    &parent_fd,
+                    leaf_name.as_c_str(),
+                    Mode::from_bits_truncate(0o700),
+                ) {
+                    Ok(()) => {
+                        let st =
+                            statat(&parent_fd, leaf_name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW)
+                                .map_err(io::Error::from)?;
+                        if FileType::from_raw_mode(st.st_mode) != FileType::Directory
+                            || st.st_uid != euid
+                        {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
                                 "created ephemeral unlock webview directory failed identity check",
                             ));
                         }
+                        #[allow(clippy::useless_conversion)]
+                        let leaf_dev = u64::try_from(st.st_dev)
+                            .map_err(|_| io::Error::other("leaf st_dev out of range"))?;
+                        #[allow(clippy::useless_conversion)]
+                        let leaf_ino = u64::try_from(st.st_ino)
+                            .map_err(|_| io::Error::other("leaf st_ino out of range"))?;
                         let identity = DirIdentity {
-                            dev: meta.dev(),
-                            ino: meta.ino(),
-                            uid: meta.uid(),
+                            dev: leaf_dev,
+                            ino: leaf_ino,
+                            uid: st.st_uid,
                         };
                         return Ok(Self {
-                            path: candidate,
+                            path: parent_path.join(&leaf_str),
+                            parent_path,
+                            parent_identity,
+                            leaf_name,
                             identity,
                             cleaned: AtomicBool::new(false),
                         });
                     }
-                    #[cfg(not(unix))]
-                    {
+                    Err(rustix::io::Errno::EXIST) => continue,
+                    Err(error) => return Err(io::Error::from(error)),
+                }
+            }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate ephemeral unlock webview directory",
+            ))
+        }
+
+        #[cfg(not(unix))]
+        {
+            for attempt in 0..64u32 {
+                let candidate =
+                    base.join(format!("keeper-unlock-{pid}-{seq:x}-{nonce:x}-{attempt}"));
+                match std::fs::DirBuilder::new().create(&candidate) {
+                    Ok(()) => {
                         return Ok(Self {
                             path: candidate,
                             cleaned: AtomicBool::new(false),
                         });
                     }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error),
                 }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
             }
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate ephemeral unlock webview directory",
+            ))
         }
-        Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not allocate ephemeral unlock webview directory",
-        ))
     }
 
     fn path(&self) -> &Path {
         &self.path
     }
 
-    #[cfg(unix)]
-    fn matches_path_identity(&self) -> bool {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let euid = rustix::process::geteuid().as_raw();
-        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
-            return false;
-        };
-        meta.is_dir()
-            && !meta.file_type().is_symlink()
-            && meta.dev() == self.identity.dev
-            && meta.ino() == self.identity.ino
-            && meta.uid() == self.identity.uid
-            && meta.uid() == euid
-    }
-
     fn cleanup(&self) {
-        if self.cleaned.swap(true, Ordering::AcqRel) {
+        if self.cleaned.load(Ordering::Acquire) {
             return;
         }
         #[cfg(unix)]
         {
-            use rustix::fs::{fstat, open, Mode, OFlags};
+            use rustix::fs::{fstat, open, openat, statat, unlinkat, AtFlags, Mode, OFlags};
 
-            if !self.matches_path_identity() {
-                tracing::warn!(
-                    path = %self.path.display(),
-                    "refusing to clean ephemeral unlock directory: path identity changed or missing"
-                );
-                return;
-            }
-            let Ok(dir_fd) = open(
-                &self.path,
+            let parent_fd = match open(
+                &self.parent_path,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::empty(),
-            ) else {
-                return;
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => {
+                    self.cleaned.store(true, Ordering::Release);
+                    return;
+                }
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    tracing::warn!(
+                        path = %self.parent_path.display(),
+                        "refusing to clean ephemeral unlock directory: parent replaced by symlink or non-directory"
+                    );
+                    self.cleaned.store(true, Ordering::Release);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %self.parent_path.display(),
+                        "transient error opening ephemeral unlock parent directory; will retry"
+                    );
+                    return;
+                }
             };
+
+            let parent_st = match fstat(&parent_fd) {
+                Ok(st) => st,
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.parent_path.display(), "transient fstat error on ephemeral parent; will retry");
+                    return;
+                }
+            };
+            if !stat_matches_parent(&parent_st, self.parent_identity) {
+                tracing::warn!(
+                    path = %self.parent_path.display(),
+                    "refusing to clean ephemeral unlock directory: parent (dev, ino) changed"
+                );
+                self.cleaned.store(true, Ordering::Release);
+                return;
+            }
+
             let euid = rustix::process::geteuid().as_raw();
-            let Ok(st) = fstat(&dir_fd) else {
-                return;
+            match statat(
+                &parent_fd,
+                self.leaf_name.as_c_str(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(st) => {
+                    if !stat_matches_leaf(&st, self.identity, euid) {
+                        tracing::warn!(
+                            path = %self.path.display(),
+                            "refusing to clean ephemeral unlock directory: leaf identity changed"
+                        );
+                        self.cleaned.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => {
+                    self.cleaned.store(true, Ordering::Release);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.path.display(), "transient statat error on ephemeral leaf; will retry");
+                    return;
+                }
+            }
+
+            let leaf_fd = match openat(
+                &parent_fd,
+                self.leaf_name.as_c_str(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => {
+                    self.cleaned.store(true, Ordering::Release);
+                    return;
+                }
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    tracing::warn!(
+                        path = %self.path.display(),
+                        "refusing to clean ephemeral unlock directory: leaf swapped for symlink or non-directory"
+                    );
+                    self.cleaned.store(true, Ordering::Release);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.path.display(), "transient openat error on ephemeral leaf; will retry");
+                    return;
+                }
             };
-            #[allow(clippy::useless_conversion)]
-            let dev_matches = u64::try_from(st.st_dev).ok() == Some(self.identity.dev);
-            #[allow(clippy::useless_conversion)]
-            let ino_matches = u64::try_from(st.st_ino).ok() == Some(self.identity.ino);
-            if !dev_matches || !ino_matches || st.st_uid != self.identity.uid || st.st_uid != euid {
+
+            let leaf_st = match fstat(&leaf_fd) {
+                Ok(st) => st,
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.path.display(), "transient fstat error on ephemeral leaf; will retry");
+                    return;
+                }
+            };
+            if !stat_matches_leaf(&leaf_st, self.identity, euid) {
                 tracing::warn!(
                     path = %self.path.display(),
-                    "refusing to clean ephemeral unlock directory: opened fd identity mismatch"
+                    "refusing to clean ephemeral unlock directory: opened leaf fd identity mismatch"
                 );
+                self.cleaned.store(true, Ordering::Release);
                 return;
             }
-            if let Err(error) = remove_dir_contents_at(dir_fd.as_fd()) {
-                tracing::warn!(%error, path = %self.path.display(), "could not empty ephemeral unlock directory");
+
+            if let Err(error) = remove_dir_contents_at(leaf_fd.as_fd()) {
+                tracing::warn!(%error, path = %self.path.display(), "transient error emptying ephemeral unlock directory; will retry");
+                return;
             }
-            drop(dir_fd);
-            if self.matches_path_identity() {
-                let _ = std::fs::remove_dir(&self.path);
+            drop(leaf_fd);
+
+            match statat(
+                &parent_fd,
+                self.leaf_name.as_c_str(),
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(st) => {
+                    if !stat_matches_leaf(&st, self.identity, euid) {
+                        tracing::warn!(
+                            path = %self.path.display(),
+                            "refusing to remove ephemeral unlock directory: leaf identity changed before unlinkat"
+                        );
+                        self.cleaned.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => {
+                    self.cleaned.store(true, Ordering::Release);
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.path.display(), "transient statat error before unlinkat; will retry");
+                    return;
+                }
+            }
+
+            match unlinkat(&parent_fd, self.leaf_name.as_c_str(), AtFlags::REMOVEDIR) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {
+                    self.cleaned.store(true, Ordering::Release);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.path.display(), "transient unlinkat error on ephemeral leaf; will retry");
+                }
             }
         }
         #[cfg(not(unix))]
         {
-            let _ = std::fs::remove_dir_all(&self.path);
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => self.cleaned.store(true, Ordering::Release),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    self.cleaned.store(true, Ordering::Release);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, path = %self.path.display(), "transient error removing ephemeral unlock directory; will retry");
+                }
+            }
         }
     }
 }
@@ -1427,8 +1640,10 @@ mod tests {
         let fallback = std::env::temp_dir();
         let tmp = tempfile::tempdir().unwrap();
 
-        // 1. Missing or relative $XDG_RUNTIME_DIR -> falls back to temp_dir.
+        // 1. Missing, root ("/"), or relative $XDG_RUNTIME_DIR -> falls back to temp_dir.
         assert_eq!(resolve_ephemeral_base(None), fallback);
+        assert_eq!(resolve_ephemeral_base(Some(OsStr::new("/"))), fallback);
+        assert_eq!(resolve_ephemeral_base(Some(OsStr::new("///"))), fallback);
         assert_eq!(
             resolve_ephemeral_base(Some(OsStr::new("relative/runtime"))),
             fallback
@@ -1456,20 +1671,38 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(resolve_ephemeral_base(Some(file.as_os_str())), fallback);
 
-        // 4. Valid absolute 0700 directory owned by current euid -> accepted.
+        // 4. Valid absolute 0700 directory owned by current euid -> accepted
+        //    (both with and without a trailing slash, normalized cleanly).
         let good = tmp.path().join("good-runtime");
         std::fs::create_dir(&good).unwrap();
         std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(resolve_ephemeral_base(Some(good.as_os_str())), good);
+        let good_with_slash = format!("{}/", good.display());
+        assert_eq!(
+            resolve_ephemeral_base(Some(OsStr::new(&good_with_slash))),
+            good
+        );
 
-        // 5. Symlink pointing to the valid 0700 directory -> rejected.
+        // 5. Symlink pointing to the valid 0700 directory -> rejected BOTH
+        //    without and with trailing slashes (must never traverse symlink!).
         let link = tmp.path().join("runtime-link");
         symlink(&good, &link).unwrap();
         assert_eq!(resolve_ephemeral_base(Some(link.as_os_str())), fallback);
+        let link_with_slash = format!("{}/", link.display());
+        assert_eq!(
+            resolve_ephemeral_base(Some(OsStr::new(&link_with_slash))),
+            fallback,
+            "trailing-slash symlink must not traverse into target"
+        );
+        let link_with_slashes = format!("{}///", link.display());
+        assert_eq!(
+            resolve_ephemeral_base(Some(OsStr::new(&link_with_slashes))),
+            fallback
+        );
     }
 
     #[test]
-    fn ephemeral_cleanup_refuses_swapped_leaf_and_is_idempotent() {
+    fn ephemeral_cleanup_refuses_swapped_leaf_retries_transient_and_is_idempotent() {
         use std::os::unix::fs::{symlink, PermissionsExt as _};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1477,8 +1710,8 @@ mod tests {
         std::fs::create_dir(&base).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        // 1. Normal cleanup deletes nested subdirs/files and removes leaf,
-        //    WITHOUT following an internal symlink to an outside directory.
+        // 1. Normal cleanup deletes nested subdirs/files and removes leaf via
+        //    parent-FD `unlinkat`, WITHOUT following an internal symlink.
         let outside = tmp.path().join("outside-target");
         std::fs::create_dir(&outside).unwrap();
         let outside_sentinel = outside.join("keep.txt");
@@ -1509,7 +1742,40 @@ mod tests {
         );
         std::fs::remove_dir_all(&leaf1).unwrap();
 
-        // 3. Swapped directory identity ((dev, ino) changed): cleanup refuses.
+        // 3. Transient failure retry: if a nested directory temporarily blocks
+        //    removal (e.g. WebKit still active / read-only subdir), `cleanup()`
+        //    must NOT permanently latch `cleaned = true`, so a subsequent
+        //    `cleanup()` / `Drop` retries and removes the leaf cleanly.
+        let dir_retry = EphemeralWebviewDir::create_in(&base).unwrap();
+        let leaf_retry = dir_retry.path().to_path_buf();
+        let busy_sub = leaf_retry.join("busy-sub");
+        std::fs::create_dir(&busy_sub).unwrap();
+        std::fs::write(busy_sub.join("in-flight.tmp"), b"busy").unwrap();
+        std::fs::set_permissions(&busy_sub, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        dir_retry.cleanup();
+        assert!(
+            leaf_retry.exists(),
+            "leaf should remain after transient EACCES on busy subdir"
+        );
+
+        // Clear the transient blocker and retry cleanup.
+        std::fs::set_permissions(&busy_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir_retry.cleanup();
+        assert!(
+            !leaf_retry.exists(),
+            "second cleanup() must retry after transient error and remove the leaf"
+        );
+        // Once succeeded, `cleaned` is latched so recreating at the path stays safe.
+        std::fs::create_dir(&leaf_retry).unwrap();
+        let post_retry_sentinel = leaf_retry.join("reused-after-retry.txt");
+        std::fs::write(&post_retry_sentinel, b"stay").unwrap();
+        drop(dir_retry);
+        assert!(post_retry_sentinel.is_file());
+        std::fs::remove_dir_all(&leaf_retry).unwrap();
+
+        // 4. Swapped directory identity ((dev, ino) changed under parent-FD):
+        //    cleanup refuses and latches `cleaned = true` so Drop also refuses.
         let dir2 = EphemeralWebviewDir::create_in(&base).unwrap();
         let leaf2 = dir2.path().to_path_buf();
         let moved_away = tmp.path().join("moved-orig");
@@ -1519,6 +1785,7 @@ mod tests {
         std::fs::write(&swapped_sentinel, b"do not delete").unwrap();
 
         dir2.cleanup();
+        drop(dir2);
         assert!(
             swapped_sentinel.is_file(),
             "cleanup must refuse to delete a directory whose (dev, ino) changed"
@@ -1526,7 +1793,8 @@ mod tests {
         std::fs::remove_dir_all(&leaf2).unwrap();
         std::fs::remove_dir_all(&moved_away).unwrap();
 
-        // 4. Leaf replaced by a symlink: cleanup refuses and leaves target intact.
+        // 5. Leaf replaced by a symlink under parent-FD: cleanup refuses and
+        //    leaves both symlink and outside target intact.
         let dir3 = EphemeralWebviewDir::create_in(&base).unwrap();
         let leaf3 = dir3.path().to_path_buf();
         std::fs::remove_dir(&leaf3).unwrap();

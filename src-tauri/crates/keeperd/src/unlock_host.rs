@@ -63,6 +63,12 @@ struct ActiveUnlock {
     tx: mpsc::Sender<(CtrlToUnlock, Option<OwnedFd>)>,
 }
 
+#[derive(Default)]
+struct ActiveState {
+    entry: Option<ActiveUnlock>,
+    shutting_down: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AcceptedUnlock {
     child_id: u64,
@@ -82,10 +88,11 @@ pub(crate) struct UnlockHost {
     /// Monotonic epoch bumped whenever `serve_protected` establishes a fresh
     /// `Locked` `Line` or invalidates an attempt (rollback / close_all).
     locked_epoch: AtomicU64,
-    /// Serializes active-window check, child spawn, and handle publication so
-    /// two concurrent `open_window` calls can never launch two unlock windows.
-    /// No channel `.await` ever runs while this mutex is held.
-    active: AsyncMutex<Option<ActiveUnlock>>,
+    /// Serializes active-window check, shutdown gate, child spawn, and handle
+    /// publication so concurrent `open_window` calls can never launch two
+    /// unlock windows and no helper can spawn once shutdown begins. Only
+    /// non-blocking `try_send` runs while this mutex is held (deadlock-free).
+    active: AsyncMutex<ActiveState>,
     /// Explicit `(child_id, attempt_id, epoch)` confirmation received from an
     /// unlock child whose `P`/`R` was accepted by `keeper-key`.
     accepted: Mutex<Option<AcceptedUnlock>>,
@@ -147,7 +154,7 @@ impl UnlockHost {
             retry_line,
             next_id: AtomicU64::new(1),
             locked_epoch: AtomicU64::new(1),
-            active: AsyncMutex::new(None),
+            active: AsyncMutex::new(ActiveState::default()),
             accepted: Mutex::new(None),
             consumed: Mutex::new(None),
             accepted_notify: Notify::new(),
@@ -194,18 +201,23 @@ impl UnlockHost {
         // it holds a live `State::Locked` line before we lend a `key_fd`.
         let line_ready = self.sync_line_reconnect().await;
 
-        // Hold `self.active` across check, spawn, and publish so concurrent
-        // `open_window` calls can never start two unlock processes. Only
-        // non-blocking `try_send` runs under this mutex (deadlock-free).
-        let mut active = self.active.lock().await;
-        if let Some(entry) = active.as_ref() {
+        // Hold `self.active` across shutdown gate, check, spawn, and publish so
+        // concurrent `open_window` calls can never start two unlock processes
+        // and no helper can spawn once shutdown begins. Only non-blocking
+        // `try_send` runs under this mutex (deadlock-free).
+        let mut state = self.active.lock().await;
+        if state.shutting_down {
+            let (locked_state, _) = (self.inspect)(&self.data_dir);
+            return Err(locked_fallback_error(locked_state));
+        }
+        if let Some(entry) = state.entry.as_ref() {
             match entry.tx.try_send((CtrlToUnlock::Focus, None)) {
                 Ok(()) | Err(TrySendError::Full(_)) => {
                     return Ok(serde_json::json!({"window": "focused"}));
                 }
                 Err(TrySendError::Closed(_)) => {
                     let stale_id = entry.id;
-                    *active = None;
+                    state.entry = None;
                     self.clear_accepted_for(stale_id);
                 }
             }
@@ -243,7 +255,7 @@ impl UnlockHost {
         ));
 
         self.clear_all_accepted();
-        *active = Some(ActiveUnlock {
+        state.entry = Some(ActiveUnlock {
             id,
             epoch,
             last_attempt_id: 0,
@@ -259,7 +271,7 @@ impl UnlockHost {
             drivers.retain(|handle| !handle.is_finished());
             drivers.push(driver);
         }
-        drop(active);
+        drop(state);
 
         Ok(serde_json::json!({"window": "started"}))
     }
@@ -346,8 +358,8 @@ impl UnlockHost {
                             let has_key_line = opt_fd.is_some();
                             if diag == UnlockDiag::Ready && has_key_line {
                                 let epoch = self.current_epoch();
-                                let mut slot = self.active.lock().await;
-                                if let Some(entry) = slot.as_mut() {
+                                let mut state = self.active.lock().await;
+                                if let Some(entry) = state.entry.as_mut() {
                                     if entry.id == id {
                                         entry.epoch = epoch;
                                     }
@@ -372,8 +384,8 @@ impl UnlockHost {
                             }
                             let current_epoch = self.current_epoch();
                             let valid = {
-                                let mut slot = self.active.lock().await;
-                                if let Some(entry) = slot.as_mut() {
+                                let mut state = self.active.lock().await;
+                                if let Some(entry) = state.entry.as_mut() {
                                     if entry.id == id
                                         && entry.epoch == current_epoch
                                         && attempt_id > entry.last_attempt_id
@@ -421,28 +433,18 @@ impl UnlockHost {
         drop(outbound);
         drop(started.ctrl);
         {
-            let mut slot = self.active.lock().await;
-            if slot.as_ref().is_some_and(|entry| entry.id == id) {
-                *slot = None;
+            let mut state = self.active.lock().await;
+            if state.entry.as_ref().is_some_and(|entry| entry.id == id) {
+                state.entry = None;
             }
         }
         self.clear_accepted_for(id);
 
-        // Apply the bounded wait -> kill -> reap deadline on ALL termination
-        // paths (normal Opened/Close, EOF, read error, write error/timeout,
-        // and shutdown) so no stalled helper can ever hang or outlive `keeperd`.
-        if tokio::time::timeout(self.exit_timeout, started.child.wait())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                target: "keeper::daemon",
-                timeout_ms = self.exit_timeout.as_millis(),
-                "unlock window did not exit within grace deadline; terminating it"
-            );
-            let _ = started.child.kill().await;
-            let _ = started.child.wait().await;
-        }
+        // Apply bounded wait -> bounded kill -> bounded reap on ALL termination
+        // paths (normal Opened/Close, EOF, read/write error, write timeout,
+        // wait error, and shutdown) so no stalled helper can ever hang or
+        // outlive `keeperd`.
+        reap_child(&mut started.child, self.exit_timeout).await;
     }
 
     fn clear_accepted_for(&self, id: u64) {
@@ -469,8 +471,8 @@ impl UnlockHost {
         expected_epoch: u64,
     ) -> Option<Option<String>> {
         let active_id = {
-            let slot = self.active.lock().await;
-            match slot.as_ref() {
+            let state = self.active.lock().await;
+            match state.entry.as_ref() {
                 Some(entry) if entry.epoch == expected_epoch => Some(entry.id),
                 Some(_) => None,
                 None => return None,
@@ -512,6 +514,7 @@ impl UnlockHost {
                 .active
                 .lock()
                 .await
+                .entry
                 .as_ref()
                 .is_some_and(|entry| entry.id == active_id && entry.epoch == expected_epoch);
             if !still_active {
@@ -535,6 +538,7 @@ impl UnlockHost {
             .active
             .lock()
             .await
+            .entry
             .as_ref()
             .map(|entry| entry.tx.clone());
         if let Some(tx) = tx {
@@ -552,6 +556,7 @@ impl UnlockHost {
             .active
             .lock()
             .await
+            .entry
             .as_ref()
             .map(|entry| entry.tx.clone());
         if let Some(tx) = tx {
@@ -563,28 +568,105 @@ impl UnlockHost {
         }
     }
 
-    /// Close any active unlock window cleanly during shutdown or external open
-    /// and await bounded kill+reap of every tracked unlock driver before
-    /// returning (so no helper process can outlive `keeperd`).
+    /// Permanently latch `shutting_down = true` under the `active` mutex so no
+    /// concurrent or pending `open_window` can spawn a new helper once
+    /// `keeperd` starts shutting down (call BEFORE closing `retry_rx`).
+    pub(crate) async fn begin_shutdown(&self) {
+        self.begin_locked_epoch();
+        let mut state = self.active.lock().await;
+        state.shutting_down = true;
+    }
+
+    /// Close any active unlock window cleanly during external open, transition,
+    /// or shutdown, draining tracked driver handles in a loop until none remain.
     pub(crate) async fn close_all(&self) {
         self.begin_locked_epoch();
-        let (entry, handles) = {
-            let mut active = self.active.lock().await;
-            let entry = active.take();
-            let mut drivers = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
-            let handles = std::mem::take(&mut *drivers);
-            (entry, handles)
-        };
-        if let Some(entry) = entry {
-            let _ = tokio::time::timeout(
-                self.write_timeout,
-                entry.tx.send((CtrlToUnlock::Close, None)),
-            )
-            .await;
-            drop(entry.tx);
+        loop {
+            let (entry, handles) = {
+                let mut state = self.active.lock().await;
+                let entry = state.entry.take();
+                let mut drivers = self.drivers.lock().unwrap_or_else(PoisonError::into_inner);
+                let handles = std::mem::take(&mut *drivers);
+                (entry, handles)
+            };
+            if entry.is_none() && handles.is_empty() {
+                break;
+            }
+            if let Some(entry) = entry {
+                let _ = tokio::time::timeout(
+                    self.write_timeout,
+                    entry.tx.send((CtrlToUnlock::Close, None)),
+                )
+                .await;
+                drop(entry.tx);
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
         }
-        for handle in handles {
-            let _ = handle.await;
+    }
+
+    /// Terminal shutdown helper: latch `shutting_down = true` under `active`
+    /// and drain all active helpers/drivers until every child is dead and reaped.
+    pub(crate) async fn shutdown(&self) {
+        self.begin_shutdown().await;
+        self.close_all().await;
+    }
+}
+
+/// Wait up to `timeout` for `child` to exit cleanly; on either timeout OR a
+/// wait error, force-terminate and reap under bounded `tokio::time::timeout`
+/// deadlines, logging any error or timeout.
+async fn reap_child(child: &mut tokio::process::Child, timeout: Duration) {
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(_status)) => return,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                %error,
+                "unlock window wait returned an error; forcing termination"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                timeout_ms = timeout.as_millis(),
+                "unlock window did not exit within grace deadline; terminating it"
+            );
+        }
+    }
+    match tokio::time::timeout(timeout, child.kill()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                %error,
+                "unlock window kill returned an error"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                timeout_ms = timeout.as_millis(),
+                "unlock window kill timed out"
+            );
+        }
+    }
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(_status)) => {}
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                %error,
+                "unlock window post-kill wait returned an error"
+            );
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                timeout_ms = timeout.as_millis(),
+                "unlock window post-kill wait timed out"
+            );
         }
     }
 }
@@ -839,5 +921,97 @@ mod tests {
             started_at.elapsed()
         );
         retry_task.abort();
+    }
+
+    /// Micro-fix 3: once `begin_shutdown()` latches `shutting_down = true`
+    /// under `active` (before `retry_rx` closes), an in-flight `open_window`
+    /// racing with shutdown MUST refuse to spawn any helper (even
+    /// `ServiceUnavailable`), and zero helpers may survive `close_all()`.
+    #[tokio::test]
+    async fn shutdown_gate_refuses_racing_open_window_and_spawns_zero_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("spawned.marker");
+        let script = write_script(
+            dir.path(),
+            "must-not-spawn.sh",
+            &format!(
+                "#!/usr/bin/env bash\n\
+                 echo $$ > '{}'\n\
+                 exec sleep 30\n",
+                marker.display()
+            ),
+        );
+        let starter = starter_for_script(&script);
+        let (host, mut retry_rx) = test_host(
+            dir.path(),
+            Some(starter),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        );
+
+        // Launch an `open_window` that parks inside `sync_line_reconnect()`.
+        let open_host = Arc::clone(&host);
+        let open_task = tokio::spawn(async move { open_host.handle_open_window(None).await });
+
+        // Wait until `handle_open_window` reaches `retry_rx`.
+        let ack = tokio::time::timeout(Duration::from_secs(2), retry_rx.recv())
+            .await
+            .expect("open_window should send retry sync")
+            .expect("retry_rx open");
+
+        // Exactly as `keeperd` shutdown does: latch `begin_shutdown()` BEFORE
+        // closing/answering `retry_rx`, then run `close_all()`.
+        host.begin_shutdown().await;
+        retry_rx.close();
+        let _ = ack.send(false);
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), open_task)
+            .await
+            .expect("racing open_window should finish promptly")
+            .expect("open_task did not panic");
+        assert!(
+            reply.is_err(),
+            "racing open_window during shutdown must be refused, got {reply:?}"
+        );
+
+        host.close_all().await;
+
+        // A subsequent `open_window` after shutdown must also be refused.
+        assert!(host.handle_open_window(None).await.is_err());
+        assert!(
+            !marker.exists(),
+            "no unlock helper may be spawned once shutdown begins"
+        );
+        assert!(host.drivers.lock().unwrap().is_empty());
+    }
+
+    /// Micro-fix 2: `reap_child` kills and reaps a stubborn child under
+    /// bounded timeouts and leaves zero live/zombie `/proc/<pid>`.
+    #[tokio::test]
+    async fn reap_child_bounds_grace_kill_and_post_kill_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = write_script(
+            dir.path(),
+            "reap-stubborn.sh",
+            "#!/usr/bin/env bash\ntrap '' TERM\nexec sleep 30\n",
+        );
+        let mut child = tokio::process::Command::new(&script)
+            .kill_on_drop(false)
+            .spawn()
+            .unwrap();
+        let pid = child.id().expect("child pid");
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+
+        let started = tokio::time::Instant::now();
+        reap_child(&mut child, Duration::from_millis(150)).await;
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "reap_child must leave {pid} dead and reaped"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "reap_child took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

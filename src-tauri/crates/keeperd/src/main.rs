@@ -846,6 +846,7 @@ mod desktop {
                 None
             } else {
                 let Some(lock) = held_lock.take() else {
+                    unlock_host.shutdown().await;
                     return (EXIT_FAILURE, None);
                 };
                 match LockedHeadless::start_with_open_window(
@@ -859,6 +860,7 @@ mod desktop {
                     }
                     Err(error) => {
                         tracing::error!("{error}");
+                        unlock_host.shutdown().await;
                         return (EXIT_FAILURE, None);
                     }
                 }
@@ -888,6 +890,7 @@ mod desktop {
                             if let Some(notifier) = notifier {
                                 notifier.notify("STOPPING=1");
                             }
+                            unlock_host.begin_shutdown().await;
                             retry_rx.close();
                             while let Ok(ack) = retry_rx.try_recv() {
                                 let _ = ack.send(false);
@@ -903,6 +906,7 @@ mod desktop {
                             if let Some(notifier) = notifier {
                                 notifier.notify("STOPPING=1");
                             }
+                            unlock_host.begin_shutdown().await;
                             retry_rx.close();
                             while let Ok(ack) = retry_rx.try_recv() {
                                 let _ = ack.send(false);
@@ -998,6 +1002,7 @@ mod desktop {
                         if let Some(notifier) = notifier {
                             notifier.notify("STOPPING=1");
                         }
+                        unlock_host.begin_shutdown().await;
                         retry_rx.close();
                         while let Ok(ack) = retry_rx.try_recv() {
                             let _ = ack.send(false);
@@ -1022,7 +1027,7 @@ mod desktop {
                 if let Some(headless) = locked_headless.take() {
                     let stopped = headless.stop_reporting().await;
                     if stopped.lock_kept {
-                        unlock_host.close_all().await;
+                        unlock_host.shutdown().await;
                         return (EXIT_FAILURE, Some(stopped));
                     }
                     held_lock = Some(stopped.lock);
@@ -1054,7 +1059,7 @@ mod desktop {
                             .send_failed(UnlockDiag::ServiceUnavailable)
                             .await;
                     }
-                    unlock_host.close_all().await;
+                    unlock_host.shutdown().await;
                     return (EXIT_FAILURE, Some(stopped));
                 }
                 stopped.lock
@@ -1071,7 +1076,7 @@ mod desktop {
                                 .send_failed(UnlockDiag::ServiceUnavailable)
                                 .await;
                         }
-                        unlock_host.close_all().await;
+                        unlock_host.shutdown().await;
                         return (EXIT_FAILURE, None);
                     }
                 }
@@ -1107,7 +1112,7 @@ mod desktop {
                                 .send_failed(UnlockDiag::ServiceUnavailable)
                                 .await;
                         }
-                        unlock_host.close_all().await;
+                        unlock_host.shutdown().await;
                         return (EXIT_FAILURE, None);
                     }
                 };
@@ -1194,7 +1199,7 @@ mod desktop {
                     let stopped = headless.stop_reporting().await;
                     let _ = sealed.lock(std::time::Duration::from_secs(5));
                     keyed.lock();
-                    unlock_host.close_all().await;
+                    unlock_host.shutdown().await;
                     return (EXIT_OK, Some(stopped));
                 }
                 OpenEnd::Shutting | OpenEnd::Gone => {
@@ -1222,6 +1227,7 @@ mod desktop {
                             target: "keeper::daemon",
                             "open keeperd could not release its lock cleanly during lock transition"
                         );
+                        unlock_host.shutdown().await;
                         return (EXIT_FAILURE, Some(stopped));
                     }
                     held_lock = Some(stopped.lock);

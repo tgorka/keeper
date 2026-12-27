@@ -1275,15 +1275,23 @@ async fn open_window_defaults_starts_locked_true_and_handles_restart_and_holder_
     );
 
     // 4. Terminate `keeper-key` -> `keeperd` closes stores and returns to `LockedHeadless`!
+    // Wait for `daemon2` itself to publish `daemon.ready ... state="locked"` (not
+    // just `keeper-cli` exit 5, which also fires via standalone fallback while
+    // `wire.sock` is unlinked mid-drain during `stop_reporting()`).
     assert_eq!(holder.terminate().code(), Some(0));
     assert!(
         until(SOON, || {
-            let (code, doc, _) = home.cli_json(&["app", "version"]);
-            code == Some(5) && doc["reason"] == json!(STATE_LOCKED)
+            daemon2
+                .lines()
+                .iter()
+                .any(|l| l.contains("daemon.ready") && l.contains("state=\"locked\""))
         }),
         "keeperd did not return to LockedHeadless when keeper-key died: {:?}",
         daemon2.lines()
     );
+    let (code, doc, _) = home.cli_json(&["app", "version"]);
+    assert_eq!(code, Some(5));
+    assert_eq!(doc["reason"], json!(STATE_LOCKED));
     // Bloker 4: after relocking within the same `keeperd` process, zero SQLite/store
     // file descriptors may remain open (proving no leaked `OnceLock` holds `state.db` or `a2ui.db`).
     let leftover_fds = open_store_fds(daemon2.pid());
