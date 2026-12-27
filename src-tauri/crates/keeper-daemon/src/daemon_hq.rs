@@ -503,6 +503,7 @@ impl DaemonHq {
         let task = tokio::spawn(async move {
             let first = this.checked(true).await;
             if let Some(Preflight::Silent(_)) = first {
+                this.hq.mark_holder_failed();
                 this.ready.store(true, Ordering::Release);
                 ended();
                 if !this.retried().await {
@@ -511,6 +512,9 @@ impl DaemonHq {
                 tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
             } else if first.is_none() {
                 // Stopped, or the check did not finish.
+                if !*this.stopping.borrow() {
+                    this.hq.mark_holder_failed();
+                }
                 this.ready.store(true, Ordering::Release);
                 ended();
                 return;

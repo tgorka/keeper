@@ -3,4 +3,4 @@
 /**
  * Whose domains are held here, as this device's own disk says.
  */
-export type HqHolderVm = { "kind": "nobody" } | { "kind": "person", server: string, actorId: string, clientId: string, };
+export type HqHolderVm = { "kind": "nobody" } | { "kind": "person", server: string, actorId: string, clientId: string, } | { "kind": "failed" };
