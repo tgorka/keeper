@@ -1,4 +1,5 @@
 import { toast } from "sonner";
+import { logFailure } from "@/lib/failure";
 import { type Box, EMPTY_BOX, isEmptyBox, moveBox, unionBox } from "@/lib/keeperbook/ink/geometry";
 import { GridIndex } from "@/lib/keeperbook/ink/grid-index";
 import {
@@ -563,9 +564,11 @@ export class Stage {
           next.act();
           done = true;
         }
-      } finally {
-        next.ended(done);
+      } catch (error: unknown) {
+        // The others that wait have nothing to do with it.
+        logFailure("keeperbook.waiting")(error);
       }
+      next.ended(done);
     }
   }
 

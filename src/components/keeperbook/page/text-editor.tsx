@@ -8,6 +8,7 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { workBegan } from "@/lib/draft-writes";
 import { newElementId } from "@/lib/keeperbook/format";
 import { TEXT_SIZES } from "@/lib/keeperbook/page-style";
 import { ELEMENT_ATTRIBUTE, type PageView } from "@/lib/keeperbook/tools";
@@ -313,6 +314,8 @@ export function TextEditor(props: TextEditorProps) {
       }),
       on("input", () => sync()),
       on("compositionstart", () => {
+        // The word is the keyboard's until it is done: nobody else can tell keeper of it.
+        workBegan();
         live.current.composing = true;
         live.current.before = { ...live.current.style, inner: readWords(root) };
       }),

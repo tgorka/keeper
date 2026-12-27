@@ -14,6 +14,7 @@ import {
   resetDraftWritesForTest,
   saveDraft,
   workBegan,
+  workLost,
   writesWhenAsked,
 } from "@/lib/draft-writes";
 import * as core from "@/lib/ipc/client";
@@ -1387,6 +1388,37 @@ it.each([
   await settle();
   expect(writer).toHaveBeenCalledTimes(2);
   expect(vi.mocked(windowEditsTold).mock.lastCall?.slice(0, 3)).toEqual([7, 41, kept]);
+  forget();
+  unmount();
+});
+
+it("does not say that all is written where something came to nothing meanwhile, and does the next time", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+  // It failed before anybody asked: the person was told then.
+  workLost();
+  await act(async () => write("initial note"));
+  await settle();
+  await act(async () => write("note words"));
+  let resolveNote = () => {};
+  send.mockImplementationOnce(
+    (report) =>
+      new Promise<ReportEditsVm>((done) => {
+        resolveNote = () => done(okReport(report));
+      }),
+  );
+  const forget = writesWhenAsked(async () => true);
+  say({ kind: "locking", page: 7, token: 51 });
+  await settle();
+  // Begun and lost between two questions: whoever is asked again has nothing left to tell of it.
+  workBegan();
+  workLost();
+  resolveNote();
+  await settle();
+  expect(vi.mocked(windowEditsTold).mock.lastCall?.slice(0, 3)).toEqual([7, 51, false]);
+  say({ kind: "locking", page: 7, token: 52 });
+  await settle();
+  expect(vi.mocked(windowEditsTold).mock.lastCall?.slice(0, 3)).toEqual([7, 52, true]);
   forget();
   unmount();
 });

@@ -287,6 +287,39 @@ describe("leaving a page", () => {
     expect(session.model.doc.elements.size).toBe(1);
   });
 
+  it("waits for a copy that was begun while the disk was asked", async () => {
+    const { session, onClose } = open();
+    const [kept, comes] = [later<void>(), later<boolean>()];
+    const flush = vi.spyOn(session, "flush").mockReturnValueOnce(kept.promise);
+    press("Shelf");
+    await settle();
+    act(() => void surface.props?.onComing?.(comes.promise));
+    await act(async () => kept.end());
+    await settle();
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => comes.end(true));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    // What it brought is on the disk too.
+    expect(flush).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks before it goes when what was on its way came to nothing", async () => {
+    const onHolds = vi.fn();
+    const { onClose } = open([], { onHolds });
+    const comes = later<boolean>();
+    act(() => void surface.props?.onComing?.(comes.promise));
+    expect(onHolds).toHaveBeenLastCalledWith(expect.objectContaining({ unkept: true }));
+    press("Shelf");
+    await act(async () => comes.end(false));
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent("did not come onto this page");
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onHolds).toHaveBeenLastCalledWith(expect.objectContaining({ unkept: false }));
+    fireEvent.click(screen.getByRole("button", { name: "Stay" }));
+    // It is over: the next time there is nothing to ask.
+    press("Shelf");
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  });
+
   it.each(["New page", "keeper link"])("is guarded for %s too", async (way) => {
     const { session, onNewPage } = open([textOn(5, '<a href="keeper://view/notes">notes</a>')]);
     fail(session);
@@ -411,13 +444,35 @@ describe("what keeper is told of work that comes late", () => {
     }
   });
 
+  it("says no where a second one failed while it waited for the first", async () => {
+    open();
+    const [first, second] = [later<boolean>(), later<boolean>()];
+    act(() => void surface.props?.onComing?.(first.promise));
+    const kept = finishAll();
+    act(() => void surface.props?.onComing?.(second.promise));
+    await act(async () => second.end(false));
+    await act(async () => first.end(true));
+    expect(await kept).toBe(false);
+    expect(await finishAll()).toBe(true);
+  });
+
+  it("is told of a word as the keyboard begins it", () => {
+    open();
+    act(() => surface.props?.onPlaceText?.({ x: 100, y: 100 }));
+    const before = chatDraftRevision();
+    fireEvent.compositionStart(screen.getByRole("textbox", { name: "Text box" }));
+    expect(chatDraftRevision()).toBeGreaterThan(before);
+  });
+
   it("is told of a stroke and of a picture as they begin, so that it asks again", async () => {
     open();
     let before = chatDraftRevision();
     act(() => surface.props?.onGesture?.("stroke"));
     expect(chatDraftRevision()).toBeGreaterThan(before);
     before = chatDraftRevision();
-    act(() => surface.props?.onGesture?.(null));
+    for (const looks of [null, "pan", null, "zoom", null] as const) {
+      act(() => surface.props?.onGesture?.(looks));
+    }
     expect(chatDraftRevision()).toBe(before);
     act(() => void surface.props?.onComing?.(Promise.resolve(true)));
     expect(chatDraftRevision()).toBeGreaterThan(before);

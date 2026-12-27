@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { workBegan } from "@/lib/draft-writes";
+import { workBegan, workLost } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import type { PageSaveState, PageSession } from "@/lib/keeperbook/types";
 import type { Unkept } from "./leave-dialog";
@@ -21,7 +21,7 @@ export interface Leaving {
    * answers `false`, came to nothing.
    */
   busyWith<T>(work: Promise<T>): Promise<T>;
-  /** Ends the text at once and waits for that work, not for ever; whether all of it came to something. Asks nobody. */
+  /** Ends the text at once and waits for that work, not for ever; whether it ended, and all of it came to something. Asks nobody. */
   putDown(): Promise<boolean>;
   /**
    * Goes when this device has everything, else asks. What the session said last may be older than the last words, so its state is
@@ -50,7 +50,9 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     return before;
   }, []);
   const waiting = useRef(false);
-  const work = useRef(new Set<Promise<boolean>>());
+  const work = useRef(new Set<Promise<void>>());
+  /** How much was begun so far, and how much of it came to nothing. */
+  const counts = useRef({ begun: 0, lost: 0 });
   const here = useRef(false);
   useEffect(() => {
     here.current = true;
@@ -64,37 +66,38 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
   latest.current = endText;
 
   const busyWith = useCallback(<T>(one: Promise<T>): Promise<T> => {
-    const ended = one.then(
-      (came) => came !== false,
-      () => false,
-    );
+    const lost = () => {
+      counts.current.lost += 1;
+      workLost();
+    };
+    const ended = one.then((came) => {
+      if (came === false) lost();
+    }, lost);
     work.current.add(ended);
+    counts.current.begun += 1;
     workBegan();
     void ended.then(() => work.current.delete(ended));
     return one;
   }, []);
 
-  /** What the work brings has to be on the page before the page is kept; whether all of it did. */
+  /** What the work brings has to be on the page before the page is kept. */
   const workEnds = useCallback(async () => {
-    let all = true;
-    while (work.current.size > 0) {
-      const came = await Promise.all(work.current);
-      all = all && came.every(Boolean);
-    }
-    return all;
+    while (work.current.size > 0) await Promise.all(work.current);
   }, []);
   const putDown = useCallback(async () => {
+    const { lost } = counts.current;
     latest.current();
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const patience = new Promise<false>((resolve) => {
-      timer = setTimeout(() => resolve(false), LEAVE_WAIT_MS);
+    const patience = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, LEAVE_WAIT_MS);
     });
-    const all = await Promise.race([workEnds(), patience]);
+    await Promise.race([workEnds(), patience]);
     clearTimeout(timer);
-    return all;
+    return work.current.size === 0 && counts.current.lost === lost;
   }, [workEnds]);
 
   const unkept = useCallback(async (): Promise<Unkept | null> => {
+    const { lost } = counts.current;
     latest.current();
     const timers: ReturnType<typeof setTimeout>[] = [];
     const told = () => {
@@ -106,8 +109,13 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
       timers.push(setTimeout(() => resolve("late"), LEAVE_WAIT_MS));
     });
     const kept = (async () => {
-      await workEnds();
-      await session.flush();
+      let seen: number;
+      do {
+        seen = counts.current.begun;
+        await workEnds();
+        await session.flush();
+        // Something may have been begun while the disk was asked.
+      } while (counts.current.begun !== seen);
       return "kept" as const;
     })().catch((error: unknown) => {
       logFailure("keeperbook.leave")(error);
@@ -117,8 +125,9 @@ export function useLeaving(session: PageSession, endText: () => void): Leaving {
     for (const timer of timers) clearTimeout(timer);
     const { save, notice } = session.state;
     if (answer === "failed" || notice === "device_failed") return "failed";
-    const unsure = work.current.size > 0 || save === "saving" || save === "unsaved";
-    return answer === "late" && unsure ? "saving" : null;
+    if (work.current.size > 0) return "saving";
+    if (answer === "late" && (save === "saving" || save === "unsaved")) return "saving";
+    return counts.current.lost === lost ? null : "lost";
   }, [session, workEnds]);
 
   const leave = useCallback(

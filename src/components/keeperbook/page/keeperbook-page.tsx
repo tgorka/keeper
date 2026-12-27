@@ -503,8 +503,21 @@ function OpenPage(props: KeeperbookPageProps) {
     [model, session, root, tools, touch, tell, writable],
   );
 
+  /** Copies from another page whose pictures are on their way. */
+  const [coming, setComing] = useState(0);
+  const onComing = useCallback(
+    (all: Promise<boolean>) => {
+      setComing((n) => n + 1);
+      const ended = () => {
+        if (here.current) setComing((n) => n - 1);
+      };
+      busyWith(all).then(ended, ended);
+    },
+    [busyWith],
+  );
+
   /** What only this window has: ink its device refused to keep, a picture that is not stored yet. */
-  const unkept = state.notice === "device_failed" || pending.length > 0;
+  const unkept = state.notice === "device_failed" || pending.length > 0 || coming > 0;
   const { onHolds } = props;
   useEffect(() => onHolds?.({ canLeave, unkept }), [onHolds, canLeave, unkept]);
   useEffect(() => () => onHolds?.(null), [onHolds]);
@@ -647,7 +660,8 @@ function OpenPage(props: KeeperbookPageProps) {
   const onGesture = useCallback(
     (gesture: SurfaceGesture | null) => {
       if (gesture !== null) {
-        workBegan();
+        // Who only looks around does nothing that could be lost.
+        if (gesture !== "pan" && gesture !== "zoom") workBegan();
         doings.current += 1;
         closeMenu();
       }
@@ -1251,7 +1265,7 @@ function OpenPage(props: KeeperbookPageProps) {
                   onRoom={(rows) => say(rowsWords(rows))}
                   onView={setView}
                   onTouch={touch}
-                  onComing={busyWith}
+                  onComing={onComing}
                   onPlaceText={placeText}
                   front={
                     <>

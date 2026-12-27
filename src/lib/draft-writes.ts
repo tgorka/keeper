@@ -100,6 +100,18 @@ export function workBegan(): void {
   queuedChatRevision += 1;
 }
 
+let lostRevision = 0;
+
+/** Something that was begun came to nothing. Whoever flushes from before that until after it does not say that all is kept. */
+export function workLost(): void {
+  lostRevision += 1;
+}
+
+/** Monotonic revision of {@link workLost}. */
+export function lostWorkRevision(): number {
+  return lostRevision;
+}
+
 /** Monotonic revision of queued or started chat draft writes, and of {@link workBegan}. */
 export function chatDraftRevision(): number {
   return queuedChatRevision + startedChatRevision;
