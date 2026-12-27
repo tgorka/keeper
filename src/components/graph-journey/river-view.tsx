@@ -337,7 +337,7 @@ function syntheticChildStone(
     role: "child",
     bank: focusId,
     tagged: hit.tagged,
-    view: { mode: "title", rows: 1, sort: "order", stored: false },
+    view: { mode: "title", rows: 1, sort: "updated", stored: false },
     collections: -1,
     entries: -1,
     rows: [],

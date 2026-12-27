@@ -319,7 +319,7 @@ describe("a notebook as a shelf on its stone", () => {
 describe("which rows are pages", () => {
   it("loses no row and doubles none, in every order", () => {
     const pages = shelf.entries;
-    for (const sort of ["order", "date", "title"]) {
+    for (const sort of ["updated", "order", "date", "title"]) {
       const { tiles: laid, rest } = layPages(pages, HITS, sort);
       const all = [...laid.map((one) => one.hit?.node.id), ...rest.map((one) => one.node.id)];
       expect(all.sort()).toEqual(HITS.map(({ node }) => node.id).sort());

@@ -146,6 +146,7 @@ pub use overlay::{
 };
 use plan::{collection_node, connectable, current, editable, update, Current};
 pub use plan::{describe, keep, kept, plan, plan_hand_in, plan_tie, plan_version, Joined, Planned};
+pub(crate) use store::UpdatedSchema;
 use store::{
     at_least, later, latest, number, object, placeholders, plus, quoted, text, EdgeRow, NodeRow,
 };

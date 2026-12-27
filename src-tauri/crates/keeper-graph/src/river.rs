@@ -7,13 +7,13 @@
 //! fence. The order is SQLite's (`json_extract` over the node's
 //! properties), so a page of a 97-entry collection is never read whole.
 //!
-//! **Priority** (D-54) is `keeper:priority`, a whole number 0–99, lower first.
-//! A bank's stones and a stone's rows are ordered by it, those without one
-//! last, then by the owner stone's sort, then title, then id. Where nobody
-//! chose a sort it is the title; while no member has a priority it is the
-//! drive's own order ([`Reader::unchosen`]). Its band is
-//! high at [`HIGH_AT`] or less, low at [`LOW_AT`] or more, normal otherwise,
-//! absent or not a valid priority. Anything below the frame's
+//! **Priority** (D-54, D-126) is `keeper:priority`, a whole number 0–99, lower
+//! first. A bank's stones and a stone's rows are ordered by it, those without
+//! one last, then by the owner stone's sort, then title, then id. Where nobody
+//! chose a sort it is `updated` (most recently updated first, by the later of
+//! the node's and its drive entry's `updated_event_id`, with missing times
+//! last). Its band is high at [`HIGH_AT`] or less, low at [`LOW_AT`] or more,
+//! normal otherwise, absent or not a valid priority. Anything below the frame's
 //! `min_priority`, or beyond the budget, is counted, never dropped silently.
 //!
 //! **A topic** (D-58) is a collection whose `keeper:tag` is a tag of one or
@@ -33,9 +33,9 @@
 //!
 //! **A stone's view** (RJ/AD-5) is its `okf:extra.keeper.view`: `mode`
 //! (`title`, `names`, `records`), `rows` (clamped to 1..=`graphRiverMaxRows`)
-//! and `sort` (`order`, `title`, `date` or a property key); each field absent
-//! or not valid reads as the layout's default (Journey `names` with 2 rows,
-//! Chart `title`; no sort chosen).
+//! and `sort` (`updated`, `order`, `title`, `date` or a property key); each
+//! field absent or not valid reads as the layout's default (Journey `names`
+//! with 2 rows, Chart `title`; no sort chosen, which sorts by `updated`).
 //!
 //! **Unknown is unknown** (E01-REQ-13): a focus, selected or inspected node
 //! that is not here answers [`RiverError::Unknown`], which the module words
@@ -69,7 +69,7 @@ use crate::protocol::okf::{
 use crate::protocol::tag::normalise;
 use crate::protocol::value::property_key;
 use crate::queue::{Binding, GraphQueue};
-use crate::ui::{self, Graph, Overlay, ReadError, NOT_HERE};
+use crate::ui::{self, Graph, Overlay, ReadError, UpdatedSchema, NOT_HERE};
 use crate::{times, writer};
 
 /// The relation a document's link is (`okf-profile.json`).
@@ -167,13 +167,60 @@ macro_rules! place_sql {
     };
 }
 
+/// The 10-character Crockford Base32 millisecond timestamp prefix of a valid
+/// 26-character ULID in SQL column `$col`, or `NULL` when absent or not a ULID.
+/// Lexicographic ASCII order over these 10 uppercase characters matches the
+/// 48-bit millisecond timestamp exactly, including exact millisecond ties.
+macro_rules! ulid_ts_sql {
+    ($col:expr) => {
+        concat!(
+            "(CASE WHEN length(",
+            $col,
+            ") = 26 AND substr(upper(",
+            $col,
+            "), 1, 1) BETWEEN '0' AND '7' \
+             AND upper(",
+            $col,
+            ") NOT GLOB '*[^0-9A-HJKMNP-TV-Z]*' \
+             THEN substr(upper(",
+            $col,
+            "), 1, 10) END)"
+        )
+    };
+}
+
+/// The 10-character ULID timestamp prefix of the `files_entries` row named by
+/// node `n` in the same domain (`file_ref::named`), looked up by primary key
+/// `files_entries.id`.
+macro_rules! file_updated_ts_sql {
+    () => {
+        concat!(
+            "(SELECT ",
+            ulid_ts_sql!("f.updated_event_id"),
+            " FROM files_entries f WHERE f.domain = n.graph AND f.id = (\
+             CASE WHEN n.kind = 'Resource' \
+               AND json_extract(n.properties, '$.\"$locator\".kind') = 'internal' \
+               AND json_type(n.properties, '$.\"$locator\".locator') = 'text' \
+               AND substr(json_extract(n.properties, '$.\"$locator\".locator'), 1, length(n.graph) + 7) = 'files:' || n.graph || '/' \
+               AND length(json_extract(n.properties, '$.\"$locator\".locator')) = length(n.graph) + 33 \
+               THEN substr(json_extract(n.properties, '$.\"$locator\".locator'), length(n.graph) + 8) \
+             WHEN n.kind = 'Collection' \
+               AND json_type(n.properties, '$.\"okf:directory\"') = 'text' \
+               AND substr(json_extract(n.properties, '$.\"okf:directory\"'), 1, length(n.graph) + 7) = 'files:' || n.graph || '/' \
+               AND length(json_extract(n.properties, '$.\"okf:directory\"')) = length(n.graph) + 33 \
+               THEN substr(json_extract(n.properties, '$.\"okf:directory\"'), length(n.graph) + 8) \
+             END))"
+        )
+    };
+}
+
 /// A node's columns as the river reads them (`n`): its number only when it
 /// is a valid priority, its module and its tag only when they are a
 /// collection's text, its date only when it is text or a number, its source
 /// only when that has a kind, its view only when it is an object. `names` is the
 /// text that would name an entry of the drive (`file_ref`), `place` what its edges
 /// say of it.
-pub(crate) const NODE: &str = concat!(
+const NODE: &str = concat!(
     "n.id AS id, n.kind AS kind, n.title AS title, ",
     number_sql!(),
     " AS number, \
@@ -196,6 +243,40 @@ pub(crate) const NODE: &str = concat!(
      CASE WHEN json_type(n.properties, '$.\"okf:extra\".keeper.view') = 'object' \
        THEN json_extract(n.properties, '$.\"okf:extra\".keeper.view') END AS view"
 );
+
+/// The SQL expression for `updated_ts` given which tables expose
+/// `updated_event_id` on this replica (D-126).
+fn updated_ts_sql(schema: UpdatedSchema) -> &'static str {
+    match (schema.nodes, schema.files) {
+        (true, true) => concat!(
+            "NULLIF(MAX(COALESCE(",
+            ulid_ts_sql!("n.updated_event_id"),
+            ", ''), COALESCE(",
+            file_updated_ts_sql!(),
+            ", '')), '')"
+        ),
+        (true, false) => ulid_ts_sql!("n.updated_event_id"),
+        (false, true) => file_updated_ts_sql!(),
+        (false, false) => "NULL",
+    }
+}
+
+/// [`NODE`] extended with `updated_ts` for `schema`.
+pub(crate) fn node_sql(schema: UpdatedSchema) -> String {
+    format!("{NODE}, {} AS updated_ts", updated_ts_sql(schema))
+}
+
+/// Milliseconds since 1970 decoded from a 10-character Crockford Base32 ULID
+/// timestamp prefix produced by [`updated_ts_sql`].
+fn ulid_prefix_ms(prefix: &str) -> Option<i64> {
+    if prefix.len() != 10 {
+        return None;
+    }
+    let mut full = String::with_capacity(26);
+    full.push_str(prefix);
+    full.push_str("0000000000000000");
+    ui::notes::written_at(&full)
+}
 
 /// The first keys of every order over [`NODE`]'s columns: lower first, and
 /// what has no priority after what has one.
@@ -377,9 +458,11 @@ pub(crate) fn number(value: &Value) -> Option<u8> {
         .map(|n| n as u8)
 }
 
-/// How a stone orders its rows and its bank (design note of story 1.1).
+/// How a stone orders its rows and its bank (design note of story 1.1, D-126).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Sort {
+    /// Later of the node's and its drive entry's `updated_event_id`, newest first.
+    Updated,
     /// The `contains` edge's `order_key`: the drive's own order.
     Order,
     Title,
@@ -392,6 +475,7 @@ pub(crate) enum Sort {
 impl Sort {
     pub(crate) fn parse(text: &str) -> Option<Self> {
         match text {
+            "updated" => Some(Self::Updated),
             "order" => Some(Self::Order),
             "title" => Some(Self::Title),
             "date" => Some(Self::Date),
@@ -404,6 +488,7 @@ impl Sort {
 
     fn name(&self) -> String {
         match self {
+            Self::Updated => "updated".to_owned(),
             Self::Order => "order".to_owned(),
             Self::Title => "title".to_owned(),
             Self::Date => "date".to_owned(),
@@ -412,28 +497,31 @@ impl Sort {
     }
 
     /// The sort key over `n` (node) and `e` (its `contains` edge), its
-    /// direction, and the JSON path it binds, if any.
-    pub(crate) fn sql(&self) -> (&'static str, &'static str, Option<String>) {
+    /// direction, and the JSON path it binds, if any. `None` for
+    /// [`Sort::Updated`], which orders directly by [`node_sql`]'s `updated_ts`
+    /// column without recomputing the lookup in `MIN(...)`.
+    pub(crate) fn sql(&self) -> Option<(&'static str, &'static str, Option<String>)> {
         match self {
-            Self::Order => ("json_extract(e.properties, '$.order_key')", "ASC", None),
-            Self::Title => ("n.title", "ASC", None),
-            Self::Date => (
+            Self::Updated => None,
+            Self::Order => Some(("json_extract(e.properties, '$.order_key')", "ASC", None)),
+            Self::Title => Some(("n.title", "ASC", None)),
+            Self::Date => Some((
                 "CASE WHEN json_type(n.properties, '$.\"okf:extra\".date') \
                    IN ('text', 'integer', 'real') \
                  THEN json_extract(n.properties, '$.\"okf:extra\".date') END",
                 "DESC",
                 None,
-            ),
-            Self::Property(key) => (
+            )),
+            Self::Property(key) => Some((
                 "json_extract(n.properties, ?)",
                 "ASC",
                 Some(format!("$.\"{key}\"")),
-            ),
+            )),
         }
     }
 }
 
-/// Whether `text` names a sort a frame may ask for: `order`, `title`,
+/// Whether `text` names a sort a frame may ask for: `updated`, `order`, `title`,
 /// `date` or a property key.
 #[must_use]
 pub fn sort_ok(text: &str) -> bool {
@@ -450,14 +538,13 @@ struct Overrides<'a> {
 }
 
 /// A stone's view: its stored `okf:extra.keeper.view` field by field over
-/// the layout's defaults, then the frame's overrides; `unchosen` is its sort
-/// where neither names one.
+/// the layout's defaults, then the frame's overrides; where neither names a
+/// sort, [`Sort::Updated`] (D-126).
 fn view_of(
     stored: Option<&Value>,
     layout: GraphRiverLayout,
     over: Overrides<'_>,
-    unchosen: impl FnOnce() -> Result<Sort, ReadError>,
-) -> Result<(GraphStoneViewVm, Sort), ReadError> {
+) -> (GraphStoneViewVm, Sort) {
     let mut mode = match layout {
         GraphRiverLayout::Journey => GraphStoneMode::Names,
         GraphRiverLayout::Chart => GraphStoneMode::Title,
@@ -488,7 +575,7 @@ fn view_of(
     }
     chosen = over.sort.and_then(Sort::parse).or(chosen);
     let sort_chosen = chosen.is_some();
-    let sort = chosen.map_or_else(unchosen, Ok)?;
+    let sort = chosen.unwrap_or(Sort::Updated);
     let view = GraphStoneViewVm {
         mode,
         rows: rows.clamp(1, RIVER_LIMITS.max_rows),
@@ -496,7 +583,7 @@ fn view_of(
         sort_chosen,
         stored: stored.is_some(),
     };
-    Ok((view, sort))
+    (view, sort)
 }
 
 /// Why property `key` is locked in the inspector.
@@ -607,6 +694,7 @@ impl Item {
                 date: text(row, "date"),
                 source: source.filter(|kind| kind != "internal"),
                 stands_for,
+                updated_ms: text(row, "updated_ts").as_deref().and_then(ulid_prefix_ms),
                 id,
             },
             view: text(row, "view").and_then(|raw| serde_json::from_str(&raw).ok()),
@@ -690,6 +778,26 @@ impl Reader<'_> {
         self.graph.query(sql, params)
     }
 
+    pub(crate) fn node_sql(&self) -> Result<String, ReadError> {
+        Ok(node_sql(self.graph.updated_schema()?))
+    }
+
+    /// Last update time of node `id` (active, archived or merged), decoded from
+    /// the later of `kg_nodes.updated_event_id` and its same-domain
+    /// `files_entries.updated_event_id` (D-126).
+    fn updated_ms(&self, id: &str) -> Result<Option<i64>, ReadError> {
+        let updated = updated_ts_sql(self.graph.updated_schema()?);
+        let sql = format!(
+            "SELECT {updated} AS updated_ts FROM kg_nodes n WHERE n.graph = ?1 AND n.id = ?2"
+        );
+        Ok(self
+            .query(&sql, &[json!(self.domain), json!(id)])?
+            .first()
+            .and_then(|row| text(row, "updated_ts"))
+            .as_deref()
+            .and_then(ulid_prefix_ms))
+    }
+
     /// [`held`] without what stands for a text from outside: that one is a part of
     /// the file beside it, and is neither listed nor counted.
     fn held(&self, owner: &Item) -> (String, Vec<Value>) {
@@ -712,8 +820,9 @@ impl Reader<'_> {
 
     /// Node `id`, when it is here and active.
     pub(crate) fn node(&self, id: &str) -> Result<Option<Item>, ReadError> {
+        let node = self.node_sql()?;
         let sql =
-            format!("SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.id = ?2 AND {ACTIVE}");
+            format!("SELECT {node} FROM kg_nodes n WHERE n.graph = ?1 AND n.id = ?2 AND {ACTIVE}");
         Ok(self
             .query(&sql, &[json!(self.domain), json!(id)])?
             .first()
@@ -723,8 +832,9 @@ impl Reader<'_> {
     /// The domain's root `Collection`: the one carrying
     /// `okf:profile_version`, else the first collection nothing contains.
     pub(crate) fn root(&self) -> Result<Option<Item>, ReadError> {
+        let node = self.node_sql()?;
         let profiled = format!(
-            "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+            "SELECT {node} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
              AND {ACTIVE} AND json_type(n.properties, '$.\"{PROFILE_VERSION}\"') IS NOT NULL \
              ORDER BY n.title, n.id LIMIT 1"
         );
@@ -735,7 +845,7 @@ impl Reader<'_> {
             return Ok(Some(root));
         }
         let top = format!(
-            "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+            "SELECT {node} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
              AND {ACTIVE} AND NOT EXISTS (SELECT 1 FROM kg_edges e WHERE e.graph = n.graph \
                AND e.to_id = n.id AND e.type = 'contains' AND e.lifecycle = 'active') \
              ORDER BY n.title, n.id LIMIT 1"
@@ -745,8 +855,9 @@ impl Reader<'_> {
 
     /// The domain's topics.
     pub(crate) fn topics(&self) -> Result<Vec<Item>, ReadError> {
+        let node = self.node_sql()?;
         let sql = format!(
-            "SELECT {NODE} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
+            "SELECT {node} FROM kg_nodes n WHERE n.graph = ?1 AND n.kind = 'Collection' \
              AND {ACTIVE} AND json_type(n.properties, '$.\"{TAG}\"') = 'text'"
         );
         let mut topics = self.items(&self.query(&sql, &[json!(self.domain)])?);
@@ -757,10 +868,11 @@ impl Reader<'_> {
     /// The active collections holding each of `children`, as
     /// `(child, collection)`, each child's by the collection's title, id.
     pub(crate) fn parents(&self, children: &[String]) -> Result<Vec<(String, Item)>, ReadError> {
+        let node = self.node_sql()?;
         let mut out = Vec::new();
         for chunk in children.chunks(CHUNK) {
             let sql = format!(
-                "SELECT e.to_id AS child, {NODE} FROM kg_edges e JOIN kg_nodes n \
+                "SELECT e.to_id AS child, {node} FROM kg_edges e JOIN kg_nodes n \
                    ON n.graph = e.graph AND n.id = e.from_id \
                  WHERE e.graph = ? AND e.type = 'contains' AND e.lifecycle = 'active' \
                  AND n.kind = 'Collection' AND {ACTIVE} AND e.to_id IN ({}) \
@@ -936,46 +1048,39 @@ impl Reader<'_> {
             return Ok(Vec::new());
         }
         let band = band_sql();
-        let (key, direction, path) = sort.sql();
+        let node = self.node_sql()?;
         let (held, bound) = self.held(owner);
         let (row, of_rows) = a_row_of(owner, self.domain);
-        let sql = format!(
-            "SELECT {NODE}, MIN({key}) AS sort_key FROM {held} e \
-               CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-             WHERE {ACTIVE}{row}{} AND {band} <= ? \
-             GROUP BY n.id \
-             ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, n.title, n.id \
-             LIMIT ? OFFSET ?",
-            which.filter()
-        );
-        let mut params: Vec<Value> = path.map(Value::String).into_iter().collect();
+        let (sql, mut params) = match sort.sql() {
+            None => (
+                format!(
+                    "SELECT {node} FROM {held} e \
+                       CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                     WHERE {ACTIVE}{row}{} AND {band} <= ? \
+                     GROUP BY n.id \
+                     ORDER BY {BY_NUMBER}, updated_ts DESC NULLS LAST, n.title, n.id \
+                     LIMIT ? OFFSET ?",
+                    which.filter()
+                ),
+                Vec::new(),
+            ),
+            Some((key, direction, path)) => (
+                format!(
+                    "SELECT {node}, MIN({key}) AS sort_key FROM {held} e \
+                       CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
+                     WHERE {ACTIVE}{row}{} AND {band} <= ? \
+                     GROUP BY n.id \
+                     ORDER BY {BY_NUMBER}, sort_key IS NULL, sort_key {direction}, n.title, n.id \
+                     LIMIT ? OFFSET ?",
+                    which.filter()
+                ),
+                path.map(Value::String).into_iter().collect(),
+            ),
+        };
         params.extend(bound);
         params.extend(of_rows);
         params.extend([json!(threshold), limit(count), limit(offset)]);
         Ok(self.items(&self.query(&sql, &params)?))
-    }
-
-    /// How `owner`'s members are sorted where nobody chose (D-54): by title,
-    /// and in the drive's own order while none of them all has a priority. The
-    /// members of a topic are what only carries its tag too (D-58); that has no
-    /// place in the drive's own order, and where nothing has, titles are it.
-    fn unchosen(&self, owner: &Item) -> Result<Sort, ReadError> {
-        let (held, mut bound) = self.held(owner);
-        let (row, of_rows) = a_row_of(owner, self.domain);
-        bound.extend(of_rows);
-        let (key, ..) = Sort::Order.sql();
-        let sql = format!(
-            "SELECT COUNT({key}) AS placed, COUNT({NUMBER}) AS numbered FROM {held} e \
-               CROSS JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.to_id \
-             WHERE {ACTIVE}{row}"
-        );
-        let rows = self.query(&sql, &bound)?;
-        let of = |key| rows.first().map_or(0, |row| count(row, key));
-        Ok(if of("placed") > 0 && of("numbered") == 0 {
-            Sort::Order
-        } else {
-            Sort::Title
-        })
     }
 
     /// `item`'s view in `layout`, `over` it what a frame asks for.
@@ -984,15 +1089,15 @@ impl Reader<'_> {
         item: &Item,
         layout: GraphRiverLayout,
         over: Overrides<'_>,
-    ) -> Result<(GraphStoneViewVm, Sort), ReadError> {
-        view_of(item.view.as_ref(), layout, over, || self.unchosen(item))
+    ) -> (GraphStoneViewVm, Sort) {
+        view_of(item.view.as_ref(), layout, over)
     }
 
     /// The sort `item`'s stone lists its members by: the one saved on it,
-    /// else [`Self::unchosen`].
-    pub(crate) fn sort_of(&self, item: &Item) -> Result<Sort, ReadError> {
-        let journey = GraphRiverLayout::Journey;
-        Ok(self.view(item, journey, Overrides::default())?.1)
+    /// else [`Sort::Updated`] (D-126).
+    pub(crate) fn sort_of(&self, item: &Item) -> Sort {
+        self.view(item, GraphRiverLayout::Journey, Overrides::default())
+            .1
     }
 
     /// A page of `owner`'s active members of every kind and priority, in the
@@ -1009,7 +1114,7 @@ impl Reader<'_> {
         let page = self.members(
             &owner,
             Which::Any,
-            &self.sort_of(&owner)?,
+            &self.sort_of(&owner),
             ALL,
             count,
             offset,
@@ -1096,8 +1201,9 @@ impl Reader<'_> {
         } else {
             ("to_id", "from_id")
         };
+        let node = self.node_sql()?;
         let sql = format!(
-            "SELECT DISTINCT {NODE} FROM kg_edges e CROSS JOIN kg_nodes n \
+            "SELECT DISTINCT {node} FROM kg_edges e CROSS JOIN kg_nodes n \
                ON n.graph = e.graph AND n.id = e.{far} \
              WHERE e.graph = ?1 AND e.{near} = ?2 AND e.type = '{relation}' \
              AND e.lifecycle = 'active' AND {ACTIVE} AND n.id <> ?2 \
@@ -1179,8 +1285,9 @@ impl Reader<'_> {
         } else {
             "e.type <> 'contains'"
         };
+        let node = self.node_sql()?;
         let sql = format!(
-            "SELECT e.id AS edge_id, e.type AS relation, {NODE} FROM kg_edges e JOIN kg_nodes n \
+            "SELECT e.id AS edge_id, e.type AS relation, {node} FROM kg_edges e JOIN kg_nodes n \
                ON n.graph = e.graph AND n.id = e.from_id \
              WHERE e.graph = ?1 AND e.to_id = ?2 AND {only} AND e.lifecycle = 'active' \
              AND {ACTIVE} ORDER BY e.type, {BY_NUMBER}, n.title, n.id LIMIT ?3"
@@ -1517,7 +1624,7 @@ struct Builder<'r, 'a> {
 }
 
 impl Builder<'_, '_> {
-    fn view(&self, item: &Item) -> Result<(GraphStoneViewVm, Sort), ReadError> {
+    fn view(&self, item: &Item) -> (GraphStoneViewVm, Sort) {
         self.reader.view(
             item,
             self.layout,
@@ -1533,7 +1640,7 @@ impl Builder<'_, '_> {
     fn sort(&self, item: &Item) -> Result<Sort, ReadError> {
         match self.placed.iter().find(|p| p.item.id() == item.id()) {
             Some(placed) => Ok(placed.sort.clone()),
-            None => Ok(self.view(item)?.1),
+            None => Ok(self.view(item).1),
         }
     }
 
@@ -1549,7 +1656,7 @@ impl Builder<'_, '_> {
         if !self.drawn.insert(item.node.id.clone()) {
             return Ok(false);
         }
-        let (view, sort) = self.view(&item)?;
+        let (view, sort) = self.view(&item);
         self.placed.push(Placed {
             item,
             role,
@@ -2131,11 +2238,7 @@ pub fn view_node(
             .and_then(|e| e.get("keeper"))
             .and_then(|k| k.get("view"));
         let journey = GraphRiverLayout::Journey;
-        let unchosen = || match reader.node(&node.id)? {
-            Some(item) => reader.unchosen(&item),
-            None => Ok(Sort::Title),
-        };
-        Some(view_of(stored, journey, Overrides::default(), unchosen)?.0)
+        Some(view_of(stored, journey, Overrides::default()).0)
     } else {
         None
     };
@@ -2210,6 +2313,11 @@ pub fn view_node(
         Some(_) => times::of(&graph, source, &node.id)?,
         None => None,
     };
+    let updated_ms = if node.revision.is_some() {
+        reader.updated_ms(&node.id)?
+    } else {
+        None
+    };
     // A commit may have landed since the description was read.
     let sentence = level::on_stones(&reader, std::slice::from_ref(&node.id), None)?
         .sentences
@@ -2232,6 +2340,7 @@ pub fn view_node(
             date,
             source: outside,
             stands_for,
+            updated_ms,
         },
         description: node.description.clone(),
         sentence,

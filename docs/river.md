@@ -105,9 +105,10 @@ together on the right bank.
 | History | a stone of its own | how many visits are kept | where you were, by day, the newest first; each leads there again; `Remove`, `Empty the history`, and `Remember where I was`, on at first |
 
 - **What matters most comes first.** Folders and files are listed by their priority, 00 to 99, lower first, and then
-  by title; what has none comes last. 00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector
-  shows the number and sets high, normal or low (20, 50, 80); a stone's Sort says what follows the priority. While
-  nothing in a folder has a priority, a drive's things stand in that drive's own order, until you choose a sort.
+  by last updated (newest first) and title; what has no priority comes last ([D-126](decisions/D-126-the-river-sorts-by-last-updated-after-priority.md)).
+  00 to 33 is high, 67 to 99 low, and low folders wait behind Reveal. The Inspector shows the number and sets high,
+  normal or low (20, 50, 80); a stone's Sort (`Updated`, `Date`, `Title`, `Order`) says what follows the priority, and a
+  saved sort stays as chosen.
 - **The Inspector says when a thing was made and changed.** The summary shows the local day and age of both `Created`
   and `Modified`. **All properties** adds the time and, where this device knows it, whether it was you, another
   person, an agent or a program. This device cannot yet name who changed a file itself. A date the document gives
