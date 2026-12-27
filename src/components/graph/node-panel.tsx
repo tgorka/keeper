@@ -260,161 +260,187 @@ function NodeHeader({
   busy: boolean;
   edit: Edit;
 }) {
-  const [editing, setEditing] = useState<"title" | "description" | null>(null);
+  type NodeField = "title" | "description";
+  const [editing, setEditing] = useState<NodeField | null>(null);
   const [title, setTitle] = useState(node.title);
   const [description, setDescription] = useState(node.description ?? "");
   const [confirm, setConfirm] = useState(false);
-  // The one field that is open, when it holds another text than the node.
-  const draftKey = (field: "title" | "description") => JSON.stringify([domain, node.id, field]);
+  // Two independent per-field draft holders (`title` and `description`) so switching between
+  // fields never drops or loosens an unsaved edit or `A -> B -> A` revert in the other field.
+  const draftKey = (field: NodeField) => JSON.stringify([domain, node.id, field]);
   const openingToken = useRef({});
-  const draftWords = useRef<{
-    field: "title" | "description";
-    words: HeldWords;
-    version: number;
-  } | null>(null);
-  const inFlightSave = useRef<{
-    field: "title" | "description";
-    words: HeldWords | null;
-    version: number;
-    value: string;
-  } | null>(null);
+  const draftWords = useRef<Record<NodeField, { words: HeldWords; version: number } | null>>({
+    title: null,
+    description: null,
+  });
+  const inFlightSave = useRef<
+    Record<NodeField, { words: HeldWords | null; version: number; value: string } | null>
+  >({
+    title: null,
+    description: null,
+  });
   /**
-   * Server-accepted value for a field whose `edit()` already succeeded while `reload()` has not
-   * yet delivered the updated prop. Keeps an `A -> B -> A` revert dirty and rescue-eligible across
-   * the window between `edit()` resolving `true` and props catching up to `B`.
+   * Server-accepted value per field whose `edit()` already succeeded while `reload()` has not
+   * yet delivered the updated prop. Stays active even after closing the field until props move
+   * past `priorProp`, so re-opening before delayed reload and reverting `B -> A` still compares
+   * against `B` instead of stale prop `A`.
    */
-  const acceptedBaseline = useRef<{ field: "title" | "description"; value: string } | null>(null);
-  const propBaseline = (field: "title" | "description") =>
-    field === "title" ? node.title : (node.description ?? "");
-  const baselineFor = (field: "title" | "description") => {
-    const accepted = acceptedBaseline.current;
-    if (accepted !== null && accepted.field === field) {
-      if (propBaseline(field) === accepted.value) {
-        acceptedBaseline.current = null;
+  const acceptedBaseline = useRef<Record<NodeField, { value: string; priorProp: string } | null>>({
+    title: null,
+    description: null,
+  });
+  const latestPropsRef = useRef({ title: node.title, description: node.description ?? "" });
+  latestPropsRef.current = { title: node.title, description: node.description ?? "" };
+  const propBaseline = (field: NodeField) => latestPropsRef.current[field];
+  const baselineFor = (field: NodeField) => {
+    const accepted = acceptedBaseline.current[field];
+    if (accepted !== null) {
+      if (propBaseline(field) !== accepted.priorProp) {
+        acceptedBaseline.current[field] = null;
       } else {
         return accepted.value;
       }
     }
     return propBaseline(field);
   };
-  const ensureNodeDraft = (field: "title" | "description") => {
-    if (draftWords.current !== null && draftWords.current.field === field) {
-      return draftWords.current;
-    }
-    const prev = draftWords.current;
-    if (prev !== null && !isHeldInDrafts(prev.words)) {
-      prev.words.loosen();
+  const ensureNodeDraft = (field: NodeField) => {
+    const existing = draftWords.current[field];
+    if (existing !== null) {
+      return existing;
     }
     const next = {
-      field,
       words: new HeldWords("node", draftKey(field), () => `${node.title} (${field})`),
       version: 0,
     };
-    draftWords.current = next;
+    draftWords.current[field] = next;
     return next;
   };
   /**
    * Settle either the exact `(expectedWords, version)` saved by a completed request (never touching
    * a newer edit `v2` — including an `A -> B -> A` revert — or a fresh holder opened after Cancel),
-   * or the active holder on explicit cancel/revert. Returns `true` only when no newer unsettled
-   * edit remains open for `field`.
+   * or the active holder for `field` on explicit cancel/revert. Returns `true` only when no newer
+   * unsettled edit remains open for `field`.
    */
   const settleNodeDraft = (
-    field: "title" | "description",
+    field: NodeField,
     expectedWords?: HeldWords | null,
     version?: number,
   ): boolean => {
     if (expectedWords !== undefined) {
       const ver = version ?? 0;
       if (expectedWords !== null && ver > 0) settleDraft(expectedWords, ver);
-      const current = draftWords.current;
+      const current = draftWords.current[field];
       if (current === null) return true;
-      if (current.field !== field || current.words !== expectedWords) return false;
+      if (current.words !== expectedWords) return false;
       if (current.version > ver) return false;
-      draftWords.current = null;
+      draftWords.current[field] = null;
       return true;
     }
-    const current = draftWords.current;
-    if (current === null || current.field !== field) return true;
+    const current = draftWords.current[field];
+    if (current === null) return true;
     if (current.version > 0) settleDraft(current.words, current.version);
-    draftWords.current = null;
+    draftWords.current[field] = null;
     return true;
   };
-  const bindDraft = useKeptDraft(() => {
-    if (editing === null) return null;
-    const text = editing === "title" ? title : description;
-    const was = baselineFor(editing);
-    const saving = inFlightSave.current;
-    const savingThis = saving !== null && saving.field === editing;
-    if (savingThis) {
+  const draftForField = (field: NodeField) => {
+    const text = field === "title" ? title : description;
+    const saving = inFlightSave.current[field];
+    const current = draftWords.current[field];
+    const isOpen = editing === field;
+    const hasDraft = current !== null && current.version > 0;
+    if (!isOpen && !hasDraft) return null;
+    if (saving !== null) {
       // Compare against the in-flight submitted value (`B`), NOT the pre-save prop (`A`), so
-      // reverting `A -> B -> A` while `B` is saving remains rescue-eligible on lock/leave.
-      const current = draftWords.current;
+      // reverting `A -> B -> A` while `B` is saving remains rescue-eligible on lock/leave/switch.
       if (
         text === saving.value &&
-        (current === null ||
-          (current.field === editing &&
-            current.words === saving.words &&
-            current.version <= saving.version))
+        (current === null || (current.words === saving.words && current.version <= saving.version))
       ) {
         return null;
       }
-      const entry = ensureNodeDraft(editing);
+      const entry = ensureNodeDraft(field);
       return {
-        key: draftKey(editing),
-        kind: "node",
+        key: draftKey(field),
+        kind: "node" as const,
         text,
-        name: `${node.title} (${editing})`,
+        base: saving.value,
+        name: `${node.title} (${field})`,
         words: entry.words,
         version: entry.version || 1,
       };
     }
+    const was = baselineFor(field);
     if (text === was) return null;
-    const entry = ensureNodeDraft(editing);
+    const entry = ensureNodeDraft(field);
     return {
-      key: draftKey(editing),
-      kind: "node",
+      key: draftKey(field),
+      kind: "node" as const,
       text,
-      name: `${node.title} (${editing})`,
+      base: was,
+      name: `${node.title} (${field})`,
       words: entry.words,
       version: entry.version || 1,
     };
-  });
+  };
+  const bindTitleDraft = useKeptDraft(() => draftForField("title"));
+  const bindDescriptionDraft = useKeptDraft(() => draftForField("description"));
   useEffect(
     () => () => {
-      const current = draftWords.current;
-      if (current !== null && !isHeldInDrafts(current.words)) {
-        current.words.loosen();
+      for (const field of ["title", "description"] as const) {
+        const current = draftWords.current[field];
+        if (current !== null && !isHeldInDrafts(current.words)) {
+          current.words.loosen();
+        }
       }
     },
     [],
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: another node is another header (its key)
   useEffect(() => {
-    const accepted = acceptedBaseline.current;
-    if (accepted !== null && propBaseline(accepted.field) === accepted.value) {
-      acceptedBaseline.current = null;
+    for (const field of ["title", "description"] as const) {
+      const accepted = acceptedBaseline.current[field];
+      if (accepted !== null && propBaseline(field) !== accepted.priorProp) {
+        acceptedBaseline.current[field] = null;
+      }
     }
-    const [aTitle, aDescription] = [
-      takeDraft(draftKey("title"), openingToken.current),
-      takeDraft(draftKey("description"), openingToken.current),
-    ];
+    const aTitle = takeDraft(draftKey("title"), openingToken.current);
+    const aDescription = takeDraft(draftKey("description"), openingToken.current);
+    const titleHasLocalDraft =
+      draftWords.current.title !== null && draftWords.current.title.version > 0;
+    const descHasLocalDraft =
+      draftWords.current.description !== null && draftWords.current.description.version > 0;
+
     if (aTitle) {
-      draftWords.current = { field: "title", words: aTitle.words, version: aTitle.version };
-    } else if (aDescription) {
-      draftWords.current = {
-        field: "description",
+      draftWords.current.title = { words: aTitle.words, version: aTitle.version };
+      if (aTitle.base !== undefined && aTitle.base !== node.title) {
+        acceptedBaseline.current.title = { value: aTitle.base, priorProp: node.title };
+      }
+      setTitle(aTitle.text);
+    } else if (!titleHasLocalDraft && acceptedBaseline.current.title === null) {
+      setTitle(node.title);
+    }
+
+    if (aDescription) {
+      draftWords.current.description = {
         words: aDescription.words,
         version: aDescription.version,
       };
-    } else if (draftWords.current !== null && draftWords.current.version > 0) {
-      // A newer edit (`v2`, including an `A -> B -> A` revert) is still open while a reload
-      // from `v1` arrived: preserve the newer edit instead of overwriting it.
-      return;
+      const propDesc = node.description ?? "";
+      if (aDescription.base !== undefined && aDescription.base !== propDesc) {
+        acceptedBaseline.current.description = { value: aDescription.base, priorProp: propDesc };
+      }
+      setDescription(aDescription.text);
+    } else if (!descHasLocalDraft && acceptedBaseline.current.description === null) {
+      setDescription(node.description ?? "");
     }
-    setTitle(aTitle?.text ?? node.title);
-    setDescription(aDescription?.text ?? node.description ?? "");
-    setEditing(aTitle ? "title" : aDescription ? "description" : null);
+
+    if (aTitle) {
+      setEditing("title");
+    } else if (aDescription) {
+      setEditing("description");
+    } else if (!titleHasLocalDraft && !descHasLocalDraft) {
+      setEditing(null);
+    }
   }, [node.title, node.description]);
 
   return (
@@ -433,26 +459,29 @@ function NodeHeader({
           onSubmit={(event) => {
             event.preventDefault();
             const submittedValue = title;
-            const savingEntry = draftWords.current?.field === "title" ? draftWords.current : null;
+            const savingEntry = draftWords.current.title;
             const savingWords = savingEntry?.words ?? null;
             const savingVersion = savingEntry?.version ?? 0;
             const req = {
-              field: "title" as const,
               words: savingWords,
               version: savingVersion,
               value: submittedValue,
             };
-            inFlightSave.current = req;
+            inFlightSave.current.title = req;
             void edit({ kind: "set_title", node_id: node.id, title: submittedValue }).then(
               (kept) => {
-                if (inFlightSave.current === req) inFlightSave.current = null;
+                if (inFlightSave.current.title === req) inFlightSave.current.title = null;
                 if (kept) {
+                  // Keep `B` as the accepted baseline until props catch up — even when the field
+                  // closes — so re-opening before delayed reload and reverting to `A` stays dirty.
+                  const curProp = propBaseline("title");
+                  acceptedBaseline.current.title =
+                    curProp === submittedValue
+                      ? null
+                      : { value: submittedValue, priorProp: curProp };
                   if (settleNodeDraft("title", savingWords, savingVersion)) {
-                    acceptedBaseline.current = null;
-                    setEditing(null);
-                  } else {
-                    // Preserve `B` as the accepted baseline until `reload()` delivers `node.title === B`.
-                    acceptedBaseline.current = { field: "title", value: submittedValue };
+                    setTitle(submittedValue);
+                    setEditing((prev) => (prev === "title" ? null : prev));
                   }
                 }
               },
@@ -465,15 +494,14 @@ function NodeHeader({
             onChange={(e) => {
               const next = e.target.value;
               setTitle(next);
-              const saving = inFlightSave.current;
-              const savingThis = saving !== null && saving.field === "title";
-              if (savingThis || next !== baselineFor("title")) {
+              const saving = inFlightSave.current.title;
+              if (saving !== null || next !== baselineFor("title")) {
                 // During an active save of `B` (or before reload catches up to `B`), every edit
                 // differing from `B` (including reverting `B -> A`) bumps version and stays rescued.
                 const entry = ensureNodeDraft("title");
                 entry.version += 1;
                 void entry.words.turn;
-                bindDraft();
+                bindTitleDraft();
               } else {
                 settleNodeDraft("title");
               }
@@ -487,10 +515,9 @@ function NodeHeader({
             size="sm"
             variant="ghost"
             onClick={() => {
-              inFlightSave.current = null;
-              acceptedBaseline.current = null;
+              inFlightSave.current.title = null;
               settleNodeDraft("title");
-              setTitle(node.title);
+              setTitle(baselineFor("title"));
               setEditing(null);
             }}
           >
@@ -517,30 +544,30 @@ function NodeHeader({
             event.preventDefault();
             const submittedValue = description;
             const acceptedValue = submittedValue.trim() === "" ? "" : submittedValue;
-            const savingEntry =
-              draftWords.current?.field === "description" ? draftWords.current : null;
+            const savingEntry = draftWords.current.description;
             const savingWords = savingEntry?.words ?? null;
             const savingVersion = savingEntry?.version ?? 0;
             const req = {
-              field: "description" as const,
               words: savingWords,
               version: savingVersion,
               value: submittedValue,
             };
-            inFlightSave.current = req;
+            inFlightSave.current.description = req;
             void edit({
               kind: "set_description",
               node_id: node.id,
               description: acceptedValue === "" ? null : acceptedValue,
             }).then((kept) => {
-              if (inFlightSave.current === req) inFlightSave.current = null;
+              if (inFlightSave.current.description === req) inFlightSave.current.description = null;
               if (kept) {
+                // Keep accepted `B` as the baseline until props catch up — even after closing —
+                // so re-opening before delayed reload and reverting to `A` stays dirty and rescued.
+                const curProp = propBaseline("description");
+                acceptedBaseline.current.description =
+                  curProp === acceptedValue ? null : { value: acceptedValue, priorProp: curProp };
                 if (settleNodeDraft("description", savingWords, savingVersion)) {
-                  acceptedBaseline.current = null;
-                  setEditing(null);
-                } else {
-                  // Preserve accepted `B` until `reload()` delivers `node.description ?? "" === B`.
-                  acceptedBaseline.current = { field: "description", value: acceptedValue };
+                  setDescription(acceptedValue);
+                  setEditing((prev) => (prev === "description" ? null : prev));
                 }
               }
             });
@@ -552,13 +579,12 @@ function NodeHeader({
             onChange={(e) => {
               const next = e.target.value;
               setDescription(next);
-              const saving = inFlightSave.current;
-              const savingThis = saving !== null && saving.field === "description";
-              if (savingThis || next !== baselineFor("description")) {
+              const saving = inFlightSave.current.description;
+              if (saving !== null || next !== baselineFor("description")) {
                 const entry = ensureNodeDraft("description");
                 entry.version += 1;
                 void entry.words.turn;
-                bindDraft();
+                bindDescriptionDraft();
               } else {
                 settleNodeDraft("description");
               }
@@ -574,10 +600,9 @@ function NodeHeader({
               size="sm"
               variant="ghost"
               onClick={() => {
-                inFlightSave.current = null;
-                acceptedBaseline.current = null;
+                inFlightSave.current.description = null;
                 settleNodeDraft("description");
-                setDescription(node.description ?? "");
+                setDescription(baselineFor("description"));
                 setEditing(null);
               }}
             >

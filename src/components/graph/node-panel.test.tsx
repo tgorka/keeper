@@ -6,7 +6,8 @@ import type { GraphIntentVm } from "@/lib/ipc/gen/GraphIntentVm";
 import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphSuggestionsVm } from "@/lib/ipc/gen/GraphSuggestionsVm";
-import { leaveKeepingDrafts } from "@/lib/kept-drafts";
+import { leaveKeepingDrafts, purgeDrafts, rescueAllKeptDrafts } from "@/lib/kept-drafts";
+import { resetKeptTextsForTest, untold } from "@/lib/kept-texts";
 import { SUGGEST_DELAY_MS } from "./graph-combobox";
 import { NodePanel, WAITING_POLL_MS } from "./node-panel";
 
@@ -406,5 +407,216 @@ describe("the node panel", () => {
     expect(
       await within(await screen.findByRole("region", { name: "Connections" })).findByText(more),
     ).toBeInTheDocument();
+  });
+
+  describe("A -> B -> A revert preservation and field switching for title and description", () => {
+    const FIELD_CASES = [
+      {
+        field: "title" as const,
+        label: "Title",
+        openButton: "Rename",
+        otherButton: "Edit",
+        initialA: "Q4 report.md",
+        editedB: "Q4 draft.md",
+        withValue: (value: string) => node({ title: value, description: "Initial notes." }),
+      },
+      {
+        field: "description" as const,
+        label: "Description",
+        openButton: "Edit",
+        otherButton: "Rename",
+        initialA: "Initial notes.",
+        editedB: "Temporary notes.",
+        withValue: (value: string) => node({ title: "Q4 report.md", description: value }),
+      },
+    ];
+
+    beforeEach(() => {
+      purgeDrafts();
+      resetKeptTextsForTest();
+    });
+
+    afterEach(() => {
+      purgeDrafts();
+      resetKeptTextsForTest();
+    });
+
+    const rescuedTextsFor = (field: "title" | "description") => {
+      const key = JSON.stringify(["tgdrive", "N1", field]);
+      return untold()
+        .flatMap((turn) => turn.texts)
+        .filter((text) => text.entryId === key)
+        .map((text) => text.text);
+    };
+
+    it.each(
+      FIELD_CASES,
+    )("(a) keeps $field A -> B -> A typed while B is in flight across B resolving and delayed reload", async ({
+      field,
+      label,
+      openButton,
+      initialA,
+      editedB,
+      withValue,
+    }) => {
+      let resolveReload = (_next: GraphNodeAnswerVm) => {};
+      const load = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValueOnce(answer(withValue(initialA)))
+        .mockImplementationOnce(
+          () =>
+            new Promise<GraphNodeAnswerVm>((done) => {
+              resolveReload = done;
+            }),
+        );
+      let resolveEdit = (_result: GraphEditResultVm) => {};
+      graphEdit.mockImplementationOnce(
+        () =>
+          new Promise<GraphEditResultVm>((done) => {
+            resolveEdit = done;
+          }),
+      );
+
+      const panel = render(<NodePanel load={load} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      // Revert back to A BEFORE B's edit resolves.
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: initialA },
+      });
+
+      // Resolve B while reload is still pending: editor MUST stay open with A and rescue A on lock.
+      await act(async () => {
+        resolveEdit(kept());
+      });
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue(initialA);
+      rescueAllKeptDrafts();
+      expect(rescuedTextsFor(field)).toContain(initialA);
+
+      // Delayed reload delivers B: MUST NOT overwrite or close the newer revert A, and leave keeps A.
+      await act(async () => {
+        resolveReload(answer(withValue(editedB)));
+      });
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue(initialA);
+      leaveKeepingDrafts(panel.unmount);
+      const reloadAfter = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(editedB)));
+      render(<NodePanel load={reloadAfter} loadKey="N1" />);
+      expect(await screen.findByRole("textbox", { name: label })).toHaveValue(initialA);
+    });
+
+    it.each(
+      FIELD_CASES,
+    )("(b) keeps $field A when reopened after B closed and before delayed reload delivers B", async ({
+      field,
+      label,
+      openButton,
+      initialA,
+      editedB,
+      withValue,
+    }) => {
+      let resolveReload = (_next: GraphNodeAnswerVm) => {};
+      const load = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValueOnce(answer(withValue(initialA)))
+        .mockImplementationOnce(
+          () =>
+            new Promise<GraphNodeAnswerVm>((done) => {
+              resolveReload = done;
+            }),
+        );
+      graphEdit.mockResolvedValueOnce(kept());
+
+      const panel = render(<NodePanel load={load} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: label })).toBeNull());
+
+      // Reopen BEFORE delayed reload delivers B: input opens with B, user reverts to A.
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue(editedB);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: initialA },
+      });
+
+      // Lock before reload MUST rescue A (compared against acceptedBaseline B, not stale prop A).
+      rescueAllKeptDrafts();
+      expect(rescuedTextsFor(field)).toContain(initialA);
+
+      // Delayed reload delivers B: MUST NOT overwrite A or close the editor.
+      await act(async () => {
+        resolveReload(answer(withValue(editedB)));
+      });
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue(initialA);
+
+      // Leave and reopen: reverted A is preserved across navigation too.
+      leaveKeepingDrafts(panel.unmount);
+      const reloadAfter = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(editedB)));
+      render(<NodePanel load={reloadAfter} loadKey="N1" />);
+      expect(await screen.findByRole("textbox", { name: label })).toHaveValue(initialA);
+    });
+
+    it.each(
+      FIELD_CASES,
+    )("(c) preserves $field unsaved A -> B -> A revert when switching to edit the other field", async ({
+      field,
+      label,
+      openButton,
+      otherButton,
+      initialA,
+      editedB,
+      withValue,
+    }) => {
+      const load = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValueOnce(answer(withValue(initialA)))
+        .mockImplementationOnce(() => new Promise<GraphNodeAnswerVm>(() => {}));
+      graphEdit.mockResolvedValueOnce(kept());
+
+      const panel = render(<NodePanel load={load} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+
+      // Save B cleanly (closing field while reload stays pending), reopen, and revert to A.
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: label })).toBeNull());
+
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: initialA },
+      });
+
+      // Switch to Edit/Rename the OTHER field without saving or cancelling the first field.
+      fireEvent.click(screen.getAllByRole("button", { name: otherButton })[0] as HTMLElement);
+
+      // Lock MUST still rescue the first field's unsaved revert A.
+      rescueAllKeptDrafts();
+      expect(rescuedTextsFor(field)).toContain(initialA);
+
+      // Leaving and returning MUST also restore the first field's unsaved revert A.
+      leaveKeepingDrafts(panel.unmount);
+      const reloadAfter = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(editedB)));
+      render(<NodePanel load={reloadAfter} loadKey="N1" />);
+      expect(await screen.findByRole("textbox", { name: label })).toHaveValue(initialA);
+    });
   });
 });

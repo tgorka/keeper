@@ -1328,3 +1328,58 @@ it("re-flushes debounced chat edits queued mid-IPC before confirming all = true 
   forget();
   unmount();
 });
+
+it("does not confirm all = true when a chat edit B is queued while lock flushes chat A", async () => {
+  const { unmount } = renderHook(useCloseReport);
+  await settle();
+
+  let queuedChat: string | null = "chat A";
+  const forget = writesWhenAsked(() => {
+    if (queuedChat === null) return;
+    const body = queuedChat;
+    queuedChat = null;
+    return saveDraft("a", "r-race", body, "Chat: Race");
+  });
+
+  let resolveA = () => {};
+  let resolveB = () => {};
+  vi.mocked(core.saveDraft)
+    .mockImplementationOnce(
+      () =>
+        new Promise<void>((done) => {
+          resolveA = done;
+        }),
+    )
+    .mockImplementationOnce(
+      () =>
+        new Promise<void>((done) => {
+          resolveB = done;
+        }),
+    );
+
+  // Lock starts flushing debounced chat draft A; A's IPC stays in flight.
+  say({ kind: "locking", page: 7, token: 34 });
+  await settle();
+  expect(vi.mocked(core.saveDraft)).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(core.saveDraft)).toHaveBeenCalledWith("a", "r-race", "chat A");
+  expect(windowEditsTold).not.toHaveBeenCalled();
+
+  // While A's IPC is still in flight, the user types B (debounced, not yet flushed).
+  queuedChat = "chat B";
+  markChatDraftQueued();
+
+  // A finishes BEFORE B's debounce fires: lock MUST re-flush B instead of acknowledging all = true!
+  resolveA();
+  await settle();
+  expect(vi.mocked(core.saveDraft)).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(core.saveDraft)).toHaveBeenLastCalledWith("a", "r-race", "chat B");
+  expect(windowEditsTold).not.toHaveBeenCalled();
+
+  // Once B finishes on disk, lock confirms all = true.
+  resolveB();
+  await settle();
+  expect(windowEditsTold).toHaveBeenLastCalledWith(7, 34, true);
+
+  forget();
+  unmount();
+});
