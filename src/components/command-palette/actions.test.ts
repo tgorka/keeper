@@ -35,10 +35,17 @@ vi.mock("@/lib/recording-control", () => ({
 import { dispatchPaletteAction, paletteActionHandlers } from "@/components/command-palette/actions";
 import { markRoomRead } from "@/lib/ipc/client";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { homeStore } from "@/lib/stores/home";
+import {
+  holdViewDoor,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { searchStore } from "@/lib/stores/search";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
 import { timelineStore } from "@/lib/stores/timeline";
+import { homeVm } from "@/test/home-vm";
 
 beforeEach(() => {
   recordingRevealFolder.mockReset().mockResolvedValue(undefined);
@@ -122,14 +129,53 @@ describe("the Recordings archive entry (Story 45.20, FR-198)", () => {
     // list joins them, and an id with no handler is a menu item that logs a
     // warning and does nothing. Every Navigation id, spelled out.
     for (const id of [
+      "open-river",
+      "open-home",
       "open-inbox",
       "open-archive",
+      "open-agents",
       "open-approval",
       "open-bridges",
       "open-recording",
       "open-recordings",
+      "open-sync",
+      "open-files",
+      "open-notes",
+      "open-keeperbook",
+      "open-graph",
+      "open-settings",
     ]) {
       expect(paletteActionHandlers[id], `handler for ${id}`).toBeTypeOf("function");
+    }
+  });
+
+  it("dispatches every room, River, and Settings navigation command through holdViewDoor (E01-REQ-10)", async () => {
+    homeStore.getState().applyHome(homeVm());
+    const doorTargets: PrimaryView[] = [];
+    const release = holdViewDoor((go, view) => {
+      doorTargets.push(view);
+      go();
+    });
+    try {
+      const cases: readonly [string, PrimaryView][] = [
+        ["open-river", RIVER_VIEW],
+        ["open-home", "home"],
+        ["open-agents", "agents"],
+        ["open-sync", "sync"],
+        ["open-files", "files"],
+        ["open-notes", "notes"],
+        ["open-keeperbook", "keeperbook"],
+        ["open-graph", "graph"],
+        ["open-settings", "settings"],
+      ];
+      for (const [id, expected] of cases) {
+        await dispatchPaletteAction(id, null);
+        expect(primaryViewStore.getState().view, id).toBe(expected);
+      }
+      expect(doorTargets).toEqual(cases.map(([, view]) => view));
+    } finally {
+      release();
+      homeStore.getState().reset();
     }
   });
 });

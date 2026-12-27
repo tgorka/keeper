@@ -72,6 +72,8 @@ mod search;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod serve;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod shut;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod state;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod thin;
@@ -523,6 +525,14 @@ fn main() -> std::process::ExitCode {
         return print_version();
     }
     let printer = output::Printer::new(scan.json);
+    if let Err(error) = state::tell(&args) {
+        let detail = error.to_string();
+        printer.answer(
+            &serde_json::json!({"ok": false, "error": "data", "detail": detail}),
+            |_| detail.clone(),
+        );
+        return std::process::ExitCode::from(EXIT_FAILURE);
+    }
     let code = if scan
         .first
         .as_deref()

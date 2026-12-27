@@ -11,6 +11,8 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+# Whether a note is marked private: the contract's one rule.
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 unicase.workspace = true
 unicode-normalization.workspace = true
 anyhow = "1"
@@ -21,6 +23,8 @@ lru = "0.18.2"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std","load-dynamic","api-23"] }
 rand = "0.9"
 regex = "1"
+# A database's address for SQLite.
+keeper-paths = { path = "../keeper-paths" }
 rusqlite.workspace = true
 rustix = {workspace = true, features = ["net", "process", "fs"]}
 serde.workspace = true

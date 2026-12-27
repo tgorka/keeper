@@ -92,69 +92,345 @@ pub fn boot_device_facts(data_dir: &Path, device_name: &str, class: DeviceClass)
     }
 }
 
-/// Read the last good copy from disk; `None` if absent or unreadable.
+/// Outcome of reading `<data_dir>/hq/drive-settings.json`.
+///
+/// Only [`CacheRead::Absent`] means no cache file stands there. Unreadable,
+/// symlinked, non-regular, sealed (`.kseal`), or corrupt-JSON files are never
+/// treated as empty and never silently overwritten or deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheRead {
+    /// Neither `drive-settings.json` nor `drive-settings.json.kseal` exists.
+    Absent,
+    /// A valid cached copy read from disk.
+    Loaded(CachedDriveSettings),
+    /// The file (or its `.kseal` companion, parent directory, symlink, or
+    /// non-regular entry) could not be read safely.
+    Unreadable(String),
+    /// The file opened cleanly, but its JSON is malformed.
+    Corrupt(String),
+}
+
+/// Read the last good copy from disk, distinguishing absent from unreadable or
+/// corrupt files.
 #[must_use]
-pub fn load_cached(data_dir: &Path) -> Option<CachedDriveSettings> {
-    let bytes = std::fs::read(cache_path(data_dir)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+pub fn load_cached(data_dir: &Path) -> CacheRead {
+    cache_io::read(data_dir)
 }
 
 /// Write the last good copy atomically with private file permissions (`0600`
-/// on Unix) inside a private (`0700`) directory.
+/// on Unix) inside a private (`0700`) directory. Refuses without modifying the
+/// disk when an existing file is unreadable, symlinked, sealed (`.kseal`), or
+/// corrupt JSON.
 pub fn save_cached(data_dir: &Path, cached: &CachedDriveSettings) -> std::io::Result<()> {
-    let path = cache_path(data_dir);
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    let bytes = serde_json::to_vec(cached).map_err(std::io::Error::other)?;
-    let staged = path.with_extension("json.new");
-    write_private_file(&staged, &bytes)?;
-    std::fs::rename(staged, path)
+    cache_io::write(data_dir, cached)
 }
 
-#[cfg(unix)]
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    if dir.exists() {
-        return Ok(());
-    }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-}
-
-#[cfg(not(unix))]
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)
-}
-
-#[cfg(unix)]
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-#[cfg(not(unix))]
-fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
-}
-
-/// Remove the cached copy from disk, ignoring `NotFound`.
+/// Remove a readable, valid cached copy from disk, ignoring `NotFound`.
+/// Refuses without deleting when the file is unreadable, symlinked, sealed
+/// (`.kseal`), or corrupt JSON.
 pub fn clear_cached(data_dir: &Path) {
-    let path = cache_path(data_dir);
-    if let Err(error) = std::fs::remove_file(&path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(%error, path = %path.display(), "could not remove cached drive settings");
+    if let Err(error) = cache_io::remove(data_dir) {
+        tracing::warn!(%error, "could not remove cached drive settings; leaving file untouched");
+    }
+}
+
+/// Single filesystem seam for `<data_dir>/hq/drive-settings.json`.
+///
+/// Ready for encryption story 1.8 to swap directly to
+/// `keeper_ports::sealed::Store::DriveSettings` via `keeper_ports::sealed::files()`.
+/// Intentionally does **not** call `keeper_ports::sealed::files()` yet (which
+/// requires the startup side installer from 1.8), while already matching its
+/// fail-closed guarantees:
+/// - Uses `keeper_ports::sealed::open_folder` on Unix so dangling ancestor
+///   symlinks and searchable-but-unlistable directories fail closed instead of
+///   looking absent.
+/// - Only an absent file (with no `.kseal` companion, checked case-insensitively)
+///   returns [`CacheRead::Absent`].
+/// - Unreadable, symlinked, non-regular, `.kseal`, or corrupt-JSON files are
+///   **never** treated as empty, **never** overwritten, and **never** deleted.
+/// - Note: before story 1.8 switches this seam to `keeper_ports::sealed::files()`
+///   (which uses dirfd `openat(..., O_NOFOLLOW | O_NONBLOCK)`), pathname checks
+///   cannot completely eliminate external out-of-process TOCTOU replacement.
+mod cache_io {
+    use std::io::{self, ErrorKind, Read as _, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    use keeper_ports::sealed::SEALED_ENDING;
+
+    use super::{cache_path, CacheRead, CachedDriveSettings};
+
+    static IO_LOCK: Mutex<()> = Mutex::new(());
+
+    fn append_ending(path: &Path, ending: &str) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(ending);
+        PathBuf::from(os)
+    }
+
+    #[cfg(unix)]
+    fn check_parent(parent: &Path) -> Result<bool, String> {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        match open_folder(parent, LinkedFolder::Followed) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(error) => Err(error.to_string()),
         }
+    }
+
+    #[cfg(not(unix))]
+    fn check_parent(parent: &Path) -> Result<bool, String> {
+        match std::fs::metadata(parent) {
+            Ok(meta) if meta.is_dir() => {
+                let _ = std::fs::read_dir(parent).map_err(|error| error.to_string())?;
+                Ok(true)
+            }
+            Ok(_) => Err("cached drive settings folder is not a directory".to_owned()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let mut cur = Some(parent);
+                while let Some(path) = cur {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err("cached drive settings ancestor is a broken symbolic link"
+                                .to_owned());
+                        }
+                        Ok(meta) if meta.is_dir() => {
+                            let _ = std::fs::read_dir(path).map_err(|err| err.to_string())?;
+                            return Ok(false);
+                        }
+                        Ok(_) => {
+                            return Err(
+                                "cached drive settings ancestor is not a directory".to_owned()
+                            );
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            cur = path.parent();
+                        }
+                        Err(err) => return Err(err.to_string()),
+                    }
+                }
+                Ok(false)
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    fn has_sealed_companion(path: &Path) -> Result<bool, String> {
+        let sealed = append_ending(path, SEALED_ENDING);
+        match std::fs::symlink_metadata(&sealed) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        // Catch mixed-case & Unicode-folded `.kseal` companions (e.g. `.KSEAL`,
+        // `.Kseal`, `.kſeal`) even on case-sensitive volumes.
+        let (Some(parent), Some(plain_name)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Ok(false);
+        };
+        let entries = match std::fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.to_string()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| keeper_settings::publish::is_sealed_companion(name, plain_name))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn read_locked(data_dir: &Path) -> CacheRead {
+        let path = cache_path(data_dir);
+        if let Some(parent) = path.parent() {
+            match check_parent(parent) {
+                Ok(false) => return CacheRead::Absent,
+                Ok(true) => {}
+                Err(reason) => return CacheRead::Unreadable(reason),
+            }
+        }
+        match has_sealed_companion(&path) {
+            Ok(true) => {
+                return CacheRead::Unreadable(
+                    "a sealed drive-settings file stands here".to_owned(),
+                );
+            }
+            Ok(false) => {}
+            Err(reason) => return CacheRead::Unreadable(reason),
+        }
+        let lmeta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return CacheRead::Absent,
+            Err(error) => return CacheRead::Unreadable(error.to_string()),
+        };
+        if lmeta.file_type().is_symlink() {
+            return CacheRead::Unreadable("cached drive settings is a symbolic link".to_owned());
+        }
+        if !lmeta.file_type().is_file() {
+            return CacheRead::Unreadable("cached drive settings is not a regular file".to_owned());
+        }
+        let mut file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) => return CacheRead::Unreadable(error.to_string()),
+        };
+        let fmeta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(error) => return CacheRead::Unreadable(error.to_string()),
+        };
+        if !fmeta.file_type().is_file() {
+            return CacheRead::Unreadable("cached drive settings is not a regular file".to_owned());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                return CacheRead::Unreadable(
+                    "cached drive settings changed while opening".to_owned(),
+                );
+            }
+        }
+        let mut bytes = Vec::new();
+        if let Err(error) = file.read_to_end(&mut bytes) {
+            return CacheRead::Unreadable(error.to_string());
+        }
+        match serde_json::from_slice::<CachedDriveSettings>(&bytes) {
+            Ok(cached) => CacheRead::Loaded(cached),
+            Err(error) => CacheRead::Corrupt(error.to_string()),
+        }
+    }
+
+    pub(super) fn read(data_dir: &Path) -> CacheRead {
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        read_locked(data_dir)
+    }
+
+    pub(super) fn write(data_dir: &Path, cached: &CachedDriveSettings) -> io::Result<()> {
+        let bytes = serde_json::to_vec(cached).map_err(io::Error::other)?;
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        match read_locked(data_dir) {
+            CacheRead::Absent | CacheRead::Loaded(_) => {}
+            CacheRead::Unreadable(reason) => {
+                return Err(io::Error::new(ErrorKind::PermissionDenied, reason));
+            }
+            CacheRead::Corrupt(reason) => {
+                return Err(io::Error::new(ErrorKind::InvalidData, reason));
+            }
+        }
+        let path = cache_path(data_dir);
+        if let Some(parent) = path.parent() {
+            ensure_private_dir(parent)?;
+        }
+        let staged = path.with_extension("json.new");
+        clear_stale_staged(&staged)?;
+        let written =
+            write_private_file(&staged, &bytes).and_then(|()| std::fs::rename(&staged, &path));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&staged);
+        }
+        written?;
+        if let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn remove(data_dir: &Path) -> io::Result<bool> {
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        match read_locked(data_dir) {
+            CacheRead::Absent => return Ok(false),
+            CacheRead::Loaded(_) => {}
+            CacheRead::Unreadable(reason) => {
+                return Err(io::Error::new(ErrorKind::PermissionDenied, reason));
+            }
+            CacheRead::Corrupt(reason) => {
+                return Err(io::Error::new(ErrorKind::InvalidData, reason));
+            }
+        }
+        let path = cache_path(data_dir);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        if let Some(parent) = path.parent() {
+            sync_dir(parent)?;
+        }
+        Ok(true)
+    }
+
+    fn clear_stale_staged(staged: &Path) -> io::Result<()> {
+        match std::fs::symlink_metadata(staged) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                match std::fs::remove_file(staged) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(error) => Err(error),
+                }
+            }
+            Ok(_) => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "staged drive settings path is not a regular file",
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[cfg(unix)]
+    fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if dir.exists() {
+            return Ok(());
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+
+    #[cfg(not(unix))]
+    fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(dir)
+    }
+
+    #[cfg(unix)]
+    fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    }
+
+    #[cfg(unix)]
+    fn sync_dir(dir: &Path) -> io::Result<()> {
+        std::fs::File::open(dir)?.sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn sync_dir(_dir: &Path) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -168,14 +444,30 @@ pub fn clear(data_dir: &Path) {
 /// Load and install the last good copy at process startup before `Hq` or the
 /// network answers. Returns `true` when a cached copy was installed.
 pub fn install_cached_at_boot(data_dir: &Path, device: &DeviceFacts) -> bool {
-    let Some(cached) = load_cached(data_dir) else {
-        return false;
+    install_cached_at_boot_lazy(data_dir, || device.clone())
+}
+
+/// Like [`install_cached_at_boot`], constructing [`DeviceFacts`] only when a
+/// valid cached copy is present on disk so callers never probe `cache_path`
+/// directly outside this module's single I/O seam.
+pub fn install_cached_at_boot_lazy(data_dir: &Path, device: impl FnOnce() -> DeviceFacts) -> bool {
+    let cached = match load_cached(data_dir) {
+        CacheRead::Loaded(cached) => cached,
+        CacheRead::Absent => return false,
+        CacheRead::Unreadable(reason) | CacheRead::Corrupt(reason) => {
+            tracing::warn!(
+                %reason,
+                "cached drive settings could not be read at boot; leaving file untouched"
+            );
+            return false;
+        }
     };
+    let facts = device();
     let parsed = parse_drive_settings(
         &display_path(&cached.domain),
         &cached.domain,
         &cached.text,
-        device,
+        &facts,
     );
     if !parsed.parsed {
         return false;
@@ -392,20 +684,27 @@ pub fn evaluate(
             held,
         } => {
             let device = hq.device_facts(class);
-            let cached = match load_cached(&data_dir) {
-                Some(c)
+            let (cached, cache_blocked) = match load_cached(&data_dir) {
+                CacheRead::Loaded(c)
                     if c.server == server
                         && c.account_id == account_id
                         && c.actor_id == actor_id
                         && c.domain == domain =>
                 {
-                    Some(c)
+                    (Some(c), false)
                 }
-                Some(_) => {
+                CacheRead::Loaded(_) => {
                     clear_cached(&data_dir);
-                    None
+                    (None, false)
                 }
-                None => None,
+                CacheRead::Absent => (None, false),
+                CacheRead::Unreadable(reason) | CacheRead::Corrupt(reason) => {
+                    tracing::warn!(
+                        %reason,
+                        "cached drive settings cannot be read; leaving file untouched"
+                    );
+                    (None, true)
+                }
             };
             let keep_cached = |retry: bool| Evaluation::Install {
                 layers: parse_cached(cached.as_ref(), &device),
@@ -463,7 +762,9 @@ pub fn evaluate(
                 }
                 // Every drive's manifest is synced here and none has
                 // `settings/keeper.toml`: the file does not exist or was deleted.
-                clear_cached(&data_dir);
+                if !cache_blocked {
+                    clear_cached(&data_dir);
+                }
                 return Evaluation::Install {
                     layers: None,
                     retry: false,
@@ -529,7 +830,7 @@ pub fn evaluate(
                 content_id: entry.content_id.clone(),
                 text,
             };
-            if cached.as_ref() != Some(&next_cache) {
+            if !cache_blocked && cached.as_ref() != Some(&next_cache) {
                 if let Err(error) = save_cached(&data_dir, &next_cache) {
                     tracing::warn!(%error, "could not save last good copy of settings/keeper.toml");
                 }

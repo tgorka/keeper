@@ -34,7 +34,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PKGS="${KEEPER_NIX_PKGS:-pkg-config webkitgtk_4_1 gtk3 libsoup_3 glib openssl librsvg}"
+PKGS="${KEEPER_NIX_PKGS:-pkg-config webkitgtk_4_1 gtk3 libsoup_3 glib openssl librsvg gnumake perl}"
 PROBE="$REPO_ROOT/src-tauri/crates/keeper-t3/probe"
 server="" port=3792 window=1 keeper=""
 while [ $# -gt 0 ]; do

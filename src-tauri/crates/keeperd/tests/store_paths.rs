@@ -160,7 +160,7 @@ impl<'ast> Visit<'ast> for Names {
 fn helper(name: &str) -> bool {
     matches!(
         name,
-        "tests" | "tests.rs" | "testing.rs" | "fixtures" | "fixtures.rs"
+        "tests" | "tests.rs" | "testing.rs" | "fixtures" | "fixtures.rs" | "live_linked.rs"
     ) || name.starts_with("test_")
         || name.starts_with("tests_")
         || name.ends_with("_tests")
@@ -198,8 +198,9 @@ fn outside(package: &str, name: &str) -> bool {
         "keeper-core-adapter" => matches!(name, "notes.search" | "sessions.new"),
         "keeper-daemon" => matches!(name, ".*.*.tmp" | "Library/Logs/keeper/keeperd.log"),
         "keeper-files" => matches!(name, "*.*.tmp" | "*.json" | "*.log" | "*.part" |
-            ".keeper-*.part" | ".keeper/keeper.toml" | "40-media/recordings/**/manifest.json" |
-            "Thumbs.db" | "_drive.toml" | "deleted.*.json" | "deleted.*.tmp" | "folder.*.json"),
+            ".keeper-*.part" | ".keeper.rm.*.tmp" | ".keeper/keeper.toml" |
+            "40-media/recordings/**/manifest.json" | "Thumbs.db" | "_drive.toml" |
+            "deleted.*.json" | "deleted.*.tmp" | "folder.*.json" | "journal.*.tmp"),
         "keeper-files-api" => matches!(name, "files.copy" | ".keeper/keeper.toml" | "_drive.toml" | "manifest.json" |
             "recording.json" | "transcript.json"),
         "keeper-folder" => matches!(name, "*.part" | ".syncthing.*.tmp" | "volume.json" |
@@ -218,6 +219,7 @@ fn outside(package: &str, name: &str) -> bool {
         // The endings of an unfinished small file. Whose it is says the caller of
         // the port, and there is none yet.
         "keeper-ports" => matches!(name, "*.json.new" | "*.json.tmp" | "*.part" | "*.tmp"),
+        "keeper-private" => matches!(name, "manifest.json" | "recording.json" | "transcript.json"),
         "keeper-recorder" => matches!(name, "manifest.json"),
         "keeper-recordings" => matches!(name, ".transcript.json" | "*.json" | "*/*.json" | "*/*/*.json" | "*/*/*/*.json" |
             ".*.tmp" | "coremldata.bin" | "manifest.json" | "models.toml" | "parakeet_vocab.json" |
@@ -250,12 +252,16 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         ".*.*.tmp" if file == "keeper-core/src/org_account/descriptor.rs" => {
             ".account.toml.*.tmp".into()
         }
+        ".*.*.new" if file == "keeper-companion-host/src/companion_window/data.rs" => {
+            found.insert("companion/window.current.*.*.new".into());
+            "companion/window.json.*.*.new".into()
+        }
         ".pull-only.lock" if file == "keeper-replica/src/lib.rs" => {
             format!("{actor}.sqlite.pull-only.lock")
         }
-        "unknown-*.json" | "unknown-*.tmp" if file == "keeper/src/last_words.rs" => {
-            format!("unsaved-files/{name}")
-        }
+        "*.json" if file == "keeper/src/kept_texts.rs" => "unsaved-files/*.json".into(),
+        "*.tmp" if file == "keeper/src/kept_texts.rs" => "unsaved-files/*.tmp".into(),
+        "kept.lock" if file == "keeper/src/kept_texts.rs" => "unsaved-files/kept.lock".into(),
         "*/*.json" if file == "keeper/src/unfinished_recordings.rs" => {
             "unfinished-recordings/*.json".into()
         }
@@ -280,6 +286,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         | "choices.json"
         | "focus-withheld.json" => format!("hq/{name}"),
         "authorization.json" | "domains.json" => format!("hq/servers/*/{name}"),
+        "servers/*.waiting-stale.json" if file == "keeper-hq-client/src/databases.rs" => {
+            "hq/servers/*.waiting-stale.json".into()
+        }
         "*.graph-queue" if file == "keeper-graph/src/ui/mod.rs" => {
             "hq/servers/*/*.graph-queue".into()
         }
@@ -305,11 +314,36 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
         "*.handoff" if file == "keeper-files/src/queue.rs" => {
             format!("{actor}.files/files-queue.json.*.handoff")
         }
+        "*.lock" if file == "keeper-files/src/queue.rs" => {
+            found.insert(format!("{actor}.files/files-queue.json.lock"));
+            format!("{actor}.files/files-queue.json.*.lock")
+        }
+        "*.json.tmp" if file == "keeper-files/src/queue.rs" => {
+            format!("{actor}.files/files-queue.json.*.json.tmp")
+        }
         "*.json" | "*-*.json" if file == "keeper-files/src/live_draft.rs" => {
             format!("{actor}.files/live-drafts/*.json")
         }
         "*.tmp" | "*.lock" | "*.copy" | "*.words" if file == "keeper-files/src/live_draft.rs" => {
             format!("{actor}.files/live-drafts/{name}")
+        }
+        ".json.lock" if file == "keeper-files/src/live_draft.rs" => {
+            format!("{actor}.files/live-drafts/*.lock")
+        }
+        "*.lock" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/files-queue.json.lock")
+        }
+        ".json.tmp" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/files-queue.json.*.json.tmp")
+        }
+        "*.tmp" | "*.copy" | "*.words" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.files/live-drafts/{name}")
+        }
+        "*.sqlite" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.sqlite")
+        }
+        ".blob-access.sqlite" if file == "keeper-files/src/local/mod.rs" => {
+            format!("{actor}.blob-access.sqlite")
         }
         "current.tmp" | "prefix.export" | "*.staging" | "*.db" | ".projection.lock"
             if file == "keeper-graph/src/projection.rs" =>
@@ -334,6 +368,9 @@ fn record(file: &str, name: &str, found: &mut Patterns) {
             format!("{actor}.recordings.tmp")
         }
         "*.json" if file == "keeper-settings/src/publish.rs" => format!("{actor}.settings/"),
+        "copy.db" if file == "keeper-settings/src/preview.rs" => {
+            ".settings-preview-staging/".into()
+        }
         "*.part" if file == "keeper-files/src/cache.rs" => return,
         ".*.part"
             if matches!(
@@ -404,7 +441,7 @@ fn computed(found: &mut Patterns) {
         "settings-device-id", "settings-device-id.recovered", ".keeper-moving", ".keeper-moved",
         "unifiedpush-endpoint", "unifiedpush-distributor", "files/*/", "shell/attach/",
         "shell/blobs/", "device-source/program/", "companion/window/", "companion/window.current",
-        "companion/told", "localstorage/", "databases/indexeddb/", "storage/", "WebKitCache/", "CacheStorage/",
+        "companion/told", "unsaved-files/last-here", "unsaved-files/*.unread", "localstorage/", "databases/indexeddb/", "storage/", "WebKitCache/", "CacheStorage/",
         "serviceworkers/", "deviceidhashsalts/", "mediakeyshashsalts/", "itp/", "applications/",
         "resourcemonitorthrottler/", "icondatabase/", "mediakeys/", "cookies",
         "hsts-storage.sqlite", "hq/local/local.sqlite.prev-context",
@@ -418,8 +455,8 @@ fn computed(found: &mut Patterns) {
     }
     for path in [
         "hq/last-server.json", "hq/drive-settings.json", "hq/drive-ticks-seen.json",
-        "hq/servers/*/authorization.json", "hq/servers/*/domains.json", "companion/window.current",
-        "companion/window.json", "companion/told",
+        "hq/servers/*/authorization.json", "hq/servers/*/domains.json",
+        "hq/servers/*.waiting-stale.json", "companion/told",
     ] {
         found.insert(format!("{path}.new"));
     }
@@ -562,15 +599,13 @@ fn store_manifest_keeps_window_recovery_data_separate_from_the_session_lock() {
         entry
     };
     for (path, recovery, write) in [
+        ("unsaved-files/*.json", Recovery::Unsent, Write::Replace),
+        ("unsaved-files/*.tmp", Recovery::Unsent, Write::CreateNew),
+        ("unsaved-files/*.unread", Recovery::Unsent, Write::Replace),
         (
-            "unsaved-files/unknown-*.json",
-            Recovery::Unsent,
-            Write::Replace,
-        ),
-        (
-            "unsaved-files/unknown-*.tmp",
-            Recovery::Unsent,
-            Write::CreateNew,
+            "unsaved-files/last-here",
+            Recovery::Rebuildable,
+            Write::Overwrite,
         ),
         (
             "unfinished-recordings/*.json",
@@ -589,9 +624,11 @@ fn store_manifest_keeps_window_recovery_data_separate_from_the_session_lock() {
         assert_eq!(entry.write, write, "{path}");
         assert_eq!(entry.close, Close::Sealed, "{path}");
     }
-    let lock = store("unfinished-recordings/*.lock");
-    assert_eq!(lock.kind, Kind::Lock);
-    assert_eq!(lock.write, Write::FileLock);
-    assert_eq!(lock.recovery, Recovery::Rebuildable);
-    assert!(matches!(lock.close, Close::Plain(_)));
+    for path in ["unfinished-recordings/*.lock", "unsaved-files/kept.lock"] {
+        let lock = store(path);
+        assert_eq!(lock.kind, Kind::Lock, "{path}");
+        assert_eq!(lock.write, Write::FileLock, "{path}");
+        assert_eq!(lock.recovery, Recovery::Rebuildable, "{path}");
+        assert!(matches!(lock.close, Close::Plain(_)), "{path}");
+    }
 }

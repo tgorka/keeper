@@ -4349,7 +4349,7 @@ impl Files {
             name: entry.name.clone(),
         };
         if a_copy {
-            return self.copy_of(entry);
+            return self.conflict_copy_op(entry);
         }
         if let Some(base) = self.waiting_places()?.replaces.remove(&entry.id) {
             return Ok((replace(base), None));
@@ -4366,11 +4366,11 @@ impl Files {
                 return Ok((replace(row.revision), None));
             }
         }
-        self.copy_of(entry)
+        self.conflict_copy_op(entry)
     }
 
     /// The operation that makes a conflict copy beside the file of `entry`.
-    fn copy_of(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
+    fn conflict_copy_op(&self, entry: &Entry) -> Result<(PendingOp, Option<String>), FilesError> {
         let taken: Vec<String> = self
             .children(&entry.parent_id)?
             .into_iter()

@@ -384,8 +384,9 @@ fn interrupt_staged_put(block_counter_checkpoint: bool, folder_becomes_temp: boo
         })
     } else {
         // The queue is readable; only its atomic replacement fails after staging.
-        let blocked = layout.queue_file.with_added_extension("tmp");
-        fs::create_dir(&blocked).expect("block queue staging file");
+        let blocked = layout.queue_file.with_added_extension("lock");
+        let _ = fs::remove_file(&blocked);
+        fs::create_dir(&blocked).expect("block queue lock file");
         assert!(matches!(dev.files.flush(), Err(FilesError::Storage(_))));
         blocked
     };

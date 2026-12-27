@@ -4,7 +4,7 @@
 import type { AgentsDomainTarget } from "./agents";
 
 /** The SHA-256 of `catalogue/modules/sessions.json` these types were generated from. */
-export const MODULE_DIGEST = "779c67b1d235350016d28b6724f3ce2426ef8da0993b2ef7359be190b47f36ef";
+export const MODULE_DIGEST = "1648c11301da300643d367521aad98f72c3e9387150bd4a8e86016da90613b54";
 
 /**
  * One approval an agent waits for. Deciding it stays in keeper's window.

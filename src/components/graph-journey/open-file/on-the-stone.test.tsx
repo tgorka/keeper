@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RiverTalkProps } from "@/components/workspace/river-talk";
 import { resetCoreClientForTest } from "@/lib/core";
 import { filesReadonlyGet, filesReadonlyText } from "@/lib/ipc/client";
+import { requestedPlaceStore, requestRiverPlace } from "@/lib/places/requested-place";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
 import type { FileFrame, FileSaid } from "@/lib/viewers/file-frame";
@@ -329,6 +330,24 @@ describe("the way off an open file", () => {
       expect(river(), what).toBe(RIVER_IDS.y2026);
       expect(box(), what).toHaveTextContent("Mine.");
     }
+  });
+
+  it("says to who asked for a place that the person stayed with the text", async () => {
+    await atYear();
+    await open();
+    write("Mine.");
+    act(() => requestRiverPlace("notifications"));
+    const { seq } = requestedPlaceStore.getState();
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(requestedPlaceStore.getState()).toEqual({ placeId: null, seq });
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(requestedPlaceStore.getState().seq).toBe(seq + 1));
+    expect(room()).toBe("stone");
+    // Another way pressed while it is asked takes the place of the first, which nobody goes any more.
+    act(() => requestRiverPlace("notifications"));
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(back());
+    await waitFor(() => expect(requestedPlaceStore.getState().seq).toBe(seq + 3));
   });
 
   it("takes the way that was pressed last, once the text is let go", async () => {
@@ -745,5 +764,146 @@ describe("a page of Keeperbook", () => {
     expect(box()?.querySelector(".cm-content")).toBeNull();
     pressEscape();
     await waitFor(() => expect(box()).toBeNull());
+  });
+});
+
+describe("Alt+1..5 flags across sidebar, open files, dialogs, and covered shells (B2)", () => {
+  const pressFlag = (target: Element | Document | Window, digit: "1" | "2" | "3" = "2") =>
+    fireEvent.keyDown(target, { key: digit, code: `Digit${digit}`, altKey: true });
+
+  it("fires Alt+1..5 strictly once from a sidebar/banner button while blocking non-flag place keys", async () => {
+    const pressSpy = vi.fn();
+    rig({});
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages"
+        ? { ...place, reading: { ...place.reading, press: pressSpy } }
+        : place,
+    );
+    const port = placesPort(places, docFixture(0));
+    render(
+      <>
+        <aside>
+          <button type="button">Sidebar Chats</button>
+        </aside>
+        <RiverView shell={{ ...shellWith(port), LeafViewer }} />
+      </>,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+
+    // Navigate into a folder first so Home / [ / Alt+Left would visibly move if unblocked.
+    const notesStone = await waitFor(() => {
+      const el = document.querySelector<HTMLElement>(
+        `[data-stone="${RIVER_IDS.notes}"] [data-stone-button]`,
+      );
+      if (el === null) throw new Error("expected notes stone");
+      return el;
+    });
+    fireEvent.click(notesStone);
+    await waitFor(() => expect(river()).toBe(RIVER_IDS.notes));
+
+    const sidebarButton = screen.getByRole("button", { name: "Sidebar Chats" });
+    sidebarButton.focus();
+
+    // Non-flag place keys must stay blocked while focus is on sidebar chrome.
+    for (const key of ["Home", "[", "]", "p"]) {
+      fireEvent.keyDown(sidebarButton, { key });
+    }
+    fireEvent.keyDown(sidebarButton, { key: "ArrowLeft", altKey: true });
+    fireEvent.keyDown(sidebarButton, { key: "ArrowRight", altKey: true });
+    await settle();
+    expect(river()).toBe(RIVER_IDS.notes);
+
+    // Alt+2 from sidebar fires the flag strictly once (capture stopPropagation prevents double fire).
+    pressFlag(sidebarButton, "2");
+    expect(pressSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("fires Alt+1..5 from a non-editing open file on the stone and in full screen through file.leave", async () => {
+    await atYear();
+    await open();
+    expect(room()).toBe("stone");
+
+    // Clean file on the stone, focus on non-editing bar button -> Alt+2 leaves file and opens Messages.
+    const fullBtn = inBar("Full screen");
+    fullBtn.focus();
+    pressFlag(fullBtn, "2");
+    await waitFor(() => expect(box()).toBeNull());
+    await screen.findByRole("heading", { name: "Messages" });
+
+    // Reopen Harbor walk, switch to full screen (file.covers === true), edit to make it dirty:
+    // Alt+2 routes through file.leave and prompts for unsaved changes instead of dropping edits.
+    fireEvent.click(back());
+    await waitFor(() => expect(room()).toBe("stone"));
+    fireEvent.click(inBar("Full screen"));
+    await waitFor(() => expect(room()).toBe("full"));
+    write("Unsaved edit.");
+    // Blur editor onto a non-typing header button in full screen.
+    const backBtn = screen.getByRole("button", { name: "Back to the stone" });
+    backBtn.focus();
+    pressFlag(backBtn, "2");
+    await waitFor(() => expect(question()).not.toBeNull());
+    // While the alertdialog is open, another Alt+2 is blocked by the modal guard.
+    pressFlag(backBtn, "2");
+    expect(question()).not.toBeNull();
+  });
+
+  it("blocks Alt+1..5 while typing, under DOM dialogs, and when shell.useCovered is true", async () => {
+    let isCovered = false;
+    const listeners = new Set<() => void>();
+    const setCovered = (next: boolean) => {
+      isCovered = next;
+      for (const fn of listeners) fn();
+    };
+    const useCovered = () =>
+      useSyncExternalStore(
+        (fn) => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        () => isCovered,
+      );
+
+    const pressSpy = vi.fn();
+    rig({});
+    const places = placesFixture(0).map((place) =>
+      place.id === "messages"
+        ? { ...place, reading: { ...place.reading, press: pressSpy } }
+        : place,
+    );
+    const port = placesPort(places, docFixture(0));
+    render(
+      <>
+        <input aria-label="External input" />
+        <button type="button">External button</button>
+        <RiverView shell={{ ...shellWith(port), LeafViewer, useCovered }} />
+      </>,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+
+    // 1. Typing in an input blocks Alt+2.
+    const input = screen.getByLabelText("External input");
+    input.focus();
+    pressFlag(input, "2");
+    expect(pressSpy).not.toHaveBeenCalled();
+
+    // 2. A DOM dialog blocks Alt+2 even when focus is on a non-typing button.
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.append(dialog);
+    const externalBtn = screen.getByRole("button", { name: "External button" });
+    externalBtn.focus();
+    pressFlag(externalBtn, "2");
+    expect(pressSpy).not.toHaveBeenCalled();
+    dialog.remove();
+
+    // 3. shell.useCovered === true blocks Alt+2.
+    act(() => setCovered(true));
+    pressFlag(externalBtn, "2");
+    expect(pressSpy).not.toHaveBeenCalled();
+
+    // Once uncovered with no dialog and non-typing focus, Alt+2 fires cleanly.
+    act(() => setCovered(false));
+    pressFlag(externalBtn, "2");
+    expect(pressSpy).toHaveBeenCalledTimes(1);
   });
 });

@@ -25,7 +25,14 @@ import {
 import { linuxChords, readChord, underDialog } from "@/lib/chord";
 import { keepQuiet } from "@/lib/quiet";
 import { PaneWidthProvider } from "@/lib/room/pane-width";
-import { type LeaveWhy, type Rect, type Room, RoomContext, type RoomSize } from "@/lib/room/room";
+import {
+  type EntryRef,
+  type LeaveWhy,
+  type Rect,
+  type Room,
+  RoomContext,
+  type RoomSize,
+} from "@/lib/room/room";
 import { chooseRoomSize, type RoomView, roomSizeStore } from "@/lib/room/rooms";
 import { leafDraftsStore } from "@/lib/stores/leaf-drafts";
 import { cn } from "@/lib/utils";
@@ -41,6 +48,9 @@ export interface RoomHandle {
   box(): HTMLElement | null;
   /** Asks the view whether it may go; `null` where nobody wants to be asked. */
   ask(why: LeaveWhy): Promise<boolean> | null;
+  /** One step back inside the view (`room.within`); `false` when there is none. */
+  within(): boolean;
+  /** Escape on the map beside the stone: a step inside the view, else straight out to the river. */
   back(): void;
   /** The focus goes into the view, where it was last. */
   focus(): void;
@@ -52,11 +62,19 @@ export interface RoomProps {
   title: string;
   /** Where the stone's face is; `null` where there is none for it, `undefined` while the map has not said. */
   face: Rect | null | undefined;
+  /** Named faces in bounding-box-local coordinates when the room stands on several stones; `null` for one stone. */
+  faces?: Readonly<Record<string, Rect>> | null;
   /** Something of the map's is unfolded over the stones. */
   makesWay: boolean;
   handle: RefObject<RoomHandle | null>;
   /** Off to the map, the focus back on what the room was opened by, unless `focus` says that it goes elsewhere. */
   onLeave(focus?: "elsewhere"): void;
+  /** One history step back once `room.within` returns `false`; falls back to `onLeave` when absent. */
+  onBack?(): void;
+  /** One history step forward from this room. */
+  onForward?(): void;
+  /** Id-only inner place reported by the view via `room.place(ids)`. */
+  onPlace?(view: RoomView, ids: unknown): void;
   /** The size it is drawn in now; `null` as it goes. */
   onSize(size: RoomSize | null): void;
   onNeed(px: number): void;
@@ -71,7 +89,7 @@ const isNowhere = (target: EventTarget | null): boolean =>
   target === document.body || target === document.documentElement;
 
 export default function RoomOverRiver(props: RoomProps) {
-  const { view, title, face, makesWay, handle, onSize, children } = props;
+  const { view, title, face, faces = null, makesWay, handle, onSize, children } = props;
   const latest = useRef(props);
   latest.current = props;
   const [, again] = useReducer((n: number) => n + 1, 0);
@@ -109,12 +127,20 @@ export default function RoomOverRiver(props: RoomProps) {
   const holds = useRef(new Set<symbol>());
   const waits = unknown && asked === "stone" && !late;
   const fits = face != null;
-  const next: { size: RoomSize; face: Rect | null } =
-    asked === "stone" && fits ? { size: "stone", face } : { size: "full", face: null };
+  const next: {
+    size: RoomSize;
+    face: Rect | null;
+    faces: Readonly<Record<string, Rect>> | null;
+  } =
+    asked === "stone" && fits
+      ? { size: "stone", face, faces }
+      : { size: "full", face: null, faces: null };
   const placed = useRef(next);
   if (holds.current.size === 0) placed.current = next;
-  const { size, face: at } = placed.current;
+  const { size, face: at, faces: rawFaces } = placed.current;
   const onStone = size === "stone";
+  const faceCount = onStone && rawFaces !== null ? Object.keys(rawFaces).length : 0;
+  const activeFaces = faceCount >= 2 ? rawFaces : null;
   /** What there is to come back to from full screen. */
   const stoneThere = !onStone && fits;
 
@@ -131,6 +157,14 @@ export default function RoomOverRiver(props: RoomProps) {
   const back = useCallback(() => {
     if (!stepInside()) latest.current.onLeave();
   }, [stepInside]);
+  const stepBack = useCallback(() => {
+    if (stepInside()) return;
+    if (latest.current.onBack !== undefined) latest.current.onBack();
+    else latest.current.onLeave();
+  }, [stepInside]);
+  const stepForward = useCallback(() => {
+    latest.current.onForward?.();
+  }, []);
   const now = useRef({ stoneThere });
   now.current = { stoneThere };
   const outwards = useCallback(() => {
@@ -169,19 +203,20 @@ export default function RoomOverRiver(props: RoomProps) {
               }
               return true;
             })(),
+      within: stepInside,
       back,
       // Once what stood over it has gone.
       focus: () => void requestAnimationFrame(focusIn),
       owns: (event) =>
         through.current === event ||
         (event.target instanceof Node && box.current?.contains(event.target) === true) ||
-        pointing.current,
+        (pointing.current && (event.target == null || isNowhere(event.target))),
     };
     handle.current = mine;
     return () => {
       if (handle.current === mine) handle.current = null;
     };
-  }, [handle, back, focusIn]);
+  }, [handle, stepInside, back, focusIn]);
 
   /** Of a key that is the room's; whether it was one of its own. */
   const onRoomKey = (event: globalThis.KeyboardEvent): boolean => {
@@ -196,7 +231,12 @@ export default function RoomOverRiver(props: RoomProps) {
     }
     if (key === "ArrowLeft" && altKey && plain && !isField(event.target)) {
       if (event.repeat) return true;
-      back();
+      stepBack();
+      return true;
+    }
+    if (key === "ArrowRight" && altKey && plain && !isField(event.target)) {
+      if (event.repeat) return true;
+      stepForward();
       return true;
     }
     return false;
@@ -209,6 +249,7 @@ export default function RoomOverRiver(props: RoomProps) {
       if (event.defaultPrevented || event.isComposing || !isNowhere(event.target)) return;
       if (underDialog() || !nowhere.current(event)) return;
       event.preventDefault();
+      event.stopPropagation();
     };
     // Before a button that has the focus takes its Enter.
     const hearSize = (event: globalThis.KeyboardEvent) => {
@@ -335,24 +376,37 @@ export default function RoomOverRiver(props: RoomProps) {
         };
       },
       bar: () => {},
-      place: () => {},
-      leadToOpen: ({ domain, node }: { domain: string; node: string }) => {
+      place: (ids: unknown) => latest.current.onPlace?.(latest.current.view, ids),
+      leadToOpen: ({ domain, node, entryId }: EntryRef) => {
         const open = leafDraftsStore.getState().openLeaf;
-        if (open?.place.drive.domain !== domain || open.place.id !== node) return false;
+        if (open?.place.drive.domain !== domain) return false;
+        const matchesNode = node !== undefined && (open.place.id === node || open.node.id === node);
+        const matchesEntry = entryId !== undefined && open.entryId === entryId;
+        if (!matchesNode && !matchesEntry) return false;
         latest.current.onLeave("elsewhere");
         return true;
       },
     };
   }, []);
+  const barFace = useMemo<Rect | null>(() => {
+    if (activeFaces === null) return null;
+    if (activeFaces.editor !== undefined) return activeFaces.editor;
+    let right: Rect | null = null;
+    for (const rect of Object.values(activeFaces)) {
+      if (right === null || rect.left + rect.width > right.left + right.width) right = rect;
+    }
+    return right;
+  }, [activeFaces]);
   const room = useMemo<Room>(
     () => ({
       ...acts,
       width: measured?.width ?? 0,
       height: measured?.height ?? 0,
       size,
-      faces: null,
+      hidden,
+      faces: activeFaces,
     }),
-    [acts, measured, size],
+    [acts, measured, size, hidden, activeFaces],
   );
 
   if (waits) return null;
@@ -365,6 +419,7 @@ export default function RoomOverRiver(props: RoomProps) {
       aria-labelledby={name}
       data-room={view}
       data-size={size}
+      data-faces={activeFaces !== null ? faceCount : undefined}
       data-hidden={hidden ? "" : undefined}
       inert={hidden}
       className={cn("room", onStone && "dark room-river")}
@@ -399,12 +454,21 @@ export default function RoomOverRiver(props: RoomProps) {
       onMouseUp={(event: MouseEvent<HTMLElement>) => {
         // The mouse's own back and forward: the page's history is not keeper's.
         if (event.defaultPrevented || (event.button !== 3 && event.button !== 4)) return;
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         event.preventDefault();
         event.stopPropagation();
-        if (event.button === 3) back();
+        if (event.button === 3) stepBack();
+        else stepForward();
       }}
     >
-      <header className="room-bar">
+      <header
+        className="room-bar"
+        style={
+          barFace !== null
+            ? { left: barFace.left, top: barFace.top, width: barFace.width }
+            : undefined
+        }
+      >
         <button
           ref={backButton}
           type="button"

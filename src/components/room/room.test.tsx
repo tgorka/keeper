@@ -1,4 +1,6 @@
 /** The room by itself: one view through both sizes, the ways out of it, whose a key is, and what a view may ask of it. */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { createRef, useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -223,6 +225,62 @@ describe("the ways out", () => {
     expect(onLeave).toHaveBeenCalledOnce();
   });
 
+  it("routes Alt+Left/mouse 3 through within then onBack, Alt+Right/mouse 4 to onForward, keeping Escape/Back-to-river on onLeave", () => {
+    const onBack = vi.fn();
+    const onForward = vi.fn();
+    const { onLeave } = drawn({ onBack, onForward });
+    let inner = 1;
+    act(() => {
+      room.within(() => {
+        if (inner <= 0) return false;
+        inner -= 1;
+        return true;
+      });
+    });
+
+    // First Back runs room.within instead of history Back.
+    fireEvent.keyDown(title(), { key: "ArrowLeft", altKey: true });
+    expect(onBack).not.toHaveBeenCalled();
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Next Back calls onBack (NOT onLeave), both via keyboard and mouse button 3.
+    fireEvent.keyDown(title(), { key: "ArrowLeft", altKey: true });
+    fireEvent.mouseUp(title(), { button: 3 });
+    expect(onBack).toHaveBeenCalledTimes(2);
+    expect(onLeave).not.toHaveBeenCalled();
+
+    // Forward calls onForward via Alt+Right and mouse button 4 (never while typing or on repeat).
+    const field = screen.getByRole("textbox", { name: "Filter" });
+    field.focus();
+    fireEvent.keyDown(field, { key: "ArrowRight", altKey: true });
+    expect(onForward).not.toHaveBeenCalled();
+    title().focus();
+    fireEvent.keyDown(title(), { key: "ArrowRight", altKey: true, repeat: true });
+    expect(onForward).not.toHaveBeenCalled();
+    fireEvent.keyDown(title(), { key: "ArrowRight", altKey: true });
+    fireEvent.mouseUp(title(), { button: 4 });
+    expect(onForward).toHaveBeenCalledTimes(2);
+
+    // Modifier + mouse button 3/4 does not step.
+    fireEvent.mouseUp(title(), { button: 3, ctrlKey: true });
+    fireEvent.mouseUp(title(), { button: 4, shiftKey: true });
+    expect(onBack).toHaveBeenCalledTimes(2);
+    expect(onForward).toHaveBeenCalledTimes(2);
+
+    // Back in full screen still calls onBack directly (size is no step), while Escape shrinks first and Back to river calls onLeave.
+    fireEvent.click(button("Full screen"));
+    fireEvent.keyDown(title(), { key: "ArrowLeft", altKey: true });
+    expect(onBack).toHaveBeenCalledTimes(3);
+    expect(size()).toBe("full");
+    fireEvent.keyDown(title(), { key: "Escape" });
+    expect(size()).toBe("stone");
+    fireEvent.keyDown(title(), { key: "Escape" });
+    expect(onLeave).toHaveBeenCalledTimes(1);
+    fireEvent.click(button("Back to river"));
+    expect(onLeave).toHaveBeenCalledTimes(2);
+    expect(handle.current?.within()).toBe(false);
+  });
+
   it("asks every guard, the last one first, until one says no", async () => {
     drawn();
     expect(handle.current?.ask("leave")).toBeNull();
@@ -277,15 +335,63 @@ describe("focus, and whose a key is", () => {
     expect(owned(document.body)).toBe(false);
   });
 
-  it("makes way for the search on the stone, out of reach and still mounted", () => {
+  it("makes way for the search on the stone, out of reach, marked hidden, and still mounted", () => {
     const { again } = drawn();
+    expect(room.hidden).toBe(false);
     again({ makesWay: true });
     const hidden = document.querySelector<HTMLElement>(".room");
     expect(hidden).toHaveAttribute("data-hidden");
     expect(hidden).toHaveAttribute("inert");
+    expect(room.hidden).toBe(true);
     again({ makesWay: false });
     expect(box()).not.toHaveAttribute("inert");
+    expect(room.hidden).toBe(false);
     expect(mounts).toBe(1);
+  });
+
+  it("matches wrapped Notes columns with transparent background on the stone and not in full screen", () => {
+    const css = readFileSync(resolve(__dirname, "./room.css"), "utf8");
+    const match = css.match(/([^}]+)\{\s*background:\s*transparent;\s*\}/);
+    expect(match).not.toBeNull();
+    const selector = (match?.[1] ?? "").trim();
+
+    render(
+      <RoomOverRiver
+        view="notes"
+        title="Notes"
+        face={FACE}
+        makesWay={false}
+        handle={handle}
+        onLeave={vi.fn()}
+        onSize={vi.fn()}
+        onNeed={vi.fn()}
+      >
+        <div className="flex min-h-0 min-w-0 flex-1">
+          <nav className="bg-sidebar" data-testid="notes-rail" />
+          <div className="bg-background" data-testid="notes-list" />
+          <section className="bg-background" data-testid="notes-strip">
+            <section className="bg-background" data-testid="notes-panel" />
+          </section>
+          <aside className="bg-background" data-testid="notes-dock" />
+        </div>
+      </RoomOverRiver>,
+    );
+
+    const targets = [
+      screen.getByTestId("notes-rail"),
+      screen.getByTestId("notes-list"),
+      screen.getByTestId("notes-strip"),
+      screen.getByTestId("notes-panel"),
+      screen.getByTestId("notes-dock"),
+    ];
+    for (const el of targets) {
+      expect(el.matches(selector)).toBe(true);
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "Full screen" }));
+    for (const el of targets) {
+      expect(el.matches(selector)).toBe(false);
+    }
   });
 
   it("is a region, no dialog: that would silence the companion's keys", () => {
@@ -295,22 +401,30 @@ describe("focus, and whose a key is", () => {
 });
 
 describe("what a view may ask", () => {
-  it("passes on how wide the view has to be", () => {
-    const { onNeed } = drawn();
+  it("passes on how wide the view has to be and forwards id-only room.place(ids) with view id", () => {
+    const onPlace = vi.fn();
+    const { onNeed } = drawn({ onPlace });
     act(() => room.need(900));
     expect(onNeed).toHaveBeenCalledWith(900);
+    act(() => room.place({ section: "sync", scrollTop: 120 }));
+    expect(onPlace).toHaveBeenCalledWith("sync", { section: "sync", scrollTop: 120 });
   });
 
-  it("leads to a file that is open below, and to no other", () => {
+  it("leads to a file that is open below, by node or entryId, and to no other", () => {
     const { onLeave } = drawn();
     const drive = { server: "https://hq.example.org", domain: "harbor", drive: "main" };
-    const open = { node: { id: "n" }, place: { drive, id: "n" }, path: [] };
+    const open = { node: { id: "n" }, place: { drive, id: "n" }, path: [], entryId: "entry-42" };
     act(() => leafDraftsStore.setState({ openLeaf: open as never }));
     expect(room.leadToOpen({ domain: "harbor", node: "other" })).toBe(false);
     expect(room.leadToOpen({ domain: "highlands", node: "n" })).toBe(false);
+    expect(room.leadToOpen({ domain: "harbor", entryId: "entry-other" })).toBe(false);
+    expect(room.leadToOpen({ domain: "highlands", entryId: "entry-42" })).toBe(false);
     expect(onLeave).not.toHaveBeenCalled();
     expect(room.leadToOpen({ domain: "harbor", node: "n" })).toBe(true);
     expect(onLeave).toHaveBeenCalledWith("elsewhere");
+    expect(room.leadToOpen({ domain: "harbor", entryId: "entry-42" })).toBe(true);
+    expect(onLeave).toHaveBeenCalledTimes(2);
+    expect(onLeave).toHaveBeenLastCalledWith("elsewhere");
   });
 
   it("asks for quiet while somebody types in it, and gives it back", () => {
@@ -328,7 +442,12 @@ describe("what a view may ask", () => {
 
   it("answers with the window where there is no room", () => {
     render(<View />);
-    expect([room.width, room.height, room.size]).toEqual([innerWidth, innerHeight, "full"]);
+    expect([room.width, room.height, room.size, room.hidden]).toEqual([
+      innerWidth,
+      innerHeight,
+      "full",
+      false,
+    ]);
     expect(room.leadToOpen({ domain: "harbor", node: "n" })).toBe(false);
     expect(() => {
       room.need(900);
@@ -336,5 +455,107 @@ describe("what a view may ask", () => {
       room.within(() => true)();
       room.beforeLeave(async () => true)();
     }).not.toThrow();
+  });
+});
+
+describe("several stones in one room", () => {
+  const THREE_FACES: Record<string, Rect> = {
+    rail: { left: 0, top: 0, width: 197, height: 543 },
+    list: { left: 249, top: 0, width: 257, height: 543 },
+    editor: { left: 558, top: 0, width: 518, height: 543 },
+  };
+  const TWO_FACES: Record<string, Rect> = {
+    list: { left: 0, top: 0, width: 307, height: 470 },
+    editor: { left: 365, top: 0, width: 523, height: 470 },
+  };
+  const BOUNDS: Rect = { left: 251, top: 182, width: 1076, height: 543 };
+
+  it("aligns the bar over faces.editor, marks data-faces, and keeps water gaps pointer-events: none", () => {
+    const css = readFileSync(resolve(__dirname, "./room.css"), "utf8");
+    const noneBlock = css.match(/([^}]+)\{\s*pointer-events:\s*none;\s*\}/);
+    expect(noneBlock).not.toBeNull();
+    const noneSelector = (noneBlock?.[1] ?? "").trim();
+
+    const { again } = drawn({
+      view: "notes",
+      title: "Notes",
+      face: BOUNDS,
+      faces: THREE_FACES,
+    });
+    const region = screen.getByRole("region", { name: "Notes" });
+    const bar = region.querySelector<HTMLElement>(".room-bar") as HTMLElement;
+    const pane = region.querySelector<HTMLElement>(".room-pane") as HTMLElement;
+
+    expect(region).toHaveAttribute("data-faces", "3");
+    expect(room.faces).toEqual(THREE_FACES);
+    expect(bar).toHaveStyle({ left: "558px", top: "0px", width: "518px" });
+    expect(region.matches(noneSelector)).toBe(true);
+    expect(pane.matches(noneSelector)).toBe(true);
+    expect(css).toMatch(
+      /\.room\[data-size="stone"\]\[data-faces\]\s*>\s*\.room-bar\s*\{[^}]*pointer-events:\s*auto;/,
+    );
+    expect(css).toMatch(
+      /\.room\[data-size="stone"\]\[data-faces\]\s+\[data-face\]\s*\{[^}]*pointer-events:\s*auto;/,
+    );
+
+    // Staggered face top is honored on .room-bar too.
+    again({
+      view: "notes",
+      title: "Notes",
+      face: BOUNDS,
+      faces: { ...THREE_FACES, editor: { ...THREE_FACES.editor, top: 18 } },
+    });
+    expect(bar).toHaveStyle({ left: "558px", top: "18px", width: "518px" });
+
+    // 3 stones -> 2 stones -> 1 stone -> full screen -> 3 stones: ONE mount throughout.
+    again({ view: "notes", title: "Notes", face: BOUNDS, faces: TWO_FACES });
+    expect(region).toHaveAttribute("data-faces", "2");
+    expect(room.faces).toEqual(TWO_FACES);
+    expect(bar).toHaveStyle({ left: "365px", top: "0px", width: "523px" });
+
+    again({ view: "notes", title: "Notes", face: FACE, faces: null });
+    expect(region).not.toHaveAttribute("data-faces");
+    expect(room.faces).toBeNull();
+    expect(bar.style.left).toBe("");
+    expect(bar.style.top).toBe("");
+    expect(bar.style.width).toBe("");
+    expect(region.matches(noneSelector)).toBe(false);
+
+    again({ view: "notes", title: "Notes", face: BOUNDS, faces: THREE_FACES });
+    fireEvent.click(button("Full screen"));
+    expect(region).toHaveAttribute("data-size", "full");
+    expect(region).not.toHaveAttribute("data-faces");
+    expect(room.faces).toBeNull();
+    expect(bar.style.left).toBe("");
+
+    fireEvent.click(button("Back to the stone"));
+    expect(region).toHaveAttribute("data-faces", "3");
+    expect(room.faces).toEqual(THREE_FACES);
+    expect(bar).toHaveStyle({ left: "558px", width: "518px" });
+    expect(mounts).toBe(1);
+  });
+
+  it("holds faces steady while room.hold() is active and handles keys across stones", () => {
+    const onBack = vi.fn();
+    const { again, onLeave } = drawn({
+      view: "notes",
+      title: "Notes",
+      face: BOUNDS,
+      faces: THREE_FACES,
+      onBack,
+    });
+    let release = () => {};
+    act(() => {
+      release = room.hold();
+    });
+    again({ view: "notes", title: "Notes", face: BOUNDS, faces: TWO_FACES });
+    expect(room.faces).toEqual(THREE_FACES);
+    act(() => release());
+    expect(room.faces).toEqual(TWO_FACES);
+
+    fireEvent.keyDown(button("Sync now"), { key: "ArrowLeft", altKey: true });
+    expect(onBack).toHaveBeenCalledOnce();
+    fireEvent.keyDown(button("Sync now"), { key: "Escape" });
+    expect(onLeave).toHaveBeenCalledOnce();
   });
 });

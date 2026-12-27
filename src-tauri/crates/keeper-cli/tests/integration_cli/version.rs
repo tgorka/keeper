@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 fn assert_version_flag(flag: &str) {
-    let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+    let out = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
         .arg(flag)
         .output()
         .expect("keeper-cli runs");

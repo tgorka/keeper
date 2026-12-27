@@ -1461,6 +1461,142 @@ async fn a_private_folder_of_the_drive_counts_from_anywhere() {
     assert!(Written::at(&empty).names().is_empty());
 }
 
+/// An inline `#private` mark in a file's text leaves it out of an export without
+/// `private: true`, even when neither its node nor its frontmatter carries the tag.
+#[tokio::test(flavor = "current_thread")]
+async fn an_inline_mark_in_text_leaves_the_page_out_of_export() {
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let mut s = Seed::new();
+        let topic = |tag: &str| json!({"keeper:tag": tag});
+        s.member(DRIVE, BOATS, "Collection", "Sea", topic("sea"), None);
+        replica.mutate(s.ops).expect("sea");
+    });
+    w.shelf
+        .put(E + TIDE, b"# Tide\nKeep this #private/notes.\n");
+    w.shelf.put(E + REPORT, PDF);
+    let (answer, bundle) = w.export_without(BOATS).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(!bundle.holds("tide.md"), "{:?}", bundle.names());
+    assert!(bundle.holds("report.pdf"), "{:?}", bundle.names());
+    assert_eq!(answer.private_left, 1);
+}
+
+/// Taggable non-Markdown assets (`.txt`, `.htm`, `manifest.json`, saved panels)
+/// are judged before copying when private inclusion is off, and oversized
+/// saved panels (> 2 MiB) fail closed.
+#[tokio::test(flavor = "current_thread")]
+async fn taggable_assets_and_oversized_panels_are_judged_before_export() {
+    const PRIV_TXT: u32 = 8_101;
+    const OPEN_TXT: u32 = 8_102;
+    const PRIV_HTM: u32 = 8_103;
+    const PRIV_MANIFEST: u32 = 8_104;
+    const PRIV_PANEL: u32 = 8_105;
+    const BIG_PANEL: u32 = 8_106;
+    const OPEN_PANEL: u32 = 8_107;
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let ops = vec![
+            entry(E + PRIV_TXT, E + CHARTS, "secret.txt", false, true),
+            entry(E + OPEN_TXT, E + CHARTS, "open.txt", false, true),
+            entry(E + PRIV_HTM, E + CHARTS, "note.htm", false, true),
+            entry(E + PRIV_MANIFEST, E + CHARTS, "manifest.json", false, true),
+            entry(E + PRIV_PANEL, E + CHARTS, "secret.panel.json", false, true),
+            entry(E + BIG_PANEL, E + CHARTS, "huge.panel.json", false, true),
+            entry(E + OPEN_PANEL, E + CHARTS, "open.panel.json", false, true),
+        ];
+        replica.mutate(ops).expect("assets");
+    });
+    w.shelf.put(E + PRIV_TXT, b"Notes #private\n");
+    w.shelf.put(E + OPEN_TXT, b"Public note\n");
+    w.shelf.put(E + PRIV_HTM, b"<p>Hidden #private</p>");
+    w.shelf.put(
+        E + PRIV_MANIFEST,
+        br#"{"title":"Call","meta":{"tags":["private"]}}"#,
+    );
+    w.shelf.put(
+        E + PRIV_PANEL,
+        br#"{"format":1,"panel_id":"p1","tags":["private"],"state":{}}"#,
+    );
+    let pad = "x".repeat(keeper_private::PANEL_MAX_BYTES as usize + 64);
+    let huge = format!(r#"{{"format":1,"panel_id":"p2","tags":[],"pad":"{pad}"}}"#);
+    w.shelf.put(E + BIG_PANEL, huge.as_bytes());
+    w.shelf.put(
+        E + OPEN_PANEL,
+        br#"{"format":1,"panel_id":"p3","tags":["work"],"state":{"tags":["private"]}}"#,
+    );
+
+    let (answer, bundle) = w.export_without(HARBOUR).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(bundle.holds("charts/open.txt"), "{:?}", bundle.names());
+    assert!(
+        bundle.holds("charts/open.panel.json"),
+        "{:?}",
+        bundle.names()
+    );
+    for left in [
+        "charts/secret.txt",
+        "charts/note.htm",
+        "charts/manifest.json",
+        "charts/secret.panel.json",
+        "charts/huge.panel.json",
+    ] {
+        assert!(
+            !bundle.holds(left),
+            "{left} should be omitted: {:?}",
+            bundle.names()
+        );
+    }
+}
+
+/// The same panel-shaped JSON payload with `#private` and nested private tags
+/// is judged strictly by each file's filename role during export: only the
+/// saved panel (`*.panel.json`) is exported, while `.md`, `.htm`,
+/// `manifest.json`, and `recording.json` stay omitted.
+#[tokio::test(flavor = "current_thread")]
+async fn export_judges_panel_shaped_json_by_filename_role() {
+    const P_MD: u32 = 8_201;
+    const P_HTM: u32 = 8_202;
+    const P_MANIFEST: u32 = 8_203;
+    const P_RECORDING: u32 = 8_204;
+    const P_PANEL: u32 = 8_205;
+    let payload = br##"{"format":1,"panel_id":"p1","tags":["work"],"meta":{"tags":["private"]},"body":"#private"}"##;
+    let w = composed(true, |replica| {
+        harbour(replica);
+        let ops = vec![
+            entry(E + P_MD, E + CHARTS, "panel_note.md", false, true),
+            entry(E + P_HTM, E + CHARTS, "panel_page.htm", false, true),
+            entry(E + P_MANIFEST, E + CHARTS, "manifest.json", false, true),
+            entry(E + P_RECORDING, E + CHARTS, "recording.json", false, true),
+            entry(E + P_PANEL, E + CHARTS, "board.panel.json", false, true),
+        ];
+        replica.mutate(ops).expect("role entries");
+    });
+    for n in [P_MD, P_HTM, P_MANIFEST, P_RECORDING, P_PANEL] {
+        w.shelf.put(E + n, payload);
+    }
+
+    let (answer, bundle) = w.export_without(HARBOUR).await;
+    assert!(answer.ok, "{answer:?}");
+    assert!(
+        bundle.holds("charts/board.panel.json"),
+        "saved panel should be exported: {:?}",
+        bundle.names()
+    );
+    for omitted in [
+        "charts/panel_note.md",
+        "charts/panel_page.htm",
+        "charts/manifest.json",
+        "charts/recording.json",
+    ] {
+        assert!(
+            !bundle.holds(omitted),
+            "{omitted} must be omitted: {:?}",
+            bundle.names()
+        );
+    }
+}
+
 /// A topic brings what carries its tag; each page stands once, and every listing
 /// that has it leads there.
 #[tokio::test(flavor = "current_thread")]

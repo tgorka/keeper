@@ -1748,6 +1748,9 @@ fn seed_surfaces(dir: &Path, ids: &[String], at: u64) {
                 action_seq: 0,
                 epoch: 0,
                 wire_authored: false,
+                panel_id: "0".repeat(32),
+                restored: false,
+                unread_restore: 0,
             })
         })
         .collect();

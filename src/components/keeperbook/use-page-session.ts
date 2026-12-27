@@ -1,9 +1,17 @@
 /** The session of a page while it is on the screen: opened, followed and closed with it. */
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { coreClient } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import { type OpenedPage, openPageSession, PageOpenFailure } from "@/lib/keeperbook/session";
-import { onPrincipal, principalNow } from "@/lib/keeperbook/session/principal";
+import {
+  onOwnerChange,
+  onPrincipal,
+  onPrincipalMirrorStatus,
+  principalEpoch,
+  principalMirrorStatus,
+  principalNow,
+  retryPrincipalMirrors,
+} from "@/lib/keeperbook/session/principal";
 import { OPEN_SENTENCE } from "@/lib/keeperbook/session/sentences";
 import type { PageDoc, PageSession, PageSessionState } from "@/lib/keeperbook/types";
 import type { PagePlace } from "@/lib/stores/keeperbook";
@@ -14,7 +22,7 @@ export type PageOpening =
   | { readonly kind: "failed"; readonly sentence: string }
   | { readonly kind: "open"; readonly session: PageSession };
 
-/** Opens the page at `location`; `null` for none. Asked again with `retry`, and when another account is at work. */
+/** Opens the page at `location`; `null` for none. Asked again with `retry`, on credential rotation, and when another account is at work. */
 export function usePageSession(
   location: PagePlace | null,
   readOnly = false,
@@ -26,10 +34,20 @@ export function usePageSession(
   const [attempt, setAttempt] = useState(0);
   const { server, domain, entryId, title } = location ?? {};
   const principal = useSyncExternalStore(onPrincipal, principalNow);
+  const epoch = useSyncExternalStore(onOwnerChange, principalEpoch);
+  const mirrorStatus = useSyncExternalStore(onPrincipalMirrorStatus, principalMirrorStatus);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` opens the same page again, and another `principal` what is theirs; a new title does not.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` retries, `epoch` reopens cleanly across credential rotation, and `principal`/`mirrorStatus` track Rust identity mirrors; a new title does not.
   useEffect(() => {
     if (server === undefined || domain === undefined || entryId === undefined) return;
+    if (mirrorStatus === "pending") {
+      setOpening({ kind: "opening" });
+      return;
+    }
+    if (mirrorStatus === "failed") {
+      setOpening({ kind: "failed", sentence: OPEN_SENTENCE.failed });
+      return;
+    }
     let live = true;
     let mine: OpenedPage | null = null;
     const close = (session: OpenedPage) =>
@@ -60,9 +78,14 @@ export function usePageSession(
       live = false;
       if (mine !== null) close(mine);
     };
-  }, [server, domain, entryId, readOnly, principal, attempt]);
+  }, [server, domain, entryId, readOnly, principal, epoch, mirrorStatus, attempt]);
 
-  return { opening, retry: () => setAttempt((n) => n + 1) };
+  const retry = useCallback(() => {
+    retryPrincipalMirrors();
+    setAttempt((n) => n + 1);
+  }, []);
+
+  return { opening, retry };
 }
 
 /** What the session tells, as it changes. */

@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReadOnlyRootVm } from "@/lib/ipc/client";
 
@@ -41,7 +41,9 @@ import {
   readColumnWidths,
   SURFACE_COLUMNS,
 } from "@/lib/column-widths";
+import { type Room, RoomContext } from "@/lib/room/room";
 import { resetColumnFoldForTest } from "@/lib/stores/column-fold";
+import { panelsStore, resetPanelsStoreForTest } from "@/lib/stores/panels";
 
 function driveRoot(overrides: Partial<ReadOnlyRootVm> = {}): ReadOnlyRootVm {
   return {
@@ -63,6 +65,7 @@ beforeEach(() => {
   filesRoles.mockReset();
   filesRoles.mockResolvedValue({});
   resetColumnFoldForTest();
+  resetPanelsStoreForTest();
   // biome-ignore lint/suspicious/noDocumentCookie: the width outlives a mount too
   document.cookie = `${COLUMN_WIDTH_COOKIE}=; path=/; max-age=0`;
 });
@@ -131,5 +134,74 @@ describe("FilesPane — the tree is a column", () => {
     expect(await screen.findByRole("region", { name: FILES_PANE_TITLE })).toHaveStyle({
       flexBasis: `${wider}px`,
     });
+  });
+});
+
+describe("FilesPane — dynamic room width", () => {
+  function roomWith(need: (px: number) => void): Room {
+    return {
+      width: 648,
+      height: 500,
+      size: "stone",
+      faces: null,
+      within: () => () => {},
+      beforeLeave: () => () => {},
+      need,
+      hold: () => () => {},
+      bar: () => {},
+      place: () => {},
+      leadToOpen: () => false,
+    };
+  }
+
+  it("asks room.need(220 + 280 * openPanels) for 2+ open panels and 0 for 0–1 panels", () => {
+    const need = vi.fn<(px: number) => void>();
+    render(
+      <RoomContext value={roomWith(need)}>
+        <FilesPane />
+      </RoomContext>,
+    );
+    expect(need).toHaveBeenLastCalledWith(0);
+
+    // Open a second panel: 2 open panels -> 220 + 280 * 2 = 780.
+    act(() => {
+      panelsStore.getState().setActiveTarget({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "a.md",
+      });
+      panelsStore.getState().openPanel({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "b.md",
+      });
+    });
+    expect(need).toHaveBeenLastCalledWith(780);
+
+    // Open a third panel: 3 open panels -> 220 + 280 * 3 = 1060.
+    act(() => {
+      panelsStore.getState().openPanel({
+        kind: "file",
+        profileId: "p1",
+        relativePath: "c.md",
+      });
+    });
+    expect(need).toHaveBeenLastCalledWith(1060);
+
+    // Folding two panels leaves 1 open panel -> drops back to 0.
+    const [, second, third] = panelsStore.getState().panels;
+    act(() => {
+      panelsStore.getState().toggleFold(second.id);
+      panelsStore.getState().toggleFold(third.id);
+    });
+    expect(need).toHaveBeenLastCalledWith(0);
+  });
+
+  it("shrinks down to its 220 px floor inside a room box while keeping shrink-0 outside", () => {
+    render(<FilesPane />);
+    const filesRegion = screen.getByRole("region", { name: FILES_PANE_TITLE });
+    expect(filesRegion).toHaveClass("shrink-0");
+    expect(filesRegion).toHaveClass("in-data-[pane-box]:shrink");
+    expect(filesRegion).toHaveStyle({ minWidth: `${SURFACE_COLUMNS["files-tree"].minWidth}px` });
   });
 });

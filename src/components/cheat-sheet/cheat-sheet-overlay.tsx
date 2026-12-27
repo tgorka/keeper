@@ -26,19 +26,23 @@ import {
   CommandList,
 } from "@/components/ui/command";
 import { Kbd } from "@/components/ui/kbd";
+import { useReturnFocus } from "@/hooks/use-return-focus";
 import { offeredActions } from "@/lib/action-views";
 import { logFailure } from "@/lib/failure";
 import type { MenuSectionVm } from "@/lib/ipc/client";
 import { cheatSheetSections } from "@/lib/ipc/client";
+import { shownActionShortcut, useRiverFlagsOwnNumberChords } from "@/lib/room/river-state";
 import { useCheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { useHiddenViews } from "@/lib/stores/home";
 
 export function CheatSheetOverlay() {
   const isOpen = useCheatSheetStore((state) => state.isOpen);
   const close = useCheatSheetStore((state) => state.close);
+  const { onCloseAutoFocus } = useReturnFocus(isOpen);
   const [reference, setSections] = useState<MenuSectionVm[]>([]);
   // Without the shortcuts of a view this device's home hides, nor a group left empty.
   const hidden = useHiddenViews();
+  const flagsOwnChords = useRiverFlagsOwnNumberChords();
   const sections = reference
     .map((section) => ({ ...section, items: offeredActions(section.items, hidden) }))
     .filter((section) => section.items.length > 0);
@@ -74,6 +78,7 @@ export function CheatSheetOverlay() {
     <CommandDialog
       open={isOpen}
       onOpenChange={onOpenChange}
+      onCloseAutoFocus={onCloseAutoFocus}
       title="Keyboard Shortcuts"
       description="Every keeper shortcut, grouped by category."
       className="w-[560px] max-w-[560px]"
@@ -86,17 +91,20 @@ export function CheatSheetOverlay() {
           <CommandEmpty>No shortcuts found.</CommandEmpty>
           {sections.map((section) => (
             <CommandGroup key={section.category} heading={section.category}>
-              {section.items.map((item) => (
-                <CommandItem
-                  key={item.id}
-                  // A search value that also matches the category so a category-name
-                  // query keeps the group's rows; selecting a row is a no-op (reference).
-                  value={`${item.title} ${section.category} ${item.shortcut ?? ""}`}
-                >
-                  <span className="truncate">{item.title}</span>
-                  {item.shortcut !== null && <Kbd className="ml-auto">{item.shortcut}</Kbd>}
-                </CommandItem>
-              ))}
+              {section.items.map((item) => {
+                const shortcut = shownActionShortcut(item.id, item.shortcut, flagsOwnChords);
+                return (
+                  <CommandItem
+                    key={item.id}
+                    // A search value that also matches the category so a category-name
+                    // query keeps the group's rows; selecting a row is a no-op (reference).
+                    value={`${item.title} ${section.category} ${shortcut ?? ""}`}
+                  >
+                    <span className="truncate">{item.title}</span>
+                    {shortcut !== null && <Kbd className="ml-auto">{shortcut}</Kbd>}
+                  </CommandItem>
+                );
+              })}
             </CommandGroup>
           ))}
         </CommandList>

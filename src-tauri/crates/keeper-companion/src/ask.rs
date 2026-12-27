@@ -77,6 +77,9 @@ impl Companion {
             CompanionError::ThreadNotFound => Fault::UnknownThread,
             CompanionError::LinkNotPaired => Fault::LinkNotPaired,
             CompanionError::PeerUnreachable => Fault::PeerUnreachable,
+            CompanionError::LinkExpired => Fault::LinkExpired,
+            CompanionError::LinkRefused => Fault::LinkRefused,
+            CompanionError::LinkTooOld => Fault::LinkTooOld,
             other => Fault::Unavailable(reason_of(&other)),
         }
     }

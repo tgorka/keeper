@@ -410,7 +410,7 @@ async fn the_wire_off_serves_the_launcher_alone() {
     // E02-REQ-24 (OKR-4): the A2UI store is keeperd's too.
     let stores = keeperd.line("daemon.stores");
     assert!(
-        stores.contains("wire/state.db,wire/proposals.jsonl,a2ui/a2ui.db"),
+        stores.contains("wire/state.db,private.db,wire/proposals.jsonl,a2ui/a2ui.db"),
         "{stores}"
     );
     let mode = std::fs::metadata(home.socket())
@@ -922,7 +922,7 @@ fn store_manifest_rejects_unknown_siblings() {
         ("extra", true),
         ("hq/servers/one/drive/new.db", false),
         ("wire/new.db-wal", false),
-        ("unsaved-files/unrelated.json", false),
+        ("unsaved-files/unrelated.bak", false),
         ("unfinished-recordings/session.bak", false),
         ("hq/servers/one/drive/person.files/other", true),
     ] {
@@ -934,7 +934,11 @@ fn store_manifest_rejects_unknown_siblings() {
         "hq/servers/one/drive/person.files/live-drafts/draft.copy",
         "hq/servers/one/drive/person.files/live-drafts/draft.words",
         "unsaved-files/unknown-01AB.json",
-        "unsaved-files/unknown-01AB.tmp",
+        "unsaved-files/0123456789abcdef-01AB.json",
+        "unsaved-files/01AB.tmp",
+        "unsaved-files/0123456789abcdef-01AB.json.01CD.unread",
+        "unsaved-files/last-here",
+        "unsaved-files/kept.lock",
         "unfinished-recordings/session.json",
         "unfinished-recordings/session.tmp",
         "unfinished-recordings/session.lock",

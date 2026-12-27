@@ -1,5 +1,5 @@
-//! The run between the switch going on and going off: the index and history,
-//! each a task that ends when it is told to stop.
+//! The run between the switch going on and going off: the index, the linked
+//! machines beside it, and history, each a task that ends when it is told to stop.
 
 use std::future::Future;
 use std::pin::pin;
@@ -59,6 +59,7 @@ impl Companion {
         let tasks = vec![
             tokio::spawn(index::run(Arc::clone(self), for_index, told())),
             tokio::spawn(history::run(Arc::clone(self), for_history, told())),
+            tokio::spawn(index::linked::run(Arc::clone(self), told())),
         ];
         tracing::info!("companion: following the server on this device");
         Running { stop, tasks }

@@ -14,6 +14,9 @@ import type {
   KeptJournal,
 } from "./journal-store";
 
+/** Keep `memory-store.ts` free of runtime imports from `journal-store.ts` (tests mock `journal-store` with `MemoryDisk`). */
+const LEGACY_HEADS_CHANGED = "legacy journal heads changed";
+
 /** The window that wrote is no more. */
 const GONE = new Error("the window ended");
 
@@ -79,10 +82,45 @@ export class MemoryDisk implements JournalStore {
     }
     if (change.picturesMove !== undefined) {
       const { from, to } = change.picturesMove;
-      for (const [key, one] of this.picturesKept) {
+      for (const [key, one] of [...this.picturesKept]) {
         if (one.owner !== from) continue;
         this.picturesKept.delete(key);
         this.picturesKept.set(`${to}|${one.src}`, { ...one, owner: to });
+      }
+    }
+    const sameIds = (matching: readonly JournalHead[], expected: readonly string[]): boolean => {
+      if (matching.length !== expected.length) return false;
+      const want = new Set(expected);
+      return want.size === expected.length && matching.every((head) => want.has(head.id));
+    };
+    if (change.adoptOwner !== undefined) {
+      const { from, to, principal, headIds } = change.adoptOwner;
+      const matching = [...this.headsKept.values()].filter((head) => head.owner === from);
+      if (!sameIds(matching, headIds)) throw new Error(LEGACY_HEADS_CHANGED);
+      for (const head of matching) {
+        this.headsKept.set(head.id, { ...head, owner: to, principal });
+      }
+      for (const [key, one] of [...this.picturesKept]) {
+        if (one.owner !== from) continue;
+        this.picturesKept.delete(key);
+        const dest = `${to}|${one.src}`;
+        if (!this.picturesKept.has(dest)) {
+          this.picturesKept.set(dest, { ...one, owner: to });
+        }
+      }
+    }
+    if (change.discardOwner !== undefined) {
+      const { owner, headIds } = change.discardOwner;
+      const matching = [...this.headsKept.values()].filter((head) => head.owner === owner);
+      if (!sameIds(matching, headIds)) throw new Error(LEGACY_HEADS_CHANGED);
+      for (const head of matching) {
+        this.headsKept.delete(head.id);
+        this.texts.delete(head.id);
+        drop(head.id, 0, Number.MAX_SAFE_INTEGER);
+      }
+      for (const [key, one] of [...this.picturesKept]) {
+        if (one.owner !== owner) continue;
+        this.picturesKept.delete(key);
       }
     }
   }
@@ -92,6 +130,11 @@ export class MemoryDisk implements JournalStore {
     return structuredClone(
       [...this.headsKept.values()].filter((head) => head.principal === principal),
     );
+  }
+
+  async allHeads(): Promise<readonly JournalHead[]> {
+    await this.last;
+    return structuredClone([...this.headsKept.values()]);
   }
 
   async read(id: string) {
@@ -116,6 +159,11 @@ export class MemoryDisk implements JournalStore {
     await this.last;
     const owners = [...this.picturesKept.values()].map(({ owner }) => owner);
     return [...new Set(owners)].filter((owner) => owner.startsWith(`${principal}\n`));
+  }
+
+  async allPictureOwners(): Promise<readonly string[]> {
+    await this.last;
+    return [...new Set([...this.picturesKept.values()].map(({ owner }) => owner))];
   }
 
   /** How much of any page is on the disk: acts, pages without a file, pages whose file is gone. */

@@ -13,8 +13,8 @@ use futures_core::Stream;
 use keeper_files_api::catalogue::DomainTarget;
 use keeper_files_api::live_file::{
     refusal_sentence, LiveCheckpointInput, LiveEditInput, LiveFollowEvent, LiveFollowInput,
-    LiveJoinAnswer, LiveJoinInput, LiveLeaveInput, LivePresenceAnswer, LivePresenceInput,
-    LiveUndoAnswer, LiveUndoInput, LiveUnsavedDraft,
+    LiveJoinAnswer, LiveJoinInput, LiveJoinStatus, LiveLeaveInput, LivePresenceAnswer,
+    LivePresenceInput, LiveUndoAnswer, LiveUndoInput, LiveUnsavedDraft,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::{
@@ -129,6 +129,13 @@ impl LiveRegistry {
             if let Some(windows) = windows.flatten() {
                 session.set_windows(windows);
                 if let Some(answer) = session.join_again(unsaved.clone()) {
+                    if answer.status == LiveJoinStatus::TooLarge {
+                        // This window goes on alone; the others keep the page.
+                        let gone = |open: &mut Open| open.windows = open.windows.saturating_sub(1);
+                        if let Some(windows) = self.count(&key, &there, gone) {
+                            session.set_windows(windows);
+                        }
+                    }
                     return answer;
                 }
             }
@@ -283,6 +290,16 @@ impl LiveRegistry {
         self.map().len()
     }
 
+    fn remove_if_same(&self, key: &SessionKey, session: &Arc<Mutex<LiveSession>>) {
+        let mut map = self.map();
+        if map
+            .get(key)
+            .is_some_and(|open| Arc::ptr_eq(&open.session, session))
+        {
+            map.remove(key);
+        }
+    }
+
     /// The device holds `held` on `server` from now on. A page whose domain was opened anew goes
     /// on over the new replica; one whose domain is gone, or is another person's by now, ends.
     /// Blocking.
@@ -296,11 +313,15 @@ impl LiveRegistry {
                 Some(source) if Arc::ptr_eq(&source.replica, &open.source().replica) => {}
                 Some(source) if source.actor == open.source().actor => {
                     open.move_to(source.clone());
+                    if open.is_closed() {
+                        drop(open);
+                        self.remove_if_same(&key, &session);
+                    }
                 }
                 _ => {
                     open.end();
                     drop(open);
-                    self.map().remove(&key);
+                    self.remove_if_same(&key, &session);
                 }
             }
         }
@@ -382,9 +403,11 @@ fn follow_stream(
 
 /// Tell `tx` of every change of `session`, until it ends or nobody listens.
 async fn follow(tx: &mpsc::Sender<Reply>, session_arc: &Arc<Mutex<LiveSession>>, entry_id: String) {
-    let mut watch = {
+    let (mut watched_replica, mut watch) = {
         let guard = session_arc.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.source().replica.watch()
+        let replica = Arc::clone(&guard.source().replica);
+        let watch = replica.watch();
+        (replica, watch)
     };
     let _ = watch.borrow_and_update();
     // The replica `watch` is of ended: the session goes on over another one, or ends.
@@ -409,15 +432,21 @@ async fn follow(tx: &mpsc::Sender<Reply>, session_arc: &Arc<Mutex<LiveSession>>,
 
     loop {
         let session_clone = Arc::clone(session_arc);
+        let current_replica = Arc::clone(&watched_replica);
         let snap = match tokio::task::spawn_blocking(move || {
             let mut locked = session_clone.lock().unwrap_or_else(PoisonError::into_inner);
             let snap = locked.sync_from_replica(now_ms());
-            (snap, replica_ended.then(|| locked.source().replica.watch()))
+            let next_replica = Arc::clone(&locked.source().replica);
+            let switched = !Arc::ptr_eq(&current_replica, &next_replica);
+            let watch = (!snap.closed && (replica_ended || switched))
+                .then(|| (Arc::clone(&next_replica), next_replica.watch()));
+            (snap, watch)
         })
         .await
         {
             Ok((snap, again)) => {
-                if let Some(again) = again {
+                if let Some((next_replica, again)) = again {
+                    watched_replica = next_replica;
                     replica_ended = again.has_changed().is_err();
                     watch = again;
                 }

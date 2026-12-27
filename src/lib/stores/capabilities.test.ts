@@ -21,6 +21,7 @@ const desktopCapabilities: CapabilitiesVm = {
   overlayTitleBar: true,
   companionInside: false,
   transcription: true,
+  graphView: true,
 };
 
 afterEach(() => {
@@ -46,6 +47,7 @@ describe("capabilitiesStore", () => {
       overlayTitleBar: false,
       companionInside: false,
       transcription: false,
+      graphView: false,
     });
   });
 

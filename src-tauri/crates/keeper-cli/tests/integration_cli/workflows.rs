@@ -854,7 +854,7 @@ struct RunnerGuard {
 
 impl RunnerGuard {
     fn spawn(config: &Path, state: &Path, extra_env: &[(&str, &str)], once: bool) -> Self {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = crate::own_home::alone(Command::new(BIN));
         cmd.args(["--json", "workflows", "run", "--config"])
             .arg(config)
             .arg("--state")
@@ -971,7 +971,7 @@ versions = ["1"]
     });
 
     // Health check reports healthy (exit 0).
-    let health = Command::new(BIN)
+    let health = crate::own_home::alone(Command::new(BIN))
         .args(["--json", "workflows", "health", "--state"])
         .arg(&state)
         .output()
@@ -1039,7 +1039,7 @@ versions = ["1"]
     assert!(hq.forbidden_attempts.lock().unwrap().is_empty());
 
     // Missing or stale health file exits 1.
-    let missing = Command::new(BIN)
+    let missing = crate::own_home::alone(Command::new(BIN))
         .args(["--json", "workflows", "health", "--health-file"])
         .arg(hq.dir.path().join("no-such-health.json"))
         .output()
@@ -1436,7 +1436,7 @@ fn credential_fence_token_hygiene_and_bounded_concurrency() {
     let state = hq.dir.path().join("state");
 
     // 1. `--token` CLI argument must not exist (exit 2).
-    let bad_flag = Command::new(BIN)
+    let bad_flag = crate::own_home::alone(Command::new(BIN))
         .args(["--json", "workflows", "run", "--token", "secret"])
         .output()
         .unwrap();
@@ -1467,7 +1467,7 @@ token_file = "{tok}"
             tok = bad_tok.display(),
         ),
     );
-    let bad_mode_out = Command::new(BIN)
+    let bad_mode_out = crate::own_home::alone(Command::new(BIN))
         .args(["--json", "workflows", "run", "--config"])
         .arg(&bad_cfg)
         .arg("--state")

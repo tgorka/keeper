@@ -19,7 +19,7 @@
 //! poll instead of a catalogue stream.
 
 use keeper_runtime_api::{
-    CliHint, Effect, Kind, OpError, OperationSpec, ProposalForm, Schema, Scope,
+    CliHint, Effect, Kind, OpError, OperationSpec, Private, ProposalForm, Schema, Scope,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -482,6 +482,7 @@ pub static WINDOW_OPERATIONS: &[OperationSpec] = &[
         summary: "show one node, file path, plain search or read-only Cypher query of a domain \
                   in keeper's window; answers only shown and returns no data",
         scope: Scope::Domain("/target"),
+        private: Private::LeavesOut,
         proposal: ProposalForm::None,
         input: show_input,
         output: show_output,

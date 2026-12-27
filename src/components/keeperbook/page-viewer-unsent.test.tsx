@@ -5,6 +5,8 @@ import { type CoreClient, coreClient, resetCoreClientForTest } from "@/lib/core"
 import { openPageSession } from "@/lib/keeperbook/session";
 import { FakeDrive, TARGET } from "@/lib/keeperbook/session/fake-drive";
 import { band, page, pid, words } from "@/lib/keeperbook/session/page-fixture";
+import { accountStore, NO_ACCOUNT } from "@/lib/stores/account";
+import { hqHolderStore } from "@/lib/stores/hq-holder";
 import { viewerComponentFor } from "@/lib/viewers";
 import { MayChange } from "@/lib/viewers/may-change";
 import type { ViewerFile } from "@/lib/viewers/types";
@@ -59,6 +61,24 @@ const show = (file: ViewerFile, mayChange = true) => {
 };
 
 beforeEach(() => {
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  accountStore.getState().setSubscribedVm({
+    ...NO_ACCOUNT,
+    configured: false,
+    state: "none",
+    revision: 1,
+  });
+  hqHolderStore.getState().setHolder({
+    kind: "person",
+    server: TARGET.server,
+    actorId: "me",
+    clientId: "c1",
+  });
   drive = new FakeDrive();
   shell.drive = drive;
   shell.driveOf = null;
@@ -75,6 +95,13 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   resetCoreClientForTest();
+  accountStore.setState({
+    vm: NO_ACCOUNT,
+    mirrorStatus: "pending",
+    awaitingSubscription: true,
+    mirrorRetryNonce: 0,
+  });
+  hqHolderStore.setState({ holder: undefined, status: "pending", retryNonce: 0 });
 });
 
 describe("with work this device has not sent", () => {

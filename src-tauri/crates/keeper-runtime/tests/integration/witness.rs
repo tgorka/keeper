@@ -46,7 +46,10 @@ fn run_probe(name: &str, deps_toml: &str, lib_rs: &str) -> CheckOutcome {
     let target_dir = ws.join("target").join("witness-check");
 
     let tools_tao = root.join("tools").join("tao");
+    let tools_matrix_sdk_ui = root.join("tools").join("matrix-sdk-ui");
     let tools_syncular = root.join("tools").join("syncular-client");
+    let tools_wry = root.join("tools").join("wry");
+    let tools_libsqlite3_sys = root.join("tools").join("libsqlite3-sys");
 
     let manifest = format!(
         r#"[workspace]
@@ -61,10 +64,16 @@ edition = "2021"
 
 [patch.crates-io]
 tao = {{ path = "{}" }}
+matrix-sdk-ui = {{ path = "{}" }}
 syncular-client = {{ path = "{}" }}
+wry = {{ path = "{}" }}
+libsqlite3-sys = {{ path = "{}" }}
 "#,
         tools_tao.display(),
+        tools_matrix_sdk_ui.display(),
         tools_syncular.display(),
+        tools_wry.display(),
+        tools_libsqlite3_sys.display(),
     );
 
     std::fs::write(dir.path().join("Cargo.toml"), manifest).expect("write Cargo.toml");

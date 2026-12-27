@@ -635,7 +635,9 @@ impl Files {
                     each(&item.event, op);
                 }
             }
-            if page.events.len() < LIMIT_MAX as usize || page.scanned_through == after {
+            // Whoever is not shown every event cannot tell the last page by its length.
+            let short = page.events.len() < LIMIT_MAX as usize && !self.lesser;
+            if short || page.scanned_through == after {
                 return Ok(());
             }
             after = page.scanned_through;

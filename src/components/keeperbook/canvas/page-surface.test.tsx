@@ -146,6 +146,31 @@ describe("writing", () => {
 });
 
 describe("the hand beside the pen", () => {
+  it("says while a pen lies on the paper, writing or rubbing out, and of nothing else", () => {
+    const model = new MemoryModel();
+    const view = mount(model, { fingerDraws: true });
+    const at = (kind: "pen" | "touch", id: number) => {
+      down(kind, id, [100, 100]);
+      move(kind, id, [160, 120]);
+      const said = handle.penIsDown();
+      up(kind, id, [200, 100]);
+      return said;
+    };
+    hover([90, 90]);
+    expect(handle.penIsDown()).toBe(false);
+    expect(at("pen", 1)).toBe(true);
+    expect(handle.penIsDown()).toBe(false);
+    expect(strokes(model)).toHaveLength(1);
+    view.with({ tool: "eraser" });
+    expect(at("pen", 2)).toBe(true);
+    wait(2_000);
+    view.with({ tool: "pen" });
+    expect(at("touch", 3)).toBe(false);
+    down("pen", 4, [100, 200]);
+    cancel("pen", 4, [100, 200]);
+    expect(handle.penIsDown()).toBe(false);
+  });
+
   it("moves the page with a finger and writes with it only when told to", () => {
     const model = new MemoryModel();
     const view = mount(model);

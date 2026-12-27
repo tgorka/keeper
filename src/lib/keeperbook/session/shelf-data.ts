@@ -35,6 +35,7 @@ import {
   type KeptJournal,
   ownerOf,
 } from "./journal-store";
+import { adoptLegacyWork, discardLegacyWork, listLegacyWork } from "./legacy-work";
 import { type FollowLink, followStatus } from "./link";
 import { pageMap } from "./on-the-map";
 import {
@@ -56,7 +57,14 @@ import {
 } from "./page-files";
 import { newLocalId, type OpenedPage, orNull } from "./page-session";
 import { pictureFile } from "./pictures";
-import { type Owner, onPrincipal, ownerNow } from "./principal";
+import {
+  type Owner,
+  onPrincipal,
+  onPrincipalMirrorStatus,
+  ownerNow,
+  principalMirrorStatus,
+  retryPrincipalMirrors,
+} from "./principal";
 import { type FileText, recovered } from "./recover";
 
 export const FIRST_NOTEBOOK = "My notebook";
@@ -205,6 +213,7 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       store,
       locks,
       principal: own.principal,
+      epoch: options.principal === undefined ? own.epoch : null,
       still: own.still,
       reads: options.reads,
       createModel: options.createModel,
@@ -803,6 +812,19 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
     },
     watchLink: ({ domain }, told) =>
       (options.follow ?? followStatus)((linked) => told(linked(domain) !== false)),
+    legacyWork: () =>
+      listLegacyWork(store, begun().principal).catch((error: unknown) => {
+        logShelf(error);
+        return [];
+      }),
+    adoptLegacy: (owner) => adoptLegacyWork(store, locks, owner, options.principal),
+    discardLegacy: (owner) => discardLegacyWork(store, locks, owner, options.principal),
+    ...(options.principal === undefined
+      ? {
+          mirrorStatus: principalMirrorStatus,
+          retryMirrors: retryPrincipalMirrors,
+        }
+      : {}),
     subscribe(listener) {
       const look = () => {
         if (document.visibilityState === "hidden") return;
@@ -814,11 +836,14 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const stopDomains = onDomainsMoved(listener);
       // Another account has another shelf.
       const stopPrincipal = onPrincipal(listener);
+      const stopMirror =
+        options.principal === undefined ? onPrincipalMirrorStatus(() => listener()) : () => {};
       document.addEventListener("visibilitychange", look);
       return () => {
         clearInterval(timer);
         stop();
         stopPrincipal();
+        stopMirror();
         stopDomains();
         document.removeEventListener("visibilitychange", look);
       };

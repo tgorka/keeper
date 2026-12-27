@@ -18,6 +18,8 @@ keeper-files-api = { path = "../keeper-files-api" }
 # Below which folders a runner keeps both texts of a file (D-95).
 keeper-settings-api = { path = "../keeper-settings-api" }
 keeper-ports = { path = "../keeper-ports" }
+# What is left out for whoever calls over the socket.
+keeper-private = { path = "../keeper-private" }
 keeper-paths = { path = "../keeper-paths" }
 # The discovery record's `files_writes`, mapped onto `readonly::Writes` (118.4).
 keeper-accounts-api = { path = "../keeper-accounts-api" }

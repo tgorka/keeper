@@ -240,4 +240,23 @@ describe("useVisits", () => {
     ]);
     expect(all(result.current)).toEqual([["A", "B"], ["D"]]);
   });
+
+  it("handles two quick room steps and passes over an unavailable room", () => {
+    const room = (view: string, title: string): Visit => ({
+      ...on("Notes"),
+      stand: { at: "room", view },
+      file: null,
+      title,
+    });
+    const { result, leave, press } = been("Notes");
+    leave(room("graph", "Graph"));
+    leave(room("files", "Files"));
+    // Rapid double-Back before the screen switches off Chats.
+    expect(
+      press((v) => [v.goBack(room("inbox", "Chats")), v.goBack(room("inbox", "Chats"))]),
+    ).toEqual(["Files", "Graph"]);
+    // Graph turns out unavailable: passOver lands on Notes and drops Graph.
+    expect(press((v) => [v.passOver(room("graph", "Graph"))])).toEqual(["Notes"]);
+    expect(all(result.current)).toEqual([[], ["Chats", "Files"]]);
+  });
 });

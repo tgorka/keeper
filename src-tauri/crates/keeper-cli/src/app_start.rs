@@ -97,6 +97,15 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
         .with_max_level(tracing::Level::WARN)
         .try_init();
 
+    // 0. Never touch the app's own data directory or a locked root.
+    if let Err(detail) = crate::state::check_debug_dir(&args.data) {
+        emit(
+            printer,
+            &json!({"ok": false, "error": "state_not_ours", "detail": detail}),
+        );
+        return EXIT_PREREQUISITE;
+    }
+
     // 1. Lock before opening any data.
     let holder = format!("keeper-cli debug app-start, pid {}", std::process::id());
     let lock =
@@ -269,6 +278,7 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                     .join(LOCAL_SERVER)
                     .join("domains.json");
                 let kept_groups = kept.clone();
+                let door = crate::shut::door_over(&data_dir, LOCAL_SERVER, &compose_sources, None);
                 let host = GraphWireHost::new(
                     Box::new(policy),
                     held,
@@ -278,7 +288,8 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                 )
                 .with_groups(move |d: &DomainRef| {
                     keeper_accounts::group_listable_in(&kept_groups, &d.domain)
-                });
+                })
+                .behind(door.clone());
                 let bindings = compose_sources
                     .iter()
                     .map(|source| DomainBinding {
@@ -289,12 +300,14 @@ pub fn main(args: Args, printer: &Printer) -> u8 {
                         source: Ok(source.clone()),
                     })
                     .collect();
-                let (runtime, _) = crate::compose::build(
+                let (runtime, _) = crate::compose::build_searching(
                     crate::graph::serve_config(&data_dir),
                     Some(LOCAL_SERVER),
                     bindings,
                     Vec::new(),
                     Vec::new(),
+                    None,
+                    Some(&door),
                 )
                 .map_err(|error| error.to_string())?;
                 Ok(Arc::new(runtime.wire_dispatcher(Arc::new(host))) as Arc<dyn Dispatch>)

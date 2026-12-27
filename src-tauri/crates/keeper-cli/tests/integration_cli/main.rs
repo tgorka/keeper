@@ -15,6 +15,8 @@ mod graph_river;
 mod graph_vocabulary;
 mod jobs_verb;
 mod link;
+#[path = "../own_home/mod.rs"]
+mod own_home;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[path = "../reaped/mod.rs"]
 mod reaped;

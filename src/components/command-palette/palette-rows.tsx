@@ -15,6 +15,7 @@ import { CommandItem } from "@/components/ui/command";
 import { Kbd } from "@/components/ui/kbd";
 import { accountHueVar } from "@/lib/account-hue";
 import type { PaletteActionVm, PaletteChatVm } from "@/lib/ipc/client";
+import { shownActionShortcut, useRiverFlagsOwnNumberChords } from "@/lib/room/river-state";
 
 /** One chat/contact result row: type glyph, hue dot, name, network badge. */
 export function PaletteChatRow({ chat, onSelect }: { chat: PaletteChatVm; onSelect: () => void }) {
@@ -47,6 +48,8 @@ export function PaletteActionRow({
   action: PaletteActionVm;
   onSelect: () => void;
 }) {
+  const flagsOwnChords = useRiverFlagsOwnNumberChords();
+  const shortcut = shownActionShortcut(action.id, action.shortcut, flagsOwnChords);
   return (
     <CommandItem value={action.id} onSelect={onSelect}>
       {/* What kind of result this row is, as a glyph and as a word. It used to
@@ -57,7 +60,7 @@ export function PaletteActionRow({
       <Zap aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="sr-only">Action</span>
       <span className="truncate">{action.title}</span>
-      {action.shortcut !== null && <Kbd className="ml-auto">{action.shortcut}</Kbd>}
+      {shortcut !== null && <Kbd className="ml-auto">{shortcut}</Kbd>}
     </CommandItem>
   );
 }

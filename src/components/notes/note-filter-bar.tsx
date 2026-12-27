@@ -140,6 +140,8 @@ export function TagFilterChip({
   );
 }
 
+export const NOTES_WORDS_ONLY_STATUS = "Notes searches by words only.";
+
 export function NoteFilterBar({
   onSaveAsSpace,
   searchRef,
@@ -214,11 +216,8 @@ export function NoteFilterBar({
   // The search phase is carried by the field's description, not by a glyph in
   // front of the prompt: the owner asked for that first icon to go.
   const mode = indexing ? "Indexing" : meaning ? "Words + meaning" : "Words";
-  const settingsLabel = "Meaning is off — choose an embedding model in Settings";
-  const meaningOff =
-    searchState?.phase === "words" &&
-    searchState.model === "" &&
-    (!searchState.sentence || searchState.sentence === settingsLabel);
+  const wordsOnly =
+    searchState?.phase === "words" && searchState.model === "" && !searchState.sentence;
   const progress = indexing
     ? `Indexing ${searchState.indexed.toLocaleString()}${searchState.total > 0 ? `/${searchState.total.toLocaleString()}` : ""} notes`
     : searchState?.phase === "words" && searchState.embeddable > searchState.embedded
@@ -231,7 +230,7 @@ export function NoteFilterBar({
     (stalled ? "Searching…" : "") ||
     notice ||
     searchState?.sentence ||
-    (meaningOff ? settingsLabel : "");
+    (wordsOnly ? NOTES_WORDS_ONLY_STATUS : "");
   const selectedIds = vaultIds.length ? vaultIds : vaultId ? [vaultId] : [];
   const members = scopeSpaces(scope);
   const choices = createChoices(scope, selectedIds);
@@ -259,9 +258,9 @@ export function NoteFilterBar({
     pinnedOnly ||
     text.trim() !== "";
   function openSearchSettings() {
-    // Settings lands the category, scrolls to the section and focuses the
-    // model field once it renders (Story 102.8).
-    settingsUiStore.getState().revealSection("notes-search", "notes-embedding-model");
+    // Land on the Notes search section without targeting the disabled
+    // embedding-model selector.
+    settingsUiStore.getState().revealSection("notes-search");
     settingsUiStore.getState().setSettingsOpen(true);
   }
   async function createFromSearch(choice: CreateChoice) {
@@ -322,7 +321,7 @@ export function NoteFilterBar({
               stalled ? "Searching…" : "",
               notice,
               searchState?.sentence,
-              meaningOff ? settingsLabel : "",
+              wordsOnly ? NOTES_WORDS_ONLY_STATUS : "",
             ].filter(Boolean),
           ),
           driveDescription,
@@ -742,10 +741,10 @@ export function NoteFilterBar({
           className="min-w-0 text-xs leading-4 text-muted-foreground"
         >
           <IconHint label={status}>
-            {!failure && (meaningOff || searchState?.phase === "refused") ? (
+            {!failure && searchState?.phase === "refused" ? (
               <button
                 type="button"
-                aria-label={meaningOff ? settingsLabel : `${status} Settings`}
+                aria-label={`${status} Settings`}
                 className="flex w-full min-w-0 items-center gap-1 text-left"
                 onClick={openSearchSettings}
               >

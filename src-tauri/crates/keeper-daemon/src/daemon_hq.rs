@@ -216,16 +216,14 @@ pub fn apply_agent_layers(store: &StateStore, file_set: &[&str]) {
 /// startup, before `Hq` or the network answers. Call only after
 /// [`apply_agent_layers`] so `device_hosts` never touches `keeper.db`.
 pub fn install_cached_drive_settings(data_dir: &Path) {
-    if !keeper_hq_client::drive_settings::cache_path(data_dir).exists() {
-        return;
-    }
-    let hosts = device_hosts(data_dir);
-    let facts = keeper_hq_client::drive_settings::boot_device_facts(
-        data_dir,
-        &hosts.name,
-        keeper_core::org_account::layout::DeviceClass::Desktop,
-    );
-    keeper_hq_client::drive_settings::install_cached_at_boot(data_dir, &facts);
+    keeper_hq_client::drive_settings::install_cached_at_boot_lazy(data_dir, || {
+        let hosts = device_hosts(data_dir);
+        keeper_hq_client::drive_settings::boot_device_facts(
+            data_dir,
+            &hosts.name,
+            keeper_core::org_account::layout::DeviceClass::Desktop,
+        )
+    });
 }
 
 /// What the system calls this device (empty when it does not say), and
@@ -505,6 +503,7 @@ impl DaemonHq {
         let task = tokio::spawn(async move {
             let first = this.checked(true).await;
             if let Some(Preflight::Silent(_)) = first {
+                this.hq.mark_holder_failed();
                 this.ready.store(true, Ordering::Release);
                 ended();
                 if !this.retried().await {
@@ -513,6 +512,9 @@ impl DaemonHq {
                 tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
             } else if first.is_none() {
                 // Stopped, or the check did not finish.
+                if !*this.stopping.borrow() {
+                    this.hq.mark_holder_failed();
+                }
                 this.ready.store(true, Ordering::Release);
                 ended();
                 return;

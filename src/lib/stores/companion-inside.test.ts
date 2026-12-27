@@ -14,11 +14,14 @@ import {
   companionWhere,
   detachCompanion,
   followCompanionInside,
+  followKeys,
   inClient,
   onceReleased,
+  onInsideHidden,
   openCompanion,
   opensHere,
   otherPlaces,
+  placeInside,
   resetCompanionInsideForTest,
   returnToCompanion,
   riverMeasured,
@@ -32,6 +35,7 @@ import {
 } from "./companion-inside";
 import { homeStore } from "./hidden-views";
 import { openPinnedConversation, resetPinnedCompanionForTest } from "./pinned-companion";
+import { platformStore } from "./platform";
 import { primaryViewStore, RIVER_VIEW } from "./primary-view";
 
 const last = <T>(all: readonly T[]): T | undefined => all[all.length - 1];
@@ -205,6 +209,46 @@ describe("going away and coming back", () => {
     await follow();
     await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
     expect(state().vm.threadId).toBe("t-2");
+  });
+
+  it("defensively hides the inside view when switching from Companion to River without a stone", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    await settle();
+    expect(view()).toBe(COMPANION_VIEW);
+    let hidden = 0;
+    const offHidden = onInsideHidden(() => {
+      hidden += 1;
+    });
+    try {
+      placeInside({ x: 355, y: 40, width: 1061, height: 870, shown: true });
+      await vi.waitFor(() => expect(fake.place()?.shown).toBe(true));
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
+      expect(hidden).toBe(1);
+    } finally {
+      offHidden();
+    }
+  });
+
+  it("defensively hides the inside view when leaving the conversation stone on River", async () => {
+    await follow();
+    riverMeasured({ width: 1368, height: 910 });
+    const leaveStone = standOnStone();
+    await openCompanion({ threadId: "t-1" });
+    await settle();
+    placeInside({ x: 350, y: 230, width: 685, height: 503, shown: true });
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(true));
+    leaveStone();
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
+  });
+
+  it("hides the inside view when it reports ready after the person already left for River", async () => {
+    await follow();
+    placeInside({ x: 355, y: 40, width: 1061, height: 870, shown: true });
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(true));
+    fake.say({ state: "ready", place: "inside", threadId: "t-9" });
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
   });
 });
 
@@ -583,11 +627,18 @@ it("gives the conversation a window of its own and takes it back", async () => {
 });
 
 describe("a key that is held", () => {
-  const key = (type: string, code: string, repeat = false) =>
-    window.dispatchEvent(new KeyboardEvent(type, { code, key: code, repeat }));
+  let offKeys = () => {};
+  beforeEach(() => {
+    offKeys = followKeys();
+  });
+  afterEach(() => {
+    offKeys();
+    platformStore.setState(platformStore.getInitialState(), true);
+  });
+  const key = (type: string, code: string, repeat = false, metaKey = false) =>
+    window.dispatchEvent(new KeyboardEvent(type, { code, key: code, repeat, metaKey }));
 
-  it("is let go before the client gets the keyboard", async () => {
-    await follow();
+  it("is let go before the client gets the keyboard", () => {
     const run = vi.fn();
     key("keydown", "Enter");
     onceReleased(run);
@@ -597,11 +648,61 @@ describe("a key that is held", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
-  it("went down in the client: its repeats here hold nothing back", async () => {
-    await follow();
+  it("went down in the client: its repeats here hold nothing back", () => {
     key("keydown", "F6", true);
     const run = vi.fn();
     onceReleased(run);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("went down with Command: a Mac says it is up with Command alone, and Caps Lock never", () => {
+    const run = vi.fn();
+    key("keydown", "CapsLock");
+    key("keydown", "Enter");
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run, "Enter was down before it, and is").not.toHaveBeenCalled();
+    key("keyup", "Enter");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps other modifiers and a second Command key held on a Mac until they go up", () => {
+    const run = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "ShiftLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run, "Shift is still down").not.toHaveBeenCalled();
+    key("keyup", "ShiftLeft");
+    expect(run).toHaveBeenCalledTimes(1);
+
+    const run2 = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "MetaRight", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run2);
+    key("keyup", "MetaLeft");
+    expect(run2, "the other Command key is still down").not.toHaveBeenCalled();
+    key("keyup", "MetaRight");
+    expect(run2).toHaveBeenCalledTimes(1);
+  });
+
+  it("went down with the logo key on Linux, which says when each is up", () => {
+    platformStore.setState({
+      desktop: { chord: "linux" } as NonNullable<
+        ReturnType<typeof platformStore.getState>["desktop"]
+      >,
+    });
+    const run = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run).not.toHaveBeenCalled();
+    key("keyup", "KeyK");
     expect(run).toHaveBeenCalledTimes(1);
   });
 });

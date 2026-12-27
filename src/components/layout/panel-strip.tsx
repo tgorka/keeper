@@ -33,7 +33,7 @@
  * that itself.
  */
 import { X } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useState } from "react";
+import { type CSSProperties, type ReactNode, useEffect, useMemo, useState } from "react";
 import {
   FOLD_STRIP,
   FOLD_STRIP_SLOT,
@@ -676,12 +676,22 @@ export const PANEL_BOX_MIN_WIDTH_CLASS = "in-data-[pane-box]:min-w-[272px]";
  * receiving whatever is left. */
 export const PANEL_BASIS_CLASS = "basis-[280px]";
 
-export function PanelStrip({ emptySentence = PANEL_EMPTY_SENTENCE }: { emptySentence?: string }) {
+export function PanelStrip({
+  emptySentence = PANEL_EMPTY_SENTENCE,
+  face,
+  style,
+}: {
+  emptySentence?: string;
+  face?: string;
+  style?: CSSProperties;
+}) {
   const panels = usePanelsStore((s) => s.panels);
   const activeId = usePanelsStore((s) => s.activeId);
   return (
     <section
       aria-label={PANEL_STRIP_LABEL}
+      data-face={face}
+      style={style}
       // `flex-1 min-w-0` was `flex: 1 1 0%` with no floor, and that is two
       // things at once: a scaled shrink factor of `1 x 0 = 0`, so the strip
       // never takes a share of a deficit, and a basis of zero, so it only ever

@@ -10,6 +10,8 @@ pub enum Code {
     NotFound,
     InvalidArgument,
     ResourceExhausted,
+    /// What the caller knew of the surface is no longer so.
+    Conflict,
     /// The store's storage or codec failed; nothing changed.
     Internal,
 }
@@ -22,6 +24,7 @@ impl Code {
             Self::NotFound => reason::NOT_FOUND,
             Self::InvalidArgument => reason::INVALID_ARGUMENT,
             Self::ResourceExhausted => reason::RESOURCE_EXHAUSTED,
+            Self::Conflict => reason::CONFLICT,
             Self::Internal => "INTERNAL",
         }
     }
@@ -31,6 +34,7 @@ impl Code {
         match reason::code_of(reason) {
             Some(reason::NOT_FOUND) => Self::NotFound,
             Some(reason::RESOURCE_EXHAUSTED) => Self::ResourceExhausted,
+            Some(reason::CONFLICT) => Self::Conflict,
             _ => Self::InvalidArgument,
         }
     }
@@ -95,10 +99,16 @@ impl A2uiError {
 }
 
 impl From<PortError> for A2uiError {
-    /// A port's failure: logged without payloads, answered `INTERNAL`.
+    /// A port's failure: logged without payloads, answered `INTERNAL`, except
+    /// [`PortError::UnknownKept`], which is a `NOT_FOUND` refusal.
     fn from(error: PortError) -> Self {
-        tracing::warn!(error = %error, "a2ui store port failed");
-        Self::internal(error.to_string())
+        match error {
+            PortError::UnknownKept => Self::refuse(reason::UNKNOWN_KEPT, "no such kept state"),
+            other => {
+                tracing::warn!(error = %other, "a2ui store port failed");
+                Self::internal(other.to_string())
+            }
+        }
     }
 }
 

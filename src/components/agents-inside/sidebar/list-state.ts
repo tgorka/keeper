@@ -8,10 +8,12 @@ import { createStore } from "zustand/vanilla";
 import {
   groupByProject,
   groupByT3Group,
+  machineOf,
   type ProjectBucket,
   projectTitleOf,
   titleOf,
 } from "@/lib/companion-rows";
+import { type Conversation, conversationKey, isFresh } from "@/lib/conversation-key";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import type { ThreadState } from "@/lib/ipc/gen/ThreadState";
 import { plain } from "@/lib/people/people";
@@ -30,7 +32,7 @@ export type Panel =
         | "filter";
     }
   /** `row` as it was when it was opened: it may stand far down a shelf that is not read so far. */
-  | { kind: "thread"; id: string; row: ThreadRowVm };
+  | { kind: "thread"; row: ThreadRowVm };
 
 export interface ListState {
   /** What was opened over the tree, the last one shown. */
@@ -84,21 +86,36 @@ export const threadTitle = (row: ThreadRowVm): string => plain(titleOf(row));
 export const projectTitle = (project: ThreadRowVm["project"]): string =>
   plain(projectTitleOf(project));
 
+/** What is so now, before what was so when a machine that does not answer last did. */
+const freshFirst = (rows: ThreadRowVm[]): ThreadRowVm[] => [
+  ...rows.filter(isFresh),
+  ...rows.filter((row) => !isFresh(row)),
+];
+
 /** What waits longest for an answer stands where the companion put it, requests to approve first. */
 export function needingRows(rows: readonly ThreadRowVm[]): ThreadRowVm[] {
   const needs = rows.filter((row) => row.state === "needs_you");
   const approvals = needs.filter((row) => row.needs === "approval");
-  return [...approvals, ...needs.filter((row) => row.needs !== "approval")];
+  return freshFirst([...approvals, ...needs.filter((row) => row.needs !== "approval")]);
 }
 
 export const workingRows = (rows: readonly ThreadRowVm[]): ThreadRowVm[] =>
-  rows.filter((row) => row.state === "working");
+  freshFirst(rows.filter((row) => row.state === "working"));
+
+/** How many of `rows` are so now, and how many are from an older list: these are never counted as live. */
+export function counted(rows: readonly ThreadRowVm[]): { now: number; older: number } {
+  const now = rows.filter(isFresh).length;
+  return { now, older: rows.length - now };
+}
 
 /** Each conversation once: a page read twice may bring one again. */
 export function once(...lists: (readonly ThreadRowVm[])[]): ThreadRowVm[] {
-  const byId = new Map<string, ThreadRowVm>();
-  for (const row of lists.flat()) if (!byId.has(row.id)) byId.set(row.id, row);
-  return [...byId.values()];
+  const met = new Map<string, ThreadRowVm>();
+  for (const row of lists.flat()) {
+    const key = conversationKey(row);
+    if (!met.has(key)) met.set(key, row);
+  }
+  return [...met.values()];
 }
 
 const DIACRITICS = /\p{M}/gu;
@@ -119,7 +136,14 @@ export function matching(
     if (words.length === 0) return true;
     const { title, folder } = row.project;
     const text = folded(
-      [titleOf(row), title, folder ?? "", row.group?.name ?? "", ...row.tags].join("\n"),
+      [
+        titleOf(row),
+        title,
+        folder ?? "",
+        row.group?.name ?? "",
+        machineOf(row) ?? "",
+        ...row.tags,
+      ].join("\n"),
     );
     return words.every((word) => text.includes(word));
   });
@@ -143,7 +167,7 @@ export type TreeItem =
 
 export const projectId = (key: string) => `project:${key}`;
 export const groupId = (key: string, group: string) => `group:${key}:${group}`;
-export const threadItemId = (id: string) => `thread:${id}`;
+export const threadItemId = (row: Conversation) => `thread:${conversationKey(row)}`;
 
 const goesOn = (rows: readonly ThreadRowVm[]) =>
   rows.some(({ state }) => state === "needs_you" || state === "working" || state === "failed");
@@ -172,7 +196,7 @@ export function firstMet(
 
 const thread = (row: ThreadRowVm, level: number): TreeItem => ({
   kind: "thread",
-  id: threadItemId(row.id),
+  id: threadItemId(row),
   level,
   row,
 });
@@ -180,11 +204,14 @@ const thread = (row: ThreadRowVm, level: number): TreeItem => ({
 function projectItems({ project, rows }: ProjectBucket, open: ListState["open"]): TreeItem[] {
   const id = projectId(project.key);
   const isOpen = open[id] ?? false;
+  // Every row of a project is on one machine: its key names it.
+  const machine = machineOf(rows[0]);
+  const title = projectTitle(project);
   const head: TreeItem = {
     kind: "project",
     id,
     level: 1,
-    title: projectTitle(project),
+    title: machine === null ? title : `${title} · ${machine}`,
     count: rows.length,
     open: isOpen,
   };

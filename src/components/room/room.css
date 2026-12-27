@@ -153,7 +153,13 @@
   min-height: 0;
 }
 
-.room[data-size="stone"] .room-pane > section {
+.room[data-size="stone"] .room-pane > :is(section, main, aside, nav, .bg-background),
+.room[data-size="stone"] .room-pane > section > section.bg-background,
+.room[data-size="stone"]
+  .room-pane
+  > div
+  > :is(nav, div, section, aside):is(.bg-background, .bg-sidebar),
+.room[data-size="stone"] .room-pane > div > section > section.bg-background {
   background: transparent;
 }
 
@@ -164,4 +170,28 @@
 
 .room-pane > section > header:not(:has(:not(h1))) {
   display: none;
+}
+
+/* ── Several stones in one room (D-123) ──────────────────────────────────────────────────── */
+
+/* Water gaps between stones pass pointer events through to the River underneath; only the room bar
+ * (aligned strictly over the primary/editor stone) and each stone face catch them. */
+.room[data-size="stone"][data-faces],
+.room[data-size="stone"][data-faces] > .room-pane {
+  pointer-events: none;
+}
+
+.room[data-size="stone"][data-faces] > .room-bar {
+  position: absolute;
+  top: 0;
+  z-index: 2;
+  pointer-events: auto;
+}
+
+.room[data-size="stone"][data-faces] [data-face] {
+  pointer-events: auto;
+}
+
+.room[data-size="stone"][data-faces] [data-face-end] {
+  border-right: none;
 }

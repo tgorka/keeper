@@ -487,6 +487,7 @@ async fn window_show_obeys_present_policy_and_uniform_not_found_rate() {
         effect: Effect::Present,
         summary: "show",
         scope: Scope::Domain("/target"),
+        private: keeper_runtime_api::Private::CarriesNone,
         proposal: ProposalForm::None,
         input: show_in_schema,
         output: val_schema,
@@ -587,6 +588,22 @@ async fn window_show_obeys_present_policy_and_uniform_not_found_rate() {
         }
         fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
             Box::new(NoFacts)
+        }
+        // Nothing here is marked private.
+        fn names_private(
+            &self,
+            _: &keeper_runtime_api::Addressed,
+            _: &serde_json::Value,
+            _: bool,
+        ) -> bool {
+            false
+        }
+        fn without_private(
+            &self,
+            _: &keeper_runtime_api::Addressed,
+            answer: serde_json::Value,
+        ) -> Option<serde_json::Value> {
+            Some(answer)
         }
         fn actor(&self, _: &DomainRef) -> Option<String> {
             None

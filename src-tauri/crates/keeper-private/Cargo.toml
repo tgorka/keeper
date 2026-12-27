@@ -1,0 +1,28 @@
+[package]
+name = "keeper-private"
+description = "Which files and nodes of a domain are marked private, and a replica that does without them, for whoever calls over keeper's socket"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# A port beside `keeper-ports`: every module's reads go through it, so it may
+# reach the contract and the other port alone.
+[dependencies]
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
+keeper-paths = { path = "../keeper-paths" }
+keeper-ports = { path = "../keeper-ports" }
+hex = { workspace = true }
+rusqlite = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { version = "1", default-features = false, features = ["sync"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+keeper-testkit = { path = "../keeper-testkit" }
+tempfile = { workspace = true }

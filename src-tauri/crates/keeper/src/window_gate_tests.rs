@@ -406,6 +406,7 @@ fn the_companion_window_is_no_webviews_and_the_atlas_is_admitted_by_name() {
         "companion.connect",
         "companion.keep",
         "companion.settings",
+        "companion.other_machines",
         "companion.nope",
     ] {
         assert!(

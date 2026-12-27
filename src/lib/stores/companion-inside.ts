@@ -16,9 +16,11 @@ import { useMemo } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { readCookies } from "@/components/ui/cookie-writer";
+import { linuxChords } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import { type CapabilitiesVm, companionOpen } from "@/lib/ipc/client";
 import {
+  type CompanionInsideRect,
   type CompanionInsideVm,
   type CompanionTarget,
   companionInsideDetach,
@@ -297,10 +299,81 @@ function toStone(): void {
 
 const goTo = (where: "stone" | "here"): void => (where === "stone" ? toStone() : show());
 
+type SayPlace = (place: CompanionInsideRect) => Promise<void>;
+
+export interface TurnQueue {
+  (place: CompanionInsideRect): void;
+  /** Drop any pending item and detach in-flight continuation (test cleanup). */
+  reset(): void;
+}
+
+/** One answer at a time and the newest place last: a late "shown" would leave the view over the map. */
+export function inTurn(say: SayPlace): TurnQueue {
+  let next: CompanionInsideRect | null = null;
+  let saying = false;
+  let generation = 0;
+  const run = async (mine: number) => {
+    saying = true;
+    while (next !== null && mine === generation) {
+      const place = next;
+      next = null;
+      try {
+        await say(place);
+      } catch (raw: unknown) {
+        if (mine === generation) logFailure("companion.inside.place")(raw);
+      }
+    }
+    if (mine === generation) saying = false;
+  };
+  const enqueue = ((place: CompanionInsideRect) => {
+    next = place;
+    if (!saying) void run(generation);
+  }) as TurnQueue;
+  enqueue.reset = () => {
+    generation += 1;
+    next = null;
+    saying = false;
+  };
+  return enqueue;
+}
+
+const ZERO_PLACE: CompanionInsideRect = { x: 0, y: 0, width: 0, height: 0, shown: false };
+
+/** The one serialized line to the shell, whichever slot or view switch speaks. */
+export const placeInside = inTurn(companionInsidePlace);
+
+const hiddenListeners = new Set<() => void>();
+
+/** Hear out-of-band hides so a mounted slot invalidates its cached `last` placement. */
+export function onInsideHidden(listener: () => void): () => void {
+  hiddenListeners.add(listener);
+  return () => hiddenListeners.delete(listener);
+}
+
+function hideOutOfBand(): void {
+  placeInside(ZERO_PLACE);
+  for (const listener of hiddenListeners) listener();
+}
+
+/** Whether a keeper surface currently hosts the inside view on screen. */
+const standsVisible = (): boolean =>
+  primaryViewStore.getState().view === COMPANION_VIEW || stoneInSight();
+
+/** Defensively hide the native inside view whenever no keeper surface hosts it. */
+function hideIfNotStanding(): void {
+  if (!getState().main || standsVisible()) return;
+  const { vm, opening } = getState();
+  if (opening === null && (vm.state === "none" || vm.place !== "inside")) return;
+  hideOutOfBand();
+}
+
 /** The conversation came to stand on the stone; the answer says that it stands there no more. */
 export function standOnStone(): () => void {
   setState({ onStone: true, stood: "stone" });
-  return () => setState({ onStone: false });
+  return () => {
+    setState({ onStone: false });
+    hideIfNotStanding();
+  };
 }
 
 /** T3 keeps a draft it was given, and the person may have changed it: it is never written there twice. */
@@ -478,25 +551,56 @@ export const useShrunk = (): boolean => {
 
 const held = new Set<string>();
 let released: (() => void) | null = null;
+/** The focus on its way back to a control of keeper's: apart, for it takes no place from the client's. */
+let refocused: HTMLElement | null = null;
 
-/** A key that is still down goes on in whatever has the focus next: none is handed to an agent so. */
-function followKeys(): () => void {
-  // A repeat of a key that went down in the client has no release here.
-  const down = ({ code, repeat }: KeyboardEvent) => {
-    if (!repeat) held.add(code);
+const refocus = (to: HTMLElement): void => {
+  const { activeElement: now } = document;
+  const nowhere = now === null || now === document.body;
+  if (nowhere && to.isConnected) to.focus({ preventScroll: true });
+};
+
+/**
+ * A key that is still down goes on in whatever has the focus next: none is handed to an agent so. keeper's
+ * main window knows the keys that are down from now on, until the answer is called, on every system.
+ */
+export function followKeys(): () => void {
+  /** Non-modifiers that went down while Command was: a Mac says nothing of their release. */
+  const withCommand = new Set<string>();
+  const isModifier = (code: string) =>
+    code.startsWith("Meta") ||
+    code.startsWith("Shift") ||
+    code.startsWith("Control") ||
+    code.startsWith("Alt");
+  // A repeat of a key that went down in the client has no release here, and Caps Lock has one on a Mac
+  // only when it is switched off.
+  const down = ({ code, repeat, metaKey }: KeyboardEvent) => {
+    if (repeat || code === "CapsLock") return;
+    held.add(code);
+    if (metaKey && !isModifier(code)) withCommand.add(code);
   };
   const done = () => {
     if (held.size > 0) return;
-    released?.();
+    const [to, run] = [refocused, released];
+    refocused = null;
     released = null;
+    if (to !== null) refocus(to);
+    run?.();
   };
   const up = ({ code }: KeyboardEvent) => {
     held.delete(code);
+    withCommand.delete(code);
+    const metaStillHeld = held.has("MetaLeft") || held.has("MetaRight");
+    if (code.startsWith("Meta") && !metaStillHeld && !linuxChords()) {
+      for (const one of withCommand) held.delete(one);
+      withCommand.clear();
+    }
     done();
   };
   // The keys of a window that is left are let go elsewhere.
   const gone = () => {
     held.clear();
+    withCommand.clear();
     done();
   };
   window.addEventListener("keydown", down, true);
@@ -508,14 +612,35 @@ function followKeys(): () => void {
     window.removeEventListener("blur", gone);
     held.clear();
     released = null;
+    refocused = null;
   };
 }
+
+/** Whether any tracked key is currently held down in the main window. */
+export const hasHeldKeys = (): boolean => held.size > 0;
 
 /** Do `run` once no key is down, now if none is; what waited before it is dropped. */
 export function onceReleased(run: () => void): void {
   released = null;
   if (held.size === 0) run();
   else released = run;
+}
+
+/**
+ * The focus goes back to `to` once no key is down, now if none is: the key that closed what stood over it
+ * would go on in it, press it at each repeat, and it may be what answers an agent. Not where the focus went
+ * somewhere else meanwhile.
+ */
+export function refocusOnceReleased(to: HTMLElement): void {
+  refocused = null;
+  if (held.size === 0) refocus(to);
+  else refocused = to;
+}
+
+/** What has the focus, or gets it back once no key is down: where the next dialog leads back to. */
+export function focusedNow(): HTMLElement | null {
+  const { activeElement: now } = document;
+  return now instanceof HTMLElement && now !== document.body ? now : refocused;
 }
 
 /**
@@ -550,12 +675,15 @@ export function followCompanionInside(): () => void {
     if (!live) return;
     heard = true;
     setState({ vm });
+    if (vm.state !== "none" && vm.place === "inside" && !standsVisible()) {
+      hideOutOfBand();
+    }
   };
   const follow = async () => {
     const unlisten = await listenCompanionInside(hear, ({ back, shrink }) => {
       if (!live) return;
       if (!shrink) setState({ left: { back }, enters: false });
-      else if (primaryViewStore.getState().view === COMPANION_VIEW || stoneInSight()) {
+      else if (standsVisible()) {
         toggleCompanion(true);
       }
     });
@@ -568,23 +696,22 @@ export function followCompanionInside(): () => void {
     if (!live) return;
     // What was heard meanwhile is newer.
     if (!heard) setState({ vm });
-    const stands = primaryViewStore.getState().view === COMPANION_VIEW || stoneInSight();
-    if (getState().vm.state !== "none" && !stands) {
-      await companionInsidePlace({ x: 0, y: 0, width: 0, height: 0, shown: false });
+    const current = getState().vm;
+    if (current.state !== "none" && current.place === "inside" && !standsVisible()) {
+      hideOutOfBand();
     }
   };
   follow().catch(logFailure("companion.inside.follow"));
-  const offKeys = followKeys();
   const offView = primaryViewStore.subscribe(({ view }, before) => {
     if (view === COMPANION_VIEW && before.view !== view) {
       const fromStone = before.view === RIVER_VIEW && getState().onStone;
       setState({ cameFrom: before.view, fromStone, stood: "here" });
     }
     if (view !== COMPANION_VIEW && before.view === COMPANION_VIEW) donePicking();
+    if (view !== before.view) hideIfNotStanding();
   });
   return () => {
     live = false;
-    offKeys();
     offView();
     off();
     setState({ main: false });
@@ -596,6 +723,8 @@ export function resetCompanionInsideForTest(state: Partial<CompanionInsideStore>
   turn += 1;
   anew = null;
   asked.clear();
+  hiddenListeners.clear();
+  placeInside.reset();
   confirmed = state.window ?? false;
   setState({ ...START, ...state });
 }

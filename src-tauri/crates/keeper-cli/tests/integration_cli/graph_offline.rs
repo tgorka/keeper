@@ -42,7 +42,7 @@ fn write(dir: &Path, name: &str, text: &str) -> String {
 }
 
 fn run(state: &Path, token: bool, json: bool, verb: &[&str]) -> Run {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_keeper-cli"));
+    let mut command = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")));
     if json {
         command.arg("--json");
     }
@@ -298,7 +298,7 @@ fn walking_verbs_are_unavailable_offline_and_refuse_their_bounds() {
 fn the_database_flag_repeats() {
     let dir = scratch("repeat");
     let state = dir.join("state");
-    let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+    let out = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
         .args(["--json", "graph", "--state"])
         .arg(&state)
         .args([
@@ -321,7 +321,7 @@ fn the_database_flag_repeats() {
     assert_eq!(answer["ok"], true, "{answer}");
     assert!(state.join("work.sqlite").exists());
     assert!(state.join("home.sqlite").exists());
-    let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+    let out = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
         .args(["--json", "graph", "--state"])
         .arg(&state)
         .args([
@@ -350,7 +350,7 @@ fn the_database_flag_repeats() {
     // A database named twice would open two replica owners on one file:
     // refused before anything is opened.
     let dup_state = dir.join("dup");
-    let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+    let out = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
         .args(["--json", "graph", "--state"])
         .arg(&dup_state)
         .args([

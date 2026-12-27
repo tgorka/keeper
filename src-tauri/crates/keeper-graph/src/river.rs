@@ -1998,7 +1998,14 @@ pub(crate) fn overlay(graph: &Graph<'_>, source: &Source, state: &Path, server: 
         return Overlay::unreadable(ui::queue_sentence("storage_unavailable"));
     };
     match GraphQueue::read_intents_readonly(&path, Binding::of(&url, source)) {
-        Ok(intents) => Overlay::new(graph, intents, &BTreeMap::new()),
+        Ok(mut intents) => {
+            // An edit of the person's that waits here is as private as what it is of.
+            intents.retain(|intent| {
+                let change = intent.payload.as_ref();
+                change.is_none_or(|change| source.replica.lets_out(change))
+            });
+            Overlay::new(graph, intents, &BTreeMap::new())
+        }
         Err(error) => Overlay::unreadable(ui::queue_sentence(error.code())),
     }
 }

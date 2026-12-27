@@ -12,4 +12,9 @@ cursor?: string,
 /**
  * At most this many rows.
  */
-limit?: number, };
+limit?: number, 
+/**
+ * Also the active conversations of linked machines, among this device's.
+ * Who does not ask for them gets this device's alone.
+ */
+machines?: boolean, };
