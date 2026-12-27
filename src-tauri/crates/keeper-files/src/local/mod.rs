@@ -2167,11 +2167,24 @@ impl Files {
             .is_some_and(|source| source == dest);
         if written_here {
             let previous = self.local.row(&report.entry_id)?;
+            // Preserve the known base revision until the put is actually committed so a
+            // superseded queued replace that drops as `SourceChanged` still plans against
+            // its base revision rather than turning into a conflict copy.
+            let revision = if committed {
+                String::new()
+            } else {
+                previous
+                    .as_ref()
+                    .map(|row| row.revision.clone())
+                    .filter(|rev| !rev.is_empty())
+                    .or_else(|| pending.base_revision.clone())
+                    .unwrap_or_default()
+            };
             self.local.upsert(&Row {
                 entry_id: report.entry_id.clone(),
                 drive,
                 content_id: report.content_id.clone(),
-                revision: String::new(),
+                revision,
                 at_ms: now,
                 last_used_ms: Some(now),
                 synced_at_ms: committed.then_some(now),

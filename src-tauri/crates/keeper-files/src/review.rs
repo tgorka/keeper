@@ -148,19 +148,19 @@ impl Files {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                if let Ok(meta) = std::fs::symlink_metadata(&upload_file) {
-                    let now_dev = crate::local::held::dev_of_metadata(&upload_file, &meta);
-                    let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
-                    if meta.file_type().is_symlink()
-                        || !meta.is_file()
-                        || now_dev != checked_dev
-                        || now_ino != checked_sample.inode
-                    {
-                        return Err(FilesError::PathRefused(format!(
-                            "{} changed during proposal upload",
-                            upload_file.display()
-                        )));
-                    }
+                let meta = std::fs::symlink_metadata(&upload_file)
+                    .map_err(|error| FilesError::storage("propose", &error))?;
+                let now_dev = crate::local::held::dev_of_metadata(&upload_file, &meta);
+                let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
+                if meta.file_type().is_symlink()
+                    || !meta.is_file()
+                    || now_dev != checked_dev
+                    || now_ino != checked_sample.inode
+                {
+                    return Err(FilesError::PathRefused(format!(
+                        "{} changed during proposal upload",
+                        upload_file.display()
+                    )));
                 }
                 let mtime = mtime_ms(&upload_file);
                 match op {

@@ -61,16 +61,16 @@ fn word(why: HeldWhy) -> String {
     serde_json::to_string(&why).unwrap_or_default()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 type DevProbe = Box<dyn Fn(&Path) -> Option<u64>>;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     pub(crate) static DEV_OVERRIDE: std::cell::RefCell<Option<DevProbe>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn effective_dev(path: &Path, raw: u64) -> u64 {
     DEV_OVERRIDE.with(|ov| ov.borrow().as_ref().and_then(|f| f(path)).unwrap_or(raw))
 }

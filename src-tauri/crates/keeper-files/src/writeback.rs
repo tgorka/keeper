@@ -1865,6 +1865,10 @@ struct AsideNote {
     /// on its own volume so crashes and failed put-backs recover cleanly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_aside: Option<String>,
+    /// Device id of the directory holding `local_aside`, so replay retains the
+    /// journal while a nested volume is unmounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_dev: Option<u64>,
 }
 
 impl AsideNote {
@@ -1882,6 +1886,7 @@ impl AsideNote {
             mtime_ns: seen.mtime_ns.to_string(),
             inode: seen.inode,
             local_aside: None,
+            local_dev: None,
         }
     }
 
@@ -2713,7 +2718,10 @@ impl Files {
                 let local_aside_name = format!(".keeper.rm.{id}.tmp");
                 let mut exdev_note = AsideNote::of(seen, generation);
                 exdev_note.local_aside = Some(local_aside_name.clone());
-                let part_name = format!("deleted.{id}.json.tmp");
+                exdev_note.local_dev = dir.id().ok().map(|(dev, _)| dev).filter(|&dev| dev != 0);
+                // Stage outside the `deleted.` prefix so an interrupted replace
+                // is never mistaken for a user payload file moved aside.
+                let part_name = format!("journal.{id}.tmp");
                 let part = OsStr::new(&part_name);
                 let updated = serde_json::to_vec(&exdev_note)
                     .map_err(std::io::Error::other)
@@ -2752,7 +2760,7 @@ impl Files {
                     hook(self);
                 }
                 if matches {
-                    match dir.remove_file(local_aside) {
+                    match dir.remove_file(local_aside).and_then(|()| dir.sync()) {
                         Ok(()) => {
                             forget();
                             return true;
@@ -2765,7 +2773,7 @@ impl Files {
                         }
                     }
                 }
-                // Until it is back, its journal stays so a later pass puts it back.
+                // Until it is durably back, its journal stays so a later pass puts it back.
                 if self.put_back(dir, local_aside, dir, leaf, true) {
                     forget();
                 }
@@ -2796,7 +2804,7 @@ impl Files {
                 && content_of(&sync.path().join(aside), &sample).as_deref()
                     == Some(seen.content_id.as_str()))
         {
-            match sync.remove_file(aside) {
+            match sync.remove_file(aside).and_then(|()| sync.sync()) {
                 Ok(()) => {
                     forget();
                     return true;
@@ -2806,7 +2814,7 @@ impl Files {
                 }
             }
         }
-        // Until it is back, its note stays: a later pass puts it back.
+        // Until it is durably back, its note stays: a later pass puts it back.
         if self.put_back(sync, aside, dir, leaf, true) {
             forget();
         }
@@ -2816,7 +2824,9 @@ impl Files {
     /// Put `aside` (in keeper's folder `sync`) back at `leaf` in `dir`
     /// (`at_path`), or beside it under a conflict-copy name, never over a
     /// file there: when a save took the path meanwhile, both stay, this one
-    /// beside it, and write-back sends each. Whether it is back.
+    /// beside it, and write-back sends each. Syncs the destination (and source
+    /// when distinct) directory before reporting success so callers may remove
+    /// the recovery journal safely. Whether it is durably back.
     fn put_back(
         &self,
         sync: &DirHandle,
@@ -2826,8 +2836,21 @@ impl Files {
         at_path: bool,
     ) -> bool {
         const ATTEMPTS: usize = 8;
+        let flush_dirs = || -> bool {
+            if let Err(error) = dir.sync() {
+                tracing::warn!(%error, "files: restored file directory could not be synced");
+                return false;
+            }
+            if sync.path() != dir.path() {
+                if let Err(error) = sync.sync() {
+                    tracing::warn!(%error, "files: keeper folder could not be synced after restore");
+                    return false;
+                }
+            }
+            true
+        };
         if at_path && place_no_clobber(sync, aside, dir, leaf).is_ok() {
-            return true;
+            return flush_dirs();
         }
         let stamp = keeper_paths::conflict_stamp(self.now());
         let mut taken: Vec<String> = dir
@@ -2851,7 +2874,7 @@ impl Files {
                 break;
             };
             match place_no_clobber(sync, aside, dir, OsStr::new(&name)) {
-                Ok(()) => return true,
+                Ok(()) => return flush_dirs(),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     taken.push(keeper_files_api::names::fold(&name));
                 }
@@ -2895,14 +2918,26 @@ impl Files {
         };
         let names: HashSet<&OsStr> = items.iter().map(|item| item.name.as_os_str()).collect();
         for item in &items {
-            let Some(stem) = item
-                .name
-                .to_str()
-                .and_then(|name| name.strip_prefix("deleted."))
-            else {
+            let Some(name_str) = item.name.to_str() else {
+                continue;
+            };
+            // Clean up interrupted journal staging files without publishing them as user data.
+            if name_str.starts_with("journal.") && name_str.ends_with(".tmp") {
+                if !leaving {
+                    let _ = sync.remove_file(&item.name).and_then(|()| sync.sync());
+                }
+                continue;
+            }
+            let Some(stem) = name_str.strip_prefix("deleted.") else {
                 continue;
             };
             if let Some(id) = stem.strip_suffix(".tmp") {
+                if id.ends_with(".json") {
+                    if !leaving {
+                        let _ = sync.remove_file(&item.name).and_then(|()| sync.sync());
+                    }
+                    continue;
+                }
                 let journal = format!("deleted.{id}.json");
                 if !leaving && !names.contains(OsStr::new(&journal)) {
                     self.put_back(sync, &item.name, bound, OsStr::new(LOST_NAME), false);
@@ -2912,10 +2947,20 @@ impl Files {
             let Some(id) = stem.strip_suffix(".json") else {
                 continue;
             };
-            let mut note = sync
-                .read_small(&item.name, AsideNote::LIMIT)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<AsideNote>(&bytes).ok());
+            // Keep the journal on any read error so transient I/O faults never discard it.
+            let bytes = match sync.read_small(&item.name, AsideNote::LIMIT) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        journal = %item.name.to_string_lossy(),
+                        "files: keeping delete journal after read error"
+                    );
+                    continue;
+                }
+            };
+            let mut note = serde_json::from_slice::<AsideNote>(&bytes).ok();
             if leaving && note.as_ref().is_none_or(|note| note.drive != drive) {
                 continue;
             }
@@ -2923,39 +2968,45 @@ impl Files {
             let done = match (local_name, note) {
                 (Some(local_name), Some(note)) => {
                     let parent = parent_of(&note.path);
-                    let local_dir = match bound
-                        .descend(parent.split('/').filter(|name| !name.is_empty()), false)
-                    {
-                        Ok(dir) => Some(dir),
+                    let Ok(local_dir) =
+                        bound.descend(parent.split('/').filter(|name| !name.is_empty()), false)
+                    else {
+                        // Parent directory absent or unreadable (e.g. volume not mounted):
+                        // retain the journal until the directory is reachable again.
+                        continue;
+                    };
+                    if let Some(expected_dev) = note.local_dev {
+                        match local_dir.id() {
+                            Ok((now_dev, _)) if now_dev == expected_dev => {}
+                            // Different volume device id (unmounted mountpoint) or stat failure:
+                            // retain the journal until the original volume returns.
+                            _ => continue,
+                        }
+                    }
+                    let local_aside = OsStr::new(&local_name);
+                    let moved = match local_dir.file(local_aside) {
+                        Ok(found) => Some(found.map(|(_, sample)| sample)),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                        // Parent directory unreadable right now: leave note for a later pass.
                         Err(_) => continue,
                     };
-                    match local_dir {
-                        None => true,
-                        Some(local_dir) => {
-                            let local_aside = OsStr::new(&local_name);
-                            let moved = match local_dir.file(local_aside) {
-                                Ok(found) => Some(found.map(|(_, sample)| sample)),
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                                Err(_) => continue,
-                            };
-                            match moved {
-                                None => true,
-                                Some(sample) => {
-                                    let foreign = leaving
-                                        || note.drive != drive
-                                        || note.generation != generation;
-                                    self.resolve_one(
-                                        bound,
-                                        &local_dir,
-                                        local_aside,
-                                        &note.seen(),
-                                        sample.as_ref(),
-                                        foreign,
-                                    )?
-                                }
+                    match moved {
+                        None => {
+                            if local_dir.sync().is_err() {
+                                continue;
                             }
+                            true
+                        }
+                        Some(sample) => {
+                            let foreign =
+                                leaving || note.drive != drive || note.generation != generation;
+                            self.resolve_one(
+                                bound,
+                                &local_dir,
+                                local_aside,
+                                &note.seen(),
+                                sample.as_ref(),
+                                foreign,
+                            )?
                         }
                     }
                 }
@@ -3055,7 +3106,7 @@ impl Files {
                         == Some(seen.content_id.as_str())
             })
         {
-            if sync.remove_file(aside).is_err() {
+            if sync.remove_file(aside).and_then(|()| sync.sync()).is_err() {
                 return Ok(false);
             }
             if self
@@ -4260,19 +4311,14 @@ impl Files {
         let PendingOp::Replace { entry_id, .. } = op else {
             return Ok(false);
         };
-        let (Some(seen), Some(folder), Some(holds)) = (
-            self.local.seen(entry_id)?,
+        let (Some(had), Some(folder), Some(holds)) = (
+            self.entry(entry_id)?.and_then(|entry| entry.content_id),
             self.local.drive(drive)?.and_then(|row| row.folder),
             content_of(abs, sample),
         ) else {
             return Ok(false);
         };
-        Ok(crate::editor::is_the_editors(
-            &folder,
-            rel,
-            &seen.content_id,
-            &holds,
-        ))
+        Ok(crate::editor::is_the_editors(&folder, rel, &had, &holds))
     }
 
     /// The operation that writes a changed file of `entry`, based on the

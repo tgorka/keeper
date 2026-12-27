@@ -667,8 +667,10 @@ impl Files {
                 )
             }
         };
-        // A caller may remove a temporary source file once its final byte has been
-        // staged; only reject if the path now points to a symlink or a different inode.
+        // A caller's progress callback may remove a temporary source file once its final
+        // byte has been staged (see `staging_the_last_part_never_rereads_the_source_for_a_queued_put`),
+        // so `NotFound` after staging is permitted here; any other `symlink_metadata` error
+        // (e.g. `PermissionDenied` or I/O) fails closed, and any symlink or inode change rejects.
         let replaced = match std::fs::symlink_metadata(&target) {
             Ok(meta) => {
                 meta.file_type().is_symlink()
@@ -678,7 +680,7 @@ impl Files {
                         != checked_sample.inode
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(_) => true,
+            Err(error) => return Err(FilesError::storage("put", &error)),
         };
         if replaced {
             let mut report = changed(&op, content_id, size);
@@ -1097,6 +1099,30 @@ impl Files {
                 }
             }
             let handoff = self.queue.handoff(&pending.request_id);
+            if matches!(pending.body, Some(PendingBody::Source(_)))
+                && !self.recover_staged(&mut pending)?
+            {
+                return Ok(report);
+            }
+            // Validate queued source files BEFORE taking away write marks so a changed,
+            // missing, or unreadable source never clears marks first.
+            if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
+                match verify_queued_source(body, pending.source_id, &pending.content_id)? {
+                    QueuedSource::Ready => {}
+                    QueuedSource::Changed => {
+                        self.queue.settle(&pending.request_id, None)?;
+                        crate::queue::Queue::release_handoff(&handoff)?;
+                        report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
+                        return Ok(report);
+                    }
+                    QueuedSource::Gone => {
+                        self.queue.settle(&pending.request_id, None)?;
+                        report.outcome = PutOutcome::Dropped(Dropped::SourceGone);
+                        crate::queue::Queue::release_handoff(&handoff)?;
+                        return Ok(report);
+                    }
+                }
+            }
             if !std::mem::take(&mut unmarked) {
                 match self.unmark_for(&pending) {
                     Ok(Unmarked::Done) => {}
@@ -1109,15 +1135,11 @@ impl Files {
                     Err(error) => return Err(error),
                 }
             }
-            if matches!(pending.body, Some(PendingBody::Source(_)))
-                && !self.recover_staged(&mut pending)?
-            {
-                return Ok(report);
-            }
             if let Some(PendingBody::Source(body)) = pending.body.as_ref() {
                 let Some(transfer) = &self.transfer else {
                     return Ok(report);
                 };
+                // Re-verify after unmark_for so a swap during unmark_for never reaches stage_put.
                 match verify_queued_source(body, pending.source_id, &pending.content_id)? {
                     QueuedSource::Ready => {}
                     QueuedSource::Changed => {
@@ -1141,10 +1163,9 @@ impl Files {
                     &mut |_| {},
                 ) {
                     Ok(stage) => {
-                        let swapped = matches!(
-                            std::fs::symlink_metadata(body),
-                            Ok(meta)
-                                if meta.file_type().is_symlink()
+                        let swapped = match std::fs::symlink_metadata(body) {
+                            Ok(meta) => {
+                                meta.file_type().is_symlink()
                                     || !meta.is_file()
                                     || pending.source_id.is_some_and(|exp| {
                                         let now_dev =
@@ -1157,7 +1178,10 @@ impl Files {
                                         (exp.dev != 0 && now_dev != 0 && now_dev != exp.dev)
                                             || (exp.inode != 0 && now_ino != exp.inode)
                                     })
-                        );
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                            Err(error) => return Err(FilesError::storage("put", &error)),
+                        };
                         if stage.upload.content_id != pending.content_id || swapped {
                             self.queue.settle(&pending.request_id, None)?;
                             crate::queue::Queue::release_handoff(&handoff)?;

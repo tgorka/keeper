@@ -3499,3 +3499,409 @@ fn cross_volume_same_inode_wildcard_and_dev_zero_release_do_not_bleed() {
         "dev == 0 release must not delete known device-scoped held_id: on volume B"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn exdev_staging_cleanup_dir_sync_and_conservative_replay_keep_journal() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct ResetDev;
+    impl Drop for ResetDev {
+        fn drop(&mut self) {
+            crate::local::held::DEV_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+            crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+        }
+    }
+    let _reset = ResetDev;
+
+    // (a) EXDEV unlink must fsync the file's own parent directory BEFORE removing the journal
+    // from .keeper-sync.
+    let mut h = Here::new(false);
+    let (_sub_dir, a_id) = h.file_in("sub", "a.md", WHOLE);
+    h.passes(2);
+    delete_on_server(&h.world, &a_id);
+    let marker = h.folder.path().join(keeper_folder::volume::MARKER_DIR);
+    let sub_path = h.path("sub");
+    crate::folder::seam::DIR_SYNCS.with(|syncs| syncs.borrow_mut().clear());
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(marker.clone()));
+    h.passes(2);
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+    let syncs: Vec<PathBuf> = crate::folder::seam::DIR_SYNCS.with(|s| s.borrow().clone());
+    let sub_idx = syncs.iter().position(|p| p == &sub_path);
+    let last_marker_idx = syncs.iter().rposition(|p| p == &marker);
+    assert!(
+        matches!((sub_idx, last_marker_idx), (Some(s), Some(m)) if s < m),
+        "EXDEV unlink must fsync parent directory ({}) before final journal removal sync ({}): {syncs:?}",
+        sub_path.display(),
+        marker.display()
+    );
+
+    // (b) Interrupted journal staging files must never be published into the drive folder as
+    // conflict copies, and journal.<id>.tmp is cleaned up quietly.
+    let stray_old = format!("deleted.{}.json.tmp", ulid::Ulid::new());
+    let stray_new = format!("journal.{}.tmp", ulid::Ulid::new());
+    fs::write(marker.join(&stray_old), b"{\"partial\":true}").unwrap();
+    fs::write(marker.join(&stray_new), b"{\"partial\":true}").unwrap();
+    h.passes(2);
+    let published: Vec<_> = h.files();
+    assert!(
+        published.is_empty(),
+        "staging files in .keeper-sync must never be published into drive folder: {published:?}"
+    );
+    assert!(
+        !marker.join(&stray_new).exists(),
+        "abandoned journal.<id>.tmp must be cleaned up"
+    );
+
+    // (c) Conservative replay: missing parent directory, mismatched mounted volume dev, and
+    // transient journal read errors must ALL retain the recovery journal until conditions
+    // recover, then fsync the parent directory before removing the journal.
+    let mut h2 = Here::new(false);
+    let (_sub2, b_id) = h2.file_in("sub", "b.md", WHOLE);
+    h2.passes(2);
+    delete_on_server(&h2.world, &b_id);
+    let marker2 = h2.folder.path().join(keeper_folder::volume::MARKER_DIR);
+    let sub2_path = h2.path("sub");
+    let sub2_real = sub2_path.canonicalize().unwrap_or(sub2_path.clone());
+    h2.dev
+        .files
+        .seam
+        .crash_after_move
+        .store(true, Ordering::SeqCst);
+    h2.dev._replica.pull();
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(marker2.clone()));
+    h2.dev.files.follow_remote().expect("follow");
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+    h2.dev
+        .files
+        .seam
+        .crash_after_move
+        .store(false, Ordering::SeqCst);
+
+    let list_journals = |m: &Path| -> Vec<String> {
+        fs::read_dir(m)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("deleted.") && n.ends_with(".json"))
+            .collect()
+    };
+    let initial_journals = list_journals(&marker2);
+    assert_eq!(initial_journals.len(), 1);
+    let journal_path = marker2.join(&initial_journals[0]);
+
+    // (c1) Parent directory temporarily absent.
+    let sub2_aside = h2.folder.path().join(".sub_absent");
+    fs::rename(&sub2_path, &sub2_aside).unwrap();
+    h2.passes(2);
+    assert_eq!(
+        list_journals(&marker2).len(),
+        1,
+        "missing parent directory during EXDEV replay must keep recovery journal"
+    );
+
+    // (c2) Empty mountpoint on a different volume device id (simulated unmounted nested volume).
+    fs::create_dir(&sub2_path).unwrap();
+    let real_dev = crate::local::held::dev_of(&sub2_path);
+    let unmounted_dev = real_dev ^ 0x3333_0003;
+    let sub2_match = sub2_path.clone();
+    let sub2_real_match = sub2_real.clone();
+    crate::local::held::DEV_OVERRIDE.with(|ov| {
+        *ov.borrow_mut() = Some(Box::new(move |p: &Path| {
+            let p_real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            (p == sub2_match || p_real == sub2_real_match).then_some(unmounted_dev)
+        }));
+    });
+    h2.passes(2);
+    crate::local::held::DEV_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+    fs::remove_dir(&sub2_path).unwrap();
+    fs::rename(&sub2_aside, &sub2_path).unwrap();
+    assert_eq!(
+        list_journals(&marker2).len(),
+        1,
+        "unmounted volume (dev mismatch) during EXDEV replay must keep recovery journal"
+    );
+
+    // (c3) Transient I/O error reading journal file.
+    fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o000)).unwrap();
+    h2.passes(2);
+    fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        list_journals(&marker2).len(),
+        1,
+        "unreadable journal file during replay must be kept rather than deleted"
+    );
+
+    // Once parent, volume, and journal are all readable again, replay cleans up and fsyncs sub/.
+    crate::folder::seam::DIR_SYNCS.with(|syncs| syncs.borrow_mut().clear());
+    h2.passes(3);
+    assert!(list_journals(&marker2).is_empty());
+    let left_locals: Vec<_> = fs::read_dir(&sub2_path)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".keeper.rm."))
+        .collect();
+    assert!(left_locals.is_empty());
+    let replay_syncs: Vec<PathBuf> = crate::folder::seam::DIR_SYNCS.with(|s| s.borrow().clone());
+    let r_sub_idx = replay_syncs.iter().position(|p| p == &sub2_path);
+    let r_marker_idx = replay_syncs.iter().rposition(|p| p == &marker2);
+    assert!(
+        matches!((r_sub_idx, r_marker_idx), (Some(s), Some(m)) if s < m),
+        "EXDEV replay must fsync parent directory before removing journal: {replay_syncs:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_replace_validates_source_before_unmark_and_post_upload_errors_fail_closed() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use keeper_ports::transfer::{
+        DownloadReference, Downloaded, PlacementPlan, Progress, SignedUrl, StagedPut, UploadTarget,
+        Uploaded,
+    };
+    use keeper_ports::written::{MarkStays, WrittenMarks};
+    use keeper_ports::ReplicaError;
+
+    struct CountMarks {
+        called: Arc<AtomicBool>,
+    }
+    impl WrittenMarks for CountMarks {
+        fn take_away(&self, _entry_id: &str) -> Result<(), MarkStays> {
+            self.called.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    struct LockDirAfterUpload {
+        inner: Arc<dyn ScopedFileTransfer>,
+        dir_to_lock: PathBuf,
+        armed: Arc<AtomicBool>,
+    }
+    impl ScopedFileTransfer for LockDirAfterUpload {
+        fn stage_put(
+            &self,
+            file: &Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            handoff: Option<&Path>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<StagedPut, ReplicaError> {
+            let res = self
+                .inner
+                .stage_put(file, media_type, target, handoff, progress);
+            if res.is_ok() && self.armed.swap(false, Ordering::SeqCst) {
+                fs::set_permissions(&self.dir_to_lock, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            res
+        }
+
+        fn holds(
+            &self,
+            content_id: &str,
+            size: u64,
+            target: UploadTarget<'_>,
+        ) -> Result<bool, ReplicaError> {
+            self.inner.holds(content_id, size, target)
+        }
+
+        fn recover_put(
+            &self,
+            handoff: &Path,
+            content_id: &str,
+            size: u64,
+        ) -> Result<Option<StagedPut>, ReplicaError> {
+            self.inner.recover_put(handoff, content_id, size)
+        }
+
+        fn confirm_put(
+            &self,
+            plan: &mut PlacementPlan,
+            content_id: &str,
+            size: u64,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner
+                .confirm_put(plan, content_id, size, media_type, target)
+        }
+
+        fn upload_proposal(
+            &self,
+            file: &Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Uploaded, ReplicaError> {
+            let res = self
+                .inner
+                .upload_proposal(file, media_type, target, progress);
+            if res.is_ok() && self.armed.swap(false, Ordering::SeqCst) {
+                fs::set_permissions(&self.dir_to_lock, fs::Permissions::from_mode(0o000)).unwrap();
+            }
+            res
+        }
+
+        fn download_file(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            dest: &Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_file(content_id, reference, size, dest, progress)
+        }
+
+        fn download_into(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            file: &mut std::fs::File,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_into(content_id, reference, size, file, progress)
+        }
+
+        fn grant_download(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<SignedUrl, ReplicaError> {
+            self.inner.grant_download(content_id, reference)
+        }
+
+        fn download_granted(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            granted: SignedUrl,
+            size: u64,
+            dest: &Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_granted(content_id, reference, granted, size, dest, progress)
+        }
+
+        fn prove_held(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner.prove_held(content_id, reference)
+        }
+    }
+
+    // (a) Queued Replace whose Source was swapped before flush must NOT call unmark_for before
+    // verifying the source file.
+    let mut h = Here::new(false);
+    let target_id = h.file("a.md", WHOLE);
+    h.passes(2);
+    let outside = TempDir::new().unwrap();
+    let src = outside.path().join("replacement.md");
+    let body = b"queued replacement bytes";
+    fs::write(&src, body).unwrap();
+    h.offline(true);
+    let queued = h
+        .dev
+        .files
+        .put(&src, &crate::Target::Entry(target_id), &mut |_| {})
+        .unwrap();
+    assert_eq!(queued.outcome, crate::PutOutcome::Queued);
+    save_by_rename(&src, body);
+    h.offline(false);
+    let unmark_called = Arc::new(AtomicBool::new(false));
+    let with_marks = h.opened().with_marks(Arc::new(CountMarks {
+        called: Arc::clone(&unmark_called),
+    }));
+    let flushed = with_marks.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(
+        flushed[0].outcome,
+        crate::PutOutcome::Dropped(crate::Dropped::SourceChanged)
+    );
+    assert!(
+        !unmark_called.load(Ordering::SeqCst),
+        "queued Replace must verify Source before calling unmark_for"
+    );
+
+    // (b) Post-stage_put symlink_metadata PermissionDenied in put.rs::commit must fail closed.
+    let locked_dir = outside.path().join("locked_put");
+    fs::create_dir(&locked_dir).unwrap();
+    let queued_src = locked_dir.join("q.md");
+    let q_body = b"queued body locked after stage";
+    fs::write(&queued_src, q_body).unwrap();
+    h.offline(true);
+    let queued2 = h
+        .dev
+        .files
+        .put(&queued_src, &at("q_out.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(queued2.outcome, crate::PutOutcome::Queued);
+    h.offline(false);
+
+    let state = h.dev._state.path().to_path_buf();
+    let armed_put = Arc::new(AtomicBool::new(true));
+    let wrapped_put: Arc<dyn ScopedFileTransfer> = Arc::new(LockDirAfterUpload {
+        inner: transfer(&h.world, &state),
+        dir_to_lock: locked_dir.clone(),
+        armed: Arc::clone(&armed_put),
+    });
+    let files_put = Files::new(
+        "http://stand-in",
+        h.dev._replica.source(DOMAIN),
+        Some(wrapped_put),
+        &Layout::under(&state),
+    )
+    .unwrap()
+    .with_receipt_wait(Duration::from_millis(500));
+    let flush_res = files_put.flush();
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !armed_put.load(Ordering::SeqCst),
+        "stage_put hook must have fired"
+    );
+    assert!(
+        matches!(flush_res, Err(crate::FilesError::Storage(_))),
+        "PermissionDenied from post-stage_put symlink_metadata must fail closed: {flush_res:?}"
+    );
+    assert_eq!(live_with(&h.world, q_body), 0);
+
+    // (c) Post-upload_proposal symlink_metadata PermissionDenied in review.rs::operation must fail
+    // closed rather than returning WireOp.
+    let prop_dir = outside.path().join("locked_prop");
+    fs::create_dir(&prop_dir).unwrap();
+    let prop_src = prop_dir.join("p.md");
+    fs::write(&prop_src, b"proposal bytes").unwrap();
+    let armed_prop = Arc::new(AtomicBool::new(true));
+    let wrapped_prop: Arc<dyn ScopedFileTransfer> = Arc::new(LockDirAfterUpload {
+        inner: transfer(&h.world, &state),
+        dir_to_lock: prop_dir.clone(),
+        armed: Arc::clone(&armed_prop),
+    });
+    let files_prop = Files::new(
+        "http://stand-in",
+        h.dev._replica.source(DOMAIN),
+        Some(wrapped_prop),
+        &Layout::under(&state),
+    )
+    .unwrap();
+    let op_res = files_prop.operation(&Change::Put {
+        file: prop_src,
+        target: at("prop_out.md"),
+    });
+    fs::set_permissions(&prop_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !armed_prop.load(Ordering::SeqCst),
+        "upload_proposal hook must have fired"
+    );
+    assert!(
+        matches!(op_res, Err(crate::FilesError::Storage(_))),
+        "PermissionDenied from post-upload_proposal symlink_metadata must fail closed: {op_res:?}"
+    );
+}

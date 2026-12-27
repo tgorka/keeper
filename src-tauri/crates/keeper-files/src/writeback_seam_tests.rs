@@ -251,6 +251,7 @@ fn a_folder_chosen_again_before_a_move_batch_sends_no_move() {
     assert_eq!(world.server.entry(&a).expect("a").name, "a.txt");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_volume_keeper_cannot_mark_moves_and_deletes_nothing() {
     use std::os::unix::fs::PermissionsExt as _;

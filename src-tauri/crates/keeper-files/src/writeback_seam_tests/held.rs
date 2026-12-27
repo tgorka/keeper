@@ -63,9 +63,17 @@ impl Here {
     fn probe(phone: bool, open: &Arc<std::sync::Mutex<Vec<PathBuf>>>) -> crate::local::OpenProbe {
         let open = Arc::clone(open);
         Arc::new(move |file: &Path| {
-            use std::os::unix::fs::MetadataExt as _;
-            let inode = |path: &Path| fs::metadata(path).map(|meta| meta.ino()).ok();
-            let held = |path: &PathBuf| inode(path).is_some() && inode(path) == inode(file);
+            #[cfg(unix)]
+            let held = |path: &PathBuf| {
+                use std::os::unix::fs::MetadataExt as _;
+                let inode = |p: &Path| fs::metadata(p).map(|meta| meta.ino()).ok();
+                inode(path).is_some() && inode(path) == inode(file)
+            };
+            #[cfg(not(unix))]
+            let held = |path: &PathBuf| {
+                path.canonicalize().ok().as_deref() == file.canonicalize().ok().as_deref()
+                    && file.exists()
+            };
             match phone {
                 true => OpenFileState::Unknown,
                 false if open.lock().unwrap().iter().any(held) => OpenFileState::Open,
@@ -1155,6 +1163,7 @@ fn an_end_that_cannot_vouch_for_all_is_not_noted() {
 /// Nothing leaves this device while the files are looked at, whoever sends it: a file as the
 /// stop left it is not even taken, what a person writes meanwhile waits and goes after it,
 /// and nothing says that there is no connection. A file that cannot be read keeps nothing else.
+#[cfg(unix)]
 #[test]
 fn nothing_leaves_before_all_was_looked_at() {
     let mut here = Here::pinned(false);
@@ -1291,6 +1300,7 @@ fn a_renamed_held_file_is_not_sent_by_hand() {
 
 /// The window sends files a person drags in by a way of its own: none that is to check, by
 /// whatever path or name, and nothing of its bytes either.
+#[cfg(unix)]
 #[test]
 fn the_window_uploads_nothing_that_is_to_check() {
     use crate::organise::{Collide, UploadOutcomeKind};
@@ -1454,6 +1464,7 @@ fn every_way_out_is_known() {
 
 /// A folder that cannot be listed holds up nothing else, and what is in it is looked at once
 /// it can be.
+#[cfg(unix)]
 #[test]
 fn a_folder_that_cannot_be_listed_is_looked_into_later() {
     use std::os::unix::fs::PermissionsExt as _;
