@@ -466,6 +466,7 @@ describe("SyncPlace", () => {
     const target = row("a.md")?.target;
     if (target?.to !== "elsewhere") throw new Error("expected to leave the map");
     act(() => target.run());
+    await later(0);
     expect(primaryViewStore.getState().view).toBe("files");
     expect(filesTargetStore.getState().target).toMatchObject({
       domain: "neuradrive",
