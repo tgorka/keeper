@@ -7,6 +7,7 @@
  * the feature's own cloth where the red flag stands, and a column that keeps to the middle of the
  * rock while it is short.
  */
+import { ChevronLeft } from "lucide-react";
 import {
   type ComponentType,
   type CSSProperties,
@@ -46,6 +47,7 @@ import type { PlacedRoomStone, WritingLayout } from "../writing-layout";
 import { PlaceClothArt } from "./cloth";
 import type {
   DrawnFaceProps,
+  PlaceBodyProps,
   PlaceChoice,
   PlaceControl,
   PlaceFace,
@@ -397,12 +399,14 @@ function Asked({
 
 /**
  * While a feature asks something in place, the question can be taken back: `null` when none is, else
- * what does it. The focus then goes back to the act that asked, or to the stone.
+ * what does it. The focus then goes back to the act that asked, or to the stone — unless a `crumb`
+ * sub-view owns its own row/scroll focus restoration (`skipFocusRestore`).
  */
 function useQuestion(
   root: RefObject<HTMLElement | null>,
   cancel: PlaceFace["cancel"],
   acts: Acts,
+  skipFocusRestore = false,
 ): (() => void) | null {
   const asked = useRef<string | null>(null);
   const open = useRef(false);
@@ -414,7 +418,7 @@ function useQuestion(
     if (asks) {
       asked.current = acts.last.current;
       taken.current = false;
-    } else if (taken.current) {
+    } else if (taken.current && !skipFocusRestore) {
       const by = CSS.escape(asked.current ?? "");
       const act = root.current?.querySelector<HTMLElement>(`[data-act="${by}"]`);
       (act ?? root.current?.querySelector<HTMLElement>("[data-focus-home]"))?.focus();
@@ -520,7 +524,7 @@ function ActsOf({
             onCancel();
           }}
         >
-          {place.face.done ? "Done" : "Cancel"}
+          {place.face.cancelLabel ?? (place.face.done ? "Done" : "Cancel")}
         </button>
       )}
       {[...all.filter((act) => !act.main), ...main].map((act) => (
@@ -626,11 +630,98 @@ export interface KeptPlace {
 const isEscape = (event: KeyboardEvent) =>
   event.key === "Escape" && !event.defaultPrevented && !event.nativeEvent.isComposing;
 
+/** Whether `target` is a text/form field whose first Escape blurs it rather than leaving the view. */
+const isTypingField = (target: EventTarget | null): target is HTMLElement =>
+  target instanceof HTMLElement &&
+  (target.isContentEditable || target.matches("input, textarea, select"));
+
 /** A press on the rock or its words, on nothing that does something of its own. */
 const isBare = ({ target, currentTarget }: MouseEvent) =>
   target instanceof Element &&
   currentTarget.contains(target) &&
-  target.closest("button, input, label, .place-row, .place-stone-pin") === null;
+  target.closest(
+    "button, input, textarea, select, label, a, .place-row, .place-stone-pin, .place-stone-surface",
+  ) === null;
+
+/** Loaded `PlaceFace.body` components cached by loader function so reopening a category has no flash. */
+const BODY_CACHE = new WeakMap<NonNullable<PlaceFace["body"]>, ComponentType<PlaceBodyProps>>();
+
+/** Lazy inline body rendered inside the ordinary `Stone` (never `DrawnStone`). */
+function StoneBody({
+  load,
+  bodyKey,
+  title,
+}: {
+  load: NonNullable<PlaceFace["body"]>;
+  bodyKey?: string;
+  title: string;
+}) {
+  const [loaded, setLoaded] = useState<{
+    loader: NonNullable<PlaceFace["body"]>;
+    Component: ComponentType<PlaceBodyProps>;
+  } | null>(() => {
+    const cached = BODY_CACHE.get(load);
+    return cached === undefined ? null : { loader: load, Component: cached };
+  });
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (loaded?.loader === load) return;
+    const cached = BODY_CACHE.get(load);
+    if (cached !== undefined) {
+      setLoaded({ loader: load, Component: cached });
+      setFailed(false);
+      return;
+    }
+    if (failed) return;
+    let live = true;
+    load().then(
+      (Component) => {
+        BODY_CACHE.set(load, Component);
+        if (live) setLoaded({ loader: load, Component });
+      },
+      (raw: unknown) => {
+        logFailure("river.place-body")(raw);
+        if (live) setFailed(true);
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [load, loaded, failed]);
+
+  if (loaded !== null && loaded.loader === load) {
+    const Body = loaded.Component;
+    return (
+      // biome-ignore lint/a11y/noStaticElementInteractions: suppresses single-key map shortcuts bubbling from inline form controls
+      <div
+        className="dark room-river place-stone-surface"
+        onKeyDown={(event) => {
+          if (event.key === "Escape" || event.key === "Tab") return;
+          if (event.ctrlKey || event.metaKey || event.altKey) return;
+          event.stopPropagation();
+        }}
+      >
+        <Body bodyKey={bodyKey} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="place-stone-body-state">
+      <p className="place-stone-empty" role="status">
+        {failed ? "This could not be loaded." : `Opening ${title}…`}
+      </p>
+      {failed && (
+        <div className="place-stone-acts">
+          <button type="button" className="place-stone-act" onClick={() => setFailed(false)}>
+            Try again
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** `All` only of all there is: a list of the newest is called that, and what belongs to one of them is none. */
 const allLabel = ({ rows, total }: PlaceFace): string => {
@@ -993,10 +1084,71 @@ function Stone({
     onRow(row);
   };
 
+  const stone = useRef<HTMLLIElement>(null);
   const body = useRef<HTMLDivElement>(null);
-  const takeBack = useQuestion(body, face.cancel, acts);
+  const wasCrumb = useRef<string | undefined>(undefined);
+  const appliedReturnSeq = useRef<number>(face.returnTo?.seq ?? 0);
+  const [announcement, setAnnouncement] = useState("");
+  const [restoredRow, setRestoredRow] = useState<string | null>(null);
+  const pendingReturn =
+    face.crumb === undefined &&
+    face.returnTo != null &&
+    face.returnTo.seq !== appliedReturnSeq.current
+      ? face.returnTo
+      : null;
+
+  const takeBack = useQuestion(
+    body,
+    face.cancel,
+    acts,
+    face.crumb !== undefined || wasCrumb.current !== undefined,
+  );
+
+  // Entry into a `crumb` sub-view focuses its back control ("All settings") and announces it;
+  // returning to the top-level list restores the saved scroll offset and category row focus.
+  useLayoutEffect(() => {
+    const prevCrumb = wasCrumb.current;
+    wasCrumb.current = face.crumb;
+    if (face.crumb !== undefined && face.crumb !== prevCrumb) {
+      if (body.current !== null) body.current.scrollTop = 0;
+      stone.current
+        ?.querySelector<HTMLElement>("[data-place-back], [data-focus-home]")
+        ?.focus({ preventScroll: true });
+      setAnnouncement(`${title}, ${face.crumb}`);
+      return;
+    }
+    if (
+      face.crumb === undefined &&
+      face.returnTo != null &&
+      face.returnTo.seq !== appliedReturnSeq.current
+    ) {
+      appliedReturnSeq.current = face.returnTo.seq;
+      const { row: targetRow, top } = face.returnTo;
+      at.current = { ...at.current, row: null, top };
+      setChosen(null);
+      setTouched(false);
+      setRestoredRow(targetRow);
+      const scroller = stone.current?.querySelector<HTMLElement>(".journey-face-scroller");
+      if (scroller != null) scroller.scrollTop = top;
+      else if (body.current !== null) body.current.scrollTop = top;
+      const by = CSS.escape(targetRow);
+      const rowEl = stone.current?.querySelector<HTMLElement>(`[data-place-row="${by}"]`);
+      if (rowEl != null) {
+        rowEl.focus({ preventScroll: true });
+      } else {
+        stone.current
+          ?.querySelector<HTMLElement>("[data-focus-home]")
+          ?.focus({ preventScroll: true });
+      }
+      const restoredTitle =
+        face.rows.find((candidate) => candidate.id === targetRow)?.title ?? prevCrumb ?? title;
+      setAnnouncement(restoredTitle);
+    }
+  }, [face.crumb, face.returnTo, face.rows, title]);
+
   const focus = useKeptFocus(body, rows);
-  const steers = face.acts.length > 0 || takeBack !== null;
+  const drilled = face.crumb !== undefined;
+  const steers = face.acts.length > 0 || (!drilled && takeBack !== null);
   const [view, readView] = useScrolled(body);
   // While it asks, the acts stay in sight: whether something of the question is behind them now.
   const [covers, setCovers] = useState(false);
@@ -1011,6 +1163,7 @@ function Stone({
 
   return (
     <li
+      ref={stone}
       className="journey-stone journey-stone-expanded place-stone"
       data-place="river"
       data-place-stone={place.id}
@@ -1018,6 +1171,15 @@ function Stone({
       style={bounds}
       onKeyDown={(event) => {
         if (!isEscape(event)) return;
+        if (isTypingField(event.target)) {
+          event.preventDefault();
+          event.stopPropagation();
+          event.target.blur();
+          stone.current
+            ?.querySelector<HTMLElement>("[data-focus-home]")
+            ?.focus({ preventScroll: true });
+          return;
+        }
         if (takeBack !== null) takeBack();
         else if (picked !== null) choose(null);
         else return;
@@ -1032,39 +1194,86 @@ function Stone({
       <PlaceClothArt icon={place.icon} cloth={place.cloth} className="place-stone-cloth" />
       {/* biome-ignore lint/a11y/useSemanticElements: the place's name over all it says, not a form's fieldset. */}
       <div className="journey-face" role="group" aria-labelledby={name}>
+        {drilled && (
+          <div className="place-stone-subhead">
+            <div className="place-stone-head">
+              <p className="journey-face-kicker place-stone-kicker">
+                <PlaceGlyph icon={place.icon} className="place-stone-kicker-icon" />
+                <span>
+                  {title} › {face.crumb}
+                </span>
+              </p>
+              <div className="place-stone-pin">{pin}</div>
+            </div>
+            {takeBack !== null && (
+              <div className="place-stone-back-bar">
+                <button
+                  type="button"
+                  data-place-back=""
+                  className="place-stone-act place-stone-act-quiet place-stone-back"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    takeBack();
+                  }}
+                >
+                  <ChevronLeft className="place-stone-act-icon" aria-hidden />
+                  <span className="place-stone-act-label">
+                    {face.cancelLabel ?? (face.done ? "Done" : "Cancel")}
+                  </span>
+                </button>
+              </div>
+            )}
+            <h3
+              id={name}
+              className="place-stone-title"
+              title={face.crumb}
+              tabIndex={-1}
+              data-focus-home=""
+            >
+              {face.crumb}
+            </h3>
+          </div>
+        )}
         <div
           ref={body}
           className={cn(
             "place-stone-body",
-            asksFor(face) && takeBack !== null && "place-stone-asks",
+            drilled && "place-stone-body-drilled",
+            asksFor(face) && takeBack !== null && !drilled && "place-stone-asks",
             fades(view),
           )}
           onScroll={read}
           {...focus}
         >
-          <div className="place-stone-head">
-            <p className="journey-face-kicker place-stone-kicker">
-              <PlaceGlyph icon={place.icon} className="place-stone-kicker-icon" />
-              <span>On this device</span>
-            </p>
-            <div className="place-stone-pin">{pin}</div>
-          </div>
-          {/* The map puts the focus here when nothing on the stone had it. */}
-          <h3
-            id={name}
-            className="place-stone-title"
-            title={title}
-            tabIndex={-1}
-            data-focus-home=""
-          >
-            {title}
-          </h3>
+          {!drilled && (
+            <>
+              <div className="place-stone-head">
+                <p className="journey-face-kicker place-stone-kicker">
+                  <PlaceGlyph icon={place.icon} className="place-stone-kicker-icon" />
+                  <span>On this device</span>
+                </p>
+                <div className="place-stone-pin">{pin}</div>
+              </div>
+              {/* The map puts the focus here when nothing on the stone had it. */}
+              <h3
+                id={name}
+                className="place-stone-title"
+                title={title}
+                tabIndex={-1}
+                data-focus-home=""
+              >
+                {title}
+              </h3>
+            </>
+          )}
           {face.lead && (
             <p className="place-stone-lead" title={face.lead}>
               {face.lead}
             </p>
           )}
-          {speaks(place.reading) && <State reading={place.reading} level={face.level} />}
+          {!drilled && speaks(place.reading) && (
+            <State reading={place.reading} level={face.level} />
+          )}
           <Asked face={face} driveOf={driveOf} onOff={acts.refuse} />
           {(fresh.length > 0 || steers) && (
             <div className="place-stone-steer" data-covers={covers ? "" : undefined}>
@@ -1085,22 +1294,35 @@ function Stone({
                   }}
                 />
               )}
-              <ActsOf place={place} acts={acts} onCancel={takeBack} />
+              <ActsOf place={place} acts={acts} onCancel={drilled ? null : takeBack} />
             </div>
           )}
           <Refusal acts={acts} />
+          {face.body !== undefined && (
+            <StoneBody load={face.body} bodyKey={face.bodyKey} title={face.crumb ?? title} />
+          )}
           {rows.length > 0 ? (
             <PlaceRows
               // Another list, from its top.
-              key={only ? "new" : "all"}
-              label={`${title} entries`}
+              key={`${face.crumb ?? ""}:${only ? "new" : "all"}`}
+              label={`${face.crumb ?? title} entries`}
               rows={rows}
               width={bounds.width}
               touch={touch}
-              returnedTo={touched ? null : returnedTo}
+              returnedTo={touched ? null : (pendingReturn?.row ?? restoredRow ?? returnedTo)}
               selected={picked}
-              openAt={at.current.onlyFresh === onlyFresh ? at.current.top : 0}
-              onTop={(top) => keep(at.current.row, top)}
+              openAt={
+                drilled
+                  ? 0
+                  : pendingReturn !== null
+                    ? pendingReturn.top
+                    : at.current.onlyFresh === onlyFresh
+                      ? at.current.top
+                      : 0
+              }
+              onTop={(top) => {
+                if (!drilled) keep(at.current.row, top);
+              }}
               acts={acts}
               driveOf={driveOf}
               onTarget={onTarget}
@@ -1122,6 +1344,11 @@ function Stone({
           >
             {face.note}
           </p>
+          {(drilled || announcement !== "") && (
+            <p role="status" className="sr-only">
+              {announcement}
+            </p>
+          )}
         </div>
       </div>
     </li>
@@ -1146,7 +1373,7 @@ export function PlaceStrip({
   const acts = useActs();
   const { face, reading } = place;
   const strip = useRef<HTMLDivElement>(null);
-  const takeBack = useQuestion(strip, face.cancel, acts);
+  const takeBack = useQuestion(strip, face.crumb === undefined ? face.cancel : undefined, acts);
   const focus = useKeptFocus(strip, NO_ROWS);
   const parts = face.rows.filter(({ part }) => part !== undefined);
   return (

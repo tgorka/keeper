@@ -876,6 +876,84 @@
   margin-bottom: auto;
 }
 
+/* Drilled into a sub-view (e.g. Settings › Notifications & dock): the path, back control and
+ * heading sit fixed outside the scrolling body, and content flows from the top. */
+.place-stone-subhead {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: clamp(4px, 1cqw, 8px);
+  padding: 0 var(--face-side) clamp(6px, 1.4cqw, 10px);
+  border-bottom: 1px solid var(--face-rule);
+  pointer-events: auto;
+}
+
+.place-stone-back-bar {
+  display: flex;
+  align-items: center;
+}
+
+.place-stone-back {
+  margin-left: -0.5em;
+  padding-inline: 0.5em 0.7em;
+  color: var(--river-lantern);
+}
+
+.place-stone-back:hover {
+  color: var(--journey-ink);
+}
+
+.place-stone-body-drilled {
+  padding-top: clamp(8px, 1.8cqw, 14px);
+}
+
+.place-stone-body-drilled > :first-child {
+  margin-top: 0;
+}
+
+.place-stone-body-drilled > :last-child {
+  margin-bottom: 0;
+}
+
+/* Dark surface tokens for lazy inline bodies rendered on the stone (mirrors `.room-river` in
+ * `room.css` so Tailwind/shadcn controls stay crisp in both Light and Dark themes). */
+.place-stone-surface {
+  color-scheme: dark;
+  color: var(--foreground);
+  --background: color-mix(in srgb, var(--river-jade-deep) 16%, black);
+  --foreground: var(--river-edge-contains);
+  --card: transparent;
+  --card-foreground: var(--foreground);
+  --popover: var(--background);
+  --popover-foreground: var(--foreground);
+  --muted: color-mix(in srgb, var(--foreground) 9%, transparent);
+  --muted-foreground: color-mix(in srgb, var(--foreground) 86%, var(--river-jade));
+  --secondary: color-mix(in srgb, var(--foreground) 10%, var(--background));
+  --secondary-foreground: var(--foreground);
+  --accent: color-mix(in srgb, var(--foreground) 14%, var(--background));
+  --accent-foreground: var(--foreground);
+  --primary: var(--river-lantern);
+  --primary-foreground: var(--river-on-lantern);
+  --border: color-mix(in srgb, var(--foreground) 52%, transparent);
+  --input: color-mix(in srgb, var(--foreground) 52%, transparent);
+  --ring: var(--river-lantern-pane);
+  --destructive: color-mix(in srgb, var(--river-flag) 58%, var(--foreground));
+  --held: var(--river-lantern);
+  --held-foreground: var(--river-on-lantern);
+}
+
+.place-stone-surface ::placeholder {
+  color: var(--muted-foreground);
+  opacity: 1;
+}
+
+.place-stone-body-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
 /* A long answer to the pin control (which flag gives its place) takes a line of its own. */
 .place-stone-head {
   display: flex;
@@ -1429,6 +1507,11 @@
   flex-grow: 0;
   flex-shrink: 1;
   padding-inline: 0;
+}
+
+/* When an inline body stands above "Open …" rows, let the whole category scroll as one column. */
+.place-stone-body-drilled:has(.place-stone-surface) .place-rows {
+  flex-shrink: 0;
 }
 
 :is(.place-rows, .place-stone-empty)::before {

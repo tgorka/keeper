@@ -1157,3 +1157,95 @@ describe("bankEdges", () => {
     expect(bankEdges([], [], BOUNDS)).toEqual([]);
   });
 });
+
+describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-02)", () => {
+  it("loads an inline body inside Stone (keeping Pin, dark surface tokens, loading and retry fallback)", async () => {
+    let fail = true;
+    const load = vi.fn(async () => {
+      if (fail) throw new Error("network");
+      return function Inline({ bodyKey }: { bodyKey?: string }) {
+        return (
+          <div>
+            <p>Inline body for {bodyKey}</p>
+            <input aria-label="Inline text" />
+          </div>
+        );
+      };
+    });
+    const cancel = vi.fn();
+    const { onKeyDown } = stone(
+      place("settings", {
+        crumb: "Account & device",
+        cancel,
+        cancelLabel: "All settings",
+        body: load,
+        bodyKey: "account",
+        rows: [],
+        acts: [],
+        empty: "",
+      }),
+    );
+
+    expect(screen.getByText("Settings › Account & device")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pinned" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "All settings" })).toHaveFocus();
+
+    // Error state offers Retry.
+    expect(await screen.findByText("This could not be loaded.")).toBeInTheDocument();
+    fail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Inline body for account")).toBeInTheDocument();
+
+    const surface = document.querySelector(".place-stone-surface");
+    expect(surface).toHaveClass("dark", "room-river");
+
+    // Single-key shortcuts inside the inline form do not leak to the map.
+    const input = screen.getByRole("textbox", { name: "Inline text" });
+    input.focus();
+    fireEvent.keyDown(input, { key: "ArrowLeft" });
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    // First Escape inside an input blurs the field without calling cancel; second Escape calls cancel.
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).not.toHaveFocus();
+    expect(cancel).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(onKeyDown).not.toHaveBeenCalled();
+  });
+
+  it("restores focus and scrollTop via returnTo when leaving a crumb sub-view", () => {
+    const cancel = vi.fn();
+    const rows: PlaceRow[] = [
+      { id: "category:account", title: "Account & device" },
+      { id: "category:notifications", title: "Notifications & dock" },
+      { id: "category:privacy", title: "Privacy & diagnostics" },
+    ];
+    const { redraw } = stone(
+      place("settings", {
+        crumb: "Privacy & diagnostics",
+        cancel,
+        cancelLabel: "All settings",
+        rows: [],
+        acts: [],
+        empty: "",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "All settings" })).toHaveFocus();
+
+    redraw(
+      place("settings", {
+        crumb: undefined,
+        cancel: undefined,
+        cancelLabel: undefined,
+        rows,
+        acts: [],
+        returnTo: { row: "category:privacy", top: 96, seq: 1 },
+      }),
+    );
+
+    expect(row("category:privacy")).toHaveFocus();
+    const scroller = document.querySelector<HTMLElement>(".journey-face-scroller");
+    expect(scroller?.scrollTop).toBe(96);
+  });
+});

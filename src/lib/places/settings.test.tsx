@@ -1,12 +1,15 @@
 /**
- * Settings on the map (E06-REQ-20): the way into every section, a shared setting that could not be
- * used, and the organisation's `settings` folder as its stone.
+ * Settings on the map (E06-REQ-20; all-in-river Epic 2, Story 2.1): live category rows on the
+ * Settings stone, drilling into short sections right on the stone, opening wide/sensitive sections
+ * in the Settings room, exact return (row, scrollTop, focus), and Escape inside typing fields.
  */
-import { act, cleanup, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ALWAYS_ALLOWED_TITLE } from "@/components/agents/always-allowed-section";
 import { COMPANION_TITLE } from "@/components/companion/companion-words";
-import type { PlaceVm } from "@/components/graph-journey/places/contract";
+import type { PlaceBodyProps, PlaceVm } from "@/components/graph-journey/places/contract";
+import { PlaceStone, wide } from "@/components/graph-journey/places/place-stone";
+import { writingLayout } from "@/components/graph-journey/writing-layout";
 import { CAPTURE_SECTION_TITLE } from "@/components/notes/capture-settings";
 import { NOTES_SEARCH_SETTINGS_TITLE } from "@/components/notes/search-settings";
 import { ACCOUNT_SECTION_TITLE } from "@/components/settings/account-section";
@@ -24,15 +27,23 @@ import { OLD_AGENT_ROOMS_TITLE } from "@/components/settings/old-agent-rooms-sec
 import { ARCHIVE_STORAGE_TITLE } from "@/components/settings/settings-dialog";
 import { VOICE_SECTION_TITLE } from "@/components/settings/voice-section";
 import { type CoreClient, resetCoreClientForTest } from "@/lib/core";
-import type { SettingsSectionId } from "@/lib/ipc/gen/SettingsSectionId";
+import type { SettingsCategoryId, SettingsSectionId } from "@/lib/settings-categories";
+import { roomSectionsOf, SETTINGS_SURFACE, stoneSectionsOf } from "@/lib/settings-surface";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { primaryViewStore } from "@/lib/stores/primary-view";
+import { settingsStoneStore, useSettingsStone } from "@/lib/stores/settings-stone";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { settingsCategories, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm } from "@/test/home-vm";
 import { publishedStore } from "./published";
-import { SECTION_NAME, SettingsPlace, type SettingsState, settingsVm } from "./settings";
+import {
+  loadSettingsStoneBody,
+  SECTION_NAME,
+  SettingsPlace,
+  type SettingsState,
+  settingsVm,
+} from "./settings";
 
 const LINK = "keeper://d/makidrive/node/s1";
 const DRIVES = [
@@ -58,14 +69,23 @@ const ALL = {
   globalHotkey: true,
 };
 
-const go = () => ({ section: vi.fn(), settings: vi.fn(() => null), home: vi.fn() });
+const go = () => ({
+  section: vi.fn(),
+  category: vi.fn(),
+  back: vi.fn(),
+  home: vi.fn(),
+});
+
+const allCategories = () =>
+  settingsCategories(shellRegistryStore.getState().registry, {
+    ...capabilitiesStore.getState(),
+    capabilities: ALL,
+    hydrated: true,
+  });
+
 const here = (parts: Partial<SettingsState>): PlaceVm =>
   settingsVm({
-    categories: settingsCategories(shellRegistryStore.getState().registry, {
-      ...capabilitiesStore.getState(),
-      capabilities: ALL,
-      hydrated: true,
-    }),
+    categories: allCategories(),
     home: homeVm({ drives: DRIVES }),
     folders: [],
     homeView: true,
@@ -74,10 +94,12 @@ const here = (parts: Partial<SettingsState>): PlaceVm =>
   });
 
 describe("what Settings says", () => {
-  it("leads into every section, one row a category, each row naming what it holds", () => {
+  it("lists every category with no Open Settings top action, drilling in on stone or opening single-section rooms directly", () => {
     const does = go();
     const place = here({ go: does });
     expect(place.reading).toEqual({ tone: "quiet", text: "This device", icon: "gear" });
+    expect(place.face.acts).toEqual([]);
+    expect(place.face.draw).toBeUndefined();
     expect(place.face.rows.map(({ title }) => title)).toEqual([
       "Account & device",
       "Notifications & dock",
@@ -90,13 +112,106 @@ describe("what Settings says", () => {
       "Updates & about",
       "Advanced",
     ]);
+
+    // Multi-section room-only category (Sync & drives) drills in on the Settings stone.
     const sync = place.face.rows[4];
     expect(sync.detail).toBe("Drives, Connections, Jobs");
+    expect(sync.opens).toBe(true);
     if (sync.target?.to === "elsewhere") sync.target.run();
-    expect(does.section).toHaveBeenCalledWith("sync");
-    // One section that says no more than its category does is not said twice.
+    expect(does.category).toHaveBeenCalledWith("sync");
+
+    // Category with stone sections drills in on the Settings stone.
+    const notifications = place.face.rows[1];
+    if (notifications.target?.to === "elsewhere") notifications.target.run();
+    expect(does.category).toHaveBeenCalledWith("notifications");
+
+    // Updates & about drills in on the stone for its inline update status + Open About row.
+    const about = place.face.rows[8];
+    if (about.target?.to === "elsewhere") about.target.run();
+    expect(does.category).toHaveBeenCalledWith("about");
+
+    // Single-section room-only categories (Shortcuts, Advanced) open the Settings room directly.
     expect(place.face.rows[6].detail).toBeNull();
+    if (place.face.rows[6].target?.to === "elsewhere") place.face.rows[6].target.run();
+    expect(does.section).toHaveBeenCalledWith("shortcuts");
+
     expect(place.face.rows[9].detail).toBe("Where your settings come from");
+    if (place.face.rows[9].target?.to === "elsewhere") place.face.rows[9].target.run();
+    expect(does.section).toHaveBeenCalledWith("config-sources");
+  });
+
+  it("reaches all 29 sections from the Settings stone (11 stone inline + 18 room via Open rows or direct category)", () => {
+    const does = go();
+    const categories = allCategories();
+    const reachedStone: SettingsSectionId[] = [];
+    const reachedRoom: SettingsSectionId[] = [];
+
+    const top = here({ categories, go: does });
+    for (const category of categories) {
+      const row = top.face.rows.find((candidate) => candidate.id === `category:${category.id}`);
+      expect(row, category.id).toBeDefined();
+      does.section.mockClear();
+      does.category.mockClear();
+      if (row?.target?.to === "elsewhere") row.target.run();
+
+      if (does.section.mock.calls.length > 0) {
+        reachedRoom.push(does.section.mock.calls[0][0] as SettingsSectionId);
+        continue;
+      }
+
+      expect(does.category).toHaveBeenCalledWith(category.id);
+      const drilled = here({ categories, category: category.id as SettingsCategoryId, go: does });
+      expect(drilled.face.crumb).toBe(category.title);
+      expect(drilled.face.cancel).toBe(does.back);
+      expect(drilled.face.cancelLabel).toBe("All settings");
+      expect(drilled.face.draw).toBeUndefined();
+
+      const stoneIds = stoneSectionsOf(category);
+      const roomIds = roomSectionsOf(category);
+      if (stoneIds.length > 0 || category.id === "about") {
+        expect(drilled.face.body).toBe(loadSettingsStoneBody);
+        expect(drilled.face.bodyKey).toBe(category.id);
+      } else {
+        expect(drilled.face.body).toBeUndefined();
+      }
+      reachedStone.push(...stoneIds);
+
+      expect(drilled.face.rows.map(({ title }) => title)).toEqual(
+        roomIds.map((id) => `Open ${SECTION_NAME[id]}`),
+      );
+      for (const openRow of drilled.face.rows) {
+        does.section.mockClear();
+        if (openRow.target?.to === "elsewhere") openRow.target.run();
+        expect(does.section).toHaveBeenCalledTimes(1);
+        reachedRoom.push(does.section.mock.calls[0][0] as SettingsSectionId);
+      }
+    }
+
+    expect(reachedStone.sort()).toEqual(
+      (Object.keys(SETTINGS_SURFACE) as SettingsSectionId[])
+        .filter((id) => SETTINGS_SURFACE[id] === "stone")
+        .sort(),
+    );
+    expect(reachedRoom.sort()).toEqual(
+      (Object.keys(SETTINGS_SURFACE) as SettingsSectionId[])
+        .filter((id) => SETTINGS_SURFACE[id] === "room")
+        .sort(),
+    );
+    expect(reachedStone.length + reachedRoom.length).toBe(29);
+  });
+
+  it("keeps ordinary stone width (never widened like PlaceFace.draw)", () => {
+    const layout = writingLayout(
+      { width: 1416, height: 910 },
+      "bend",
+      0,
+      [true, true, true, true, true],
+      true,
+    );
+    expect(layout).not.toBeNull();
+    const drilled = here({ category: "notifications" });
+    expect(drilled.face.draw).toBeUndefined();
+    expect(wide(layout, { width: 1416, height: 910 }, drilled)).toBe(layout);
   });
 
   it("offers no category whose sections this device does not have", () => {
@@ -173,7 +288,7 @@ describe("what Settings says", () => {
   });
 });
 
-// ── The feed ─────────────────────────────────────────────────────────────────────────────────
+// ── The feed & live stone round-trip ─────────────────────────────────────────────────────────
 
 const files = vi.hoisted(() => ({ filesReadonlyRoots: vi.fn(), filesReadonlyList: vi.fn() }));
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
@@ -185,6 +300,12 @@ const place = () => publishedStore.getState().places.find(({ id }) => id === "se
 
 describe("the Settings feed", () => {
   beforeEach(() => {
+    settingsStoneStore.getState().reset();
+    settingsUiStore.getState().clearReveal();
+    capabilitiesStore.setState({
+      capabilities: ALL,
+      hydrated: true,
+    });
     resetCoreClientForTest({
       call: async () => ({ domains: [] }),
       watch: () => ({ started: Promise.resolve(), stop() {} }),
@@ -204,21 +325,148 @@ describe("the Settings feed", () => {
   });
   afterEach(() => {
     cleanup();
+    settingsStoneStore.getState().reset();
+    settingsUiStore.getState().clearReveal();
     resetCoreClientForTest();
   });
 
-  it("stands on the settings folder of the organisation's own drive, and opens a section there", async () => {
+  it("stands on the settings folder, drills into Sync & drives on the stone, and opens Drives in the Settings room", async () => {
     homeStore.getState().applyHome(homeVm({ drives: DRIVES }));
     render(<SettingsPlace />);
     await waitFor(() => expect(place()?.folders).toEqual([LINK]));
     // The person's own drives are not asked for it.
     expect(files.filesReadonlyList.mock.calls).toEqual([["makidrive", "main", ""]]);
 
-    const row = place()?.face.rows.find(({ title }) => title === "Sync & drives");
-    act(() => row?.target?.to === "elsewhere" && row.target.run());
+    // Sync & drives drills in on the Settings stone and lists Open Drives / Connections / Jobs.
+    const syncRow = place()?.face.rows.find(({ title }) => title === "Sync & drives");
+    act(() => syncRow?.target?.to === "elsewhere" && syncRow.target.run());
+    expect(place()?.face.crumb).toBe("Sync & drives");
+    expect(place()?.face.rows.map(({ title }) => title)).toEqual([
+      "Open Drives",
+      "Open Connections",
+      "Open Jobs",
+    ]);
+
+    const openDrives = place()?.face.rows.find(({ title }) => title === "Open Drives");
+    act(() => openDrives?.target?.to === "elsewhere" && openDrives.target.run());
     expect(primaryViewStore.getState().view).toBe("settings");
     expect(settingsUiStore.getState().reveal).toEqual({ section: "sync", focusId: null });
-    settingsUiStore.getState().clearReveal();
+
+    // Back returns to the category list with returnTo pointing at Sync & drives.
+    act(() => place()?.face.cancel?.());
+    expect(place()?.face.crumb).toBeUndefined();
+    expect(place()?.face.returnTo?.row).toBe("category:sync");
+  });
+
+  it("opens single-section Shortcuts directly in the Settings room", () => {
+    render(<SettingsPlace />);
+    const shortcutsRow = place()?.face.rows.find(({ title }) => title === "Shortcuts");
+    act(() => shortcutsRow?.target?.to === "elsewhere" && shortcutsRow.target.run());
+    expect(primaryViewStore.getState().view).toBe("settings");
+    expect(settingsUiStore.getState().reveal).toEqual({ section: "shortcuts", focusId: null });
+    expect(place()?.face.crumb).toBeUndefined();
+  });
+
+  it("restores exact scrollTop and category focus on All settings and blurs typing fields on first Escape", async () => {
+    const FakeBody = ({ bodyKey }: PlaceBodyProps) => (
+      <div data-testid="fake-body" data-category={bodyKey}>
+        <input aria-label="Device name input" defaultValue="atlas" />
+      </div>
+    );
+    const bodyLoader = vi.fn(async () => FakeBody);
+
+    function Harness() {
+      const category = useSettingsStone((s) => s.category);
+      const returnRow = useSettingsStone((s) => s.returnRow);
+      const returnTop = useSettingsStone((s) => s.returnTop);
+      const returnSeq = useSettingsStone((s) => s.returnSeq);
+      const vm = settingsVm({
+        categories: allCategories(),
+        home: homeVm({ drives: DRIVES }),
+        folders: [],
+        homeView: true,
+        category,
+        returnTo:
+          returnRow !== null && returnSeq > 0
+            ? { row: returnRow, top: returnTop, seq: returnSeq }
+            : null,
+        go: {
+          section: () => {},
+          category: (id) => {
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-place-stone="settings"] .journey-face-scroller',
+            );
+            settingsStoneStore
+              .getState()
+              .openCategory(id, `category:${id}`, scroller?.scrollTop ?? 0);
+          },
+          back: () => settingsStoneStore.getState().backToCategories(),
+          home: () => {},
+        },
+      });
+      const shown: PlaceVm =
+        vm.face.body !== undefined ? { ...vm, face: { ...vm.face, body: bodyLoader } } : vm;
+      return (
+        <ul>
+          <PlaceStone
+            place={shown}
+            bounds={{ left: 400, top: 160, width: 615, height: 540 }}
+            cutout="outcrop-water"
+            onlyFresh={false}
+            onOnlyFresh={() => {}}
+            pin={<button type="button">Pin</button>}
+            returnedTo={null}
+            onRow={() => {}}
+            onTarget={(target) => {
+              if (target.to === "elsewhere") target.run();
+            }}
+            driveOf={() => undefined}
+          />
+        </ul>
+      );
+    }
+
+    render(<Harness />);
+    const scroller = document.querySelector<HTMLElement>(
+      '[data-place-stone="settings"] .journey-face-scroller',
+    );
+    expect(scroller).not.toBeNull();
+    if (scroller !== null) {
+      scroller.scrollTop = 140;
+      fireEvent.scroll(scroller);
+    }
+
+    const accountButton = document.querySelector<HTMLElement>(
+      '[data-place-row="category:account"]',
+    );
+    expect(accountButton).not.toBeNull();
+    fireEvent.click(accountButton as HTMLElement);
+
+    // Heading shows Settings › Account & device, Pin stays intact, and All settings takes focus.
+    expect(screen.getByText("Settings › Account & device")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pin" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "All settings" })).toHaveFocus();
+
+    const input = await screen.findByRole("textbox", { name: "Device name input" });
+    input.focus();
+    expect(input).toHaveFocus();
+
+    // First Escape blurs the input instead of leaving the category.
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).not.toHaveFocus();
+    expect(settingsStoneStore.getState().category).toBe("account");
+
+    // Second Escape returns to All settings, restoring scrollTop and exact category row focus.
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(settingsStoneStore.getState().category).toBeNull();
+    const restoredButton = document.querySelector<HTMLElement>(
+      '[data-place-row="category:account"]',
+    );
+    expect(restoredButton).toHaveFocus();
+    const restoredScroller = document.querySelector<HTMLElement>(
+      '[data-place-stone="settings"] .journey-face-scroller',
+    );
+    expect(restoredScroller?.scrollTop).toBe(140);
   });
 
   it("is on a stone of its own without an organisation, and nowhere where hidden", async () => {

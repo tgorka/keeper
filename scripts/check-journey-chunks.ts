@@ -105,6 +105,12 @@ export const ELSEWHERE: readonly { name: string; module: RegExp; reason: string 
     reason:
       "what Keeperbook's own view keeps, reads and sends pages with; the map's parts share it",
   },
+  {
+    name: "Settings stone body",
+    module: /\/src\/components\/settings\/settings-stone-body\.tsx$/,
+    reason:
+      "shared Settings section components rendered on the Settings stone, loaded only when a category opens (all-in-river E02-REQ-02)",
+  },
 ];
 
 /** What comes once the map has drawn, by the module `feeds.tsx`, what it holds, or the river asks for. */

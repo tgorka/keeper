@@ -423,6 +423,21 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.elsewhere.map(({ name }) => name)).toEqual(["keeper's file viewers"]);
   });
 
+  it("allows Settings stone body on ELSEWHERE when dynamically imported from feeds, while rejecting other Settings chunks", () => {
+    const allowed = analyse(
+      loading("/repo/src/components/settings/settings-stone-body.tsx", {}, FEEDS),
+    );
+    expect(allowed.ok).toBe(true);
+    expect(allowed.elsewhere).toHaveLength(1);
+    expect(allowed.elsewhere[0]).toMatchObject({ name: "Settings stone body", allowed: true });
+
+    const rejected = analyse(
+      loading("/repo/src/components/settings/settings-dialog.tsx", {}, FEEDS),
+    );
+    expect(rejected.ok).toBe(false);
+    expect(rejected.elsewhere.map(({ allowed: ok }) => ok)).toEqual([false]);
+  });
+
   it("does not name what an entry has loaded already", () => {
     const chunks = change(withJourney(), VIEW, { dynamicImports: ["assets/vendor-x.js"] });
     const report = analyse(chunks);

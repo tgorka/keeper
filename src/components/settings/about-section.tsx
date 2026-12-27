@@ -148,6 +148,31 @@ export function autoUpdateSentence(plan: AutoUpdateVm | undefined): string {
 }
 
 /**
+ * Read-only summary sentence for the current update phase, shared by `AboutSection` and the
+ * `Updates & about` summary on the Settings stone so the two surfaces never drift in wording.
+ */
+export function updateStatusSentence(phase: UpdatePhase): string | null {
+  switch (phase.kind) {
+    case "idle":
+      return null;
+    case "checking":
+      return "Checking for updates…";
+    case "upToDate":
+      return "keeper is up to date.";
+    case "available":
+      return `Update ${phase.version} available.`;
+    case "downloading":
+      return `Downloading and verifying ${phase.version}…`;
+    case "installedNeedsRestart":
+      return phase.version === null
+        ? "Update installed. Restart keeper to finish."
+        : `Update ${phase.version} installed. Restart keeper to finish.`;
+    case "error":
+      return `Update failed: ${phase.message}`;
+  }
+}
+
+/**
  * What the waiting build is waiting for, as Rust last answered it. A "restart
  * to finish" line that stands for a day is otherwise unexplained — and the
  * recording case in particular is a refusal somebody should be able to read,
