@@ -30,10 +30,7 @@ export const hqHolderStore = createStore<HqHolderState>()((set) => ({
   status: "pending",
   retryNonce: 0,
   setHolder: (holder) => set({ holder, status: statusOf(holder) }),
-  markFailed: () =>
-    set((state) =>
-      state.holder === undefined || state.holder.kind === "failed" ? { status: "failed" } : state,
-    ),
+  markFailed: () => set({ status: "failed" }),
   retry: () =>
     set((state) =>
       state.holder === undefined || state.holder.kind === "failed" || state.status === "failed"

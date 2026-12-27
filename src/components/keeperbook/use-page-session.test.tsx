@@ -439,4 +439,111 @@ describe("usePageSession identity mirror failures & rotation", () => {
     fireEvent.click(retryButton);
     expect(await screen.findByRole("button", { name: /^One/ })).toBeInTheDocument();
   });
+
+  it("fails closed on mirror teardown so a surviving background sender sends nothing and a failed remount never reuses stale identity", async () => {
+    const { coreClient } = await import("@/lib/core");
+    const { journalStore, ownerOf } = await import("@/lib/keeperbook/session/journal-store");
+    const { createSender } = await import("@/lib/keeperbook/session/send-waiting");
+    const { pid } = await import("@/lib/keeperbook/session/page-fixture");
+    const { principalMirrorStatus, principalNow } = await import(
+      "@/lib/keeperbook/session/principal"
+    );
+    const { useAccountMirror: accountMirror } = await import("@/hooks/use-account-mirror");
+    const { useHqHolderMirror: holderMirror } = await import("@/hooks/use-hq-holder-mirror");
+    const { usePrincipalMirrors: principalMirrors } = await import("@/hooks/use-hq-holder-mirror");
+
+    function PrimaryMirrors() {
+      accountMirror();
+      holderMirror();
+      return null;
+    }
+
+    // 1. Establish Alice's subscribed identity, then tear down both mirror hooks (e.g. crash boundary).
+    const mounted = render(<PrimaryMirrors />);
+    await waitFor(() => expect(principalMirrorStatus()).toBe("ready"));
+    const alicePrincipal = principalNow();
+    expect(alicePrincipal).toContain("hq:");
+
+    const owner = ownerOf(alicePrincipal as string, TARGET.server, TARGET.domain, "p1");
+    await journalStore().write({
+      heads: [
+        {
+          id: `${owner}\nw-tear`,
+          owner,
+          principal: alicePrincipal as string,
+          server: TARGET.server,
+          domain: TARGET.domain,
+          entryId: "p1",
+          writer: "w-tear",
+          title: "One",
+          place: { drive: "main", path: `${WORK}/One.page.html` },
+          unborn: false,
+          gone: false,
+          mark: pid("b1"),
+          handed: [],
+          live: 0,
+          within: 0,
+          erased: {},
+          strays: [],
+          changedMs: 250,
+        },
+      ],
+      acts: [
+        {
+          journal: `${owner}\nw-tear`,
+          g: 1,
+          by: "w-tear",
+          act: {
+            elements: [
+              {
+                id: pid("t-tear"),
+                before: null,
+                after: { band: pid("b1"), line: words("t-tear", "MUST_NOT_SEND_AFTER_TEARDOWN") },
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    const sender = createSender(coreClient(), { reads: ipcMocks.drive.reads });
+    try {
+      // Unmount mirrors before any online flush.
+      mounted.unmount();
+      expect(principalMirrorStatus()).toBe("pending");
+      expect(principalNow()).toBeNull();
+
+      // Online event + explicit sender run must not send Alice's queued work while mirrors are gone.
+      window.dispatchEvent(new Event("online"));
+      sender.now();
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(ipcMocks.drive.count("files.put")).toBe(0);
+      expect(ipcMocks.drive.files.get("p1")?.text).not.toContain("MUST_NOT_SEND_AFTER_TEARDOWN");
+
+      // 2. Remount with hqStatusSubscribe failing -> must fail closed and show Try again, never Alice's page.
+      ipcMocks.hqFail = true;
+      await mountHost();
+      expect(await screen.findByRole("button", { name: "Try again" })).toBeInTheDocument();
+      expect(principalMirrorStatus()).toBe("failed");
+      expect(principalNow()).toBeNull();
+      expect(screen.queryByText("Words on it")).toBeNull();
+      cleanup();
+
+      // 3. Secondary window mirror (`usePrincipalMirrors`) teardown also invalidates readiness.
+      ipcMocks.hqFail = false;
+      function SecondaryMirrors() {
+        principalMirrors();
+        return null;
+      }
+      const secondary = render(<SecondaryMirrors />);
+      await waitFor(() => expect(principalMirrorStatus()).toBe("ready"));
+      secondary.unmount();
+      expect(principalMirrorStatus()).toBe("pending");
+      expect(principalNow()).toBeNull();
+    } finally {
+      sender.stop();
+    }
+  });
 });

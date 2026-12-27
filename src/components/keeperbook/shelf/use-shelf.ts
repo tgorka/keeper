@@ -3,7 +3,7 @@ import { logFailure } from "@/lib/failure";
 import { driveUsedLast, placeKey, rememberDrive } from "@/lib/keeperbook/last-drive";
 import {
   onPrincipal,
-  onPrincipalMirror,
+  onPrincipalMirrorStatus,
   type PrincipalMirrorStatus,
   principalNow,
 } from "@/lib/keeperbook/session/principal";
@@ -109,7 +109,7 @@ interface ShownState {
 export function useShelf(shelf: Shelf): ShelfView {
   const principal = useSyncExternalStore(onPrincipal, principalNow);
   const mirrorStatus = useSyncExternalStore(
-    onPrincipalMirror,
+    onPrincipalMirrorStatus,
     () => shelf.mirrorStatus?.() ?? "ready",
   );
   const memory = memoryOf(shelf, principal);

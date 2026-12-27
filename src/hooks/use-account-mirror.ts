@@ -100,7 +100,10 @@ export function useAccountMirror(): void {
 
     return () => {
       cancelled = true;
-      if (gen === activeAccountGen) activeAccountGen += 1;
+      if (gen === activeAccountGen) {
+        activeAccountGen += 1;
+        accountStore.getState().invalidateMirror();
+      }
       window.removeEventListener("focus", onReturn);
       document.removeEventListener("visibilitychange", onVisibility);
       unlisten?.();

@@ -51,7 +51,10 @@ export function useHqHolderMirror(): void {
 
     return () => {
       cancelled = true;
-      if (gen === activeHolderGen) activeHolderGen += 1;
+      if (gen === activeHolderGen) {
+        activeHolderGen += 1;
+        hqHolderStore.getState().setHolder(undefined);
+      }
       if (subscriptionId !== null) {
         void hqStatusUnsubscribe(subscriptionId).catch(logFailure("hq.holderUnsubscribe"));
       }
@@ -92,7 +95,10 @@ export function usePrincipalMirrors(): void {
 
     return () => {
       cancelled = true;
-      if (gen === activeSecondaryAccountGen) activeSecondaryAccountGen += 1;
+      if (gen === activeSecondaryAccountGen) {
+        activeSecondaryAccountGen += 1;
+        accountStore.getState().invalidateMirror();
+      }
       if (subscriptionId !== null) {
         void accountUnsubscribe(subscriptionId).catch(logFailure("account.unsubscribe"));
       }

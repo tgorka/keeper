@@ -60,7 +60,7 @@ import { pictureFile } from "./pictures";
 import {
   type Owner,
   onPrincipal,
-  onPrincipalMirror,
+  onPrincipalMirrorStatus,
   ownerNow,
   principalMirrorStatus,
   retryPrincipalMirrors,
@@ -836,7 +836,8 @@ export function createShelf(client: CoreClient, options: ShelfOptions = {}): She
       const stopDomains = onDomainsMoved(listener);
       // Another account has another shelf.
       const stopPrincipal = onPrincipal(listener);
-      const stopMirror = options.principal === undefined ? onPrincipalMirror(listener) : () => {};
+      const stopMirror =
+        options.principal === undefined ? onPrincipalMirrorStatus(() => listener()) : () => {};
       document.addEventListener("visibilitychange", look);
       return () => {
         clearInterval(timer);

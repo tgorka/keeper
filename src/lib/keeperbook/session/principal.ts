@@ -191,6 +191,25 @@ export function onPrincipalMirror(changed: () => void): () => void {
   };
 }
 
+/** Told only when the combined Rust identity mirror status (`pending` / `ready` / `failed`) transitions. */
+export function onPrincipalMirrorStatus(
+  changed: (status: PrincipalMirrorStatus) => void,
+): () => void {
+  let last = principalMirrorStatus();
+  const look = () => {
+    const now = principalMirrorStatus();
+    if (now === last) return;
+    last = now;
+    changed(now);
+  };
+  const stopAccount = accountStore.subscribe(look);
+  const stopHolder = hqHolderStore.subscribe(look);
+  return () => {
+    stopAccount();
+    stopHolder();
+  };
+}
+
 /** Whose an act is: taken once where it begins, and asked again before every step that writes, sends or cleans up. */
 export interface Owner {
   /** `null` for nobody. */

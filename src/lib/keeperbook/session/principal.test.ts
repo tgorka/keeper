@@ -14,6 +14,7 @@ import {
   legacyPrincipalAllowed,
   onOwnerChange,
   onPrincipal,
+  onPrincipalMirrorStatus,
   ownerNow,
   parseOwner,
   principalEpoch,
@@ -351,5 +352,34 @@ describe("principalNow & principalSettled", () => {
     expect(principalMirrorStatus()).toBe("ready");
     expect(principalSettled()).toBe(true);
     expect(principalNow()).toContain("hq:");
+  });
+
+  it("onPrincipalMirrorStatus only fires on status transitions, ignoring unrelated dialog toggles and identical holder pushes", () => {
+    const seen: string[] = [];
+    const stop = onPrincipalMirrorStatus((status) => seen.push(status));
+
+    // Unrelated UI toggles while pending do not notify.
+    accountStore.getState().openEntry();
+    accountStore.getState().closeEntry();
+    expect(seen).toEqual([]);
+
+    // Transition pending -> ready fires once.
+    setAccount({ configured: false, state: "none" });
+    hqHolderStore.getState().setHolder(ALICE);
+    expect(seen).toEqual(["ready"]);
+
+    // Unrelated UI toggles and identical holder pushes while ready do not fire.
+    accountStore.getState().openEntry();
+    accountStore.getState().closeEntry();
+    hqHolderStore.getState().setHolder({ ...ALICE });
+    expect(seen).toEqual(["ready"]);
+
+    // Failure -> retry (pending) -> ready fires each transition once.
+    accountStore.getState().markMirrorFailed();
+    retryPrincipalMirrors();
+    setAccount({ configured: false, state: "none" });
+    expect(seen).toEqual(["ready", "failed", "pending", "ready"]);
+
+    stop();
   });
 });

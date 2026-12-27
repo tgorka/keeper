@@ -72,6 +72,8 @@ export interface AccountState {
   setSubscribedVm: (vm: OrgAccountVm) => void;
   /** Record that `account_subscribe` failed so surfaces can expose retry even if a one-shot command answered. */
   markMirrorFailed: () => void;
+  /** Reset subscription readiness on mirror teardown so stale identity cannot outlive an unmounted listener. */
+  invalidateMirror: () => void;
   /** Ask mirror hooks to tear down and retry a failed or unsettled subscription. */
   retryMirror: () => void;
   /**
@@ -102,6 +104,7 @@ export const accountStore = createStore<AccountState>()((set) => ({
       awaitingSubscription: vm.revision > 0 ? false : state.awaitingSubscription,
     })),
   markMirrorFailed: () => set({ mirrorStatus: "failed", awaitingSubscription: true }),
+  invalidateMirror: () => set({ mirrorStatus: "pending", awaitingSubscription: true }),
   retryMirror: () =>
     set((state) =>
       state.vm.revision > 0 && state.mirrorStatus === "ready" && !state.awaitingSubscription

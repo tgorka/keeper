@@ -6,7 +6,7 @@ import { type OpenedPage, openPageSession, PageOpenFailure } from "@/lib/keeperb
 import {
   onOwnerChange,
   onPrincipal,
-  onPrincipalMirror,
+  onPrincipalMirrorStatus,
   principalEpoch,
   principalMirrorStatus,
   principalNow,
@@ -35,7 +35,7 @@ export function usePageSession(
   const { server, domain, entryId, title } = location ?? {};
   const principal = useSyncExternalStore(onPrincipal, principalNow);
   const epoch = useSyncExternalStore(onOwnerChange, principalEpoch);
-  const mirrorStatus = useSyncExternalStore(onPrincipalMirror, principalMirrorStatus);
+  const mirrorStatus = useSyncExternalStore(onPrincipalMirrorStatus, principalMirrorStatus);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `attempt` retries, `epoch` reopens cleanly across credential rotation, and `principal`/`mirrorStatus` track Rust identity mirrors; a new title does not.
   useEffect(() => {
