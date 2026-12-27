@@ -162,7 +162,7 @@ pub(crate) fn cancel_live(ticket: u64) {
 pub(crate) fn written(path: &Path, file_id: Option<Id>) {
     let mut guard = files();
     if let Some(files) = guard.as_mut() {
-        files.write_seq = files.write_seq.wrapping_add(1);
+        files.write_seq += 1;
         let seq = files.write_seq;
         files.written_paths.insert(path.to_owned(), seq);
         files.made.remove(path);
@@ -399,10 +399,10 @@ pub(crate) fn open_file(
             let path_written_since = files
                 .written_paths
                 .get(file)
-                .is_some_and(|&seq| seq.wrapping_sub(start_seq) > 0);
+                .is_some_and(|&seq| seq > start_seq);
             let id_written_since = file_id
                 .and_then(|i| files.written_ids.get(&i))
-                .is_some_and(|&seq| seq.wrapping_sub(start_seq) > 0);
+                .is_some_and(|&seq| seq > start_seq);
             if created_by_me && !path_written_since && !id_written_since {
                 if let Some(empty) = empty {
                     files.made.insert(file.to_owned(), empty);

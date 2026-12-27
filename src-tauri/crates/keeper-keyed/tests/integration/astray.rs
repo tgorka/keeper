@@ -105,43 +105,99 @@ fn a_lock_does_not_wait_for_what_was_attached() {
     assert!(took.as_millis() < 500, "{took:?}");
 }
 
-/// B3: an `ATTACH` with `nolock=1` skips `sqlite3OsLock`, so creating a new
-/// file with `nolock=1` must be refused before reserving a live ticket, and
-/// keeping a `nolock=1` attachment to an existing file alive must never block
-/// `keyed.lock()`.
+/// B3: an `ATTACH` with `nolock=1` or `immutable=1` skips `sqlite3OsLock`, so
+/// creating a new file with either parameter must be refused before reserving a
+/// live ticket, and keeping live `nolock=1` / `immutable=1` attachments to an
+/// existing encrypted database must succeed and never block `keyed.lock()`.
 #[test]
 fn a_nolock_attachment_never_hangs_lock() {
     let home = Home::new();
     let keyed = home.opened();
-    let new_path = home.data.join("attached_nolock.db");
-    let elsewhere = Connection::open_in_memory().expect("in memory");
+    let keeper_db = home.data.join("keeper.db");
 
-    // Creating a new file via `nolock=1` must be refused before file creation
-    // and before reserving a live ticket.
-    let new_uri = format!("file:{}?nolock=1", new_path.display());
-    let err = elsewhere
-        .execute("ATTACH ?1 AS other", [&new_uri])
-        .expect_err("nolock=1 creation refused");
+    // Seed `keeper.db` so we can verify real reads through the live attachments.
+    {
+        let db = Connection::open(&keeper_db).expect("open keeper.db");
+        db.execute_batch("CREATE TABLE probe (v INTEGER); INSERT INTO probe VALUES (99);")
+            .expect("seed keeper.db");
+    }
+
+    let keyed_conn = Connection::open(home.data.join("main_attach.db")).expect("keyed main conn");
+
+    // Creating a new file via `nolock=1` must be refused by the shim with
+    // `SQLITE_AUTH` before file creation and before reserving a live ticket.
+    let nolock_new = home.data.join("attached_nolock.db");
+    let nolock_uri = format!("file:{}?nolock=1", nolock_new.display());
+    let err = keyed_conn
+        .execute("ATTACH ?1 AS other", [&nolock_uri])
+        .expect_err("nolock=1 creation must be refused");
     assert_eq!(
         err.sqlite_error_code(),
         Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
-        "{err}"
+        "nolock=1: {err}"
     );
-    assert!(!new_path.exists(), "refused nolock=1 attach created a file");
+    assert!(
+        !nolock_new.exists(),
+        "refused nolock=1 attach created a file"
+    );
 
-    // Attaching an existing file with `nolock=1` and keeping it alive must not
-    // leave a live ticket behind for `keyed.lock()`.
-    let existing = format!("file:{}?nolock=1", home.data.join("keeper.db").display());
-    let _ = elsewhere.execute("ATTACH ?1 AS existing", [&existing]);
+    // `immutable=1` on an absent file fails without creating anything, and on a
+    // `just_made` empty file is refused by the shim with `SQLITE_AUTH` before
+    // reserving a live ticket.
+    let imm_absent = home.data.join("attached_immutable_absent.db");
+    let imm_absent_uri = format!("file:{}?immutable=1", imm_absent.display());
+    let err = keyed_conn
+        .execute("ATTACH ?1 AS other", [&imm_absent_uri])
+        .expect_err("immutable=1 absent file must fail");
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::CannotOpen),
+        "immutable=1 absent: {err}"
+    );
+    assert!(!imm_absent.exists(), "immutable=1 created an absent file");
+
+    let imm_made = home.data.join("attached_immutable_made.db");
+    std::fs::File::create(&imm_made).expect("create empty file");
+    let imm_made_uri = format!(
+        "{}&immutable=1",
+        keeper_keyed::just_made(&imm_made).display()
+    );
+    let err = keyed_conn
+        .execute("ATTACH ?1 AS other", [&imm_made_uri])
+        .expect_err("immutable=1 just_made creation must be refused");
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::AuthorizationForStatementDenied),
+        "immutable=1 just_made: {err}"
+    );
+
+    // Attaching an existing encrypted database with `nolock=1` and `immutable=1`
+    // succeeds on a keyed connection, reads cleanly, and keeping both live must
+    // not leave any live ticket behind for `keyed.lock()`.
+    for (param, alias) in [
+        ("nolock=1", "existing_nolock"),
+        ("immutable=1", "existing_immutable"),
+    ] {
+        let uri = format!("file:{}?{param}", keeper_db.display());
+        keyed_conn
+            .execute(&format!("ATTACH ?1 AS {alias}"), [&uri])
+            .unwrap_or_else(|e| panic!("attach existing encrypted db with {param} failed: {e}"));
+        let val: i64 = keyed_conn
+            .query_row(&format!("SELECT v FROM {alias}.probe"), [], |row| {
+                row.get(0)
+            })
+            .unwrap_or_else(|e| panic!("query attached {alias} ({param}) failed: {e}"));
+        assert_eq!(val, 99);
+    }
 
     let began = std::time::Instant::now();
     keyed.lock();
     let took = began.elapsed();
     assert!(
         took.as_millis() < 500,
-        "lock hung on nolock attach: {took:?}"
+        "lock hung on nolock/immutable attach: {took:?}"
     );
-    drop(elsewhere);
+    drop(keyed_conn);
 }
 
 /// Connections that open while the program tells that nothing is protected.

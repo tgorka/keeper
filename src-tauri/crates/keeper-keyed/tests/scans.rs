@@ -111,8 +111,13 @@ fn attaches(code: &str) -> bool {
             {
                 return false;
             }
-            // Skip Rust qualified paths (`attach::foo`) and type annotations (`attach: Foo`).
-            if token.contains("::") || token.trim_end().ends_with(':') {
+            let operand_inline = trimmed.starts_with("ATTACH(");
+            let before_attach = &token[..token.len() - trimmed.len()];
+            // Skip Rust path prefixes before `attach` (`::attach`) and type
+            // annotations (`attach: Foo`), without skipping `::` inside an
+            // inline SQL operand like `attach($ns::path)`.
+            if before_attach.contains("::") || (!operand_inline && token.trim_end().ends_with(':'))
+            {
                 return false;
             }
             let rest = &tokens[i + 1..];
@@ -122,7 +127,6 @@ fn attaches(code: &str) -> bool {
             {
                 return false;
             }
-            let operand_inline = trimmed.starts_with("ATTACH(");
             let skip = usize::from(!operand_inline);
             rest.iter().skip(skip).take(6).any(|next| {
                 next.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_') == "AS"
@@ -147,6 +151,7 @@ fn nobody_attaches_a_database() {
         "attach :path as x",
         "attach @path as x",
         "attach $path as x",
+        "attach($ns::path) as x",
         "\"attach 'other.db' as other\"",
         "attach\n  'a.db'\n  as other",
         "attach('a.db') as other",
@@ -160,6 +165,9 @@ fn nobody_attaches_a_database() {
         "let attach = value as u8;",
         "let mut attach = value as u8;",
         "fn attach(x: u8) -> usize { x as usize }",
+        "foo::attach(x) as u8",
+        "::attach(x) as u8",
+        "attach: Foo as u8",
     ] {
         assert!(!attaches(code), "{code}");
     }

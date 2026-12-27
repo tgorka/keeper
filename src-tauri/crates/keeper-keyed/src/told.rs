@@ -454,20 +454,35 @@ mod tests {
         let (at_before_tx, at_before_rx) = std::sync::mpsc::channel();
         let (lock_begin_tx, lock_begin_rx) = std::sync::mpsc::channel();
         let (lock_acquired_tx, lock_acquired_rx) = std::sync::mpsc::channel();
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let events_before = Arc::clone(&events);
+        let events_after = Arc::clone(&events);
+        let events_lock_begin = Arc::clone(&events);
+        let events_lock_acq = Arc::clone(&events);
         let release = Gate::new();
         let release_clone = Arc::clone(&release);
         let target = new.clone();
+        let target_after = new.clone();
         let _hooks = judge::test_hooks::install(judge::test_hooks::Hooks {
             before_native_open: Some(Arc::new(move |path| {
                 if path == target {
+                    events_before.lock().expect("log").push("open_paused");
                     let _ = at_before_tx.send(());
                     release_clone.wait();
+                    events_before.lock().expect("log").push("open_resuming");
+                }
+            })),
+            after_native_open: Some(Arc::new(move |path| {
+                if path == target_after {
+                    events_after.lock().expect("log").push("open_registered");
                 }
             })),
             on_lock_begin: Some(Arc::new(move || {
+                events_lock_begin.lock().expect("log").push("lock_begin");
                 let _ = lock_begin_tx.send(());
             })),
             on_lock_acquired: Some(Arc::new(move || {
+                events_lock_acq.lock().expect("log").push("lock_acquired");
                 let _ = lock_acquired_tx.send(());
             })),
             ..Default::default()
@@ -480,26 +495,21 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("paused before native xOpen");
             assert!(!new.exists(), "not created yet");
+            // Policy-independent proof that `opening` holds `HELD.read()` across
+            // native `xOpen`: no writer (`keyed.lock()`) can acquire `HELD.write()`
+            // while `opening` is paused, regardless of `RwLock` fairness policy.
+            assert!(
+                matches!(
+                    judge::HELD.try_write(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "opening must hold HELD.read() across native xOpen"
+            );
 
             let locking = scope.spawn(|| keyed.lock());
             lock_begin_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("lock reached HELD.write()");
-            // Observe writer contention deterministically: while `opening` holds
-            // `HELD.read()` and `locking` blocks on `HELD.write()`, `try_read()`
-            // returns `WouldBlock` while `lock_acquired_rx` remains empty.
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while judge::HELD.try_read().is_ok() {
-                assert!(
-                    lock_acquired_rx.try_recv().is_err(),
-                    "lock acquired HELD.write() while an open was paused before native xOpen"
-                );
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "timed out observing HELD.write() contention"
-                );
-                std::thread::yield_now();
-            }
             assert!(
                 lock_acquired_rx.try_recv().is_err(),
                 "lock acquired HELD.write() while an open was paused before native xOpen"
@@ -511,14 +521,75 @@ mod tests {
 
             release.release();
             let db = opening.join().expect("ends").expect("open completed");
+            lock_acquired_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("lock acquired HELD.write() after open released read guard");
             locking.join().expect("ends");
             db.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (1);")
                 .expect("writes");
         });
+        let log = events.lock().expect("log");
+        let resuming = log
+            .iter()
+            .position(|&e| e == "open_resuming")
+            .expect("open_resuming");
+        let registered = log
+            .iter()
+            .position(|&e| e == "open_registered")
+            .expect("open_registered");
+        let acquired = log
+            .iter()
+            .position(|&e| e == "lock_acquired")
+            .expect("lock_acquired");
+        assert!(
+            acquired > resuming && acquired > registered,
+            "lock must acquire HELD.write() only after paused open finishes native xOpen + registration: {log:?}"
+        );
         // Once lock() returned, no further open creates a file.
         let err = Connection::open(&after_lock).expect_err("locked");
         assert_eq!(refusal(&err), Some(Why::Locked));
         assert!(!after_lock.exists());
+    }
+
+    /// Important B1 regression: writing A (`seq=1`), writing B (`seq=2`),
+    /// closing and deleting A, then recreating A (`start_seq=2`) must not
+    /// misclassify A's older `seq=1` as a concurrent write and fail with
+    /// `EmptyFile`.
+    #[test]
+    fn recreating_a_deleted_database_after_writing_another_succeeds() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = Device::new(dir.path(), &["keeper.db"]);
+        let keyed = begin().expect("begun").locked(&device).expect("told");
+        keyed.unlock(key(), Core::FirstStart).expect("open");
+        let real = std::fs::canonicalize(dir.path()).expect("there");
+        let a = real.join("recreated.db");
+        let b = real.join("other.db");
+
+        // Write A (write_seq -> 1), then close it.
+        {
+            let db_a = Connection::open(&a).expect("first A");
+            db_a.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (1);")
+                .expect("writes A");
+        }
+        // Write B (write_seq -> 2 > A's seq 1), then close it.
+        {
+            let db_b = Connection::open(&b).expect("B");
+            db_b.execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (2);")
+                .expect("writes B");
+        }
+        // Delete A and recreate it at the same path (start_seq == 2 > old seq 1).
+        std::fs::remove_file(&a).expect("remove A");
+        let recreated = Connection::open(&a)
+            .expect("recreated empty database must succeed rather than hitting EmptyFile");
+        recreated
+            .execute_batch("CREATE TABLE t (n); INSERT INTO t VALUES (3);")
+            .expect("writes recreated A");
+        let val: i64 = recreated
+            .query_row("SELECT n FROM t", [], |row| row.get(0))
+            .expect("reads recreated A");
+        assert_eq!(val, 3);
+        drop(recreated);
+        keyed.lock();
     }
 
     /// B1 two-handle provenance test: open empty A, pause second open B at the
