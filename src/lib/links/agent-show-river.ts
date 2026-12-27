@@ -55,7 +55,8 @@ export type RiverShowSnapshot = unknown;
 
 export interface RiverShowHost {
   snapshot(): RiverShowSnapshot;
-  restore(snapshot: RiverShowSnapshot): void;
+  /** `went` once the river goes there: a file that is open may keep the person where they are. */
+  restore(snapshot: RiverShowSnapshot, went?: () => void): void;
 }
 
 /** What an agent shows now; stays `null` where no agent can show anything. */

@@ -263,16 +263,22 @@ export const agentShowStore = createStore<AgentShowState>()((set, get) => ({
     const filesSnap = returnTo.filesTarget;
     switchViewKeepingDrafts(targetView, () => {
       if (token !== pendingApplyToken) return;
-      set({
-        active: null,
-        waiting: null,
-        returnTo: null,
-        pendingRiverRestore: mountedRiver() === null ? riverSnap : null,
-      });
+      const host = mountedRiver();
+      // Kept until the river goes: whoever stays with the file can still go back later.
+      const went = () => {
+        if (token !== pendingApplyToken) return;
+        set({
+          active: null,
+          waiting: null,
+          returnTo: null,
+          pendingRiverRestore: host === null ? riverSnap : null,
+        });
+      };
       if (targetView === "files" && filesSnap !== null) {
         filesTargetStore.getState().show(filesSnap);
       }
-      if (riverSnap !== null) mountedRiver()?.restore(riverSnap);
+      if (host !== null && riverSnap !== null) host.restore(riverSnap, went);
+      else went();
     });
   },
 

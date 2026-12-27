@@ -7,6 +7,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { useEffect } from "react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
+import { mountedRiver } from "@/lib/links/agent-show-river";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { landOnRiverNodeNow, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -122,4 +123,30 @@ it("stays when it may not be left, and what was asked for never comes", async ()
   await settle();
   expect(leaf()).toBeNull();
   expect(refused).not.toHaveBeenCalled();
+});
+
+it("is asked before the way back from an agent's show, unless it was open before", async () => {
+  await opened();
+  const before = mountedRiver()?.snapshot();
+  ask("f-notes-0");
+  await shown("f-notes-0");
+  const went = vi.fn();
+  const same = mountedRiver()?.snapshot();
+  await act(async () => mountedRiver()?.restore(same, went));
+  await settle();
+  expect(went).toHaveBeenCalledOnce();
+  expect(mayGo).not.toHaveBeenCalled();
+  expect(leaf()).toHaveTextContent("f-notes-0");
+
+  mayGo.mockResolvedValue(false);
+  await act(async () => mountedRiver()?.restore(before, went));
+  await settle();
+  expect(mayGo).toHaveBeenCalledOnce();
+  expect(went).toHaveBeenCalledOnce();
+  expect(leaf()).toHaveTextContent("f-notes-0");
+
+  mayGo.mockResolvedValue(true);
+  await act(async () => mountedRiver()?.restore(before, went));
+  await waitFor(() => expect(leaf()).toBeNull());
+  expect(went).toHaveBeenCalledTimes(2);
 });

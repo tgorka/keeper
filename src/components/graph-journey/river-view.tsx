@@ -2756,7 +2756,8 @@ export default function RiverView({
       return null;
     }
     const { node, path } = state.hit;
-    const opens = open === true && node.kind !== "Collection";
+    // An address outside keeper is opened by a press alone, and here nobody pressed it.
+    const opens = open === true && node.kind !== "Collection" && node.source === undefined;
     // Open before them already: there is nothing to leave for it.
     const leaf = openShown.current;
     if (
@@ -2764,6 +2765,7 @@ export default function RiverView({
       leaf !== null &&
       atlasRef.current?.idOf(leaf.place.drive, leaf.place.id) === node.id
     ) {
+      setOpened(null);
       return { ...state.drive, node: leaf.place.id, title: node.title };
     }
     return new Promise<LocatedRiverNode | null>((done) => {
@@ -3451,19 +3453,26 @@ export default function RiverView({
   agentShowRef.current = agentShow;
   useEffect(() => {
     if (detached) return;
-    const restore = (raw: unknown) => {
+    const restore = (raw: unknown, went?: () => void) => {
       const snap = raw as AgentRiverSnap | null;
       if (snap === null) return;
       // A file that is on its way is not wanted any more, and one that is open says whether it may go.
       press();
-      leaveRawFile(() => {
+      const { openLeaf: open } = agentShowRef.current;
+      // The very file they had open before stays as it is, with what they wrote in it.
+      const stays =
+        open !== null && snap.openLeaf !== null && samePlace(open.place, snap.openLeaf.place);
+      const go = () => {
         const cur = agentShowRef.current;
         if (snap.searchQuestion !== null) cur.ask(snap.searchQuestion);
         else cur.endSearch();
-        putFile(snap.openLeaf);
+        if (!stays) putFile(snap.openLeaf);
         setSelection(snap.selection);
         void cur.revisit(snap.request, snap.bankOffset);
-      });
+        went?.();
+      };
+      if (stays) go();
+      else leaveRawFile(go);
     };
     const unregister = registerRiverShowHost({
       snapshot: (): AgentRiverSnap => {
