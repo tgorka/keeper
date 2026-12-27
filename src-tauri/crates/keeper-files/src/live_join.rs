@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use keeper_files_api::live_file::{
-    live_key_for, LiveJoinAnswer, LiveUnsavedDraft, FILES_LIVE_LIMITS, SERVER_QUERY_LIVE_STATUS,
+    live_key_for, LiveJoinAnswer, LiveJoinStatus, LiveUnsavedDraft, FILES_LIVE_LIMITS,
+    SERVER_QUERY_LIVE_STATUS,
 };
 use keeper_ports::Delivery;
 use serde_json::{json, Value};
@@ -129,9 +130,10 @@ impl Files {
             Some(HandedOver::Answer(answer)) => return (*answer, None),
             None => {}
         }
-        let alone = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT);
+        let alone = LiveDrafts::of(self).alone(entry_id, &self.source.actor, ANOTHER_PROCESS_WAIT);
         let (answer, session) = self.join_held(entry_id, unsaved, coalesce_window, alone.is_ok());
         drop((alone, held));
+        self.copies_beside();
         let Some(session) = session else {
             return (answer, None);
         };
@@ -141,6 +143,14 @@ impl Files {
             .unwrap_or_else(PoisonError::into_inner)
             .join_answer();
         (answer, Some(session))
+    }
+
+    /// With no lock held that somebody has who holds the queue's.
+    fn copies_beside(&self) -> usize {
+        self.place_copies().unwrap_or_else(|error| {
+            tracing::warn!(%error, "files: words that were set aside still wait");
+            0
+        })
     }
 
     /// After a session is there for them, and with its lock free: a waiting put whose base went by
@@ -164,7 +174,9 @@ impl Files {
         if !Arc::ptr_eq(&open.source().replica, &self.source.replica) {
             return None;
         }
-        let answer = open.join_again(unsaved.clone())?;
+        let answer = open
+            .join_again(unsaved.clone())
+            .filter(|answer| answer.status != LiveJoinStatus::TooLarge)?;
         open.coalesce_for(coalesce_window);
         drop(open);
         self.open_live()
@@ -173,38 +185,34 @@ impl Files {
     }
 
     /// Write down which edits of the draft have arrived, as far as this device's disk knows it now.
-    /// Later it may not: once the file is opened anew only the texts are left to compare. The
-    /// caller has the draft for itself.
+    /// Later it may not: once the file is opened anew only the texts are left to compare. Only
+    /// unlocked drafts are touched; drafts held by an active live session are skipped.
     fn note_arrivals(&self, drafts: &LiveDrafts, entry_id: &str) {
-        let Some(draft) = drafts.load(entry_id) else {
-            return;
-        };
-        if draft.actor != self.source.actor {
-            return;
-        }
-        match less_what_arrived(self.source.replica.as_ref(), &draft) {
-            Some(None) => drafts.remove(entry_id),
-            Some(Some(left)) => {
-                if let Err(error) = drafts.save(&left) {
-                    tracing::warn!(%error, "files: a live draft was not brought up to date");
+        for (owned, draft) in drafts.of_actor_claimed(entry_id, &self.source.actor) {
+            match less_what_arrived(self.source.replica.as_ref(), &draft) {
+                Some(None) => owned.remove(),
+                Some(Some(left)) => {
+                    if let Err(error) = drafts.save(&owned, &left) {
+                        tracing::warn!(%error, "files: a live draft was not brought up to date");
+                    }
                 }
+                None => {}
             }
-            None => {}
         }
     }
 
-    /// Join, and bring the file's draft home, unless another process does (`drafts` is false);
-    /// the caller holds [`Self::bringing`].
+    /// Join, always enabling this session's own draft persistence, and bring prior drafts home
+    /// when `recover_prior` is true (this process holds the entry lock).
     fn join_held(
         &self,
         entry_id: &str,
         unsaved: Option<LiveUnsavedDraft>,
         coalesce_window: Duration,
-        drafts: bool,
+        recover_prior: bool,
     ) -> (LiveJoinAnswer, Option<SharedSession>) {
-        if drafts {
+        if recover_prior {
             // Before the server is asked, which may have closed the draft's opening by now.
-            self.note_arrivals(&LiveDrafts::of(&self.layout), entry_id);
+            self.note_arrivals(&LiveDrafts::of(self), entry_id);
         }
         let (answer, session) = LiveSession::join(
             self.source.clone(),
@@ -216,9 +224,7 @@ impl Files {
         let Some(mut session) = session else {
             return (answer, None);
         };
-        if drafts {
-            session.keep_drafts_in(LiveDrafts::of(&self.layout));
-        }
+        session.keep_drafts_in(LiveDrafts::of(self), recover_prior);
         let session = Arc::new(Mutex::new(session));
         self.open_live()
             .insert(entry_id.to_owned(), Arc::downgrade(&session));
@@ -230,9 +236,15 @@ impl Files {
     /// whose commits are still on their way is left to them.
     pub fn settle_live_drafts(&self) -> Result<usize, FilesError> {
         self.guard_left()?;
-        let drafts = LiveDrafts::of(&self.layout);
+        let drafts = LiveDrafts::of(self);
         let mut waiting = 0;
+        let actor = &self.source.actor;
+        let owed = |entry_id: &str| usize::from(drafts.has_actor_draft(entry_id, actor));
+        let mut seen_entries = std::collections::HashSet::new();
         for found in drafts.all() {
+            if found.actor != *actor || !seen_entries.insert(found.entry_id.clone()) {
+                continue;
+            }
             // Held until this has left: a page that opens meanwhile waits for it, and finds the
             // draft and the file's rows as this leaves them.
             let bringing = self.bringing(&found.entry_id);
@@ -240,7 +252,7 @@ impl Files {
                 waiting += 1;
                 continue;
             };
-            let Ok(_alone) = drafts.alone(&found.entry_id, Duration::ZERO) else {
+            let Ok(_alone) = drafts.alone(&found.entry_id, actor, Duration::ZERO) else {
                 waiting += 1;
                 continue;
             };
@@ -248,24 +260,60 @@ impl Files {
                 continue;
             }
             self.note_arrivals(&drafts, &found.entry_id);
-            // As it is now that nobody else has it.
-            let Some(draft) = drafts.load(&found.entry_id) else {
+            // As it is now that nobody else has it; drafts locked by an active session are skipped.
+            let left = drafts.of_actor_claimed(&found.entry_id, actor);
+            if left.is_empty() {
+                if drafts.has_actor_draft(&found.entry_id, actor) {
+                    waiting += 1;
+                }
                 continue;
+            }
+            // The file is gone, and nobody opens it any more: its words come back beside it.
+            let gone = |entry: keeper_files_api::rows::Entry| {
+                entry.lifecycle != keeper_files_api::rows::Lifecycle::Live
             };
-            if draft.actor != self.source.actor {
+            if self.entry(&found.entry_id)?.is_some_and(gone) {
+                for (owned, draft) in left {
+                    if draft.changes_nothing() {
+                        owned.remove();
+                    } else {
+                        match drafts.set_aside_owned(owned, &draft) {
+                            Ok(crate::live_draft::SetAside::Moved) => {}
+                            Ok(crate::live_draft::SetAside::DestinationOccupied) => {
+                                tracing::warn!(
+                                    entry_id = %found.entry_id,
+                                    "files: conflict copy destination already occupied; preserving draft"
+                                );
+                                waiting += 1;
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    entry_id = %found.entry_id,
+                                    "files: a live draft could not be set aside"
+                                );
+                                waiting += 1;
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let mut on_the_way = false;
-            for commit in &draft.commits {
+            for commit in left.iter().flat_map(|(_, draft)| &draft.commits) {
                 on_the_way |= self.source.replica.delivery(commit)? == Delivery::Pending;
             }
             if on_the_way {
                 waiting += 1;
                 continue;
             }
+            let entry_id = left[0].1.entry_id.clone();
+            // Release per-draft locks before `join_held` claims them (we still hold `bringing`
+            // and `_alone`, so no other recoverer can race in between).
+            drop(left);
             // Also what the server took: another opening of the file may have, and then it is not
             // in it. In its own opening a draft that arrived changes nothing, and goes.
-            let (answer, session) = self.join_held(&draft.entry_id, None, Duration::ZERO, true);
+            let (answer, session) = self.join_held(&entry_id, None, Duration::ZERO, true);
             // A page that waits goes on from here: with the session as it is, its edits on their
             // way, or with the answer there was.
             let awaited = || bringing.waiting.load(Ordering::SeqCst) > 0;
@@ -273,7 +321,7 @@ impl Files {
                 if awaited() {
                     *held = Some(HandedOver::Answer(Box::new(answer)));
                 }
-                waiting += usize::from(drafts.load(&draft.entry_id).is_some());
+                waiting += owed(&entry_id);
                 continue;
             };
             let start = Instant::now();
@@ -291,10 +339,10 @@ impl Files {
                 *held = Some(HandedOver::Session(session));
                 continue;
             }
-            self.leave_live(&draft.entry_id, &session, Duration::ZERO);
-            waiting += usize::from(drafts.load(&draft.entry_id).is_some());
+            self.leave_live(&entry_id, &session, Duration::ZERO);
+            waiting += owed(&entry_id);
         }
-        Ok(waiting)
+        Ok(waiting + self.copies_beside())
     }
 
     /// Leave a session nobody looks at. The file is not closed for it: the person may be opening
@@ -363,7 +411,8 @@ impl Files {
                 .unwrap_or_else(PoisonError::into_inner)
                 .take_in(&base, &mine);
         }
-        let Ok(_alone) = LiveDrafts::of(&self.layout).alone(entry_id, ANOTHER_PROCESS_WAIT) else {
+        let drafts = LiveDrafts::of(self);
+        let Ok(_alone) = drafts.alone(entry_id, &self.source.actor, ANOTHER_PROCESS_WAIT) else {
             return false;
         };
         let (_, session) = self.join_held(entry_id, None, Duration::ZERO, true);

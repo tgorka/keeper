@@ -3,7 +3,8 @@
  * so these go through the live session alone, without the page's journal: the draft may only go once the server has every letter.
  */
 import { afterAll, describe, expect, it } from "vitest";
-import { Ledger, LivePage } from "./live-page";
+import { isConflictCopy, isPageName } from "../page-name";
+import { Ledger, LivePage, SessionPage } from "./live-page";
 import { endAll, giveRole, missing, RealCore, sleep, until } from "./real-core";
 import { emptyPage, holds, prove, type Trial, together, told } from "./trial";
 
@@ -77,7 +78,13 @@ describe.skipIf(missing !== null)(
             ann.core.online();
             await holds(ann.core, trial.entryId);
           } else {
-            // Taken by the core and flushed: from here on it is the core's to keep.
+            // Taken by the core and flushed: from here on it is the core's to keep. For a second over a standing connection
+            // only the replica has it (`OWED_GRACE`); that both are lost in that second is not tried here.
+            const { core } = ann;
+            await until(
+              "it is with the server or in a draft",
+              () => core.drafts().length > 0 || ann.sent,
+            );
             ann.drop();
             await ann.core.kill();
             ann.core.loseReplica();
@@ -147,6 +154,71 @@ describe.skipIf(missing !== null)(
       console.log(`empty: ${times("the first act")} and ${times("the second act")} times`);
       expect([times("the first act"), times("the second act")]).toEqual([1, 1]);
     }, 120_000);
+
+    /**
+     * The draft of an older keeper does not say what its words were written on, and the file is another by now: they come beside it
+     * as they are, once, and open as a page. Twice, so that the second copy finds the first.
+     */
+    it("a draft over an unknown ground goes beside the page", async () => {
+      const trial = await begin(["ann", "ben"]);
+      const [ann, ben] = trial.people;
+      ann.box("words");
+      await together(trial.people);
+      const mine: string[] = [];
+      const copies = async () => {
+        const listed = await ben.core.call("files.ls", { drive: "main", path: "notes" });
+        const stem = `${trial.path.slice("notes/".length, -".page.html".length)}.page.sync-conflict-`;
+        const entries = (listed.entries ?? listed.items) as { id: string; name: string }[];
+        return entries.filter(({ name }) => name.startsWith(stem));
+      };
+      for (let round = 1; round <= 2; round += 1) {
+        const { opening } = await ben.core.call("files.live_join", { entry_id: trial.entryId });
+        ann.core.offline();
+        await until("ann's page knows it", () => ann.isAway);
+        // Into the core alone, and not into the page's ledger: they are to be in the copy.
+        const at = { entry_id: trial.entryId };
+        const before = String((await ann.core.call("files.live_join", at)).text);
+        const from = before.indexOf("</section>");
+        const box = `<div id="copy00000${round}" class="t" style="left:200px;top:5px;width:400px">round ${round}</div>\n`;
+        const { accepted } = await ann.core.call("files.live_edit", {
+          ...at,
+          splices: [{ from, to: from, insert: box }],
+          flush: true,
+        });
+        expect(accepted).toBe(true);
+        mine.push(String((await ann.core.call("files.live_join", at)).text));
+        await sleep(ON_THE_DISK);
+        ann.drop();
+        await ann.core.kill();
+        ann.core.agesDrafts();
+        ben.write();
+        await ben.flush();
+        await openedAnew(ben.core, trial.entryId, opening);
+        ann.core.online();
+        await ann.core.startAgain();
+        await ann.core.connected();
+        await ann.join();
+        await until("the copy is in the drive", async () => (await copies()).length === round);
+        await until("nothing waits here", () => ann.core.owesNothing(), 30_000);
+        expect(ann.text).not.toContain(`round ${round}<`);
+      }
+      const there = await copies();
+      const texts = await Promise.all(
+        there.map(async (one) => (await ben.core.file({ entry: one.id })).bytes.toString("utf8")),
+      );
+      expect(texts.sort()).toEqual([...mine].sort());
+      for (const one of there) {
+        console.log(`the copy: ${one.name}`);
+        expect(isPageName(one.name) && isConflictCopy(one.name)).toBe(true);
+        const page = new SessionPage(ben.core, one.id, new Ledger());
+        await page.join();
+        expect(page.isLive && page.mayWrite).toBe(true);
+        expect([...page.doc.elements.keys()].filter((it) => it.startsWith("copy"))).toHaveLength(1);
+        await page.leave();
+      }
+      // The page itself lost nothing of what was agreed.
+      await prove(trial, [ben]);
+    }, 170_000);
 
     /** The right to write is taken for a while, and the question how the file stands is never answered. */
     it("an edit is refused, and the app is killed", async () => {
