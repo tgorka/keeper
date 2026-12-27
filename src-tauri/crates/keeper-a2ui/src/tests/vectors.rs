@@ -5,8 +5,9 @@
 //! (an integration test cannot reach the store's crate-private mutators).
 
 use keeper_a2ui_api::op::{
-    ActionEmitInput, ActionPollInput, StateGetInput, StatePatchInput, StateWatchInput,
-    SurfaceInput, SurfaceUpsertInput,
+    ActionEmitInput, ActionPollInput, KeptListInput, KeptRemoveInput, StateCheckInput,
+    StateGetInput, StatePatchInput, StateWatchInput, SurfaceInput, SurfaceRestoreInput,
+    SurfaceUpsertInput,
 };
 use keeper_a2ui_api::LIMITS;
 use serde::de::DeserializeOwned;
@@ -119,6 +120,15 @@ fn call(store: &Store, operation: &str, caller: Caller, input: Value) -> Result<
         "a2ui.state_snapshot" => answer(store.state_snapshot(caller, typed::<SurfaceInput>(input))),
         "a2ui.action_poll" => answer(store.action_poll(caller, typed::<ActionPollInput>(input))),
         "a2ui.action_emit" => answer(store.action_emit(typed::<ActionEmitInput>(input))),
+        "a2ui.state_export" => {
+            answer(store.state_export(caller, typed::<SurfaceInput>(input).into()))
+        }
+        "a2ui.state_check" => answer(store.state_check(&typed::<StateCheckInput>(input))),
+        "a2ui.surface_restore" => {
+            answer(store.surface_restore(&typed::<SurfaceRestoreInput>(input)))
+        }
+        "a2ui.kept_list" => answer(store.kept_list(&typed::<KeptListInput>(input))),
+        "a2ui.kept_remove" => answer(store.kept_remove(&typed::<KeptRemoveInput>(input))),
         "a2ui.state_watch" => store
             .watch(caller, typed::<StateWatchInput>(input))
             .map(|_| Value::Null),

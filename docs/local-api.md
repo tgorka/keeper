@@ -978,6 +978,20 @@ every peer's kernel credentials for the same uid before reading a byte. Three ca
   shows; a person's click reaches the agent as untrusted data (`a2ui.action_poll`), never as an
   approval, and a panel never renders inside keeper's approval UI (A2UI/AD-11). Agents on one
   device share one rate: one looping agent can hold the others back for a minute.
+  An agent may read its own panel as the text of one saved state (`a2ui.state_export`, with the panel's owner token, as for
+  `a2ui.state_snapshot`): the definition, `/state`, the title and the panel's own id, never the token, an action or what the
+  person typed and has not sent. It writes no file. Whether such a text may be drawn (`a2ui.state_check`), drawing it
+  again (`a2ui.surface_restore`), and the last states of panels that keeper keeps by itself on this device (`a2ui.kept_list`,
+  `a2ui.kept_remove`, which answers `erasure_pending: true` if another reader delayed the physical `VACUUM` and WAL truncation
+  and retries until both succeed) are the person's alone, in keeper's window: to every door they are unknown operations.
+  A panel you delete or the person dismisses is gone for you, and leaves its last state among those for up to thirty days
+  (`a2uiKeptTtlMs`), for the person alone.
+  A panel restored beside the others has no owner token, so no agent reaches it, and a click on it is refused.
+  When the person restores an earlier state in the place of your panel, here or on another of their devices, your token stays good, but `a2ui.state_patch`,
+  `a2ui.surface_upsert` and `a2ui.surface_delete` of it answer `CONFLICT` (`a2ui_restored_since`, not retryable) until you have
+  polled `a2ui.action_poll` up to the event `surface_restored`, or to the end of the log. Read the panel then and go on from what it
+  shows; after a restart of keeper you may have to poll once more
+  ([D-125](decisions/D-125-a-panels-state-is-saved-as-a-file-and-restored-beside.md)).
   Callers that relay the socket across hosts or drive keeper's UI are outside the boundary and are
   listed under Not defended below.
 

@@ -16,8 +16,9 @@
 //! - the `a2ui*` bounds of `syncular/limits.json`, [`LIMITS`];
 //! - the `a2ui_` refusal reasons ([`reason`]) and the operations' input and
 //!   output types ([`op`]);
-//! - behind the `catalogue` feature, the eight `a2ui.*` operations
-//!   (A2UI/AD-9).
+//! - the file of a saved state of a panel ([`saved`], D-125);
+//! - behind the `catalogue` feature, the thirteen `a2ui.*` operations
+//!   (A2UI/AD-9, D-125).
 //!
 //! Every number lives in `limits.json` and every component name in the
 //! catalog file: this crate restates neither.
@@ -30,6 +31,7 @@ pub mod catalogue;
 pub mod op;
 pub mod ports;
 pub mod reason;
+pub mod saved;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -40,9 +42,9 @@ pub use batch::{
 };
 pub use catalog::{Catalog, CATALOG_JSON, GRAPH_CATALOG_JSON};
 pub use ports::{
-    strip_header, ActionRecord, Arrival, Change, Floor, Floors, PeerId, PortError, Receipt, Remote,
-    RemoteCallback, SnapshotRow, StateBackend, StateCodec, StoredSurface, SurfaceRow, CODEC,
-    CODEC_HEADER, CODEC_VERSION,
+    strip_header, ActionRecord, Arrival, Change, Floor, Floors, KeptContent, KeptRow, KeptState,
+    KeptWhole, PeerId, PortError, Receipt, Remote, RemoteCallback, SnapshotRow, StateBackend,
+    StateCodec, StoredSurface, SurfaceRow, UndoTarget, CODEC, CODEC_HEADER, CODEC_VERSION,
 };
 
 /// The module's id.
@@ -55,6 +57,9 @@ pub const CATALOG_ID: &str = "keeper:a2ui/v1";
 pub const GRAPH_CATALOG_ID: &str = "keeper:graph/v1";
 /// The event of the system action a person's dismissal appends (A2UI/AD-9).
 pub const DISMISSED_EVENT: &str = "surface_dismissed";
+/// The event of the system action a restored panel's agent finds: the person put
+/// an earlier state in the place of the one it knew (D-125).
+pub const RESTORED_EVENT: &str = "surface_restored";
 /// The source component of a system action: keeper's own chrome, never a
 /// component of the surface (a component id cannot start with `$`).
 pub const CHROME_SOURCE: &str = "$keeper_chrome";
@@ -124,12 +129,28 @@ pub struct Limits {
     /// store writes (a definition with its envelope, an action's context):
     /// syncular refuses a deeper one, so a store does too.
     pub json_max_depth: u64,
+    /// `a2uiKeptFileMaxBytes`: the most bytes of one saved state's file
+    /// ([`saved`]); a larger one is neither written nor read.
+    pub kept_file_max_bytes: u64,
+    /// `a2uiKeptFileMaxTags`: the most tags such a file has.
+    pub kept_file_max_tags: u64,
+    /// `a2uiKeptMaxPanels`: the most panels a device keeps last states of.
+    pub kept_max_panels: u64,
+    /// `a2uiKeptMaxStates`: the most states it keeps of one panel.
+    pub kept_max_states: u64,
+    /// `a2uiKeptMaxBytes`: the most bytes of all kept states together.
+    pub kept_max_bytes: u64,
+    /// `a2uiKeptTtlMs`: how long a state is kept.
+    pub kept_ttl_ms: u64,
+    /// `a2uiKeptReplacedEveryMs`: how often, at most, one panel's state is
+    /// kept when its agent or another device only changes the panel.
+    pub kept_replaced_every_ms: u64,
 }
 
 impl Limits {
     /// Every bound with its `limits.json` key.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, u64); 14] {
+    pub fn entries(&self) -> [(&'static str, u64); 21] {
         [
             ("a2uiMaxSurfaces", self.max_surfaces),
             ("a2uiBatchMaxBytes", self.batch_max_bytes),
@@ -145,6 +166,13 @@ impl Limits {
             ("a2uiCoalesceWindowMs", self.coalesce_window_ms),
             ("a2uiBlobMaxBytes", self.blob_max_bytes),
             ("a2uiJsonMaxDepth", self.json_max_depth),
+            ("a2uiKeptFileMaxBytes", self.kept_file_max_bytes),
+            ("a2uiKeptFileMaxTags", self.kept_file_max_tags),
+            ("a2uiKeptMaxPanels", self.kept_max_panels),
+            ("a2uiKeptMaxStates", self.kept_max_states),
+            ("a2uiKeptMaxBytes", self.kept_max_bytes),
+            ("a2uiKeptTtlMs", self.kept_ttl_ms),
+            ("a2uiKeptReplacedEveryMs", self.kept_replaced_every_ms),
         ]
     }
 
@@ -174,6 +202,13 @@ pub const LIMITS: Limits = Limits {
     coalesce_window_ms: contract_number(LIMITS_JSON, b"\"a2uiCoalesceWindowMs\""),
     blob_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiBlobMaxBytes\""),
     json_max_depth: contract_number(LIMITS_JSON, b"\"a2uiJsonMaxDepth\""),
+    kept_file_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiKeptFileMaxBytes\""),
+    kept_file_max_tags: contract_number(LIMITS_JSON, b"\"a2uiKeptFileMaxTags\""),
+    kept_max_panels: contract_number(LIMITS_JSON, b"\"a2uiKeptMaxPanels\""),
+    kept_max_states: contract_number(LIMITS_JSON, b"\"a2uiKeptMaxStates\""),
+    kept_max_bytes: contract_number(LIMITS_JSON, b"\"a2uiKeptMaxBytes\""),
+    kept_ttl_ms: contract_number(LIMITS_JSON, b"\"a2uiKeptTtlMs\""),
+    kept_replaced_every_ms: contract_number(LIMITS_JSON, b"\"a2uiKeptReplacedEveryMs\""),
 };
 
 /// The whole number `key` (with its quotes) names in the JSON `text`.
@@ -248,8 +283,8 @@ mod tests {
     #[test]
     fn the_chrome_source_is_no_component_id() {
         assert!(CHROME_SOURCE.starts_with('$'));
-        assert!(DISMISSED_EVENT
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c == '_'));
+        for event in [DISMISSED_EVENT, RESTORED_EVENT] {
+            assert!(event.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        }
     }
 }

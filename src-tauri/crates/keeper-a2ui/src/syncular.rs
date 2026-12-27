@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use keeper_a2ui_api::{
-    reason, Arrival, Change, Floors, PeerId, PortError, Receipt, Remote, RemoteCallback,
-    SnapshotRow, StateBackend, StoredSurface, SurfaceRow, LIMITS,
+    reason, Arrival, Change, Floors, KeptRow, KeptWhole, PeerId, PortError, Receipt, Remote,
+    RemoteCallback, SnapshotRow, StateBackend, StoredSurface, SurfaceRow, LIMITS,
 };
 use keeper_ports::{LinkState, RefusedCommit, ReplicaError, RowOp, Source, Unit};
 use serde_json::{json, Map, Value};
@@ -222,6 +222,18 @@ struct State {
     catch_up_pending: BTreeSet<String>,
     /// Whether this outage of the journal was warned about already.
     journal_outage_warned: bool,
+}
+
+impl State {
+    /// Nothing of `surface_id` is held here any more, nor owed to the replica.
+    fn forget(&mut self, surface_id: &str) {
+        self.known.remove(surface_id);
+        self.adopted.remove(surface_id);
+        self.actions.remove(surface_id);
+        self.queue.remove(surface_id);
+        self.in_flight.remove(surface_id);
+        self.replicated.remove(surface_id);
+    }
 }
 
 /// Whether `row`'s definition is known refused; unknown is not.
@@ -977,13 +989,16 @@ impl SyncularBackend {
                 Change::EvictSurface { surface_id } => {
                     // From this device only: the replica keeps it, and a
                     // write of it that fails is not given back.
-                    state.known.remove(surface_id);
-                    state.adopted.remove(surface_id);
-                    state.actions.remove(surface_id);
-                    state.queue.remove(surface_id);
-                    state.in_flight.remove(surface_id);
-                    state.replicated.remove(surface_id);
+                    state.forget(surface_id);
                 }
+                // Kept states are this device's alone (D-125): nothing of one
+                // is a row of the replica, whatever the policy says.
+                Change::KeepState(_)
+                | Change::TakeKept { .. }
+                | Change::RemoveKept { .. }
+                | Change::RemoveKeptOf { .. }
+                | Change::ExpireKept { .. } => {}
+                Change::RemoveLeft { surface_id } => state.forget(surface_id),
             }
         }
         self.sweep(state, now, policy)?;
@@ -1153,6 +1168,12 @@ impl SyncularBackend {
         for (surface, origins) in stored {
             let row = &surface.row;
             let id = row.surface_id.as_str();
+            if surface.unreadable {
+                // Nothing of it is sent: the store keeps it raw and lets go of
+                // the row as it opens.
+                state.catch_up_pending.remove(id);
+                continue;
+            }
             if retry {
                 if state.deleted.contains_key(id) || !state.known.contains_key(id) {
                     // Deleted since it was read: nothing of it goes.
@@ -2068,6 +2089,40 @@ impl StateBackend for SyncularBackend {
 
     fn floors(&self) -> Result<Floors, PortError> {
         self.inner.local.floors()
+    }
+
+    fn kept(&self, now_ms: u64) -> Result<Vec<KeptRow>, PortError> {
+        self.inner.local.kept(now_ms)
+    }
+
+    fn kept_whole(&self, kept_id: &str, now_ms: u64) -> Result<Option<KeptWhole>, PortError> {
+        self.inner.local.kept_whole(kept_id, now_ms)
+    }
+
+    fn remove_kept(&self, kept_id: &str) -> Result<u64, PortError> {
+        self.inner.local.remove_kept(kept_id)
+    }
+
+    fn remove_kept_of(&self, panel_id: &str) -> Result<u64, PortError> {
+        self.inner.local.remove_kept_of(panel_id)
+    }
+
+    fn wipe(&self, now_ms: u64) -> Result<(), PortError> {
+        self.inner.local.wipe(now_ms)
+    }
+
+    /// Nothing of a row the store left where it lies is sent, not now and not by
+    /// a later catch-up.
+    fn set_aside(&self, surface_ids: &[String]) {
+        match self.state() {
+            Ok(mut state) => {
+                for surface_id in surface_ids {
+                    state.forget(surface_id);
+                    state.catch_up_pending.remove(surface_id);
+                }
+            }
+            Err(error) => tracing::warn!(%error, "a2ui: rows left behind were not forgotten"),
+        }
     }
 
     /// `a2ui.db` first; then the rows the change means are queued.

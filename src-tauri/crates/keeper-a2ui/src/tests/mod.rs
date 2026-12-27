@@ -4,8 +4,10 @@
 
 mod bench;
 mod fuzz;
+mod kept;
 #[cfg(feature = "module")]
 mod module;
+mod saved;
 mod store;
 mod sync;
 mod vectors;
@@ -26,6 +28,10 @@ pub(crate) struct ManualClock(AtomicU64);
 impl ManualClock {
     pub(crate) fn at(ms: u64) -> Arc<Self> {
         Arc::new(Self(AtomicU64::new(ms)))
+    }
+
+    pub(crate) fn set(&self, ms: u64) {
+        self.0.store(ms, Ordering::SeqCst);
     }
 
     pub(crate) fn advance(&self, ms: u64) {
