@@ -36,7 +36,7 @@ use yrs::{
     StateVector, Text, Transact, UndoManager, Update,
 };
 
-use crate::live_draft::{DraftStep, LiveDraft, LiveDrafts, OwnedDraft, SavedDraft};
+use crate::live_draft::{ClaimedDrafts, DraftStep, LiveDraft, LiveDrafts, OwnedDraft, SavedDraft};
 use crate::page_lines::{bounded, is_page_name, page_ops, with_arrived, without_removed};
 
 /// Default coalescing interval for rapid local edits before pushing a Yjs delta to Syncular.
@@ -2630,11 +2630,21 @@ impl LiveSession {
     /// live session are skipped untouched. Words that cannot be merged for certain are set aside
     /// for a copy beside the file ([`crate::Files::place_copies`]).
     pub(crate) fn keep_drafts_in(&mut self, drafts: LiveDrafts, recover_prior: bool) {
-        let left = if recover_prior && self.role == LiveRole::Editor {
+        let ClaimedDrafts {
+            drafts: left,
+            unreadable,
+        } = if recover_prior && self.role == LiveRole::Editor {
             drafts.of_actor_claimed(&self.entry_id, &self.source.actor)
         } else {
-            Vec::new()
+            ClaimedDrafts::default()
         };
+        if unreadable > 0 {
+            tracing::warn!(
+                unreadable,
+                entry_id = %self.entry_id,
+                "files: unreadable live draft kept untouched on this device"
+            );
+        }
         self.drafts = Some(drafts);
         // One goes on, and of several the one that has the others in it, or else the last. One whose
         // document cannot be read is in none.
@@ -3114,7 +3124,7 @@ impl LiveSession {
             }
         }
         // Each session gets its own unique, OS-locked draft file so concurrent writers never collide.
-        let place = match self.draft_place.take() {
+        let mut place = match self.draft_place.take() {
             Some(place) => place,
             None => match drafts.claim_new_place(&self.entry_id) {
                 Ok(place) => place,
@@ -3144,7 +3154,7 @@ impl LiveSession {
             membership_unverified: false,
             ambiguous_owner: false,
         };
-        match drafts.save(&place, &draft) {
+        match drafts.save(&mut place, &draft) {
             Ok(SavedDraft::Verified) => {
                 self.draft_kept = Some((self.doc_version, Instant::now()));
                 self.draft_place = Some(place);

@@ -6,6 +6,7 @@ import {
   keepDraft,
   leaveKeepingDrafts,
   purgeDrafts,
+  rescueAllKeptDrafts,
   settleDraft,
   takeDraft,
   useKeptDraft,
@@ -121,7 +122,7 @@ describe("unsaved text", () => {
     purgeDrafts();
     expect(takeDraft("theirs")).toBeNull();
     expect(takeDraft("file-key")).toBeNull();
-    expect(untold()).toMatchObject([{ turn: 3, loose: [expect.any(String)] }]);
+    expect(untold()[0]?.loose).toHaveLength(2);
     expect(takeDraft("here")?.text).toBe("of this device");
   });
 
@@ -246,5 +247,105 @@ describe("unsaved text", () => {
       expect.objectContaining({ id: firstId, text: "from first editor" }),
     );
     expect(takeDraft("same-file-key")?.text).toBe("from second editor");
+  });
+
+  it("snapshots mounted dirty session/node drafts on rescueAllKeptDrafts across edits without dropping old-turn drafts on unmount", async () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    let draftText = "first session words";
+    function LiveSessionDraft() {
+      useKeptDraft(() =>
+        draftText === ""
+          ? null
+          : {
+              key: "sess-1",
+              kind: "session",
+              text: draftText,
+              name: "Agent session: Planning",
+            },
+      );
+      return null;
+    }
+
+    const view = render(<LiveSessionDraft />);
+    rescueAllKeptDrafts();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [
+          expect.objectContaining({
+            name: "Agent session: Planning",
+            text: "first session words",
+            version: 1,
+          }),
+        ],
+      },
+    ]);
+
+    // Typing again and locking a second time advances the version so newer words are rescued.
+    draftText = "updated session words";
+    rescueAllKeptDrafts();
+    expect(untold()).toMatchObject([
+      {
+        turn: 3,
+        texts: [expect.objectContaining({ text: "updated session words", version: 2 })],
+      },
+    ]);
+
+    // Turn switch + unmount must preserve turn 3's rescued draft instead of ending it.
+    setOffers({ turn: 4, texts: [] });
+    view.unmount();
+    expect(untold().find((u) => u.turn === 3)?.texts).toContainEqual(
+      expect.objectContaining({ text: "updated session words", version: 2 }),
+    );
+  });
+
+  it("never calls saved() on normal unmount or transient null (sending/busy); only explicit settleDraft ends it (Bloker 6)", () => {
+    resetKeptTextsForTest();
+    setOffers({ turn: 3, texts: [] });
+    let sending = false;
+    const words = new HeldWords("session", "sess-sending", () => "Agent session: Sending");
+    function SendingSession() {
+      useKeptDraft(() =>
+        sending
+          ? null
+          : {
+              key: "sess-sending",
+              kind: "session",
+              text: "wait for send confirmation",
+              name: "Agent session: Sending",
+              words,
+              version: 1,
+            },
+      );
+      return null;
+    }
+
+    const view = render(<SendingSession />);
+    // Lock rescues the draft.
+    rescueAllKeptDrafts();
+    expect(untold()[0]?.texts).toContainEqual(
+      expect.objectContaining({ text: "wait for send confirmation", version: 1 }),
+    );
+
+    // Send starts (`sending = true` -> latest() returns null); a second rescue must NOT delete it!
+    sending = true;
+    rescueAllKeptDrafts();
+    expect(untold()[0]?.ended ?? []).toEqual([]);
+    expect(untold()[0]?.texts).toContainEqual(
+      expect.objectContaining({ text: "wait for send confirmation", version: 1 }),
+    );
+
+    // Normal unmount without confirmed send must NOT call saved() either.
+    view.unmount();
+    expect(untold()[0]?.ended ?? []).toEqual([]);
+    expect(untold()[0]?.texts).toContainEqual(
+      expect.objectContaining({ text: "wait for send confirmation", version: 1 }),
+    );
+
+    // Explicit settleDraft after confirmed send cleanly ends the rescued draft.
+    settleDraft(words, 1);
+    expect(untold()[0]?.texts ?? []).toEqual([]);
+    expect(untold()[0]?.ended).toEqual([expect.objectContaining({ version: 1 })]);
   });
 });

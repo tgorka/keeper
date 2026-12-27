@@ -35,7 +35,16 @@ import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphPropertyVm } from "@/lib/ipc/gen/GraphPropertyVm";
 import type { GraphValueInput } from "@/lib/ipc/gen/GraphValueInput";
-import { takeDraft, useKeptDraft } from "@/lib/kept-drafts";
+import {
+  draftsPurgeEpoch,
+  followDraftsPurge,
+  hasKeptDraftForKey,
+  isHeldInDrafts,
+  settleDraft,
+  takeDraft,
+  useKeptDraft,
+} from "@/lib/kept-drafts";
+import { HeldWords, keptTextsStore, type Turn, turnNow } from "@/lib/kept-texts";
 import { showEntryInFiles } from "@/lib/stores/files-target";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -80,62 +89,196 @@ export function NodePanel({
   const [failed, setFailed] = useState<string | null>(null);
   const [said, setSaid] = useState<Said>(null);
   const [busy, setBusy] = useState(false);
+  const panelMountedRef = useRef(true);
+  const editSeqRef = useRef(0);
+  const reloadSeqRef = useRef(0);
+  const loadInFlightRef = useRef(false);
+  const hasAnswerRef = useRef(false);
+  const waitingRef = useRef(false);
+  const pollTimerRef = useRef<number | null>(null);
+  const reloadRef = useRef<() => void>(() => {});
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const schedulePollIfWaiting = useCallback(
+    (expectedSeq: number, expectedEpoch: BaselineEpoch) => {
+      clearPollTimer();
+      if (
+        !panelMountedRef.current ||
+        !waitingRef.current ||
+        loadInFlightRef.current ||
+        reloadSeqRef.current !== expectedSeq ||
+        !sameBaselineEpoch(expectedEpoch, currentBaselineEpoch())
+      ) {
+        return;
+      }
+      pollTimerRef.current = window.setTimeout(() => {
+        pollTimerRef.current = null;
+        // Single-flight periodic polling: never supersede an in-flight read or stale epoch.
+        if (
+          !panelMountedRef.current ||
+          !waitingRef.current ||
+          loadInFlightRef.current ||
+          reloadSeqRef.current !== expectedSeq ||
+          !sameBaselineEpoch(expectedEpoch, currentBaselineEpoch())
+        ) {
+          return;
+        }
+        reloadRef.current();
+      }, WAITING_POLL_MS);
+    },
+    [clearPollTimer],
+  );
 
   const reload = useCallback(() => {
+    clearPollTimer();
+    const seq = ++reloadSeqRef.current;
+    const epoch = currentBaselineEpoch();
+    loadInFlightRef.current = true;
     load()
       .then((next) => {
+        if (reloadSeqRef.current === seq) {
+          loadInFlightRef.current = false;
+        }
+        if (
+          !panelMountedRef.current ||
+          reloadSeqRef.current !== seq ||
+          !sameBaselineEpoch(epoch, currentBaselineEpoch())
+        ) {
+          return;
+        }
+        hasAnswerRef.current = true;
+        const nextWaiting = next.node?.intents.some((intent) => !intent.resolved) ?? false;
+        waitingRef.current = nextWaiting;
         setAnswer(next);
         setFailed(null);
+        if (nextWaiting) {
+          schedulePollIfWaiting(seq, epoch);
+        }
       })
       .catch((raw: unknown) => {
+        if (reloadSeqRef.current === seq) {
+          loadInFlightRef.current = false;
+        }
         logFailure("graph.node")(raw);
+        if (
+          !panelMountedRef.current ||
+          reloadSeqRef.current !== seq ||
+          !sameBaselineEpoch(epoch, currentBaselineEpoch())
+        ) {
+          return;
+        }
         setFailed(syncErrorMessage(raw, "This node could not be read here."));
+        if (waitingRef.current) {
+          schedulePollIfWaiting(seq, epoch);
+        }
       });
-  }, [load]);
+  }, [load, clearPollTimer, schedulePollIfWaiting]);
+  reloadRef.current = reload;
+
+  useEffect(() => {
+    panelMountedRef.current = true;
+    let lastEpoch = currentBaselineEpoch();
+    const onEpochChange = () => {
+      const next = currentBaselineEpoch();
+      if (sameBaselineEpoch(next, lastEpoch)) return;
+      lastEpoch = next;
+      clearPollTimer();
+      const hadInFlightLoad = loadInFlightRef.current;
+      const needsInitialLoad = !hasAnswerRef.current;
+      const seq = ++reloadSeqRef.current;
+      loadInFlightRef.current = false;
+      setBusy(false);
+      setSaid(null);
+      if (!panelMountedRef.current) return;
+      if (hadInFlightLoad || needsInitialLoad) {
+        // Reissue a fresh read for the new epoch so a pending initial load never leaves the
+        // panel stuck on "Reading the graph…", while old-epoch completions stay rejected.
+        reloadRef.current();
+      } else if (waitingRef.current) {
+        schedulePollIfWaiting(seq, next);
+      }
+    };
+    const unsubStore = keptTextsStore.subscribe(onEpochChange);
+    const unsubPurge = followDraftsPurge(onEpochChange);
+    return () => {
+      panelMountedRef.current = false;
+      clearPollTimer();
+      unsubStore();
+      unsubPurge();
+    };
+  }, [clearPollTimer, schedulePollIfWaiting]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: `loadKey` names what `load` reads.
   useEffect(() => {
+    clearPollTimer();
+    hasAnswerRef.current = false;
+    waitingRef.current = false;
     setAnswer(null);
+    setFailed(null);
     setSaid(null);
     reload();
+    return () => {
+      clearPollTimer();
+    };
   }, [loadKey]);
 
   const node = answer?.node ?? null;
-  const waiting = node?.intents.some((intent) => !intent.resolved) ?? false;
-  useEffect(() => {
-    if (!waiting) return;
-    const timer = window.setInterval(reload, WAITING_POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [waiting, reload]);
 
   const domain = answer?.domain ?? "";
   const edit = useCallback(
     async (change: GraphEditVm): Promise<boolean> => {
+      const reqId = ++editSeqRef.current;
+      const submittedEpoch = currentBaselineEpoch();
       setBusy(true);
       try {
         const result = await graphEdit(domain, change);
-        setSaid({ tone: result.kept ? "kept" : "refused", sentence: result.sentence });
-        if (result.kept) {
-          onChanged?.();
-          reload();
+        if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) {
+          return false;
+        }
+        if (panelMountedRef.current) {
+          setSaid({ tone: result.kept ? "kept" : "refused", sentence: result.sentence });
+          if (result.kept) {
+            onChanged?.();
+            reload();
+          }
         }
         return result.kept;
       } catch (raw) {
         logFailure("graph.edit")(raw);
-        setSaid({
-          tone: "refused",
-          sentence: syncErrorMessage(raw, "The edit was not kept."),
-        });
+        if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) {
+          return false;
+        }
+        if (panelMountedRef.current) {
+          setSaid({
+            tone: "refused",
+            sentence: syncErrorMessage(raw, "The edit was not kept."),
+          });
+        }
         return false;
       } finally {
-        setBusy(false);
+        if (panelMountedRef.current && editSeqRef.current === reqId) {
+          setBusy(false);
+        }
       }
     },
     [domain, onChanged, reload],
   );
 
   const dismiss = (intent: GraphIntentVm) => {
-    graphIntentDismiss(domain, intent.requestId).then(reload).catch(logFailure("graph.dismiss"));
+    const submittedEpoch = currentBaselineEpoch();
+    graphIntentDismiss(domain, intent.requestId)
+      .then(() => {
+        if (panelMountedRef.current && sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) {
+          reload();
+        }
+      })
+      .catch(logFailure("graph.dismiss"));
   };
 
   if (failed !== null) {
@@ -248,6 +391,43 @@ function PendingMark({ what }: { what: string | null }) {
   );
 }
 
+type NodeField = "title" | "description";
+
+type BaselineEpoch = { turn: Turn; editors: number; purge: number };
+
+const currentBaselineEpoch = (): BaselineEpoch => ({
+  turn: turnNow(),
+  editors: keptTextsStore.getState().editors,
+  purge: draftsPurgeEpoch(),
+});
+
+const sameBaselineEpoch = (a: BaselineEpoch, b: BaselineEpoch): boolean =>
+  a.turn === b.turn && a.editors === b.editors && a.purge === b.purge;
+
+/**
+ * Server-accepted field value remembered across unmount/remount ONLY after a real `edit()`
+ * succeeded while `reload()` has not yet delivered the updated prop. Cleared on any turn switch,
+ * logout/reset, `purgeDrafts()`, prop movement past `priorProp`, or clean unmount with no kept
+ * draft; never populated from ordinary kept drafts or late old-epoch resolutions.
+ */
+type AcceptedNodeBaseline = { value: string; priorProp: string; epoch: BaselineEpoch };
+const acceptedNodeBaselines = new Map<string, AcceptedNodeBaseline>();
+let lastAcceptedBaselineEpoch = currentBaselineEpoch();
+keptTextsStore.subscribe((state) => {
+  const next = currentBaselineEpoch();
+  if (
+    !sameBaselineEpoch(next, lastAcceptedBaselineEpoch) ||
+    (state.turn === null && state.editors === 0)
+  ) {
+    acceptedNodeBaselines.clear();
+    lastAcceptedBaselineEpoch = next;
+  }
+});
+followDraftsPurge(() => {
+  acceptedNodeBaselines.clear();
+  lastAcceptedBaselineEpoch = currentBaselineEpoch();
+});
+
 function NodeHeader({
   node,
   domain,
@@ -259,28 +439,225 @@ function NodeHeader({
   busy: boolean;
   edit: Edit;
 }) {
-  const [editing, setEditing] = useState<"title" | "description" | null>(null);
+  const [editing, setEditing] = useState<NodeField | null>(null);
   const [title, setTitle] = useState(node.title);
   const [description, setDescription] = useState(node.description ?? "");
   const [confirm, setConfirm] = useState(false);
-  // The one field that is open, when it holds another text than the node.
-  const draftKey = (field: "title" | "description") => JSON.stringify([domain, node.id, field]);
+  // Two independent per-field draft holders (`title` and `description`) so switching between
+  // fields never drops or loosens an unsaved edit or `A -> B -> A` revert in the other field.
+  const draftKey = (field: NodeField) => JSON.stringify([domain, node.id, field]);
   const openingToken = useRef({});
-  const bindDraft = useKeptDraft(() => {
-    if (editing === null || busy) return null;
-    const [text, was] =
-      editing === "title" ? [title, node.title] : [description, node.description ?? ""];
-    return text === was ? null : { key: draftKey(editing), kind: "node", text };
+  const mountedRef = useRef(true);
+  const keysRef = useRef({ title: draftKey("title"), description: draftKey("description") });
+  keysRef.current = { title: draftKey("title"), description: draftKey("description") };
+  const draftWords = useRef<Record<NodeField, { words: HeldWords; version: number } | null>>({
+    title: null,
+    description: null,
   });
+  const inFlightSave = useRef<
+    Record<NodeField, { words: HeldWords | null; version: number; value: string } | null>
+  >({
+    title: null,
+    description: null,
+  });
+  const latestPropsRef = useRef({ title: node.title, description: node.description ?? "" });
+  latestPropsRef.current = { title: node.title, description: node.description ?? "" };
+  const latestTextRef = useRef({ title, description });
+  latestTextRef.current = { title, description };
+  const propBaseline = (field: NodeField) => latestPropsRef.current[field];
+  const acceptedBaselineFor = (field: NodeField): AcceptedNodeBaseline | null => {
+    const key = draftKey(field);
+    const stored = acceptedNodeBaselines.get(key);
+    if (stored === undefined) return null;
+    if (
+      !sameBaselineEpoch(stored.epoch, currentBaselineEpoch()) ||
+      propBaseline(field) !== stored.priorProp
+    ) {
+      acceptedNodeBaselines.delete(key);
+      return null;
+    }
+    return stored;
+  };
+  const setAcceptedBaseline = (
+    field: NodeField,
+    acceptedValue: string,
+    submittedEpoch: BaselineEpoch,
+  ) => {
+    // Reject stale completions from an earlier turn, editor reset, or draft purge so an old
+    // `edit()` can never stamp Turn 1's text under Turn 2 or delete Turn 2's baseline.
+    const liveEpoch = currentBaselineEpoch();
+    if (!sameBaselineEpoch(submittedEpoch, liveEpoch)) return;
+    const key = keysRef.current[field];
+    const curProp = propBaseline(field);
+    if (curProp === acceptedValue || (!mountedRef.current && !hasKeptDraftForKey(key))) {
+      acceptedNodeBaselines.delete(key);
+    } else {
+      acceptedNodeBaselines.set(key, {
+        value: acceptedValue,
+        priorProp: curProp,
+        epoch: liveEpoch,
+      });
+    }
+  };
+  const baselineFor = (field: NodeField) =>
+    acceptedBaselineFor(field)?.value ?? propBaseline(field);
+  const ensureNodeDraft = (field: NodeField) => {
+    const existing = draftWords.current[field];
+    if (existing !== null) {
+      return existing;
+    }
+    const next = {
+      words: new HeldWords("node", draftKey(field), () => `${node.title} (${field})`),
+      version: 0,
+    };
+    draftWords.current[field] = next;
+    return next;
+  };
+  /**
+   * Settle either the exact `(expectedWords, version)` saved by a completed request (never touching
+   * a newer differing edit `v2` — including an `A -> B -> A` revert — or a fresh holder opened
+   * after Cancel; when the same holder's live text equals `acceptedValue`, e.g. `B(v1) -> C(v2) ->
+   * B(v3)`, settles its current version so no stale recovery offer survives), or the active holder
+   * for `field` on explicit cancel/revert. Returns `true` only when no newer unsettled edit remains
+   * open for `field`.
+   */
+  const settleNodeDraft = (
+    field: NodeField,
+    expectedWords?: HeldWords | null,
+    version?: number,
+    acceptedValue?: string,
+  ): boolean => {
+    if (expectedWords !== undefined) {
+      const ver = version ?? 0;
+      const current = draftWords.current[field];
+      const normalizedLive =
+        field === "description"
+          ? latestTextRef.current.description.trim() === ""
+            ? ""
+            : latestTextRef.current.description
+          : latestTextRef.current.title;
+      if (
+        acceptedValue !== undefined &&
+        current !== null &&
+        current.words === expectedWords &&
+        normalizedLive === acceptedValue
+      ) {
+        if (current.version > 0) settleDraft(current.words, current.version);
+        draftWords.current[field] = null;
+        return true;
+      }
+      if (expectedWords !== null && ver > 0) settleDraft(expectedWords, ver);
+      if (current === null) return true;
+      if (current.words !== expectedWords) return false;
+      if (current.version > ver) return false;
+      draftWords.current[field] = null;
+      return true;
+    }
+    const current = draftWords.current[field];
+    if (current === null) return true;
+    if (current.version > 0) settleDraft(current.words, current.version);
+    draftWords.current[field] = null;
+    return true;
+  };
+  const draftForField = (field: NodeField) => {
+    const text = field === "title" ? title : description;
+    const saving = inFlightSave.current[field];
+    const current = draftWords.current[field];
+    const isOpen = editing === field;
+    const hasDraft = current !== null && current.version > 0;
+    if (!isOpen && !hasDraft) return null;
+    if (saving !== null) {
+      // Compare against the in-flight submitted value (`B`), NOT the pre-save prop (`A`), so
+      // reverting `A -> B -> A` while `B` is saving remains rescue-eligible on lock/leave/switch.
+      if (
+        text === saving.value &&
+        (current === null || (current.words === saving.words && current.version <= saving.version))
+      ) {
+        return null;
+      }
+      const entry = ensureNodeDraft(field);
+      return {
+        key: draftKey(field),
+        kind: "node" as const,
+        text,
+        base: saving.value,
+        name: `${node.title} (${field})`,
+        words: entry.words,
+        version: entry.version || 1,
+      };
+    }
+    const was = baselineFor(field);
+    if (text === was) return null;
+    const entry = ensureNodeDraft(field);
+    return {
+      key: draftKey(field),
+      kind: "node" as const,
+      text,
+      base: was,
+      name: `${node.title} (${field})`,
+      words: entry.words,
+      version: entry.version || 1,
+    };
+  };
+  const bindTitleDraft = useKeptDraft(() => draftForField("title"));
+  const bindDescriptionDraft = useKeptDraft(() => draftForField("description"));
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const field of ["title", "description"] as const) {
+        const current = draftWords.current[field];
+        if (current !== null && !isHeldInDrafts(current.words)) {
+          current.words.loosen();
+        }
+        const key = keysRef.current[field];
+        if (!hasKeptDraftForKey(key)) {
+          acceptedNodeBaselines.delete(key);
+        }
+      }
+    };
+  }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: another node is another header (its key)
   useEffect(() => {
-    const [aTitle, aDescription] = [
-      takeDraft(draftKey("title"), openingToken.current),
-      takeDraft(draftKey("description"), openingToken.current),
-    ];
-    setTitle(aTitle?.text ?? node.title);
-    setDescription(aDescription?.text ?? node.description ?? "");
-    setEditing(aTitle ? "title" : aDescription ? "description" : null);
+    const titleAccepted = acceptedBaselineFor("title");
+    const descAccepted = acceptedBaselineFor("description");
+    const aTitle = takeDraft(draftKey("title"), openingToken.current);
+    const aDescription = takeDraft(draftKey("description"), openingToken.current);
+    const titleHasLocalDraft =
+      draftWords.current.title !== null && draftWords.current.title.version > 0;
+    const descHasLocalDraft =
+      draftWords.current.description !== null && draftWords.current.description.version > 0;
+
+    if (aTitle) {
+      draftWords.current.title = { words: aTitle.words, version: aTitle.version };
+      latestTextRef.current.title = aTitle.text;
+      setTitle(aTitle.text);
+    } else if (!titleHasLocalDraft) {
+      const nextTitle = titleAccepted?.value ?? node.title;
+      latestTextRef.current.title = nextTitle;
+      setTitle(nextTitle);
+    }
+
+    if (aDescription) {
+      draftWords.current.description = {
+        words: aDescription.words,
+        version: aDescription.version,
+      };
+      latestTextRef.current.description = aDescription.text;
+      setDescription(aDescription.text);
+    } else if (!descHasLocalDraft) {
+      const nextDesc = descAccepted?.value ?? node.description ?? "";
+      latestTextRef.current.description = nextDesc;
+      setDescription(nextDesc);
+    }
+
+    if (aTitle) {
+      setEditing("title");
+    } else if (aDescription) {
+      setEditing("description");
+    } else if (!titleHasLocalDraft && !descHasLocalDraft) {
+      setEditing(null);
+    }
   }, [node.title, node.description]);
 
   return (
@@ -298,23 +675,80 @@ function NodeHeader({
           className="flex gap-2"
           onSubmit={(event) => {
             event.preventDefault();
-            void edit({ kind: "set_title", node_id: node.id, title }).then((kept) => {
-              if (kept) setEditing(null);
-            });
+            const submittedValue = title;
+            const submittedEpoch = currentBaselineEpoch();
+            const savingEntry = draftWords.current.title;
+            const savingWords = savingEntry?.words ?? null;
+            const savingVersion = savingEntry?.version ?? 0;
+            const req = {
+              words: savingWords,
+              version: savingVersion,
+              value: submittedValue,
+            };
+            inFlightSave.current.title = req;
+            void edit({ kind: "set_title", node_id: node.id, title: submittedValue }).then(
+              (kept) => {
+                if (inFlightSave.current.title === req) inFlightSave.current.title = null;
+                if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) return;
+                if (kept) {
+                  // Settle the draft FIRST so a settled unmounted edit (e.g. `B(v1) -> C(v2) ->
+                  // B(v3)` after `leaveKeepingDrafts`) clears `kept` before checking whether an
+                  // accepted baseline should stay in `acceptedNodeBaselines`.
+                  const settled = settleNodeDraft(
+                    "title",
+                    savingWords,
+                    savingVersion,
+                    submittedValue,
+                  );
+                  setAcceptedBaseline("title", submittedValue, submittedEpoch);
+                  if (settled) {
+                    latestTextRef.current.title = submittedValue;
+                    if (mountedRef.current) {
+                      setTitle(submittedValue);
+                      setEditing((prev) => (prev === "title" ? null : prev));
+                    }
+                  }
+                }
+              },
+            );
           }}
         >
           <Input
             aria-label="Title"
             value={title}
             onChange={(e) => {
-              setTitle(e.target.value);
-              if (e.target.value !== node.title) bindDraft();
+              const next = e.target.value;
+              latestTextRef.current.title = next;
+              setTitle(next);
+              const saving = inFlightSave.current.title;
+              if (saving !== null || next !== baselineFor("title")) {
+                // During an active save of `B` (or before reload catches up to `B`), every edit
+                // differing from `B` (including reverting `B -> A`) bumps version and stays rescued.
+                const entry = ensureNodeDraft("title");
+                entry.version += 1;
+                void entry.words.turn;
+                bindTitleDraft();
+              } else {
+                settleNodeDraft("title");
+              }
             }}
           />
           <Button type="submit" size="sm" disabled={busy}>
             Save
           </Button>
-          <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(null)}>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              inFlightSave.current.title = null;
+              settleNodeDraft("title");
+              const nextTitle = baselineFor("title");
+              latestTextRef.current.title = nextTitle;
+              setTitle(nextTitle);
+              setEditing(null);
+            }}
+          >
             Cancel
           </Button>
         </form>
@@ -336,12 +770,43 @@ function NodeHeader({
           className="flex flex-col gap-2"
           onSubmit={(event) => {
             event.preventDefault();
+            const submittedValue = description;
+            const submittedEpoch = currentBaselineEpoch();
+            const acceptedValue = submittedValue.trim() === "" ? "" : submittedValue;
+            const savingEntry = draftWords.current.description;
+            const savingWords = savingEntry?.words ?? null;
+            const savingVersion = savingEntry?.version ?? 0;
+            const req = {
+              words: savingWords,
+              version: savingVersion,
+              value: submittedValue,
+            };
+            inFlightSave.current.description = req;
             void edit({
               kind: "set_description",
               node_id: node.id,
-              description: description.trim() === "" ? null : description,
+              description: acceptedValue === "" ? null : acceptedValue,
             }).then((kept) => {
-              if (kept) setEditing(null);
+              if (inFlightSave.current.description === req) inFlightSave.current.description = null;
+              if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) return;
+              if (kept) {
+                // Settle the draft FIRST so a settled unmounted edit clears `kept` before checking
+                // whether `acceptedNodeBaselines` should retain `B`.
+                const settled = settleNodeDraft(
+                  "description",
+                  savingWords,
+                  savingVersion,
+                  acceptedValue,
+                );
+                setAcceptedBaseline("description", acceptedValue, submittedEpoch);
+                if (settled) {
+                  latestTextRef.current.description = acceptedValue;
+                  if (mountedRef.current) {
+                    setDescription(acceptedValue);
+                    setEditing((prev) => (prev === "description" ? null : prev));
+                  }
+                }
+              }
             });
           }}
         >
@@ -349,8 +814,18 @@ function NodeHeader({
             aria-label="Description"
             value={description}
             onChange={(e) => {
-              setDescription(e.target.value);
-              if (e.target.value !== (node.description ?? "")) bindDraft();
+              const next = e.target.value;
+              latestTextRef.current.description = next;
+              setDescription(next);
+              const saving = inFlightSave.current.description;
+              if (saving !== null || next !== baselineFor("description")) {
+                const entry = ensureNodeDraft("description");
+                entry.version += 1;
+                void entry.words.turn;
+                bindDescriptionDraft();
+              } else {
+                settleNodeDraft("description");
+              }
             }}
             rows={4}
           />
@@ -358,7 +833,19 @@ function NodeHeader({
             <Button type="submit" size="sm" disabled={busy}>
               Save
             </Button>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(null)}>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                inFlightSave.current.description = null;
+                settleNodeDraft("description");
+                const nextDesc = baselineFor("description");
+                latestTextRef.current.description = nextDesc;
+                setDescription(nextDesc);
+                setEditing(null);
+              }}
+            >
               Cancel
             </Button>
           </div>

@@ -263,14 +263,15 @@ pub(crate) fn raise(act: impl FnOnce() + Send + 'static) {
     });
 }
 
-/// Let the view's page write down what it holds; `written` is called once it
-/// did, or had its time, or when there is none. The page goes on.
-pub(crate) fn write_down(written: impl FnOnce() + Send + 'static) {
+/// Let the view's page write down what it holds; `written` is called with `true` once the
+/// page confirmed (or when no companion view is open), or `false` if the page timed out or
+/// failed to evaluate. The page goes on.
+pub(crate) fn write_down(written: impl FnOnce(bool) + Send + 'static) {
     on_ground(move |ground| match &*ground.laid.borrow() {
         Some(Laid {
             view: Some(view), ..
-        }) => view.leave(written),
-        _ => written(),
+        }) => view.leave_reporting(written),
+        _ => written(true),
     });
 }
 

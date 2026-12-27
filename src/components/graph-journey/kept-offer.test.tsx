@@ -299,6 +299,47 @@ it("puts a text that was claimed in one turn into no editor of the next", async 
   expect(of(BO).texts).toEqual([]);
 });
 
+it("shows recovered passage comments and comment drafts beside the reopened file without altering the file (Q5=A, E01-REQ-23)", async () => {
+  const commentOffer = text({
+    id: "c-1",
+    version: 2,
+    domain: `comments:${RIVER_DOMAIN.domain}`,
+    entryId: ENTRY,
+    name: "Comments on jetty.toml",
+    text: 'Line 1: "jetty"\nCheck timber bolts',
+    baseText: "",
+  });
+  const commentDraftOffer = text({
+    id: "c-draft",
+    version: 1,
+    domain: "comments:draft",
+    entryId: `keeper://d/alpha/node/${NODE}`,
+    name: "Comment draft on jetty.toml",
+    text: 'Line 2: "bolts"\nHalf-typed follow-up',
+    baseText: "",
+  });
+  answer(ANA, [commentOffer, commentDraftOffer]);
+  await open(true);
+
+  const regions = await screen.findAllByRole("region", { name: "Unsaved comments on this file" });
+  expect(regions).toHaveLength(2);
+  // The drive file's editor text is untouched.
+  expect(editor()).toBe(FILE);
+
+  const showButtons = screen.getAllByRole("button", { name: "Show the unsaved comments" });
+  fireEvent.click(showButtons[0]);
+  fireEvent.click(showButtons[1]);
+  expect(screen.getByText(/Check timber bolts/)).toBeVisible();
+  expect(screen.getByText(/Half-typed follow-up/)).toBeVisible();
+
+  // Two-step discard removes the comment offer cleanly.
+  const discardButtons = screen.getAllByRole("button", { name: "Discard the unsaved comments" });
+  fireEvent.click(discardButtons[0]);
+  expect(of(ANA).refused).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Discard for good" }));
+  expect(of(ANA).refused).toEqual([{ id: "c-1", version: 2 }]);
+});
+
 it("ignores double-clicks on Go on while a claim is in flight (B3)", async () => {
   vi.mocked(claimText).mockClear();
   vi.mocked(unclaimText).mockClear();

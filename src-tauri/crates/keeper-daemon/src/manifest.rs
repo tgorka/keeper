@@ -338,7 +338,7 @@ pub static STORES: &[Store] = &[
     daemon("jobs", "hq/servers/*/*/*.jobs/jobs-queue.json.tmp", State, Unsent, Overwrite, Sealed),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json.tmp", State, Unsent, Overwrite, Sealed),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json.*.json.tmp", State, Unsent, Overwrite, Sealed),
-    daemon("files", "hq/servers/*/*/*.files/live-drafts/*.tmp", State, Unsent, Overwrite, Sealed),
+    daemon("files", "hq/servers/*/*/*.files/live-drafts/*.tmp", State, Unsent, CreateNew, Sealed),
 
     // The graph UI uses a domain stem. Per-replica callers use an actor
     // stem. The worker writes staging, the host publishes each generation.
