@@ -295,34 +295,62 @@ impl LocalStore {
                 "search_too_long".to_owned(),
             )));
         }
+        let too_long = || {
+            FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            ))
+        };
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        conn.execute_batch("PRAGMA synchronous = NORMAL;")
+            .map_err(db_err)?;
+        if keeper_private::deadline_over() {
+            return Err(too_long());
+        }
+        conn.execute_batch("PRAGMA cache_size = -16384;")
             .map_err(db_err)?;
         // Turning a new store to WAL answers busy at once while another opener
         // looks at it: SQLite does not wait there, whatever its timeout. Two
         // parts of keeper open a domain's files as it starts, so wait here.
         let cache_path = crate::read_only::cache_path_key(path);
         let until = std::time::Instant::now() + BUSY_TIMEOUT;
-        while let Err(error) = Self::prepare(&conn) {
+        // Interrupt even blocked DDL / busy_timeout waits while preparing if
+        // the caller's deadline expires; cleared immediately afterwards so
+        // transaction cleanup (`ROLLBACK`) is never interrupted.
+        let _ = conn.progress_handler(1, Some(keeper_private::deadline_over));
+        let prepared = loop {
             if keeper_private::deadline_over() {
-                crate::read_only::invalidate_bindings_on_error(&cache_path);
-                return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
-                    "search_too_long".to_owned(),
-                )));
+                break Err(too_long());
             }
-            if !is_busy(&error) || std::time::Instant::now() >= until {
-                crate::read_only::invalidate_bindings_on_error(&cache_path);
-                return Err(db_err(error));
+            match Self::prepare(&conn) {
+                Ok(()) => break Ok(()),
+                Err(error) => {
+                    if keeper_private::deadline_over() {
+                        break Err(too_long());
+                    }
+                    if !is_busy(&error) || std::time::Instant::now() >= until {
+                        break Err(db_err(error));
+                    }
+                    std::thread::sleep(BUSY_AGAIN);
+                }
             }
-            std::thread::sleep(BUSY_AGAIN);
+        };
+        let _ = conn.progress_handler(0, None::<fn() -> bool>);
+        if let Err(error) = prepared {
+            crate::read_only::invalidate_bindings_on_error(&cache_path);
+            return Err(error);
         }
         if keeper_private::deadline_over() {
             crate::read_only::invalidate_bindings_on_error(&cache_path);
-            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
-                "search_too_long".to_owned(),
-            )));
+            return Err(too_long());
         }
         crate::read_only::refresh_bindings_from_conn(&cache_path, owner_epoch, &mut conn, false);
+        if keeper_private::deadline_over() {
+            crate::read_only::invalidate_bindings_on_error(&cache_path);
+            return Err(too_long());
+        }
         Ok(Self {
             path: cache_path,
             owner_epoch,
@@ -334,9 +362,33 @@ impl LocalStore {
 
     /// Bring the store to this schema; nothing where it has it.
     fn prepare(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let interrupted = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_INTERRUPT),
+                None,
+            )
+        };
+        if keeper_private::deadline_over() {
+            return Err(interrupted());
+        }
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if keeper_private::deadline_over() {
+            return Err(interrupted());
+        }
         if version < LOCAL_STORE_SCHEMA_VERSION {
-            conn.execute_batch(SCHEMA)?;
+            for stmt in SCHEMA.split(';') {
+                let stmt = stmt.trim();
+                if stmt.is_empty() {
+                    continue;
+                }
+                if keeper_private::deadline_over() {
+                    return Err(interrupted());
+                }
+                conn.execute_batch(stmt)?;
+            }
+            if keeper_private::deadline_over() {
+                return Err(interrupted());
+            }
             conn.pragma_update(None, "user_version", LOCAL_STORE_SCHEMA_VERSION)?;
         }
         Ok(())
@@ -3651,5 +3703,124 @@ mod tests {
             crate::FilesError::Local(keeper_files_api::local::LocalRefusal::Left { .. })
         ));
         assert!(reopened.mark_cleanups().expect("empty").is_empty());
+    }
+
+    #[test]
+    fn open_and_prepare_abort_on_deadline_without_advancing_user_version() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        // 1. Real SQLite writer holding `BEGIN EXCLUSIVE` schema lock: cancelling
+        // while `LocalStore::open` is preparing aborts cleanly and leaves
+        // `user_version == 0`.
+        let dir = TempDir::new().expect("local store");
+        let db = dir.path().join("locked.sqlite");
+        let writer = rusqlite::Connection::open(&db).expect("writer");
+        writer
+            .execute_batch("BEGIN EXCLUSIVE;")
+            .expect("exclusive lock");
+
+        let off = Arc::new(AtomicBool::new(false));
+        let entering = Arc::new(AtomicBool::new(false));
+        let worker_db = db.clone();
+        let worker_off = Arc::clone(&off);
+        let worker_entering = Arc::clone(&entering);
+        let handle = std::thread::spawn(move || {
+            keeper_private::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                worker_off,
+                move || {
+                    worker_entering.store(true, Ordering::Release);
+                    LocalStore::open(&worker_db, "https://srv.example", "dom")
+                },
+            )
+        });
+        while !entering.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(40));
+        off.store(true, Ordering::SeqCst);
+        writer.execute_batch("ROLLBACK;").expect("release lock");
+
+        let err = handle
+            .join()
+            .expect("joined")
+            .expect_err("cancelled open under schema lock must fail");
+        assert!(
+            matches!(
+                err,
+                crate::FilesError::Replica(keeper_ports::ReplicaError::Client(ref msg))
+                    if msg == "search_too_long"
+            ),
+            "unexpected error: {err:?}"
+        );
+        let version: i64 = writer
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(
+            version, 0,
+            "cancelled schema preparation must not advance user_version"
+        );
+        drop(writer);
+
+        // 2. Cancelling during the first `CREATE TABLE` statement in `prepare`
+        // executes ZERO subsequent DDL or `user_version` statements.
+        let db2 = dir.path().join("mid-ddl.sqlite");
+        let mut conn = rusqlite::Connection::open(&db2).expect("conn");
+        let off2 = Arc::new(AtomicBool::new(false));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        {
+            let off_hook = Arc::clone(&off2);
+            let after_hook = Arc::clone(&after_cancel);
+            conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+                if off_hook.load(Ordering::SeqCst) {
+                    after_hook.fetch_add(1, Ordering::SeqCst);
+                }
+                if matches!(
+                    ctx.action,
+                    AuthAction::CreateTable {
+                        table_name: "meta",
+                        ..
+                    }
+                ) {
+                    off_hook.store(true, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .expect("authorizer");
+        }
+        let err = keeper_private::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&off2),
+            || LocalStore::prepare(&conn),
+        )
+        .expect_err("prepare must stop after first CREATE TABLE cancellation");
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert!(off2.load(Ordering::SeqCst), "CREATE TABLE trigger fired");
+        // Verify ZERO subsequent statements after `meta` finished (allow only
+        // internal authorizer checks belonging to that same `CREATE TABLE meta`).
+        let version2: i64 = {
+            conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>)
+                .expect("clear authorizer");
+            conn.pragma_query_value(None, "user_version", |r| r.get(0))
+                .expect("user_version")
+        };
+        assert_eq!(version2, 0, "mid-DDL cancel must leave user_version at 0");
+        let drives_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='drives')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check drives");
+        assert!(
+            !drives_exists,
+            "second CREATE TABLE (drives) must not run after cancellation during first table"
+        );
     }
 }
