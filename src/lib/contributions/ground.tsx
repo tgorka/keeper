@@ -159,7 +159,12 @@ function Standing({
   const walkHandlers = useRef<RoomWalkHandlers | null>(null);
   const roomPlaces = useRef(new Map<string, RoomPlaceIds>());
   const [face, setFace] = useState<Rect | null | undefined>(undefined);
-  const [makesWay, setMakesWay] = useState(false);
+  const [makeWayCount, setMakeWayCount] = useState(0);
+  const makesWay = makeWayCount > 0;
+  const makeWay = useCallback(
+    (unfolded: boolean) => setMakeWayCount((n) => (unfolded ? n + 1 : Math.max(0, n - 1))),
+    [],
+  );
   const [size, setSize] = useState<RoomSize | null>(null);
   const [need, setNeed] = useState<{ of: RoomView; px: number } | null>(null);
 
@@ -338,9 +343,9 @@ function Standing({
       focus: () => room.current?.focus(),
       owns: (event) => room.current?.owns(event) ?? false,
       place: (next) => setFace((was) => (same(was, next) ? was : next)),
-      makeWay: setMakesWay,
+      makeWay,
     }),
-    [leave, open],
+    [leave, open, makeWay],
   );
   const rooms = useMemo<RoomGround>(
     () => ({

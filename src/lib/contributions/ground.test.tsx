@@ -864,4 +864,26 @@ describe("RoomGround bridge for Back and Forward", () => {
     expect(view()).toBe("files");
     expect(kept).toEqual(["the words"]);
   });
+
+  it("ref-counts door.makeWay so overlapping Search and file-leave holds never un-hide the room early", async () => {
+    await opened();
+    const box = () => roomBox() as HTMLElement;
+    expect(box()).not.toHaveAttribute("data-hidden");
+
+    // Hold #1 (e.g. Search unfolded) and Hold #2 (e.g. OpenFile canLeave prompt).
+    act(() => map.room?.door.makeWay(true));
+    expect(box()).toHaveAttribute("data-hidden");
+    act(() => map.room?.door.makeWay(true));
+    expect(box()).toHaveAttribute("data-hidden");
+
+    // Releasing Hold #1 keeps the room hidden while Hold #2 is still active.
+    act(() => map.room?.door.makeWay(false));
+    expect(box()).toHaveAttribute("data-hidden");
+
+    // Releasing Hold #2 restores the room; extra false calls clamp safely at 0.
+    act(() => map.room?.door.makeWay(false));
+    expect(box()).not.toHaveAttribute("data-hidden");
+    act(() => map.room?.door.makeWay(false));
+    expect(box()).not.toHaveAttribute("data-hidden");
+  });
 });

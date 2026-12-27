@@ -2253,8 +2253,12 @@ export default function RiverView({
   const endsAnswer = (to: string | GraphRiverNodeVm) =>
     standing && (typeof to === "string" ? to : to.id) === frame?.focus;
 
+  const standingRef = useRef(standing);
+  standingRef.current = standing;
+  const roomRef = useRef(room);
+  roomRef.current = room;
   useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses, () => {
-    askedHere.current = true;
+    askedHere.current = !standingRef.current;
   });
   const walked = useWalk(
     {
@@ -2607,7 +2611,7 @@ export default function RiverView({
       settleUnder();
       return;
     }
-    if (!askedHere.current) leaveUnder();
+    if (!askedHere.current && roomRef.current === null) leaveUnder();
     askedHere.current = false;
   }, [standing, leaveUnder, settleUnder]);
   /** Stand a question's answer up from where the person is now. */
@@ -3203,10 +3207,10 @@ export default function RiverView({
       followedAgentShow = active.seq;
       // A view that stands over the map may say no: until then the map stays where it is.
       const { room } = agentShowRef.current;
-      if (room === null) lead(active);
-      else leaveRoomForMap(room.door, leavingRoomForMap, () => lead(active));
+      if (room === null) lead(active, false);
+      else leaveRoomForMap(room.door, leavingRoomForMap, () => lead(active, true));
     };
-    const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>) => {
+    const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>, fromRoom: boolean) => {
       const cur = agentShowRef.current;
       putFile(null);
       if (active.kind === "node") {
@@ -3220,6 +3224,7 @@ export default function RiverView({
         goTo(next);
         return;
       }
+      if (fromRoom) askedHere.current = !standingRef.current;
       const matched = cur.atlas?.drives.find(
         (d) => d.domain === active.domain && (active.server === "" || d.server === active.server),
       );

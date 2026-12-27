@@ -545,10 +545,15 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
           done = true;
           hiding?.(false);
         };
-        cur.view.away(() => {
+        try {
+          cur.view.away(() => {
+            restoreRoom();
+            take(way, chosen);
+          }, restoreRoom);
+        } catch (err) {
           restoreRoom();
-          take(way, chosen);
-        }, restoreRoom);
+          throw err;
+        }
       };
       if (view.room != null && view.leaveRoom !== undefined) {
         view.leaveRoom(run);

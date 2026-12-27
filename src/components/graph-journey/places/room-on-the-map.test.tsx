@@ -412,7 +412,12 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
     const [active, setActive] = useState<RoomView | null>(null);
     const [face, setFace] = useState<Rect | null | undefined>(undefined);
     const [covered, setCovered] = useState(false);
-    const [makesWay, setMakesWay] = useState(false);
+    const [makeWayCount, setMakeWayCount] = useState(0);
+    const makesWay = makeWayCount > 0;
+    const makeWay = useCallback(
+      (unfolded: boolean) => setMakeWayCount((n) => (unfolded ? n + 1 : Math.max(0, n - 1))),
+      [],
+    );
     const [riverMounted, setRiverMounted] = useState(true);
     const roomHandle = useRef<RoomHandle>(null);
     const walkHandlers = useRef<RoomWalkHandlers | null>(null);
@@ -496,9 +501,9 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
         focus: () => roomHandle.current?.focus(),
         owns: (event) => roomHandle.current?.owns(event) ?? false,
         place: (next) => setFace((was) => (sameRect(was, next) ? was : next)),
-        makeWay: setMakesWay,
+        makeWay,
       }),
-      [passGuard],
+      [passGuard, makeWay],
     );
 
     const rooms = useMemo<RoomGround>(
@@ -1095,7 +1100,7 @@ describe("room visits in Back and Forward", () => {
     await waitFor(() => expect(screen.queryByRole("region", { name: "Sync" })).toBeNull());
     expect(back()).toHaveAccessibleName("Back to Sync");
 
-    // 3. agentShown while in Sync: Back from the shown node returns straight to Sync (NOT Notes!).
+    // 3. agentShown while in Sync (node and search): Back returns straight to Sync (NOT Notes!).
     fireEvent.click(back());
     await screen.findByRole("region", { name: "Sync" });
     const event = {
@@ -1111,6 +1116,112 @@ describe("room visits in Back and Forward", () => {
     await waitFor(() => expect(screen.queryByRole("region", { name: "Sync" })).toBeNull());
     await screen.findByRole("list", { name: "Journal entries" });
     expect(back()).toHaveAccessibleName("Back to Sync");
+
+    // 4. agentShown kind="search" from Sync: Back from the search answer returns straight to Sync (NOT Journal!).
+    fireEvent.click(back());
+    await screen.findByRole("region", { name: "Sync" });
+    const searchEvent = {
+      seq: 10,
+      kind: "search",
+      server: RIVER_DRIVES[0].server,
+      domain: RIVER_DRIVES[0].domain,
+      query: "harbor",
+      by: "mcp",
+      bringForward: true,
+    } as WindowShowEvent;
+    act(() => agentShown.setState({ active: searchEvent }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Sync" })).toBeNull());
+    await screen.findByRole("list", { name: "Search results" });
+    expect(back()).toHaveAccessibleName("Back to Sync");
+
+    // 5. Top-bar Search resolving BEFORE async beforeLeave vetoes: visits.back & forward stay untouched!
+    fireEvent.click(back());
+    await screen.findByRole("region", { name: "Sync" });
+    expect(back()).toHaveAccessibleName("Back to Notes");
+    expect(forward()).toHaveAccessibleName("Forward to “harbor”");
+    let resolveSearchVeto: ((allow: boolean) => void) | null = null;
+    act(
+      () =>
+        void h.state.roomApi?.beforeLeave(
+          () =>
+            new Promise<boolean>((done) => {
+              resolveSearchVeto = done;
+            }),
+        ),
+    );
+    const searchInput = screen.getByRole("searchbox", { name: "Search every drive" });
+    fireEvent.click(searchInput);
+    fireEvent.change(searchInput, { target: { value: "lantern" } });
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    await settle();
+    await act(async () => resolveSearchVeto?.(false));
+    expect(h.state.view).toBe("sync");
+    expect(back()).toHaveAccessibleName("Back to Notes");
+    expect(forward()).toHaveAccessibleName("Forward to “harbor”");
+  });
+
+  it("keeps the room hidden across overlapping Search/canLeave holds and displaced Back steps", async () => {
+    const pendingLeaves: Array<(allow: boolean) => void> = [];
+    const canLeave = vi.fn(
+      () =>
+        new Promise<boolean>((done) => {
+          pendingLeaves.push(done);
+        }),
+    );
+    function DraftViewer({ frame }: LeafViewerProps) {
+      useEffect(() => {
+        frame?.say({ canLeave });
+      }, [frame]);
+      return <div data-testid="draft-file">Unsaved file</div>;
+    }
+
+    const h = renderGroundHarness({ shellMore: { LeafViewer: DraftViewer } });
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const folder of ["Notes", "Journal", "2026"]) await enterFolder(folder);
+    const fileRow = document.querySelector<HTMLElement>(
+      `.journey-face [data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    fireEvent.doubleClick(fileRow);
+    await screen.findByTestId("draft-file");
+
+    h.openView("files");
+    await screen.findByRole("region", { name: "Files" });
+
+    // Start Call #1 to 2026 (no file): makesWay becomes true while canLeave awaits.
+    fireEvent.click(await screen.findByRole("button", { name: "Places behind" }));
+    let items = await screen.findAllByRole("menuitem");
+    fireEvent.click(
+      items.find(
+        (el) => el.textContent?.startsWith("2026") && el.textContent.includes(", Folder"),
+      ) as HTMLElement,
+    );
+    await waitFor(() => expect(canLeave).toHaveBeenCalledTimes(1));
+    expect(h.state.makesWay).toBe(true);
+
+    // Unfold and fold Search bar while canLeave #1 is still waiting: room must stay hidden!
+    const searchInput = screen.getByRole("searchbox", { name: "Search every drive" });
+    fireEvent.click(searchInput);
+    expect(h.state.makesWay).toBe(true);
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(h.state.makesWay).toBe(true);
+
+    // Displace Call #1 with Call #2 to Journal (also no file): OpenFile reuses the in-flight
+    // canLeave promise and invokes Call #1's displaced `not` (restoreRoom1), which must NOT un-hide Call #2!
+    fireEvent.click(screen.getByRole("button", { name: "Places behind" }));
+    items = await screen.findAllByRole("menuitem");
+    fireEvent.click(
+      items.find(
+        (el) => el.textContent?.startsWith("Journal") && el.textContent.includes(", Folder"),
+      ) as HTMLElement,
+    );
+    await settle();
+    expect(canLeave).toHaveBeenCalledTimes(1);
+    expect(h.state.makesWay).toBe(true);
+
+    // Refusing the shared in-flight prompt fires Call #2's restoreRoom2 and restores the room cleanly.
+    await act(async () => pendingLeaves[0]?.(false));
+    expect(h.state.makesWay).toBe(false);
+    expect(h.state.view).toBe("files");
   });
 
   it("does not dead-zone Alt+ArrowLeft/Right when the pointer hovers over the room while focus is on a map control", async () => {
