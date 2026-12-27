@@ -195,7 +195,7 @@ fn open_parent(path: &Path) -> std::io::Result<(rustix::fd::OwnedFd, &std::ffi::
     })?;
     let dir_fd = open(
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(std::io::Error::from)?;
@@ -219,14 +219,61 @@ fn regular_stat(
     Ok(st)
 }
 
-/// Narrows an existing file at `path` to 0600 without opening or closing any
-/// file descriptor on the database file itself (on POSIX, closing any fd
+/// Narrows an existing file at `path` to 0600 without opening a regular file
+/// descriptor on the database file itself (on POSIX, closing any regular fd
 /// referring to an already-open SQLite DB drops all process-owned `fcntl`
-/// locks on that inode). Verifies symlink safety and inode identity through a
-/// directory fd on the parent directory (`O_DIRECTORY | O_NOFOLLOW`) and calls
-/// `chmodat` only if the mode is not already 0600.
+/// locks on that inode) and without ever following symbolic links.
+///
+/// - On Linux, `fchmodat` does not support `AT_SYMLINK_NOFOLLOW`, so we pin
+///   the directory entry with `openat(dir_fd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC)`
+///   (closing an `O_PATH` fd does not release POSIX `fcntl` locks on Linux),
+///   verify `fstat(&path_fd)` is a regular file matching the expected `(st_dev, st_ino)`,
+///   skip if already private (`st_mode & 0o077 == 0`), and chmod the pinned inode
+///   directly via `/proc/self/fd/<fd>` with no symlink-following fallback.
+/// - On macOS (and other non-Linux Unix), we verify `statat(..., SYMLINK_NOFOLLOW)`
+///   and `(st_dev, st_ino)` under the parent `dir_fd`, skip if already private
+///   (`st_mode & 0o077 == 0`), and call `chmodat(..., AtFlags::SYMLINK_NOFOLLOW)`,
+///   which XNU supports natively without opening an extra fd.
+#[cfg(target_os = "linux")]
+fn narrow_private(path: &Path, expected: Option<&rustix::fs::Stat>) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    use rustix::fs::{chmod, fstat, openat, FileType, Mode, OFlags};
+
+    let (dir_fd, name) = open_parent(path)?;
+    let path_fd = openat(
+        &dir_fd,
+        name,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let st = fstat(&path_fd).map_err(std::io::Error::from)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "state store is not a regular file",
+        ));
+    }
+    if let Some(before) = expected {
+        if (st.st_dev, st.st_ino) != (before.st_dev, before.st_ino) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "state store changed identity while opening",
+            ));
+        }
+    }
+    if (st.st_mode & 0o077) == 0 {
+        return Ok(());
+    }
+    let proc_path = format!("/proc/self/fd/{}", path_fd.as_raw_fd());
+    chmod(proc_path, Mode::from_raw_mode(0o600)).map_err(std::io::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
 fn narrow_private(path: &Path, expected: Option<&rustix::fs::Stat>) -> std::io::Result<()> {
     use rustix::fs::{chmodat, AtFlags, Mode};
+
     let (dir_fd, name) = open_parent(path)?;
     let st = regular_stat(&dir_fd, name)?;
     if let Some(before) = expected {
@@ -237,14 +284,16 @@ fn narrow_private(path: &Path, expected: Option<&rustix::fs::Stat>) -> std::io::
             ));
         }
     }
-    if (st.st_mode & 0o777) == 0o600 {
+    if (st.st_mode & 0o077) == 0 {
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
-    let flags = AtFlags::SYMLINK_NOFOLLOW;
-    #[cfg(not(target_os = "macos"))]
-    let flags = AtFlags::empty();
-    chmodat(&dir_fd, name, Mode::from_raw_mode(0o600), flags).map_err(std::io::Error::from)
+    chmodat(
+        &dir_fd,
+        name,
+        Mode::from_raw_mode(0o600),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(std::io::Error::from)
 }
 
 impl StateStore {
@@ -893,5 +942,51 @@ with open(sys.argv[1], 'r+b') as f:
             String::from_utf8_lossy(&out.stderr)
         );
         conn.execute_batch("COMMIT;").unwrap();
+    }
+
+    /// Blocker I4: `narrow_private` must never follow a symlink (even when
+    /// called directly without an earlier guard), must refuse a swapped regular
+    /// file whose `(st_dev, st_ino)` no longer matches `expected`, and must
+    /// leave already-private files untouched.
+    #[test]
+    fn narrow_private_refuses_symlink_and_swapped_inode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wire = tmp.path().join("wire");
+        private(&wire);
+
+        // 1. Direct symlink refusal: target permissions stay 0644.
+        let target = tmp.path().join("outside-target");
+        std::fs::write(&target, b"untouched").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = wire.join("link.db");
+        symlink(&target, &link).unwrap();
+        let err = narrow_private(&link, None).expect_err("symlink must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let target_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(target_mode, 0o644, "symlink target permissions changed");
+
+        // 2. Swapped regular file (inode mismatch): replacement stays 0644.
+        let orig = wire.join("state.db");
+        std::fs::write(&orig, b"original").unwrap();
+        let (dir_fd, name) = open_parent(&orig).unwrap();
+        let before = regular_stat(&dir_fd, name).unwrap();
+        drop(dir_fd);
+
+        let replacement = wire.join("replacement.db");
+        std::fs::write(&replacement, b"swapped").unwrap();
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::rename(&replacement, &orig).unwrap();
+        let err = narrow_private(&orig, Some(&before)).expect_err("swapped inode must be refused");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let replaced_mode = std::fs::metadata(&orig).unwrap().permissions().mode() & 0o777;
+        assert_eq!(replaced_mode, 0o644, "swapped file permissions changed");
+
+        // 3. Already-private file (e.g. 0400) is skipped without chmod.
+        let readonly = wire.join("readonly.db");
+        std::fs::write(&readonly, b"ro").unwrap();
+        std::fs::set_permissions(&readonly, std::fs::Permissions::from_mode(0o400)).unwrap();
+        narrow_private(&readonly, None).unwrap();
+        let ro_mode = std::fs::metadata(&readonly).unwrap().permissions().mode() & 0o777;
+        assert_eq!(ro_mode, 0o400, "already-private file should be left alone");
     }
 }
