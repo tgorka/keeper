@@ -89,26 +89,31 @@ describe("saveNote", () => {
   });
 });
 
-it("writes the words of a moment ago when keeper quits, and none once the note was left", () => {
+it("rescues unfinished note words on quit and lock without writing to the drive file (Q2=A, E01-REQ-23)", async () => {
+  resetKeptTextsForTest();
+  setOffers({ turn: 3, texts: [] });
   notesSave.mockResolvedValue(written("rev-2"));
   const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
   editBuffer(VAULT, NOTE, "typed just now");
   expect(notesSave).not.toHaveBeenCalled();
-  writeAllNow();
-  expect(notesSave.mock.calls).toEqual([["sub-1", "typed just now", "rev-1"]]);
+  await writeAllNow("lock");
+  expect(notesSave).not.toHaveBeenCalled();
+  expect(untold()).toMatchObject([{ turn: 3, texts: [{ text: "typed just now", entryId: NOTE }] }]);
+  await writeAllNow("quit");
+  expect(notesSave).not.toHaveBeenCalled();
   unmount();
   notesSave.mockClear();
-  writeAllNow();
+  await writeAllNow("quit");
   expect(notesSave).not.toHaveBeenCalled();
 });
 
-it("keeps the words that a note does not take as keeper ends, until one save takes them", async () => {
+it("keeps unfinished note words across quit/lock until an explicit save takes them", async () => {
   resetKeptTextsForTest();
   setOffers({ turn: 3, texts: [] });
-  notesSave.mockRejectedValue(new Error("no"));
   const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
   editBuffer(VAULT, NOTE, "the newest words");
-  await writeAllNow();
+  await writeAllNow("quit");
+  expect(notesSave).not.toHaveBeenCalled();
   const words = { text: "the newest words", entryId: NOTE };
   expect(untold()).toMatchObject([{ turn: 3, texts: [words] }]);
   notesSave.mockResolvedValue(written("rev-2"));
@@ -140,7 +145,7 @@ it("keeps a failed save as the words of whoever typed them, also where the next 
   notesClose.mockRejectedValueOnce(new Error("no"));
   const { unmount } = renderHook(() => useNotesBody(VAULT, NOTE));
   editBuffer(VAULT, NOTE, "hers");
-  const written = writeAllNow();
+  const written = saveNote(VAULT, NOTE);
   // Somebody else is here before the note has answered, and her editor goes down.
   setOffers({ turn: 4, texts: [] });
   unmount();
@@ -175,12 +180,14 @@ it("keeps what one opening of a note could not write, whatever the next one save
   editBuffer(VAULT, NOTE, "old X");
   leaves();
   await vi.waitFor(() => expect(untold()).toMatchObject([{ texts: [{ text: "old X" }] }]));
+  const oldXId = untold()[0].texts[0].id;
   // Opened again from what is on the disk, and changed as often as the first time.
   const again = opens("old", "sub-y");
   editBuffer(VAULT, NOTE, "old Y");
   notesSave.mockResolvedValue(written("rev-2"));
   expect(await saveNote(VAULT, NOTE)).toBe(true);
-  expect(untold()).toMatchObject([{ texts: [{ text: "old X" }], ended: [] }]);
+  expect(untold()).toMatchObject([{ texts: [{ id: oldXId, text: "old X" }] }]);
+  expect(untold()[0].ended.some((entry) => entry.id === oldXId)).toBe(false);
   // The next words of this one are not written either: both are kept, and told apart.
   editBuffer(VAULT, NOTE, "old Y, and more");
   notesClose.mockRejectedValueOnce(new Error("no"));

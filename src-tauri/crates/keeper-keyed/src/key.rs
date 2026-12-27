@@ -35,6 +35,11 @@ impl Key {
     pub(crate) fn text(&self) -> &str {
         &self.0
     }
+
+    /// Crate-private copy for scoped migration permits; still zeroized on drop.
+    pub(crate) fn duplicate(&self) -> Self {
+        Self(self.0.clone())
+    }
 }
 
 #[cfg(test)]

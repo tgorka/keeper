@@ -22,6 +22,7 @@ import {
 } from "@/lib/ipc/client";
 import type { EditsWordVm } from "@/lib/ipc/gen/EditsWordVm";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
+import type { ReportEditsVm } from "@/lib/ipc/gen/ReportEditsVm";
 import {
   type HeldFile,
   HeldWords,
@@ -97,7 +98,7 @@ class Rust {
   /** What this page is told when somebody else comes, or what waits has changed. */
   look = () => this.say({ kind: "look", turn: this.turn() });
 
-  take({ turn, texts, ended, refused }: EditReport) {
+  take({ turn, texts, ended, refused }: EditReport): ReportEditsVm {
     if (this.fails) throw { code: "internal", message: "the disk is full" };
     const whose = this.whose(turn);
     for (const { id, version } of [...ended, ...refused]) {
@@ -116,6 +117,7 @@ class Rust {
         this.kept.set(key, { whose, text });
       }
     }
+    return { confirmedIds: texts.map((text) => text.id), failed: [], removalError: null };
   }
 }
 

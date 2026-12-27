@@ -19,6 +19,7 @@
  *   ({@link HeldFile.putBack}).
  */
 import { createStore } from "zustand/vanilla";
+import type { FailedDraftVm } from "@/lib/ipc/gen/FailedDraftVm";
 import type { KeptTextVm } from "@/lib/ipc/gen/KeptTextVm";
 import type { OpenedEditsVm } from "@/lib/ipc/gen/OpenedEditsVm";
 import type { TextEndVm } from "@/lib/ipc/gen/TextEndVm";
@@ -42,6 +43,8 @@ interface KeptTextsState {
   ofNobody: boolean;
   /** Why the disk does not take what is typed, in a sentence for the person. */
   failure: string | null;
+  /** Exact drafts whose write to disk failed and that remain in memory for retry (E01-REQ-24). */
+  failedDrafts: readonly FailedDraftVm[];
 }
 
 const NOBODY_YET: KeptTextsState = {
@@ -50,6 +53,7 @@ const NOBODY_YET: KeptTextsState = {
   offers: [],
   ofNobody: false,
   failure: null,
+  failedDrafts: [],
 };
 
 export const keptTextsStore = createStore<KeptTextsState>()(() => NOBODY_YET);
@@ -487,6 +491,35 @@ export function heard(told: Untold) {
 }
 
 /**
+ * Clear only the texts Rust durably confirmed on disk; any text whose write failed remains in
+ * memory and in {@link untold} so it is retried and never silently lost (E01-REQ-24).
+ */
+export function heardConfirmed(
+  told: Untold,
+  confirmedIds: ReadonlySet<string>,
+  removalsOk: boolean,
+) {
+  for (const text of told.texts) {
+    if (confirmedIds.has(text.id) && texts.get(text.id)?.text === text) {
+      texts.delete(text.id);
+    }
+  }
+  if (removalsOk) {
+    for (const end of told.ended) {
+      if (ended.get(end.id)?.end === end) ended.delete(end.id);
+    }
+    for (const end of told.refused) {
+      if (refused.get(end.id)?.end === end) refused.delete(end.id);
+    }
+  }
+  for (const id of told.loose) {
+    if (!inEditors.has(id) && (confirmedIds.has(id) || !texts.has(id))) {
+      loosened.delete(id);
+    }
+  }
+}
+
+/**
  * Of an earlier turn of the same person this page may have later words still to tell. The older ones are not
  * offered in their place, nor put back: Rust offers the text once it has heard them.
  */
@@ -543,7 +576,13 @@ export function setOffers({
       inEditors.clear();
       leafDraftsStore.setState({ drafts: {}, comments: {}, openLeaf: null });
     }
-    keptTextsStore.setState({ turn, editors: editors + Number(wrote), offers: [] });
+    keptTextsStore.setState({
+      turn,
+      editors: editors + Number(wrote),
+      offers: [],
+      failure: null,
+      failedDrafts: [],
+    });
   }
   keptTextsStore.setState({ ofNobody });
   offer(offers);

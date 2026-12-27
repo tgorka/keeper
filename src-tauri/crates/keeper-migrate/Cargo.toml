@@ -1,0 +1,54 @@
+[package]
+name = "keeper-migrate"
+description = "Journalled migration engine for closing, opening, and rotating a device's local stores (D-118, AD-23)"
+version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Safe statvfs free-space probes (no unsafe).
+fs4 = { workspace = true }
+hex = { workspace = true }
+# Single source of truth for the store manifest (`STORES`, `OTHER_ROOTS`).
+keeper-daemon-api = { path = "../keeper-daemon-api" }
+# Shared protection path constants and symlink-safe path resolution.
+keeper-paths = { path = "../keeper-paths" }
+# Root header, `JournalKey` HMAC-SHA256, `DatabaseKey`, and `Dir` handle.
+keeper-vault = { path = "../keeper-vault" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zeroize = "1.8"
+
+[target.'cfg(unix)'.dependencies]
+# Safe `geteuid`, `O_NOFOLLOW`, `fstat`, and `fsync` on Unix.
+rustix = { workspace = true }
+
+# SQLCipher 4 (matching `keeper-keyed` so `check:one-sqlite` stays at 1).
+[target.'cfg(not(target_vendor = "apple"))'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher-vendored-openssl"] }
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rusqlite = { workspace = true, features = ["bundled-sqlcipher"] }
+
+[dev-dependencies]
+keeper-a2ui = { path = "../keeper-a2ui" }
+keeper-a2ui-api = { path = "../keeper-a2ui-api" }
+keeper-core = { path = "../keeper-core" }
+keeper-daemon = { path = "../keeper-daemon" }
+keeper-files = { path = "../keeper-files" }
+keeper-graph = { path = "../keeper-graph" }
+keeper-keyed = { path = "../keeper-keyed" }
+keeper-ports = { path = "../keeper-ports" }
+keeper-recordings = { path = "../keeper-recordings" }
+keeper-replica = { path = "../keeper-replica" }
+keeper-wire-api = { path = "../keeper-wire-api" }
+matrix-sdk = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

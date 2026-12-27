@@ -5182,6 +5182,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-migrate"
+version = "0.14.4"
+dependencies = [
+ "fs4",
+ "hex",
+ "keeper-a2ui",
+ "keeper-a2ui-api",
+ "keeper-core",
+ "keeper-daemon",
+ "keeper-daemon-api",
+ "keeper-files",
+ "keeper-graph",
+ "keeper-keyed",
+ "keeper-paths",
+ "keeper-ports",
+ "keeper-recordings",
+ "keeper-replica",
+ "keeper-vault",
+ "keeper-wire-api",
+ "matrix-sdk",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-notes"
 version = "0.14.4"
 dependencies = [

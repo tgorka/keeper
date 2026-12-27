@@ -188,11 +188,19 @@ impl Files {
     /// Later it may not: once the file is opened anew only the texts are left to compare. Only
     /// unlocked drafts are touched; drafts held by an active live session are skipped.
     fn note_arrivals(&self, drafts: &LiveDrafts, entry_id: &str) {
-        for (owned, draft) in drafts.of_actor_claimed(entry_id, &self.source.actor) {
+        let claimed = drafts.of_actor_claimed(entry_id, &self.source.actor);
+        if claimed.unreadable > 0 {
+            tracing::warn!(
+                unreadable = claimed.unreadable,
+                entry_id,
+                "files: unreadable live draft kept untouched on this device"
+            );
+        }
+        for (mut owned, draft) in claimed.drafts {
             match less_what_arrived(self.source.replica.as_ref(), &draft) {
                 Some(None) => owned.remove(),
                 Some(Some(left)) => {
-                    if let Err(error) = drafts.save(&owned, &left) {
+                    if let Err(error) = drafts.save(&mut owned, &left) {
                         tracing::warn!(%error, "files: a live draft was not brought up to date");
                     }
                 }
@@ -261,7 +269,15 @@ impl Files {
             }
             self.note_arrivals(&drafts, &found.entry_id);
             // As it is now that nobody else has it; drafts locked by an active session are skipped.
-            let left = drafts.of_actor_claimed(&found.entry_id, actor);
+            let claimed = drafts.of_actor_claimed(&found.entry_id, actor);
+            if claimed.unreadable > 0 {
+                tracing::warn!(
+                    unreadable = claimed.unreadable,
+                    entry_id = %found.entry_id,
+                    "files: unreadable live draft kept untouched on this device"
+                );
+            }
+            let left = claimed.drafts;
             if left.is_empty() {
                 if drafts.has_actor_draft(&found.entry_id, actor) {
                     waiting += 1;
