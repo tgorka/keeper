@@ -41,6 +41,8 @@ export interface LocatedRiverNode {
 }
 
 export interface RequestRiverNodeOptions {
+  /** Runs instead of the map's own refusal where it does not know the node, or not on this device. */
+  onMissing?: () => void;
   /** Runs once the River actually arrives on the target node (`located !== null` and matching `seq`). */
   onArrive?: (located: LocatedRiverNode) => void;
 }
@@ -68,7 +70,7 @@ export const requestedNodeStore = createStore<RequestedNodeState>()(() => ({
 }));
 
 let pendingPlaceMeta: { seq: number; own: boolean; onArrive?: () => void } | null = null;
-let pendingNodeMeta: { seq: number; onArrive?: (located: LocatedRiverNode) => void } | null = null;
+let pendingNodeMeta: (RequestRiverNodeOptions & { seq: number }) | null = null;
 let inFlightPlaceSeq: number | null = null;
 let inFlightNodeSeq: number | null = null;
 
@@ -92,7 +94,7 @@ export function requestRiverNode(link: string, options?: RequestRiverNodeOptions
   inFlightNodeSeq = null;
   requestedNodeStore.setState((state) => {
     const seq = state.seq + 1;
-    pendingNodeMeta = options?.onArrive !== undefined ? { seq, onArrive: options.onArrive } : null;
+    pendingNodeMeta = options === undefined ? null : { ...options, seq };
     return { link, seq };
   });
 }
@@ -326,7 +328,7 @@ export function useRequestedPlace(
  * on a restored visit. Fires `onArrive` only when `goNodeLink` commits arrival on the node.
  */
 export function useRequestedNode(
-  goNodeLink: (link: string) => Promise<LocatedRiverNode | null>,
+  goNodeLink: (link: string, onMissing?: () => void) => Promise<LocatedRiverNode | null>,
   detached: boolean,
   landing: { readonly current: unknown } | null = LANDED,
 ): void {
@@ -343,7 +345,15 @@ export function useRequestedNode(
       pendingNodeMeta = null;
       inFlightNodeSeq = seq;
       requestedNodeStore.setState({ link: null, seq });
-      void goNodeRef.current(link).then(
+      const missing = meta?.onMissing;
+      // Whoever asked for something else meanwhile is not sent to where this one would have led.
+      const going =
+        missing === undefined
+          ? goNodeRef.current(link)
+          : goNodeRef.current(link, () => {
+              if (requestedNodeStore.getState().seq === seq) missing();
+            });
+      void going.then(
         (located) => {
           if (inFlightNodeSeq === seq) inFlightNodeSeq = null;
           if (located !== null) {

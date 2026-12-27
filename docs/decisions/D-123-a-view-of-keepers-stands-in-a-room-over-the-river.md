@@ -125,8 +125,8 @@ River is the ground, and a view opens on its enlarged stone with the river, the 
     coexist cleanly with `PlaceStrip`, close on **Back to folder**, **Escape**, or navigating off the folder, and immediately trigger
     `refreshTexts()` and a refresh of the folder shown on Approve, Refuse, or Undo. A drive's own folder is folded into the root, so its
     texts open there; the panel names its drive where the map holds several. When the River is unavailable, no folder link/domain is known,
-    or the link was found on another server's drive of the same name, `openProposedTexts` falls back to Settings › Local socket
-    (`askForTexts`) inside `goToView`'s `onCommit`. What comes late takes the focus from nobody who has begun to write.
+    the map does not know the folder, or it found it on another server's drive of the same name, `openProposedTexts` falls back to
+    Settings › Local socket (`askForTexts`) inside `goToView`'s `onCommit`. What comes late takes the focus from nobody who has begun to write.
 - **Status / owner:** the owner approved the pictures on 2026-12-26 and has not seen it in the app. Built for Sync, Home, Approvals,
   Bridges, Recording, Recordings, Chats, Archive, Agents, Files, Notes, Graph and Settings (all desktop views besides Keeperbook and
   Companion; Graph is offered only where its commands are linked, on macOS, and `keeper://view/graph` lands on the map elsewhere), with
