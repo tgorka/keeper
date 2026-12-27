@@ -126,6 +126,120 @@ pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {
     names
 }
 
+/// Fallible counterpart to [`held`] used when recovering from unreadable
+/// metadata: returns every database under `server` that holds a replica file
+/// or waiting settings directory for `actor`, failing closed (`Err`) if the
+/// server directory or any candidate database directory / replica metadata
+/// cannot be inspected (ignoring only `NotFound`).
+pub fn held_strict(
+    data_dir: &Path,
+    server: &ServerUrl,
+    actor: &str,
+) -> std::io::Result<Vec<String>> {
+    let dir = server_dir(data_dir, server);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_database_name(&name) {
+            continue;
+        }
+        let db_meta = std::fs::symlink_metadata(entry.path())?;
+        if db_meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "server database directory is a symbolic link",
+            ));
+        }
+        if !db_meta.is_dir() {
+            continue;
+        }
+        let has_replica = match std::fs::metadata(replica(data_dir, server, &name, actor)) {
+            Ok(meta) => meta.is_file(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        let has_waiting =
+            match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error),
+            };
+        if has_replica || has_waiting {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Best-effort conservative inventory while metadata or a database directory is
+/// unreadable: returns every database under `server` that holds a replica or
+/// waiting directory for `actor` OR whose directory cannot be inspected (so an
+/// inaccessible `<db>` directory omitted by discovery is still marked stale
+/// rather than silently skipped). Fails (`Err`) only if `server_dir` itself
+/// cannot be read.
+pub fn held_or_unreadable(
+    data_dir: &Path,
+    server: &ServerUrl,
+    actor: &str,
+) -> std::io::Result<Vec<String>> {
+    let dir = server_dir(data_dir, server);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_database_name(&name) {
+            continue;
+        }
+        let db_meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(_) => {
+                names.push(name);
+                continue;
+            }
+        };
+        if db_meta.file_type().is_symlink() {
+            names.push(name);
+            continue;
+        }
+        if !db_meta.is_dir() {
+            continue;
+        }
+        let replica_present_or_err =
+            match std::fs::metadata(replica(data_dir, server, &name, actor)) {
+                Ok(meta) => meta.is_file(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            };
+        let waiting_present_or_err =
+            match std::fs::symlink_metadata(settings_waiting(data_dir, server, &name, actor)) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            };
+        if replica_present_or_err || waiting_present_or_err {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
 /// One database's graph intent queue for `actor`, beside its replica (the
 /// queue's place is `keeper_graph::queue::beside`'s, pinned by a test below).
 pub fn graph_queue(data_dir: &Path, server: &ServerUrl, database: &str, actor: &str) -> PathBuf {

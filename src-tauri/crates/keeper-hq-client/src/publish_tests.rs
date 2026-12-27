@@ -2650,5 +2650,225 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "stale waiting card must NEVER publish after first-recovery-discovery departure (INV-2)"
         );
         hq2.shutdown().await;
+
+        // 31. Round-19 Finding #1 (failed actor-switch rollback after repairing
+        //     corrupt `waiting-stale.json` MUST NOT transition live state to
+        //     `Loaded` and bypass recovery!):
+        //     1. Start with corrupt `waiting-stale.json` and Ana's waiting card
+        //        for `crew`.
+        //     2. Unreadable discovery lists `crew` (and omits `makidrive`,
+        //        recording a pending marker while emptying `authorization.open`).
+        //     3. Repair `waiting-stale.json` on disk; attempt Bob's `pair_redeem`
+        //        which persists the migrated marker and then fails `keychain_set`
+        //        (rolling back to Ana!).
+        //     4. Ana's next discovery omits `crew` -> MUST STILL run recovery
+        //        scan over disk-held replicas and drain Ana's waiting card!
+        //     5. Subsequent discovery lists `crew` -> ZERO publish (INV-2)!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        hq.shutdown().await;
+        let stale_path =
+            databases::server_dir(&world.data_dir(), &address).join("waiting-stale.json");
+        std::fs::write(&stale_path, b"{corrupt").expect("corrupt waiting-stale.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        let without_makidrive = vec![hers()[0].clone(), hers()[1].clone()];
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_makidrive)))
+            .await
+            .expect("unreadable discovery lists crew, omits makidrive");
+        assert!(
+            databases::Authorization::load(&world.data_dir(), &address)
+                .open
+                .is_empty(),
+            "precondition: unreadable discovery cleared authorization.open"
+        );
+        // Repair `waiting-stale.json`, attempt Bob's pairing with `keychain_set`
+        // failing (migrating `makidrive` pending marker to disk and rolling back).
+        std::fs::write(&stale_path, b"{\"entries\":[]}").expect("repair waiting-stale.json");
+        let bob_discovery = routes::Discovery {
+            actor_id: "bob".to_owned(),
+            client_id: "bob.1".to_owned(),
+            ..described(&hers())
+        };
+        *lock(&world.routes.redeem_discovery) = Some(bob_discovery);
+        world
+            .platform
+            .fail_keychain_set
+            .store(true, Ordering::SeqCst);
+        server.online.store(true, Ordering::SeqCst);
+        assert!(
+            hq2.pair_redeem("0123456789ABCDEFGHJKMNPQ").await.is_err(),
+            "bob pairing fails on keychain_set and rolls back to Ana"
+        );
+        world
+            .platform
+            .fail_keychain_set
+            .store(false, Ordering::SeqCst);
+        // Ana's next discovery omits `crew`: MUST still run `Unreadable -> Loaded`
+        // recovery scan so disk-held `crew` is detected as departing and drained!
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("Ana's post-rollback recovery discovery omits crew");
+        assert!(
+            !ana_card.exists(),
+            "failed actor-switch rollback must preserve Unreadable recovery so Ana's waiting card drains"
+        );
+        lock(&server.open)["crew"].set_online(true);
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("Ana rejoins crew");
+        until("crew links cleanly", || linked(&hq2, "crew")).await;
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "Ana's stale card must NEVER publish after rolled-back actor switch (INV-2)"
+        );
+        hq2.shutdown().await;
+
+        // 32. Round-19 Finding #2 (recovery MUST fail closed on an incomplete
+        //     replica scan when `crew/` is inaccessible during Discovery #2):
+        //     1. Start with corrupt `domains.json` and Ana's waiting card in `crew/`.
+        //     2. Discovery #1 lists `crew` (empties `authorization.open`).
+        //     3. Repair `domains.json` WITHOUT a kept marker AND `chmod 000` on
+        //        the `crew/` directory itself.
+        //     4. Discovery #2 omits `crew`: `held_strict` MUST fail so live
+        //        state stays `Unreadable`, AND `held_or_unreadable` MUST mark
+        //        `(crew, ana)` into `pending` + readable `waiting-stale.json`!
+        //     5. Restore `chmod 0700` on `crew/` before Discovery #3 re-lists
+        //        `crew`: recovery MUST drain `ana_card` with ZERO publish!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        hq.shutdown().await;
+        let domains_path = databases::domains_file(&world.data_dir(), &address);
+        let pre_departure_domains =
+            std::fs::read(&domains_path).expect("read pre-departure domains.json");
+        std::fs::write(&domains_path, b"{corrupt domains").expect("corrupt domains.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("discovery #1 while corrupt clears authorization.open");
+        std::fs::write(&domains_path, &pre_departure_domains)
+            .expect("repair pre-departure domains.json");
+        let crew_dir = databases::server_dir(&world.data_dir(), &address).join("crew");
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 crew dir");
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("discovery #2 with inaccessible crew dir stays unreadable");
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("waiting-stale.json readable")
+                .is_stale("crew", "ana"),
+            "inaccessible crew/ directory omitted by discovery must be marked stale in waiting-stale.json"
+        );
+        assert!(
+            hq2.status().borrow().databases.is_empty(),
+            "incomplete replica scan must keep recovery fail-closed (zero open replicas)"
+        );
+        std::fs::set_permissions(&crew_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restore 0700 crew dir");
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("discovery #3 recovers and drains crew");
+        until("crew links cleanly", || linked(&hq2, "crew")).await;
+        assert!(
+            !ana_card.exists(),
+            "stale waiting card drained once crew/ became readable again"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale waiting card must NEVER publish after inaccessible-dir discovery (INV-2)"
+        );
+        hq2.shutdown().await;
+
+        // 33. Round-19 Finding #3 (departing domain is fenced in memory BEFORE
+        //     the discovery decision lock releases, so a reconnect +
+        //     `send_waiting_settings` between Lock 1 and async `keep_waiting_stale`
+        //     CANNOT pass `waiting_write_allowed` or publish the stale card!):
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let crew_replica = {
+            let inner = lock(&hq.inner);
+            Arc::clone(
+                &inner
+                    .dbs
+                    .iter()
+                    .find(|db| db.name == "crew")
+                    .expect("crew open")
+                    .replica,
+            )
+        };
+        let hook_ran = Arc::new(AtomicBool::new(false));
+        let allowed_during_window = Arc::new(AtomicBool::new(true));
+        {
+            let hq_ref = Arc::clone(&hq);
+            let crew_server = Arc::clone(&lock(&server.open)["crew"]);
+            let hook_ran = Arc::clone(&hook_ran);
+            let allowed_during_window = Arc::clone(&allowed_during_window);
+            *lock(&hq.before_stale_persist) = Some(Box::new(move || {
+                // Reconnect `crew` right after Lock 1 releases and BEFORE
+                // `keep_waiting_stale` runs!
+                crew_server.set_online(true);
+                let allowed = {
+                    let _one = lock(&hq_ref.publishing);
+                    hq_ref.waiting_write_allowed("crew", "ana", &crew_replica)
+                };
+                allowed_during_window.store(allowed, Ordering::SeqCst);
+                hq_ref.send_waiting_settings("crew");
+                hook_ran.store(true, Ordering::SeqCst);
+            }));
+        }
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew with mid-window reconnect probe");
+        assert!(hook_ran.load(Ordering::SeqCst), "pre-persist hook ran");
+        assert!(
+            !allowed_during_window.load(Ordering::SeqCst),
+            "departing domain must ALREADY be fenced in waiting_write_allowed before Lock 1 releases"
+        );
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "mid-departure reconnect before async persistence must NEVER publish stale waiting card (INV-2)"
+        );
+        hq.shutdown().await;
     }
 }

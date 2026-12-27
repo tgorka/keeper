@@ -353,6 +353,11 @@ enum WaitingStaleState {
     Unreadable {
         pending: std::collections::BTreeSet<databases::StaleWaiting>,
         domains_unreadable: bool,
+        /// Intersection of `found_set` across any discovery answered while
+        /// `server_dir` itself could not be read (`held_or_unreadable` failed).
+        /// On recovery, any disk-held domain absent from this set was omitted
+        /// during the blind window and must be drained before reopening.
+        blind_always_listed: Option<std::collections::BTreeSet<String>>,
     },
 }
 
@@ -485,6 +490,11 @@ pub struct Hq {
     /// immediately after `Authorization::save` replaces `authorization.json`.
     #[cfg(test)]
     fail_auth_save_after_write: std::sync::atomic::AtomicBool,
+    /// When set by tests, invoked inside `apply_discovery` immediately after
+    /// the discovery decision lock releases and before `keep_waiting_stale`
+    /// runs, proving departing domains are already fenced against live publish.
+    #[cfg(test)]
+    before_stale_persist: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     device_name: String,
     device_host: Box<dyn Fn() -> DeviceHosts + Send + Sync>,
     /// Serialises every change of configuration. Never held across a request
@@ -699,6 +709,8 @@ impl Hq {
             wall_offset: std::sync::atomic::AtomicI64::new(0),
             #[cfg(test)]
             fail_auth_save_after_write: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            before_stale_persist: Mutex::new(None),
             device_name,
             device_host: Box::new(device_host),
             lifecycle: tokio::sync::Mutex::new(()),
@@ -1173,6 +1185,7 @@ impl Hq {
                         WaitingStaleState::Unreadable {
                             pending: std::collections::BTreeSet::new(),
                             domains_unreadable: false,
+                            blind_always_listed: None,
                         }
                     }
                 };
@@ -1186,6 +1199,7 @@ impl Hq {
                         stale = WaitingStaleState::Unreadable {
                             pending: std::collections::BTreeSet::new(),
                             domains_unreadable: true,
+                            blind_always_listed: None,
                         };
                         DomainsVm::default()
                     }
@@ -1537,25 +1551,34 @@ impl Hq {
             let mut found_set: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let mut recovered_pending_stale = false;
-            let mut recovered_from_unreadable = false;
+            let mut recovered_held: Option<Vec<String>> = None;
             // If `waiting-stale.json` or `domains.json` was previously
-            // unreadable, re-check BOTH on a successful discovery answer so
-            // recovery merges any departures observed while unreadable and
-            // restores `disk_domains` (including every `kept` entry) before
-            // opening anything or clearing `domains_unreadable`.
+            // unreadable, re-check BOTH metadata files AND a fallible inventory
+            // of disk-held copies (`held_strict`) on a successful discovery
+            // answer so recovery cannot transition to `Loaded` across an
+            // incomplete directory scan.
             if answer.is_ok() {
                 if let WaitingStaleState::Unreadable {
                     ref pending,
                     domains_unreadable,
+                    ref blind_always_listed,
                 } = inner.waiting_stale
                 {
-                    if let (Ok(mut ws), Ok(disk_domains)) = (
+                    if let (Ok(mut ws), Ok(disk_domains), Ok(disk_held)) = (
                         databases::WaitingStale::load(&data_dir, &server),
                         databases::load_domains_strict(&data_dir, &server),
+                        databases::held_strict(&data_dir, &server, &pairing.actor_id),
                     ) {
                         for entry in pending {
                             if ws.mark(&entry.database, &entry.actor_id) {
                                 recovered_pending_stale = true;
+                            }
+                        }
+                        if let Some(always) = blind_always_listed {
+                            for name in &disk_held {
+                                if !always.contains(name) && ws.mark(name, &pairing.actor_id) {
+                                    recovered_pending_stale = true;
+                                }
                             }
                         }
                         if domains_unreadable {
@@ -1578,7 +1601,7 @@ impl Hq {
                             }
                         }
                         inner.waiting_stale = WaitingStaleState::Loaded(ws);
-                        recovered_from_unreadable = true;
+                        recovered_held = Some(disk_held);
                     }
                 }
             }
@@ -1616,15 +1639,44 @@ impl Hq {
                     // `waiting-stale.json` cannot be written) BEFORE
                     // `authorization.json` and BEFORE replica retirement so a
                     // crash during retirement or any single metadata-write
-                    // failure cannot drop the cleanup marker.
+                    // failure cannot drop the cleanup marker. On transition
+                    // from `Unreadable` to `Loaded`, also include every omitted
+                    // disk-held replica from `recovered_held`.
                     departing_names = inner
                         .dbs
                         .iter()
                         .map(|db| db.name.as_str())
                         .chain(inner.authorization.open.iter().map(String::as_str))
+                        .chain(
+                            recovered_held
+                                .iter()
+                                .flat_map(|held| held.iter().map(String::as_str)),
+                        )
                         .filter(|name| !found_set.contains(*name))
                         .map(str::to_owned)
                         .collect();
+                    // Fence every departing domain in memory BEFORE releasing
+                    // the discovery decision lock so a concurrent reconnect /
+                    // `send_waiting_settings` during async persistence cannot
+                    // pass `waiting_write_allowed` and publish a stale card
+                    // (INV-2).
+                    if !departing_names.is_empty() {
+                        match &mut inner.waiting_stale {
+                            WaitingStaleState::Loaded(ws) => {
+                                for name in &departing_names {
+                                    ws.mark(name, &pairing.actor_id);
+                                }
+                            }
+                            WaitingStaleState::Unreadable { pending, .. } => {
+                                for name in &departing_names {
+                                    pending.insert(databases::StaleWaiting {
+                                        database: name.clone(),
+                                        actor_id: pairing.actor_id.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
                     let preserved_left_unreadable =
                         matches!(stale_state, WaitingStaleState::Unreadable { .. })
                             .then(|| inner.domains.left.clone());
@@ -1691,7 +1743,6 @@ impl Hq {
                     found_set,
                     stale_state,
                     recovered_pending_stale,
-                    recovered_from_unreadable,
                 )
             })
         };
@@ -1701,28 +1752,18 @@ impl Hq {
             mut authorization,
             prev_open,
             must_drain,
-            mut departing_names,
+            departing_names,
             found_set,
             stale_state,
             recovered_pending_stale,
-            recovered_from_unreadable,
         )) = decided
         else {
             self.publish();
             return Ok(());
         };
-        // On the transition from `Unreadable` to `Loaded`, `reopen()` had
-        // opened zero replicas and an earlier unreadable discovery may have
-        // cleared `authorization.open`. Include every omitted disk-held
-        // replica for this actor in `departing_names` so Step B1 persists its
-        // stale marker and Step C drains its waiting files instead of missing
-        // the departure on the first recovery discovery (INV-2).
-        if recovered_from_unreadable && !authorization.removed {
-            for name in databases::held(&data_dir, &server, &pairing.actor_id) {
-                if !found_set.contains(&name) {
-                    departing_names.insert(name);
-                }
-            }
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.before_stale_persist).take() {
+            hook();
         }
         // INV-2: drain stale `settings_waiting` files and persist
         // `waiting-stale.json` (plus `domains.json` when clearing `left` or
@@ -1737,17 +1778,30 @@ impl Hq {
                 WaitingStaleState::Unreadable {
                     mut pending,
                     domains_unreadable,
+                    mut blind_always_listed,
                 } => {
-                    // Fail closed on opening any domain while
-                    // `waiting-stale.json` is unreadable, AND immediately
-                    // process any omitted held domains so departures observed
-                    // while unreadable are never forgotten once readability
-                    // returns.
+                    // Fail closed on opening any domain while metadata or a
+                    // database directory is unreadable, AND conservatively
+                    // record every omitted held or uninspectable domain so
+                    // departures observed while unreadable are never forgotten.
                     let mut omitted_held: std::collections::BTreeSet<String> =
-                        databases::held(&data_dir, &server, &pairing.actor_id)
-                            .into_iter()
-                            .filter(|name| !found_set.contains(name))
-                            .collect();
+                        match databases::held_or_unreadable(&data_dir, &server, &pairing.actor_id) {
+                            Ok(names) => names
+                                .into_iter()
+                                .filter(|name| !found_set.contains(name))
+                                .collect(),
+                            Err(error) => {
+                                tracing::warn!(
+                                    %error,
+                                    "server directory could not be read during unreadable-state discovery; recording blind omission window"
+                                );
+                                match &mut blind_always_listed {
+                                    Some(always) => always.retain(|name| found_set.contains(name)),
+                                    None => blind_always_listed = Some(found_set.clone()),
+                                }
+                                std::collections::BTreeSet::new()
+                            }
+                        };
                     omitted_held.extend(departing_names.iter().cloned());
                     if !omitted_held.is_empty() {
                         let left_at = sessions::now_ms();
@@ -1781,10 +1835,16 @@ impl Hq {
                                     &pairing.actor_id,
                                 ),
                             );
-                            let replica_exists =
-                                databases::replica(&data_dir, &server, name, &pairing.actor_id)
-                                    .exists();
-                            if replica_exists {
+                            let replica_present_or_unreadable = !matches!(
+                                std::fs::symlink_metadata(databases::replica(
+                                    &data_dir,
+                                    &server,
+                                    name,
+                                    &pairing.actor_id,
+                                )),
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                            );
+                            if replica_present_or_unreadable {
                                 let mut inner = lock(&self.inner);
                                 if inner.generation != generation {
                                     return Ok(());
@@ -1802,7 +1862,7 @@ impl Hq {
                                     any_left = true;
                                 }
                             }
-                            if !drop_ok || replica_exists {
+                            if !drop_ok || replica_present_or_unreadable {
                                 pending.insert(databases::StaleWaiting {
                                     database: name.clone(),
                                     actor_id: pairing.actor_id.clone(),
@@ -1812,6 +1872,8 @@ impl Hq {
                         if any_left {
                             let _ = self.persist_domains(&data_dir, &server, Some(generation));
                         }
+                    }
+                    {
                         let mut inner = lock(&self.inner);
                         if inner.generation != generation {
                             return Ok(());
@@ -1819,6 +1881,7 @@ impl Hq {
                         inner.waiting_stale = WaitingStaleState::Unreadable {
                             pending: pending.clone(),
                             domains_unreadable,
+                            blind_always_listed,
                         };
                     }
                     if !pending.is_empty() {
@@ -3334,12 +3397,35 @@ impl Hq {
         };
         let mut merged = disk_stale.clone();
         match mem_state {
-            Some(WaitingStaleState::Unreadable { pending, .. }) => {
+            Some(WaitingStaleState::Unreadable {
+                pending,
+                blind_always_listed,
+                ..
+            }) => {
                 // Both `waiting-stale.json` and `domains.json` are readable on
                 // disk right now; merge any departures recorded in memory while
                 // unreadable so none are lost across pairing.
                 for entry in pending {
                     merged.mark(&entry.database, &entry.actor_id);
+                }
+                if let Some(always) = blind_always_listed {
+                    let Some(blind_actor) = prev_actor else {
+                        return Err(HqError::Sentence(
+                            "keeper could not determine which account owns drives omitted while unreadable; resolve or forget this server first."
+                                .to_owned(),
+                        ));
+                    };
+                    let disk_held =
+                        databases::held_strict(data_dir, server, blind_actor).map_err(|error| {
+                            HqError::Sentence(format!(
+                                "keeper could not inspect held copies before pairing: {error}"
+                            ))
+                        })?;
+                    for name in disk_held {
+                        if !always.contains(&name) {
+                            merged.mark(&name, blind_actor);
+                        }
+                    }
                 }
             }
             Some(WaitingStaleState::Loaded(mem_ws)) => {
@@ -3418,17 +3504,25 @@ impl Hq {
                     if same_server {
                         let mut inner = lock(&self.inner);
                         if inner.server.as_ref() == Some(server) {
-                            if inner.waiting_stale.domains_unreadable() {
-                                // Keep `domains_unreadable: true` until
-                                // `restart()` or `apply_discovery` loads
-                                // `inner.domains`, so rollback cannot expose an
-                                // empty fallback to `publish()`.
-                                inner.waiting_stale = WaitingStaleState::Unreadable {
-                                    pending: std::collections::BTreeSet::new(),
-                                    domains_unreadable: true,
-                                };
-                            } else {
-                                inner.waiting_stale = WaitingStaleState::Loaded(updated);
+                            match &mut inner.waiting_stale {
+                                WaitingStaleState::Unreadable {
+                                    pending,
+                                    blind_always_listed,
+                                    ..
+                                } => {
+                                    // `updated` already persisted `pending` and
+                                    // blind-window markers to disk, but keep
+                                    // `Unreadable` until `restart()` or
+                                    // `apply_discovery` runs full recovery so
+                                    // rollback on a failed pairing can never
+                                    // bypass recovery or expose an empty
+                                    // domains fallback.
+                                    pending.clear();
+                                    *blind_always_listed = None;
+                                }
+                                WaitingStaleState::Loaded(_) => {
+                                    inner.waiting_stale = WaitingStaleState::Loaded(updated);
+                                }
                             }
                         }
                     }
