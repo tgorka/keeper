@@ -3,6 +3,9 @@
 //! an async caller runs them off the runtime's workers.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::AboutSubjectLink;
 
 /// Whose conversations a choice covers.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -169,6 +172,7 @@ pub trait Drives: Send + Sync {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
+                subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
                 partial: false,
                 stale: true,
                 stamp_after: String::new(),
@@ -177,6 +181,7 @@ pub trait Drives: Send + Sync {
         NeighbourDriveReply {
             files: vec![None; query.files.len()],
             notes: vec![None; query.notes.len()],
+            subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
             partial: false,
             stale: false,
             stamp_after,
@@ -194,6 +199,18 @@ pub trait Drives: Send + Sync {
     /// (incremented on shell rebind or local folder/left mutation).
     fn binding_revision(&self) -> u64 {
         0
+    }
+    /// Strictly read-only reverse lookup of saved conversations about or
+    /// linking to `target` on this device's currently held drives (Story 3.4).
+    /// Never opens read-write stores, adopts bindings, stats/reads supplied
+    /// paths, creates graph nodes, or mutates any replica or drive. Honors
+    /// `cancelled` cooperatively.
+    fn about_node(
+        &self,
+        _target: &AboutDriveTarget,
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<AboutDriveReply, AboutDriveError> {
+        Err(AboutDriveError::Unavailable)
     }
 }
 
@@ -241,11 +258,41 @@ pub struct NeighbourNoteRequest {
     pub target: NeighbourNoteTarget,
 }
 
-/// Batch read-only lookup for one conversation's changed files and named notes/people.
+/// Batch read-only lookup for one conversation's changed files, named
+/// notes/people, and bounded explicit subject operands (Stories 3.3 & 3.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NeighbourDriveQuery {
     pub files: Vec<NeighbourFileRequest>,
     pub notes: Vec<NeighbourNoteRequest>,
+    /// Bounded explicit canonical subject links verified against the same
+    /// active-target rules as [`Drives::about_node`] before applying the
+    /// per-thread subject cap (Story 3.4).
+    pub subjects: Vec<AboutSubjectLink>,
+}
+
+/// Outcome of verifying one bounded explicit subject operand in
+/// [`Drives::resolve_neighbours`] against a uniquely held server/domain
+/// (Story 3.4). Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum ResolvedNeighbourSubject {
+    /// Active target verified on this exact uniquely held `(server, domain)`.
+    Verified(AboutDriveTarget),
+    /// Target is absent, inactive, left, or broken on held drives (never
+    /// retained and never consumes a subject slot).
+    Absent,
+    /// Domain is duplicated across sources, unreadable, or incomplete so the
+    /// subject could not be resolved uniquely (marks partial; never retained).
+    Ambiguous,
+}
+
+impl std::fmt::Debug for ResolvedNeighbourSubject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Verified(_) => f.write_str("Verified(..)"),
+            Self::Absent => f.write_str("Absent"),
+            Self::Ambiguous => f.write_str("Ambiguous"),
+        }
+    }
 }
 
 /// Which kind of neighbour node a drive lookup resolved.
@@ -282,6 +329,8 @@ impl std::fmt::Debug for ResolvedNeighbourNode {
 pub struct NeighbourDriveReply {
     pub files: Vec<Option<ResolvedNeighbourNode>>,
     pub notes: Vec<Option<ResolvedNeighbourNode>>,
+    /// Positional verification results for [`NeighbourDriveQuery::subjects`].
+    pub subjects: Vec<ResolvedNeighbourSubject>,
     /// `true` when drives were not bound yet, any binding was incomplete, or any
     /// held domain/drive could not be read.
     pub partial: bool,
@@ -298,4 +347,170 @@ pub struct SessionFile {
     pub name: String,
     /// The file's text; `None` is a directory.
     pub content: Option<String>,
+}
+
+/// The target graph node for a read-only reverse drive lookup
+/// ([`Drives::about_node`], Story 3.4). Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AboutDriveTarget {
+    pub server: String,
+    pub domain: String,
+    pub node_id: String,
+}
+
+impl std::fmt::Debug for AboutDriveTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutDriveTarget").finish_non_exhaustive()
+    }
+}
+
+/// How a saved conversation file relates to an inspected node (Story 3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AboutDriveRelation {
+    /// Explicit canonical subject listed in `t3_about` frontmatter.
+    About,
+    /// Active outgoing `okf:links_to` edge from the saved Chat Log to the node.
+    LinksHere,
+}
+
+/// One verified saved Chat Log candidate returned by [`Drives::about_node`]
+/// (Story 3.4). Carries the manifest drive id and optional 1-based part number
+/// so the companion module can coalesce sequential parts on one drive, check
+/// project consistency, and clean/redact titles. Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct AboutDriveCandidate {
+    pub saved_node_id: String,
+    pub drive_id: String,
+    pub environment_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub part: Option<u32>,
+    pub relation: AboutDriveRelation,
+}
+
+impl std::fmt::Debug for AboutDriveCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutDriveCandidate")
+            .field("part", &self.part)
+            .field("relation", &self.relation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The target node's own saved conversation identity when the inspected node
+/// itself is a saved Chat Log file, so the companion module excludes its entire
+/// `(environment_id, thread_id)` pair including other parts (Story 3.4).
+/// Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AboutSavedSelf {
+    pub environment_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+}
+
+impl std::fmt::Debug for AboutSavedSelf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutSavedSelf").finish_non_exhaustive()
+    }
+}
+
+/// Opaque, strictly synchronous, in-memory freshness token captured alongside
+/// a verified [`AboutDriveReply`] stamp (Story 3.4).
+///
+/// Implementations MUST perform zero disk I/O, zero SQLite I/O, and zero
+/// blocking waits (no blocking mutex/rwlock acquisitions and no watch borrows)
+/// so the companion module can re-verify source identity and replica write
+/// generations synchronously after its final awaited settings read
+/// (outside listing and leaf locks).
+pub trait AboutSourceFreshness: Send + Sync {
+    /// Whether the captured source identity and replica write generation still
+    /// match their verified values, as far as it can be told without blocking.
+    fn look(&self) -> SourceLook;
+
+    /// Whether they were just now seen to match.
+    fn is_still_fresh(&self) -> bool {
+        self.look() == SourceLook::Fresh
+    }
+}
+
+/// What one look at a captured source tells ([`AboutSourceFreshness::look`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceLook {
+    /// It is as it was verified.
+    Fresh,
+    /// It was written, bound again or left since.
+    Changed,
+    /// Somebody else holds what it stands in, who may only be reading: nothing
+    /// is known of it yet.
+    Held,
+}
+
+impl SourceLook {
+    /// The waits between the looks at a source that is held. Whoever reads it
+    /// is done within the first ones; one held longer, as by a scan of the
+    /// disk, is refused after them all.
+    pub const HELD_WAITS: [std::time::Duration; 5] = [
+        std::time::Duration::from_millis(1),
+        std::time::Duration::from_millis(2),
+        std::time::Duration::from_millis(4),
+        std::time::Duration::from_millis(8),
+        std::time::Duration::from_millis(16),
+    ];
+}
+
+/// Strictly read-only reply from [`Drives::about_node`] (Story 3.4).
+/// Redacted in [`std::fmt::Debug`].
+#[derive(Clone, Default)]
+pub struct AboutDriveReply {
+    pub candidates: Vec<AboutDriveCandidate>,
+    pub target_saved: Option<AboutSavedSelf>,
+    pub stamp: String,
+    pub partial: bool,
+    /// Optional opaque synchronous in-memory freshness token verified right
+    /// before publication after all `.await` points complete.
+    pub source_freshness: Option<Arc<dyn AboutSourceFreshness>>,
+}
+
+impl PartialEq for AboutDriveReply {
+    fn eq(&self, other: &Self) -> bool {
+        self.candidates == other.candidates
+            && self.target_saved == other.target_saved
+            && self.stamp == other.stamp
+            && self.partial == other.partial
+    }
+}
+
+impl Eq for AboutDriveReply {}
+
+impl std::fmt::Debug for AboutDriveReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutDriveReply")
+            .field("candidates", &self.candidates.len())
+            .field("has_target_saved", &self.target_saved.is_some())
+            .field("partial", &self.partial)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why [`Drives::about_node`] did not return a reply (Story 3.4).
+/// Carries fixed variant names only: zero paths, URIs, titles, or identifiers.
+#[derive(Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AboutDriveError {
+    #[error("about_node_unavailable")]
+    Unavailable,
+    #[error("about_node_stale")]
+    Stale,
+    #[error("about_node_cancelled")]
+    Cancelled,
+}
+
+impl std::fmt::Debug for AboutDriveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("Unavailable"),
+            Self::Stale => f.write_str("Stale"),
+            Self::Cancelled => f.write_str("Cancelled"),
+        }
+    }
 }

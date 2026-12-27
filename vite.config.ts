@@ -4,6 +4,7 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { a2uiTrim } from "./scripts/vite-a2ui-trim";
 import { journeyCspPlugin } from "./scripts/vite-journey-csp";
+import { mobileCompanionTrim } from "./scripts/vite-mobile-companion-trim";
 import { pdfjsAssetsPlugin } from "./scripts/vite-pdfjs-assets";
 import { unlockCspPlugin } from "./scripts/vite-unlock-csp";
 
@@ -56,6 +57,7 @@ export default defineConfig(async () => ({
     tailwindcss(),
     mockShell,
     a2uiTrim({ apply: "build" }),
+    mobileCompanionTrim({ apply: "build" }),
     journeyCspPlugin(),
     unlockCspPlugin(),
     pdfjsAssetsPlugin(),

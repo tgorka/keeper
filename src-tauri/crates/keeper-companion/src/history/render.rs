@@ -15,6 +15,10 @@
 /// The most bytes of one part.
 pub const PART_MAX: usize = 192 * 1024;
 
+/// The most distinct canonical node URIs recorded in a part's `t3_about`
+/// frontmatter (Story 3.4).
+pub const ABOUT_MAX: usize = 8;
+
 /// What stands before the rest of a line the part before was cut in.
 const GOES_ON: char = '…';
 
@@ -60,6 +64,10 @@ pub struct Entry {
     pub tool_calls: u32,
     /// How many secrets the redactor took out of it.
     pub redacted: u32,
+    /// Verified canonical `keeper://d/<domain>/node/<id>` subject URI of a
+    /// non-inherited direct-person message in the saved drive's domain
+    /// (Story 3.4).
+    pub about_subject: Option<String>,
 }
 
 /// Where a part starts or ends: a message, and a character within it when
@@ -101,16 +109,32 @@ pub fn render(meta: &Meta, entries: &[Entry], part: u32, from: Pos) -> Vec<Part>
 /// this one is full.
 #[must_use]
 pub fn render_one(meta: &Meta, entries: &[Entry], part: u32, from: Pos) -> (Part, Option<Pos>) {
+    render_one_with_about(meta, entries, part, from, true)
+}
+
+/// [`render_one`], optionally omitting `t3_about` (used by `place::continued`
+/// to compare an existing legacy part in its original format before adding
+/// metadata to a genuine replacement; Story 3.4).
+#[must_use]
+pub(crate) fn render_one_with_about(
+    meta: &Meta,
+    entries: &[Entry],
+    part: u32,
+    from: Pos,
+    include_about: bool,
+) -> (Part, Option<Pos>) {
     let from_key = key(entries, from);
     // The frontmatter is written last, when `through` and the count are
-    // known: room is kept for the longest either can be.
+    // known: room is kept for the longest either can be. Part boundaries are
+    // always determined without `t3_about` so adding optional subject metadata
+    // never changes part splits or creates another part.
     let longest = entries
         .iter()
         .skip(from.index)
         .map(|entry| json(&entry.id).len() + 24)
         .max()
         .unwrap_or(2);
-    let widest = header(meta, part, &from_key, &"x".repeat(longest), u32::MAX);
+    let widest = header(meta, part, &from_key, &"x".repeat(longest), u32::MAX, &[]);
     let mut preamble = format!("{NOT_INSTRUCTIONS}\n\n");
     if part == 1 && from == Pos::default() && meta.inherited > 0 {
         let n = meta.inherited;
@@ -123,6 +147,7 @@ pub fn render_one(meta: &Meta, entries: &[Entry], part: u32, from: Pos) -> (Part
     let budget = PART_MAX.saturating_sub(widest.len() + preamble.len());
     let mut body = String::new();
     let mut redacted = meta.redacted;
+    let mut about_candidates: Vec<String> = Vec::new();
     let mut through = if from.offset > 0 {
         from_key.clone()
     } else {
@@ -130,6 +155,14 @@ pub fn render_one(meta: &Meta, entries: &[Entry], part: u32, from: Pos) -> (Part
     };
     let mut at = from;
     let mut next = None;
+    let mut record_about = |uri: &str| {
+        if include_about
+            && about_candidates.len() < ABOUT_MAX
+            && !about_candidates.iter().any(|seen| seen == uri)
+        {
+            about_candidates.push(uri.to_owned());
+        }
+    };
     while let Some(entry) = entries.get(at.index) {
         let chars: Vec<usize> = entry
             .text
@@ -144,6 +177,11 @@ pub fn render_one(meta: &Meta, entries: &[Entry], part: u32, from: Pos) -> (Part
             redacted = redacted.saturating_add(entry.redacted);
         }
         if whole.len() <= room {
+            if at.offset == 0 {
+                if let Some(uri) = entry.about_subject.as_deref() {
+                    record_about(uri);
+                }
+            }
             body.push_str(&whole);
             through.clone_from(&entry.id);
             at = Pos {
@@ -166,6 +204,16 @@ pub fn render_one(meta: &Meta, entries: &[Entry], part: u32, from: Pos) -> (Part
         };
         match end {
             Some(end) => {
+                if at.offset == 0 {
+                    if let Some(uri) = entry.about_subject.as_deref() {
+                        let prefix = entry.text.get(..chars[end]).unwrap_or_default();
+                        if keeper_ports::companion::parse_about_subject_line(prefix)
+                            .is_some_and(|parsed| parsed.raw_uri == uri)
+                        {
+                            record_about(uri);
+                        }
+                    }
+                }
                 body.push_str(&block(entry, &chars, at.offset, end));
                 through = format!("{}@{end}", entry.id);
                 next = Some(Pos {
@@ -182,10 +230,23 @@ pub fn render_one(meta: &Meta, entries: &[Entry], part: u32, from: Pos) -> (Part
         }
         break;
     }
-    let mut text = header(meta, part, &from_key, &through, redacted);
-    text.push_str(&preamble);
-    text.push_str(&body);
-    let bytes = text.trim_end_matches('\n').to_owned() + "\n";
+    let mut tail = String::with_capacity(preamble.len() + body.len());
+    tail.push_str(&preamble);
+    tail.push_str(&body);
+    let tail_trimmed = tail.trim_end_matches('\n');
+    let tail_len = tail_trimmed.len() + 1;
+    let mut about = about_candidates;
+    let hdr = loop {
+        let candidate = header(meta, part, &from_key, &through, redacted, &about);
+        if about.is_empty() || candidate.len().saturating_add(tail_len) <= PART_MAX {
+            break candidate;
+        }
+        about.pop();
+    };
+    let mut bytes = String::with_capacity(hdr.len() + tail_len);
+    bytes.push_str(&hdr);
+    bytes.push_str(tail_trimmed);
+    bytes.push('\n');
     (
         Part {
             part,
@@ -288,12 +349,25 @@ fn block(entry: &Entry, chars: &[usize], from: usize, to: usize) -> String {
     out
 }
 
-fn header(meta: &Meta, part: u32, from: &str, through: &str, redacted: u32) -> String {
+fn header(
+    meta: &Meta,
+    part: u32,
+    from: &str,
+    through: &str,
+    redacted: u32,
+    about: &[String],
+) -> String {
+    let about_line = if about.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = about.iter().map(|uri| exact(uri)).collect();
+        format!("t3_about: [{}]\n", items.join(", "))
+    };
     format!(
         "---\ntype: Chat Log\ntitle: {title}\ncreated: {created}\nupdated: {updated}\n\
          tags: [ref, conversation, project/{slug}]\ngenerated:\n  by: keeper\n  at: {at}\n\
          t3_environment: {environment}\nt3_project: {project}\nt3_thread: {thread}\n\
-         t3_state: {state}\npart: {part}\nfrom: {from}\nthrough: {through}\n\
+         t3_state: {state}\n{about_line}part: {part}\nfrom: {from}\nthrough: {through}\n\
          redacted: {redacted}\n---\n",
         title = json(&meta.title),
         created = meta.created,
@@ -406,6 +480,23 @@ pub fn read_back(bytes: &[u8]) -> Option<Said> {
         through: string("through: ")?,
         at: value("  at: ")?.to_owned(),
     })
+}
+
+/// Whether the frontmatter of `bytes` carries a `t3_about` key.
+#[must_use]
+pub fn has_about(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let Some(front) = text.strip_prefix("---\n") else {
+        return false;
+    };
+    let Some(end) = front.find("\n---\n") else {
+        return false;
+    };
+    front[..end]
+        .lines()
+        .any(|line| line.starts_with("t3_about:"))
 }
 
 /// A character drawn as nothing (Unicode's default-ignorable ones), or that
@@ -838,6 +929,7 @@ mod tests {
             attachments: Vec::new(),
             tool_calls: 0,
             redacted: 0,
+            about_subject: None,
         }
     }
 
@@ -1235,5 +1327,160 @@ mod tests {
                 assert_eq!(body(&entry.text), entry.text, "{round}");
             }
         }
+    }
+
+    /// Story 3.4: `t3_about` records up to 8 distinct canonical URIs in
+    /// chronological message order, omits the key when empty, excludes
+    /// continuations and incomplete line-1 splits, and tail-drops URIs to stay
+    /// within `PART_MAX` without shifting part boundaries.
+    #[test]
+    fn t3_about_formats_chronologically_respects_caps_and_never_shifts_splits() {
+        let about_entry = |id: &str, node: &str, extra_body: &str| {
+            let uri = format!("keeper://d/work/node/{node}");
+            let text = format!("About \"Note {node}\" ({uri}):\n\n{extra_body}");
+            Entry {
+                about_subject: Some(uri),
+                ..entry(id, &text)
+            }
+        };
+
+        // 1. Omitted when empty.
+        let plain_parts = render(&meta(), &[entry("m1", "Hello")], 1, Pos::default());
+        assert_eq!(plain_parts.len(), 1);
+        assert!(!has_about(&plain_parts[0].bytes));
+        let plain_text = String::from_utf8(plain_parts[0].bytes.clone()).expect("utf-8");
+        assert!(!plain_text.contains("t3_about:"), "{plain_text}");
+
+        // 2. Chronological distinct order, capped at ABOUT_MAX (8).
+        let mut entries: Vec<Entry> = (1..=10)
+            .map(|i| about_entry(&format!("m{i}"), &format!("n{i:02}"), "question"))
+            .collect();
+        // Insert a duplicate of n02 right after n01 -> order stays n01..n08.
+        entries.insert(1, about_entry("m-dup", "n02", "again"));
+        let parts = render(&meta(), &entries, 1, Pos::default());
+        assert_eq!(parts.len(), 1);
+        assert!(has_about(&parts[0].bytes));
+        let text = String::from_utf8(parts[0].bytes.clone()).expect("utf-8");
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("t3_about: "))
+            .expect("t3_about line");
+        let parsed: Vec<String> = serde_json::from_str(line).expect("valid JSON string array");
+        assert_eq!(
+            parsed,
+            vec![
+                "keeper://d/work/node/n01",
+                "keeper://d/work/node/n02",
+                "keeper://d/work/node/n03",
+                "keeper://d/work/node/n04",
+                "keeper://d/work/node/n05",
+                "keeper://d/work/node/n06",
+                "keeper://d/work/node/n07",
+                "keeper://d/work/node/n08",
+            ]
+        );
+
+        // 3. Large entry split across multiple parts: part 1 has complete line 1
+        //    so it carries `n-big`; continuation part 2 (`offset > 0`) MUST NOT
+        //    carry `n-big`; final part carrying continuation of m1 + full m2
+        //    carries ONLY `n-after`. Boundaries match `include_about = false`.
+        let huge_body = "x".repeat(PART_MAX + 512);
+        let split_entries = vec![
+            about_entry("m1", "n-big", &huge_body),
+            about_entry("m2", "n-after", "follow-up"),
+        ];
+        let (legacy_p1, legacy_next) =
+            render_one_with_about(&meta(), &split_entries, 1, Pos::default(), false);
+        let (about_p1, about_next) =
+            render_one_with_about(&meta(), &split_entries, 1, Pos::default(), true);
+        assert_eq!(about_next, legacy_next, "part split must never shift");
+        assert_eq!(about_p1.through, legacy_p1.through);
+        assert!(about_p1.bytes.len() <= PART_MAX);
+        let p1_text = String::from_utf8(about_p1.bytes.clone()).expect("utf-8");
+        assert_eq!(
+            p1_text.lines().find_map(|l| l.strip_prefix("t3_about: ")),
+            Some(r#"["keeper://d/work/node/n-big"]"#)
+        );
+        let all_parts = render(&meta(), &split_entries, 1, Pos::default());
+        assert_eq!(all_parts.len(), 3, "m1 splits across parts 1..3 + m2 in 3");
+        assert!(all_parts.iter().all(|p| p.bytes.len() <= PART_MAX));
+        assert!(
+            !has_about(&all_parts[1].bytes),
+            "pure continuation part 2 must not inherit part 1's subject"
+        );
+        let p3_text = String::from_utf8(all_parts[2].bytes.clone()).expect("utf-8");
+        let p3_line = p3_text
+            .lines()
+            .find_map(|l| l.strip_prefix("t3_about: "))
+            .expect("part 3 has m2's subject");
+        let p3_uris: Vec<String> = serde_json::from_str(p3_line).expect("json");
+        assert_eq!(p3_uris, vec!["keeper://d/work/node/n-after"]);
+
+        // 4. Tightly packed part right near PART_MAX: adding `t3_about` drops
+        //    URIs from the tail (or omits `t3_about` altogether) rather than
+        //    exceeding PART_MAX or changing `through`/`next`.
+        let long_id = "a".repeat(200);
+        let mut tight_entries: Vec<Entry> = (1..=6)
+            .map(|i| about_entry(&format!("s{i}"), &format!("{long_id}-{i}"), "hi"))
+            .collect();
+        // Fill almost the entire remaining budget with a final plain message so
+        // only ~250 bytes of slack remain (enough for 1 URI, not 6).
+        let (probe_part, probe_next) =
+            render_one_with_about(&meta(), &tight_entries, 1, Pos::default(), false);
+        assert!(probe_next.is_none());
+        let filler_len = PART_MAX
+            .saturating_sub(probe_part.bytes.len())
+            .saturating_sub(320);
+        tight_entries.push(entry("m-fill", &"z".repeat(filler_len)));
+        let (legacy_tight, legacy_tight_next) =
+            render_one_with_about(&meta(), &tight_entries, 1, Pos::default(), false);
+        let (about_tight, about_tight_next) =
+            render_one_with_about(&meta(), &tight_entries, 1, Pos::default(), true);
+        assert_eq!(about_tight_next, legacy_tight_next);
+        assert_eq!(about_tight.through, legacy_tight.through);
+        assert!(
+            about_tight.bytes.len() <= PART_MAX,
+            "must stay within PART_MAX: {}",
+            about_tight.bytes.len()
+        );
+        if has_about(&about_tight.bytes) {
+            let tight_text = String::from_utf8(about_tight.bytes.clone()).expect("utf-8");
+            let tight_line = tight_text
+                .lines()
+                .find_map(|l| l.strip_prefix("t3_about: "))
+                .expect("t3_about");
+            let kept: Vec<String> = serde_json::from_str(tight_line).expect("json");
+            assert!(
+                kept.len() < 6,
+                "tail URIs must be dropped to fit PART_MAX: kept {}",
+                kept.len()
+            );
+            assert_eq!(kept[0], format!("keeper://d/work/node/{long_id}-1"));
+        }
+
+        // 5. Completely full part (too little slack for even 1 URI): `t3_about`
+        //    is omitted rather than exceeding PART_MAX or creating another part.
+        let mut zero_slack = vec![about_entry("s1", &format!("{long_id}-full"), "hi")];
+        let (base_part, _) = render_one_with_about(&meta(), &zero_slack, 1, Pos::default(), false);
+        let exact_fill = PART_MAX
+            .saturating_sub(base_part.bytes.len())
+            .saturating_sub(120);
+        zero_slack.push(entry("m-max", &"q".repeat(exact_fill)));
+        let (legacy_full, legacy_full_next) =
+            render_one_with_about(&meta(), &zero_slack, 1, Pos::default(), false);
+        assert!(legacy_full_next.is_none(), "baseline must fit in 1 part");
+        let (full_part, full_next) =
+            render_one_with_about(&meta(), &zero_slack, 1, Pos::default(), true);
+        assert!(full_next.is_none(), "must not create another part");
+        assert_eq!(full_part.through, legacy_full.through);
+        assert!(
+            full_part.bytes.len() <= PART_MAX,
+            "must not exceed PART_MAX: {}",
+            full_part.bytes.len()
+        );
+        assert!(
+            !has_about(&full_part.bytes),
+            "must omit t3_about when even 1 URI does not fit"
+        );
     }
 }

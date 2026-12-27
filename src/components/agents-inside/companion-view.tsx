@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useListFolded } from "@/hooks/use-companion-inside";
 import { conversationKey, isFresh } from "@/lib/conversation-key";
+import { useFullScreenConversationObserver } from "@/lib/places/conversation-neighbours";
 import { useCompanion } from "@/lib/stores/companion";
 import { foldCompanion, useCompanionInside } from "@/lib/stores/companion-inside";
 import { useNewestToast } from "@/lib/stores/newest-toast";
@@ -82,6 +83,7 @@ function ToastBand() {
 }
 
 export default function CompanionView() {
+  useFullScreenConversationObserver();
   const { folded, narrow } = useListFolded();
   const picking = narrow && !folded;
   const asked = useCompanionInside((s) => s.needsAsked);

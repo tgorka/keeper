@@ -21,6 +21,11 @@ import { RiverContextMenu } from "../river-menu";
 import { fitControls, isPress, shownPress, TITLE_ROOM } from "./fit-controls";
 import type { FrameStore } from "./frame-store";
 
+export interface FrameFileControl extends FileControl {
+  /** Optional activation handler preserving keyboard vs pointer origin (story 3.4). */
+  runWithMeta?(button: HTMLElement, meta: { keyboard: boolean }): void;
+}
+
 export interface FileBarProps {
   store: FrameStore;
   room: FileRoom;
@@ -37,14 +42,17 @@ export interface FileBarProps {
   onRoom(room: FileRoom): void;
   /** Where the views of a text go. */
   onViews(slot: HTMLElement | null): void;
+  /** Optional frame-supplied controls (e.g. "Ask about this file") fitted alongside viewer controls. */
+  frameControls?: readonly FrameFileControl[];
   className?: string;
 }
 
 /** A press in the bar leaves the caret where it is, in the text. */
 const keepCaret = (event: { preventDefault(): void }) => event.preventDefault();
 
-function BarControl({ control }: { control: FileControl }) {
-  const { label, icon, text, strong, disabled, pressed, opens, keys, run } = control;
+function BarControl({ control }: { control: FrameFileControl }) {
+  const { label, icon, text, hint, strong, disabled, pressed, opens, keys, run, runWithMeta } =
+    control;
   const word = text ?? (icon === undefined ? label : undefined);
   return (
     <button
@@ -52,14 +60,20 @@ function BarControl({ control }: { control: FileControl }) {
       className="journey-file-control"
       data-strong={strong ? "" : undefined}
       aria-label={label}
-      title={label}
+      title={hint ?? label}
       aria-pressed={opens === undefined ? pressed : undefined}
       aria-expanded={opens === undefined ? undefined : pressed === true}
       aria-haspopup={opens}
       aria-keyshortcuts={keys}
       disabled={disabled}
       onMouseDown={keepCaret}
-      onClick={(event) => run(event.currentTarget)}
+      onClick={(event) => {
+        if (runWithMeta !== undefined) {
+          runWithMeta(event.currentTarget, { keyboard: event.detail === 0 });
+        } else {
+          run(event.currentTarget);
+        }
+      }}
     >
       {icon}
       {word !== undefined && <span>{word}</span>}
@@ -67,23 +81,35 @@ function BarControl({ control }: { control: FileControl }) {
   );
 }
 
-function entriesOf(controls: readonly FileControl[], more: () => HTMLElement): RiverMenuEntry[] {
+function entriesOf(
+  controls: readonly FrameFileControl[],
+  more: () => HTMLElement,
+): RiverMenuEntry[] {
   const out: RiverMenuEntry[] = [];
   controls.forEach((control, at) => {
-    const { id, label, icon, keys, disabled, pressed, opens, hint, group, run } = control;
+    const { id, label, icon, keys, disabled, pressed, opens, hint, group, run, runWithMeta } =
+      control;
     if (at > 0 && group !== controls[at - 1].group)
       out.push({ kind: "separator", id: `${id}-sep` });
+    const frameAsk = id === "ask-about-file";
     out.push({
       kind: "item",
       id,
       label,
       icon,
-      hint,
+      ...(frameAsk ? { title: hint } : { hint }),
       disabled,
       shortcut: keys === undefined ? undefined : shownPress(keys),
+      keyShortcuts: frameAsk ? keys : undefined,
       // What opens something is no switch: the menu goes, and that comes from More.
       ...(opens === undefined && pressed !== undefined ? { checked: pressed, stays: true } : {}),
-      onSelect: () => run(more()),
+      onSelect: (meta) => {
+        if (runWithMeta !== undefined) {
+          runWithMeta(more(), { keyboard: meta?.keyboard === true });
+        } else {
+          run(more());
+        }
+      },
     });
   });
   return out;
@@ -101,11 +127,24 @@ const joined = (...parts: RiverMenuEntry[][]): RiverMenuEntry[] =>
     .flatMap((part, at) => (at === 0 ? part : [{ kind: "separator", id: `part-${at}` }, ...part]));
 
 export function FileBar(props: FileBarProps) {
-  const { store, room, rooms, width, title, back, isDown, onBack, onRoom, onViews } = props;
+  const {
+    store,
+    room,
+    rooms,
+    width,
+    title,
+    back,
+    isDown,
+    onBack,
+    onRoom,
+    onViews,
+    frameControls = [],
+  } = props;
   const said = useSyncExternalStore(store.subscribe, store.said);
   const [menu, setMenu] = useState<RiverMenuState | null>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const { state, onPeople, host, viewer } = said;
+  const allControls = frameControls.length > 0 ? [...viewer, ...frameControls] : viewer;
   const { rename } = said.title ?? {};
   const firsts = host.filter(({ at }) => at !== "more");
   const ref = useRef<HTMLElement>(null);
@@ -134,9 +173,9 @@ export function FileBar(props: FileBarProps) {
     ...people.map((person) => person.name),
     // The two lines are one in the full room.
     ...(room === "full" ? [state?.words, ...firsts.map(({ id }) => id)] : []),
-    ...viewer.map(({ id, text }) => `${id} ${text}`),
+    ...allControls.map(({ id, text }) => `${id} ${text}`),
     "in the bar",
-    ...fitControls(viewer, space).bar.map(({ id }) => id),
+    ...fitControls(allControls, space).bar.map(({ id }) => id),
   ].join("\n");
   /**
    * How wide it has to be for the title to be whole, with everything there and then without the badge, once either was too
@@ -167,7 +206,7 @@ export function FileBar(props: FileBarProps) {
       window.removeEventListener("pointercancel", again, true);
     };
   }, [still]);
-  const { bar, more } = fitControls(viewer, space, ways === WAYS);
+  const { bar, more } = fitControls(allControls, space, ways === WAYS);
   /** The viewer hears its own keys; with the focus up here they are heard for it. */
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
     if (event.defaultPrevented) return;

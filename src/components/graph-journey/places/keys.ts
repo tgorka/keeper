@@ -6,6 +6,7 @@
  * `Alt ←` and on the mouse's own button by itself, and where keeper's chords are Alt (Linux,
  * `@/lib/chord`) `Alt 1` to `Alt 5` are its views, heard on the window.
  */
+import { linuxChords, readChord } from "@/lib/chord";
 import { isTyping } from "../layout";
 import { PIN_SLOTS } from "./contract";
 
@@ -84,6 +85,58 @@ export function placeKey(event: KeyPress): PlaceKey | null {
     default:
       return null;
   }
+}
+
+export type AskAboutKeyPress = KeyPress & {
+  keyCode?: number;
+  composedPath?: () => EventTarget[];
+};
+
+const EDITABLE_ANCESTOR =
+  'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"], [role="searchbox"], [role="combobox"], .cm-editor, .cm-content, .xterm, [data-terminal]';
+
+/** Whether `target` (or an ancestor) is an input, editor, textbox, CodeMirror, terminal, or viewer field. */
+export function isEditableTarget(target: EventTarget | null): boolean {
+  if (isTyping(target)) return true;
+  const el =
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  if (el === null) return false;
+  if (el instanceof HTMLElement && el.isContentEditable) return true;
+  return el.closest(EDITABLE_ANCESTOR) !== null;
+}
+
+function hasEditablePath(event: Pick<AskAboutKeyPress, "target" | "composedPath">): boolean {
+  if (isEditableTarget(event.target)) return true;
+  if (typeof event.composedPath !== "function") return false;
+  for (const node of event.composedPath()) {
+    if (node instanceof Element && isEditableTarget(node)) return true;
+  }
+  return false;
+}
+
+function isAskAboutChord(event: AskAboutKeyPress, linux: boolean): boolean {
+  if (!linux || !linuxChords()) return false;
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return false;
+  if (event.key !== "a" && event.key !== "A") return false;
+  if (!event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+  if (event.getModifierState?.("AltGraph") === true) return false;
+  const chord = readChord(event);
+  if (!chord.mod || chord.option) return false;
+  return !hasEditablePath(event);
+}
+
+/**
+ * Pure Linux `Alt+A` Ask-about-node predicate (story 3.4).
+ * Requires desktop Linux availability, plain Alt, literal `a`/`A` (no physical-key fallback),
+ * no AltGraph/Shift/Ctrl/Meta, no repeat/IME/Process/Dead/keyCode 229, and non-editable focus.
+ */
+export function isAskAboutKey(event: AskAboutKeyPress, linux: boolean): boolean {
+  return !event.repeat && isAskAboutChord(event, linux);
+}
+
+/** Whether `event` is a repeat of an `Alt+A` chord (used to suppress repeats of a taken press). */
+export function isAskAboutRepeat(event: AskAboutKeyPress, linux: boolean): boolean {
+  return event.repeat === true && isAskAboutChord(event, linux);
 }
 
 /**
