@@ -183,7 +183,7 @@ async fn a_view_refuses_what_it_cannot_write() {
         ),
         (
             json!({"kind": "set_view", "node_id": id(STONE), "sort": "a\"b"}),
-            "A view sorts by order, title, date or a property name.",
+            "A view sorts by updated, order, title, date or a property name.",
         ),
         (
             json!({"kind": "set_view", "node_id": id(ODD_EXTRA), "mode": "names"}),

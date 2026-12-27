@@ -57,14 +57,16 @@ import type { TopicListProps } from "./topic-list";
 import type { Finder, FinderHit, SearchScope } from "./use-finder";
 
 const SORT_OPTIONS = [
-  { id: "order", label: "Order" },
+  { id: "updated", label: "Updated" },
   { id: "date", label: "Date" },
   { id: "title", label: "Title" },
+  { id: "order", label: "Order" },
 ] as const;
 
 const SEARCH_SORT_OPTIONS = [
-  { id: "title", label: "Title" },
+  { id: "updated", label: "Updated" },
   { id: "date", label: "Date" },
+  { id: "title", label: "Title" },
 ] as const;
 
 /**
@@ -418,7 +420,7 @@ export function RiverStoneFace({
                 <span>
                   {(filtering ? SEARCH_SORT_OPTIONS : SORT_OPTIONS).find(
                     (o) => o.id === finder.sort,
-                  )?.label ?? "Order"}
+                  )?.label ?? "Updated"}
                 </span>
                 <ChevronDown className="size-3.5" aria-hidden />
                 <select
