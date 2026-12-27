@@ -38,7 +38,7 @@ use serde_json::{Map, Value};
 
 use crate::find::{self, Parsed, Scope};
 use crate::module::river_error;
-use crate::paths::{folders, rows_of_until, under};
+use crate::paths::{folders_until, rows_of_until, under};
 use crate::river::{self, Reader, RiverError, ACTIVE};
 use crate::ui::Graph;
 
@@ -122,9 +122,12 @@ pub fn search(
             return Err(asked::too_long());
         }
         let Some(ranking) = ranking else {
-            let mut answer = by_name(source, input, text)?;
+            let mut answer = by_name(source, input, text, until)?;
             answer.index.problem =
                 index.and_then(|index| index.problem(&input.target.server, &source.database));
+            if until.is_some_and(Until::over) {
+                return Err(asked::too_long());
+            }
             return Ok(answer);
         };
         if scope.is_none() {
@@ -158,7 +161,14 @@ pub fn search(
     if until.is_some_and(Until::over) {
         return Err(asked::too_long());
     }
-    let page = Page::of(&reader, &filters, scope.as_ref(), there).map_err(river_error)?;
+    let Some(page) =
+        Page::of(&reader, &filters, scope.as_ref(), there, until).map_err(river_error)?
+    else {
+        return Err(asked::too_long());
+    };
+    if until.is_some_and(Until::over) {
+        return Err(asked::too_long());
+    }
     answer.hits = page.hits;
     answer.count = page.count;
     answer.next = page.next;
@@ -239,7 +249,11 @@ impl Page {
         filters: &Parsed,
         scope: Option<&Scope>,
         there: There,
-    ) -> Result<Self, RiverError> {
+        until: Option<&Until>,
+    ) -> Result<Option<Self>, RiverError> {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
         let There {
             mut hits,
             mut files,
@@ -260,8 +274,15 @@ impl Page {
                 Now::File(id) => entries.push(id.clone()),
             }
         }
-        let mut placed = find::placed(reader, filters, scope, &nodes)?;
-        let mut folders = folders(reader, &entries)?;
+        let Some(mut placed) = find::placed(reader, filters, scope, &nodes, until)? else {
+            return Ok(None);
+        };
+        let Some(mut folders) = folders_until(reader, &entries, until)? else {
+            return Ok(None);
+        };
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
         // Read a moment after the ranked were: what went meanwhile is left
         // out here too.
         let hits = page
@@ -274,11 +295,11 @@ impl Page {
                 }
             })
             .collect();
-        Ok(Self {
+        Ok(Some(Self {
             hits,
             count,
             next: more.then(|| end.to_string()),
-        })
+        }))
     }
 }
 
@@ -443,10 +464,23 @@ fn of_file(
 
 /// One page of what `graph.find` finds: `text` as one piece in a title, a
 /// description or a property.
-fn by_name(source: &Source, input: &Search, text: &str) -> Result<GraphSearchVm, OpError> {
+fn by_name(
+    source: &Source,
+    input: &Search,
+    text: &str,
+    until: Option<&Until>,
+) -> Result<GraphSearchVm, OpError> {
+    if until.is_some_and(Until::over) {
+        return Err(asked::too_long());
+    }
     let text: String = text.chars().take(find::MAX_TEXT).collect();
     let asked = find::parse(&narrowed(input, Some(text.clone())))?.no_definitions();
-    let page = find::find(source, &asked).map_err(river_error)?;
+    let Some(page) = find::find_until(source, &asked, until).map_err(river_error)? else {
+        return Err(asked::too_long());
+    };
+    if until.is_some_and(Until::over) {
+        return Err(asked::too_long());
+    }
     let hits = page
         .groups
         .into_iter()

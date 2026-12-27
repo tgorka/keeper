@@ -1168,12 +1168,50 @@ async fn background_warmer_populates_private_db_without_transfers_and_stops_clea
         "private.db must never store filenames or note text"
     );
 
-    // Stopping stops both search and private warmer cleanly before replica shutdown.
+    // Stopping stops both search and private warmer cleanly and joins the
+    // managed worker thread so no replica or Hq handle outlives stop_search.
     let stop_core = Arc::new(core);
     let stop_ref = Arc::clone(&stop_core);
     tokio::task::spawn_blocking(move || stop_ref.stop_search())
         .await
         .expect("stop");
+    // Stress rapid bind + stop cycles on a fresh warmer to verify worker join
+    // deterministically releases every Arc<Hq> and Arc<dyn Replica> capture.
+    let sources = hq.sources();
+    let baseline_hq = Arc::strong_count(&hq);
+    let baseline_replica = Arc::strong_count(&sources[0].replica);
+    for _ in 0..8 {
+        let warmer = Arc::new(crate::private_warm::Warmer::default());
+        for _ in 0..4 {
+            warmer.bind(
+                crate::private_warm::WarmPlan {
+                    door: keeper_private::Door::unread(),
+                    server: TEST_SERVER.to_owned(),
+                    hq: Some(Arc::clone(&hq)),
+                    sources: sources.clone(),
+                },
+                Arc::clone(&shell),
+            );
+        }
+        let w = Arc::clone(&warmer);
+        tokio::task::spawn_blocking(move || w.stop())
+            .await
+            .expect("join stop");
+        assert_eq!(
+            Arc::strong_count(&hq),
+            baseline_hq,
+            "Warmer::stop must release every Arc<Hq> handle before returning"
+        );
+        assert_eq!(
+            Arc::strong_count(&sources[0].replica),
+            baseline_replica,
+            "Warmer::stop must release every Arc<dyn Replica> handle before returning"
+        );
+    }
+    drop(sources);
+    drop(ports);
+    drop(shell);
+    drop(stop_core);
     hq.shutdown().await;
 }
 

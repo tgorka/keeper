@@ -3144,3 +3144,167 @@ fn foreground_hidden_does_not_double_scan_or_thrash_after_hitting_looks_budget()
         "chunked queries on unchanged revision must not thrash read_here during RELOOK"
     );
 }
+
+#[test]
+fn concurrent_warming_during_foreground_read_here_does_not_leave_open_file_hidden() {
+    use std::sync::OnceLock;
+
+    /// Simulates a concurrent background warmer publishing the verdict for the
+    /// exact same content while foreground `read_here` is reading it, so
+    /// `judge_batch` in `read_here` observes zero fresh insertions.
+    struct RacingShelf {
+        text: String,
+        door: OnceLock<Door>,
+    }
+    impl Texts for RacingShelf {
+        fn here(&self, _: At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            if content == content_id(self.text.as_bytes()) {
+                if let Some(door) = self.door.get() {
+                    assert!(door.open_text(&self.text));
+                }
+                return Some(self.text.as_bytes().to_vec());
+            }
+            None
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let text = "Open note published concurrently.\n".to_owned();
+    let cid = content_id(text.as_bytes());
+    let tables = Arc::new(Tables::new());
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    tables.put(
+        "files_entries",
+        json!({"id": id("race"), "parent_id": id("root"), "name": "race.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": cid, "size": text.len()}),
+    );
+    let shelf = Arc::new(RacingShelf {
+        text,
+        door: OnceLock::new(),
+    });
+    let door = Door::new(None, shelf.clone());
+    let _ = shelf.door.set(door.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let lesser = door.source(SERVER, &source);
+
+    // Must be visible on the very first query AND on immediate follow-up queries.
+    for round in 0..2 {
+        let rows = lesser
+            .replica
+            .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            .expect("query");
+        assert_eq!(
+            rows.len(),
+            1,
+            "round {round}: concurrently judged open file must not stay hidden"
+        );
+        assert_eq!(rows[0]["id"], id("race"));
+    }
+}
+
+#[test]
+fn warm_here_yields_cooperatively_over_uncached_files_and_reports_persist_failures() {
+    use std::sync::atomic::AtomicBool;
+
+    let home = tempfile::tempdir().expect("home");
+    let tables = Arc::new(Tables::new());
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    for i in 0..300usize {
+        let text = format!("missing file {i}\n");
+        tables.put(
+            "files_entries",
+            json!({"id": format!("01M0000000000000000000{i:04}"), "parent_id": id("root"),
+                "name": format!("m{i}.md"), "kind": "file", "domain": DOMAIN,
+                "drive_key": "mine/notes", "lifecycle": "live",
+                "content_id": content_id(text.as_bytes()), "size": text.len()}),
+        );
+    }
+    let shelf = Arc::new(Shelf::default());
+    let door = Door::new(None, shelf.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables.clone(),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let stop = AtomicBool::new(false);
+    let mut yields = 0usize;
+    let out = door
+        .warm_here(SERVER, &source, &stop, || {
+            yields += 1;
+            true
+        })
+        .expect("warm uncached");
+    assert!(!out.stopped);
+    assert_eq!(out.judged, 0);
+    assert_eq!(out.persisted, 0);
+    assert_eq!(out.remaining, 300);
+    assert!(
+        yields >= 2,
+        "300 uncached probes must yield cooperatively at batch boundaries, got {yields}"
+    );
+
+    // Returning false on the first yield stops early.
+    let mut stopped_yields = 0usize;
+    let early = door
+        .warm_here(SERVER, &source, &stop, || {
+            stopped_yields += 1;
+            false
+        })
+        .expect("warm stop");
+    assert!(early.stopped);
+    assert_eq!(stopped_yields, 1);
+
+    // Unwritable backing database path distinguishes in-memory `judged` from `persisted == 0`.
+    let blocked_dir = home.path().join("blocked_db_dir");
+    std::fs::create_dir(&blocked_dir).expect("dir");
+    let local_text = "Readable open note\n";
+    let local_cid = content_id(local_text.as_bytes());
+    let tables2 = Arc::new(Tables::new());
+    tables2.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    tables2.put(
+        "files_entries",
+        json!({"id": id("local1"), "parent_id": id("root"), "name": "local.md", "kind": "file",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live",
+            "content_id": local_cid, "size": local_text.len()}),
+    );
+    let shelf2 = Arc::new(Shelf::default());
+    shelf2
+        .here
+        .lock()
+        .expect("here")
+        .insert(local_cid, local_text.as_bytes().to_vec());
+    let unwritable_door = Door::new(Some(&blocked_dir), shelf2);
+    let source2 = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables2,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let unwritable = unwritable_door
+        .warm_here(SERVER, &source2, &stop, || true)
+        .expect("warm with failed persist");
+    assert_eq!(unwritable.judged, 1);
+    assert_eq!(unwritable.persisted, 0);
+    assert_eq!(unwritable.remaining, 0);
+}

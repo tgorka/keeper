@@ -1320,6 +1320,205 @@ fn chunked_candidate_validation_stops_promptly_when_until_expires() {
         1,
         "must abort before chunk 2 once until expires"
     );
+
+    // Cancellation during page assembly (folder lookup) must also fail with
+    // `search_too_long` instead of returning `Ok`.
+    struct PageCancellingReplica {
+        inner: Arc<dyn Replica>,
+        off: Arc<AtomicBool>,
+        matched: Arc<AtomicBool>,
+        match_sql: &'static str,
+    }
+    impl Replica for PageCancellingReplica {
+        fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            if sql.contains(self.match_sql) {
+                self.matched.store(true, Ordering::SeqCst);
+                self.off.store(true, Ordering::SeqCst);
+            }
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn commit_with_blobs_superseding(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner
+                .commit_with_blobs_superseding(blobs, ops, earlier)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.row_unheard(table, row_id)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    // 1. Cancellation during folder resolution in `Page::of`.
+    w.rank(vec![hit(None, Some(LOOSE), 1_000_000, "umowa")]);
+    let page_off = Arc::new(AtomicBool::new(false));
+    let page_matched = Arc::new(AtomicBool::new(false));
+    let page_source = Source {
+        database: DB.to_owned(),
+        replica: Arc::new(PageCancellingReplica {
+            inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+            off: Arc::clone(&page_off),
+            matched: Arc::clone(&page_matched),
+            match_sql: "WITH RECURSIVE above",
+        }),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let page_until = Until {
+        at: Instant::now() + Duration::from_secs(60),
+        off: page_off,
+    };
+    let err = search(&page_source, &input, Some(&*w.told), Some(&page_until))
+        .expect_err("cancellation during page folder lookup must fail");
+    assert!(page_matched.load(Ordering::SeqCst), "folder query ran");
+    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(err.reason, "search_too_long");
+
+    // 2. Cancellation during name-only fallback (`index: None`).
+    let name_off = Arc::new(AtomicBool::new(false));
+    let name_matched = Arc::new(AtomicBool::new(false));
+    let name_source = Source {
+        database: DB.to_owned(),
+        replica: Arc::new(PageCancellingReplica {
+            inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+            off: Arc::clone(&name_off),
+            matched: Arc::clone(&name_matched),
+            match_sql: "FROM kg_nodes",
+        }),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let name_until = Until {
+        at: Instant::now() + Duration::from_secs(60),
+        off: name_off,
+    };
+    let err = search(&name_source, &input, None, Some(&name_until))
+        .expect_err("cancellation during name-only fallback must fail");
+    assert!(name_matched.load(Ordering::SeqCst), "name query ran");
+    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(err.reason, "search_too_long");
 }
 
 /// An index that is there and cannot be read.

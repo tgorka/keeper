@@ -143,6 +143,69 @@ pub fn judge_bytes(name: &str, bytes: &[u8]) -> bool {
     }
 }
 
+/// Outcome of one [`Judgements::judge_batch`] call, separating in-memory
+/// verdicts from durable SQLite persistence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BatchOutcome {
+    /// Number of previously unknown content ids newly judged in memory.
+    pub(crate) judged: usize,
+    /// Number of those verdicts durably persisted (equals `judged` when no
+    /// backing file is configured or the SQLite transaction succeeded; `0` if
+    /// opening or writing the database failed).
+    pub(crate) persisted: usize,
+}
+
+/// Sanitized error category for SQLite failures so database paths never appear
+/// in logs.
+fn sqlite_error_kind(error: &rusqlite::Error) -> &'static str {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) => match code.code {
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                "sqlite_busy"
+            }
+            rusqlite::ErrorCode::CannotOpen => "sqlite_cantopen",
+            rusqlite::ErrorCode::ReadOnly => "sqlite_readonly",
+            rusqlite::ErrorCode::DiskFull => "sqlite_full",
+            rusqlite::ErrorCode::SystemIoFailure => "sqlite_io",
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                "sqlite_corrupt"
+            }
+            rusqlite::ErrorCode::PermissionDenied => "sqlite_perm",
+            _ => "sqlite_error",
+        },
+        _ => "sqlite_error",
+    }
+}
+
+enum OpenError {
+    Io(std::io::ErrorKind),
+    Sqlite(rusqlite::Error),
+}
+
+impl OpenError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Io(std::io::ErrorKind::PermissionDenied) => "io_permission_denied",
+            Self::Io(std::io::ErrorKind::NotFound) => "io_not_found",
+            Self::Io(std::io::ErrorKind::AlreadyExists) => "io_already_exists",
+            Self::Io(_) => "io_error",
+            Self::Sqlite(error) => sqlite_error_kind(error),
+        }
+    }
+}
+
+impl From<std::io::Error> for OpenError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.kind())
+    }
+}
+
+impl From<rusqlite::Error> for OpenError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
+}
+
 /// The answers, all in memory and each written to the file as it is made.
 /// The SQLite file is opened lazily on first write when absent, so read-only
 /// invocations that judge no text never create files in the state directory.
@@ -164,7 +227,10 @@ impl Judgements {
             .and_then(|path| match open(path) {
                 Ok(opened) => Some(opened),
                 Err(error) => {
-                    tracing::warn!(%error, "which texts are private is not kept on this device");
+                    tracing::warn!(
+                        kind = error.kind(),
+                        "which texts are private is not kept on this device"
+                    );
                     None
                 }
             });
@@ -313,7 +379,10 @@ impl Judgements {
                 match open(path) {
                     Ok((conn, _)) => *slot = Some(conn),
                     Err(error) => {
-                        tracing::warn!(%error, "which texts are private is not kept on this device");
+                        tracing::warn!(
+                            kind = error.kind(),
+                            "which texts are private is not kept on this device"
+                        );
                     }
                 }
             }
@@ -330,7 +399,10 @@ impl Judgements {
                     ],
                 );
                 if let Err(error) = kept {
-                    tracing::warn!(%error, "an answer about a text is not kept on this device");
+                    tracing::warn!(
+                        kind = sqlite_error_kind(&error),
+                        "an answer about a text is not kept on this device"
+                    );
                 }
             }
         }
@@ -339,10 +411,10 @@ impl Judgements {
 
     /// Judge a batch of `(content, bytes)` pairs, verifying each SHA-256 content
     /// id and parsing its verdict outside the locks, then persisting all new
-    /// verdicts in one SQLite transaction. Returns how many new content ids were
-    /// judged. Never opens or creates the backing SQLite file when nothing new
-    /// is judged.
-    pub(crate) fn judge_batch(&self, items: &[(String, Vec<u8>)]) -> usize {
+    /// verdicts in one SQLite transaction. Reports both newly judged in-memory
+    /// contents and how many were durably persisted. Never opens or creates the
+    /// backing SQLite file when nothing new is judged.
+    pub(crate) fn judge_batch(&self, items: &[(String, Vec<u8>)]) -> BatchOutcome {
         let mut evaluated: Vec<(String, Verdict)> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for (content, bytes) in items {
@@ -355,7 +427,7 @@ impl Judgements {
             evaluated.push((content.clone(), read_bytes(bytes)));
         }
         if evaluated.is_empty() {
-            return 0;
+            return BatchOutcome::default();
         }
         let mut fresh: Vec<(String, Verdict)> = Vec::new();
         {
@@ -369,29 +441,42 @@ impl Judgements {
             }
         }
         if fresh.is_empty() {
-            return 0;
+            return BatchOutcome::default();
         }
-        self.moved.fetch_add(
-            u64::try_from(fresh.len()).unwrap_or(u64::MAX),
-            Ordering::AcqRel,
-        );
-        if let Some(path) = &self.path {
+        let judged = fresh.len();
+        self.moved
+            .fetch_add(u64::try_from(judged).unwrap_or(u64::MAX), Ordering::AcqRel);
+        let persisted = if let Some(path) = &self.path {
             let mut slot = self.file.lock().unwrap_or_else(PoisonError::into_inner);
             if slot.is_none() {
                 match open(path) {
                     Ok((conn, _)) => *slot = Some(conn),
                     Err(error) => {
-                        tracing::warn!(%error, "which texts are private is not kept on this device");
+                        tracing::warn!(
+                            kind = error.kind(),
+                            "which texts are private is not kept on this device"
+                        );
                     }
                 }
             }
             if let Some(file) = slot.as_mut() {
-                if let Err(error) = persist_batch(file, &fresh) {
-                    tracing::warn!(%error, "answers about texts are not kept on this device");
+                match persist_batch(file, &fresh) {
+                    Ok(()) => judged,
+                    Err(error) => {
+                        tracing::warn!(
+                            kind = sqlite_error_kind(&error),
+                            "answers about texts are not kept on this device"
+                        );
+                        0
+                    }
                 }
+            } else {
+                0
             }
-        }
-        fresh.len()
+        } else {
+            judged
+        };
+        BatchOutcome { judged, persisted }
     }
 }
 
@@ -420,7 +505,7 @@ pub(crate) fn content_id(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
 }
 
-fn open(path: &Path) -> Result<(Connection, HashMap<String, Verdict>), Box<dyn std::error::Error>> {
+fn open(path: &Path) -> Result<(Connection, HashMap<String, Verdict>), OpenError> {
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
@@ -700,13 +785,13 @@ mod tests {
         let judged = Judgements::at(Some(&path));
 
         // Empty or all-invalid/empty-content batches must not create private.db.
-        assert_eq!(judged.judge_batch(&[]), 0);
+        assert_eq!(judged.judge_batch(&[]), BatchOutcome::default());
         assert_eq!(
             judged.judge_batch(&[
                 (content_id(b""), Vec::new()),
                 (content_id(b"a"), b"wrong".to_vec()),
             ]),
-            0
+            BatchOutcome::default()
         );
         assert!(!path.exists(), "no-op batch must not create private.db");
         assert_eq!(judged.moved(), 0);
@@ -725,14 +810,24 @@ mod tests {
             (panel_cid.clone(), panel.clone()),
             (content_id(b"tampered"), b"other".to_vec()),
         ]);
-        assert_eq!(added, 3, "duplicates and mismatched hashes are skipped");
+        assert_eq!(
+            added,
+            BatchOutcome {
+                judged: 3,
+                persisted: 3,
+            },
+            "duplicates and mismatched hashes are skipped"
+        );
         assert_eq!(judged.moved(), 3);
         assert!(path.exists());
         assert!(judged.has(&open_cid));
         assert!(judged.has(&secret_cid));
         assert!(judged.has(&panel_cid));
         // Second batch with already-known contents adds nothing and does not bump moved.
-        assert_eq!(judged.judge_batch(&[(panel_cid.clone(), panel.clone())]), 0);
+        assert_eq!(
+            judged.judge_batch(&[(panel_cid.clone(), panel.clone())]),
+            BatchOutcome::default()
+        );
         assert_eq!(judged.moved(), 3);
         drop(judged);
 
@@ -746,6 +841,31 @@ mod tests {
         assert_eq!(
             reopened.open_for("board.panel.json", &panel_cid, Some(panel.len() as u64)),
             Some(true)
+        );
+
+        // When the backing path cannot be opened (e.g. a directory), verdicts
+        // are recorded in memory with `persisted == 0` and sanitized error kind
+        // contains no path.
+        let blocked_dir = home.path().join("cannot_open_dir");
+        std::fs::create_dir(&blocked_dir).expect("dir");
+        let err = match super::open(&blocked_dir) {
+            Ok(_) => panic!("directory cannot open"),
+            Err(err) => err,
+        };
+        assert!(
+            !err.kind().contains("cannot_open_dir") && !err.kind().contains('/'),
+            "sanitized error kind must never embed paths: {}",
+            err.kind()
+        );
+        let unwritable = Judgements::at(Some(&blocked_dir));
+        let payload = b"In-memory only.\n".to_vec();
+        let outcome = unwritable.judge_batch(&[(content_id(&payload), payload)]);
+        assert_eq!(
+            outcome,
+            BatchOutcome {
+                judged: 1,
+                persisted: 0,
+            }
         );
     }
 

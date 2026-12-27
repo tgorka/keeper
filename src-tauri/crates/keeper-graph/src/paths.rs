@@ -63,6 +63,18 @@ pub(crate) fn folders(
     reader: &Reader<'_>,
     entries: &[String],
 ) -> Result<HashMap<String, String>, RiverError> {
+    Ok(folders_until(reader, entries, None)?.unwrap_or_default())
+}
+
+/// [`folders`], stopping early and returning `Ok(None)` when `until` has passed.
+pub(crate) fn folders_until(
+    reader: &Reader<'_>,
+    entries: &[String],
+    until: Option<&Until>,
+) -> Result<Option<HashMap<String, String>>, RiverError> {
+    if until.is_some_and(Until::over) {
+        return Ok(None);
+    }
     // A drive's root is its own parent.
     let sql = format!(
         "WITH RECURSIVE above (entry, id, parent, name, depth) AS ( \
@@ -75,8 +87,11 @@ pub(crate) fn folders(
              WHERE a.id <> a.parent AND a.depth < {MAX_DEPTH}) \
          SELECT entry, name, id = parent AS root FROM above ORDER BY entry, depth DESC"
     );
+    let Some(rows) = rows_of_until(reader, &sql, entries, until)? else {
+        return Ok(None);
+    };
     let mut paths: HashMap<String, String> = HashMap::new();
-    for row in rows_of(reader, &sql, entries)? {
+    for row in rows {
         let (Some(entry), Some(name)) = (river::text(&row, "entry"), river::text(&row, "name"))
         else {
             continue;
@@ -90,7 +105,7 @@ pub(crate) fn folders(
             path.push_str(&name);
         }
     }
-    Ok(paths)
+    Ok(Some(paths))
 }
 
 /// Where the live `entry` is in its drive, without the drive's root, which is

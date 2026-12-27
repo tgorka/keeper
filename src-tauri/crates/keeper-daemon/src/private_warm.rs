@@ -1,25 +1,29 @@
 //! Quiet background warming of `private.db` for the held domains of a
 //! [`crate::Core`].
 //!
-//! Runs after a live binding starts (and again when replica rows move or
-//! previously uncached files arrive locally) so CLI/MCP queries such as
-//! `graph.search` over large drives do not stall on a cold judgement cache.
+//! Runs on a single managed background thread after a live binding starts (and
+//! again when replica rows move or previously uncached files arrive locally) so
+//! CLI/MCP queries such as `graph.search` over large drives do not stall on a
+//! cold judgement cache.
 //!
 //! - Reads strictly from this device's local cache and bound drive folders via
 //!   `Shell::open_files_here` (no network transfer, no sync subscription, and
-//!   no work when the server has removed this device).
+//!   no work once the server has removed this device).
 //! - Processes local files in small batches with a brief interruptible yield
-//!   between batches and logs only aggregate counts (never filenames or text).
-//! - Stops promptly on rebind, shutdown (`Core::stop_search`), or `Core::drop`
-//!   before replicas close.
+//!   between batches (on both cache hits and misses) and logs only aggregate
+//!   counts and sanitized error categories (never filenames, paths, or text).
+//! - Joins the single managed worker thread in [`Warmer::stop`] (called by
+//!   `Core::stop_search` and `Core::drop`) so every replica, `Hq`, and shell
+//!   handle owned by the warmer is guaranteed released before replicas close.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use keeper_files::Files;
 use keeper_hq_client::Hq;
-use keeper_ports::{LinkState, Source};
+use keeper_ports::{LinkState, ReplicaError, Source};
 use keeper_private::{At, Door, Texts};
 
 use crate::desktop::Shell;
@@ -59,33 +63,47 @@ pub(crate) struct WarmPlan {
     pub(crate) sources: Vec<Source>,
 }
 
-/// Manages quiet background `private.db` warming for one [`crate::Core`].
-pub(crate) struct Warmer {
-    held: Mutex<Held>,
-    moved: Condvar,
-    /// Held by the active worker thread so at most one binding warms at a time
-    /// and [`Warmer::stop`] waits for it to release all replica handles.
-    running: Mutex<()>,
+struct ActivePlan {
+    binding: u64,
+    cancel: Arc<AtomicBool>,
+    door: Door,
+    server: String,
+    hq: Arc<Hq>,
+    sources: Vec<Source>,
+    shell: Arc<dyn Shell>,
 }
 
-struct Held {
+/// Manages quiet background `private.db` warming for one [`crate::Core`] using
+/// at most one joined worker thread.
+///
+/// Lock order is strictly `worker` -> `state` (the worker thread locks `state`
+/// only and never touches `worker`).
+pub(crate) struct Warmer {
+    state: Mutex<State>,
+    moved: Condvar,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct State {
     binding: u64,
     stopped: bool,
     cancel: Arc<AtomicBool>,
+    pending: Option<ActivePlan>,
     passes: u64,
 }
 
 impl Default for Warmer {
     fn default() -> Self {
         Self {
-            held: Mutex::new(Held {
+            state: Mutex::new(State {
                 binding: 0,
                 stopped: false,
                 cancel: Arc::new(AtomicBool::new(false)),
+                pending: None,
                 passes: 0,
             }),
             moved: Condvar::default(),
-            running: Mutex::default(),
+            worker: Mutex::new(None),
         }
     }
 }
@@ -94,9 +112,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Held {
+impl State {
     fn wants(&self, binding: u64) -> bool {
         !self.stopped && self.binding == binding
+    }
+}
+
+/// Sanitized category for replica errors so no database paths enter logs.
+fn replica_error_kind(error: &ReplicaError) -> &'static str {
+    match error {
+        ReplicaError::Client(_) => "replica_client",
+        ReplicaError::Remote { .. } => "replica_remote",
+        ReplicaError::Rejected { .. } => "replica_rejected",
+        _ => "replica_error",
     }
 }
 
@@ -143,73 +171,100 @@ impl Default for DomainState {
 }
 
 impl Warmer {
-    /// Start quiet background warming for `plan`, cancelling any prior
-    /// binding's worker first. Returns immediately without blocking the caller.
+    /// Start or replace quiet background warming for `plan`, cancelling any
+    /// prior binding first. Returns immediately without blocking the caller.
     pub(crate) fn bind(self: &Arc<Self>, plan: WarmPlan, shell: Arc<dyn Shell>) {
-        let Some((binding, cancel)) = self.next() else {
-            return;
-        };
-        let Some(hq) = plan.hq.clone() else {
-            return;
-        };
-        if plan.server.is_empty() || plan.sources.is_empty() || hq.removed() {
+        let mut worker = lock(&self.worker);
+        let mut state = lock(&self.state);
+        if state.stopped {
             return;
         }
-        let warmer = Arc::clone(self);
-        let thread = std::thread::Builder::new().name("keeper-private-warm".to_owned());
-        let spawned = thread.spawn(move || {
-            warmer.run(binding, &cancel, &plan, &hq, &shell);
-        });
-        if let Err(error) = spawned {
-            tracing::warn!(%error, "private: background warming did not start");
-        }
-    }
-
-    fn next(&self) -> Option<(u64, Arc<AtomicBool>)> {
-        let mut held = lock(&self.held);
-        if held.stopped {
-            return None;
-        }
-        held.binding += 1;
-        held.cancel.store(true, Ordering::Release);
+        state.binding += 1;
+        state.cancel.store(true, Ordering::Release);
         let cancel = Arc::new(AtomicBool::new(false));
-        held.cancel = Arc::clone(&cancel);
-        let binding = held.binding;
+        state.cancel = Arc::clone(&cancel);
+        let binding = state.binding;
+
+        let active = plan
+            .hq
+            .filter(|hq| !plan.server.is_empty() && !plan.sources.is_empty() && !hq.removed())
+            .map(|hq| ActivePlan {
+                binding,
+                cancel,
+                door: plan.door,
+                server: plan.server,
+                hq,
+                sources: plan.sources,
+                shell,
+            });
+        state.pending = active;
+
+        if state.pending.is_some() && worker.is_none() {
+            let warmer = Arc::clone(self);
+            let thread = std::thread::Builder::new().name("keeper-private-warm".to_owned());
+            match thread.spawn(move || warmer.worker_loop()) {
+                Ok(handle) => *worker = Some(handle),
+                Err(error) => {
+                    state.pending = None;
+                    tracing::warn!(
+                        kind = ?error.kind(),
+                        "private: background warming did not start"
+                    );
+                }
+            }
+        }
         self.moved.notify_all();
-        Some((binding, cancel))
     }
 
     fn wants(&self, binding: u64) -> bool {
-        lock(&self.held).wants(binding)
+        lock(&self.state).wants(binding)
     }
 
     /// Pause gently between batches, returning `false` immediately if `binding`
     /// was superseded or stopped.
     fn pause_between_batches(&self, binding: u64) -> bool {
-        let held = lock(&self.held);
-        if !held.wants(binding) {
+        let state = lock(&self.state);
+        if !state.wants(binding) {
             return false;
         }
         if BATCH_PAUSE.is_zero() {
             return true;
         }
-        let (held, _) = self
+        let (state, _) = self
             .moved
-            .wait_timeout_while(held, BATCH_PAUSE, |held| held.wants(binding))
+            .wait_timeout_while(state, BATCH_PAUSE, |state| state.wants(binding))
             .unwrap_or_else(PoisonError::into_inner);
-        held.wants(binding)
+        state.wants(binding)
     }
 
-    fn run(
-        &self,
-        binding: u64,
-        cancel: &AtomicBool,
-        plan: &WarmPlan,
-        hq: &Arc<Hq>,
-        shell: &Arc<dyn Shell>,
-    ) {
-        let _active = lock(&self.running);
-        if !self.wants(binding) {
+    fn worker_loop(&self) {
+        loop {
+            let plan = {
+                let mut state = lock(&self.state);
+                loop {
+                    if state.stopped {
+                        state.pending = None;
+                        return;
+                    }
+                    if let Some(plan) = state.pending.take() {
+                        break plan;
+                    }
+                    state = self
+                        .moved
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            self.run_plan(&plan);
+            // Explicitly drop the plan before waiting for the next binding so
+            // no retired replica or Hq handle stays alive while idle.
+            drop(plan);
+        }
+    }
+
+    fn run_plan(&self, plan: &ActivePlan) {
+        let binding = plan.binding;
+        if !self.wants(binding) || plan.hq.removed() {
             return;
         }
         let mut states: Vec<DomainState> = plan
@@ -218,14 +273,15 @@ impl Warmer {
             .map(|_| DomainState::default())
             .collect();
         loop {
-            if !self.wants(binding) || hq.removed() {
+            if !self.wants(binding) || plan.hq.removed() {
                 return;
             }
             for (source, state) in plan.sources.iter().zip(states.iter_mut()) {
-                if !self.wants(binding) || hq.removed() {
+                if !self.wants(binding) || plan.hq.removed() {
                     return;
                 }
                 if source.replica.state().link == LinkState::Closed {
+                    state.next_retry_at = None;
                     continue;
                 }
                 let rows = source.replica.state().rows;
@@ -236,23 +292,32 @@ impl Warmer {
                     continue;
                 }
                 let texts = LocalDomainTexts {
-                    hq: Arc::clone(hq),
-                    shell: Arc::clone(shell),
+                    hq: Arc::clone(&plan.hq),
+                    shell: Arc::clone(&plan.shell),
                     domain: source.database.clone(),
                     files: OnceLock::new(),
                 };
                 let started = Instant::now();
                 match plan
                     .door
-                    .warm_here_with(&plan.server, source, &texts, cancel, || {
-                        self.pause_between_batches(binding)
+                    .warm_here_with(&plan.server, source, &texts, &plan.cancel, || {
+                        !plan.hq.removed() && self.pause_between_batches(binding)
                     }) {
                     Ok(warmed) => {
-                        if warmed.stopped {
+                        if warmed.stopped || plan.hq.removed() {
                             return;
                         }
                         state.last_rows = Some(rows);
                         state.remaining = warmed.remaining;
+                        if warmed.persisted < warmed.judged {
+                            tracing::warn!(
+                                target: "keeper::private",
+                                domain = %source.database,
+                                judged = warmed.judged,
+                                persisted = warmed.persisted,
+                                "private: judged local files in memory but persistence failed"
+                            );
+                        }
                         if warmed.judged > 0 {
                             state.backoff = REMAINING_INITIAL;
                             state.next_retry_at =
@@ -263,6 +328,7 @@ impl Warmer {
                                 target: "keeper::private",
                                 domain = %source.database,
                                 judged = warmed.judged,
+                                persisted = warmed.persisted,
                                 remaining = warmed.remaining,
                                 elapsed_ms,
                                 "private.warmed"
@@ -282,7 +348,7 @@ impl Warmer {
                         tracing::debug!(
                             target: "keeper::private",
                             domain = %source.database,
-                            %error,
+                            kind = replica_error_kind(&error),
                             "private: background warming deferred"
                         );
                         state.next_retry_at = Some(Instant::now() + state.backoff);
@@ -291,40 +357,49 @@ impl Warmer {
                 }
             }
             let now = Instant::now();
-            let wait_for = states
+            let wait_for = plan
+                .sources
                 .iter()
-                .filter_map(|state| state.next_retry_at)
+                .zip(states.iter())
+                .filter(|(source, _)| source.replica.state().link != LinkState::Closed)
+                .filter_map(|(_, state)| state.next_retry_at)
                 .map(|at| {
                     at.saturating_duration_since(now)
                         .max(Duration::from_millis(1))
                 })
                 .fold(IDLE_RECHECK, Duration::min);
-            let mut held = lock(&self.held);
-            held.passes += 1;
+            let mut state = lock(&self.state);
+            state.passes += 1;
             self.moved.notify_all();
-            if !held.wants(binding) {
+            if !state.wants(binding) {
                 return;
             }
-            let (held, _) = self
+            let (state, _) = self
                 .moved
-                .wait_timeout_while(held, wait_for, |held| held.wants(binding))
+                .wait_timeout_while(state, wait_for, |state| state.wants(binding))
                 .unwrap_or_else(PoisonError::into_inner);
-            if !held.wants(binding) {
+            if !state.wants(binding) {
                 return;
             }
         }
     }
 
-    /// Stop background warming for good and wait until any active pass drops
-    /// its replica handles. Blocking; completes within milliseconds.
+    /// Stop background warming for good and join the managed worker thread so
+    /// every replica, `Hq`, and shell handle is released before returning.
     pub(crate) fn stop(&self) {
-        {
-            let mut held = lock(&self.held);
-            held.stopped = true;
-            held.cancel.store(true, Ordering::Release);
+        let handle = {
+            let mut worker = lock(&self.worker);
+            let mut state = lock(&self.state);
+            state.stopped = true;
+            state.binding += 1;
+            state.cancel.store(true, Ordering::Release);
+            state.pending = None;
             self.moved.notify_all();
+            worker.take()
+        };
+        if let Some(handle) = handle {
+            let _ = handle.join();
         }
-        drop(lock(&self.running));
     }
 
     /// Wait until at least `target` warming passes have completed (or `timeout`
@@ -332,17 +407,17 @@ impl Warmer {
     #[cfg(test)]
     pub(crate) fn wait_passes(&self, target: u64, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
-        let mut held = lock(&self.held);
-        while held.passes < target && !held.stopped {
+        let mut state = lock(&self.state);
+        while state.passes < target && !state.stopped {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
             let (next, _) = self
                 .moved
-                .wait_timeout(held, left)
+                .wait_timeout(state, left)
                 .unwrap_or_else(PoisonError::into_inner);
-            held = next;
+            state = next;
         }
-        held.passes >= target
+        state.passes >= target
     }
 }

@@ -88,8 +88,12 @@ const AGAIN: usize = 5;
 /// Outcome of one quiet local background warming pass over a domain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Warmed {
-    /// Number of previously unjudged local contents persisted in this pass.
+    /// Number of previously unjudged local contents newly judged in memory.
     pub judged: usize,
+    /// Number of newly judged contents durably persisted to `private.db`
+    /// (equals `judged` when no backing database is configured or all writes
+    /// succeeded; lower when database open/write failed).
+    pub persisted: usize,
     /// Number of unread taggable entries still unjudged after this pass.
     pub remaining: usize,
     /// Whether the pass stopped early because `stop` became true or the caller
@@ -747,7 +751,9 @@ impl Door {
         let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(JUDGE_BATCH);
         let mut batch_seen: HashSet<String> = HashSet::with_capacity(JUDGE_BATCH);
         let mut batch_bytes: usize = 0;
+        let mut attempts: usize = 0;
         let mut judged: usize = 0;
+        let mut persisted: usize = 0;
         let mut stopped = false;
 
         for item in &unread {
@@ -763,24 +769,35 @@ impl Door {
                 domain,
                 entry: &item.entry,
             };
+            attempts += 1;
             if let Some(bytes) = texts.here(at, &item.content, item.max_bytes) {
                 batch_bytes = batch_bytes.saturating_add(bytes.len());
                 batch_seen.insert(item.content.clone());
                 batch.push((item.content.clone(), bytes));
-                if batch.len() >= JUDGE_BATCH || batch_bytes >= JUDGE_BATCH_BYTES {
-                    judged += self.inner.judged.judge_batch(&batch);
+            }
+            if batch.len() >= JUDGE_BATCH
+                || batch_bytes >= JUDGE_BATCH_BYTES
+                || attempts >= JUDGE_BATCH
+            {
+                if !batch.is_empty() {
+                    let out = self.inner.judged.judge_batch(&batch);
+                    judged += out.judged;
+                    persisted += out.persisted;
                     batch.clear();
                     batch_seen.clear();
                     batch_bytes = 0;
-                    if stop.load(Ordering::Relaxed) || !between_batches() {
-                        stopped = true;
-                        break;
-                    }
+                }
+                attempts = 0;
+                if stop.load(Ordering::Relaxed) || !between_batches() {
+                    stopped = true;
+                    break;
                 }
             }
         }
         if !batch.is_empty() {
-            judged += self.inner.judged.judge_batch(&batch);
+            let out = self.inner.judged.judge_batch(&batch);
+            judged += out.judged;
+            persisted += out.persisted;
         }
         let remaining = unread
             .iter()
@@ -788,6 +805,7 @@ impl Door {
             .count();
         Ok(Warmed {
             judged,
+            persisted,
             remaining,
             stopped,
         })
@@ -886,7 +904,10 @@ impl Inner {
                 }
                 let looked = self.read_here(server, domain, &stands.hidden.unread);
                 let capped_at = looked.capped.then(Instant::now);
-                if !looked.judged {
+                // Re-read the counter after `read_here`: a concurrent warmer may
+                // have published verdicts while `read_here` ran so `looked.judged`
+                // was false even though `judged.moved()` advanced.
+                if !looked.judged && self.judged.moved() == stands.judged {
                     let result = (Arc::clone(&stands.hidden), stands.revision.clone());
                     if let Some(entry) = kept.as_mut() {
                         entry.capped_at = capped_at;
@@ -895,11 +916,15 @@ impl Inner {
                 }
                 let rows = Arc::clone(&stands.rows);
                 let revision = stands.revision.clone();
+                // Stamp `Kept.judged` with the generation captured *before*
+                // `Hidden::of` so any concurrent judgement made during rebuild
+                // still invalidates the snapshot on the next read.
+                let built_at = self.judged.moved();
                 let hidden = Arc::new(Hidden::of(&rows, &self.judged));
                 *kept = Some(Kept {
                     revision: revision.clone(),
                     rows,
-                    judged: self.judged.moved(),
+                    judged: built_at,
                     hidden: Arc::clone(&hidden),
                     capped_at,
                 });
@@ -908,11 +933,13 @@ impl Inner {
             let rows = Arc::clone(&stands.rows);
             let revision = stands.revision.clone();
             let mut capped_at = stands.capped_at.filter(|at| at.elapsed() < RELOOK);
+            let mut built_at = self.judged.moved();
             let mut hidden = Hidden::of(&rows, &self.judged);
             if !hidden.unread.is_empty() && capped_at.is_none() {
                 let looked = self.read_here(server, domain, &hidden.unread);
                 capped_at = looked.capped.then(Instant::now);
-                if looked.judged {
+                if looked.judged || self.judged.moved() != built_at {
+                    built_at = self.judged.moved();
                     hidden = Hidden::of(&rows, &self.judged);
                 }
             }
@@ -920,7 +947,7 @@ impl Inner {
             *kept = Some(Kept {
                 revision: revision.clone(),
                 rows,
-                judged: self.judged.moved(),
+                judged: built_at,
                 hidden: Arc::clone(&hidden),
                 capped_at,
             });
@@ -928,12 +955,14 @@ impl Inner {
         }
         let (rows, revision) = Rows::read(replica)?;
         let rows = Arc::new(rows);
+        let mut built_at = self.judged.moved();
         let mut hidden = Hidden::of(&rows, &self.judged);
         let mut capped_at = None;
         if !hidden.unread.is_empty() {
             let looked = self.read_here(server, domain, &hidden.unread);
             capped_at = looked.capped.then(Instant::now);
-            if looked.judged {
+            if looked.judged || self.judged.moved() != built_at {
+                built_at = self.judged.moved();
                 hidden = Hidden::of(&rows, &self.judged);
             }
         }
@@ -941,7 +970,7 @@ impl Inner {
         *kept = Some(Kept {
             revision: revision.clone(),
             rows,
-            judged: self.judged.moved(),
+            judged: built_at,
             hidden: Arc::clone(&hidden),
             capped_at,
         });
@@ -982,7 +1011,7 @@ impl Inner {
                     batch_seen.insert(unread.content.clone());
                     batch.push((unread.content.clone(), bytes));
                     if batch.len() >= JUDGE_BATCH || batch_bytes >= JUDGE_BATCH_BYTES {
-                        judged |= self.judged.judge_batch(&batch) > 0;
+                        judged |= self.judged.judge_batch(&batch).judged > 0;
                         batch.clear();
                         batch_seen.clear();
                         batch_bytes = 0;
@@ -994,7 +1023,7 @@ impl Inner {
             }
         }
         if !batch.is_empty() {
-            judged |= self.judged.judge_batch(&batch) > 0;
+            judged |= self.judged.judge_batch(&batch).judged > 0;
         }
         ReadHere { judged, capped }
     }
