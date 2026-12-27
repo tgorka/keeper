@@ -874,4 +874,178 @@ describe("window-end typed flush (Story 1.4, AD-18)", () => {
       vi.useRealTimers();
     }
   });
+
+  it("revalidates already-started panels on delayed first HQ status, preserves newer edits when dismiss/shutdown joins an old failed save, and blocks shutdown ack on live deletion (R901, R905, R916)", async () => {
+    vi.useFakeTimers();
+    try {
+      const status: HqStatusVm = {
+        server: "https://hq.example.test",
+        phase: "paired",
+        device: { name: "desktop", clientId: "dev-1" },
+        databases: [],
+        devices: [],
+        waitingHere: 0,
+        sentence: "",
+        offer: null,
+        signIn: { state: "unavailable", namePending: false, sentence: null },
+      };
+
+      // 1. R905: delayed first hqStatusSubscribe callback after mirror startup revalidates panels,
+      //    while subsequent identical snapshots remain no-ops.
+      {
+        let deliver!: (vm: HqStatusVm) => void;
+        let releaseSub!: () => void;
+        const subGate = new Promise<void>((resolve) => {
+          releaseSub = resolve;
+        });
+        vi.mocked(hqStatusSubscribe).mockImplementation(async (cb) => {
+          deliver = cb;
+          await subGate;
+          return "hq-delayed-sub";
+        });
+        const base = createMemoryA2uiTransport();
+        base.setOwner("A");
+        base.agent.upsert("delayed_status_panel", { components: FORM });
+        base.seedTyped("delayed_status_panel", { "/draft/note": "A-only" });
+        let reads = 0;
+        const tracked: A2uiTransport = {
+          subscribe: base.transport.subscribe,
+          call: async (op, input) => {
+            if (op === "a2ui.typed_get") {
+              reads += 1;
+            }
+            return base.transport.call(op, input);
+          },
+        };
+        resetA2uiAppForTest(tracked);
+        startA2uiSurfaces();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(a2uiApp().draft("delayed_status_panel")).toEqual({ note: "A-only" });
+        expect(reads).toBe(1);
+
+        base.setOwner("B");
+        const nextStatus: HqStatusVm = {
+          ...status,
+          device: { name: "desktop", clientId: "dev-2" },
+        };
+        deliver(nextStatus);
+        releaseSub();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(a2uiApp().draft("delayed_status_panel")).toBeUndefined();
+        expect(reads).toBe(2);
+
+        // Identical subsequent snapshots remain no-ops.
+        deliver({ ...nextStatus, waitingHere: 1 });
+        deliver({ ...nextStatus });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(reads).toBe(2);
+      }
+
+      // 2. R901 (dismiss & shutdown): joining an older failed save withholds dismissal /
+      //    windowEndSaid while draining/scheduling the newer edit without stranding it.
+      for (const join of ["dismiss", "shutdown"] as const) {
+        vi.mocked(hqStatusSubscribe).mockImplementation(async () => "hq-r901-sub");
+        let say!: (word: EndingVm) => void;
+        vi.mocked(windowEndFollow).mockImplementation(async (cb) => {
+          say = cb;
+          return 17;
+        });
+        vi.mocked(windowEndSaid).mockClear();
+
+        let releaseFail!: () => void;
+        const failGate = new Promise<void>((resolve) => {
+          releaseFail = resolve;
+        });
+        const base = createMemoryA2uiTransport();
+        base.setOwner("A");
+        base.agent.upsert("r901_panel", { components: FORM });
+        let writes = 0;
+        const wrapped: A2uiTransport = {
+          subscribe: base.transport.subscribe,
+          call: async (op, input) => {
+            const wn = op === "a2ui.typed_keep" ? ++writes : 0;
+            const ans = await base.transport.call(op, input);
+            if (wn === 1) {
+              await failGate;
+              throw new Error("lost first reply");
+            }
+            return ans;
+          },
+        };
+        resetA2uiAppForTest(wrapped);
+        startA2uiSurfaces();
+        await vi.advanceTimersByTimeAsync(0);
+
+        a2uiApp().rememberDraft("r901_panel", { note: "one" });
+        await vi.advanceTimersByTimeAsync(2_100);
+        expect(base.peekTyped("r901_panel")).toEqual({ "/draft/note": "one" });
+        a2uiApp().rememberDraft("r901_panel", { note: "two" });
+
+        const stopEnd = join === "shutdown" ? followEnd() : () => {};
+        try {
+          const joined =
+            join === "dismiss"
+              ? dismissA2uiSurface("r901_panel")
+              : say({ page: 17, token: 18, keep: false });
+          await vi.advanceTimersByTimeAsync(0);
+          releaseFail();
+          await vi.advanceTimersByTimeAsync(0);
+          if (join === "dismiss") {
+            expect(await joined).toBe(false);
+            expect(base.calls.some((c) => c.operation === "a2ui.surface_delete")).toBe(false);
+          } else {
+            expect(windowEndSaid).not.toHaveBeenCalled();
+          }
+          expect(a2uiApp().draft("r901_panel")).toEqual({ note: "two" });
+          await vi.advanceTimersByTimeAsync(6_000);
+          expect(base.peekTyped("r901_panel")).toEqual({ "/draft/note": "two" });
+          expect(writes).toBe(2);
+          expect(a2uiApp().hasPendingTyped("r901_panel")).toBe(false);
+        } finally {
+          stopEnd();
+        }
+      }
+
+      // 3. R916: shutdown writer cannot confirm a late locked edit lost to live deletion.
+      {
+        let say!: (word: EndingVm) => void;
+        vi.mocked(windowEndFollow).mockImplementation(async (cb) => {
+          say = cb;
+          return 19;
+        });
+        vi.mocked(windowEndSaid).mockClear();
+
+        const base = createMemoryA2uiTransport();
+        base.setOwner("A");
+        base.agent.upsert("r916_panel", { components: FORM });
+        base.setLocked(true);
+        resetA2uiAppForTest(base.transport);
+        startA2uiSurfaces();
+        await vi.advanceTimersByTimeAsync(0);
+
+        let releaseOther!: () => void;
+        const otherGate = new Promise<void>((resolve) => {
+          releaseOther = resolve;
+        });
+        const unregisterOther = writesWhenAsked(() => otherGate);
+        const stopEnd = followEnd();
+        try {
+          say({ page: 19, token: 20, keep: false });
+          await vi.advanceTimersByTimeAsync(0);
+          a2uiApp().rememberDraft("r916_panel", { note: "late-before-delete" });
+          base.agent.remove("r916_panel");
+          await vi.advanceTimersByTimeAsync(0);
+          releaseOther();
+          await vi.advanceTimersByTimeAsync(0);
+          expect(base.peekTyped("r916_panel")).toBeNull();
+          expect(windowEndSaid).not.toHaveBeenCalled();
+        } finally {
+          stopEnd();
+          unregisterOther();
+        }
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

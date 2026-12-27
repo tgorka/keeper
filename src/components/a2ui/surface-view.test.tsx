@@ -1506,4 +1506,69 @@ describe("a rendered A2UI surface over the mirror", () => {
       mirror.dispose();
     }
   });
+
+  it("rebinding a former scalar draft path to an array or object container throws no renderer error and sends the new child value (R922)", async () => {
+    const flushTick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const rootForm = (firstPath: string, secondPath: string): Record<string, unknown>[] => [
+      { id: "root", component: "Column", children: ["first", "second", "send"] },
+      { id: "first", component: "TextField", label: "First", value: { "@path": firstPath } },
+      { id: "second", component: "TextField", label: "Second", value: { "@path": secondPath } },
+      {
+        id: "send",
+        component: "Button",
+        label: "Send",
+        action: { event: { name: "send", context: { data: { "@path": "/draft" } } } },
+      },
+    ];
+
+    for (const target of [
+      {
+        surfaceId: "scalar_to_array",
+        initial: rootForm("/draft/rows", "/draft/b"),
+        rebound: rootForm("/draft/rows/0", "/draft/rows/1"),
+        disk: { "/draft/rows": "old" },
+        expected: { data: { rows: ["fresh"] } },
+      },
+      {
+        surfaceId: "scalar_to_object",
+        initial: rootForm("/draft/user", "/draft/b"),
+        rebound: rootForm("/draft/user/first", "/draft/user/last"),
+        disk: { "/draft/user": "old" },
+        expected: { data: { user: { first: "fresh" } } },
+      },
+    ]) {
+      const fake = createMemoryA2uiTransport();
+      fake.setOwner("alpha");
+      fake.agent.upsert(target.surfaceId, { components: target.initial });
+      fake.seedTyped(target.surfaceId, target.disk);
+      const mirror = createA2uiMirror(fake.transport, { report: vi.fn() });
+      mirror.start();
+      await flushTick();
+      const { unmount } = await act(async () => render(view(mirror, target.surfaceId)));
+      await act(async () => {
+        fake.agent.upsert(target.surfaceId, { components: target.rebound });
+        await flushTick();
+      });
+      const errors: string[] = [];
+      const onError = (event: ErrorEvent) => {
+        errors.push(event.message);
+        event.preventDefault();
+      };
+      window.addEventListener("error", onError);
+      try {
+        await type("First", "fresh");
+        await act(async () => {
+          fireEvent.click(screen.getByRole("button", { name: "Send" }));
+          await flushTick();
+        });
+      } finally {
+        window.removeEventListener("error", onError);
+      }
+      expect(errors).toEqual([]);
+      expect(fake.actions[0]?.context).toEqual(target.expected);
+      expect(fake.peekTyped(target.surfaceId)).toBeNull();
+      unmount();
+      mirror.dispose();
+    }
+  });
 });

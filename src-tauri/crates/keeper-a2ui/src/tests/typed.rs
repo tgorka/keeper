@@ -5366,3 +5366,354 @@ fn round8_dense_reclassification_and_physical_stored_limits() {
         assert_eq!((oldest_left, tampered_left), (1, 0));
     }
 }
+
+/// Round 9b-2: enforce exact physical `"typed"` JSON span limits on saved-file
+/// import (`state_check` & `surface_restore`) matching SQLite's
+/// `parse_kept_typed`, and automatically fall back to compact serialization in
+/// `state_export` whenever pretty-printing `"typed"` would cross either physical
+/// limit (`STORED_TYPED_RAW_MAX_BYTES = 163,840` or
+/// `effective_typed_bytes <= 65,536`).
+#[test]
+fn round9_saved_file_physical_typed_span_and_compact_export_fallback() {
+    let max_bytes = usize::try_from(LIMITS.typed_max_bytes).expect("usize");
+
+    // 1. Dense exports with 21,846 nulls (131,074-byte compact `typed`) and
+    //    28,000 nulls (149,536-byte compact `typed`) automatically fall back to
+    //    compact serialization, pass `state_check` + `surface_restore`, and
+    //    reject inserting even a single space into the compact `"typed"` map.
+    for null_count in [21_846_usize, 28_000_usize] {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+        let db = Connection::open(dir.path().join("a2ui/a2ui.db")).expect("db");
+        let id = "dense_export";
+        let token = store
+            .surface_upsert(Caller::Agent, form_upsert(id))
+            .expect("upsert")
+            .owner_token;
+
+        // 32,759 single-digit elements occupy exactly 65,536 bytes in compact JSON.
+        let positions: Vec<usize> = (0..32_759)
+            .filter(|v| {
+                if null_count == 21_846 {
+                    v % 4 != 3
+                } else {
+                    *v < 28_000
+                }
+            })
+            .take(null_count)
+            .collect();
+        assert_eq!(positions.len(), null_count);
+        let mut arr = vec![json!(1); 32_759];
+        for &i in &positions {
+            arr[i] = json!(0);
+        }
+        let mut expected = object(json!({"/draft/items": arr}));
+        assert_eq!(serde_json::to_vec(&expected).expect("len").len(), max_bytes);
+
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: id.to_owned(),
+                turn: turn_for(&store, id),
+                typed: expected.clone(),
+            })
+            .expect("keep");
+
+        let epoch: i64 = db
+            .query_row(
+                "SELECT epoch FROM surface WHERE surface_id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .expect("epoch");
+        let epoch = u64::try_from(epoch).expect("u64");
+        for (rev, chunk) in (2_u64..).zip(positions.chunks(2_000)) {
+            let paths: Vec<Value> = chunk
+                .iter()
+                .map(|i| json!({"@path": format!("/draft/items/{i}")}))
+                .collect();
+            let def = json!({
+                "catalog_id": "keeper:a2ui/v2",
+                "components": [{"component": "TextField", "id": "root", "secret": true, "value": paths}],
+            })
+            .to_string();
+            assert_eq!(
+                store.arrive(Arrival {
+                    surface_id: id.to_owned(),
+                    remote: Remote::Surface {
+                        epoch,
+                        definition_rev: rev,
+                        title: Some("reclassified".to_owned()),
+                        definition: Some(def),
+                    },
+                }),
+                Receipt::Applied
+            );
+            for &i in chunk {
+                expected["/draft/items"][i] = Value::Null;
+            }
+        }
+
+        let mut drawable = form_upsert(id);
+        drawable.owner_token = token;
+        drawable.state = None;
+        store
+            .surface_upsert(Caller::Agent, drawable)
+            .expect("drawable");
+
+        let exported = store
+            .state_export(
+                Caller::Person,
+                StateExportInput {
+                    surface_id: id.to_owned(),
+                    owner_token: None,
+                    tags: None,
+                    include_typed: Some(true),
+                },
+            )
+            .expect("export")
+            .text;
+
+        // Compact fallback: single JSON line plus trailing newline, well below
+        // pretty-printed ~378 KB.
+        assert_eq!(
+            exported.lines().count(),
+            1,
+            "dense export with {null_count} nulls must fall back to compact JSON"
+        );
+        let expected_typed_len = max_bytes + 3 * null_count;
+        assert_eq!(
+            serde_json::to_string(&expected).expect("compact").len(),
+            expected_typed_len
+        );
+        assert!(
+            exported.len() < 160_000,
+            "compact file len={}",
+            exported.len()
+        );
+
+        let checked = store
+            .state_check(&StateCheckInput {
+                text: Some(exported.clone()),
+                kept_id: None,
+            })
+            .expect("check");
+        assert!(
+            checked.drawable && checked.parts.is_none(),
+            "null_count={null_count} reason={:?}",
+            checked.reason
+        );
+        assert_eq!(
+            checked.saved.expect("saved").typed.as_ref(),
+            Some(&expected)
+        );
+        let restored = store
+            .surface_restore(&SurfaceRestoreInput {
+                text: Some(exported.clone()),
+                kept_id: None,
+                here: None,
+            })
+            .expect("restore");
+        assert_eq!(
+            store
+                .typed_get(TypedGetInput {
+                    surface_id: restored.surface_id,
+                })
+                .expect("restored typed")
+                .typed,
+            expected
+        );
+
+        // Inserting a single space inside the compact `"typed"` object pushes
+        // effective bytes from 65,536 to 65,537 (e.g. 131,075 for 21,846 nulls)
+        // and MUST be refused by both `state_check` and `surface_restore`.
+        let spaced = exported.replacen("\"typed\":{", "\"typed\":{ ", 1);
+        assert_eq!(spaced.len(), exported.len() + 1);
+        let bad_check = store
+            .state_check(&StateCheckInput {
+                text: Some(spaced.clone()),
+                kept_id: None,
+            })
+            .expect("check spaced");
+        assert!(!bad_check.drawable);
+        assert_eq!(bad_check.reason.as_deref(), Some(reason::SAVED_DAMAGED));
+        let bad_restore = store
+            .surface_restore(&SurfaceRestoreInput {
+                text: Some(spaced),
+                kept_id: None,
+                here: None,
+            })
+            .expect_err("1-space-padded dense typed file must fail restore");
+        assert_eq!(bad_restore.reason(), Some(reason::SAVED_DAMAGED));
+    }
+
+    // 2. Whitespace-padded files at 65,540 / 131,073 / 163,840 / 163,841 bytes,
+    //    Unicode-escaped `"typed"` keys, duplicate top-level `"typed"` members,
+    //    32,761-null boundary + 1-space rejection, small pretty-print export,
+    //    and newer-format preservation.
+    {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open_local(dir.path(), ManualClock::at(T0)).expect("open");
+        let id = "span_checks";
+        store
+            .surface_upsert(Caller::Agent, form_upsert(id))
+            .expect("create");
+        store
+            .typed_keep(TypedKeepInput {
+                surface_id: id.to_owned(),
+                turn: turn_for(&store, id),
+                typed: object(json!({"/draft/text": "café 🛶"})),
+            })
+            .expect("keep small");
+
+        // Small typed export stays pretty-printed (multi-line).
+        let small_export = store
+            .state_export(
+                Caller::Person,
+                StateExportInput {
+                    surface_id: id.to_owned(),
+                    owner_token: None,
+                    tags: None,
+                    include_typed: Some(true),
+                },
+            )
+            .expect("small export")
+            .text;
+        assert!(small_export.lines().count() > 5);
+        assert!(
+            store
+                .state_check(&StateCheckInput {
+                    text: Some(small_export.clone()),
+                    kept_id: None,
+                })
+                .expect("small check")
+                .drawable
+        );
+
+        let mut base_file: Value = serde_json::from_str(&small_export).expect("parse");
+        base_file["typed"] = json!("__TYPED_PLACEHOLDER__");
+        let template = base_file.to_string();
+
+        let small = object(json!({"/draft/text": "café 🛶"}));
+        let compact_small = serde_json::to_string(&small).expect("compact");
+        for padded_len in [65_540_usize, 131_073, 163_840, 163_841] {
+            let spaced = compact_small.replacen(
+                '{',
+                &format!("{{{}", " ".repeat(padded_len - compact_small.len())),
+                1,
+            );
+            assert_eq!(spaced.len(), padded_len);
+            assert!(crate::store::parse_kept_typed(&spaced).is_none());
+            let text = template.replace("\"__TYPED_PLACEHOLDER__\"", &spaced);
+            let checked = store
+                .state_check(&StateCheckInput {
+                    text: Some(text.clone()),
+                    kept_id: None,
+                })
+                .expect("check padded");
+            assert!(
+                !checked.drawable,
+                "padded file at {padded_len} bytes must not be drawable"
+            );
+            assert_eq!(checked.reason.as_deref(), Some(reason::SAVED_DAMAGED));
+            let err = store
+                .surface_restore(&SurfaceRestoreInput {
+                    text: Some(text),
+                    kept_id: None,
+                    here: None,
+                })
+                .expect_err("padded file restore must fail");
+            assert_eq!(err.reason(), Some(reason::SAVED_DAMAGED));
+        }
+
+        // Unicode-escaped key `"\u0074yped"` cannot bypass physical span check.
+        let spaced_65540 = compact_small.replacen(
+            '{',
+            &format!("{{{}", " ".repeat(65_540 - compact_small.len())),
+            1,
+        );
+        let escaped_key_file = template.replace(
+            "\"typed\":\"__TYPED_PLACEHOLDER__\"",
+            &format!("\"\\u0074yped\":{spaced_65540}"),
+        );
+        let esc_checked = store
+            .state_check(&StateCheckInput {
+                text: Some(escaped_key_file),
+                kept_id: None,
+            })
+            .expect("check escaped");
+        assert!(!esc_checked.drawable);
+        assert_eq!(esc_checked.reason.as_deref(), Some(reason::SAVED_DAMAGED));
+
+        // Duplicate top-level `"typed"` members (plain or escaped) are refused.
+        for dup_pair in [
+            format!("\"typed\":{compact_small},\"typed\":{compact_small}"),
+            format!("\"typed\":{compact_small},\"\\u0074yped\":{compact_small}"),
+        ] {
+            let dup_file = template.replace("\"typed\":\"__TYPED_PLACEHOLDER__\"", &dup_pair);
+            let dup_checked = store
+                .state_check(&StateCheckInput {
+                    text: Some(dup_file),
+                    kept_id: None,
+                })
+                .expect("check dup");
+            assert!(!dup_checked.drawable);
+            assert_eq!(dup_checked.reason.as_deref(), Some(reason::SAVED_DAMAGED));
+        }
+
+        // Max valid nulls: 32,761 nulls -> 163,819 bytes (effective 65,536) passes;
+        // +1 space inside `"typed"` (163,820 bytes, effective 65,537) fails.
+        let max_nulls = object(json!({"/draft/a": vec![Value::Null; 32_761]}));
+        let raw_max = serde_json::to_string(&max_nulls).expect("max nulls");
+        assert_eq!(raw_max.len(), 163_819);
+        assert_eq!(
+            validate::effective_typed_bytes(u64::try_from(raw_max.len()).expect("u64"), &max_nulls),
+            LIMITS.typed_max_bytes
+        );
+        let valid_max_file = template.replace("\"__TYPED_PLACEHOLDER__\"", &raw_max);
+        let ok_max = store
+            .state_check(&StateCheckInput {
+                text: Some(valid_max_file.clone()),
+                kept_id: None,
+            })
+            .expect("check max");
+        assert!(ok_max.drawable);
+        let restored_max = store
+            .surface_restore(&SurfaceRestoreInput {
+                text: Some(valid_max_file),
+                kept_id: None,
+                here: None,
+            })
+            .expect("restore max");
+        assert_eq!(
+            store
+                .typed_get(TypedGetInput {
+                    surface_id: restored_max.surface_id,
+                })
+                .expect("read max")
+                .typed,
+            max_nulls
+        );
+        let spaced_max = raw_max.replacen('{', "{ ", 1);
+        let bad_max_file = template.replace("\"__TYPED_PLACEHOLDER__\"", &spaced_max);
+        let bad_max = store
+            .state_check(&StateCheckInput {
+                text: Some(bad_max_file),
+                kept_id: None,
+            })
+            .expect("check bad max");
+        assert!(!bad_max.drawable);
+        assert_eq!(bad_max.reason.as_deref(), Some(reason::SAVED_DAMAGED));
+
+        // Newer-format file with `"typed"` still reports `SAVED_NEWER`.
+        let mut newer_file: Value = serde_json::from_str(&small_export).expect("parse");
+        newer_file["format"] = json!(99);
+        let newer_checked = store
+            .state_check(&StateCheckInput {
+                text: Some(newer_file.to_string()),
+                kept_id: None,
+            })
+            .expect("check newer");
+        assert!(!newer_checked.drawable);
+        assert_eq!(newer_checked.reason.as_deref(), Some(reason::SAVED_NEWER));
+    }
+}

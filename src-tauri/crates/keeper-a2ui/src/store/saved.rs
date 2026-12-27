@@ -144,7 +144,13 @@ fn sealed(mut panel: SavedPanel) -> Result<String, A2uiError> {
     })?;
     panel.digest = Some(digest_of(&read));
     let mut text = serde_json::to_string_pretty(&panel).map_err(internal)?;
-    if past_the_files_bound(text.len() + 1) {
+    let typed_past_bound = panel.typed.as_ref().is_some_and(|typed| {
+        top_level_typed_span(&text)
+            .ok()
+            .flatten()
+            .is_none_or(|span| !typed_span_within_limits(span, typed))
+    });
+    if past_the_files_bound(text.len() + 1) || typed_past_bound {
         text = serde_json::to_string(&panel).map_err(internal)?;
     }
     text.push('\n');
@@ -265,6 +271,156 @@ fn raw_json_numbers_supported(text: &str) -> bool {
     true
 }
 
+/// Whether a raw JSON slice for `"typed"` obeys both physical bounds shared
+/// with SQLite's [`parse_kept_typed`]: raw bytes within
+/// [`validate::STORED_TYPED_RAW_MAX_BYTES`] and effective bytes within
+/// `a2uiTypedMaxBytes`.
+fn typed_span_within_limits(raw_span: &str, typed: &Map<String, Value>) -> bool {
+    let Ok(raw_bytes) = u64::try_from(raw_span.len()) else {
+        return false;
+    };
+    raw_bytes <= validate::STORED_TYPED_RAW_MAX_BYTES
+        && validate::effective_typed_bytes(raw_bytes, typed) <= LIMITS.typed_max_bytes
+}
+
+/// Scan an RFC 8259 JSON object at the top level and return the exact raw byte
+/// slice of its `"typed"` member's value (excluding surrounding whitespace).
+///
+/// - Recognizes Unicode-escaped member names (e.g. `"\u0074yped"`).
+/// - Rejects duplicate top-level `"typed"` members, non-objects, or malformed
+///   structure (`Err(())`).
+/// - Uses an explicit stack rather than recursion so deeply nested hostile
+///   input cannot overflow the stack.
+fn top_level_typed_span(text: &str) -> Result<Option<&str>, ()> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let skip_ws = |mut i: usize| -> usize {
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        i
+    };
+    let skip_string = |mut i: usize| -> Result<usize, ()> {
+        if i >= len || bytes[i] != b'"' {
+            return Err(());
+        }
+        i += 1;
+        while i < len {
+            match bytes[i] {
+                b'\\' => {
+                    i += 1;
+                    if i >= len {
+                        return Err(());
+                    }
+                    i += 1;
+                }
+                b'"' => return Ok(i + 1),
+                0x00..=0x1f => return Err(()),
+                _ => i += 1,
+            }
+        }
+        Err(())
+    };
+    let skip_value = |start: usize| -> Result<usize, ()> {
+        let mut i = start;
+        if i >= len {
+            return Err(());
+        }
+        match bytes[i] {
+            b'"' => skip_string(i),
+            b'{' | b'[' => {
+                let mut stack: Vec<u8> = Vec::new();
+                stack.push(if bytes[i] == b'{' { b'}' } else { b']' });
+                i += 1;
+                while i < len && !stack.is_empty() {
+                    match bytes[i] {
+                        b'"' => i = skip_string(i)?,
+                        b'{' => {
+                            stack.push(b'}');
+                            i += 1;
+                        }
+                        b'[' => {
+                            stack.push(b']');
+                            i += 1;
+                        }
+                        b'}' | b']' => {
+                            if stack.pop() != Some(bytes[i]) {
+                                return Err(());
+                            }
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !stack.is_empty() {
+                    return Err(());
+                }
+                Ok(i)
+            }
+            _ => {
+                while i < len
+                    && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b',' | b'}' | b']')
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return Err(());
+                }
+                Ok(i)
+            }
+        }
+    };
+
+    let mut i = skip_ws(0);
+    if i >= len || bytes[i] != b'{' {
+        return Err(());
+    }
+    i = skip_ws(i + 1);
+    if i < len && bytes[i] == b'}' {
+        i = skip_ws(i + 1);
+        return if i == len { Ok(None) } else { Err(()) };
+    }
+    let mut found: Option<&str> = None;
+    loop {
+        let key_start = i;
+        let key_end = skip_string(key_start)?;
+        let key_raw = &text[key_start..key_end];
+        let is_typed = if key_raw.as_bytes().contains(&b'\\') {
+            serde_json::from_str::<String>(key_raw).map_err(|_| ())? == "typed"
+        } else {
+            &key_raw[1..key_raw.len() - 1] == "typed"
+        };
+        i = skip_ws(key_end);
+        if i >= len || bytes[i] != b':' {
+            return Err(());
+        }
+        i = skip_ws(i + 1);
+        let val_start = i;
+        let val_end = skip_value(val_start)?;
+        if is_typed {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(&text[val_start..val_end]);
+        }
+        i = skip_ws(val_end);
+        if i >= len {
+            return Err(());
+        }
+        match bytes[i] {
+            b',' => i = skip_ws(i + 1),
+            b'}' => {
+                i = skip_ws(i + 1);
+                if i != len {
+                    return Err(());
+                }
+                return Ok(found);
+            }
+            _ => return Err(()),
+        }
+    }
+}
+
 /// What could be read of a file's text.
 pub(super) struct Reading {
     /// Its members, where they are what they should be. A newer file's are
@@ -355,6 +511,22 @@ impl Reading {
                 let tags = tags_of(panel.tags.as_deref().unwrap_or_default())?;
                 Some(SavedPanel { tags, ..panel })
             });
+        // Enforce physical `"typed"` JSON span limits on imported files, matching SQLite's
+        // `parse_kept_typed` (raw bytes <= STORED_TYPED_RAW_MAX_BYTES and effective bytes <=
+        // a2uiTypedMaxBytes), and reject duplicate top-level `"typed"` members.
+        let typed_span_ok = if from_newer {
+            true
+        } else {
+            match top_level_typed_span(text) {
+                Ok(None) => true,
+                Ok(Some(span)) => panel
+                    .as_ref()
+                    .and_then(|p| p.typed.as_ref())
+                    .is_some_and(|typed| typed_span_within_limits(span, typed)),
+                Err(()) => false,
+            }
+        };
+        let panel = typed_span_ok.then_some(panel).flatten();
         let refused = if from_newer {
             Some(newer())
         } else {

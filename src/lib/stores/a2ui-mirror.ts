@@ -361,6 +361,26 @@ function setDraftAt(
     };
   }
   if (!isRecord(root)) {
+    if (containerKinds?.has(parentPtr) || mixedContainers?.has(parentPtr)) {
+      if (!forceObject && index !== null && index <= MAX_DRAFT_ARRAY_INDEX) {
+        const copy: unknown[] = [];
+        while (copy.length < index) {
+          copy.push(null);
+        }
+        copy[index] = setDraftAt(
+          undefined,
+          rest,
+          value,
+          mixedContainers,
+          nextPrefix,
+          containerKinds,
+        );
+        return copy;
+      }
+      return {
+        [head]: setDraftAt(undefined, rest, value, mixedContainers, nextPrefix, containerKinds),
+      };
+    }
     throw new PointerWriteError(`'${head}' is under a primitive draft value.`);
   }
   const copy: Record<string, unknown> = { ...root };
@@ -606,18 +626,37 @@ function normalizeDraftNode(
   prefix: readonly string[],
   containerKinds: ReadonlyMap<string, DraftContainerKind>,
 ): unknown {
-  if (node === undefined || node === null) {
+  if (node === undefined) {
     return node;
   }
   const ptr = formatPointer(prefix);
   const kind = containerKinds.get(ptr);
+  if (node === null) {
+    if (kind === "array") {
+      return [];
+    }
+    if (kind === "object") {
+      return {};
+    }
+    return node;
+  }
   let current = node;
-  if (kind === "object" && Array.isArray(current)) {
-    current = promoteArrayToObject(current);
-  } else if (kind === "array" && isRecord(current)) {
-    const arr = normalizeIndexOnlyObjectToArray(current);
-    if (arr !== null) {
-      current = arr;
+  if (kind === "object") {
+    if (Array.isArray(current)) {
+      current = promoteArrayToObject(current);
+    } else if (!isRecord(current)) {
+      // Incompatible retained scalar where an object container is now bound (R922).
+      return {};
+    }
+  } else if (kind === "array") {
+    if (isRecord(current)) {
+      const arr = normalizeIndexOnlyObjectToArray(current);
+      if (arr !== null) {
+        current = arr;
+      }
+    } else if (!Array.isArray(current)) {
+      // Incompatible retained scalar where an array container is now bound (R922).
+      return [];
     }
   }
   if (Array.isArray(current)) {
@@ -1478,7 +1517,13 @@ export function createA2uiMirror(
     fromTurnless: boolean;
     sweepId: number | undefined;
     sweptBatchTurn: number | undefined;
-    observationSeqAtStart: number;
+    fromLockSweep: boolean;
+    /** Mirror-wide monotonic dispatch order for sibling read staleness checks (R906/R907). */
+    dispatchSeq: number;
+    /** Set when another sibling observed a turn change while this read was in flight. */
+    recheckAfterResolve: boolean;
+    /** Per-surface request order stamped AT DISPATCH TIME (R914). */
+    requestSeq: number;
     priorTurn: number | undefined;
     priorObservedTurn: number | undefined;
     priorLastObservedTurn: number | undefined;
@@ -1493,8 +1538,15 @@ export function createA2uiMirror(
     hydrationGen: number;
     /** Monotonic id of the active owner/document session, preserved across same-turn lock/unlock. */
     turnSessionId: number;
-    /** Monotonic counter incremented on every authoritative turn observation (watch, typed_get, typed_keep, preflight). */
-    lastObservationSeq: number;
+    /**
+     * Monotonic sequence stamped at dispatch time for every outgoing RPC (`typed_get`, `typed_keep`,
+     * preflight, `action_emit`) and on receipt for watch turn observations (R914).
+     */
+    nextObservationSeq: number;
+    /** Highest sequence number of a confirmed authoritative observation on this surface (R914). */
+    lastConfirmedObservationSeq: number;
+    /** Exact `writeVersion` attempted by the most recent failing write on the active session (R901). */
+    lastFailedWriteVersion: number | null;
     /** Monotonic counter incremented on every acknowledged same-turn `a2ui.typed_keep`. */
     committedWriteSeq: number;
     /** Monotonic counter incremented right before every `a2ui.typed_keep` dispatch. */
@@ -1583,8 +1635,10 @@ export function createA2uiMirror(
     unconditional: boolean;
   }
   const typedStates = new Map<string, TypedState>();
+  const openingBatches = new WeakSet<A2uiBatchVm>();
   let globalDiscardSeq = 0;
   let currentSweepId = 0;
+  let globalReadSeq = 0;
   const recentDiscards: DiscardRecord[] = [];
   let stop: (() => void) | null = null;
   let disposed = false;
@@ -1596,7 +1650,9 @@ export function createA2uiMirror(
         version: 0,
         hydrationGen: 0,
         turnSessionId: 1,
-        lastObservationSeq: 0,
+        nextObservationSeq: 0,
+        lastConfirmedObservationSeq: 0,
+        lastFailedWriteVersion: null,
         committedWriteSeq: 0,
         dispatchedWriteSeq: 0,
         settledWriteSeq: 0,
@@ -1826,9 +1882,50 @@ export function createA2uiMirror(
     return merged;
   };
 
+  const recordTeardownDiscard = (surfaceId: string, state: TypedState) => {
+    const hasUnscopedDirty =
+      state.turn === undefined &&
+      (state.dirty ||
+        [...state.localIntents.values()].some(
+          (intent) => intent.originTurn === null && intent.value !== EMPTY_DRAFT_LEAF,
+        ));
+    const hasQuarantinedDirty =
+      state.quarantined !== null &&
+      (state.quarantined.dirty ||
+        state.quarantined.pendingRetirements.size > 0 ||
+        [...state.quarantined.localIntents.values()].some(
+          (intent) => intent.value !== EMPTY_DRAFT_LEAF,
+        ));
+    const hadDirty =
+      state.dirty ||
+      hasUnscopedDirty ||
+      hasQuarantinedDirty ||
+      state.pendingRetirements.size > 0 ||
+      state.pendingOwnerDiscard ||
+      state.discardingOnHydrationGen !== null;
+    if (!hadDirty) {
+      return;
+    }
+    const discardSession =
+      hasQuarantinedDirty && state.quarantined !== null
+        ? state.quarantined.turnSessionId
+        : state.turnSessionId;
+    const unconditional =
+      hasUnscopedDirty || state.pendingOwnerDiscard || state.discardingOnHydrationGen !== null;
+    recordDiscardedDirtyVersion(
+      surfaceId,
+      state,
+      surfaceGens.get(surfaceId) ?? 0,
+      discardSession,
+      state.version,
+      unconditional,
+    );
+  };
+
   const clearTypedState = (surfaceId: string) => {
     const state = typedStates.get(surfaceId);
     if (state !== undefined) {
+      recordTeardownDiscard(surfaceId, state);
       cancelHydration(state);
       state.discardingOnHydrationGen = null;
       state.pendingOwnerDiscard = false;
@@ -2344,7 +2441,8 @@ export function createA2uiMirror(
     state.highestTurnBatchRev = isWatchOpening
       ? Math.max(batchRevision, entry.revision)
       : Math.max(state.highestTurnBatchRev, batchRevision);
-    state.lastObservationSeq += 1;
+    const obsSeq = ++state.nextObservationSeq;
+    state.lastConfirmedObservationSeq = Math.max(state.lastConfirmedObservationSeq, obsSeq);
     const prevLastObserved = state.lastObservedTurn;
     state.lastObservedTurn = batchTurn;
 
@@ -2571,6 +2669,7 @@ export function createA2uiMirror(
       fromTurnless?: boolean;
       sweepId?: number;
       sweptBatchTurn?: number;
+      fromLockSweep?: boolean;
     },
   ) => {
     const state = getTypedState(surfaceId);
@@ -2578,6 +2677,7 @@ export function createA2uiMirror(
     const fromTurnless = hydrateOptions?.fromTurnless === true;
     const sweepId = hydrateOptions?.sweepId;
     const sweptBatchTurn = hydrateOptions?.sweptBatchTurn;
+    const fromLockSweep = hydrateOptions?.fromLockSweep === true;
     const priorTurn = state.turn;
     const priorObservedTurn = state.observedBatchTurn;
     const priorLastObservedTurn = state.lastObservedTurn;
@@ -2598,13 +2698,18 @@ export function createA2uiMirror(
       state.discardingOnHydrationGen = gen;
     }
     const writeSeqAtStart = state.committedWriteSeq;
+    const requestSeq = ++state.nextObservationSeq;
+    const dispatchSeq = ++globalReadSeq;
     const tracker: HydrationTracker = {
       gen,
       replaceExisting: effectiveReplace,
       fromTurnless,
       sweepId,
       sweptBatchTurn,
-      observationSeqAtStart: state.lastObservationSeq,
+      fromLockSweep,
+      dispatchSeq,
+      recheckAfterResolve: false,
+      requestSeq,
       priorTurn,
       priorObservedTurn,
       priorLastObservedTurn,
@@ -2651,7 +2756,19 @@ export function createA2uiMirror(
           if (typedStates.get(surfaceId) !== state || state.hydrationGen !== gen) {
             return;
           }
-          state.lastObservationSeq += 1;
+          if (state.activeHydration === tracker) {
+            state.activeHydration = null;
+          }
+          if (tracker.recheckAfterResolve) {
+            // Another sibling observed a turn change while this read was in flight; re-read fresh
+            // before painting so a delayed reply from an older owner cannot stick.
+            hydrateTyped(surfaceId, true, { sweepId: ++currentSweepId });
+            return;
+          }
+          state.lastConfirmedObservationSeq = Math.max(
+            state.lastConfirmedObservationSeq,
+            tracker.requestSeq,
+          );
           state.lastObservedTurn = answer.turn;
           const sameConfirmedTurn =
             tracker.priorTurn !== undefined && answer.turn === tracker.priorTurn;
@@ -2893,12 +3010,12 @@ export function createA2uiMirror(
           state.observedBatchTurn = answer.turn;
           state.hydrationFailed = false;
           state.staleClearedSnapshot.clear();
-          if (
-            turnChanged &&
-            tracker.sweepId === undefined &&
-            tracker.sweptBatchTurn !== answer.turn
-          ) {
-            revalidateSiblings(surfaceId);
+          if (turnChanged) {
+            if (tracker.sweepId === undefined && tracker.sweptBatchTurn !== answer.turn) {
+              revalidateSiblings(surfaceId);
+            } else if (tracker.sweepId !== undefined) {
+              revalidateStaleSiblingsOnTurnChange(surfaceId, tracker.dispatchSeq);
+            }
           }
           const entry = store.getState().surfaces[surfaceId];
           if (entry === undefined) {
@@ -2923,7 +3040,18 @@ export function createA2uiMirror(
             state.writing === null &&
             state.dispatchedWriteSeq === tracker.dispatchedWriteSeqAtStart &&
             state.settledWriteSeq === tracker.settledWriteSeqAtStart;
-          const hydratedNonEmpty = Object.keys(hydratedFlat).length > 0;
+          const rawNonSecretNonEmpty =
+            isRecord(answer.typed) &&
+            Object.keys(answer.typed).some((ptr) => {
+              const segs = parsePointer(ptr);
+              return (
+                segs !== null &&
+                segs.length >= 2 &&
+                segs[0] === "draft" &&
+                !isSecretPointer(segs, secretSegments)
+              );
+            });
+          const hydratedNonEmpty = Object.keys(hydratedFlat).length > 0 || rawNonSecretNonEmpty;
           if (hydratedNonEmpty) {
             state.mayBePersisted = true;
           } else if (ownerOrDocChanged) {
@@ -3133,23 +3261,30 @@ export function createA2uiMirror(
           if (typedStates.get(surfaceId) !== state || state.hydrationGen !== gen) {
             return;
           }
+          if (state.activeHydration === tracker) {
+            state.activeHydration = null;
+          }
           if (disposed || isUnknownSurfaceError(error)) {
             return;
           }
           if (isUnavailableError(error)) {
-            // A newer authoritative observation superseded this stale lock/unavailable error.
-            if (state.lastObservationSeq > tracker.observationSeqAtStart) {
+            // Suppress ONLY when demonstrably newer confirmed evidence arrived AFTER this request
+            // was dispatched (R914); never let an earlier save reply hide a later lock rejection.
+            if (state.lastConfirmedObservationSeq > tracker.requestSeq) {
               if (state.turn === undefined) {
                 hydrateTyped(surfaceId, true, {
                   sweepId: tracker.sweepId,
                   sweptBatchTurn: tracker.sweptBatchTurn,
+                  fromLockSweep: tracker.fromLockSweep,
                 });
               }
               return;
             }
             quarantineDraft(surfaceId, state);
             if (tracker.sweepId === undefined) {
-              revalidateSiblings(surfaceId);
+              revalidateSiblings(surfaceId, true);
+            } else {
+              revalidateStaleSiblingsOnLock(surfaceId, tracker.sweepId, tracker.fromLockSweep);
             }
             if (!isLockedError(error)) {
               report("a2ui.typed_get_failed", new Error("a2ui.typed_get failed"));
@@ -3178,6 +3313,26 @@ export function createA2uiMirror(
     prevWake?.();
   };
 
+  function hasStateForRevalidation(otherId: string, otherState: TypedState): boolean {
+    return (
+      otherState.turn !== undefined ||
+      otherState.dirty ||
+      otherState.mayBePersisted ||
+      otherState.localIntents.size > 0 ||
+      otherState.pendingRetirements.size > 0 ||
+      otherState.quarantined !== null ||
+      drafts.has(otherId)
+    );
+  }
+
+  function isPanelRestoredOrVisible(otherId: string, otherState: TypedState): boolean {
+    return (
+      otherState.turn !== undefined ||
+      otherState.observedBatchTurn !== undefined ||
+      drafts.has(otherId)
+    );
+  }
+
   /**
    * Synchronously quarantine visible drafts across sibling surfaces, cancel obsolete in-flight
    * reads, and revalidate each sibling under its own authoritative turn (without comparing opaque
@@ -3185,7 +3340,7 @@ export function createA2uiMirror(
    * quarantined and revalidated so their hidden intents survive same-owner revalidation without
    * ever synthesizing an empty clear write.
    */
-  function revalidateSiblings(excludeSurfaceId: string | null): void {
+  function revalidateSiblings(excludeSurfaceId: string | null, fromLockSweep = false): void {
     if (disposed) {
       return;
     }
@@ -3197,19 +3352,12 @@ export function createA2uiMirror(
       if (!otherEntry.catalogKnown || !hasDraftBinding(otherEntry.components)) {
         const otherState = typedStates.get(otherId);
         if (otherState !== undefined) {
-          const hasStateToRevalidate =
-            otherState.turn !== undefined ||
-            otherState.dirty ||
-            otherState.mayBePersisted ||
-            otherState.localIntents.size > 0 ||
-            otherState.pendingRetirements.size > 0 ||
-            otherState.quarantined !== null ||
-            drafts.has(otherId);
+          const hasStateToRevalidate = hasStateForRevalidation(otherId, otherState);
           cancelHydration(otherState);
           if (hasStateToRevalidate) {
             quarantineDraft(otherId, otherState);
             if (otherEntry.catalogKnown) {
-              hydrateTyped(otherId, true, { sweepId });
+              hydrateTyped(otherId, true, { sweepId, fromLockSweep });
             }
             continue;
           }
@@ -3223,51 +3371,142 @@ export function createA2uiMirror(
       const otherState = getTypedState(otherId);
       cancelHydration(otherState);
       quarantineDraft(otherId, otherState);
-      hydrateTyped(otherId, true, { sweepId });
+      hydrateTyped(otherId, true, { sweepId, fromLockSweep });
+    }
+  }
+
+  /**
+   * Bounded follow-up recheck when a sibling read in a sweep observes a changed turn (R906):
+   * quarantine and recheck any sibling that was already restored or holds an older / trigger
+   * in-flight read, and mark concurrent newer in-flight reads to recheck on resolution. Stops
+   * naturally once turns stabilize (`turnChanged === false`) or panels are already hidden.
+   */
+  function revalidateStaleSiblingsOnTurnChange(
+    excludeSurfaceId: string,
+    sourceDispatchSeq: number,
+  ): void {
+    if (disposed) {
+      return;
+    }
+    let followUpSweepId: number | null = null;
+    const nextSweep = () => {
+      if (followUpSweepId === null) {
+        followUpSweepId = ++currentSweepId;
+      }
+      return followUpSweepId;
+    };
+    for (const [otherId, otherEntry] of Object.entries(store.getState().surfaces)) {
+      if (otherId === excludeSurfaceId) {
+        continue;
+      }
+      const hasDraft = otherEntry.catalogKnown && hasDraftBinding(otherEntry.components);
+      const otherState = hasDraft ? getTypedState(otherId) : typedStates.get(otherId);
+      if (otherState === undefined) {
+        if (drafts.has(otherId)) {
+          drafts.delete(otherId);
+          notifyDraftHydrated(otherId, emptyDraftFor(otherId));
+        }
+        continue;
+      }
+      if (!hasDraft && !hasStateForRevalidation(otherId, otherState)) {
+        if (drafts.has(otherId)) {
+          drafts.delete(otherId);
+          notifyDraftHydrated(otherId, emptyDraftFor(otherId));
+        }
+        continue;
+      }
+      const activeRead = otherState.activeHydration;
+      const needsRecheckNow =
+        isPanelRestoredOrVisible(otherId, otherState) ||
+        (activeRead !== null &&
+          (activeRead.dispatchSeq < sourceDispatchSeq || activeRead.sweptBatchTurn !== undefined));
+      if (needsRecheckNow) {
+        cancelHydration(otherState);
+        quarantineDraft(otherId, otherState);
+        if (otherEntry.catalogKnown) {
+          hydrateTyped(otherId, true, { sweepId: nextSweep() });
+        }
+      } else if (activeRead !== null) {
+        activeRead.recheckAfterResolve = true;
+      }
+    }
+  }
+
+  /**
+   * Bounded follow-up recheck when a sibling read in a sweep loses certainty (`UNAVAILABLE` /
+   * locked, R907): quarantine and recheck any already-restored sibling or older non-coalesced
+   * in-flight read, stopping immediately on already-hidden locked panels.
+   */
+  function revalidateStaleSiblingsOnLock(
+    excludeSurfaceId: string,
+    sourceSweepId: number,
+    sourceFromLockSweep: boolean,
+  ): void {
+    if (disposed) {
+      return;
+    }
+    let followUpSweepId: number | null = null;
+    const nextSweep = () => {
+      if (followUpSweepId === null) {
+        followUpSweepId = ++currentSweepId;
+      }
+      return followUpSweepId;
+    };
+    for (const [otherId, otherEntry] of Object.entries(store.getState().surfaces)) {
+      if (otherId === excludeSurfaceId) {
+        continue;
+      }
+      const hasDraft = otherEntry.catalogKnown && hasDraftBinding(otherEntry.components);
+      const otherState = typedStates.get(otherId);
+      if (otherState === undefined) {
+        if (drafts.has(otherId)) {
+          drafts.delete(otherId);
+          notifyDraftHydrated(otherId, emptyDraftFor(otherId));
+        }
+        continue;
+      }
+      if (!hasDraft && !hasStateForRevalidation(otherId, otherState)) {
+        if (drafts.has(otherId)) {
+          drafts.delete(otherId);
+          notifyDraftHydrated(otherId, emptyDraftFor(otherId));
+        }
+        continue;
+      }
+      const activeRead = otherState.activeHydration;
+      if (isPanelRestoredOrVisible(otherId, otherState)) {
+        cancelHydration(otherState);
+        quarantineDraft(otherId, otherState);
+        if (otherEntry.catalogKnown) {
+          hydrateTyped(otherId, true, { sweepId: nextSweep(), fromLockSweep: true });
+        }
+      } else if (activeRead !== null) {
+        if (
+          sourceFromLockSweep &&
+          activeRead.fromLockSweep &&
+          activeRead.sweepId === sourceSweepId
+        ) {
+          continue;
+        }
+        cancelHydration(otherState);
+        quarantineDraft(otherId, otherState);
+        if (otherEntry.catalogKnown) {
+          hydrateTyped(otherId, true, { sweepId: nextSweep(), fromLockSweep: true });
+        }
+      }
     }
   }
 
   /**
    * Invalidate and detach a surface that was absent from a completed watch opening (e.g. after
    * `fell_behind` missed a deletion, repeated empty reconnects, or stop/restart): record any
-   * unconfirmed discard, cancel pending reads and obsolete resyncs, clear all private draft state,
-   * and remove the surface entry so a fresh `createSurface` is required before accepting more edits.
+   * unconfirmed discard (centralized in `clearTypedState`), cancel pending reads and obsolete
+   * resyncs, clear all private draft state, and remove the surface entry so a fresh `createSurface`
+   * is required before accepting more edits.
    */
   function invalidateOmittedSurface(surfaceId: string): void {
     const entry = store.getState().surfaces[surfaceId];
     const state = typedStates.get(surfaceId);
     if (state !== undefined) {
-      const hasUnscopedDirty =
-        state.turn === undefined &&
-        (state.dirty ||
-          [...state.localIntents.values()].some(
-            (intent) => intent.originTurn === null && intent.value !== EMPTY_DRAFT_LEAF,
-          ));
-      const hadDirty =
-        state.dirty ||
-        state.quarantined?.dirty === true ||
-        state.localIntents.size > 0 ||
-        state.pendingRetirements.size > 0 ||
-        (state.quarantined !== null &&
-          (state.quarantined.localIntents.size > 0 ||
-            state.quarantined.pendingRetirements.size > 0));
-      if (hadDirty) {
-        const discardSession =
-          state.quarantined !== null &&
-          (state.quarantined.dirty ||
-            state.quarantined.localIntents.size > 0 ||
-            state.quarantined.pendingRetirements.size > 0)
-            ? state.quarantined.turnSessionId
-            : state.turnSessionId;
-        recordDiscardedDirtyVersion(
-          surfaceId,
-          state,
-          surfaceGens.get(surfaceId) ?? 0,
-          discardSession,
-          state.version,
-          hasUnscopedDirty,
-        );
-      }
       clearTypedState(surfaceId);
     } else {
       bumpSurfaceGen(surfaceId);
@@ -3422,6 +3661,7 @@ export function createA2uiMirror(
     turnChangedByBatch = false,
     batchTurn: number | undefined = undefined,
     turnSwept = false,
+    isWatchOpening = false,
   ) => {
     if (entry === null) {
       return;
@@ -3429,12 +3669,64 @@ export function createA2uiMirror(
     if (!entry.catalogKnown || !hasDraftBinding(entry.components)) {
       // On a full replacement (`hasCreate`), clear prior draft state while retaining
       // `lastObservedTurn` so future turn transitions on this draftless surface still detect
-      // account changes and sweep siblings (R823). On an incremental unbinding (`!hasCreate`),
-      // preserve any confirmed turn or quarantined scoped intents so they survive revalidation
-      // and remain flushable without synthesizing an empty clear write (R804, R818).
+      // account changes and sweep siblings (R823). On a same-turn full opening (`isWatchOpening`
+      // after reconnect / `fell_behind`) or an incremental unbinding (`!hasCreate`), preserve any
+      // confirmed turn or quarantined scoped intents so they survive revalidation and remain
+      // flushable without synthesizing an empty clear write (R804, R818, R909, R926). If an
+      // opening or update arrives without a turn after an observed turn, quarantine/recheck and
+      // revalidate siblings so a locked account transition is never missed (R908, R909).
       const existing = typedStates.get(surfaceId);
+      const hadObservedTurn =
+        existing !== undefined &&
+        (existing.turn !== undefined ||
+          existing.observedBatchTurn !== undefined ||
+          existing.lastObservedTurn !== undefined);
+      const lostObservedTurn = batchTurn === undefined && hadObservedTurn;
       if (existing !== undefined) {
         if (hasCreate) {
+          const matchesSameTurn =
+            entry.catalogKnown &&
+            hadExisting &&
+            batchTurn !== undefined &&
+            (existing.turn === batchTurn ||
+              existing.observedBatchTurn === batchTurn ||
+              existing.quarantined?.originTurn === batchTurn);
+          const uncertainOpening =
+            entry.catalogKnown &&
+            isWatchOpening &&
+            hadExisting &&
+            batchTurn === undefined &&
+            (existing.turn !== undefined || existing.quarantined !== null);
+          if (matchesSameTurn) {
+            if (existing.quarantined !== null) {
+              if (turnChangedByBatch) {
+                hydrateTyped(surfaceId, true, {
+                  sweptBatchTurn: turnSwept ? batchTurn : undefined,
+                });
+              } else if (existing.turn === undefined && existing.hydrating === null) {
+                hydrateTyped(surfaceId, true, { fromTurnless: false });
+              }
+            } else {
+              cancelHydration(existing);
+              existing.pendingOwnerDiscard = false;
+              existing.discardingOnHydrationGen = null;
+              if (existing.turn === undefined) {
+                existing.hydratedOnce = false;
+                if (existing.timer !== null) {
+                  clearTimeout(existing.timer);
+                  existing.timer = null;
+                }
+              }
+            }
+            return;
+          }
+          if (uncertainOpening) {
+            cancelHydration(existing);
+            quarantineDraft(surfaceId, existing);
+            revalidateSiblings(surfaceId);
+            hydrateTyped(surfaceId, true, { fromTurnless: true });
+            return;
+          }
           const hadDirty =
             existing.dirty ||
             existing.quarantined?.dirty === true ||
@@ -3481,6 +3773,30 @@ export function createA2uiMirror(
           }
           existing.turnSessionId += 1;
           bumpSurfaceGen(surfaceId);
+          if (lostObservedTurn) {
+            revalidateSiblings(surfaceId);
+          }
+        } else if (lostObservedTurn) {
+          // Turnless update on a draftless or temporarily unbound panel that previously observed a
+          // turn (e.g. locked account switch, R908): drop certainty on this panel and revalidate
+          // siblings so another form never stays exposed under a locked owner.
+          if (existing.turn !== undefined) {
+            cancelHydration(existing);
+            quarantineDraft(surfaceId, existing);
+            if (entry.catalogKnown) {
+              hydrateTyped(surfaceId, true, { fromTurnless: true });
+            }
+          } else {
+            existing.observedBatchTurn = undefined;
+            if (
+              entry.catalogKnown &&
+              existing.quarantined !== null &&
+              existing.hydrating === null
+            ) {
+              hydrateTyped(surfaceId, true, { fromTurnless: true });
+            }
+          }
+          revalidateSiblings(surfaceId);
         } else {
           const hasQuarantinedHiddenState = entry.catalogKnown && existing.quarantined !== null;
           if (hasQuarantinedHiddenState) {
@@ -3519,7 +3835,28 @@ export function createA2uiMirror(
     if (turnChangedByBatch) {
       hydrateTyped(surfaceId, true, { sweptBatchTurn: turnSwept ? batchTurn : undefined });
     } else if (hasCreate) {
-      hydrateTyped(surfaceId, hadExisting, { fromTurnless: batchTurn === undefined });
+      if (
+        isWatchOpening &&
+        hadExisting &&
+        batchTurn === undefined &&
+        existingTyped !== undefined &&
+        (existingTyped.turn !== undefined || existingTyped.quarantined !== null)
+      ) {
+        cancelHydration(existingTyped);
+        quarantineDraft(surfaceId, existingTyped);
+        revalidateSiblings(surfaceId);
+        hydrateTyped(surfaceId, true, { fromTurnless: true });
+      } else if (
+        isWatchOpening &&
+        hadExisting &&
+        batchTurn !== undefined &&
+        existingTyped !== undefined &&
+        existingTyped.turn === batchTurn
+      ) {
+        hydrateTyped(surfaceId, false, { fromTurnless: false });
+      } else {
+        hydrateTyped(surfaceId, hadExisting, { fromTurnless: batchTurn === undefined });
+      }
     } else if (
       hasDefinition ||
       existingTyped === undefined ||
@@ -3563,6 +3900,7 @@ export function createA2uiMirror(
         // owner conflict) conceal a predecessor's failure or mutate the new owner's state.
         if (!prevOk && (surfaceGens.get(surfaceId) ?? 0) !== queuedSurfaceGen) {
           exitedForPriorTurn = true;
+          state.lastFailedWriteVersion = null;
           return false;
         }
         while (state.hydrating !== null) {
@@ -3573,6 +3911,7 @@ export function createA2uiMirror(
         // treating the newly clean state as saved.
         if (callerHadPendingDiscard) {
           exitedForPriorTurn = true;
+          state.lastFailedWriteVersion = null;
           return false;
         }
         if (
@@ -3581,6 +3920,7 @@ export function createA2uiMirror(
             (callerTurn !== undefined && state.turn !== callerTurn))
         ) {
           exitedForPriorTurn = true;
+          state.lastFailedWriteVersion = null;
           return false;
         }
         const writeLoop = async (): Promise<boolean> => {
@@ -3592,7 +3932,12 @@ export function createA2uiMirror(
               return true;
             }
             if (!state.dirty) {
-              return state.quarantined?.dirty !== true;
+              if (state.quarantined?.dirty === true) {
+                state.lastFailedWriteVersion = state.version;
+                return false;
+              }
+              state.lastFailedWriteVersion = null;
+              return true;
             }
             const entry = store.getState().surfaces[surfaceId];
             if (entry === undefined) {
@@ -3603,6 +3948,7 @@ export function createA2uiMirror(
             // Rust-issued owner token (e.g. opened while locked). Keep in-memory draft intact and
             // report unconfirmed so nothing is blind-written into a potentially switched account.
             if (state.turn === undefined) {
+              state.lastFailedWriteVersion = state.version;
               return false;
             }
             const writeVersion = state.version;
@@ -3678,6 +4024,7 @@ export function createA2uiMirror(
                   state.sentValues.size > 0 ||
                   state.everSecretPaths.size > 0;
                 if (!hasIntentionalClear && state.mayBePersisted) {
+                  state.lastFailedWriteVersion = writeVersion;
                   return false;
                 }
               }
@@ -3699,6 +4046,7 @@ export function createA2uiMirror(
                   }
                 }
               }
+              state.lastFailedWriteVersion = null;
               return true;
             }
             // H4: mark `mayBePersisted` BEFORE dispatching any non-empty write so a lost reply
@@ -3716,6 +4064,7 @@ export function createA2uiMirror(
             }
             const pendingRetirementsBeforeWrite = state.pendingRetirements.size;
             lastAttemptedVersion = writeVersion;
+            const writeObsSeq = ++state.nextObservationSeq;
             const input = { surface_id: surfaceId, typed, turn: sendTurn };
             try {
               state.dispatchedWriteSeq += 1;
@@ -3758,12 +4107,18 @@ export function createA2uiMirror(
                 }
                 return true;
               }
-              state.lastObservationSeq += 1;
+              // Stamp confirmation using this request's dispatch-time sequence so an older save
+              // reply can never mask a newer lock rejection (R914).
+              state.lastConfirmedObservationSeq = Math.max(
+                state.lastConfirmedObservationSeq,
+                writeObsSeq,
+              );
               state.lastObservedTurn = answer.turn;
               state.committedWriteSeq += 1;
               state.turn = answer.turn;
               state.observedBatchTurn = answer.turn;
               state.mayBePersisted = isNonEmpty;
+              state.lastFailedWriteVersion = null;
               state.lastKnownDiskFlat.clear();
               for (const [ptr, val] of Object.entries(typed)) {
                 state.lastKnownDiskFlat.set(ptr, JSON.stringify(val));
@@ -3812,6 +4167,7 @@ export function createA2uiMirror(
                 state.pendingRetirements.size > 0 &&
                 state.pendingRetirements.size >= pendingRetirementsBeforeWrite
               ) {
+                state.lastFailedWriteVersion = writeVersion;
                 return false;
               }
               // A newer edit, revert, clear, or retirement arrived while `a2ui.typed_keep` was in
@@ -3830,17 +4186,19 @@ export function createA2uiMirror(
               return true;
             } catch (error: unknown) {
               if (disposed || typedStates.get(surfaceId) !== state) {
-                return true;
+                return false;
               }
               // H6: if a newer generation/turn already superseded this in-flight write, do NOT
-              // clobber the new owner's draft or turn, while still reporting unconfirmed on conflict
-              // or lock so callers from the old turn know it did not commit.
+              // clobber the new owner's draft or turn, while still reporting unconfirmed so callers
+              // from the old turn know it did not commit (R923).
               const stillSameSession =
                 state.turn === sendTurn && state.turnSessionId === sendTurnSessionId;
               if (!stillSameSession) {
                 exitedForPriorTurn = true;
-                return isUnknownSurfaceError(error);
+                state.lastFailedWriteVersion = null;
+                return false;
               }
+              state.lastFailedWriteVersion = writeVersion;
               if (isLockedError(error)) {
                 // Preserve in-memory `/draft` text intact while locked; keep dirty and report unconfirmed.
                 return false;
@@ -3885,9 +4243,20 @@ export function createA2uiMirror(
                 return false;
               }
               if (isUnknownSurfaceError(error)) {
+                // The backend no longer holds this surface (e.g. missed deletion event): the
+                // requested version was NOT persisted, so record the discard and report
+                // unconfirmed (R923).
+                recordDiscardedDirtyVersion(
+                  surfaceId,
+                  state,
+                  sendSurfaceGen,
+                  sendTurnSessionId,
+                  state.version,
+                  isNonEmpty,
+                );
                 state.dirty = false;
                 state.mayBePersisted = false;
-                return true;
+                return false;
               }
               // AD-18: never include typed text or raw error payloads in logs.
               report("a2ui.typed_keep_failed", new Error("a2ui.typed_keep failed"));
@@ -4012,20 +4381,17 @@ export function createA2uiMirror(
         if (state === undefined) {
           continue;
         }
-        if (state.timer !== null) {
-          clearTimeout(state.timer);
-          state.timer = null;
-        }
         const awaitingOwnerDiscard = hasOwnerDiscardPending(state);
         if (state.writing !== null) {
           recordRequirement(id, state, awaitingOwnerDiscard);
-          const observedVersion = state.version;
           round.push(
             state.writing.then((ok) => {
               if (!ok) {
                 allConfirmed = false;
-                if (state.version === observedVersion) {
-                  failedVersions.set(id, observedVersion);
+                // Attribute the failure strictly to the exact `writeVersion` that failed, NEVER to
+                // a newer `state.version` observed later (R901).
+                if (state.lastFailedWriteVersion !== null) {
+                  failedVersions.set(id, state.lastFailedWriteVersion);
                 }
               } else {
                 failedVersions.delete(id);
@@ -4034,6 +4400,8 @@ export function createA2uiMirror(
           );
           continue;
         }
+        // Skip an already-failed version BEFORE touching any debounce timer so a replacement timer
+        // for a newer version can never be cleared and stranded (R901).
         if (failedVersions.get(id) === state.version) {
           continue;
         }
@@ -4050,17 +4418,24 @@ export function createA2uiMirror(
             failedVersions.set(id, state.version);
             continue;
           }
+          if (state.timer !== null) {
+            clearTimeout(state.timer);
+            state.timer = null;
+          }
           const attemptVersion = state.version;
           round.push(
             sendTyped(id).then((ok) => {
               if (!ok) {
                 allConfirmed = false;
-                failedVersions.set(id, attemptVersion);
+                failedVersions.set(id, state.lastFailedWriteVersion ?? attemptVersion);
               } else {
                 failedVersions.delete(id);
               }
             }),
           );
+        } else if (state.timer !== null) {
+          clearTimeout(state.timer);
+          state.timer = null;
         }
       }
       if (round.length === 0) {
@@ -4281,7 +4656,12 @@ export function createA2uiMirror(
   };
 
   /** Applies a batch whose revision follows the entry's (or creates one); refusals are recorded. */
-  const commit = (batch: A2uiBatchVm, receivedAt: number, definitionsOnly = false) => {
+  const commit = (
+    batch: A2uiBatchVm,
+    receivedAt: number,
+    definitionsOnly = false,
+    isWatchOpening = false,
+  ) => {
     const current = store.getState().surfaces[batch.surfaceId] ?? null;
     let result: ReturnType<typeof applyMessages>;
     try {
@@ -4319,7 +4699,7 @@ export function createA2uiMirror(
         result.entry,
         batchTurn,
         batch.revision,
-        false,
+        isWatchOpening,
       );
       setEntry(batch.surfaceId, { ...result.entry, revision });
     }
@@ -4338,6 +4718,7 @@ export function createA2uiMirror(
       turnReconciled.changed,
       batchTurn,
       turnReconciled.swept,
+      isWatchOpening,
     );
   };
 
@@ -4417,10 +4798,14 @@ export function createA2uiMirror(
     let next: A2uiSurfaceEntry | null = entry;
     let defined = false;
     let hasCreate = false;
+    let hadWatchOpening = false;
     let catalogUnknown = false;
     let latestBatchTurn: number | undefined;
     let latestBatchTurnRev = 0;
     for (const batch of buffered.filter((candidate) => candidate.revision <= covered)) {
+      if (openingBatches.has(batch)) {
+        hadWatchOpening = true;
+      }
       const candidateTurn = extractBatchTurn(batch);
       if (candidateTurn !== undefined && batch.revision >= latestBatchTurnRev) {
         latestBatchTurn = candidateTurn;
@@ -4506,6 +4891,7 @@ export function createA2uiMirror(
         turnReconciled.changed,
         latestBatchTurn,
         turnReconciled.swept,
+        hadWatchOpening,
       );
     }
     for (const batch of buffered.filter((candidate) => candidate.revision > covered)) {
@@ -4614,10 +5000,29 @@ export function createA2uiMirror(
         );
         return;
       }
-      commit(batch, receivedAt);
+      commit(batch, receivedAt, false, isWatchOpening);
       return;
     }
     if (batch.revision < entry.revision) {
+      if (isWatchOpening) {
+        const hasCreate = (batch.messages as unknown[]).some(
+          (message) => isRecord(message) && "createSurface" in message,
+        );
+        if (hasCreate) {
+          // A restarted watch opening with `createSurface` and a lower revision represents a
+          // deleted-and-recreated replacement surface (R910): detach the old instance cleanly and
+          // commit the authoritative replacement opening.
+          const batchTurn = extractBatchTurn(batch);
+          const prevState = typedStates.get(surfaceId);
+          const prevTurn =
+            prevState?.turn ?? prevState?.observedBatchTurn ?? prevState?.lastObservedTurn;
+          invalidateOmittedSurface(surfaceId);
+          commit(batch, receivedAt, false, true);
+          if (prevTurn !== undefined && (batchTurn === undefined || batchTurn !== prevTurn)) {
+            revalidateSiblings(surfaceId);
+          }
+        }
+      }
       return;
     }
     if (batch.revision === entry.revision) {
@@ -4631,11 +5036,30 @@ export function createA2uiMirror(
           true,
         );
         if (turnReconciled.changed) {
-          maybeHydrate(surfaceId, entry, false, true, false, true, batchTurn, turnReconciled.swept);
+          maybeHydrate(
+            surfaceId,
+            entry,
+            false,
+            true,
+            false,
+            true,
+            batchTurn,
+            turnReconciled.swept,
+            true,
+          );
         } else if (entry.catalogKnown && hasDraftBinding(entry.components)) {
           const existingTyped = typedStates.get(surfaceId);
           if (batchTurn === undefined) {
-            // Reopened watch arrived without a turn (locked or turnless transport): revalidate.
+            // Reopened watch arrived without a turn (locked or turnless transport): quarantine any
+            // confirmed draft and revalidate.
+            if (
+              existingTyped !== undefined &&
+              (existingTyped.turn !== undefined || existingTyped.quarantined !== null)
+            ) {
+              cancelHydration(existingTyped);
+              quarantineDraft(surfaceId, existingTyped);
+              revalidateSiblings(surfaceId);
+            }
             hydrateTyped(
               surfaceId,
               existingTyped === undefined || existingTyped.turn === undefined,
@@ -4651,6 +5075,25 @@ export function createA2uiMirror(
               existingTyped === undefined || existingTyped.turn === undefined,
             );
           }
+        } else if (batchTurn === undefined) {
+          const existingTyped = typedStates.get(surfaceId);
+          if (
+            existingTyped !== undefined &&
+            (existingTyped.turn !== undefined ||
+              existingTyped.observedBatchTurn !== undefined ||
+              existingTyped.lastObservedTurn !== undefined)
+          ) {
+            if (existingTyped.turn !== undefined) {
+              cancelHydration(existingTyped);
+              quarantineDraft(surfaceId, existingTyped);
+              if (entry.catalogKnown) {
+                hydrateTyped(surfaceId, true, { fromTurnless: true });
+              }
+            } else {
+              existingTyped.observedBatchTurn = undefined;
+            }
+            revalidateSiblings(surfaceId);
+          }
         }
       }
       return;
@@ -4664,18 +5107,35 @@ export function createA2uiMirror(
         entry,
         gapBatchTurn,
         batch.revision,
-        false,
+        isWatchOpening,
       );
       if (gapBatchTurn === undefined) {
         // Turnless revision gap (e.g. locked B during a gap): immediately quarantine any confirmed
-        // visible draft on this surface and revalidate siblings; `resynced` or `resyncFailed` will
-        // then revalidate this surface independently via `a2ui.typed_get`.
+        // visible draft on this surface and revalidate siblings (including when the gap arrives on
+        // a draftless panel that previously observed a turn, R908); `resynced` or `resyncFailed`
+        // will then revalidate this surface independently via `a2ui.typed_get`.
         const hasDraftSurface = entry.catalogKnown && hasDraftBinding(entry.components);
         if (hasDraftSurface) {
           const existingTyped = getTypedState(surfaceId);
           cancelHydration(existingTyped);
           quarantineDraft(surfaceId, existingTyped);
           revalidateSiblings(surfaceId);
+        } else {
+          const existingTyped = typedStates.get(surfaceId);
+          if (
+            existingTyped !== undefined &&
+            (existingTyped.turn !== undefined ||
+              existingTyped.observedBatchTurn !== undefined ||
+              existingTyped.lastObservedTurn !== undefined)
+          ) {
+            if (existingTyped.turn !== undefined) {
+              cancelHydration(existingTyped);
+              quarantineDraft(surfaceId, existingTyped);
+            } else {
+              existingTyped.observedBatchTurn = undefined;
+            }
+            revalidateSiblings(surfaceId);
+          }
         }
       } else if (!gapTurnReconciled.changed) {
         const existingTyped = typedStates.get(surfaceId);
@@ -4687,6 +5147,9 @@ export function createA2uiMirror(
           hydrateTyped(surfaceId, existingTyped.turn === undefined);
         }
       }
+      if (isWatchOpening) {
+        openingBatches.add(batch);
+      }
       // Behind any definitions a failed resync kept for this one.
       buffers.set(surfaceId, [...(buffers.get(surfaceId) ?? []), batch]);
       if (!entry.resyncing) {
@@ -4695,7 +5158,7 @@ export function createA2uiMirror(
       }
       return;
     }
-    commit(batch, receivedAt);
+    commit(batch, receivedAt, false, isWatchOpening);
   };
 
   return {
@@ -4862,8 +5325,7 @@ export function createA2uiMirror(
       const actionComponents = entry.components;
       const actionTypedState = typedStates.get(surfaceId);
       const actionTurnSessionId = actionTypedState?.turnSessionId ?? 0;
-      const actionObservationSeq = actionTypedState?.lastObservationSeq ?? 0;
-      let dispatchedObservationSeq = actionObservationSeq;
+      let dispatchedObservationSeq = 0;
       const resolvedContext = isRecord(cloned) ? cloned : {};
       const snapshotDraft = drafts.get(surfaceId);
       const sentSnapshot = isContainer(snapshotDraft)
@@ -4917,6 +5379,12 @@ export function createA2uiMirror(
         const matchesActive =
           state.turn === expectedTurn && state.turnSessionId === actionTurnSessionId;
         if (matchesActive) {
+          if (needsTurnCheck && dispatchedObservationSeq > 0) {
+            state.lastConfirmedObservationSeq = Math.max(
+              state.lastConfirmedObservationSeq,
+              dispatchedObservationSeq,
+            );
+          }
           const currentFlat = draftToTyped(
             drafts.get(surfaceId),
             effectiveSecretPaths(surfaceId, latest.components),
@@ -5110,11 +5578,11 @@ export function createA2uiMirror(
             actionTypedState !== undefined &&
             typedStates.get(surfaceId) === actionTypedState &&
             (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen &&
-            actionTypedState.lastObservationSeq === dispatchedObservationSeq
+            actionTypedState.lastConfirmedObservationSeq <= dispatchedObservationSeq
           ) {
             cancelHydration(actionTypedState);
             quarantineDraft(surfaceId, actionTypedState);
-            revalidateSiblings(surfaceId);
+            revalidateSiblings(surfaceId, true);
           }
           if (isLockedError(error)) {
             return;
@@ -5125,7 +5593,7 @@ export function createA2uiMirror(
       };
       const dispatchAction = (): boolean => {
         if (actionTypedState !== undefined) {
-          dispatchedObservationSeq = actionTypedState.lastObservationSeq;
+          dispatchedObservationSeq = ++actionTypedState.nextObservationSeq;
         }
         let call: Promise<unknown>;
         try {
@@ -5151,6 +5619,9 @@ export function createA2uiMirror(
         release();
         return false;
       }
+      // Stamp the preflight request AT DISPATCH TIME so an earlier save reply cannot mask a later
+      // lock rejection (R914).
+      const preflightSeq = ++actionTypedState.nextObservationSeq;
       let verifyCall: Promise<{
         surface_id: string;
         typed: Record<string, unknown>;
@@ -5164,31 +5635,58 @@ export function createA2uiMirror(
       }
       verifyCall.then(
         (answer) => {
-          if (
-            disposed ||
-            (surfaceGens.get(surfaceId) ?? 0) !== actionSurfaceGen ||
-            typedStates.get(surfaceId) !== actionTypedState
-          ) {
+          if (disposed || typedStates.get(surfaceId) !== actionTypedState) {
             release();
             return;
           }
-          actionTypedState.lastObservationSeq += 1;
-          actionTypedState.lastObservedTurn = answer.turn;
           const latest = store.getState().surfaces[surfaceId];
-          if (
-            latest === undefined ||
-            latest.definitionRev !== actionDefinitionRev ||
-            latest.components !== actionComponents
-          ) {
-            // Cancel pending send if definition or bindings changed during preflight.
+          if (latest === undefined) {
             release();
             return;
           }
-          if (answer.turn !== expectedTurn) {
-            // C2: authoritative owner or panel document changed before submit. Block dispatch,
-            // release the action lock, invalidate the stale draft, and hydrate the new owner's view.
+          const sameGen = (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen;
+          if (!sameGen) {
+            // If this preflight is still newer than any confirmed observation and reports a
+            // different turn from the panel's current confirmed turn, quarantine and revalidate.
+            if (
+              preflightSeq >= actionTypedState.lastConfirmedObservationSeq &&
+              actionTypedState.turn !== undefined &&
+              answer.turn !== actionTypedState.turn
+            ) {
+              release();
+              actionTypedState.lastConfirmedObservationSeq = Math.max(
+                actionTypedState.lastConfirmedObservationSeq,
+                preflightSeq,
+              );
+              actionTypedState.lastObservedTurn = answer.turn;
+              cancelHydration(actionTypedState);
+              quarantineDraft(surfaceId, actionTypedState);
+              revalidateSiblings(surfaceId);
+              if (latest.catalogKnown && hasDraftBinding(latest.components)) {
+                hydrateTyped(surfaceId, true, { sweptBatchTurn: answer.turn });
+              }
+              return;
+            }
             release();
-            if (actionTypedState.dirty) {
+            return;
+          }
+          actionTypedState.lastConfirmedObservationSeq = Math.max(
+            actionTypedState.lastConfirmedObservationSeq,
+            preflightSeq,
+          );
+          const definitionChanged =
+            latest.definitionRev !== actionDefinitionRev || latest.components !== actionComponents;
+          if (answer.turn !== expectedTurn) {
+            // C2 / R915: authoritative owner or panel document changed before submit. Always block
+            // dispatch, release the action lock, invalidate the stale draft, and revalidate under
+            // the current definition even when a redraw also changed the surface definition.
+            release();
+            actionTypedState.lastObservedTurn = answer.turn;
+            if (
+              actionTypedState.dirty ||
+              actionTypedState.localIntents.size > 0 ||
+              actionTypedState.pendingRetirements.size > 0
+            ) {
               recordDiscardedDirtyVersion(
                 surfaceId,
                 actionTypedState,
@@ -5204,8 +5702,6 @@ export function createA2uiMirror(
               clearTimeout(actionTypedState.timer);
               actionTypedState.timer = null;
             }
-            actionTypedState.turn = answer.turn;
-            actionTypedState.observedBatchTurn = answer.turn;
             actionTypedState.hydrationFailed = false;
             actionTypedState.dirty = false;
             actionTypedState.localIntents.clear();
@@ -5216,6 +5712,20 @@ export function createA2uiMirror(
             actionTypedState.fieldEditVersions.clear();
             actionTypedState.quarantined = null;
             actionTypedState.staleClearedSnapshot.clear();
+            if (definitionChanged) {
+              actionTypedState.turn = undefined;
+              actionTypedState.observedBatchTurn = answer.turn;
+              actionTypedState.mayBePersisted = false;
+              drafts.delete(surfaceId);
+              notifyDraftHydrated(surfaceId, emptyDraftFor(surfaceId));
+              revalidateSiblings(surfaceId);
+              if (latest.catalogKnown && hasDraftBinding(latest.components)) {
+                hydrateTyped(surfaceId, true, { sweptBatchTurn: answer.turn });
+              }
+              return;
+            }
+            actionTypedState.turn = answer.turn;
+            actionTypedState.observedBatchTurn = answer.turn;
             revalidateSiblings(surfaceId);
             const secretPaths = effectiveSecretPaths(surfaceId, latest.components);
             const mixedContainers = mixedDraftContainersOf(latest.components);
@@ -5238,6 +5748,12 @@ export function createA2uiMirror(
             }
             return;
           }
+          actionTypedState.lastObservedTurn = answer.turn;
+          if (definitionChanged) {
+            // Cancel pending send if definition or bindings changed during preflight.
+            release();
+            return;
+          }
           dispatchAction();
         },
         (error: unknown) => {
@@ -5245,17 +5761,17 @@ export function createA2uiMirror(
           if (disposed) {
             return;
           }
-          // Ignore stale lock/unavailable rejections superseded by a newer authoritative
-          // observation (R807).
+          // Ignore stale lock/unavailable rejections ONLY when demonstrably newer confirmed
+          // evidence arrived AFTER this preflight was dispatched (R807, R914).
           if (
             isUnavailableError(error) &&
             typedStates.get(surfaceId) === actionTypedState &&
             (surfaceGens.get(surfaceId) ?? 0) === actionSurfaceGen &&
-            actionTypedState.lastObservationSeq === actionObservationSeq
+            actionTypedState.lastConfirmedObservationSeq <= preflightSeq
           ) {
             cancelHydration(actionTypedState);
             quarantineDraft(surfaceId, actionTypedState);
-            revalidateSiblings(surfaceId);
+            revalidateSiblings(surfaceId, true);
           }
           if (!isLockedError(error) && !isUnknownSurfaceError(error)) {
             recordError(surfaceId, "ACTION_FAILED", "a2ui.typed_get failed before action");

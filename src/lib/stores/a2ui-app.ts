@@ -137,6 +137,7 @@ export function startA2uiSurfaces(): void {
     }
   });
   let lastHqKey: string | null = null;
+  let mirrorStarted = false;
   let hqCancelled = false;
   let hqSubscriptionId: string | null = null;
   unsubscribeHqStatus = () => {
@@ -156,6 +157,12 @@ export function startA2uiSurfaces(): void {
         const nextKey = hqOwnerKey(status);
         if (lastHqKey === null) {
           lastHqKey = nextKey;
+          // If the mirror has already started (or holds panels / pending reads) before the first
+          // pairing snapshot arrives, revalidate instead of silently baselining a stale owner
+          // (R905); subsequent identical snapshots stay no-ops.
+          if (mirrorStarted || Object.keys(app.store.getState().surfaces).length > 0) {
+            app.invalidateAccount();
+          }
           return;
         }
         if (nextKey !== lastHqKey) {
@@ -190,6 +197,7 @@ export function startA2uiSurfaces(): void {
       window.removeEventListener("beforeunload", onHide);
     };
   }
+  mirrorStarted = true;
   app.start();
 }
 
