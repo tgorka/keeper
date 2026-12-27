@@ -697,7 +697,7 @@ fn what_was_asked_before_a_new_list_is_not_kept() {
     assert!(!slot.add_older(now, &More::Unasked, stale, cursor("c1")));
     assert_eq!(slot.cached().more, from);
     // One that left while the page was on its way is not brought back.
-    slot.gone("o2");
+    slot.gone("o2", 1);
     let rows = vec![settled("o1", 5), settled("o2", 4), settled("o3", 3)];
     assert!(slot.add_older(now, &from, rows, cursor("c2")));
     let held: Vec<String> = slot.cached().older.iter().map(|r| r.id.clone()).collect();

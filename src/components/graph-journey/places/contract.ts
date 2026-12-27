@@ -324,6 +324,8 @@ export interface DrawnFaceProps {
   /** The place's own title, which may change while the person stands there. */
   title: string;
   links: readonly PlaceLink[];
+  /** A quiet note about what could not be checked, shown even when there are no links. */
+  note?: string | null;
   /** Draws a link's icon as the map does. Given, for a face that imports it splits the map's first load. */
   Glyph: ComponentType<{ icon: PlaceIcon; className?: string }>;
   onTarget(target: PlaceTarget): void;

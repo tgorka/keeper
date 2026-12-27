@@ -234,6 +234,7 @@ fn every_program_tells_and_none_opens() {
         "keeper/src/launch.rs",
         "keeper/src/notes_vault.rs",
         "keeper-cli/src/search.rs",
+        "keeper-daemon/src/companion.rs",
         "keeper-daemon/src/daemon_hq.rs",
         "keeper-daemon/src/headless.rs",
         "keeper-daemon/src/search.rs",

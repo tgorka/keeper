@@ -73,7 +73,15 @@ impl Seen {
 pub(crate) async fn seen(companion: &Companion) -> Seen {
     let facts = match companion.probe().await {
         Ok(facts) => facts,
-        Err(fault) => return Seen::nothing(companion, &fault),
+        Err(fault) => {
+            if matches!(fault, Fault::Unavailable(CompanionReason::WrongVersion)) {
+                companion
+                    .neighbours()
+                    .fence_and_clear(CompanionReason::WrongVersion);
+                companion.bump_connection_generation();
+            }
+            return Seen::nothing(companion, &fault);
+        }
     };
     let version = Some(companion.clean(&facts.version));
     let answer = |connected, history, reason: Option<CompanionReason>| CompanionStatusVm {
@@ -92,6 +100,10 @@ pub(crate) async fn seen(companion: &Companion) -> Seen {
         .to_owned(),
     };
     if facts.protocol != PROTOCOL {
+        companion
+            .neighbours()
+            .fence_and_clear(CompanionReason::WrongVersion);
+        companion.bump_connection_generation();
         return Seen {
             status: answer(
                 false,
@@ -103,12 +115,40 @@ pub(crate) async fn seen(companion: &Companion) -> Seen {
             choices: Vec::new(),
         };
     }
+    let refusal_seq_before = companion.neighbours().refusal_seq();
     let grant = companion.ask(|server| server.check()).await;
     if grant == Err(Fault::Unavailable(CompanionReason::Off)) {
         return Seen::nothing(companion, &Fault::Unavailable(CompanionReason::Off));
     }
-    if matches!(grant, Ok(GrantState::Valid { .. })) {
-        companion.notices().found_well();
+    match &grant {
+        Ok(GrantState::Valid { .. }) => {
+            if companion
+                .neighbours()
+                .unfence_if_unchanged(refusal_seq_before)
+            {
+                companion.notices().found_well();
+            }
+        }
+        Ok(GrantState::Revoked) | Err(Fault::Unavailable(CompanionReason::Revoked)) => {
+            companion
+                .neighbours()
+                .fence_and_clear(CompanionReason::Revoked);
+            companion.bump_connection_generation();
+        }
+        Ok(GrantState::Expired | GrantState::None)
+        | Err(Fault::Unavailable(CompanionReason::NotConnected)) => {
+            companion
+                .neighbours()
+                .fence_and_clear(CompanionReason::NotConnected);
+            companion.bump_connection_generation();
+        }
+        Err(Fault::Unavailable(CompanionReason::WrongVersion)) => {
+            companion
+                .neighbours()
+                .fence_and_clear(CompanionReason::WrongVersion);
+            companion.bump_connection_generation();
+        }
+        Err(_) => {}
     }
     let (history, choices, kept) = history(companion, &facts.environment_id);
     let (access_ends_at_ms, refused) = match grant {

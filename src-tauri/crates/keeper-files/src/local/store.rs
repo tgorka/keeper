@@ -10,7 +10,7 @@ use crate::moved::NamedPlaces;
 use crate::FilesError;
 
 const LOCAL_STORE_SCHEMA_VERSION: i64 = 3;
-const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
+pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5_000);
 /// How long between two looks at a store that another opener is creating.
 const BUSY_AGAIN: std::time::Duration = std::time::Duration::from_millis(10);
 
@@ -247,9 +247,21 @@ pub struct PendingRow {
 /// Device-local SQLite store scoped to one `(server, domain)`.
 #[derive(Debug)]
 pub struct LocalStore {
-    conn: Mutex<rusqlite::Connection>,
+    path: PathBuf,
+    owner_epoch: u64,
+    conn: Option<Mutex<rusqlite::Connection>>,
     server: String,
     domain: String,
+}
+
+impl Drop for LocalStore {
+    fn drop(&mut self) {
+        let Some(mutex) = self.conn.take() else {
+            return;
+        };
+        let conn = mutex.into_inner().unwrap_or_else(PoisonError::into_inner);
+        crate::read_only::sync_bindings_on_close(&self.path, self.owner_epoch, conn);
+    }
 }
 
 impl LocalStore {
@@ -266,22 +278,28 @@ impl LocalStore {
                     .map_err(|e| FilesError::Storage(format!("local: {e}")))?;
             }
         }
-        let conn = rusqlite::Connection::open(path).map_err(db_err)?;
+        let owner_epoch = crate::read_only::current_cache_epoch();
+        let mut conn = rusqlite::Connection::open(path).map_err(db_err)?;
         conn.busy_timeout(BUSY_TIMEOUT).map_err(db_err)?;
         conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA cache_size = -16384;")
             .map_err(db_err)?;
         // Turning a new store to WAL answers busy at once while another opener
         // looks at it: SQLite does not wait there, whatever its timeout. Two
         // parts of keeper open a domain's files as it starts, so wait here.
+        let cache_path = crate::read_only::cache_path_key(path);
         let until = std::time::Instant::now() + BUSY_TIMEOUT;
         while let Err(error) = Self::prepare(&conn) {
             if !is_busy(&error) || std::time::Instant::now() >= until {
+                crate::read_only::invalidate_bindings_on_error(&cache_path);
                 return Err(db_err(error));
             }
             std::thread::sleep(BUSY_AGAIN);
         }
+        crate::read_only::refresh_bindings_from_conn(&cache_path, owner_epoch, &mut conn, false);
         Ok(Self {
-            conn: Mutex::new(conn),
+            path: cache_path,
+            owner_epoch,
+            conn: Some(Mutex::new(conn)),
             server: server.to_owned(),
             domain: domain.to_owned(),
         })
@@ -303,7 +321,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn left(&self) -> Result<Option<String>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
             params![self.left_key()],
@@ -320,13 +338,13 @@ impl LocalStore {
 
     /// How often the domain was left on this device, by whichever process.
     pub(crate) fn departures(&self) -> Result<i64, FilesError> {
-        departures(&self.conn(), &self.departures_key()).map_err(db_err)
+        departures(&*self.conn()?, &self.departures_key()).map_err(db_err)
     }
 
     /// Whether the domain is still held at `departures_then` (not marked left, and `departures`
     /// has not moved). Read-only and never held across disk I/O or `sync_all`.
     pub(crate) fn is_held(&self, departures_then: i64) -> Result<bool, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let marked: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
@@ -361,7 +379,7 @@ impl LocalStore {
 
     /// The departure generation recorded by an unfinished full directory purge, if any.
     pub(crate) fn purge_pending(&self) -> Result<Option<i64>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let value: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -381,7 +399,7 @@ impl LocalStore {
 
     /// The departure generation recorded by an unfinished domain-scoped `fence_left` cleanup, if any.
     pub(crate) fn fence_pending(&self) -> Result<Option<i64>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let value: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -403,29 +421,34 @@ impl LocalStore {
     /// atomically deletes this domain's local ownership rows and clears `purge_pending` only if
     /// it still names `expected`.
     pub(crate) fn finish_purge_rows(&self, expected: i64) -> Result<bool, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        let pending: Option<String> = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![self.purge_key()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        if pending.as_deref() != Some(expected.to_string().as_str()) {
-            return Ok(false);
-        }
-        self.delete_domain_rows(&tx)?;
-        tx.execute(
-            "DELETE FROM meta WHERE key = ?1 AND value = ?2",
-            params![self.purge_key(), expected.to_string()],
+        self.with_write_if(
+            true,
+            |&finished| finished,
+            |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+                let pending: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = ?1",
+                        params![self.purge_key()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if pending.as_deref() != Some(expected.to_string().as_str()) {
+                    return Ok(false);
+                }
+                self.delete_domain_rows(&tx)?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ?1 AND value = ?2",
+                    params![self.purge_key(), expected.to_string()],
+                )
+                .map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            },
         )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(true)
     }
 
     /// Record that the full directory purge for departure generation `expected` finished.
@@ -441,33 +464,38 @@ impl LocalStore {
     /// `departures` from having its fresh `left` marker accidentally cleared by an in-flight
     /// rejoin of an earlier generation.
     pub(crate) fn clear_left_if_generation(&self, expected: i64) -> Result<bool, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        let has_pending: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 OR key = ?2)",
-                params![self.purge_key(), self.fence_key()],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
-        let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
-        if has_pending || current != expected {
-            return Ok(false);
-        }
-        let removed = tx
-            .execute("DELETE FROM meta WHERE key = ?1", params![self.left_key()])
-            .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(removed > 0)
+        self.with_write_if(
+            true,
+            |&removed| removed,
+            |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+                let has_pending: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 OR key = ?2)",
+                        params![self.purge_key(), self.fence_key()],
+                        |row| row.get(0),
+                    )
+                    .map_err(db_err)?;
+                let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
+                if has_pending || current != expected {
+                    return Ok(false);
+                }
+                let removed = tx
+                    .execute("DELETE FROM meta WHERE key = ?1", params![self.left_key()])
+                    .map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+                Ok(removed > 0)
+            },
+        )
     }
 
     /// Whether any table or domain-scoped `meta` key in this SQLite file belongs to another
     /// `(server, domain)`. Never swallows SQLite errors so callers treat unreadable stores
     /// conservatively as potentially shared.
     pub(crate) fn has_other_domain(&self) -> Result<bool, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         for table in [
             "drives",
             "materialized",
@@ -533,7 +561,7 @@ impl LocalStore {
 
     /// Whether this `(server, domain)` has a `pending` row for `request_id`.
     pub(crate) fn own_domain_owns_request(&self, request_id: &str) -> Result<bool, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pending \
              WHERE server = ?1 AND domain = ?2 AND request_id = ?3)",
@@ -545,7 +573,7 @@ impl LocalStore {
 
     /// Whether another `(server, domain)` in this store has a `pending` row for `request_id`.
     pub(crate) fn other_domain_owns_request(&self, request_id: &str) -> Result<bool, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pending \
              WHERE (server != ?1 OR domain != ?2) AND request_id = ?3)",
@@ -557,7 +585,7 @@ impl LocalStore {
 
     /// Whether this `(server, domain)` positively owns `id` in any domain-scoped local table.
     pub(crate) fn own_domain_owns_id(&self, id: &str) -> Result<bool, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         for table in ["materialized", "pins", "seen"] {
             let exists: bool = conn
                 .query_row(
@@ -585,7 +613,7 @@ impl LocalStore {
     /// Whether another `(server, domain)` in this store positively owns `id` in any domain-scoped
     /// local table.
     pub(crate) fn other_domain_owns_id(&self, id: &str) -> Result<bool, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         for table in ["materialized", "pins", "seen"] {
             let exists: bool = conn
                 .query_row(
@@ -616,42 +644,43 @@ impl LocalStore {
     /// `leave` and shared-layout `fence_left`, callers follow up with a domain-scoped purge of
     /// this domain's queue entries and drafts rather than whole-directory `purge_layout`.
     pub(crate) fn upgrade_legacy_left(&self) -> Result<Option<i64>, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        let marked: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
-                params![self.left_key()],
-                |row| row.get(0),
+        self.with_write_if(true, Option::is_some, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let marked: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+                    params![self.left_key()],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if !marked {
+                return Ok(None);
+            }
+            let has_pending: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 OR key = ?2)",
+                    params![self.purge_key(), self.fence_key()],
+                    |row| row.get(0),
+                )
+                .map_err(db_err)?;
+            if has_pending {
+                return Ok(None);
+            }
+            let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
+            if current > 0 {
+                return Ok(None);
+            }
+            let next = 1_i64;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.departures_key(), next.to_string()],
             )
             .map_err(db_err)?;
-        if !marked {
-            return Ok(None);
-        }
-        let has_pending: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 OR key = ?2)",
-                params![self.purge_key(), self.fence_key()],
-                |row| row.get(0),
-            )
-            .map_err(db_err)?;
-        if has_pending {
-            return Ok(None);
-        }
-        let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
-        if current > 0 {
-            return Ok(None);
-        }
-        let next = 1_i64;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.departures_key(), next.to_string()],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(Some(next))
+            tx.commit().map_err(db_err)?;
+            Ok(Some(next))
+        })
     }
 
     /// In one transaction: delete this server and domain's rows of `materialized`,
@@ -662,24 +691,24 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] if the transaction fails.
     pub fn mark_left(&self) -> Result<(), FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        self.with_write(true, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            self.delete_domain_rows(&tx)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.left_key(), &self.domain],
+            )
             .map_err(db_err)?;
-        self.delete_domain_rows(&tx)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.left_key(), &self.domain],
-        )
-        .map_err(db_err)?;
-        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.departures_key(), left.to_string()],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(())
+            let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.departures_key(), left.to_string()],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// Durably record a departure (`left` + incremented `departures` +
@@ -687,28 +716,29 @@ impl LocalStore {
     /// this domain's local ownership rows until [`Self::finish_purge_rows`] runs after cleanup
     /// succeeds. Returns the committed departure generation.
     pub(crate) fn mark_left_and_purge(&self) -> Result<i64, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        self.with_write(true, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.left_key(), &self.domain],
+            )
             .map_err(db_err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.left_key(), &self.domain],
-        )
-        .map_err(db_err)?;
-        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.departures_key(), left.to_string()],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.purge_key(), left.to_string()],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(left)
+            let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.departures_key(), left.to_string()],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.purge_key(), left.to_string()],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(left)
+        })
     }
 
     /// Durably record a shared-layout departure (`left` + incremented `departures` +
@@ -716,56 +746,62 @@ impl LocalStore {
     /// this domain's local ownership rows until [`Self::finish_fence_rows`] runs after cleanup
     /// succeeds.
     pub(crate) fn mark_fence_pending(&self) -> Result<i64, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
+        self.with_write(true, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.left_key(), &self.domain],
+            )
             .map_err(db_err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.left_key(), &self.domain],
-        )
-        .map_err(db_err)?;
-        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.departures_key(), left.to_string()],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.fence_key(), left.to_string()],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(left)
+            let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.departures_key(), left.to_string()],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.fence_key(), left.to_string()],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(left)
+        })
     }
 
     /// Delete this domain's local ownership rows and clear `fence_pending` once domain-scoped
     /// filesystem cleanup for generation `expected` has succeeded.
     pub(crate) fn finish_fence_rows(&self, expected: i64) -> Result<bool, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        let pending: Option<String> = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![self.fence_key()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        if pending.as_deref() != Some(expected.to_string().as_str()) {
-            return Ok(false);
-        }
-        self.delete_domain_rows(&tx)?;
-        tx.execute(
-            "DELETE FROM meta WHERE key = ?1 AND value = ?2",
-            params![self.fence_key(), expected.to_string()],
+        self.with_write_if(
+            true,
+            |&finished| finished,
+            |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+                let pending: Option<String> = tx
+                    .query_row(
+                        "SELECT value FROM meta WHERE key = ?1",
+                        params![self.fence_key()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if pending.as_deref() != Some(expected.to_string().as_str()) {
+                    return Ok(false);
+                }
+                self.delete_domain_rows(&tx)?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ?1 AND value = ?2",
+                    params![self.fence_key(), expected.to_string()],
+                )
+                .map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            },
         )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(true)
     }
 
     fn delete_domain_rows(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), FilesError> {
@@ -813,7 +849,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn seen(&self, entry_id: &str) -> Result<Option<Seen>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         // Asked of every file here, each round.
         conn.prepare_cached(
             "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM seen \
@@ -832,7 +868,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn seen_in(&self, drive: &str) -> Result<Vec<Seen>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT entry_id, drive, path, content_id, size_bytes, mtime_ns, inode FROM seen \
@@ -854,28 +890,32 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_seen(&self, seen: &Seen, generation: &str) -> Result<bool, FilesError> {
         let size = u64_to_i64(seen.size)?;
-        let conn = self.conn();
-        let written = conn
-            .execute(
-                "INSERT OR REPLACE INTO seen \
-                 (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
-                 WHERE EXISTS (SELECT 1 FROM meta WHERE key = ?10 AND value = ?11)",
-                params![
-                    &self.server,
-                    &self.domain,
-                    &seen.entry_id,
-                    &seen.drive,
-                    &seen.path,
-                    &seen.content_id,
-                    size,
-                    seen.mtime_ns.to_string(),
-                    seen.inode.to_string(),
-                    self.generation_key(&seen.drive),
-                    generation,
-                ],
-            )
-            .map_err(db_err)?;
+        let written = self.with_write_if(
+            false,
+            |&written| written > 0,
+            |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO seen \
+                     (server, domain, entry_id, drive, path, content_id, size_bytes, mtime_ns, inode) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 \
+                     WHERE EXISTS (SELECT 1 FROM meta WHERE key = ?10 AND value = ?11)",
+                    params![
+                        &self.server,
+                        &self.domain,
+                        &seen.entry_id,
+                        &seen.drive,
+                        &seen.path,
+                        &seen.content_id,
+                        size,
+                        seen.mtime_ns.to_string(),
+                        seen.inode.to_string(),
+                        self.generation_key(&seen.drive),
+                        generation,
+                    ],
+                )
+                .map_err(db_err)
+            },
+        )?;
         Ok(written > 0)
     }
 
@@ -885,13 +925,18 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn forget_seen(&self, entry_id: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
-            params![&self.server, &self.domain, entry_id],
+        self.with_write_if(
+            false,
+            |&deleted| deleted > 0,
+            |conn| {
+                conn.execute(
+                    "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+                    params![&self.server, &self.domain, entry_id],
+                )
+                .map_err(db_err)
+            },
         )
-        .map_err(db_err)?;
-        Ok(())
+        .map(|_| ())
     }
 
     /// The volume id `drive`'s folder is bound to (119.2, AD-48), if any.
@@ -900,7 +945,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn volume(&self, drive: &str) -> Result<Option<String>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
             params![self.volume_key(drive)],
@@ -916,17 +961,22 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_volume(&self, drive: &str, volume_id: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.volume_key(drive), volume_id],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(true, |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.volume_key(drive), volume_id],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn volume_key_for(server: &str, domain: &str, drive: &str) -> String {
+        format!("volume:{server}:{domain}:{drive}")
     }
 
     fn volume_key(&self, drive: &str) -> String {
-        format!("volume:{}:{}:{drive}", self.server, self.domain)
+        Self::volume_key_for(&self.server, &self.domain, drive)
     }
 
     /// `drive`'s size floor (119.6): a file smaller than it is pinned, as a
@@ -937,7 +987,7 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] on SQLite failure or a stored value
     /// that is not a whole number.
     pub fn pin_floor(&self, drive: &str) -> Result<Option<u64>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let value: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -960,19 +1010,20 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_pin_floor(&self, drive: &str, below: Option<u64>) -> Result<(), FilesError> {
-        let conn = self.conn();
-        match below {
-            Some(bytes) => conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                params![self.pin_floor_key(drive), bytes.to_string()],
-            ),
-            None => conn.execute(
-                "DELETE FROM meta WHERE key = ?1",
-                params![self.pin_floor_key(drive)],
-            ),
-        }
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            match below {
+                Some(bytes) => conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![self.pin_floor_key(drive), bytes.to_string()],
+                ),
+                None => conn.execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    params![self.pin_floor_key(drive)],
+                ),
+            }
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     fn pin_floor_key(&self, drive: &str) -> String {
@@ -986,7 +1037,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn split_target(&self, source_id: &str) -> Result<Option<String>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let value: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -1005,13 +1056,14 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_split_target(&self, source_id: &str, target_id: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.split_target_key(source_id), target_id],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.split_target_key(source_id), target_id],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Remove any recorded destination folder id for `source_id`.
@@ -1020,13 +1072,14 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn clear_split_target(&self, source_id: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM meta WHERE key = ?1",
-            params![self.split_target_key(source_id)],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![self.split_target_key(source_id)],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     fn split_target_key(&self, source_id: &str) -> String {
@@ -1041,7 +1094,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn blind_clean(&self, dev: u64, ino: u64) -> Result<Option<i128>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let value: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -1059,13 +1112,14 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_blind_clean(&self, dev: u64, ino: u64, ctime_ns: i128) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.blind_key(dev, ino), ctime_ns.to_string()],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.blind_key(dev, ino), ctime_ns.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     fn blind_key(&self, dev: u64, ino: u64) -> String {
@@ -1096,7 +1150,7 @@ impl LocalStore {
         let upper = prefix
             .strip_suffix(':')
             .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut statement = conn
             .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?2")
             .map_err(db_err)?;
@@ -1139,29 +1193,30 @@ impl LocalStore {
         if set.is_empty() && forget.is_empty() {
             return Ok(());
         }
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        for (entry, id) in set {
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                params![
-                    self.folder_id_key(drive, entry),
-                    folder_id_value(*id, root_dev)
-                ],
-            )
-            .map_err(db_err)?;
-        }
-        for entry in forget {
-            tx.execute(
-                "DELETE FROM meta WHERE key IN (?1, ?2)",
-                params![
-                    self.folder_id_key(drive, entry),
-                    self.folder_place_key(drive, entry)
-                ],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            for (entry, id) in set {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![
+                        self.folder_id_key(drive, entry),
+                        folder_id_value(*id, root_dev)
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+            for entry in forget {
+                tx.execute(
+                    "DELETE FROM meta WHERE key IN (?1, ?2)",
+                    params![
+                        self.folder_id_key(drive, entry),
+                        self.folder_place_key(drive, entry)
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// Where each folder of [`Self::folder_ids`] was in `drive`'s folder when
@@ -1173,7 +1228,7 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn folder_places(&self, drive: &str) -> Result<HashMap<String, String>, FilesError> {
         let prefix = self.folder_place_key(drive, "");
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut statement = conn
             .prepare("SELECT key, value FROM meta WHERE key >= ?1 AND key < ?1 || char(0x10ffff)")
             .map_err(db_err)?;
@@ -1209,16 +1264,17 @@ impl LocalStore {
         if set.is_empty() {
             return Ok(());
         }
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        for (entry, place) in set {
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                params![self.folder_place_key(drive, entry), place],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn.unchecked_transaction().map_err(db_err)?;
+            for (entry, place) in set {
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![self.folder_place_key(drive, entry), place],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// The folder at `from` in `drive`'s folder is at `to` now, with all that
@@ -1250,35 +1306,40 @@ impl LocalStore {
             .into_iter()
             .filter_map(|(entry, at)| Some((carried(&at)?, entry)))
             .collect();
-        let conn = self.conn();
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let bound: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
-                params![self.generation_key(drive), generation],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if !bound {
-            return Ok(false);
-        }
-        for (path, entry) in &seen {
-            tx.execute(
-                "UPDATE seen SET path = ?1 \
-                 WHERE server = ?2 AND domain = ?3 AND entry_id = ?4 AND drive = ?5",
-                params![path, &self.server, &self.domain, entry, drive],
-            )
-            .map_err(db_err)?;
-        }
-        for (place, entry) in &places {
-            tx.execute(
-                "UPDATE meta SET value = ?1 WHERE key = ?2",
-                params![place, self.folder_place_key(drive, entry)],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(true)
+        self.with_write_if(
+            false,
+            |&done| done,
+            |conn| {
+                let tx = conn.unchecked_transaction().map_err(db_err)?;
+                let bound: bool = tx
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1 AND value = ?2)",
+                        params![self.generation_key(drive), generation],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                if !bound {
+                    return Ok(false);
+                }
+                for (path, entry) in &seen {
+                    tx.execute(
+                        "UPDATE seen SET path = ?1 \
+                         WHERE server = ?2 AND domain = ?3 AND entry_id = ?4 AND drive = ?5",
+                        params![path, &self.server, &self.domain, entry, drive],
+                    )
+                    .map_err(db_err)?;
+                }
+                for (place, entry) in &places {
+                    tx.execute(
+                        "UPDATE meta SET value = ?1 WHERE key = ?2",
+                        params![place, self.folder_place_key(drive, entry)],
+                    )
+                    .map_err(db_err)?;
+                }
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            },
+        )
     }
 
     /// The entry that was at each path of `drive` this device names a folder
@@ -1288,7 +1349,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn named_places(&self, drive: &str) -> Result<NamedPlaces, FilesError> {
-        self.read_named_places(&self.conn(), drive)
+        self.read_named_places(&*self.conn()?, drive)
     }
 
     fn read_named_places(
@@ -1323,7 +1384,7 @@ impl LocalStore {
 
     fn read_list(&self, key: &str) -> Result<Vec<String>, FilesError> {
         let value: Option<String> = self
-            .conn()
+            .conn()?
             .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
                 r.get(0)
             })
@@ -1352,7 +1413,9 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_asides(&self, drive: &str, entries: &[String]) -> Result<(), FilesError> {
-        self.write_json(&self.conn(), &self.asides_key(drive), &entries)
+        self.with_write(false, |conn| {
+            self.write_json(conn, &self.asides_key(drive), &entries)
+        })
     }
 
     /// Add `zone` to [`Self::former_zones`] of `drive`, once.
@@ -1366,7 +1429,9 @@ impl LocalStore {
             return Ok(());
         }
         zones.push(zone.to_owned());
-        self.write_json(&self.conn(), &self.former_zones_key(drive), &zones)
+        self.with_write(false, |conn| {
+            self.write_json(conn, &self.former_zones_key(drive), &zones)
+        })
     }
 
     fn write_json(
@@ -1412,7 +1477,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn folder_generation(&self, drive: &str) -> Result<Option<String>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         conn.query_row(
             "SELECT value FROM meta WHERE key = ?1",
             params![self.generation_key(drive)],
@@ -1430,7 +1495,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn folder_binding(&self, drive: &str) -> Result<FolderBinding, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         conn.query_row(
             "SELECT \
                (SELECT folder FROM drives WHERE server = ?1 AND domain = ?2 AND drive = ?3), \
@@ -1466,19 +1531,23 @@ impl LocalStore {
         generation: &str,
         identity: &str,
     ) -> Result<bool, FilesError> {
-        let conn = self.conn();
-        let written = conn
-            .execute(
-                "INSERT OR REPLACE INTO meta (key, value) SELECT ?1, ?2 \
-                 WHERE EXISTS (SELECT 1 FROM meta WHERE key = ?3 AND value = ?4)",
-                params![
-                    self.marker_key(drive),
-                    identity,
-                    self.generation_key(drive),
-                    generation
-                ],
-            )
-            .map_err(db_err)?;
+        let written = self.with_write_if(
+            true,
+            |&written| written > 0,
+            |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) SELECT ?1, ?2 \
+                     WHERE EXISTS (SELECT 1 FROM meta WHERE key = ?3 AND value = ?4)",
+                    params![
+                        self.marker_key(drive),
+                        identity,
+                        self.generation_key(drive),
+                        generation
+                    ],
+                )
+                .map_err(db_err)
+            },
+        )?;
         Ok(written > 0)
     }
 
@@ -1502,37 +1571,40 @@ impl LocalStore {
         let folder_str = folder.to_str().ok_or_else(|| {
             FilesError::Storage("local: folder path is not valid UTF-8".to_owned())
         })?;
-        let mut conn = self.conn();
-        let tx = conn.transaction().map_err(db_err)?;
-        for table in ["seen", "materialized"] {
+        self.with_write(true, |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            for table in ["seen", "materialized"] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"
+                    ),
+                    params![&self.server, &self.domain, drive],
+                )
+                .map_err(db_err)?;
+            }
             tx.execute(
-                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
-                params![&self.server, &self.domain, drive],
+                "DELETE FROM meta WHERE key = ?1",
+                params![self.volume_key(drive)],
             )
             .map_err(db_err)?;
-        }
-        tx.execute(
-            "DELETE FROM meta WHERE key = ?1",
-            params![self.volume_key(drive)],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.generation_key(drive), generation],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.marker_key(drive), marker],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "INSERT INTO drives (server, domain, drive, folder) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(server, domain, drive) DO UPDATE SET folder = excluded.folder",
-            params![&self.server, &self.domain, drive, folder_str],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.generation_key(drive), generation],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![self.marker_key(drive), marker],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO drives (server, domain, drive, folder) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(server, domain, drive) DO UPDATE SET folder = excluded.folder",
+                params![&self.server, &self.domain, drive, folder_str],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// In one transaction, `drive` has no folder on this device any more:
@@ -1544,29 +1616,32 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] if the transaction fails.
     pub fn unbind_folder(&self, drive: &str) -> Result<(), FilesError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction().map_err(db_err)?;
-        for table in ["seen", "materialized"] {
+        self.with_write(true, |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            for table in ["seen", "materialized"] {
+                tx.execute(
+                    &format!(
+                        "DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"
+                    ),
+                    params![&self.server, &self.domain, drive],
+                )
+                .map_err(db_err)?;
+            }
+            for key in [
+                self.volume_key(drive),
+                self.generation_key(drive),
+                self.marker_key(drive),
+            ] {
+                tx.execute("DELETE FROM meta WHERE key = ?1", params![key])
+                    .map_err(db_err)?;
+            }
             tx.execute(
-                &format!("DELETE FROM {table} WHERE server = ?1 AND domain = ?2 AND drive = ?3"),
+                "UPDATE drives SET folder = NULL WHERE server = ?1 AND domain = ?2 AND drive = ?3",
                 params![&self.server, &self.domain, drive],
             )
             .map_err(db_err)?;
-        }
-        for key in [
-            self.volume_key(drive),
-            self.generation_key(drive),
-            self.marker_key(drive),
-        ] {
-            tx.execute("DELETE FROM meta WHERE key = ?1", params![key])
-                .map_err(db_err)?;
-        }
-        tx.execute(
-            "UPDATE drives SET folder = NULL WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-            params![&self.server, &self.domain, drive],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// Move `drive`'s recorded folder from `from` to `to` and nothing else,
@@ -1592,26 +1667,30 @@ impl LocalStore {
                 .ok_or_else(|| FilesError::Storage("local: folder path is not valid UTF-8".into()))
         };
         let (from, to) = (utf8(from)?, utf8(to)?);
-        let conn = self.conn();
-        let moved = conn
-            .execute(
-                "UPDATE drives SET folder = ?4 \
-                 WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND folder = ?5 \
-                 AND EXISTS (SELECT 1 FROM meta WHERE key = ?6 AND value = ?7) \
-                 AND EXISTS (SELECT 1 FROM meta WHERE key = ?8 AND value = ?9)",
-                params![
-                    &self.server,
-                    &self.domain,
-                    drive,
-                    to,
-                    from,
-                    self.generation_key(drive),
-                    generation,
-                    self.marker_key(drive),
-                    marker
-                ],
-            )
-            .map_err(db_err)?;
+        let moved = self.with_write_if(
+            true,
+            |&moved| moved > 0,
+            |conn| {
+                conn.execute(
+                    "UPDATE drives SET folder = ?4 \
+                     WHERE server = ?1 AND domain = ?2 AND drive = ?3 AND folder = ?5 \
+                     AND EXISTS (SELECT 1 FROM meta WHERE key = ?6 AND value = ?7) \
+                     AND EXISTS (SELECT 1 FROM meta WHERE key = ?8 AND value = ?9)",
+                    params![
+                        &self.server,
+                        &self.domain,
+                        drive,
+                        to,
+                        from,
+                        self.generation_key(drive),
+                        generation,
+                        self.marker_key(drive),
+                        marker
+                    ],
+                )
+                .map_err(db_err)
+            },
+        )?;
         Ok(moved > 0)
     }
 
@@ -1627,44 +1706,61 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] if the transaction fails.
     pub fn adopt_generation(&self, drive: &str, generation: &str) -> Result<bool, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction().map_err(db_err)?;
-        let complete: bool = tx
-            .query_row(
-                "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1) \
-                    AND EXISTS (SELECT 1 FROM meta WHERE key = ?2)",
-                params![self.generation_key(drive), self.marker_key(drive)],
-                |r| r.get(0),
-            )
-            .map_err(db_err)?;
-        if complete {
-            return Ok(false);
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.generation_key(drive), generation],
+        self.with_write_if(
+            true,
+            |&adopted| adopted,
+            |conn| {
+                let tx = conn.transaction().map_err(db_err)?;
+                let complete: bool = tx
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM meta WHERE key = ?1) \
+                            AND EXISTS (SELECT 1 FROM meta WHERE key = ?2)",
+                        params![self.generation_key(drive), self.marker_key(drive)],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_err)?;
+                if complete {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                    params![self.generation_key(drive), generation],
+                )
+                .map_err(db_err)?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    params![self.marker_key(drive)],
+                )
+                .map_err(db_err)?;
+                tx.execute(
+                    "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
+                    params![&self.server, &self.domain, drive],
+                )
+                .map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            },
         )
-        .map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM meta WHERE key = ?1",
-            params![self.marker_key(drive)],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "DELETE FROM seen WHERE server = ?1 AND domain = ?2 AND drive = ?3",
-            params![&self.server, &self.domain, drive],
-        )
-        .map_err(db_err)?;
-        tx.commit().map_err(db_err)?;
-        Ok(true)
+    }
+
+    pub(crate) fn generation_key_for(server: &str, domain: &str, drive: &str) -> String {
+        format!("folder_gen:{server}:{domain}:{drive}")
+    }
+
+    pub(crate) fn marker_key_for(server: &str, domain: &str, drive: &str) -> String {
+        format!("folder_marker:{server}:{domain}:{drive}")
+    }
+
+    pub(crate) fn left_key_for(server: &str, domain: &str) -> String {
+        format!("left:{server}:{domain}")
     }
 
     fn generation_key(&self, drive: &str) -> String {
-        format!("folder_gen:{}:{}:{drive}", self.server, self.domain)
+        Self::generation_key_for(&self.server, &self.domain, drive)
     }
 
     fn marker_key(&self, drive: &str) -> String {
-        format!("folder_marker:{}:{}:{drive}", self.server, self.domain)
+        Self::marker_key_for(&self.server, &self.domain, drive)
     }
 
     /// Clear the domain-left marker on rejoin; returns whether a marker was removed.
@@ -1673,16 +1769,20 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] if the delete fails.
     pub fn clear_left(&self) -> Result<bool, FilesError> {
-        let conn = self.conn();
-        let removed = conn
-            .execute("DELETE FROM meta WHERE key = ?1", params![self.left_key()])
-            .map_err(db_err)?;
+        let removed = self.with_write_if(
+            true,
+            |&removed| removed > 0,
+            |conn| {
+                conn.execute("DELETE FROM meta WHERE key = ?1", params![self.left_key()])
+                    .map_err(db_err)
+            },
+        )?;
         Ok(removed > 0)
     }
 
     /// The `meta` key recording that this server's domain was left.
     fn left_key(&self) -> String {
-        format!("left:{}:{}", self.server, self.domain)
+        Self::left_key_for(&self.server, &self.domain)
     }
 
     /// Read a single `drives` row for `drive`.
@@ -1691,7 +1791,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn drive(&self, drive: &str) -> Result<Option<DriveRow>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         // Asked for the folder of every pinned file, each round.
         conn.prepare_cached(
             "SELECT drive, folder, release_setting, release_ttl_ms, cursor, last_scheduled_ms \
@@ -1710,7 +1810,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn drives(&self) -> Result<Vec<DriveRow>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT drive, folder, release_setting, release_ttl_ms, cursor, last_scheduled_ms \
@@ -1731,7 +1831,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn has_any_folder(&self) -> Result<bool, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         conn.prepare_cached(
             "SELECT 1 FROM drives WHERE server = ?1 AND domain = ?2 AND folder IS NOT NULL LIMIT 1",
         )
@@ -1748,14 +1848,15 @@ impl LocalStore {
         let folder_str = folder.to_str().ok_or_else(|| {
             FilesError::Storage("local: folder path is not valid UTF-8".to_owned())
         })?;
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO drives (server, domain, drive, folder) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(server, domain, drive) DO UPDATE SET folder = excluded.folder",
-            params![&self.server, &self.domain, drive, folder_str],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(true, |conn| {
+            conn.execute(
+                "INSERT INTO drives (server, domain, drive, folder) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(server, domain, drive) DO UPDATE SET folder = excluded.folder",
+                params![&self.server, &self.domain, drive, folder_str],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Upsert the `release_setting` column of the `drives` row for `drive`.
@@ -1768,15 +1869,16 @@ impl LocalStore {
         drive: &str,
         setting: Option<&str>,
     ) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO drives (server, domain, drive, release_setting) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(server, domain, drive) \
-             DO UPDATE SET release_setting = excluded.release_setting",
-            params![&self.server, &self.domain, drive, setting],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT INTO drives (server, domain, drive, release_setting) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(server, domain, drive) \
+                 DO UPDATE SET release_setting = excluded.release_setting",
+                params![&self.server, &self.domain, drive, setting],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Upsert the `release_ttl_ms` column of the `drives` row for `drive`.
@@ -1786,15 +1888,16 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] if `ttl_ms` exceeds `i64::MAX` or on SQLite failure.
     pub fn set_release_ttl(&self, drive: &str, ttl_ms: u64) -> Result<(), FilesError> {
         let ttl_ms = u64_to_i64(ttl_ms)?;
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO drives (server, domain, drive, release_ttl_ms) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(server, domain, drive) \
-             DO UPDATE SET release_ttl_ms = excluded.release_ttl_ms",
-            params![&self.server, &self.domain, drive, ttl_ms],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT INTO drives (server, domain, drive, release_ttl_ms) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(server, domain, drive) \
+                 DO UPDATE SET release_ttl_ms = excluded.release_ttl_ms",
+                params![&self.server, &self.domain, drive, ttl_ms],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Upsert the `cursor` column of the `drives` row for `drive`.
@@ -1803,14 +1906,15 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_cursor(&self, drive: &str, cursor: Option<&str>) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO drives (server, domain, drive, cursor) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(server, domain, drive) DO UPDATE SET cursor = excluded.cursor",
-            params![&self.server, &self.domain, drive, cursor],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT INTO drives (server, domain, drive, cursor) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(server, domain, drive) DO UPDATE SET cursor = excluded.cursor",
+                params![&self.server, &self.domain, drive, cursor],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Upsert the `last_scheduled_ms` column of the `drives` row for `drive`.
@@ -1819,15 +1923,16 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_last_scheduled(&self, drive: &str, at_ms: i64) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO drives (server, domain, drive, last_scheduled_ms) VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(server, domain, drive) \
-             DO UPDATE SET last_scheduled_ms = excluded.last_scheduled_ms",
-            params![&self.server, &self.domain, drive, at_ms],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT INTO drives (server, domain, drive, last_scheduled_ms) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(server, domain, drive) \
+                 DO UPDATE SET last_scheduled_ms = excluded.last_scheduled_ms",
+                params![&self.server, &self.domain, drive, at_ms],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Read one `materialized` row by `entry_id`.
@@ -1836,7 +1941,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn row(&self, entry_id: &str) -> Result<Option<Row>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         // Asked of every file here, each round.
         conn.prepare_cached(
             "SELECT entry_id, drive, content_id, revision, at_ms, last_used_ms, synced_at_ms, \
@@ -1854,7 +1959,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn rows(&self, drive: &str) -> Result<Vec<Row>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT entry_id, drive, content_id, revision, at_ms, last_used_ms, synced_at_ms, \
@@ -1879,7 +1984,7 @@ impl LocalStore {
             return Ok(HashMap::new());
         }
         const CHUNK_SIZE: usize = 500;
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut found = HashMap::with_capacity(entry_ids.len());
         for chunk in entry_ids.chunks(CHUNK_SIZE) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
@@ -1910,7 +2015,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn materialized_complete_ids(&self, drive: &str) -> Result<HashSet<String>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT entry_id FROM materialized \
@@ -1929,7 +2034,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn drive_card_stats(&self, drive: &str) -> Result<(u32, u64, u32), FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let (mat_count, mat_bytes): (i64, i64) = conn
             .prepare_cached(
                 "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM materialized \
@@ -1980,38 +2085,41 @@ impl LocalStore {
         let fetch_done = opt_u64_to_i64(row.fetch_done)?;
         let local_origin = i64::from(row.local_origin);
         let pinned = i64::from(row.pinned);
-        let conn = self.conn();
-        let written = conn
-            .execute(
-                "INSERT OR REPLACE INTO materialized ( \
-                    server, domain, entry_id, drive, content_id, revision, at_ms, \
-                    last_used_ms, synced_at_ms, local_origin, pinned, release_at_ms, \
-                    size_bytes, fetch_tmp, fetch_done \
-                 ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15 \
-                 WHERE ?16 IS NULL \
-                    OR EXISTS (SELECT 1 FROM meta WHERE key = ?17 AND value = ?16)",
-                params![
-                    &self.server,
-                    &self.domain,
-                    &row.entry_id,
-                    &row.drive,
-                    &row.content_id,
-                    &row.revision,
-                    row.at_ms,
-                    row.last_used_ms,
-                    row.synced_at_ms,
-                    local_origin,
-                    pinned,
-                    row.release_at_ms,
-                    size_bytes,
-                    &row.fetch_tmp,
-                    fetch_done,
-                    generation,
-                    self.generation_key(&row.drive),
-                ],
-            )
-            .map_err(db_err)?;
-        drop(conn);
+        let written = self.with_write_if(
+            false,
+            |&written| written > 0,
+            |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO materialized ( \
+                        server, domain, entry_id, drive, content_id, revision, at_ms, \
+                        last_used_ms, synced_at_ms, local_origin, pinned, release_at_ms, \
+                        size_bytes, fetch_tmp, fetch_done \
+                     ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15 \
+                     WHERE ?16 IS NULL \
+                        OR EXISTS (SELECT 1 FROM meta WHERE key = ?17 AND value = ?16)",
+                    params![
+                        &self.server,
+                        &self.domain,
+                        &row.entry_id,
+                        &row.drive,
+                        &row.content_id,
+                        &row.revision,
+                        row.at_ms,
+                        row.last_used_ms,
+                        row.synced_at_ms,
+                        local_origin,
+                        pinned,
+                        row.release_at_ms,
+                        size_bytes,
+                        &row.fetch_tmp,
+                        fetch_done,
+                        generation,
+                        self.generation_key(&row.drive),
+                    ],
+                )
+                .map_err(db_err)
+            },
+        )?;
         if written > 0 && row.fetch_tmp.is_none() {
             crate::readers::arrived(&self.server, &self.domain, &row.entry_id);
         }
@@ -2024,13 +2132,18 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn delete_row(&self, entry_id: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM materialized WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
-            params![&self.server, &self.domain, entry_id],
+        self.with_write_if(
+            false,
+            |&deleted| deleted > 0,
+            |conn| {
+                conn.execute(
+                    "DELETE FROM materialized WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+                    params![&self.server, &self.domain, entry_id],
+                )
+                .map_err(db_err)
+            },
         )
-        .map_err(db_err)?;
-        Ok(())
+        .map(|_| ())
     }
 
     /// Update `fetch_done` for `entry_id`.
@@ -2040,14 +2153,19 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] if `done` exceeds `i64::MAX` or on SQLite failure.
     pub fn set_progress(&self, entry_id: &str, done: u64) -> Result<(), FilesError> {
         let done = u64_to_i64(done)?;
-        let conn = self.conn();
-        conn.execute(
-            "UPDATE materialized SET fetch_done = ?1 \
-             WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
-            params![done, &self.server, &self.domain, entry_id],
+        self.with_write_if(
+            false,
+            |&changed| changed > 0,
+            |conn| {
+                conn.execute(
+                    "UPDATE materialized SET fetch_done = ?1 \
+                     WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
+                    params![done, &self.server, &self.domain, entry_id],
+                )
+                .map_err(db_err)
+            },
         )
-        .map_err(db_err)?;
-        Ok(())
+        .map(|_| ())
     }
 
     /// Update `last_used_ms` for `entry_id`.
@@ -2056,14 +2174,19 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn note_use(&self, entry_id: &str, at_ms: i64) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "UPDATE materialized SET last_used_ms = ?1 \
-             WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
-            params![at_ms, &self.server, &self.domain, entry_id],
+        self.with_write_if(
+            false,
+            |&changed| changed > 0,
+            |conn| {
+                conn.execute(
+                    "UPDATE materialized SET last_used_ms = ?1 \
+                     WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
+                    params![at_ms, &self.server, &self.domain, entry_id],
+                )
+                .map_err(db_err)
+            },
         )
-        .map_err(db_err)?;
-        Ok(())
+        .map(|_| ())
     }
 
     /// Set `synced_at_ms` for a `local_origin` row matching `entry_id` and `content_id`
@@ -2078,15 +2201,19 @@ impl LocalStore {
         content_id: &str,
         at_ms: i64,
     ) -> Result<bool, FilesError> {
-        let conn = self.conn();
-        let changed = conn
-            .execute(
-                "UPDATE materialized SET synced_at_ms = ?1 \
-                 WHERE server = ?2 AND domain = ?3 AND entry_id = ?4 AND content_id = ?5 \
-                   AND local_origin = 1 AND synced_at_ms IS NULL",
-                params![at_ms, &self.server, &self.domain, entry_id, content_id],
-            )
-            .map_err(db_err)?;
+        let changed = self.with_write_if(
+            false,
+            |&changed| changed > 0,
+            |conn| {
+                conn.execute(
+                    "UPDATE materialized SET synced_at_ms = ?1 \
+                     WHERE server = ?2 AND domain = ?3 AND entry_id = ?4 AND content_id = ?5 \
+                       AND local_origin = 1 AND synced_at_ms IS NULL",
+                    params![at_ms, &self.server, &self.domain, entry_id, content_id],
+                )
+                .map_err(db_err)
+            },
+        )?;
         Ok(changed > 0)
     }
 
@@ -2097,14 +2224,19 @@ impl LocalStore {
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_entry_pinned(&self, entry_id: &str, pinned: bool) -> Result<(), FilesError> {
         let pinned = i64::from(pinned);
-        let conn = self.conn();
-        conn.execute(
-            "UPDATE materialized SET pinned = ?1 \
-             WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
-            params![pinned, &self.server, &self.domain, entry_id],
+        self.with_write_if(
+            false,
+            |&changed| changed > 0,
+            |conn| {
+                conn.execute(
+                    "UPDATE materialized SET pinned = ?1 \
+                     WHERE server = ?2 AND domain = ?3 AND entry_id = ?4",
+                    params![pinned, &self.server, &self.domain, entry_id],
+                )
+                .map_err(db_err)
+            },
         )
-        .map_err(db_err)?;
-        Ok(())
+        .map(|_| ())
     }
 
     /// Insert or replace a row in `pins`.
@@ -2113,14 +2245,15 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn pin(&self, drive: &str, entry_id: &str, at_ms: i64) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO pins (server, domain, entry_id, drive, at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![&self.server, &self.domain, entry_id, drive, at_ms],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO pins (server, domain, entry_id, drive, at_ms) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![&self.server, &self.domain, entry_id, drive, at_ms],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// Delete a pin for `entry_id`, returning whether one existed.
@@ -2129,13 +2262,17 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn unpin(&self, entry_id: &str) -> Result<bool, FilesError> {
-        let conn = self.conn();
-        let deleted = conn
-            .execute(
-                "DELETE FROM pins WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
-                params![&self.server, &self.domain, entry_id],
-            )
-            .map_err(db_err)?;
+        let deleted = self.with_write_if(
+            false,
+            |&deleted| deleted > 0,
+            |conn| {
+                conn.execute(
+                    "DELETE FROM pins WHERE server = ?1 AND domain = ?2 AND entry_id = ?3",
+                    params![&self.server, &self.domain, entry_id],
+                )
+                .map_err(db_err)
+            },
+        )?;
         Ok(deleted > 0)
     }
 
@@ -2145,7 +2282,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn pins(&self, drive: &str) -> Result<Vec<String>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT entry_id FROM pins \
@@ -2165,10 +2302,11 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] if an ordinal overflows `i64` or on SQLite failure.
     pub fn set_pin_rules(&self, drive: &str, rules: &[String]) -> Result<(), FilesError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction().map_err(db_err)?;
-        self.write_pin_rules(&tx, drive, rules)?;
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            self.write_pin_rules(&tx, drive, rules)?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// [`Self::set_pin_rules`], and the entry each of `chosen` stood for
@@ -2183,13 +2321,14 @@ impl LocalStore {
         rules: &[String],
         chosen: &[String],
     ) -> Result<(), FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        self.write_pin_rules(&tx, drive, rules)?;
-        self.forget_named(&tx, drive, chosen)?;
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            self.write_pin_rules(&tx, drive, rules)?;
+            self.forget_named(&tx, drive, chosen)?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// [`Self::set_roles`], and the entry each of `chosen` stood for forgotten
@@ -2204,13 +2343,14 @@ impl LocalStore {
         roles: &keeper_files_api::roles::DriveRoles,
         chosen: &[String],
     ) -> Result<(), FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        self.write_roles(&tx, drive, roles)?;
-        self.forget_named(&tx, drive, chosen)?;
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            self.write_roles(&tx, drive, roles)?;
+            self.forget_named(&tx, drive, chosen)?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     fn forget_named(
@@ -2259,7 +2399,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn pin_rules(&self, drive: &str) -> Result<Vec<String>, FilesError> {
-        self.read_pin_rules(&self.conn(), drive)
+        self.read_pin_rules(&*self.conn()?, drive)
     }
 
     fn read_pin_rules(
@@ -2291,10 +2431,11 @@ impl LocalStore {
         drive: &str,
         roles: &keeper_files_api::roles::DriveRoles,
     ) -> Result<(), FilesError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction().map_err(db_err)?;
-        self.write_roles(&tx, drive, roles)?;
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            self.write_roles(&tx, drive, roles)?;
+            tx.commit().map_err(db_err)
+        })
     }
 
     fn write_roles(
@@ -2333,23 +2474,29 @@ impl LocalStore {
         after: (&keeper_files_api::roles::DriveRoles, &[String]),
         named: &NamedPlaces,
     ) -> Result<bool, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        if self.read_roles(&tx, drive)? != *before.0 || self.read_pin_rules(&tx, drive)? != before.1
-        {
-            return Ok(false);
-        }
-        if after.0 != before.0 {
-            self.write_roles(&tx, drive, after.0)?;
-        }
-        if after.1 != before.1 {
-            self.write_pin_rules(&tx, drive, after.1)?;
-        }
-        self.write_json(&tx, &self.named_places_key(drive), named)?;
-        tx.commit().map_err(db_err)?;
-        Ok(true)
+        self.with_write_if(
+            false,
+            |&renamed| renamed,
+            |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db_err)?;
+                if self.read_roles(&tx, drive)? != *before.0
+                    || self.read_pin_rules(&tx, drive)? != before.1
+                {
+                    return Ok(false);
+                }
+                if after.0 != before.0 {
+                    self.write_roles(&tx, drive, after.0)?;
+                }
+                if after.1 != before.1 {
+                    self.write_pin_rules(&tx, drive, after.1)?;
+                }
+                self.write_json(&tx, &self.named_places_key(drive), named)?;
+                tx.commit().map_err(db_err)?;
+                Ok(true)
+            },
+        )
     }
 
     /// `drive`'s roles (119.4); empty if it carries none.
@@ -2358,7 +2505,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn roles(&self, drive: &str) -> Result<keeper_files_api::roles::DriveRoles, FilesError> {
-        self.read_roles(&self.conn(), drive)
+        self.read_roles(&*self.conn()?, drive)
     }
 
     fn read_roles(
@@ -2388,27 +2535,28 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn upsert_pending(&self, row: &PendingRow) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT OR REPLACE INTO pending ( \
-                server, domain, request_id, entry_id, parent_id, name, \
-                base_revision, content_id, uploaded_at_ms, outcome \
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                &self.server,
-                &self.domain,
-                &row.request_id,
-                &row.entry_id,
-                &row.parent_id,
-                &row.name,
-                &row.base_revision,
-                &row.content_id,
-                row.uploaded_at_ms,
-                &row.outcome,
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_write(false, |conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO pending ( \
+                    server, domain, request_id, entry_id, parent_id, name, \
+                    base_revision, content_id, uploaded_at_ms, outcome \
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    &self.server,
+                    &self.domain,
+                    &row.request_id,
+                    &row.entry_id,
+                    &row.parent_id,
+                    &row.name,
+                    &row.base_revision,
+                    &row.content_id,
+                    row.uploaded_at_ms,
+                    &row.outcome,
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     /// All `pending` rows for this `(server, domain)`, ordered by `request_id`.
@@ -2417,7 +2565,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite query failure.
     pub fn pending_rows(&self) -> Result<Vec<PendingRow>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT request_id, entry_id, parent_id, name, base_revision, \
@@ -2437,13 +2585,18 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn delete_pending(&self, request_id: &str) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
-            "DELETE FROM pending WHERE server = ?1 AND domain = ?2 AND request_id = ?3",
-            params![&self.server, &self.domain, request_id],
+        self.with_write_if(
+            false,
+            |&deleted| deleted > 0,
+            |conn| {
+                conn.execute(
+                    "DELETE FROM pending WHERE server = ?1 AND domain = ?2 AND request_id = ?3",
+                    params![&self.server, &self.domain, request_id],
+                )
+                .map_err(db_err)
+            },
         )
-        .map_err(db_err)?;
-        Ok(())
+        .map(|_| ())
     }
 
     /// Writes down that the cached body `content_id` is brought for this
@@ -2453,14 +2606,15 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_brought(&self, content_id: &str) -> Result<(), FilesError> {
-        self.conn()
-            .execute(
+        self.with_write(false, |conn| {
+            conn.execute(
                 "INSERT INTO brought (server, domain, content_id) VALUES (?1, ?2, ?3) \
                  ON CONFLICT DO UPDATE SET unnamed_since_ms = NULL",
                 params![&self.server, &self.domain, content_id],
             )
             .map_err(db_err)?;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// The bodies [`LocalStore::set_brought`] wrote down, each with when it was
@@ -2470,7 +2624,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn brought(&self) -> Result<Vec<(String, Option<i64>)>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut rows = conn
             .prepare(
                 "SELECT content_id, unnamed_since_ms FROM brought \
@@ -2492,17 +2646,18 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn set_unnamed_since(&self, bodies: &[(String, Option<i64>)]) -> Result<(), FilesError> {
-        let mut conn = self.conn();
-        let tx = conn.transaction().map_err(db_err)?;
-        for (content_id, since) in bodies {
-            tx.execute(
-                "UPDATE brought SET unnamed_since_ms = ?1 \
-                 WHERE server = ?2 AND domain = ?3 AND content_id = ?4",
-                params![since, &self.server, &self.domain, content_id],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn.transaction().map_err(db_err)?;
+            for (content_id, since) in bodies {
+                tx.execute(
+                    "UPDATE brought SET unnamed_since_ms = ?1 \
+                     WHERE server = ?2 AND domain = ?3 AND content_id = ?4",
+                    params![since, &self.server, &self.domain, content_id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// The body `content_id` is somebody's from now on, not one that was brought
@@ -2513,13 +2668,18 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn forget_brought(&self, content_id: &str) -> Result<(), FilesError> {
-        self.conn()
-            .execute(
-                "DELETE FROM brought WHERE server = ?1 AND domain = ?2 AND content_id = ?3",
-                params![&self.server, &self.domain, content_id],
-            )
-            .map_err(db_err)?;
-        Ok(())
+        self.with_write_if(
+            false,
+            |&deleted| deleted > 0,
+            |conn| {
+                conn.execute(
+                    "DELETE FROM brought WHERE server = ?1 AND domain = ?2 AND content_id = ?3",
+                    params![&self.server, &self.domain, content_id],
+                )
+                .map_err(db_err)
+            },
+        )
+        .map(|_| ())
     }
 
     /// Has `delete` delete each of `bodies` that is still written down as no
@@ -2534,33 +2694,38 @@ impl LocalStore {
         bodies: &[(String, i64)],
         delete: impl Fn(&str) -> bool,
     ) -> Result<usize, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        let mut gone = 0;
-        for (content_id, since) in bodies {
-            let body = params![&self.server, &self.domain, content_id, since];
-            let unnamed: bool = tx
-                .query_row(
-                    "SELECT EXISTS (SELECT 1 FROM brought WHERE server = ?1 AND domain = ?2 \
-                     AND content_id = ?3 AND unnamed_since_ms = ?4)",
-                    body,
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            if unnamed && delete(content_id) {
-                gone += tx
-                    .execute(
-                        "DELETE FROM brought WHERE server = ?1 AND domain = ?2 \
-                         AND content_id = ?3 AND unnamed_since_ms = ?4",
-                        body,
-                    )
+        self.with_write_if(
+            false,
+            |&gone| gone > 0,
+            |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(db_err)?;
-            }
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(gone)
+                let mut gone = 0;
+                for (content_id, since) in bodies {
+                    let body = params![&self.server, &self.domain, content_id, since];
+                    let unnamed: bool = tx
+                        .query_row(
+                            "SELECT EXISTS (SELECT 1 FROM brought WHERE server = ?1 AND domain = ?2 \
+                             AND content_id = ?3 AND unnamed_since_ms = ?4)",
+                            body,
+                            |r| r.get(0),
+                        )
+                        .map_err(db_err)?;
+                    if unnamed && delete(content_id) {
+                        gone += tx
+                            .execute(
+                                "DELETE FROM brought WHERE server = ?1 AND domain = ?2 \
+                                 AND content_id = ?3 AND unnamed_since_ms = ?4",
+                                body,
+                            )
+                            .map_err(db_err)?;
+                    }
+                }
+                tx.commit().map_err(db_err)?;
+                Ok(gone)
+            },
+        )
     }
 
     /// Persist durable mark-cleanup obligations in one transaction before
@@ -2575,42 +2740,43 @@ impl LocalStore {
         if items.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        let left: Option<String> = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![self.left_key()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        if let Some(domain) = left {
-            return Err(FilesError::Local(
-                keeper_files_api::local::LocalRefusal::Left { domain },
-            ));
-        }
-        for item in items {
-            tx.execute(
-                "INSERT OR REPLACE INTO mark_cleanups \
-                 (server, domain, id, entry_id, descriptor, request_id, expected_revision, confirmed) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    &self.server,
-                    &self.domain,
-                    &item.id,
-                    &item.entry_id,
-                    &item.descriptor,
-                    &item.request_id,
-                    &item.expected_revision,
-                    i64::from(item.confirmed),
-                ],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let left: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM meta WHERE key = ?1",
+                    params![self.left_key()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(domain) = left {
+                return Err(FilesError::Local(
+                    keeper_files_api::local::LocalRefusal::Left { domain },
+                ));
+            }
+            for item in items {
+                tx.execute(
+                    "INSERT OR REPLACE INTO mark_cleanups \
+                     (server, domain, id, entry_id, descriptor, request_id, expected_revision, confirmed) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        &self.server,
+                        &self.domain,
+                        &item.id,
+                        &item.entry_id,
+                        &item.descriptor,
+                        &item.request_id,
+                        &item.expected_revision,
+                        i64::from(item.confirmed),
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// Every pending mark-cleanup obligation for this `(server, domain)`.
@@ -2619,7 +2785,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn mark_cleanups(&self) -> Result<Vec<MarkCleanup>, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         let mut stmt = conn
             .prepare(
                 "SELECT id, entry_id, descriptor, request_id, expected_revision, confirmed \
@@ -2647,7 +2813,7 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] on SQLite failure.
     pub fn has_mark_cleanups(&self) -> Result<bool, FilesError> {
-        let conn = self.conn();
+        let conn = self.conn()?;
         conn.query_row(
             "SELECT 1 FROM mark_cleanups WHERE server = ?1 AND domain = ?2 LIMIT 1",
             params![&self.server, &self.domain],
@@ -2668,18 +2834,19 @@ impl LocalStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        for id in ids {
-            tx.execute(
-                "DELETE FROM mark_cleanups WHERE server = ?1 AND domain = ?2 AND id = ?3",
-                params![&self.server, &self.domain, id],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            for id in ids {
+                tx.execute(
+                    "DELETE FROM mark_cleanups WHERE server = ?1 AND domain = ?2 AND id = ?3",
+                    params![&self.server, &self.domain, id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// Mark the obligations whose `id` is in `ids` as confirmed accepted
@@ -2692,19 +2859,20 @@ impl LocalStore {
         if ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        for id in ids {
-            tx.execute(
-                "UPDATE mark_cleanups SET confirmed = 1 \
-                 WHERE server = ?1 AND domain = ?2 AND id = ?3",
-                params![&self.server, &self.domain, id],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            for id in ids {
+                tx.execute(
+                    "UPDATE mark_cleanups SET confirmed = 1 \
+                     WHERE server = ?1 AND domain = ?2 AND id = ?3",
+                    params![&self.server, &self.domain, id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
+        })
     }
 
     /// In one transaction after an accepted command: delete obligations whose
@@ -2722,30 +2890,70 @@ impl LocalStore {
         if delete_ids.is_empty() && confirm_ids.is_empty() {
             return Ok(());
         }
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        for id in delete_ids {
-            tx.execute(
-                "DELETE FROM mark_cleanups WHERE server = ?1 AND domain = ?2 AND id = ?3",
-                params![&self.server, &self.domain, id],
-            )
-            .map_err(db_err)?;
-        }
-        for id in confirm_ids {
-            tx.execute(
-                "UPDATE mark_cleanups SET confirmed = 1 \
-                 WHERE server = ?1 AND domain = ?2 AND id = ?3",
-                params![&self.server, &self.domain, id],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)
+        self.with_write(false, |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            for id in delete_ids {
+                tx.execute(
+                    "DELETE FROM mark_cleanups WHERE server = ?1 AND domain = ?2 AND id = ?3",
+                    params![&self.server, &self.domain, id],
+                )
+                .map_err(db_err)?;
+            }
+            for id in confirm_ids {
+                tx.execute(
+                    "UPDATE mark_cleanups SET confirmed = 1 \
+                     WHERE server = ?1 AND domain = ?2 AND id = ?3",
+                    params![&self.server, &self.domain, id],
+                )
+                .map_err(db_err)?;
+            }
+            tx.commit().map_err(db_err)
+        })
     }
 
-    fn conn(&self) -> MutexGuard<'_, rusqlite::Connection> {
-        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    fn with_write<T>(
+        &self,
+        force_bump: bool,
+        work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        self.with_write_if(force_bump, |_| true, work)
+    }
+
+    fn with_write_if<T>(
+        &self,
+        force_bump: bool,
+        wrote: impl FnOnce(&T) -> bool,
+        work: impl FnOnce(&mut rusqlite::Connection) -> Result<T, FilesError>,
+    ) -> Result<T, FilesError> {
+        let mut conn = self.conn()?;
+        match work(&mut conn) {
+            Ok(value) => {
+                if wrote(&value) {
+                    crate::read_only::refresh_bindings_from_conn(
+                        &self.path,
+                        self.owner_epoch,
+                        &mut conn,
+                        force_bump,
+                    );
+                }
+                Ok(value)
+            }
+            Err(err) => {
+                if matches!(err, FilesError::Storage(_)) {
+                    crate::read_only::invalidate_bindings_on_error(&self.path);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn conn(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, FilesError> {
+        self.conn
+            .as_ref()
+            .map(|conn| conn.lock().unwrap_or_else(PoisonError::into_inner))
+            .ok_or_else(|| FilesError::Storage("local: store is closed".to_owned()))
     }
 }
 
@@ -2793,7 +3001,7 @@ fn is_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-fn db_err(e: rusqlite::Error) -> FilesError {
+pub(crate) fn db_err(e: rusqlite::Error) -> FilesError {
     FilesError::Storage(format!("local: {e}"))
 }
 
@@ -3221,6 +3429,7 @@ mod tests {
             store.set_volume("docs", "vol-1").expect("write row");
             let v: i64 = store
                 .conn()
+                .expect("conn")
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .expect("user_version");
             assert_eq!(v, LOCAL_STORE_SCHEMA_VERSION);
@@ -3238,6 +3447,7 @@ mod tests {
         );
         let brought_exists: Option<i64> = reopened
             .conn()
+            .expect("conn")
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'brought'",
                 [],
@@ -3260,6 +3470,7 @@ mod tests {
             // Simulate a v1 database without the three v2 indexes.
             store
                 .conn()
+                .expect("conn")
                 .execute_batch(
                     "DROP INDEX IF EXISTS materialized_drive;
                      DROP INDEX IF EXISTS pins_drive;
@@ -3271,12 +3482,14 @@ mod tests {
         let store = LocalStore::open(&db, "https://srv.example", "dom").expect("upgrade");
         let version: i64 = store
             .conn()
+            .expect("conn")
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .expect("user_version");
         assert_eq!(version, LOCAL_STORE_SCHEMA_VERSION);
         for index in ["materialized_drive", "pins_drive", "seen_drive"] {
             let exists: Option<i64> = store
                 .conn()
+                .expect("conn")
                 .query_row(
                     "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
                     [index],
@@ -3345,6 +3558,7 @@ mod tests {
             let store = LocalStore::open(&db, "https://srv.example", "dom").expect("open");
             store
                 .conn()
+                .expect("conn")
                 .execute_batch(
                     "DROP TABLE IF EXISTS mark_cleanups;
                      PRAGMA user_version = 2;",
@@ -3354,6 +3568,7 @@ mod tests {
         let store = LocalStore::open(&db, "https://srv.example", "dom").expect("upgrade to v3");
         let version: i64 = store
             .conn()
+            .expect("conn")
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .expect("user_version");
         assert_eq!(version, LOCAL_STORE_SCHEMA_VERSION);

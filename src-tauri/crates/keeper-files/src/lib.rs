@@ -90,6 +90,7 @@ mod page_lines;
 mod put;
 pub mod queue;
 pub mod quiet;
+pub mod read_only;
 pub mod readers;
 pub mod readonly;
 pub mod recordings;

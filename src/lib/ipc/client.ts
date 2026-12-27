@@ -5292,6 +5292,7 @@ export async function filesDriveOf(profileId: string): Promise<DriveOfVm | null>
 /** Choose an absolute folder on this device for a drive (119.1). */
 export async function filesSetFolder(domain: string, drive: string, folder: string): Promise<void> {
   await invoke<null>("files_set_folder", { domain, drive, folder });
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("keeper:drives-changed"));
 }
 
 /** A drive's roles on this device: role (`notes`, `recordings`, `voices`, `sessions`) → its folder in the drive, `""` for the root (119.4). */

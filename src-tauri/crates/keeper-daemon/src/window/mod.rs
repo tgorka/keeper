@@ -235,9 +235,10 @@ impl WindowHost {
     }
 
     /// A held drive's folder or roles changed: the `files_held` stream
-    /// reads the list again.
+    /// reads the list again and companion neighbour state is invalidated.
     pub(crate) fn held_moved(&self) {
         self.held_moved.send_modify(|at| *at = at.wrapping_add(1));
+        self.inner.notify_drives_changed();
     }
 
     /// keeperd's agents server, or why there is none.

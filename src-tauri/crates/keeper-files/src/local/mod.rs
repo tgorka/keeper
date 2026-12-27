@@ -402,6 +402,27 @@ pub(crate) fn labelled_or(error: keeper_ports::ReplicaError, path: &str) -> File
     }
 }
 
+/// Read labelled entry ids for `domain` directly from its replica without
+/// opening any local store or filesystem state.
+pub(crate) fn query_labelled_entries(
+    source: &keeper_ports::Source,
+    domain: &str,
+) -> Result<HashSet<String>, FilesError> {
+    let rows = match source.replica.query(
+        "SELECT id, sources FROM files_entry_sources WHERE domain = ?",
+        &[serde_json::json!(domain)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if crate::graph::absent_table(&error) => return Ok(HashSet::new()),
+        Err(error) => return Err(FilesError::from(error)),
+    };
+    Ok(rows
+        .iter()
+        .filter(|row| row.get("sources").is_some_and(non_empty_sources))
+        .filter_map(|row| row.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+        .collect())
+}
+
 /// Whether a `sources` cell holds a non-empty array (as JSON or as its text).
 fn non_empty_sources(cell: &serde_json::Value) -> bool {
     match cell {
@@ -1778,19 +1799,7 @@ impl Files {
     /// fetches. Empty where the replica holds no such rows (a person is
     /// never granted them) or no such table.
     pub fn labelled_entries(&self) -> Result<HashSet<String>, FilesError> {
-        let rows = match self.source.replica.query(
-            "SELECT id, sources FROM files_entry_sources WHERE domain = ?",
-            &[serde_json::json!(self.at.domain)],
-        ) {
-            Ok(rows) => rows,
-            Err(error) if crate::graph::absent_table(&error) => return Ok(HashSet::new()),
-            Err(error) => return Err(FilesError::from(error)),
-        };
-        Ok(rows
-            .iter()
-            .filter(|row| row.get("sources").is_some_and(non_empty_sources))
-            .filter_map(|row| row.get("id").and_then(|id| id.as_str()).map(str::to_owned))
-            .collect())
+        query_labelled_entries(&self.source, &self.at.domain)
     }
 
     pub(crate) fn ttl(&self, drive: &str) -> Result<u64, FilesError> {
