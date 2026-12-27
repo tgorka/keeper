@@ -701,7 +701,6 @@ describe("what is really related (E06-REQ-13, 32)", () => {
       });
       expect(await screen.findByText("The file f-notes-0")).toBeInTheDocument();
       expect(onArrive).toHaveBeenCalledOnce();
-      expect(crumbs().slice(0, 2)).toEqual(["All drives", "Notes"]);
 
       // Without being asked to open it, the same lead only picks its row.
       act(() => {
@@ -709,6 +708,7 @@ describe("what is really related (E06-REQ-13, 32)", () => {
       });
       await waitFor(() => expect(screen.queryByText(/^The file/)).toBeNull());
       expect(river().querySelector('[data-row="f-notes-1"]')).not.toBeNull();
+      expect(crumbs().slice(0, 2)).toEqual(["All drives", "Notes"]);
     } finally {
       resetRequestedPlaceForTest();
     }

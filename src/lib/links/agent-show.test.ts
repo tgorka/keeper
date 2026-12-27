@@ -80,7 +80,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     resetCompanionInsideForTest();
   });
 
-  it("keeps original place across several calls in a row and returns in one press", () => {
+  it("keeps original place across several calls in a row and returns in one press", async () => {
     const snapshots: unknown[] = [];
     const restored: unknown[] = [];
     let currentRiver = { focus: "person-stone", selection: "row-42" };
@@ -124,7 +124,9 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       entryId: "e-1",
     });
 
-    expect(agentShowStore.getState().active).toMatchObject({ seq: 3, kind: "path" });
+    await vi.waitFor(() =>
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 3, kind: "path" }),
+    );
     expect(primaryViewStore.getState().view).toBe("files");
     expect(filesTargetStore.getState().target).toMatchObject({
       domain: "alpha",
@@ -262,7 +264,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     expect(agentShowStore.getState().active).toMatchObject({ seq: 5, node: "n-5" });
   });
 
-  it("closes an open room through holdViewDoor on window.show (node/search/cypher/path) and restores that exact room and River on Back (E01-REQ-09)", () => {
+  it("closes an open room through holdViewDoor on window.show (node/search/cypher/path) and restores that exact room and River on Back (E01-REQ-09)", async () => {
     const riverSnap = { focus: "folder-alpha", selection: "doc-7" };
     const restored: unknown[] = [];
     const doorCalls: PrimaryView[] = [];
@@ -306,7 +308,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
         folder: "docs",
         entryId: "e-9",
       });
-      expect(primaryViewStore.getState().view).toBe("files");
+      await vi.waitFor(() => expect(primaryViewStore.getState().view).toBe("files"));
       expect(doorCalls).toEqual([RIVER_VIEW, "files"]);
 
       // One press on Back returns to the exact room that was open (Notes) and restores the River underneath.
@@ -321,7 +323,7 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
     }
   });
 
-  it("defers active/returnTo/FilesTarget mutations and avoids premature blur until async holdViewDoor approves (R4/M8)", () => {
+  it("defers active/returnTo/FilesTarget mutations and avoids premature blur until async holdViewDoor approves (R4/M8)", async () => {
     const riverSnap = { focus: "folder-beta", selection: "doc-2" };
     const restored: unknown[] = [];
     const unregRiver = registerRiverShowHost({
@@ -366,13 +368,14 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
         folder: "docs",
         entryId: "e-veto",
       });
+      // Its folder was asked for the node first.
+      await vi.waitFor(() => expect(pendingCommit).not.toBeNull());
       expect(primaryViewStore.getState().view).toBe("notes");
       expect(agentShowStore.getState().active).toBeNull();
       expect(filesTargetStore.getState().target).toBeNull();
       expect(blurs).toBe(0);
 
       // Approving the door commits view, active, returnTo, and FilesTarget together.
-      expect(pendingCommit).not.toBeNull();
       (pendingCommit as (() => void) | null)?.();
       expect(primaryViewStore.getState().view).toBe("files");
       expect(agentShowStore.getState().active).toMatchObject({ seq: 2, kind: "path" });
