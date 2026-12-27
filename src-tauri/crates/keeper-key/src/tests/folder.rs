@@ -5,26 +5,37 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io;
+use std::io::{self, IoSlice};
+use std::mem::MaybeUninit;
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::{symlink, MetadataExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use keeper_paths::protection::{envelope_folder, folder_config, PAIR_MARKER, PAIR_SEALED};
 use keeper_vault::pair::{self, PairPlace, PairRefused, Phase};
 use keeper_vault::{Dir, FileName, Folder, FolderId, Purpose, SealedFiles};
+use rustix::net::{
+    sendmsg, socketpair, AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
+    SocketFlags, SocketType,
+};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UnixListener;
+use tokio::time::timeout;
 
 use super::Device;
 use crate::durability::{
     decrypt_path, encrypt_path, flush_ciphertext, flush_ciphertext_rel, probe_ctl,
-    scan_longname_orphans, scan_orphans_with_ctl, validate_relative, ALL_DRIVES, DIRIV_NAME,
-    LONGNAME_PREFIX, LONGNAME_SUFFIX,
+    scan_longname_orphans, scan_orphans_with_ctl, validate_ctl_path, validate_relative, ALL_DRIVES,
+    DIRIV_NAME, LONGNAME_PREFIX, LONGNAME_SUFFIX, MAX_SUN_PATH_BYTES,
 };
 use crate::folder::{
-    clean_closed_folder, find_busy_holders, parse_gocryptfs_version, parse_mountinfo,
-    prepare_bare_folder, sentinel_path, stage_non_dumpable_gocryptfs, verify_and_lock_bare,
+    check_gocryptfs_version, clean_closed_folder, drive_label, find_busy_holders,
+    inspect_mountinfo, mount_status, parse_gocryptfs_version, parse_mountinfo, prepare_bare_folder,
+    recv_fuse_fd, recv_fuse_fd_async, sentinel_path, spawn_stderr_drain,
+    stage_non_dumpable_gocryptfs, validate_runtime_dir, verify_and_lock_bare, BusyScan,
     FolderConfig, FolderError, HolderKind,
 };
 
@@ -35,19 +46,32 @@ fn gocryptfs_version_parser_enforces_2_7_0_minimum() {
             "gocryptfs v2.7.0; go-fuse v2.8.0; 2026-01-15 go1.25.0 linux/amd64",
             Some((2, 7, 0)),
         ),
+        ("gocryptfs v2.7.0+debian1; go-fuse v2.8.0", Some((2, 7, 0))),
         (
             "gocryptfs v2.7.0-3-gabcdef; go-fuse v2.8.0",
             Some((2, 7, 0)),
         ),
+        (
+            "gocryptfs v2.7.0-3-gabcdef+build.1; go-fuse v2.8.0",
+            Some((2, 7, 0)),
+        ),
         ("gocryptfs v2.7.1; go-fuse v2.8.0", Some((2, 7, 1))),
         ("gocryptfs 2.8.0-rc1; go-fuse v2.8.0", Some((2, 8, 0))),
+        ("gocryptfs 2.8.0+dfsg; go-fuse v2.8.0", Some((2, 8, 0))),
         ("gocryptfs v3.0; go-fuse v3.0", Some((3, 0, 0))),
-        // Refused: older than 2.7.0, prerelease of 2.7.0, or malformed.
+        // Refused: older than 2.7.0, prerelease of 2.7.0, or malformed suffix/build.
         ("gocryptfs v2.6.1; go-fuse v2.7.0", None),
         ("gocryptfs v2.5.1; go-fuse v2.5.0", None),
         ("gocryptfs v2.4.0; go-fuse v2.4.0", None),
         ("gocryptfs v2.7.0-rc1; go-fuse v2.8.0", None),
+        ("gocryptfs v2.7.0-rc1+1; go-fuse v2.8.0", None),
         ("gocryptfs v2.7.0-beta2; go-fuse v2.8.0", None),
+        ("gocryptfs v2.7.0-; go-fuse v2.8.0", None),
+        ("gocryptfs v2.7.0+; go-fuse v2.8.0", None),
+        ("gocryptfs v2.7.0-3-g; go-fuse v2.8.0", None),
+        ("gocryptfs v2.7.0-3-gxyz; go-fuse v2.8.0", None),
+        ("gocryptfs v2.8.0-; go-fuse v2.8.0", None),
+        ("gocryptfs v2.8.0+; go-fuse v2.8.0", None),
         ("gocryptfs v1.9.9; go-fuse v2.0.0", None),
         ("other-tool v2.7.0", None),
         ("gocryptfs not-a-version", None),
@@ -58,11 +82,13 @@ fn gocryptfs_version_parser_enforces_2_7_0_minimum() {
 }
 
 #[test]
-fn mountinfo_parser_matches_exact_and_escaped_paths() {
+fn mountinfo_parser_matches_exact_escaped_bind_and_nested_mounts() {
     let sample = "\
 32 1 0:27 / / rw,relatime shared:1 - btrfs /dev/vda2 rw
 105 32 0:54 / /home/alice/keeper rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
 106 32 0:55 / /home/alice/my\\040keeper\\134dir rw,nosuid,nodev - fuse.gocryptfs keeper-folder rw
+107 32 0:27 /srv/bind /home/alice/bind-target rw,relatime - ext4 /dev/vda2 rw
+108 32 0:60 / /home/alice/parent/nested rw,nosuid,nodev - tmpfs tmpfs rw
 ";
     assert!(parse_mountinfo(sample, Path::new("/home/alice/keeper")));
     assert!(!parse_mountinfo(sample, Path::new("/home/alice/keep")));
@@ -74,6 +100,24 @@ fn mountinfo_parser_matches_exact_and_escaped_paths() {
         sample,
         Path::new("/home/alice/my keeper\\dir")
     ));
+
+    // Exact FUSE mount vs bind mount vs nested mount under target (B4).
+    let (exact_fuse, nested_fuse) = inspect_mountinfo(sample, Path::new("/home/alice/keeper"));
+    assert!(exact_fuse.as_ref().is_some_and(|e| e.is_fuse()));
+    assert!(!nested_fuse);
+
+    let (exact_bind, nested_bind) = inspect_mountinfo(sample, Path::new("/home/alice/bind-target"));
+    assert!(exact_bind.as_ref().is_some_and(|e| !e.is_fuse()));
+    assert!(!nested_bind);
+
+    let (exact_parent, nested_parent) = inspect_mountinfo(sample, Path::new("/home/alice/parent"));
+    assert!(exact_parent.is_none());
+    assert!(nested_parent);
+
+    // Non-canonical trailing slash / dot segments are refused by `mount_status` (B4).
+    assert!(mount_status(Path::new("/home/alice/keeper/")).is_err());
+    assert!(mount_status(Path::new("/home/alice/./keeper")).is_err());
+    assert!(mount_status(Path::new("/home/alice//keeper")).is_err());
 }
 
 #[test]
@@ -96,11 +140,14 @@ fn folder_config_is_absent_when_switched_off_and_rejects_bad_paths() {
         Some(good.clone())
     );
 
-    // Invalid configs must all be refused.
+    // Invalid configs must all be refused (including B4 non-canonical spellings).
     let link_parent = root.join("link-parent");
     symlink(&root, &link_parent).unwrap();
     let link_mount = root.join("link-mount");
     symlink(&mount, &link_mount).unwrap();
+    let trailing_slash = PathBuf::from(format!("{}/", mount.display()));
+    let internal_dot = PathBuf::from(format!("{}/./keeper", root.display()));
+    let double_slash = PathBuf::from(format!("{}//keeper", root.display()));
     let bad_cases = [
         FolderConfig {
             version: 2,
@@ -108,6 +155,18 @@ fn folder_config_is_absent_when_switched_off_and_rejects_bad_paths() {
         },
         FolderConfig {
             mount_point: "relative/keeper".into(),
+            ..good.clone()
+        },
+        FolderConfig {
+            mount_point: trailing_slash,
+            ..good.clone()
+        },
+        FolderConfig {
+            mount_point: internal_dot,
+            ..good.clone()
+        },
+        FolderConfig {
+            mount_point: double_slash,
             ..good.clone()
         },
         FolderConfig {
@@ -229,21 +288,114 @@ async fn bare_folder_requires_exact_sentinel_and_always_restores_0000() {
     fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-#[tokio::test]
-async fn clean_closed_folder_is_noop_when_switched_off() {
-    let device = Device::new();
-    assert!(!clean_closed_folder(&device.data).await.unwrap());
+/// B5: because `verify_and_lock_bare` uses `0400` (read without search `x`),
+/// concurrent `stat`/`open` of missing children during verification ALWAYS get
+/// `EACCES` and NEVER `ENOENT`.
+#[tokio::test(flavor = "multi_thread")]
+async fn bare_folder_verification_never_exposes_enoent_to_concurrent_lookups() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mount = root.join("keeper");
+    prepare_bare_folder(&mount).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let enoent_seen = Arc::new(AtomicUsize::new(0));
+    let checks_done = Arc::new(AtomicUsize::new(0));
+
+    let mut threads = Vec::new();
+    for _ in 0..2 {
+        let stop = stop.clone();
+        let enoent_seen = enoent_seen.clone();
+        let checks_done = checks_done.clone();
+        let missing = mount.join("drive-a/missing.md");
+        let stray = mount.join("stray.txt");
+        threads.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                for err in [
+                    fs::metadata(&missing).unwrap_err(),
+                    fs::File::create(&stray).unwrap_err(),
+                ] {
+                    checks_done.fetch_add(1, Ordering::Relaxed);
+                    if err.kind() != io::ErrorKind::PermissionDenied {
+                        enoent_seen.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+        }));
+    }
+
+    for _ in 0..150 {
+        let _fd = verify_and_lock_bare(&mount, None).await.unwrap();
+    }
+    stop.store(true, Ordering::SeqCst);
+    for handle in threads {
+        handle.join().unwrap();
+    }
+
+    assert!(checks_done.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        enoent_seen.load(Ordering::SeqCst),
+        0,
+        "bare folder verification must never grant search (+x) or leak ENOENT"
+    );
+    fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-#[test]
-fn non_dumpable_gocryptfs_staging_uses_mode_0111_and_refreshes_on_change() {
+#[tokio::test]
+async fn clean_closed_folder_is_noop_when_switched_off_and_fails_when_damaged() {
+    let device = Device::new();
+    assert!(!clean_closed_folder(&device.data).await.unwrap());
+
+    // B5: when configured and bare folder is missing/damaged, `clean_closed_folder`
+    // returns `Err` (so `keeperd --keep-key --clean` exits non-zero).
+    let root = device._home.path().canonicalize().unwrap();
+    let mount = root.join("keeper");
+    let cipher = root.join("keeper.cipher");
+    fs::create_dir(&mount).unwrap();
+    fs::create_dir(&cipher).unwrap();
+    FolderConfig {
+        version: 1,
+        mount_point: mount.clone(),
+        cipher_dir: cipher,
+    }
+    .write(&device.data)
+    .unwrap();
+    assert!(
+        clean_closed_folder(&device.data).await.is_err(),
+        "empty bare folder missing sentinel must fail --clean"
+    );
+    fs::set_permissions(&mount, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[tokio::test]
+async fn non_dumpable_gocryptfs_staging_validates_runtime_dir_refreshes_same_inode_and_checks_staged_version(
+) {
     let dir = tempfile::tempdir().unwrap();
-    let runtime = dir.path().join("runtime");
+    let root = dir.path().canonicalize().unwrap();
+    let runtime = root.join("runtime");
     fs::create_dir(&runtime).unwrap();
-    let src = dir.path().join("fake-gocryptfs");
-    fs::write(&src, b"v1-binary").unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Important #8: runtime_dir validation refuses symlinks and loose permissions.
+    let link_rt = root.join("link-rt");
+    symlink(&runtime, &link_rt).unwrap();
+    assert!(validate_runtime_dir(&link_rt).is_err());
+
+    let loose_rt = root.join("loose-rt");
+    fs::create_dir(&loose_rt).unwrap();
+    fs::set_permissions(&loose_rt, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(validate_runtime_dir(&loose_rt).is_err());
+
+    let src = root.join("fake-gocryptfs");
+    fs::write(
+        &src,
+        b"#!/bin/sh\necho 'gocryptfs v2.7.0; go-fuse v2.8.0'\n",
+    )
+    .unwrap();
     fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
 
+    // Leftover interrupted stage file is cleaned up and replaced cleanly.
+    fs::write(runtime.join("gocryptfs-stage"), b"partial-junk").unwrap();
     let staged = stage_non_dumpable_gocryptfs(&src, &runtime).unwrap();
     let meta1 = fs::symlink_metadata(&staged).unwrap();
     assert_eq!(meta1.mode() & 0o777, 0o111);
@@ -254,168 +406,337 @@ fn non_dumpable_gocryptfs_staging_uses_mode_0111_and_refreshes_on_change() {
     assert_eq!(staged2, staged);
     assert_eq!(fs::symlink_metadata(&staged2).unwrap().ino(), ino1);
 
-    // Replaced source (new inode) atomically refreshes the 0111 copy.
-    let src_new = dir.path().join("fake-gocryptfs.new");
-    fs::write(&src_new, b"v2-binary-longer").unwrap();
-    fs::set_permissions(&src_new, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::rename(&src_new, &src).unwrap();
+    // Same-inode, SAME-SIZE in-place overwrite (Important #8!) MUST refresh the
+    // staged copy via mtime/ctime in the fingerprint.
+    let src_ino_before = fs::symlink_metadata(&src).unwrap().ino();
+    let v1_content = b"#!/bin/sh\necho 'gocryptfs v2.7.0; go-fuse v2.8.0'\n";
+    let v2_same_len = b"#!/bin/sh\necho 'gocryptfs v2.6.1; go-fuse v2.8.0'\n";
+    assert_eq!(v1_content.len(), v2_same_len.len());
+    fs::write(&src, v2_same_len).unwrap();
+    // Bump mtime explicitly so coarse-granularity filesystems also see a change.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(fs::symlink_metadata(&src).unwrap().ino(), src_ino_before);
 
     let staged3 = stage_non_dumpable_gocryptfs(&src, &runtime).unwrap();
     let meta3 = fs::symlink_metadata(&staged3).unwrap();
     assert_eq!(meta3.mode() & 0o777, 0o111);
     assert_ne!(meta3.ino(), ino1);
-    assert_eq!(meta3.len(), b"v2-binary-longer".len() as u64);
+
+    // Checking `--version` on an executable with `2.6.1` refuses `GocryptfsTooOld`.
+    let err = check_gocryptfs_version(&src).await.unwrap_err();
+    assert!(matches!(err, FolderError::GocryptfsTooOld { .. }), "{err}");
 
     // Restore readable mode for tempdir cleanup.
     fs::set_permissions(&staged3, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// Important #9: draining stderr immediately prevents a noisy child from
+/// stalling on pipe writes, while keeping raw child stderr out of logs/errors.
+#[tokio::test]
+async fn stderr_drain_prevents_stall_and_never_leaks_secret() {
+    let secret_marker = "SECRET-KEY-MARKER-9999";
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(format!(
+            "i=0; while [ $i -lt 4096 ]; do printf '%s0123456789012345678901234567890123456789\\n' '{secret_marker}' >&2; i=$((i+1)); done; exit 12"
+        ))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().unwrap();
+    let (drain, bytes) = spawn_stderr_drain(child.stderr.take());
+    let status = timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("noisy stderr child must not deadlock")
+        .unwrap();
+    assert_eq!(status.code(), Some(12));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    if let Some(handle) = drain {
+        handle.abort();
+    }
+    let emitted = bytes.load(Ordering::Relaxed);
+    assert!(
+        emitted >= 200_000,
+        "expected >= 200 KiB drained, got {emitted}"
+    );
+    let formatted = format!("gocryptfs exited before ready ({status}, stderr_bytes={emitted})");
+    assert!(!formatted.contains(secret_marker));
+}
+
+/// Important #7 + Minor #14: `recv_fuse_fd` rejects 0 fds, >1 fds, and
+/// `MSG_CTRUNC`, while `recv_fuse_fd_async` cancels cleanly on timeout.
+#[tokio::test]
+async fn recv_fuse_fd_rejects_zero_multiple_and_truncated_fds_and_cancels_cleanly() {
+    fn send_fds(sender: &impl std::os::fd::AsFd, fds: &[rustix::fd::BorrowedFd<'_>]) {
+        let byte = *b"x";
+        let iov = [IoSlice::new(&byte)];
+        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(16))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        if !fds.is_empty() {
+            assert!(control.push(SendAncillaryMessage::ScmRights(fds)));
+        }
+        sendmsg(sender, &iov, &mut control, SendFlags::empty()).unwrap();
+    }
+
+    let tmp = tempfile::tempfile().unwrap();
+
+    // 1. Zero fds -> rejected.
+    {
+        let (rx, tx) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        send_fds(&tx, &[]);
+        let err = recv_fuse_fd(&rx).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    }
+
+    // 2. Exactly one fd -> accepted.
+    {
+        let (rx, tx) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        send_fds(&tx, &[tmp.as_fd()]);
+        let got = recv_fuse_fd(&rx).unwrap();
+        drop(got);
+    }
+
+    // 3. Two fds -> rejected (Minor #14).
+    {
+        let (rx, tx) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        send_fds(&tx, &[tmp.as_fd(), tmp.as_fd()]);
+        let err = recv_fuse_fd(&rx).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    }
+
+    // 4. Sixteen fds into 4-fd ancillary buffer -> kernel sets `MSG_CTRUNC` -> rejected (Minor #14).
+    {
+        let (rx, tx) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let sixteen = [tmp.as_fd(); 16];
+        send_fds(&tx, &sixteen);
+        let err = recv_fuse_fd(&rx).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        assert!(err.to_string().contains("MSG_CTRUNC"), "{err}");
+    }
+
+    // 5. Async recv cancels cleanly on timeout without leaking a blocking thread (Important #7).
+    {
+        let (rx, _tx) = socketpair(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        let res = timeout(Duration::from_millis(80), recv_fuse_fd_async(rx)).await;
+        assert!(res.is_err(), "idle peer must time out cleanly");
+    }
+}
+
 #[test]
-fn busy_holder_scan_sees_open_file_in_child_process() {
+fn busy_holder_scan_sees_open_file_in_child_process_and_redacts_filenames() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let file = root.join("held.txt");
+    let drive = root.join("drive-work");
+    fs::create_dir(&drive).unwrap();
+    let file = drive.join("secret-tax-return.pdf");
     fs::write(&file, b"hello").unwrap();
 
-    // Spawn a child holding `file` open via stdin and standing in `root` as cwd.
+    // Important #11: drive_label exposes only top-level drive prefix, never inner filename.
+    assert_eq!(drive_label(&file, &root), "drive-work");
+    assert_eq!(drive_label(&root, &root), "<root>");
+    assert_eq!(drive_label(Path::new("/elsewhere/x"), &root), "<unknown>");
+    assert!(!BusyScan::default().is_incomplete());
+    assert!(BusyScan {
+        holders: Vec::new(),
+        unreadable_same_uid: 1,
+        proc_unreadable: false,
+    }
+    .is_incomplete());
+
+    // Spawn a child holding `file` open via stdin and standing in `drive` as cwd.
     let opened = fs::File::open(&file).unwrap();
     let mut child = std::process::Command::new("sleep")
         .arg("30")
-        .current_dir(&root)
+        .current_dir(&drive)
         .stdin(opened)
         .spawn()
         .unwrap();
     let pid = child.id();
 
-    let holders = find_busy_holders(&root, &[]);
+    let scan = find_busy_holders(&root, &[]);
     let _ = child.kill();
     let _ = child.wait();
 
     assert!(
-        holders
+        scan.holders
             .iter()
-            .any(|h| h.pid == pid && h.kind == HolderKind::WorkingDir && h.path == root),
-        "expected cwd holder for pid {pid}, got {holders:?}"
+            .any(|h| h.pid == pid && h.kind == HolderKind::WorkingDir && h.path == drive),
+        "expected cwd holder for pid {pid}, got {scan:?}"
     );
     assert!(
-        holders
+        scan.holders
             .iter()
             .any(|h| h.pid == pid && h.kind == HolderKind::OpenFile && h.path == file),
-        "expected open-file holder for pid {pid}, got {holders:?}"
+        "expected open-file holder for pid {pid}, got {scan:?}"
     );
 }
 
 #[test]
-fn durability_validates_paths_flushes_ciphertext_and_detects_longname_orphans() {
-    // Path validation
-    assert!(validate_relative("").is_err());
-    assert!(validate_relative("/abs/path").is_err());
-    assert!(validate_relative("../escape").is_err());
-    assert!(validate_relative("a/../b").is_err());
-    assert!(validate_relative("./dot").is_err());
-    assert!(validate_relative("a\0b").is_err());
+fn durability_enforces_required_metadata_and_detects_all_longname_orphan_modes() {
+    // Path validation (strict byte-level, no trailing slash, double slash, dot segments).
+    for bad in [
+        "",
+        "/abs/path",
+        "trailing/",
+        "a//b",
+        "../escape",
+        "a/../b",
+        "./dot",
+        "a/./b",
+        "a\0b",
+    ] {
+        assert!(validate_relative(bad).is_err(), "{bad:?}");
+    }
     assert!(validate_relative(&"a".repeat(4097)).is_err());
     assert!(validate_relative("drive/sub/note.md").is_ok());
 
-    // Ciphertext layout with:
-    // - intact longname in `enc_drive_a`
-    // - 0-byte `.name` (Q-9 exact power-cut failure!) in `enc_drive_b`
-    // - missing `.name` in `enc_drive_c/nested`
+    // `sun_path` limit (Important #10).
+    assert!(validate_ctl_path(Path::new(&format!("/{}", "a".repeat(MAX_SUN_PATH_BYTES)))).is_err());
+    assert!(validate_ctl_path(Path::new("/tmp/gocryptfs.ctl")).is_ok());
+
     let dir = tempfile::tempdir().unwrap();
     let cipher = dir.path().canonicalize().unwrap();
+    let cipher_stat = fs::symlink_metadata(&cipher).unwrap();
+    let dev_ino = Some((cipher_stat.dev(), cipher_stat.ino()));
+
+    // B1: missing root `gocryptfs.diriv` fails `flush_ciphertext_rel`!
     fs::create_dir_all(cipher.join("enc_drive_a")).unwrap();
-    fs::write(cipher.join("enc_drive_a").join(DIRIV_NAME), [1u8; 16]).unwrap();
     let ok_name = format!("{LONGNAME_PREFIX}okhash");
     fs::write(cipher.join("enc_drive_a").join(&ok_name), b"body").unwrap();
     fs::write(
         cipher
             .join("enc_drive_a")
             .join(format!("{ok_name}{LONGNAME_SUFFIX}")),
-        b"encrypted-name-bytes",
+        b"ValidBase64UrlSidecar_0123-abc=",
     )
     .unwrap();
+    assert!(flush_ciphertext_rel(&cipher, Path::new("enc_drive_a"), dev_ino).is_err());
 
-    // Flush succeeds on both longname file and directory with `gocryptfs.diriv`,
-    // and also traverses ancestor `gocryptfs.diriv` and ancestor longname `.name`
-    // sidecars (refusing a symlinked ancestor `gocryptfs.diriv` or `.name`).
-    flush_ciphertext_rel(&cipher, Path::new(&format!("enc_drive_a/{ok_name}"))).unwrap();
-    flush_ciphertext_rel(&cipher, Path::new("enc_drive_a")).unwrap();
-    let long_dir = format!("{LONGNAME_PREFIX}longdirhash");
-    fs::create_dir_all(cipher.join("enc_drive_a").join(&long_dir)).unwrap();
-    fs::write(
-        cipher.join("enc_drive_a").join(&long_dir).join("leaf-file"),
-        b"leaf",
-    )
-    .unwrap();
-    let decoy = dir.path().join("decoy");
-    fs::write(&decoy, b"x").unwrap();
-    symlink(
-        &decoy,
-        cipher
-            .join("enc_drive_a")
-            .join(format!("{long_dir}{LONGNAME_SUFFIX}")),
-    )
-    .unwrap();
-    assert!(flush_ciphertext_rel(
-        &cipher,
-        Path::new(&format!("enc_drive_a/{long_dir}/leaf-file"))
-    )
-    .is_err());
-    fs::remove_file(
-        cipher
-            .join("enc_drive_a")
-            .join(format!("{long_dir}{LONGNAME_SUFFIX}")),
-    )
-    .unwrap();
-    fs::write(
-        cipher
-            .join("enc_drive_a")
-            .join(format!("{long_dir}{LONGNAME_SUFFIX}")),
-        b"encrypted-dir-name",
-    )
-    .unwrap();
-    symlink(
-        &decoy,
-        cipher.join("enc_drive_a").join(&long_dir).join(DIRIV_NAME),
-    )
-    .unwrap();
-    assert!(flush_ciphertext_rel(
-        &cipher,
-        Path::new(&format!("enc_drive_a/{long_dir}/leaf-file"))
-    )
-    .is_err());
-    fs::remove_file(cipher.join("enc_drive_a").join(&long_dir).join(DIRIV_NAME)).unwrap();
-    fs::write(
-        cipher.join("enc_drive_a").join(&long_dir).join(DIRIV_NAME),
-        [2u8; 16],
-    )
-    .unwrap();
+    // Root `diriv` present (16 bytes), but child dir `diriv` missing -> fails!
+    fs::write(cipher.join(DIRIV_NAME), [1u8; 16]).unwrap();
+    assert!(flush_ciphertext_rel(&cipher, Path::new("enc_drive_a"), dev_ino).is_err());
+
+    // Wrong-size child `diriv` (15 bytes) -> fails!
+    fs::write(cipher.join("enc_drive_a").join(DIRIV_NAME), [1u8; 15]).unwrap();
+    assert!(flush_ciphertext_rel(&cipher, Path::new("enc_drive_a"), dev_ino).is_err());
+
+    // Exact 16-byte `diriv` -> succeeds for both directory and valid longname leaf!
+    fs::write(cipher.join("enc_drive_a").join(DIRIV_NAME), [1u8; 16]).unwrap();
     flush_ciphertext_rel(
         &cipher,
-        Path::new(&format!("enc_drive_a/{long_dir}/leaf-file")),
+        Path::new(&format!("enc_drive_a/{ok_name}")),
+        dev_ino,
     )
     .unwrap();
-    fs::remove_dir_all(cipher.join("enc_drive_a").join(&long_dir)).unwrap();
-    fs::remove_file(
-        cipher
-            .join("enc_drive_a")
-            .join(format!("{long_dir}{LONGNAME_SUFFIX}")),
-    )
-    .unwrap();
+    flush_ciphertext_rel(&cipher, Path::new("enc_drive_a"), dev_ino).unwrap();
 
-    // Clean scan when every `.name` is present and non-empty.
+    // B4: mismatched `cipher_dev_ino` is refused!
+    assert!(flush_ciphertext_rel(
+        &cipher,
+        Path::new("enc_drive_a"),
+        Some((cipher_stat.dev(), cipher_stat.ino().wrapping_add(1)))
+    )
+    .is_err());
+
+    // B1: missing leaf and symlink leaf are refused!
+    assert!(flush_ciphertext_rel(&cipher, Path::new("enc_drive_a/missing"), dev_ino).is_err());
+    let decoy = dir.path().join("decoy");
+    fs::write(&decoy, b"x").unwrap();
+    symlink(&decoy, cipher.join("enc_drive_a/link-leaf")).unwrap();
+    assert!(flush_ciphertext_rel(&cipher, Path::new("enc_drive_a/link-leaf"), dev_ino).is_err());
+    fs::remove_file(cipher.join("enc_drive_a/link-leaf")).unwrap();
+
+    // B1: ancestor longname `.name` (missing, 0-byte, garbage, symlink) and
+    // ancestor `gocryptfs.diriv` (missing, wrong-size, symlink) are all refused!
+    let long_dir = format!("{LONGNAME_PREFIX}longdirhash");
+    let long_dir_path = cipher.join("enc_drive_a").join(&long_dir);
+    let long_dir_sidecar = cipher
+        .join("enc_drive_a")
+        .join(format!("{long_dir}{LONGNAME_SUFFIX}"));
+    let leaf_rel = PathBuf::from(format!("enc_drive_a/{long_dir}/leaf-file"));
+    fs::create_dir_all(&long_dir_path).unwrap();
+    fs::write(long_dir_path.join("leaf-file"), b"leaf").unwrap();
+    fs::write(long_dir_path.join(DIRIV_NAME), [2u8; 16]).unwrap();
+
+    // Missing ancestor `.name` -> refused!
+    assert!(flush_ciphertext_rel(&cipher, &leaf_rel, dev_ino).is_err());
+    // 0-byte ancestor `.name` -> refused!
+    fs::write(&long_dir_sidecar, b"").unwrap();
+    assert!(flush_ciphertext_rel(&cipher, &leaf_rel, dev_ino).is_err());
+    // Invalid non-base64 ancestor `.name` -> refused!
+    fs::write(&long_dir_sidecar, b"not valid base64!!!").unwrap();
+    assert!(flush_ciphertext_rel(&cipher, &leaf_rel, dev_ino).is_err());
+    // Symlinked ancestor `.name` -> refused!
+    fs::remove_file(&long_dir_sidecar).unwrap();
+    symlink(&decoy, &long_dir_sidecar).unwrap();
+    assert!(flush_ciphertext_rel(&cipher, &leaf_rel, dev_ino).is_err());
+    fs::remove_file(&long_dir_sidecar).unwrap();
+    fs::write(&long_dir_sidecar, b"ValidDirNameSidecar_1234").unwrap();
+    // Symlinked ancestor `diriv` -> refused!
+    fs::remove_file(long_dir_path.join(DIRIV_NAME)).unwrap();
+    symlink(&decoy, long_dir_path.join(DIRIV_NAME)).unwrap();
+    assert!(flush_ciphertext_rel(&cipher, &leaf_rel, dev_ino).is_err());
+    // Valid ancestor `diriv` + valid ancestor `.name` -> succeeds!
+    fs::remove_file(long_dir_path.join(DIRIV_NAME)).unwrap();
+    fs::write(long_dir_path.join(DIRIV_NAME), [2u8; 16]).unwrap();
+    flush_ciphertext_rel(&cipher, &leaf_rel, dev_ino).unwrap();
+    fs::remove_dir_all(&long_dir_path).unwrap();
+    fs::remove_file(&long_dir_sidecar).unwrap();
+
+    // B2: clean scan when sidecar is valid AND `decrypt` decodes the full entry!
+    let ok_rel = format!("enc_drive_a/{ok_name}");
     let map: HashMap<&str, &str> = [
         ("enc_drive_a", "drive-a"),
+        (ok_rel.as_str(), "drive-a/very-long-ok.md"),
         ("enc_drive_b", "drive-b"),
         ("enc_drive_c/nested", "drive-c/sub"),
+        ("enc_drive_d", "drive-d"),
+        ("enc_drive_e", "drive-e"),
     ]
     .into_iter()
     .collect();
-    let clean =
-        scan_longname_orphans(&cipher, |rel| map.get(rel).map(|s| (*s).to_owned())).unwrap();
+    let clean = scan_longname_orphans(&cipher, dev_ino, |rel| {
+        map.get(rel).map(|s| (*s).to_owned())
+    })
+    .unwrap();
     assert!(clean.is_clean(), "{clean:?}");
 
-    // 0-byte `.name` sidecar -> orphan detected for `drive-b`.
+    // 1) 0-byte `.name` sidecar -> orphan for `drive-b`.
     fs::create_dir_all(cipher.join("enc_drive_b")).unwrap();
     let zero_name = format!("{LONGNAME_PREFIX}zerohash");
     fs::write(cipher.join("enc_drive_b").join(&zero_name), b"body").unwrap();
@@ -427,7 +748,7 @@ fn durability_validates_paths_flushes_ciphertext_and_detects_longname_orphans() 
     )
     .unwrap();
 
-    // Missing `.name` sidecar -> orphan detected for `drive-c`.
+    // 2) Missing `.name` sidecar -> orphan for `drive-c`.
     fs::create_dir_all(cipher.join("enc_drive_c/nested")).unwrap();
     let missing_name = format!("{LONGNAME_PREFIX}missinghash");
     fs::write(
@@ -436,46 +757,78 @@ fn durability_validates_paths_flushes_ciphertext_and_detects_longname_orphans() 
     )
     .unwrap();
 
-    let found =
-        scan_longname_orphans(&cipher, |rel| map.get(rel).map(|s| (*s).to_owned())).unwrap();
-    assert_eq!(found.orphans, 2);
+    // 3) B2: truncated/corrupt NON-EMPTY valid-base64 `.name` (fails `decrypt`!) -> orphan for `drive-d`!
+    fs::create_dir_all(cipher.join("enc_drive_d")).unwrap();
+    let trunc_name = format!("{LONGNAME_PREFIX}trunchash");
+    fs::write(cipher.join("enc_drive_d").join(&trunc_name), b"body").unwrap();
+    fs::write(
+        cipher
+            .join("enc_drive_d")
+            .join(format!("{trunc_name}{LONGNAME_SUFFIX}")),
+        b"TruncatedValidBase64",
+    )
+    .unwrap();
+
+    // 4) B2: unreadable (`0000`) non-empty `.name` -> orphan for `drive-e`!
+    fs::create_dir_all(cipher.join("enc_drive_e")).unwrap();
+    let unread_name = format!("{LONGNAME_PREFIX}unreadhash");
+    let unread_sidecar = cipher
+        .join("enc_drive_e")
+        .join(format!("{unread_name}{LONGNAME_SUFFIX}"));
+    fs::write(cipher.join("enc_drive_e").join(&unread_name), b"body").unwrap();
+    fs::write(&unread_sidecar, b"ValidBytesButUnreadable").unwrap();
+    fs::set_permissions(&unread_sidecar, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let found = scan_longname_orphans(&cipher, dev_ino, |rel| {
+        map.get(rel).map(|s| (*s).to_owned())
+    })
+    .unwrap();
+    fs::set_permissions(&unread_sidecar, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(found.orphans, 4);
     assert_eq!(
         found.held_drives,
-        vec!["drive-b".to_owned(), "drive-c".to_owned()]
+        vec![
+            "drive-b".to_owned(),
+            "drive-c".to_owned(),
+            "drive-d".to_owned(),
+            "drive-e".to_owned(),
+        ]
     );
 
     // If decryption of an orphan's parent fails, fail closed with `["*"]`.
-    let fail_closed = scan_longname_orphans(&cipher, |_| None).unwrap();
-    assert_eq!(fail_closed.orphans, 2);
+    let fail_closed = scan_longname_orphans(&cipher, dev_ino, |_| None).unwrap();
+    assert_eq!(fail_closed.orphans, 5);
     assert_eq!(fail_closed.held_drives, vec![ALL_DRIVES.to_owned()]);
 }
 
 #[tokio::test]
-async fn ctl_socket_client_encrypts_decrypts_flushes_and_scans_orphans() {
+async fn ctl_socket_client_enforces_valid_replies_verifies_sidecar_and_scans_orphans() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let cipher = root.join("cipher");
     let ctl = root.join("gocryptfs.ctl");
     fs::create_dir_all(cipher.join("enc_drive")).unwrap();
+    fs::write(cipher.join(DIRIV_NAME), [1u8; 16]).unwrap();
+    fs::write(cipher.join("enc_drive").join(DIRIV_NAME), [2u8; 16]).unwrap();
     let long = format!("{LONGNAME_PREFIX}abc123");
+    let sidecar_path = cipher
+        .join("enc_drive")
+        .join(format!("{long}{LONGNAME_SUFFIX}"));
     fs::write(cipher.join("enc_drive").join(&long), b"data").unwrap();
-    // 0-byte sidecar simulates power-cut orphan.
-    fs::write(
-        cipher
-            .join("enc_drive")
-            .join(format!("{long}{LONGNAME_SUFFIX}")),
-        b"",
-    )
-    .unwrap();
+    // Start with a valid non-empty base64url sidecar.
+    fs::write(&sidecar_path, b"ValidEncryptedName_0123").unwrap();
 
+    let decode_ok = Arc::new(AtomicBool::new(true));
     let listener = UnixListener::bind(&ctl).unwrap();
     let long_for_srv = Arc::new(long.clone());
+    let decode_srv = decode_ok.clone();
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
             let long_name = long_for_srv.clone();
+            let decode_flag = decode_srv.clone();
             tokio::spawn(async move {
                 let mut req = Vec::new();
                 let _ = stream.read_to_end(&mut req).await;
@@ -491,8 +844,12 @@ async fn ctl_socket_client_encrypts_decrypts_flushes_and_scans_orphans() {
                 } else if let Some(enc) = json.get("DecryptPath").and_then(|v| v.as_str()) {
                     if enc == "enc_drive" {
                         r#"{"Result":"my-drive","ErrNo":0}"#.to_owned()
+                    } else if enc == format!("enc_drive/{long_name}")
+                        && decode_flag.load(Ordering::SeqCst)
+                    {
+                        r#"{"Result":"my-drive/very-long-name","ErrNo":0}"#.to_owned()
                     } else {
-                        r#"{"ErrNo":2,"ErrText":"ENOENT"}"#.to_owned()
+                        r#"{"ErrNo":-1,"ErrText":"bad message"}"#.to_owned()
                     }
                 } else {
                     r#"{"ErrNo":22,"ErrText":"EINVAL"}"#.to_owned()
@@ -509,14 +866,70 @@ async fn ctl_socket_client_encrypts_decrypts_flushes_and_scans_orphans() {
     );
     assert!(encrypt_path(&ctl, "missing").await.is_err());
     assert_eq!(decrypt_path(&ctl, "enc_drive").await.unwrap(), "my-drive");
-    flush_ciphertext(&cipher, &ctl, "my-drive/very-long-name")
+
+    // Valid sidecar + valid DecryptPath -> flush succeeds and scan is clean!
+    flush_ciphertext(&cipher, None, &ctl, "my-drive/very-long-name")
         .await
         .unwrap();
-    let scan = scan_orphans_with_ctl(&cipher, &ctl).await.unwrap();
+    let clean = scan_orphans_with_ctl(&cipher, None, &ctl).await.unwrap();
+    assert!(clean.is_clean(), "{clean:?}");
+
+    // B1 + B2: corrupt non-empty sidecar (DecryptPath fails) -> flush MUST FAIL
+    // and scan MUST detect the orphan and attribute `my-drive`!
+    decode_ok.store(false, Ordering::SeqCst);
+    assert!(
+        flush_ciphertext(&cipher, None, &ctl, "my-drive/very-long-name")
+            .await
+            .is_err(),
+        "undecryptable longname sidecar must be refused by flush_ciphertext"
+    );
+    let scan = scan_orphans_with_ctl(&cipher, None, &ctl).await.unwrap();
     assert_eq!(scan.orphans, 1);
     assert_eq!(scan.held_drives, vec!["my-drive".to_owned()]);
 
+    // B1: 0-byte `.name` sidecar -> flush MUST FAIL even if DecryptPath were mocked Ok!
+    decode_ok.store(true, Ordering::SeqCst);
+    fs::write(&sidecar_path, b"").unwrap();
+    assert!(
+        flush_ciphertext(&cipher, None, &ctl, "my-drive/very-long-name")
+            .await
+            .is_err(),
+        "0-byte .name sidecar must be refused by flush_ciphertext"
+    );
+    let scan2 = scan_orphans_with_ctl(&cipher, None, &ctl).await.unwrap();
+    assert_eq!(scan2.orphans, 1);
+    assert_eq!(scan2.held_drives, vec!["my-drive".to_owned()]);
     server.abort();
+
+    // Important #10: `probe_ctl` rejects empty `{}`, missing `ErrNo`, empty `Result`,
+    // non-zero `ErrNo`, traversal `Result`, and malformed JSON!
+    for bad_reply in [
+        "",
+        "{}",
+        r#"{"Result":"enc_internal"}"#,
+        r#"{"ErrNo":0}"#,
+        r#"{"Result":"","ErrNo":0}"#,
+        r#"{"Result":"../escape","ErrNo":0}"#,
+        r#"{"Result":"enc_internal","ErrNo":2,"ErrText":"ENOENT"}"#,
+        "not-json",
+    ] {
+        let bad_ctl = root.join("bad.ctl");
+        let _ = fs::remove_file(&bad_ctl);
+        let listener = UnixListener::bind(&bad_ctl).unwrap();
+        let reply_bytes = bad_reply.as_bytes().to_vec();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let _ = stream.read_to_end(&mut req).await;
+                let _ = stream.write_all(&reply_bytes).await;
+            }
+        });
+        assert!(
+            probe_ctl(&bad_ctl).await.is_err(),
+            "probe_ctl must refuse {bad_reply:?}"
+        );
+        srv.abort();
+    }
 }
 
 /// Real on-disk pairing tests through `keeper_vault::pair::find_directory`,

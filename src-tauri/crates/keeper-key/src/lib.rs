@@ -38,7 +38,7 @@ pub use dumps::leave_no_dumps;
 pub use durability::{DurabilityError, OrphanScan, ALL_DRIVES};
 pub use folder::{
     clean_closed_folder, find_busy_holders, mount_status, prepare_bare_folder, BusyHolder,
-    FolderConfig, FolderError, HolderKind, MountStatus,
+    BusyScan, FolderConfig, FolderError, HolderKind, MountStatus,
 };
 pub use holder::{Holder, Reason, Refusal, State};
 pub use keep::{keep, Ended, KeepError, Place};

@@ -20,8 +20,9 @@ use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 
 use super::{refused, Device};
 use crate::clock::Clock;
+use crate::folder::FolderError;
 use crate::holder::{Reason, Refusal, State};
-use crate::keep::{keep_on, Ended, KeepError, Place};
+use crate::keep::{keep_on_with_hooks, Ended, KeepError, Place, TestHooks};
 use crate::line::{read, Ask, Hello, Role, Tell, Told};
 use crate::other_end::{lend, Handing, Line, LineError, Lost, Seen};
 use crate::system::{Pace, System};
@@ -250,6 +251,15 @@ impl Machine {
     }
 
     async fn with_pace(device: Device, runtime_dir: Option<&Path>, pace: Pace) -> Self {
+        Self::with_pace_and_hooks(device, runtime_dir, pace, TestHooks::default()).await
+    }
+
+    async fn with_pace_and_hooks(
+        device: Device,
+        runtime_dir: Option<&Path>,
+        pace: Pace,
+        hooks: TestHooks,
+    ) -> Self {
         let bus = Bus::new();
         let own = std::process::id();
         let said = Arc::new(Mutex::new(Says {
@@ -283,7 +293,7 @@ impl Machine {
             runtime_dir: runtime_dir.map(Path::to_owned),
         };
         let system = Self::system_with(&bus, pace);
-        let keeping = keep_on(
+        let keeping = keep_on_with_hooks(
             place,
             system,
             clock.clone(),
@@ -296,6 +306,7 @@ impl Machine {
             move |state| {
                 report.send_replace(*state);
             },
+            hooks,
         );
         Self {
             device,
@@ -1705,4 +1716,213 @@ async fn a_cutoff_and_logout_in_either_order_refuses_replacement_keeperd() {
         existing.closed().await.unwrap();
         assert_eq!(machine.ended().await, Ended::Renew);
     }
+}
+
+/// B3: an in-flight unlock (slow mount / orphan scan) is cancelled cleanly on
+/// shutdown, logout, caller timeout/disconnect, or child death — and NEVER
+/// publishes `State::Open`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_or_failed_opening_never_enters_open() {
+    use tokio::sync::Notify;
+
+    // 1. Shutdown (`stop`) during delayed open cancels cleanly and never opens.
+    {
+        let entered = Arc::new(Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_h = entered.clone();
+        let cancelled_h = cancelled.clone();
+        let hooks = TestHooks {
+            during_open: Some(Arc::new(move |mut cancel| {
+                let entered = entered_h.clone();
+                let cancelled = cancelled_h.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    let _ = cancel.changed().await;
+                    cancelled.store(*cancel.borrow(), Ordering::SeqCst);
+                    Err(Refusal::Shutting)
+                })
+            })),
+            fail_close: None,
+        };
+        let mut machine =
+            Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+        let line = machine.line().await.unwrap();
+        let root = machine.device.unlock().hand_over();
+        let lent = lend(&machine.socket).unwrap();
+        let mut handing = Handing::over_on(machine.system(), lent, "test")
+            .await
+            .unwrap();
+        let give_task = tokio::spawn(async move { handing.give(root).await });
+
+        timeout(SOON, entered.notified()).await.unwrap();
+        let _ = machine.stop.take().unwrap().send(());
+        assert_eq!(machine.ended().await, Ended::Stopped);
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert_eq!(*machine.reported.borrow(), State::Locked);
+        let err = refused(give_task.await.unwrap());
+        assert!(
+            matches!(
+                err,
+                LineError::Refused(Refusal::Shutting) | LineError::Ended
+            ),
+            "{err}"
+        );
+        drop(line);
+    }
+
+    // 2. Logout (`SessionOver`) during delayed open cancels cleanly and refuses.
+    {
+        let entered = Arc::new(Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let entered_h = entered.clone();
+        let cancelled_h = cancelled.clone();
+        let hooks = TestHooks {
+            during_open: Some(Arc::new(move |mut cancel| {
+                let entered = entered_h.clone();
+                let cancelled = cancelled_h.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    let _ = cancel.changed().await;
+                    cancelled.store(*cancel.borrow(), Ordering::SeqCst);
+                    Err(Refusal::Shutting)
+                })
+            })),
+            fail_close: None,
+        };
+        let machine =
+            Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+        let root = machine.device.unlock().hand_over();
+        let lent = lend(&machine.socket).unwrap();
+        let mut handing = Handing::over_on(machine.system(), lent, "test")
+            .await
+            .unwrap();
+        let give_task = tokio::spawn(async move { handing.give(root).await });
+
+        timeout(SOON, entered.notified()).await.unwrap();
+        machine.said.lock().unwrap().sessions[0].1 = "closing";
+        let err = refused(timeout(SOON, give_task).await.unwrap().unwrap());
+        assert!(
+            matches!(err, LineError::Refused(Refusal::NoSession)),
+            "expected NoSession on logout during open, got {err}"
+        );
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert_eq!(*machine.reported.borrow(), State::Locked);
+    }
+
+    // 3. Handing::give timeout / disconnect cancels the in-flight open instead
+    //    of silently letting the holder enter State::Open behind the caller's back.
+    {
+        let entered = Arc::new(Notify::new());
+        let cancelled = Arc::new(Notify::new());
+        let entered_h = entered.clone();
+        let cancelled_h = cancelled.clone();
+        let hooks = TestHooks {
+            during_open: Some(Arc::new(move |mut cancel| {
+                let entered = entered_h.clone();
+                let cancelled = cancelled_h.clone();
+                Box::pin(async move {
+                    entered.notify_one();
+                    if cancel.changed().await.is_ok() && *cancel.borrow() {
+                        cancelled.notify_one();
+                        return Err(Refusal::Shutting);
+                    }
+                    Ok(())
+                })
+            })),
+            fail_close: None,
+        };
+        let fast_timeout = Pace {
+            patience: Duration::from_millis(100),
+            hello: Duration::from_millis(150),
+            ..Machine::default_pace()
+        };
+        let machine =
+            Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+        let root = machine.device.unlock().hand_over();
+        let lent = lend(&machine.socket).unwrap();
+        let mut handing = Handing::over_on(
+            Machine::system_with(&machine.bus, fast_timeout),
+            lent,
+            "test",
+        )
+        .await
+        .unwrap();
+        let err = refused(handing.give(root).await);
+        assert!(
+            matches!(err, LineError::Io(_)),
+            "expected timeout, got {err}"
+        );
+        timeout(SOON, cancelled.notified()).await.unwrap();
+        assert!(machine.stays().await);
+        assert_eq!(*machine.reported.borrow(), State::Locked);
+    }
+
+    // 4. Child death / mount error during delayed scan refuses and never opens.
+    {
+        let hooks = TestHooks {
+            during_open: Some(Arc::new(move |_cancel| {
+                Box::pin(async move {
+                    sleep(Duration::from_millis(40)).await;
+                    Err(Refusal::FolderMount)
+                })
+            })),
+            fail_close: None,
+        };
+        let machine =
+            Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+        let err = refused(machine.unlock().await);
+        assert!(
+            matches!(err, LineError::Refused(Refusal::FolderMount)),
+            "{err}"
+        );
+        assert_eq!(*machine.reported.borrow(), State::Locked);
+    }
+}
+
+/// B5: when closing the closed folder fails (e.g. unmount or `0000` restore
+/// fails), `K` is still wiped, `State::Locked` is NEVER announced, `keeperd`
+/// sees `Lost::Line` (not `Lost::Locked`), and `keep` exits with `FolderClose`.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_folder_close_still_wipes_key_and_never_announces_locked() {
+    let hooks = TestHooks {
+        during_open: None,
+        fail_close: Some(Arc::new(|| {
+            Some(FolderError::UnmountFailed("forced unmount failure".into()))
+        })),
+    };
+    let mut machine =
+        Machine::with_pace_and_hooks(Device::new(), None, Machine::default_pace(), hooks).await;
+    machine.unlock().await.unwrap();
+    let line = machine.line().await.unwrap();
+    let mut seen = line.seen();
+
+    line.lock_by_hand().await.unwrap();
+    sees(&line, is_closing).await;
+    line.settled().await.unwrap();
+    sees(&line, is_shutting).await;
+
+    // Important #6: `Ask::UncleanOrphans` is refused during `Shutting` (never `[]`).
+    let err = refused(line.unclean_orphans().await);
+    assert!(
+        matches!(err, LineError::Refused(Refusal::Shutting)),
+        "expected Shutting refusal for UncleanOrphans, got {err}"
+    );
+
+    let _ = line.closed().await;
+    let outcome = timeout(SOON, &mut machine.ends).await.unwrap().unwrap();
+    assert!(
+        matches!(
+            outcome,
+            Err(KeepError::FolderClose(FolderError::UnmountFailed(_)))
+        ),
+        "expected KeepError::FolderClose, got {outcome:?}"
+    );
+    // `reported` must stay at `Shutting`, NEVER falsely claiming `State::Locked`.
+    assert!(matches!(*machine.reported.borrow(), State::Shutting { .. }));
+    // `keeperd` sees `Lost::Line` rather than a false `Lost::Locked`.
+    let ended = timeout(SOON, seen.wait_for(|s| matches!(s, Seen::Ended(_))))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*ended, Seen::Ended(Lost::Line));
 }

@@ -387,10 +387,22 @@ impl Told {
 }
 
 fn orphans_frame(drives: &[String]) -> Frame {
-    let mut body = Vec::new();
-    let count = u32::try_from(drives.len()).unwrap_or(u32::MAX);
+    let body_len = drives
+        .iter()
+        .try_fold(4usize, |acc, drive| {
+            acc.checked_add(4)?.checked_add(drive.len())
+        })
+        .unwrap_or(usize::MAX);
+    // If the drive list would exceed the frame cap, collapse conservatively to
+    // `["*"]` (hold deletions on every drive) instead of emitting an unreadable
+    // oversized frame.
+    let fallback = [crate::durability::ALL_DRIVES.to_owned()];
+    let list: &[String] = if body_len > MOST { &fallback } else { drives };
+
+    let mut body = Vec::with_capacity(body_len.min(MOST));
+    let count = u32::try_from(list.len()).unwrap_or(u32::MAX);
     body.extend_from_slice(&count.to_be_bytes());
-    for drive in drives {
+    for drive in list {
         let len = u32::try_from(drive.len()).unwrap_or(u32::MAX);
         body.extend_from_slice(&len.to_be_bytes());
         body.extend_from_slice(drive.as_bytes());

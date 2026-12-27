@@ -114,8 +114,8 @@ async fn clean_only(data_dir: PathBuf) -> u8 {
             EXIT_OK
         }
         Err(error) => {
-            tracing::warn!(%error, "bare closed folder cleanup reported an issue");
-            EXIT_OK
+            tracing::error!(%error, "bare closed folder cleanup failed");
+            EXIT_FAILURE
         }
     }
 }
@@ -295,5 +295,37 @@ mod tests {
         ] {
             assert_eq!(read(wrong), Err(EXIT_USAGE), "{wrong:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn clean_only_exits_ok_when_off_and_nonzero_on_damaged_bare_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let data = root.join("data");
+        std::fs::create_dir_all(data.join("protection")).unwrap();
+
+        // Switched off (no folder.json): EXIT_OK.
+        assert_eq!(clean_only(data.clone()).await, EXIT_OK);
+
+        // Configured with an empty bare folder (missing `.keeper-closed`): EXIT_FAILURE.
+        let mount = root.join("keeper");
+        let cipher = root.join("keeper.cipher");
+        std::fs::create_dir(&mount).unwrap();
+        std::fs::create_dir(&cipher).unwrap();
+        keeper_key::FolderConfig {
+            version: 1,
+            mount_point: mount.clone(),
+            cipher_dir: cipher,
+        }
+        .write(&data)
+        .unwrap();
+        assert_eq!(clean_only(data.clone()).await, EXIT_FAILURE);
+
+        // Prepare sentinel properly -> EXIT_OK.
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o700)).unwrap();
+        keeper_key::prepare_bare_folder(&mount).unwrap();
+        assert_eq!(clean_only(data).await, EXIT_OK);
+        std::fs::set_permissions(&mount, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

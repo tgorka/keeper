@@ -134,6 +134,17 @@ async fn what_stands_and_what_is_answered_arrives_as_it_was_meant() {
     let orphans = told(&Tell::Orphans(vec!["drive-a".into(), "*".into()])).await;
     assert!(matches!(orphans, Told::Answer(Answer::Orphans(list)) if list == ["drive-a", "*"]));
 
+    // Minor #13: an oversized orphan drive list (> 8 KiB) collapses safely to
+    // `["*"]` instead of producing an unreadable frame.
+    let many: Vec<String> = (0..500)
+        .map(|i| format!("very-long-drive-name-{i:04}"))
+        .collect();
+    let collapsed = told(&Tell::Orphans(many)).await;
+    assert!(
+        matches!(collapsed, Told::Answer(Answer::Orphans(list)) if list == ["*"]),
+        "oversized orphan list must collapse to [\"*\"]"
+    );
+
     let vault = Device::new().unlock();
     let name = KeyName::Sealing(Purpose::Queue);
     let key = vault.single(&name).unwrap();

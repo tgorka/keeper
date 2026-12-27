@@ -504,6 +504,8 @@ pkgs.testers.runNixOSTest {
         open_state = until("open with folder", is_open)
         assert mount in machine.succeed("cat /proc/self/mountinfo")
         gf = int(machine.succeed("pgrep -u alice -f '/gocryptfs'").strip().splitlines()[0])
+        assert machine.succeed("stat -c %a /run/user/1000/keeper-key/gocryptfs").strip() == "111"
+        assert machine.succeed(f"stat -c '%u:%g' /proc/{gf}/mem").strip() == "0:0"
         limits = machine.succeed(f"grep -i core /proc/{gf}/limits")
         assert re.search(r"size\s+0\s+0", limits), limits
         for look in ("ls /proc/{0}/fd", "head -c 1 /proc/{0}/environ", "head -c 1 /proc/{0}/maps"):
@@ -598,17 +600,22 @@ pkgs.testers.runNixOSTest {
         machine.execute(AS + "systemctl --user stop busy-holder.service")
         user_sh("rm -f /home/alice/busy-ready")
 
-    with subtest("2.2 — mid-session gocryptfs kill locks session cleanly and recovers"):
+    with subtest("2.2 — mid-session gocryptfs SIGABRT leaves no core dump, locks cleanly, and recovers"):
         assert person_unlocks()
-        until("open before gf kill", is_open)
+        until("open before gf crash", is_open)
         holder = main("keeper-key.service")
         gf = int(machine.succeed("pgrep -u alice -f '/gocryptfs'").strip().splitlines()[0])
-        machine.succeed(f"kill -9 {gf}")
+        # Send SIGABRT (not SIGKILL) to prove dumpable=0 + RLIMIT_CORE=0 keeps
+        # systemd-coredump from writing any core dump for gocryptfs!
+        machine.succeed(f"kill -ABRT {gf}")
         until("full lock on folder death", lambda: main("keeper-key.service") not in (0, holder), 45)
         assert "Closing { reason: FolderLost" in journal(), journal()
         until("locked after folder death", is_locked)
         assert mount not in machine.succeed("cat /proc/self/mountinfo")
         assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
+        dumps = machine.succeed("coredumpctl list --no-pager")
+        assert "coreutils" in dumps, dumps
+        assert "gocryptfs" not in dumps, dumps
 
         # Next unlock recovers cleanly from the unclean stop.
         assert person_unlocks()
@@ -666,14 +673,15 @@ pkgs.testers.runNixOSTest {
         assert user(f"cat {mount}/drive-cut/sub/{long_name}") == "longname-survived"
 
         # AD-5 orphan detection: SIGKILL keeper-key (unclean stop; ExecStopPost --clean clears
-        # dead mount & locks 0000), truncate the `.name` sidecar to 0 bytes (exact Q-9 failure),
-        # restart & unlock -> keeper-key detects the orphan and holds deletions on `drive-cut`.
+        # dead mount & locks 0000), truncate the `.name` sidecar to 10 non-empty bytes (corrupt
+        # non-empty sidecar!), restart & unlock -> keeper-key detects the orphan via DecryptPath
+        # and holds deletions on `drive-cut`.
         machine.succeed(f"kill -9 {main('keeper-key.service')}")
         until("failed after kill", lambda: shows("keeper-key.service", "ActiveState") == "failed")
         assert mount not in machine.succeed("cat /proc/self/mountinfo")
         assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
         sidecar = user(f"find {cipher} -name 'gocryptfs.longname.*.name'").splitlines()[0]
-        user_sh(f"chmod 600 {shlex.quote(sidecar)} && truncate -s 0 {shlex.quote(sidecar)} && chmod 400 {shlex.quote(sidecar)}")
+        user_sh(f"chmod 600 {shlex.quote(sidecar)} && truncate -s 10 {shlex.quote(sidecar)} && chmod 400 {shlex.quote(sidecar)}")
 
         user("systemctl --user reset-failed keeper-key.service")
         user("systemctl --user start keeper-key.service")
@@ -681,6 +689,16 @@ pkgs.testers.runNixOSTest {
         assert person_unlocks()
         until("open with orphan detected", is_open)
         until("orphans reported", lambda: "orphans: drive-cut" in since_start())
+
+        # B2: a clean full lock + reopen WITHOUT repairing the corrupt sidecar
+        # MUST still report `orphans: drive-cut` (orphan holds never vanish on clean stop!).
+        holder = main("keeper-key.service")
+        machine.succeed(f"kill -USR2 {main('keeperd.service')}")
+        until("clean full lock with unresolved orphan", lambda: main("keeper-key.service") not in (0, holder))
+        until("locked with unresolved orphan", is_locked)
+        assert person_unlocks()
+        until("reopened with unresolved orphan", is_open)
+        until("orphans still reported after clean stop", lambda: "orphans: drive-cut" in since_start())
 
     with subtest("INV-3: no byte of a key on the disk, in a log or in a file in memory"):
         machine.succeed("journalctl --sync; journalctl --flush; sync")
@@ -697,5 +715,12 @@ pkgs.testers.runNixOSTest {
         assert mount not in machine.succeed("cat /proc/self/mountinfo")
         assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
         assert not machine.succeed("ls ${data}/wire").strip()
+        # B5: `--clean` exits non-zero when the bare folder is damaged (missing sentinel).
+        user_sh(f"chmod 700 {mount} && mv {mount}/.keeper-closed /home/alice/saved-s && chmod 000 {mount}")
+        code, _ = machine.execute(AS + "/home/alice/bin/keeperd --keep-key --clean --data-dir ${data}")
+        assert code != 0, "expected --clean to fail on damaged bare folder"
+        user_sh(f"chmod 700 {mount} && mv /home/alice/saved-s {mount}/.keeper-closed && chmod 000 {mount}")
+        user("/home/alice/bin/keeperd --keep-key --clean --data-dir ${data}")
+        assert machine.succeed(f"stat -c %a {mount}").strip() == "0"
   '';
 }
