@@ -224,7 +224,7 @@ function indexOf(domain: string, fixture: SearchFixture): GraphSearchIndexVm {
 
 /** Every node of the drive that passes the filters of `input`, placed. */
 function placedOf(input: GraphSearchInput): GraphPlacedNodeVm[] {
-  const { target, collection, kind, tags, properties } = input;
+  const { target, collection, kind, tags, excluded_tags, properties } = input;
   const priorities: GraphFindInput["priorities"] =
     (input.priorities?.length ?? 0) > 0 ? input.priorities : ["high", "normal", "low"];
   const out: GraphPlacedNodeVm[] = [];
@@ -235,6 +235,7 @@ function placedOf(input: GraphSearchInput): GraphPlacedNodeVm[] {
       collection,
       kind,
       tags,
+      excluded_tags,
       properties,
       priorities,
       direct: false,
