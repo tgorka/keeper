@@ -35,8 +35,16 @@ import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphPropertyVm } from "@/lib/ipc/gen/GraphPropertyVm";
 import type { GraphValueInput } from "@/lib/ipc/gen/GraphValueInput";
-import { isHeldInDrafts, settleDraft, takeDraft, useKeptDraft } from "@/lib/kept-drafts";
-import { HeldWords, keptTextsStore, type Turn, turnNow, UNKNOWN } from "@/lib/kept-texts";
+import {
+  draftsPurgeEpoch,
+  followDraftsPurge,
+  hasKeptDraftForKey,
+  isHeldInDrafts,
+  settleDraft,
+  takeDraft,
+  useKeptDraft,
+} from "@/lib/kept-drafts";
+import { HeldWords, keptTextsStore, type Turn, turnNow } from "@/lib/kept-texts";
 import { showEntryInFiles } from "@/lib/stores/files-target";
 import { useHiddenViews } from "@/lib/stores/hidden-views";
 import { syncErrorMessage } from "@/lib/stores/sync";
@@ -251,27 +259,39 @@ function PendingMark({ what }: { what: string | null }) {
 
 type NodeField = "title" | "description";
 
+type BaselineEpoch = { turn: Turn; editors: number; purge: number };
+
+const currentBaselineEpoch = (): BaselineEpoch => ({
+  turn: turnNow(),
+  editors: keptTextsStore.getState().editors,
+  purge: draftsPurgeEpoch(),
+});
+
+const sameBaselineEpoch = (a: BaselineEpoch, b: BaselineEpoch): boolean =>
+  a.turn === b.turn && a.editors === b.editors && a.purge === b.purge;
+
 /**
  * Server-accepted field value remembered across unmount/remount ONLY after a real `edit()`
  * succeeded while `reload()` has not yet delivered the updated prop. Cleared on any turn switch,
- * logout/reset, or prop movement past `priorProp`; never populated from ordinary kept drafts.
+ * logout/reset, `purgeDrafts()`, prop movement past `priorProp`, or clean unmount with no kept
+ * draft; never populated from ordinary kept drafts or late old-epoch resolutions.
  */
-type AcceptedNodeBaseline = { value: string; priorProp: string; turn: Turn; editors: number };
+type AcceptedNodeBaseline = { value: string; priorProp: string; epoch: BaselineEpoch };
 const acceptedNodeBaselines = new Map<string, AcceptedNodeBaseline>();
-let lastAcceptedBaselineEpoch = {
-  turn: turnNow(),
-  editors: keptTextsStore.getState().editors,
-};
+let lastAcceptedBaselineEpoch = currentBaselineEpoch();
 keptTextsStore.subscribe((state) => {
-  const turn = state.turn ?? UNKNOWN;
+  const next = currentBaselineEpoch();
   if (
-    turn !== lastAcceptedBaselineEpoch.turn ||
-    state.editors !== lastAcceptedBaselineEpoch.editors ||
+    !sameBaselineEpoch(next, lastAcceptedBaselineEpoch) ||
     (state.turn === null && state.editors === 0)
   ) {
     acceptedNodeBaselines.clear();
-    lastAcceptedBaselineEpoch = { turn, editors: state.editors };
+    lastAcceptedBaselineEpoch = next;
   }
+});
+followDraftsPurge(() => {
+  acceptedNodeBaselines.clear();
+  lastAcceptedBaselineEpoch = currentBaselineEpoch();
 });
 
 function NodeHeader({
@@ -293,6 +313,9 @@ function NodeHeader({
   // fields never drops or loosens an unsaved edit or `A -> B -> A` revert in the other field.
   const draftKey = (field: NodeField) => JSON.stringify([domain, node.id, field]);
   const openingToken = useRef({});
+  const mountedRef = useRef(true);
+  const keysRef = useRef({ title: draftKey("title"), description: draftKey("description") });
+  keysRef.current = { title: draftKey("title"), description: draftKey("description") };
   const draftWords = useRef<Record<NodeField, { words: HeldWords; version: number } | null>>({
     title: null,
     description: null,
@@ -313,8 +336,7 @@ function NodeHeader({
     const stored = acceptedNodeBaselines.get(key);
     if (stored === undefined) return null;
     if (
-      stored.turn !== turnNow() ||
-      stored.editors !== keptTextsStore.getState().editors ||
+      !sameBaselineEpoch(stored.epoch, currentBaselineEpoch()) ||
       propBaseline(field) !== stored.priorProp
     ) {
       acceptedNodeBaselines.delete(key);
@@ -322,17 +344,24 @@ function NodeHeader({
     }
     return stored;
   };
-  const setAcceptedBaseline = (field: NodeField, acceptedValue: string) => {
-    const key = draftKey(field);
+  const setAcceptedBaseline = (
+    field: NodeField,
+    acceptedValue: string,
+    submittedEpoch: BaselineEpoch,
+  ) => {
+    // Reject stale completions from an earlier turn, editor reset, or draft purge so an old
+    // `edit()` can never stamp Turn 1's text under Turn 2 or delete Turn 2's baseline.
+    const liveEpoch = currentBaselineEpoch();
+    if (!sameBaselineEpoch(submittedEpoch, liveEpoch)) return;
+    const key = keysRef.current[field];
     const curProp = propBaseline(field);
     if (curProp === acceptedValue) {
       acceptedNodeBaselines.delete(key);
-    } else {
+    } else if (mountedRef.current || hasKeptDraftForKey(key)) {
       acceptedNodeBaselines.set(key, {
         value: acceptedValue,
         priorProp: curProp,
-        turn: turnNow(),
-        editors: keptTextsStore.getState().editors,
+        epoch: liveEpoch,
       });
     }
   };
@@ -438,17 +467,22 @@ function NodeHeader({
   };
   const bindTitleDraft = useKeptDraft(() => draftForField("title"));
   const bindDescriptionDraft = useKeptDraft(() => draftForField("description"));
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       for (const field of ["title", "description"] as const) {
         const current = draftWords.current[field];
         if (current !== null && !isHeldInDrafts(current.words)) {
           current.words.loosen();
         }
+        const key = keysRef.current[field];
+        if (!hasKeptDraftForKey(key)) {
+          acceptedNodeBaselines.delete(key);
+        }
       }
-    },
-    [],
-  );
+    };
+  }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: another node is another header (its key)
   useEffect(() => {
     const titleAccepted = acceptedBaselineFor("title");
@@ -508,6 +542,7 @@ function NodeHeader({
           onSubmit={(event) => {
             event.preventDefault();
             const submittedValue = title;
+            const submittedEpoch = currentBaselineEpoch();
             const savingEntry = draftWords.current.title;
             const savingWords = savingEntry?.words ?? null;
             const savingVersion = savingEntry?.version ?? 0;
@@ -520,14 +555,17 @@ function NodeHeader({
             void edit({ kind: "set_title", node_id: node.id, title: submittedValue }).then(
               (kept) => {
                 if (inFlightSave.current.title === req) inFlightSave.current.title = null;
+                if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) return;
                 if (kept) {
                   // Keep `B` as the accepted baseline until props catch up — even when the field
                   // closes — so re-opening before delayed reload and reverting to `A` stays dirty.
-                  setAcceptedBaseline("title", submittedValue);
+                  setAcceptedBaseline("title", submittedValue, submittedEpoch);
                   if (settleNodeDraft("title", savingWords, savingVersion, submittedValue)) {
                     latestTextRef.current.title = submittedValue;
-                    setTitle(submittedValue);
-                    setEditing((prev) => (prev === "title" ? null : prev));
+                    if (mountedRef.current) {
+                      setTitle(submittedValue);
+                      setEditing((prev) => (prev === "title" ? null : prev));
+                    }
                   }
                 }
               },
@@ -592,6 +630,7 @@ function NodeHeader({
           onSubmit={(event) => {
             event.preventDefault();
             const submittedValue = description;
+            const submittedEpoch = currentBaselineEpoch();
             const acceptedValue = submittedValue.trim() === "" ? "" : submittedValue;
             const savingEntry = draftWords.current.description;
             const savingWords = savingEntry?.words ?? null;
@@ -608,14 +647,17 @@ function NodeHeader({
               description: acceptedValue === "" ? null : acceptedValue,
             }).then((kept) => {
               if (inFlightSave.current.description === req) inFlightSave.current.description = null;
+              if (!sameBaselineEpoch(submittedEpoch, currentBaselineEpoch())) return;
               if (kept) {
                 // Keep accepted `B` as the baseline until props catch up — even after closing —
                 // so re-opening before delayed reload and reverting to `A` stays dirty and rescued.
-                setAcceptedBaseline("description", acceptedValue);
+                setAcceptedBaseline("description", acceptedValue, submittedEpoch);
                 if (settleNodeDraft("description", savingWords, savingVersion, acceptedValue)) {
                   latestTextRef.current.description = acceptedValue;
-                  setDescription(acceptedValue);
-                  setEditing((prev) => (prev === "description" ? null : prev));
+                  if (mountedRef.current) {
+                    setDescription(acceptedValue);
+                    setEditing((prev) => (prev === "description" ? null : prev));
+                  }
                 }
               }
             });

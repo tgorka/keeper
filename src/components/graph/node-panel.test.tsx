@@ -7,7 +7,7 @@ import type { GraphNodeAnswerVm } from "@/lib/ipc/gen/GraphNodeAnswerVm";
 import type { GraphNodeVm } from "@/lib/ipc/gen/GraphNodeVm";
 import type { GraphSuggestionsVm } from "@/lib/ipc/gen/GraphSuggestionsVm";
 import { leaveKeepingDrafts, purgeDrafts, rescueAllKeptDrafts } from "@/lib/kept-drafts";
-import { resetKeptTextsForTest, untold } from "@/lib/kept-texts";
+import { resetKeptTextsForTest, setOffers, untold } from "@/lib/kept-texts";
 import { SUGGEST_DELAY_MS } from "./graph-combobox";
 import { NodePanel, WAITING_POLL_MS } from "./node-panel";
 
@@ -743,6 +743,122 @@ describe("the node panel", () => {
 
       expect(rescuedTextsFor(field)).toContain("Still unsaved C");
       expect(untold().flatMap((turn) => turn.loose).length).toBeGreaterThan(0);
+    });
+
+    it.each(
+      FIELD_CASES,
+    )("(f) rejects a late edit() resolution from turn 1 after switching to turn 2 ($field)", async ({
+      field,
+      label,
+      openButton,
+      initialA,
+      editedB,
+      withValue,
+    }) => {
+      setOffers({ turn: 1, texts: [] });
+      let resolveTurn1Edit = (_result: GraphEditResultVm) => {};
+      const load1 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(initialA)));
+      graphEdit.mockImplementationOnce(
+        () =>
+          new Promise<GraphEditResultVm>((done) => {
+            resolveTurn1Edit = done;
+          }),
+      );
+
+      const turn1Panel = render(<NodePanel load={load1} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+      // Turn switches to turn 2 and unmounts turn 1's NodeHeader BEFORE turn 1's edit resolves.
+      setOffers({ turn: 2, texts: [], resetEditors: true });
+      turn1Panel.unmount();
+
+      // Now turn 1's stale edit resolves with kept = true: MUST NOT stamp turn 1's B into turn 2!
+      await act(async () => {
+        resolveTurn1Edit(kept());
+      });
+
+      const load2 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(initialA)));
+      render(<NodePanel load={load2} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      // Turn 2 opens with prop A (NEVER turn 1's B).
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue(initialA);
+      // Typing B in turn 2 is a genuine unsaved edit against A and MUST be rescued on lock.
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      rescueAllKeptDrafts();
+      expect(rescuedTextsFor(field)).toContain(editedB);
+    });
+
+    it.each(
+      FIELD_CASES,
+    )("(g) clears accepted baseline on clean unmount without kept draft and on purgeDrafts() ($field)", async ({
+      label,
+      openButton,
+      initialA,
+      editedB,
+      withValue,
+    }) => {
+      // Part 1: clean save B -> normal unmount -> remount with prop A must not resurrect stale B.
+      const load1 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValueOnce(answer(withValue(initialA)))
+        .mockImplementationOnce(() => new Promise<GraphNodeAnswerVm>(() => {}));
+      graphEdit.mockResolvedValueOnce(kept());
+
+      const panel1 = render(<NodePanel load={load1} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: label })).toBeNull());
+      panel1.unmount();
+
+      const load2 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValue(answer(withValue(initialA)));
+      const panel2 = render(<NodePanel load={load2} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      expect(screen.getByRole("textbox", { name: label })).toHaveValue(initialA);
+      panel2.unmount();
+
+      // Part 2: purgeDrafts() clears an accepted baseline even on a still-mounted node.
+      const load3 = vi
+        .fn<() => Promise<GraphNodeAnswerVm>>()
+        .mockResolvedValueOnce(answer(withValue(initialA)))
+        .mockImplementationOnce(() => new Promise<GraphNodeAnswerVm>(() => {}));
+      graphEdit.mockResolvedValueOnce(kept());
+
+      render(<NodePanel load={load3} loadKey="N1" />);
+      await screen.findByRole("region", { name: "Properties" });
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: editedB },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("textbox", { name: label })).toBeNull());
+
+      purgeDrafts();
+      // Reopening after purgeDrafts() compares against prop A (no stale accepted baseline B).
+      fireEvent.click(screen.getAllByRole("button", { name: openButton })[0] as HTMLElement);
+      fireEvent.change(screen.getByRole("textbox", { name: label }), {
+        target: { value: initialA },
+      });
+      rescueAllKeptDrafts();
+      expect(untold().flatMap((turn) => turn.texts)).toEqual([]);
     });
   });
 });

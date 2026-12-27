@@ -52,6 +52,31 @@ const mounted = new Set<MountedDraft>();
 /** Which opening synchronously reserved a draft for its own StrictMode double-effect replay. */
 const takenBy = new WeakMap<KeptDraft, object>();
 let leaving = false;
+let purgeEpoch = 0;
+const purgeFollowers = new Set<() => void>();
+
+/** Monotonic counter bumped on every {@link purgeDrafts} and {@link turnIsOver}. */
+export function draftsPurgeEpoch(): number {
+  return purgeEpoch;
+}
+
+/** `follower` runs whenever {@link purgeDrafts} or {@link turnIsOver} clears in-memory drafts. */
+export function followDraftsPurge(follower: () => void): () => void {
+  purgeFollowers.add(follower);
+  return () => {
+    purgeFollowers.delete(follower);
+  };
+}
+
+function bumpPurgeEpoch(): void {
+  purgeEpoch += 1;
+  for (const follower of purgeFollowers) follower();
+}
+
+/** Whether a kept draft for `key` currently lives in this window's in-memory map. */
+export function hasKeptDraftForKey(key: string): boolean {
+  return kept.has(key);
+}
 
 /**
  * Runs `go`, which takes the person to another view, without losing what they were typing. `of` is what goes, where that is not
@@ -280,6 +305,7 @@ export function turnIsOver(): void {
   }
   for (const draft of kept.values()) rescue(draft, false);
   kept.clear();
+  bumpPurgeEpoch();
   keptDraftsChanged(kept.values());
 }
 
@@ -340,5 +366,6 @@ export function purgeDrafts(): void {
       kept.delete(draft.key);
     }
   }
+  bumpPurgeEpoch();
   keptDraftsChanged(kept.values());
 }
