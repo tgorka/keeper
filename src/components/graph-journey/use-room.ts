@@ -9,23 +9,58 @@ import type { Walk } from "./places/use-walk";
 import { asks } from "./places/visits";
 import type { SearchQuestion } from "./search-question";
 
-const stay = () => {};
+/** Run `door.leave` while tracking an active room-to-map navigation with a per-call once-guard. */
+export function leaveRoomForMap(
+  door: RoomOnRiver["door"],
+  counter: { current: number } | undefined,
+  go: () => void,
+  stays?: () => void,
+): void {
+  let settled = false;
+  if (counter !== undefined) counter.current += 1;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    if (counter !== undefined) counter.current = Math.max(0, counter.current - 1);
+  };
+  door.leave(
+    () => {
+      try {
+        go();
+      } finally {
+        finish();
+      }
+    },
+    () => {
+      finish();
+      stays?.();
+    },
+  );
+}
 
 /** The open file, behind the room: every way off the map's stone goes through both doors, and a key is the room's. */
 export function behindRoom(
   file: OpenFileState,
   room: RoomOnRiver | null,
-  leavingForMap?: { current: boolean },
+  leavingForMap?: { current: number },
 ): OpenFileState {
   if (room === null) return file;
   const { door } = room;
-  const finish = () => {
-    if (leavingForMap !== undefined) leavingForMap.current = false;
+  const start = () => {
+    let settled = false;
+    if (leavingForMap !== undefined) leavingForMap.current += 1;
+    return () => {
+      if (settled) return;
+      settled = true;
+      if (leavingForMap !== undefined) {
+        leavingForMap.current = Math.max(0, leavingForMap.current - 1);
+      }
+    };
   };
   return {
     ...file,
     leave: (go, stays) => {
-      if (leavingForMap !== undefined) leavingForMap.current = true;
+      const finish = start();
       door.leave(
         () =>
           file.leave(
@@ -50,7 +85,7 @@ export function behindRoom(
     first:
       (go, unless) =>
       (...to) => {
-        if (leavingForMap !== undefined) leavingForMap.current = true;
+        const finish = start();
         door.leave(() => {
           const run = () => {
             try {
@@ -88,7 +123,7 @@ export function walkBehind(walk: Walk, room: RoomOnRiver | null): Walk {
 export const useBehindRoom = (
   file: OpenFileState,
   room: RoomOnRiver | null,
-  leavingForMap?: { current: boolean },
+  leavingForMap?: { current: number },
 ): OpenFileState =>
   useMemo(() => behindRoom(file, room, leavingForMap), [file, room, leavingForMap]);
 
@@ -102,6 +137,7 @@ export function useRoomGivesWay(
   unfolded: boolean,
   question: SearchQuestion | null,
   presses: number,
+  onLeftForSearch?: () => void,
 ): void {
   const door = room?.door;
   const asked = question && asks(question);
@@ -111,12 +147,14 @@ export function useRoomGivesWay(
     return () => door.makeWay(false);
   }, [door, unfolded]);
   const stood = useRef({ asked, presses });
+  const leftRef = useRef(onLeftForSearch);
+  leftRef.current = onLeftForSearch;
   if (door === undefined) stood.current = { asked, presses };
   useEffect(() => {
     if (door === undefined || asked === null) return;
     if (asked === stood.current.asked && presses === stood.current.presses) return;
     stood.current = { asked, presses };
     // Not while React runs its effects: the view is unmounted at once, and what is typed in it kept.
-    queueMicrotask(() => door.leave(stay));
+    queueMicrotask(() => door.leave(() => leftRef.current?.()));
   }, [door, asked, presses]);
 }

@@ -36,6 +36,7 @@ import {
 import { findOpener, type Opener, openerNow } from "@/lib/room/opener";
 import {
   type RoomPlaceIds,
+  registerWindowTopsReader,
   sanitizeRoomPlace,
   setWindowMapPlace,
   setWindowRoom,
@@ -200,6 +201,20 @@ function Standing({
   const way = useRef<{ go(): void; stays?: () => void; toMap: boolean } | null>(null);
   /** Since when the view is asked; another object with each asking. */
   const asking = useRef<{ since: number } | null>(null);
+  /** Guards against nested `flushSync` inside `leaveKeepingDrafts` when `rooms.show` runs inside `pass`. */
+  const inFlush = useRef(false);
+  const runKeepingDrafts = useCallback((go: () => void) => {
+    if (inFlush.current) {
+      go();
+      return;
+    }
+    inFlush.current = true;
+    try {
+      leaveKeepingDrafts(go, room.current?.box() ?? ground.current ?? undefined);
+    } finally {
+      inFlush.current = false;
+    }
+  }, []);
   /** `plain`: to the map and nothing more, which a way that is waiting and leads there already knows better. */
   const pass = useCallback(
     (
@@ -223,8 +238,7 @@ function Standing({
         const taken = way.current;
         way.current = null;
         asking.current = null;
-        if (taken !== null)
-          leaveKeepingDrafts(taken.go, room.current?.box() ?? ground.current ?? undefined);
+        if (taken !== null) runKeepingDrafts(taken.go);
       };
       if (asking.current !== null) {
         // It may have put a question to the person: that is answered, not passed by.
@@ -254,7 +268,7 @@ function Standing({
             }
           });
     },
-    [],
+    [runKeepingDrafts],
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: another view is asked anew, whatever became of the one before.
   useEffect(
@@ -336,15 +350,18 @@ function Standing({
         else pass(commit, { toMap: false, plain: false, stays });
       },
       show: (target) => {
-        primaryViewStore.setState({ view: target as PrimaryView });
+        const switchView = () => primaryViewStore.setState({ view: target as PrimaryView });
+        if (roomIdRef.current !== null) runKeepingDrafts(switchView);
+        else switchView();
       },
       placeOf: (target) => roomPlaces.current.get(target),
       connect: (handlers) => {
         walkHandlers.current = handlers;
+        registerWindowTopsReader(handlers?.readTops ?? null);
       },
       reportMapPlace: (snapshot) => setWindowMapPlace(snapshot),
     }),
-    [pass],
+    [pass, runKeepingDrafts],
   );
   const onBack = useCallback(() => {
     if (!walkHandlers.current?.back()) onLeave();
@@ -352,13 +369,13 @@ function Standing({
   const onForward = useCallback(() => {
     walkHandlers.current?.forward();
   }, []);
-  const onPlace = useCallback((ids: unknown) => {
-    const current = roomIdRef.current;
-    if (current === null) return;
+  const onPlace = useCallback((callerView: RoomView, ids: unknown) => {
+    // Ignore stale or unmounting Room A after Room B has taken over.
+    if (roomIdRef.current !== callerView) return;
     const clean = sanitizeRoomPlace(ids);
-    if (clean === undefined) roomPlaces.current.delete(current);
-    else roomPlaces.current.set(current, clean);
-    setWindowRoomPlace(current, clean);
+    if (clean === undefined) roomPlaces.current.delete(callerView);
+    else roomPlaces.current.set(callerView, clean);
+    setWindowRoomPlace(callerView, clean);
   }, []);
   // Keep in-memory window place aligned with active room after RiverView captures any leaving room's place.
   useEffect(() => {
@@ -370,6 +387,7 @@ function Standing({
   useEffect(
     () => () => {
       roomPlaces.current.clear();
+      registerWindowTopsReader(null);
       setWindowRoom(null);
     },
     [],

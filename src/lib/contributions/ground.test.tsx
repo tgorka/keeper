@@ -809,4 +809,59 @@ describe("RoomGround bridge for Back and Forward", () => {
     go("journey");
     expect(readWindowPlace().room).toBeNull();
   });
+
+  it("ignores an unmounting Room A calling room.place(null) during Room A -> Room B switch", async () => {
+    let syncRoomApi: Room | null = null;
+    function SyncWithUnmountReset() {
+      const api = useRoom();
+      syncRoomApi = api;
+      useEffect(() => {
+        api.place({ section: "drives" });
+        return () => api.place(null);
+      }, [api]);
+      return <section aria-label="Queue" />;
+    }
+    pane.View = SyncWithUnmountReset;
+    await opened();
+    expect(readWindowPlace().room).toEqual({ view: "sync", place: { section: "drives" } });
+
+    // Switch Sync -> Files, and also fire a late stale callback from Sync after unmount.
+    go("files");
+    expect(await screen.findByRole("region", { name: "Files" })).toBeInTheDocument();
+    act(() => {
+      syncRoomApi?.place({ section: "stale-sync" });
+      syncRoomApi?.place(null);
+    });
+    expect(readWindowPlace().room).toEqual({ view: "files" });
+    expect(map.rooms?.placeOf("sync")).toBeUndefined();
+  });
+
+  it("wraps rooms.show in leaveKeepingDrafts outside pass flush and merges live readTops on readWindowPlace()", async () => {
+    await opened();
+    let liveScroll = { entries: 96, matches: 14 };
+    act(() =>
+      map.rooms?.connect({
+        back: () => false,
+        forward: () => {},
+        readTops: () => liveScroll,
+      }),
+    );
+    expect(readWindowPlace().tops).toEqual({ entries: 96, matches: 14 });
+    liveScroll = { entries: 404, matches: 22 };
+    expect(readWindowPlace().tops).toEqual({ entries: 404, matches: 22 });
+
+    // Direct rooms.show (as after an async OpenFile prompt) still keeps the room's drafts via leaveKeepingDrafts.
+    expect(kept).toEqual([]);
+    act(() => map.rooms?.show("journey"));
+    expect(view()).toBe("journey");
+    expect(kept).toEqual(["the words"]);
+
+    // Inside mayLeave (already inside pass's flushSync), rooms.show does not trigger nested flushSync.
+    go("sync");
+    await inRoom();
+    kept = [];
+    act(() => map.rooms?.mayLeave(() => map.rooms?.show("files")));
+    expect(view()).toBe("files");
+    expect(kept).toEqual(["the words"]);
+  });
 });

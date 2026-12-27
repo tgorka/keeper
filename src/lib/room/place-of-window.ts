@@ -76,7 +76,8 @@ const VALID_KEY = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
 const SENSITIVE_KEY =
   /(title|draft|secret|token|password|passphrase|credential|apikey|api_key|private|cookie|auth|body|content|text|message|prompt|markdown|html|snippet|preview|summary|description|label|query|email)/i;
 const EXACT_FORBIDDEN_KEYS = new Set(["key", "name", "subject", "note", "value"]);
-const SECRET_VALUE_PREFIX = /^(sk-|ghp_|github_pat_|syt_|ops_|Bearer\s|-----BEGIN\s)/;
+const COMPOUND_NAME_KEY = /(?:^|_)name$|Name$/;
+const SECRET_VALUE_PREFIX = /^(?:sk-|ghp_|github_pat_|syt_|ops_|bearer\s|-----begin\s)/i;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
@@ -88,7 +89,7 @@ function safeId(value: unknown): string | null {
   if (typeof value !== "string") return null;
   if (value.length === 0 || value.length > MAX_ID_LENGTH) return null;
   if (/[\r\n\0]/.test(value)) return null;
-  if (SECRET_VALUE_PREFIX.test(value)) return null;
+  if (SECRET_VALUE_PREFIX.test(value.trimStart())) return null;
   return value;
 }
 
@@ -99,7 +100,11 @@ function nonNegativeNumber(value: unknown): number {
 
 function isAllowedRoomKey(key: string): boolean {
   if (!VALID_KEY.test(key)) return false;
+  if (key === "prototype" || key in Object.prototype) {
+    return false;
+  }
   if (EXACT_FORBIDDEN_KEYS.has(key.toLowerCase())) return false;
+  if (COMPOUND_NAME_KEY.test(key)) return false;
   return !SENSITIVE_KEY.test(key);
 }
 
@@ -230,13 +235,24 @@ export function setWindowRoomPlace(view: RoomView, ids: unknown): void {
   windowPlaceStore.setState({ place: { ...prev, room } });
 }
 
-/** Read a freshly sanitized copy of this window's current in-memory place. */
+type WindowTopsReader = () => WindowScrollTops;
+let topsReader: WindowTopsReader | null = null;
+
+/** Register a live scroll-offset reader merged by `readWindowPlace()` so scrolling needs zero store writes. */
+export function registerWindowTopsReader(reader: WindowTopsReader | null): void {
+  topsReader = reader;
+}
+
+/** Read a freshly sanitized copy of this window's current in-memory place, including live scroll tops. */
 export function readWindowPlace(): WindowPlace {
-  return sanitizeWindowPlace(windowPlaceStore.getState().place) ?? EMPTY_WINDOW_PLACE;
+  const base = sanitizeWindowPlace(windowPlaceStore.getState().place) ?? EMPTY_WINDOW_PLACE;
+  if (topsReader === null) return base;
+  return { ...base, tops: sanitizeTops(topsReader()) };
 }
 
 /** Clear this window's in-memory place (called on lock and between tests). */
 export function clearWindowPlace(): void {
+  topsReader = null;
   windowPlaceStore.setState({ place: EMPTY_WINDOW_PLACE });
 }
 
@@ -251,6 +267,8 @@ export interface WindowPlaceRestoreChecks {
   fileExists?(file: WindowOpenFileRef): boolean;
   /** Whether a map feature place id still exists (defaults to `true`). */
   placeExists?(placeId: string): boolean;
+  /** Whether a saved search id still exists (defaults to `true`). */
+  savedSearchExists?(savedId: string): boolean;
 }
 
 export interface WindowPlaceRestorePlan {
@@ -276,6 +294,19 @@ const START_PLAN: WindowPlaceRestorePlan = Object.freeze({
   bankOffset: 0,
 });
 
+function restoreStand(stand: WindowMapStand, checks: WindowPlaceRestoreChecks): WindowMapStand {
+  if (stand.at === "place") {
+    return checks.placeExists?.(stand.id) === false ? { at: "map" } : stand;
+  }
+  if (stand.at === "answer") {
+    if (stand.savedId === null || checks.savedSearchExists?.(stand.savedId) === false) {
+      return { at: "map" };
+    }
+    return stand;
+  }
+  return stand;
+}
+
 /**
  * Pure restoration plan after unlock: verifies person identity, target room availability, and map
  * node existence, falling back cleanly to the map's start whenever the target is gone.
@@ -296,11 +327,7 @@ export function planWindowPlaceRestore(
     if (!checks.isRoomHere(place.room.view)) return START_PLAN;
     const openFile =
       focusOk && place.openFile !== null && fileExists(place.openFile) ? place.openFile : null;
-    const stand: WindowMapStand = !focusOk
-      ? { at: "map" }
-      : place.stand.at === "place" && checks.placeExists?.(place.stand.id) === false
-        ? { at: "map" }
-        : place.stand;
+    const stand: WindowMapStand = focusOk ? restoreStand(place.stand, checks) : { at: "map" };
     return {
       fallbackToStart: false,
       view: place.room.view,
@@ -315,10 +342,7 @@ export function planWindowPlaceRestore(
 
   if (!focusOk) return START_PLAN;
   const openFile = place.openFile !== null && fileExists(place.openFile) ? place.openFile : null;
-  const stand: WindowMapStand =
-    place.stand.at === "place" && checks.placeExists?.(place.stand.id) === false
-      ? { at: "map" }
-      : place.stand;
+  const stand = restoreStand(place.stand, checks);
   return {
     fallbackToStart: false,
     view: "journey",

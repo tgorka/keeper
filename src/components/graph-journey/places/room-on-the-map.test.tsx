@@ -4,10 +4,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import RoomOverRiver, { type RoomHandle } from "@/components/room/room";
 import { resetCoreClientForTest } from "@/lib/core";
+import { leaveKeepingDrafts, useKeptDraft } from "@/lib/kept-drafts";
 import { agentShown, type WindowShowEvent } from "@/lib/links/agent-show-river";
 import type { RoomDoor, RoomGround, RoomOnRiver, RoomWalkHandlers } from "@/lib/room/ground";
 import { type Rect, type Room, useRoom } from "@/lib/room/room";
-import type { RoomView } from "@/lib/room/rooms";
+import { ROOM_SIZE_COOKIE, type RoomView, readRoomSizesForTest } from "@/lib/room/rooms";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { platformStore } from "@/lib/stores/platform";
 import {
@@ -48,6 +49,9 @@ afterEach(() => {
   resetLeafDraftsForTest();
   resetFollowedLinksForTest();
   resetCoreClientForTest();
+  // biome-ignore lint/suspicious/noDocumentCookie: clearing room size cookie between tests
+  document.cookie = `${ROOM_SIZE_COOKIE}=; path=/; max-age=0`;
+  readRoomSizesForTest();
   vi.restoreAllMocks();
 });
 
@@ -375,19 +379,28 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
   const port = placesPort(placesFixture(0), docFixture(0));
   const shell: JourneyShell = { ...shellWith(port), ...options.shellMore };
   const available = new Set<string>(Object.keys(ROOM_TITLES));
+  const keptRoomDrafts: string[] = [];
   const state: {
     view: RoomView | null;
     setView: (next: RoomView | null) => void;
     roomApi: Room | null;
+    makesWay: boolean;
+    mountRiver: (on: boolean) => void;
   } = {
     view: null,
     setView: () => {},
     roomApi: null,
+    makesWay: false,
+    mountRiver: () => {},
   };
 
   function RoomBody({ id }: { id: RoomView }) {
     const api = useRoom();
     state.roomApi = api;
+    useKeptDraft(() => {
+      keptRoomDrafts.push(id);
+      return null;
+    });
     return (
       <div data-testid={`pane-${id}`}>
         <button type="button">Inside {ROOM_TITLES[id]}</button>
@@ -399,23 +412,64 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
     const [active, setActive] = useState<RoomView | null>(null);
     const [face, setFace] = useState<Rect | null | undefined>(undefined);
     const [covered, setCovered] = useState(false);
+    const [makesWay, setMakesWay] = useState(false);
+    const [riverMounted, setRiverMounted] = useState(true);
     const roomHandle = useRef<RoomHandle>(null);
     const walkHandlers = useRef<RoomWalkHandlers | null>(null);
     const activeRef = useRef(active);
     activeRef.current = active;
+    const inFlush = useRef(false);
+    const way = useRef<{ go(): void; stays?: () => void } | null>(null);
+    const asking = useRef<object | null>(null);
     state.view = active;
+    state.makesWay = makesWay;
+    state.mountRiver = setRiverMounted;
 
-    const passGuard = useCallback((commit: () => void, stays?: () => void) => {
-      const asked = roomHandle.current?.ask("leave") ?? null;
-      if (asked === null) {
-        commit();
+    const runKeepingDrafts = useCallback((go: () => void) => {
+      if (inFlush.current) {
+        go();
         return;
       }
-      void asked.then((may) => {
-        if (may) commit();
-        else stays?.();
-      });
+      inFlush.current = true;
+      try {
+        leaveKeepingDrafts(go, roomHandle.current?.box() ?? undefined);
+      } finally {
+        inFlush.current = false;
+      }
     }, []);
+
+    const passGuard = useCallback(
+      (commit: () => void, stays?: () => void) => {
+        const displaced = way.current;
+        way.current = { go: commit, stays };
+        displaced?.stays?.();
+        const letGo = () => {
+          const taken = way.current;
+          way.current = null;
+          asking.current = null;
+          if (taken !== null) runKeepingDrafts(taken.go);
+        };
+        if (asking.current !== null) return;
+        const mine = {};
+        asking.current = mine;
+        const asked = roomHandle.current?.ask("leave") ?? null;
+        if (asked === null) {
+          letGo();
+          return;
+        }
+        void asked.then((may) => {
+          if (asking.current !== mine) return;
+          if (may) letGo();
+          else {
+            const refused = way.current;
+            way.current = null;
+            asking.current = null;
+            refused?.stays?.();
+          }
+        });
+      },
+      [runKeepingDrafts],
+    );
 
     state.setView = (next) => {
       if (activeRef.current === next) return;
@@ -442,7 +496,7 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
         focus: () => roomHandle.current?.focus(),
         owns: (event) => roomHandle.current?.owns(event) ?? false,
         place: (next) => setFace((was) => (sameRect(was, next) ? was : next)),
-        makeWay: () => {},
+        makeWay: setMakesWay,
       }),
       [passGuard],
     );
@@ -454,13 +508,17 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
           if (activeRef.current === null) commit();
           else passGuard(commit, stays);
         },
-        show: (target) => setActive(target === "journey" ? null : (target as RoomView)),
+        show: (target) => {
+          const switchView = () => setActive(target === "journey" ? null : (target as RoomView));
+          if (activeRef.current !== null) runKeepingDrafts(switchView);
+          else switchView();
+        },
         placeOf: () => undefined,
         connect: (handlers) => {
           walkHandlers.current = handlers;
         },
       }),
-      [passGuard],
+      [passGuard, runKeepingDrafts],
     );
 
     const onRiver = useMemo<RoomOnRiver | null>(
@@ -479,16 +537,18 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
 
     return (
       <div className="relative flex">
-        <div className={covered ? "invisible" : ""} inert={covered}>
-          <RiverView shell={shell} room={onRiver} rooms={rooms} />
-        </div>
+        {riverMounted && (
+          <div className={covered ? "invisible" : ""} inert={covered}>
+            <RiverView shell={shell} room={onRiver} rooms={rooms} />
+          </div>
+        )}
         {active !== null && (
           <RoomOverRiver
             key={active}
             view={active}
             title={ROOM_TITLES[active]}
             face={face}
-            makesWay={false}
+            makesWay={makesWay}
             handle={roomHandle}
             onLeave={() => passGuard(() => setActive(null))}
             onBack={() => {
@@ -508,7 +568,9 @@ function renderGroundHarness(options: { shellMore?: Partial<JourneyShell> } = {}
   const rendered = render(<Harness />);
   return {
     rendered,
+    port,
     available,
+    keptRoomDrafts,
     state,
     openView: (next: RoomView | null) => act(() => state.setView(next)),
   };
@@ -851,5 +913,231 @@ describe("room visits in Back and Forward", () => {
     fireEvent.click(back());
     expect(await screen.findByRole("region", { name: "Sync" })).toBeInTheDocument();
     expect(back()).toHaveAccessibleName("Back to Notes");
+  });
+
+  it("fires canLeave and keeps room drafts when jumping from Files over unsaved file A to Map (no file), including across unavailable places", async () => {
+    let resolveFileLeave: ((allow: boolean) => void) | null = null;
+    const canLeave = vi.fn(
+      () =>
+        new Promise<boolean>((done) => {
+          resolveFileLeave = done;
+        }),
+    );
+    function DraftViewer({ frame }: LeafViewerProps) {
+      useEffect(() => {
+        frame?.say({ canLeave });
+      }, [frame]);
+      return <div data-testid="draft-file">Unsaved file</div>;
+    }
+
+    const h = renderGroundHarness({ shellMore: { LeafViewer: DraftViewer } });
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const folder of ["Notes", "Journal", "2026"]) await enterFolder(folder);
+    const fileRow = document.querySelector<HTMLElement>(
+      `.journey-face [data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    fireEvent.doubleClick(fileRow);
+    await screen.findByTestId("draft-file");
+
+    // 1. Map (no file) -> Map (file A, canLeave=false) -> Files -> Back (Map file A: NO canLeave) -> Back (Map no file: canLeave FIRES!).
+    h.openView("files");
+    await screen.findByRole("region", { name: "Files" });
+    fireEvent.click(back());
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Files" })).toBeNull());
+    expect(canLeave).not.toHaveBeenCalled();
+
+    // Stepping off file A to 2026 (no file) fires canLeave; refusing keeps file A open.
+    fireEvent.click(back());
+    await waitFor(() => expect(canLeave).toHaveBeenCalledTimes(1));
+    await act(async () => resolveFileLeave?.(false));
+    expect(screen.getByTestId("draft-file")).toBeInTheDocument();
+
+    // 2. From Files -> Places behind -> 2026 (no file): hides Files via makeWay while file prompt awaits;
+    //    refusing restores Files untouched; approving unmounts Files inside leaveKeepingDrafts!
+    h.openView("files");
+    await screen.findByRole("region", { name: "Files" });
+    h.keptRoomDrafts.length = 0;
+
+    fireEvent.click(await screen.findByRole("button", { name: "Places behind" }));
+    const items = await screen.findAllByRole("menuitem");
+    const yearItem = items.find(
+      (el) => el.textContent?.startsWith("2026") && el.textContent.includes(", Folder"),
+    ) as HTMLElement;
+    fireEvent.click(yearItem);
+
+    // Room temporarily makes way while OpenFile's async canLeave prompt awaits.
+    await waitFor(() => expect(canLeave).toHaveBeenCalledTimes(2));
+    expect(h.state.makesWay).toBe(true);
+    expect(h.state.view).toBe("files");
+
+    // Refusing ("Keep editing") restores Files cleanly with neither view nor visits changed.
+    await act(async () => resolveFileLeave?.(false));
+    expect(h.state.makesWay).toBe(false);
+    expect(h.state.view).toBe("files");
+    expect(screen.getByTestId("draft-file")).toBeInTheDocument();
+
+    // Retrying and approving closes Files inside leaveKeepingDrafts (preserving drafts) and lands on 2026 without file A.
+    fireEvent.click(screen.getByRole("button", { name: "Places behind" }));
+    const retryItems = await screen.findAllByRole("menuitem");
+    fireEvent.click(
+      retryItems.find(
+        (el) => el.textContent?.startsWith("2026") && el.textContent.includes(", Folder"),
+      ) as HTMLElement,
+    );
+    await waitFor(() => expect(canLeave).toHaveBeenCalledTimes(3));
+    await act(async () => resolveFileLeave?.(true));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Files" })).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("draft-file")).toBeNull());
+    expect(h.state.makesWay).toBe(false);
+    expect(h.keptRoomDrafts).toContain("files");
+  });
+
+  it("still runs canLeave when passOver skips an unavailable place onto a map visit without the open file", async () => {
+    const canLeave = vi.fn(async () => false);
+    function DraftViewer({ frame }: LeafViewerProps) {
+      useEffect(() => {
+        frame?.say({ canLeave });
+      }, [frame]);
+      return <div data-testid="draft-file">Unsaved file</div>;
+    }
+
+    const h = renderGroundHarness({ shellMore: { LeafViewer: DraftViewer } });
+    await screen.findByRole("list", { name: "All drives entries" });
+    await enterFolder("Notes");
+    goTo("Messages");
+    await screen.findByRole("heading", { name: "Messages" });
+    // From Messages over Notes, jump to All drives (pushes Messages onto visits.back), then walk to 2026 and open file A.
+    fireEvent.click(screen.getByRole("button", { name: "All drives" }));
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const folder of ["Notes", "Journal", "2026"]) await enterFolder(folder);
+    const fileRow = document.querySelector<HTMLElement>(
+      `.journey-face [data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    fireEvent.doubleClick(fileRow);
+    await screen.findByTestId("draft-file");
+
+    // Hide Messages and jump straight to Messages from Places behind:
+    // lookahead skips gone Messages onto Notes (which closes file A), so canLeave MUST fire!
+    act(() => h.port.publish(h.port.feeds.get().filter(({ id }) => id !== "messages")));
+    fireEvent.click(await screen.findByRole("button", { name: "Places behind" }));
+    const items = await screen.findAllByRole("menuitem");
+    const messagesItem = items.find((el) =>
+      el.textContent?.startsWith("Messages, Feature"),
+    ) as HTMLElement;
+    fireEvent.click(messagesItem);
+    await waitFor(() => expect(canLeave).toHaveBeenCalledTimes(1));
+    expect(screen.getByTestId("draft-file")).toBeInTheDocument();
+  });
+
+  it("preserves room visits cleanly across RiverView unmount/remount (Settings -> River and under='unmounted')", async () => {
+    const h = renderGroundHarness();
+    await screen.findByRole("list", { name: "All drives entries" });
+    await enterFolder("Notes");
+    h.openView("files");
+    await screen.findByRole("region", { name: "Files" });
+
+    // 1. Unmount RiverView while Files is open (as when switching to Settings), then remount on River (room = null).
+    act(() => {
+      h.state.mountRiver(false);
+      h.state.setView(null);
+    });
+    act(() => h.state.mountRiver(true));
+    await screen.findByRole("list", { name: "All drives entries" });
+    // Must stay on River (NOT bounce back into Files), with Files on Back!
+    expect(h.state.view).toBeNull();
+    expect(back()).toHaveAccessibleName("Back to Files");
+
+    // 2. Re-open Sync, unmount and remount RiverView while Sync stays open (as with under="unmounted").
+    h.openView("sync");
+    await screen.findByRole("region", { name: "Sync" });
+    expect(back()).toHaveAccessibleName("Back to All drives");
+    act(() => h.state.mountRiver(false));
+    act(() => h.state.mountRiver(true));
+    await screen.findByRole("list", { name: "All drives entries" });
+    expect(h.state.view).toBe("sync");
+    expect(back()).toHaveAccessibleName("Back to All drives");
+  });
+
+  it("keeps hidden underlying stone out of visits on displaced async beforeLeave flags, top-bar Search, and agentShown", async () => {
+    const h = renderGroundHarness();
+    await screen.findByRole("list", { name: "All drives entries" });
+    await enterFolder("Notes");
+    h.openView("sync");
+    await screen.findByRole("region", { name: "Sync" });
+
+    // 1. Displaced async beforeLeave: Flag #1 then Flag #2 while Sync's beforeLeave is pending.
+    let resolveGuard: ((allow: boolean) => void) | null = null;
+    act(
+      () =>
+        void h.state.roomApi?.beforeLeave(
+          () =>
+            new Promise<boolean>((done) => {
+              resolveGuard = done;
+            }),
+        ),
+    );
+    goTo("Messages");
+    await settle();
+    goTo("Notifications");
+    await settle();
+    await act(async () => resolveGuard?.(true));
+    await screen.findByRole("heading", { name: "Notifications" });
+    expect(back()).toHaveAccessibleName("Back to Sync");
+
+    // 2. Top-bar Search from inside Sync: Back from the search answer returns straight to Sync (NOT Notes!).
+    fireEvent.click(back());
+    await screen.findByRole("region", { name: "Sync" });
+    const bar = screen.getByRole("searchbox", { name: "Search every drive" });
+    fireEvent.click(bar);
+    fireEvent.change(bar, { target: { value: "harbor" } });
+    fireEvent.keyDown(bar, { key: "Enter" });
+    await screen.findByRole("list", { name: "Search results" });
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Sync" })).toBeNull());
+    expect(back()).toHaveAccessibleName("Back to Sync");
+
+    // 3. agentShown while in Sync: Back from the shown node returns straight to Sync (NOT Notes!).
+    fireEvent.click(back());
+    await screen.findByRole("region", { name: "Sync" });
+    const event = {
+      seq: 9,
+      kind: "node",
+      server: RIVER_DRIVES[0].server,
+      domain: RIVER_DRIVES[0].domain,
+      node: RIVER_IDS.journal,
+      by: "mcp",
+      bringForward: true,
+    } as WindowShowEvent;
+    act(() => agentShown.setState({ active: event }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Sync" })).toBeNull());
+    await screen.findByRole("list", { name: "Journal entries" });
+    expect(back()).toHaveAccessibleName("Back to Sync");
+  });
+
+  it("does not dead-zone Alt+ArrowLeft/Right when the pointer hovers over the room while focus is on a map control", async () => {
+    const h = renderGroundHarness();
+    await screen.findByRole("list", { name: "All drives entries" });
+    h.openView("files");
+    await screen.findByRole("region", { name: "Files" });
+    h.openView("inbox");
+    await screen.findByRole("region", { name: "Chats" });
+    h.openView("sync");
+    await screen.findByRole("region", { name: "Sync" });
+
+    // Focus a map control FIRST, then move the pointer inside the room (setting pointing = true).
+    const flagBtn = within(flags()).getAllByRole("button")[0];
+    flagBtn.focus();
+    fireEvent.pointerMove(screen.getByRole("button", { name: "Inside Sync" }));
+
+    // Alt+ArrowLeft must still step strictly ONCE (Sync -> Chats, not dead-zoned and not double-stepped!).
+    fireEvent.keyDown(flagBtn, { key: "ArrowLeft", altKey: true });
+    expect(await screen.findByRole("region", { name: "Chats" })).toBeInTheDocument();
+    expect(h.state.view).toBe("inbox");
+
+    // Same for Alt+ArrowRight (Chats -> Sync).
+    flagBtn.focus();
+    fireEvent.pointerMove(screen.getByRole("button", { name: "Inside Chats" }));
+    fireEvent.keyDown(flagBtn, { key: "ArrowRight", altKey: true });
+    expect(await screen.findByRole("region", { name: "Sync" })).toBeInTheDocument();
+    expect(h.state.view).toBe("sync");
   });
 });

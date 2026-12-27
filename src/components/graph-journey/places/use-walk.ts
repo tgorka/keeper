@@ -31,6 +31,7 @@ import {
   leave as leaveFrom,
   type Stand,
   sameStone,
+  sameVisit,
   type Visit,
   type Visits,
 } from "./visits";
@@ -62,8 +63,8 @@ export interface WalkView {
   file(under: boolean): KeptFile | null;
   /** Opens the file a visit had, and closes the one it had not. */
   openFile(file: KeptFile | null): void;
-  /** Goes once the open file may be left. */
-  away(go: () => void): void;
+  /** Goes once the open file may be left; `stays` when the person chooses to keep editing. */
+  away(go: () => void, stays?: () => void): void;
   /** Something is asked and has not answered, or stands. */
   searching: boolean;
   ask(question: SearchQuestion): void;
@@ -83,12 +84,14 @@ export interface WalkView {
   drives: string;
   /** Active room standing over the river, if any (D-123). */
   room?: { readonly view: string; readonly title: string } | null;
-  /** True while the map is leaving a room on its way to a map destination (e.g. a flag or stone). */
-  leavingRoomForMap?: RefObject<boolean>;
+  /** Positive while the map is leaving a room on its way to a map destination (e.g. a flag, stone, or agent show). */
+  leavingRoomForMap?: RefObject<number>;
   /** Whether `view` can open as a room here right now. */
   isRoomHere?(view: string): boolean;
   /** Ask the current room's `beforeLeave` guard before committing a history step. */
   leaveRoom?(commit: () => void, stays?: () => void): void;
+  /** Temporarily hide the active room while an open-file save prompt awaits on the map underneath. */
+  makeRoomWay?(unfolded: boolean): void;
   /** Switch to a room view id (or `null` for the river map) once approved. */
   showRoom?(view: string | null): void;
   /** Latest id-only inner place reported by room `view`, if any. */
@@ -305,6 +308,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     const prev = prevRoom.current;
     const prevView = prev?.view ?? null;
     if (prevView === roomView) {
+      if (stepping.current?.expected === roomView) stepping.current = null;
       if (prev !== null && roomTitle !== null && prev.title !== roomTitle) {
         prevRoom.current = { view: prev.view, title: roomTitle };
       }
@@ -312,6 +316,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     }
     prevRoom.current =
       roomView === null || roomTitle === null ? null : { view: roomView, title: roomTitle };
+    if (roomView !== null) roomPushedOnLeave.current = false;
     if (stepping.current !== null && stepping.current.expected === roomView) {
       stepping.current = null;
       roomPushedOnLeave.current = false;
@@ -325,7 +330,11 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       came.current = "going";
       setReturnedTo(null);
       now.current.visits.leave(from);
-      if (prev !== null && roomView === null && now.current.view.leavingRoomForMap?.current) {
+      if (
+        prev !== null &&
+        roomView === null &&
+        (now.current.view.leavingRoomForMap?.current ?? 0) > 0
+      ) {
         roomPushedOnLeave.current = true;
       }
     }
@@ -467,7 +476,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
 
   const actions = useMemo(() => {
     const leave = (through: string | null = null, row?: KeptRow) => {
-      if (roomPushedOnLeave.current && now.current.view.leavingRoomForMap?.current) {
+      if (roomPushedOnLeave.current && (now.current.view.leavingRoomForMap?.current ?? 0) > 0) {
         roomPushedOnLeave.current = false;
         landing.current = null;
         turn.current += 1;
@@ -501,28 +510,45 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
       if (next === null) return;
       const run = () => {
         const cur = now.current;
+        const here = capture();
         const open = cur.view.file(true)?.node.id;
         const stack = way === "goBack" ? cur.visits.all().back : cur.visits.all().forward;
         const start = chosen === undefined ? stack.length - 1 : stack.indexOf(chosen);
         let target: Visit | null = null;
         for (let i = start; i >= 0; i -= 1) {
           const candidate = stack[i];
-          if (candidate.stand.at !== "room" || cur.view.isRoomHere?.(candidate.stand.view)) {
-            target = candidate;
-            break;
+          if (here !== null && sameVisit(candidate, here)) continue;
+          if (candidate.stand.at === "room" && !cur.view.isRoomHere?.(candidate.stand.view)) {
+            continue;
           }
+          if (candidate.stand.at === "place" && !cur.view.placeIsHere(candidate.stand.id)) {
+            continue;
+          }
+          target = candidate;
+          break;
         }
         // To a room, or off an answer/room to the file already open underneath, that file is not left.
-        if (
-          open === undefined ||
-          target === null ||
-          target.stand.at === "room" ||
-          target.file?.node.id === open
-        ) {
+        const needAway =
+          open !== undefined &&
+          target !== null &&
+          target.stand.at !== "room" &&
+          target.file?.node.id !== open;
+        if (!needAway) {
           take(way, chosen);
-        } else {
-          cur.view.away(() => take(way, chosen));
+          return;
         }
+        const hiding = cur.view.room != null ? cur.view.makeRoomWay : undefined;
+        hiding?.(true);
+        let done = false;
+        const restoreRoom = () => {
+          if (done) return;
+          done = true;
+          hiding?.(false);
+        };
+        cur.view.away(() => {
+          restoreRoom();
+          take(way, chosen);
+        }, restoreRoom);
       };
       if (view.room != null && view.leaveRoom !== undefined) {
         view.leaveRoom(run);
@@ -534,7 +560,7 @@ export function useWalk(view: WalkView, keep: KeepWalk | null): Walk {
     return {
       leave,
       leaveUnder: () => {
-        const from = capture(null, true);
+        const from = capture(null, now.current.view.room == null);
         turn.current += 1;
         came.current = "going";
         setReturnedTo(null);

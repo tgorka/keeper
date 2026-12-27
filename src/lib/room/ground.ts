@@ -31,6 +31,8 @@ export interface RoomWalkHandlers {
   /** Returns `true` when history had a visit behind and handled it; `false` falls back to leaving the room. */
   back(): boolean;
   forward(): void;
+  /** Read the live numeric scroll tops of the map stone's lists without re-rendering on scroll. */
+  readTops?(): { readonly entries: number; readonly matches: number };
 }
 
 /** What stands on the map beneath any room, as ids alone (for `place-of-window.ts`). */

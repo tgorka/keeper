@@ -9,6 +9,7 @@ import {
   EMPTY_WINDOW_PLACE,
   planWindowPlaceRestore,
   readWindowPlace,
+  registerWindowTopsReader,
   sanitizeRoomPlace,
   sanitizeWindowPlace,
   setWindowMapPlace,
@@ -145,6 +146,31 @@ describe("sanitizeRoomPlace & sanitizeWindowPlace", () => {
     });
     expect(withNonRoom?.room).toBeNull();
   });
+
+  it("rejects Object.prototype keys, compound *Name keys, leading-space secrets, and lowercase bearer tokens", () => {
+    const leadingSecret = `  ${["sk", "1234567890abcdef"].join("-")}`;
+    const lowerBearer = `  ${["bearer", "eyJhbGciOiJIUzI1NiJ9.payload.sig"].join(" ")}`;
+    const payload = JSON.parse(
+      JSON.stringify({
+        folderId: "f-ok",
+        constructor: "polluted",
+        prototype: "polluted",
+        toString: "polluted",
+        valueOf: "polluted",
+        hasOwnProperty: "polluted",
+        fileName: "Private plan.md",
+        folderName: "Board",
+        chatName: "Founders",
+        displayName: "Someone",
+        user_name: "someone",
+        paddedSecretId: leadingSecret,
+        bearerId: lowerBearer,
+      }),
+    );
+    const cleaned = sanitizeRoomPlace(payload);
+    expect(cleaned).toEqual({ folderId: "f-ok" });
+    expect(Object.keys(cleaned ?? {})).toEqual(["folderId"]);
+  });
 });
 
 describe("windowPlaceStore (in-memory only)", () => {
@@ -194,6 +220,26 @@ describe("windowPlaceStore (in-memory only)", () => {
     expect(warnSpy).not.toHaveBeenCalled();
     expect(errorSpy).not.toHaveBeenCalled();
     expect(debugSpy).not.toHaveBeenCalled();
+  });
+
+  it("merges live scroll offsets from registerWindowTopsReader on readWindowPlace() and detaches on clearWindowPlace()", () => {
+    let liveTops = { entries: 42, matches: 7 };
+    setWindowMapPlace({
+      focus: "n-1",
+      stand: { at: "map" },
+      openFile: null,
+      tops: { entries: 0, matches: 0 },
+      bankOffset: 1,
+    });
+    registerWindowTopsReader(() => liveTops);
+    expect(readWindowPlace().tops).toEqual({ entries: 42, matches: 7 });
+
+    // Scrolling updates the ref without touching store state; readWindowPlace sees the live values.
+    liveTops = { entries: 512, matches: -9 };
+    expect(readWindowPlace().tops).toEqual({ entries: 512, matches: 0 });
+
+    clearWindowPlace();
+    expect(readWindowPlace()).toEqual(EMPTY_WINDOW_PLACE);
   });
 });
 
@@ -310,5 +356,43 @@ describe("planWindowPlaceRestore", () => {
         { isRoomHere: () => true, nodeExists: () => true },
       ).fallbackToStart,
     ).toBe(true);
+  });
+
+  it("normalizes an unsaved answer stand (savedId: null) or deleted saved search to map stand", () => {
+    const unsavedAnswer: WindowPlace = {
+      ...sample,
+      room: null,
+      stand: { at: "answer", savedId: null },
+    };
+    const planUnsaved = planWindowPlaceRestore(unsavedAnswer, {
+      isRoomHere: () => true,
+      nodeExists: () => true,
+    });
+    expect(planUnsaved.fallbackToStart).toBe(false);
+    expect(planUnsaved.stand).toEqual({ at: "map" });
+
+    const deletedSaved: WindowPlace = {
+      ...sample,
+      room: null,
+      stand: { at: "answer", savedId: "saved-gone" },
+    };
+    const planDeleted = planWindowPlaceRestore(deletedSaved, {
+      isRoomHere: () => true,
+      nodeExists: () => true,
+      savedSearchExists: () => false,
+    });
+    expect(planDeleted.stand).toEqual({ at: "map" });
+
+    const liveSaved: WindowPlace = {
+      ...sample,
+      room: null,
+      stand: { at: "answer", savedId: "saved-live" },
+    };
+    const planLive = planWindowPlaceRestore(liveSaved, {
+      isRoomHere: () => true,
+      nodeExists: () => true,
+      savedSearchExists: (id) => id === "saved-live",
+    });
+    expect(planLive.stand).toEqual({ at: "answer", savedId: "saved-live" });
   });
 });

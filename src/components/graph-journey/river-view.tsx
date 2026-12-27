@@ -222,7 +222,7 @@ import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
 import { domainOf, type RiverFocus, type RiverRequest, useRiver } from "./use-river";
-import { useBehindRoom, useRoomGivesWay, walkBehind } from "./use-room";
+import { leaveRoomForMap, useBehindRoom, useRoomGivesWay, walkBehind } from "./use-room";
 import { type SearchAnswer, type SearchState, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
@@ -1793,7 +1793,7 @@ export default function RiverView({
   /** Which drive's part of a merged stone the inspector shows, by `driveKey`. */
   const [inspectIn, setInspectIn] = useState<string | null>(null);
   const [mapFilterOpen, setMapFilterOpen] = useState(false);
-  const leavingRoomForMap = useRef(false);
+  const leavingRoomForMap = useRef(0);
   const rawFile = useOpenFile(detached);
   const file = useBehindRoom(rawFile, room, leavingRoomForMap);
   const openLeaf = file.leaf;
@@ -2253,7 +2253,9 @@ export default function RiverView({
   const endsAnswer = (to: string | GraphRiverNodeVm) =>
     standing && (typeof to === "string" ? to : to.id) === frame?.focus;
 
-  useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses);
+  useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses, () => {
+    askedHere.current = true;
+  });
   const walked = useWalk(
     {
       ...walkFile(rawFile, filed),
@@ -2335,6 +2337,7 @@ export default function RiverView({
         else if (room !== null) room.door.leave(commit, stays);
         else commit();
       },
+      makeRoomWay: (unfolded) => room?.door.makeWay(unfolded),
       showRoom: (target) => {
         if (rooms !== null) rooms.show(target ?? RIVER_VIEW);
         else if (target !== null) room?.door.open?.(target);
@@ -2355,6 +2358,7 @@ export default function RiverView({
         return true;
       },
       forward: () => walkedRef.current.goForward(),
+      readTops: () => ({ entries: tops.current.entries.top, matches: tops.current.matches.top }),
     });
     return () => rooms.connect(null);
   }, [rooms]);
@@ -3200,7 +3204,7 @@ export default function RiverView({
       // A view that stands over the map may say no: until then the map stays where it is.
       const { room } = agentShowRef.current;
       if (room === null) lead(active);
-      else room.door.leave(() => lead(active));
+      else leaveRoomForMap(room.door, leavingRoomForMap, () => lead(active));
     };
     const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>) => {
       const cur = agentShowRef.current;
