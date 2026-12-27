@@ -169,6 +169,7 @@ pub(crate) const HQ_REPLICA: &str = "hq/servers/*/*/*.sqlite";
 #[rustfmt::skip] // Keep each path together with its policy on one line.
 pub static STORES: &[Store] = &[
     daemon(WIRE, crate::state::STATE_DB, Database, Unsent, SqliteRollback, Close::Database).opened_by(&["StateStore"]),
+    daemon(WIRE, crate::held::PRIVATE_DB, Database, Rebuildable, SqliteWal, Close::Database),
     daemon(WIRE, "wire/proposals.jsonl", Log, Local, Append, Folder).opened_by(&[
         "record_path",
         "read_record",

@@ -153,6 +153,9 @@ impl ContextDoor {
     }
 
     async fn read(&self, request: CallToolRequestParams) -> Option<CallToolResult> {
+        if super::surface::ensure_declared(request.name.as_ref()).is_err() {
+            return None;
+        }
         self.current()?;
         match self.binding.surface {
             Surface::Graph => return self.graph(request).await,
@@ -196,6 +199,20 @@ impl ContextDoor {
         let decision = self.bound_call("files.context_check", json!(check)).await?;
         ContextCheckAnswer::positive(&decision).then(|| CallToolResult::structured(json!(answer)))
     }
+}
+
+#[cfg(test)]
+pub(super) fn all_tool_names() -> Vec<String> {
+    let mut names: Vec<String> = vec!["context_read".to_owned()];
+    for tools in [
+        graph::tools(),
+        live_view::tools(),
+        evidence::tools(),
+        memory::tools(),
+    ] {
+        names.extend(tools.into_iter().map(|tool| tool.name.into_owned()));
+    }
+    names
 }
 
 impl ServerHandler for ContextDoor {

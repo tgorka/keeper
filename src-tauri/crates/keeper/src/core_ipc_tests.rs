@@ -1203,6 +1203,7 @@ mod daemon_mode {
                 .collect(),
             domains: Vec::new(),
             vaults: Vec::new(),
+            vault_default_templates: Default::default(),
             server_url: None,
         };
         let digest = keeper_daemon::info(String::new(), Vec::new(), Vec::new()).snapshot_digest;

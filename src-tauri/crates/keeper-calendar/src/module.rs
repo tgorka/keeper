@@ -29,6 +29,8 @@ pub struct CalendarBinding {
 /// The calendar module.
 pub struct CalendarModule {
     held: Arc<Held>,
+    /// The same domains for whoever is not the person.
+    lesser: Arc<Held>,
 }
 
 struct Held {
@@ -50,17 +52,18 @@ impl CalendarModule {
     #[must_use]
     pub fn new(bindings: Vec<CalendarBinding>) -> Self {
         Self {
-            held: Arc::new(Held {
-                bindings: bindings
-                    .into_iter()
-                    .map(|binding| One {
-                        binding,
-                        hand: Mutex::new(()),
-                        rule: Mutex::new(()),
-                    })
-                    .collect(),
-            }),
+            held: Arc::new(Held::new(bindings)),
+            lesser: Arc::new(Held::new(Vec::new())),
         }
+    }
+
+    /// The module that reads for whoever is not the person from `bindings`: the
+    /// same domains without what is marked private. Without them it holds nothing
+    /// for anybody else.
+    #[must_use]
+    pub fn for_others(mut self, bindings: Vec<CalendarBinding>) -> Self {
+        self.lesser = Arc::new(Held::new(bindings));
+        self
     }
 }
 
@@ -69,6 +72,17 @@ impl CalendarModule {
 pub const NOT_HELD: &str = "This device holds no such domain.";
 
 impl Held {
+    fn new(bindings: Vec<CalendarBinding>) -> Self {
+        let each = bindings.into_iter().map(|binding| One {
+            binding,
+            hand: Mutex::new(()),
+            rule: Mutex::new(()),
+        });
+        Self {
+            bindings: each.collect(),
+        }
+    }
+
     fn of(&self, target: &CalendarTarget) -> Result<&One, OpError> {
         self.bindings
             .iter()
@@ -94,9 +108,14 @@ fn blocking<T: Send + 'static>(
 /// holds `$once` of the domain.
 macro_rules! bind {
     ($bindings:expr, $held:expr, read $id:expr, |$drive:ident, $input:ident: $of:ty| $answer:expr) => {{
-        let held = Arc::clone($held);
-        $bindings.read($id, move |_: CallContext<Read>, $input: $of| {
-            let held = Arc::clone(&held);
+        let (own, lesser) = $held;
+        let (own, lesser) = (Arc::clone(own), Arc::clone(lesser));
+        $bindings.read($id, move |context: CallContext<Read>, $input: $of| {
+            let held = Arc::clone(if context.caller().is_local() {
+                &own
+            } else {
+                &lesser
+            });
             blocking(move || {
                 let $drive = held.of(&$input.target)?.binding.drive.as_ref();
                 $answer
@@ -134,16 +153,17 @@ impl Module for CalendarModule {
     // Every day and clock is this device's.
     fn bind(&self, bindings: &mut Bindings) {
         let held = &self.held;
-        bind!(bindings, held, read DAYS, |drive, input: CalendarDaysInput| {
+        let read = (&self.held, &self.lesser);
+        bind!(bindings, read, read DAYS, |drive, input: CalendarDaysInput| {
             crate::days(drive, &input, &Local, Utc::now())
         });
-        bind!(bindings, held, read EVENT, |drive, input: CalendarEventInput| {
+        bind!(bindings, read, read EVENT, |drive, input: CalendarEventInput| {
             ties::event(drive, &input, &Local)
         });
-        bind!(bindings, held, read PAGE, |drive, input: CalendarPageInput| {
+        bind!(bindings, read, read PAGE, |drive, input: CalendarPageInput| {
             journal::page(drive, &input)
         });
-        bind!(bindings, held, read MEETINGS, |drive, input: CalendarMeetingsInput| {
+        bind!(bindings, read, read MEETINGS, |drive, input: CalendarMeetingsInput| {
             ties::meetings(drive, &input.target, &Local, Utc::now())
         });
         bind!(bindings, held, rule decides TIE_BY_TIME, |drive, hand, input: CalendarMeetingsInput| {

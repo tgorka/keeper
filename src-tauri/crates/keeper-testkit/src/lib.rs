@@ -20,6 +20,7 @@ pub mod jobs;
 pub mod rooms;
 pub mod scripted;
 pub mod store;
+pub mod tables;
 
 pub use harness::{harness, Harness, Over};
 

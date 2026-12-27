@@ -47,7 +47,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-pub use dispatch::{with_context, ContextCall, Dispatch, Launcher, Stream};
+pub use dispatch::{
+    with_context, ContextCall, ContextOperation, Dispatch, Launcher, Stream, CONTEXT_OPERATIONS,
+};
 pub use keeper_runtime::WireDispatcher;
 #[cfg(target_os = "linux")]
 pub use key_line::{KeySocket, KeySocketError};

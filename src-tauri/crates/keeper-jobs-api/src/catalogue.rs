@@ -11,7 +11,9 @@
 //! types, which `keeper-jobs`' tests hold to the view models, field for
 //! field.
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Schema, Scope};
+use keeper_runtime_api::{
+    CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Schema, Scope,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -314,6 +316,7 @@ const fn op(
         effect,
         summary,
         scope: Scope::Domain("/target"),
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -341,7 +344,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["jobs", "ls"],
             positional: &[],
         },
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "jobs.show",
         (Kind::Query, Effect::Read),
@@ -351,7 +355,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
             words: &["jobs", "show"],
             positional: &["/job_id"],
         },
-    ),
+    )
+    .treats(Private::LeavesOut),
     op(
         "jobs.submit",
         (Kind::Command, Effect::Write),

@@ -20,6 +20,7 @@
 pub mod agents;
 pub mod logs;
 pub mod notes;
+mod notes_open;
 mod notes_read;
 mod notes_write;
 pub mod sessions;

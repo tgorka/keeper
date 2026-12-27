@@ -254,6 +254,10 @@ pub enum FilesError {
     /// The name a new file was to get is taken. Nothing was written.
     #[error("a file or folder of that name is already there: {0}")]
     Exists(String),
+    /// The server does not send this credential the synced file list for the
+    /// drive, so paths and entries cannot be resolved from the local replica.
+    #[error("{0}")]
+    NoFileList(String),
 }
 
 impl FilesError {
@@ -374,6 +378,8 @@ pub struct Files {
     facts: Option<Arc<keeper_files_api::facts::Catalogue>>,
     /// Whether the devices' logs are not there ([`Files::without_logs`]).
     logs_hidden: bool,
+    /// This is for whoever is not the person ([`Files::behind`]).
+    lesser: bool,
     /// This crate's tests' hooks into a write-back pass (never in a build).
     #[cfg(test)]
     pub(crate) seam: writeback::Seam,
@@ -412,6 +418,7 @@ impl Files {
             locks: layout_locks(&layout.local_db),
             facts: facts::shipped(),
             logs_hidden: false,
+            lesser: false,
             #[cfg(test)]
             seam: writeback::Seam::default(),
         })
@@ -478,6 +485,16 @@ impl Files {
         self
     }
 
+    /// For whoever calls over the socket: the drives without what is marked
+    /// private, by its path or by its id, and without a list, a count or a history
+    /// that says anything of it.
+    #[must_use]
+    pub fn behind(mut self, door: &keeper_private::Door) -> Self {
+        self.source = door.source(&self.at.server, &self.source);
+        self.lesser = true;
+        self
+    }
+
     /// How long a commit waits for its receipt to reach the replica before
     /// it is left in the queue as sent (default 10 s).
     #[must_use]
@@ -519,7 +536,14 @@ impl Files {
 
     /// The puts waiting for their commit, oldest first.
     pub fn pending(&self) -> Result<Vec<queue::Pending>, FilesError> {
-        self.queue.load()
+        let mut pending = self.queue.load()?;
+        if self.lesser {
+            pending.retain(|put| {
+                let place = serde_json::to_value(put).unwrap_or_default();
+                self.source.replica.lets_out(&place)
+            });
+        }
+        Ok(pending)
     }
 
     /// Subscribe each drive the head names (its `files_drive` value); the

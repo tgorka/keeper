@@ -123,6 +123,7 @@ fn report(server_url: Option<&str>) -> AttachReport {
         }],
         vaults: vec!["main".to_owned()],
         server_url: server_url.map(str::to_owned),
+        ..AttachReport::default()
     }
 }
 

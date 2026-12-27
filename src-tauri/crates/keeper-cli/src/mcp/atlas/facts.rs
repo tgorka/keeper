@@ -138,7 +138,9 @@ async fn read<T: DeserializeOwned>(
         Err(error)
             if [Code::NotFound, Code::InvalidArgument]
                 .iter()
-                .any(|code| code.as_str() == error.code) =>
+                .any(|code| code.as_str() == error.code)
+                || (error.code == Code::Refused.as_str()
+                    && error.message == keeper_wire_api::sentence(Code::Refused, "private")) =>
         {
             Ok(None)
         }

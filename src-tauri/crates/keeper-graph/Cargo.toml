@@ -30,6 +30,8 @@ keeper-graph-api = { path = "../keeper-graph-api", optional = true }
 keeper-files-api = { path = "../keeper-files-api", optional = true }
 # Below which folders a runner keeps both texts of a file (D-95).
 keeper-settings-api = { path = "../keeper-settings-api", optional = true }
+# What is left out for whoever calls over the socket.
+keeper-private = { path = "../keeper-private", optional = true }
 # The one link grammar, for a file `graph.search` finds that has no node.
 keeper-link-api = { path = "../keeper-link-api", optional = true }
 keeper-runtime-api = { path = "../keeper-runtime-api", optional = true }
@@ -61,7 +63,7 @@ human-reads = []
 # The graph as a module of keeper's runtime (story 123.2): handlers bound to
 # `keeper-graph-api`'s operations, each given only the facade its class
 # allows. Off by default; it never implies `human-reads`.
-module = ["dep:keeper-graph-api", "dep:keeper-cypher", "dep:keeper-files-api", "dep:keeper-settings-api", "dep:keeper-link-api", "dep:keeper-runtime-api", "dep:futures-core", "dep:chrono"]
+module = ["dep:keeper-graph-api", "dep:keeper-cypher", "dep:keeper-files-api", "dep:keeper-settings-api", "dep:keeper-link-api", "dep:keeper-private", "dep:keeper-runtime-api", "dep:futures-core", "dep:chrono"]
 
 [dev-dependencies]
 # `graph.export` over the format it is really composed with (`okf_files.rs` of

@@ -36,6 +36,9 @@ pub use transfer::{StoreOrigin, StoreSlot};
 /// Rows a query read, and the window units not complete when it read them.
 pub type Covered = (Vec<Map<String, Value>>, Vec<String>);
 
+/// Rows a query read, and the revision of the replica file at the same snapshot.
+pub type RowsAt = (Vec<Map<String, Value>>, Option<String>);
+
 /// One write to one row.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowOp {
@@ -516,6 +519,18 @@ pub trait Replica: Send + Sync {
     fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError>;
     /// Read the replica. Answers from the file, never from the network.
     fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Map<String, Value>>, ReplicaError>;
+    /// [`Replica::query`], and the revision of the file the rows were read at,
+    /// from the same snapshot: it rises with every change of the file. `None`
+    /// from a replica that does not tell.
+    fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+        Ok((self.query(sql, params)?, None))
+    }
+    /// Whether `change`, which is in no row yet, may be told to whoever reads
+    /// through this replica: always, but from one that leaves something out of
+    /// the domain.
+    fn lets_out(&self, _change: &Value) -> bool {
+        true
+    }
     /// [`Replica::query`], and which of `units` of the window `base` are
     /// not complete yet (not held, or their first pull not done), read in
     /// the same snapshot.

@@ -218,6 +218,7 @@ fn outside(package: &str, name: &str) -> bool {
         // The endings of an unfinished small file. Whose it is says the caller of
         // the port, and there is none yet.
         "keeper-ports" => matches!(name, "*.json.new" | "*.json.tmp" | "*.part" | "*.tmp"),
+        "keeper-private" => matches!(name, "manifest.json" | "recording.json" | "transcript.json"),
         "keeper-recorder" => matches!(name, "manifest.json"),
         "keeper-recordings" => matches!(name, ".transcript.json" | "*.json" | "*/*.json" | "*/*/*.json" | "*/*/*/*.json" |
             ".*.tmp" | "coremldata.bin" | "manifest.json" | "models.toml" | "parakeet_vocab.json" |
