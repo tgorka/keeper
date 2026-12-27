@@ -399,16 +399,41 @@ impl LocalStore {
         }
     }
 
-    /// Record that the full directory purge for departure generation `expected` finished.
-    /// Clears the marker only if it still names `expected`.
-    pub(crate) fn clear_purge_pending(&self, expected: i64) -> Result<(), FilesError> {
-        let conn = self.conn();
-        conn.execute(
+    /// Record that the full directory purge for departure generation `expected` finished:
+    /// atomically deletes this domain's local ownership rows and clears `purge_pending` only if
+    /// it still names `expected`.
+    pub(crate) fn finish_purge_rows(&self, expected: i64) -> Result<bool, FilesError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.purge_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if pending.as_deref() != Some(expected.to_string().as_str()) {
+            return Ok(false);
+        }
+        self.delete_domain_rows(&tx)?;
+        tx.execute(
             "DELETE FROM meta WHERE key = ?1 AND value = ?2",
             params![self.purge_key(), expected.to_string()],
         )
         .map_err(db_err)?;
-        Ok(())
+        tx.commit().map_err(db_err)?;
+        Ok(true)
+    }
+
+    /// Record that the full directory purge for departure generation `expected` finished.
+    /// Clears the marker and deletes this domain's local ownership rows only if `purge_pending`
+    /// still names `expected`.
+    #[cfg(test)]
+    pub(crate) fn clear_purge_pending(&self, expected: i64) -> Result<(), FilesError> {
+        self.finish_purge_rows(expected).map(|_| ())
     }
 
     /// Clear the `left` marker only if `departures == expected` and neither `purge_pending` nor
@@ -637,14 +662,53 @@ impl LocalStore {
     ///
     /// Returns [`FilesError::Storage`] if the transaction fails.
     pub fn mark_left(&self) -> Result<(), FilesError> {
-        self.mark_left_inner(false).map(|_| ())
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        self.delete_domain_rows(&tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.left_key(), &self.domain],
+        )
+        .map_err(db_err)?;
+        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(())
     }
 
-    /// Like [`Self::mark_left`], and also records `purge_pending = <new departures>` in the same
-    /// transaction so an interrupted or failed filesystem cleanup is finished before any rejoin
-    /// uses the directory. Returns the committed departure generation.
+    /// Durably record a departure (`left` + incremented `departures` +
+    /// `purge_pending = <new departures>`) BEFORE any fallible filesystem cleanup, while retaining
+    /// this domain's local ownership rows until [`Self::finish_purge_rows`] runs after cleanup
+    /// succeeds. Returns the committed departure generation.
     pub(crate) fn mark_left_and_purge(&self) -> Result<i64, FilesError> {
-        self.mark_left_inner(true)
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.left_key(), &self.domain],
+        )
+        .map_err(db_err)?;
+        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.purge_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(left)
     }
 
     /// Durably record a shared-layout departure (`left` + incremented `departures` +
@@ -741,34 +805,6 @@ impl LocalStore {
             .map_err(db_err)?;
         }
         Ok(())
-    }
-
-    fn mark_left_inner(&self, purge_pending: bool) -> Result<i64, FilesError> {
-        let mut conn = self.conn();
-        let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(db_err)?;
-        self.delete_domain_rows(&tx)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.left_key(), &self.domain],
-        )
-        .map_err(db_err)?;
-        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![self.departures_key(), left.to_string()],
-        )
-        .map_err(db_err)?;
-        if purge_pending {
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-                params![self.purge_key(), left.to_string()],
-            )
-            .map_err(db_err)?;
-        }
-        tx.commit().map_err(db_err)?;
-        Ok(left)
     }
 
     /// The `seen` row of `entry_id`, if any.

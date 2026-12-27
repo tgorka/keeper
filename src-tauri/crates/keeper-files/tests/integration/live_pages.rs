@@ -7040,3 +7040,389 @@ fn repeated_offline_saves_to_one_target_clean_up_superseded_request_locks() {
         "{count} request lock files for one waiting edit"
     );
 }
+
+/// Blocker 3 (re-check #5): Full `leave()` on a shared layout MUST retain `beta`'s ownership rows
+/// until ambiguous legacy queue entries and drafts are durably marked `ambiguous_owner = true`,
+/// so `alpha` NEVER adopts either after `beta`'s ownership rows and replica are removed.
+#[test]
+fn full_leave_on_shared_layout_marks_ambiguous_put_and_draft_before_dropping_rows() {
+    use keeper_files::local::{has_left, leave, LocalStore};
+    use keeper_files::queue::{Pending, PendingOp, Queue};
+
+    let drive = Drive::new();
+    let dir = TempDir::new().expect("state");
+    let layout = Layout::under(dir.path());
+    let open_store =
+        |domain: &str| LocalStore::open(&layout.local_db, SERVER, domain).expect("store");
+    for domain in ["alpha", "beta"] {
+        open_store(domain).pin("main", PAGE, 1).expect("pin");
+        std::fs::write(dir.path().join(format!("{domain}.sqlite")), b"").expect("replica");
+    }
+    let queued = Pending {
+        request_id: "ambig-full-leave-req".into(),
+        drive: DRIVE.into(),
+        op: PendingOp::Replace {
+            entry_id: PAGE.into(),
+            parent_id: "unknown".into(),
+            name: "day.txt".into(),
+            expected_revision: "1".into(),
+        },
+        content_id: sha256_content_id(TEXT),
+        size: TEXT.len() as u64,
+        mtime_ms: None,
+        body: None,
+        conflict_of: None,
+        recreates: false,
+        refused: None,
+        written: false,
+        landed: false,
+        domain: None,
+        membership: None,
+        ambiguous_owner: false,
+    };
+    Queue::new(layout.queue_file.clone())
+        .save([&queued])
+        .expect("seed queue");
+
+    let drafts_dir = dir.path().join("live-drafts");
+    std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+    let draft_path = drafts_dir.join("ambig-full-leave.json");
+    let legacy_draft = json!({
+        "entry_id": PAGE,
+        "actor": "ana",
+        "opened_at_ms": 1,
+        "opened_by_actor": "ana",
+        "synced_text": TEXT,
+        "ground_is_sure": true,
+        "sent": [],
+        "text": format!("{TEXT}AMBIG_LEAVE_DRAFT\n"),
+        "crdt": "",
+        "commits": []
+    });
+    std::fs::write(
+        &draft_path,
+        serde_json::to_vec(&legacy_draft).expect("json"),
+    )
+    .expect("write draft");
+
+    // Full `leave()` on `beta`: MUST quarantine BOTH the ambiguous put and draft BEFORE dropping
+    // `beta`'s local ownership rows.
+    leave(&layout, SERVER, "beta").expect("full leave beta");
+    assert!(has_left(&layout, SERVER, "beta"));
+    assert!(
+        open_store("beta")
+            .pins("main")
+            .expect("beta pins")
+            .is_empty(),
+        "beta's ownership rows must be dropped after cleanup succeeds"
+    );
+    assert_eq!(
+        open_store("alpha").pins("main").expect("alpha pins").len(),
+        1,
+        "alpha's ownership rows must stay intact"
+    );
+    std::fs::remove_file(dir.path().join("beta.sqlite")).expect("remove beta replica");
+
+    let alpha = Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("alpha");
+    assert!(
+        alpha.pending().expect("alpha pending").is_empty(),
+        "alpha must not adopt ambiguous put after beta's full leave"
+    );
+    let raw_draft: Value =
+        serde_json::from_slice(&std::fs::read(&draft_path).expect("read draft")).expect("json");
+    assert_eq!(
+        raw_draft["ambiguous_owner"],
+        json!(true),
+        "full leave must durably mark ambiguous draft before dropping beta's ownership rows"
+    );
+}
+
+/// Soon #1 (re-check #5): If a single-PUT upload pauses after HTTP 200 and before handoff
+/// publication while another process calls `leave()`, resuming settlement detects departure and
+/// removes the newly written `.handoff` (and its per-request `.lock`) instead of leaving an orphan.
+#[cfg(unix)]
+#[test]
+fn upload_completed_after_leave_cleans_up_orphaned_handoff() {
+    use keeper_ports::transfer::{
+        DownloadReference, Downloaded, PlacementPlan, Progress, ScopedFileTransfer, SignedUrl,
+        StagedPut, UploadTarget, Uploaded,
+    };
+    use sha2::Digest as _;
+    use std::sync::Barrier;
+
+    struct PauseBeforeHandoff {
+        inner: Arc<dyn ScopedFileTransfer>,
+        barrier: Arc<Barrier>,
+    }
+
+    impl ScopedFileTransfer for PauseBeforeHandoff {
+        fn stage_put(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            handoff: Option<&std::path::Path>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<StagedPut, ReplicaError> {
+            self.inner
+                .stage_put(file, media_type, target, handoff, &mut |event| {
+                    progress(event);
+                    if event.done == event.total {
+                        self.barrier.wait();
+                        self.barrier.wait();
+                    }
+                })
+        }
+
+        fn recover_put(
+            &self,
+            handoff: &std::path::Path,
+            content_id: &str,
+            size: u64,
+        ) -> Result<Option<StagedPut>, ReplicaError> {
+            self.inner.recover_put(handoff, content_id, size)
+        }
+
+        fn confirm_put(
+            &self,
+            plan: &mut PlacementPlan,
+            content_id: &str,
+            size: u64,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner
+                .confirm_put(plan, content_id, size, media_type, target)
+        }
+
+        fn upload_proposal(
+            &self,
+            file: &std::path::Path,
+            media_type: Option<&str>,
+            target: UploadTarget<'_>,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Uploaded, ReplicaError> {
+            self.inner
+                .upload_proposal(file, media_type, target, progress)
+        }
+
+        fn download_file(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_file(content_id, reference, size, dest, progress)
+        }
+
+        fn download_into(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            size: u64,
+            file: &mut std::fs::File,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_into(content_id, reference, size, file, progress)
+        }
+
+        fn grant_download(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<SignedUrl, ReplicaError> {
+            self.inner.grant_download(content_id, reference)
+        }
+
+        fn download_granted(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+            granted: SignedUrl,
+            size: u64,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(Progress),
+        ) -> Result<Downloaded, ReplicaError> {
+            self.inner
+                .download_granted(content_id, reference, granted, size, dest, progress)
+        }
+
+        fn prove_held(
+            &self,
+            content_id: &str,
+            reference: DownloadReference<'_>,
+        ) -> Result<(), ReplicaError> {
+            self.inner.prove_held(content_id, reference)
+        }
+    }
+
+    let drive = Drive::new();
+    let layout = Layout::under(drive.state.path());
+    let file = drive.state.path().join("departed-single.bin");
+    std::fs::write(&file, vec![42_u8; 1500]).expect("write");
+    let offline =
+        Files::new(SERVER, drive.replica.source("alpha"), None, &layout).expect("offline");
+    offline
+        .put(
+            &file,
+            &Target::Path {
+                drive: DRIVE.into(),
+                path: "departed-single.bin".into(),
+            },
+            &mut |_| {},
+        )
+        .expect("queue");
+    drop(offline);
+    let req_id = drive.files.pending().expect("pending")[0]
+        .request_id
+        .clone();
+    let handoff = layout.queue_file.with_added_extension(format!(
+        "{:x}.handoff",
+        sha2::Sha256::digest(req_id.as_bytes())
+    ));
+    let req_lock = layout.queue_file.with_added_extension(format!(
+        "{:x}.lock",
+        sha2::Sha256::digest(req_id.as_bytes())
+    ));
+
+    let barrier = Arc::new(Barrier::new(2));
+    let flusher = Files::new(
+        SERVER,
+        drive.replica.source("alpha"),
+        Some(Arc::new(PauseBeforeHandoff {
+            inner: transfer(&drive.world, drive.state.path()),
+            barrier: Arc::clone(&barrier),
+        })),
+        &layout,
+    )
+    .expect("flusher");
+
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(|| flusher.flush());
+        barrier.wait();
+        keeper_files::local::leave(&layout, SERVER, "alpha").expect("leave while paused");
+        barrier.wait();
+        assert!(
+            handle.join().expect("join").is_err(),
+            "departed settlement must fail"
+        );
+    });
+    assert!(
+        !handoff.exists(),
+        "departed upload must clean up its completed handoff instead of leaving an orphan"
+    );
+    assert!(
+        !req_lock.exists(),
+        "departed upload must clean up its per-request lock file"
+    );
+}
+
+/// Soon #2 (re-check #5): When `move_to` is deferred because `meta` is temporarily unreadable,
+/// `LiveSession` remembers `pending_rebind` without installing it and automatically completes
+/// rebinding on the next `sync_from_replica` once `meta` becomes readable (installing for a
+/// continuous domain, or closing without writes for a departed+rejoined domain).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_rebind_automatically_completes_or_closes_once_store_is_readable() {
+    // Part A: Non-departed domain automatically finishes deferred rebind on next sync.
+    let server = world();
+    let tablet = Tablet::new(&server, "person-a", "tab-1");
+    let source0 = tablet.source(&server);
+    let files0 = tablet.over(source0.clone());
+    let session = open(&files0);
+    let source1 = tablet.source(&server);
+    assert!(!Arc::ptr_eq(&source0.replica, &source1.replica));
+
+    let conn = rusqlite::Connection::open(&tablet.layout().local_db).expect("db");
+    conn.execute_batch("ALTER TABLE meta RENAME TO away")
+        .expect("hide meta");
+    {
+        let mut locked = session.lock().expect("session");
+        locked.move_to(source1.clone());
+        assert!(!locked.is_closed());
+        assert!(
+            Arc::ptr_eq(&locked.source().replica, &source0.replica),
+            "must stay on source0 while store is unreadable"
+        );
+    }
+    conn.execute_batch("ALTER TABLE away RENAME TO meta")
+        .expect("restore meta");
+    drop(conn);
+
+    // Next sync automatically completes the deferred rebind onto `source1`.
+    assert!(!tick(&session));
+    assert!(
+        Arc::ptr_eq(
+            &session.lock().expect("session").source().replica,
+            &source1.replica
+        ),
+        "deferred rebind must install source1 automatically once meta is readable"
+    );
+    append(&session, "AFTER_DEFERRED_REBIND");
+    tokio::task::block_in_place(|| {
+        until("edit reaches server after deferred rebind", || {
+            tick(&session);
+            server
+                .live_text(PAGE)
+                .is_some_and(|t| t.contains("AFTER_DEFERRED_REBIND"))
+        });
+    });
+
+    // Part B: Departed + rejoined domain automatically closes on next sync without a second
+    // `move_to` call and sends zero departed edits.
+    server.set_offline(&tablet.token, true);
+    tokio::task::block_in_place(|| {
+        until("offline", || {
+            tick(&session);
+            source1.replica.state().link != LinkState::Connected
+        });
+    });
+    append(&session, "DEPARTED_DEFERRED");
+    session.lock().expect("session").suspend();
+    reap(&server);
+
+    tokio::task::block_in_place(|| {
+        source1.replica.close();
+        source1.replica.join();
+        files0.leave().expect("leave");
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(tablet.dir.path().join(format!("tab-1.sqlite{ext}")));
+        }
+        keeper_files::local::clear_left(&tablet.layout(), SERVER, "alpha").expect("rejoin");
+    });
+    server.set_offline(&tablet.token, false);
+    let peer = Tablet::new(&server, "person-b", "peer-2");
+    let peer_files = peer.start(&server);
+    let _peer_page = open(&peer_files);
+    let source2 = tablet.source(&server);
+
+    let conn = rusqlite::Connection::open(&tablet.layout().local_db).expect("db2");
+    conn.execute_batch("ALTER TABLE meta RENAME TO away")
+        .expect("hide meta 2");
+    session.lock().expect("session").move_to(source2.clone());
+    assert!(!Arc::ptr_eq(
+        &session.lock().expect("session").source().replica,
+        &source2.replica
+    ));
+    conn.execute_batch("ALTER TABLE away RENAME TO meta")
+        .expect("restore meta 2");
+    drop(conn);
+
+    // Single tick (NO second `move_to`) observes departure and closes without touching `source2`.
+    let snap = session.lock().expect("session").sync_from_replica(now_ms());
+    assert!(
+        snap.closed,
+        "deferred rebind must auto-close on next sync after departure"
+    );
+    assert!(!Arc::ptr_eq(
+        &session.lock().expect("session").source().replica,
+        &source2.replica
+    ));
+    assert_eq!(source2.replica.state().outbox, 0);
+    assert!(server
+        .live_text(PAGE)
+        .is_some_and(|t| !t.contains("DEPARTED_DEFERRED")));
+}

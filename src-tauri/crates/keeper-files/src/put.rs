@@ -983,8 +983,20 @@ impl Files {
                 // Historic send counters belong to the handoff, not to this replay call.
                 let before = pending.clone();
                 pending.body = PendingBody::after_stage(staged).2;
-                if !self.queue.settle(&before, Some(pending))? {
-                    return Ok(Recovered::Held);
+                match self.queue.settle(&before, Some(pending)) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if matches!(self.membership.is_held(), Ok(false)) {
+                            let _ = crate::queue::Queue::release_handoff(&handoff);
+                        }
+                        return Ok(Recovered::Held);
+                    }
+                    Err(error) => {
+                        if matches!(self.membership.is_held(), Ok(false)) {
+                            let _ = crate::queue::Queue::release_handoff(&handoff);
+                        }
+                        return Err(error);
+                    }
                 }
                 // The successor state (`Placement` or `None`) is now durably persisted in the
                 // queue, so retiring the original handoff is safe even if a later step waits.
@@ -1185,12 +1197,26 @@ impl Files {
                 ) {
                     Ok(stage) => {
                         if stage.upload.content_id != pending.content_id {
-                            if self.queue.settle(&pending, None)? {
-                                crate::queue::Queue::release_handoff(&handoff)?;
-                                req_lock.remove();
-                                report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
-                            } else {
-                                report.held = true;
+                            match self.queue.settle(&pending, None) {
+                                Ok(true) => {
+                                    crate::queue::Queue::release_handoff(&handoff)?;
+                                    req_lock.remove();
+                                    report.outcome = PutOutcome::Dropped(Dropped::SourceChanged);
+                                }
+                                Ok(false) => {
+                                    if matches!(self.membership.is_held(), Ok(false)) {
+                                        let _ = crate::queue::Queue::release_handoff(&handoff);
+                                        req_lock.remove();
+                                    }
+                                    report.held = true;
+                                }
+                                Err(error) => {
+                                    if matches!(self.membership.is_held(), Ok(false)) {
+                                        let _ = crate::queue::Queue::release_handoff(&handoff);
+                                        req_lock.remove();
+                                    }
+                                    return Err(error);
+                                }
                             }
                             return Ok(report);
                         }
@@ -1199,32 +1225,55 @@ impl Files {
                         report.parts_skipped += stage.upload.parts_skipped;
                         let before = pending.clone();
                         pending.body = PendingBody::after_stage(stage).2;
-                        if !self.queue.settle(&before, Some(&pending))? {
-                            report.held = true;
-                            return Ok(report);
+                        match self.queue.settle(&before, Some(&pending)) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                // If the domain departed while `stage_put` was in flight, clean up
+                                // the newly written handoff instead of leaving it orphaned.
+                                if matches!(self.membership.is_held(), Ok(false)) {
+                                    let _ = crate::queue::Queue::release_handoff(&handoff);
+                                    req_lock.remove();
+                                }
+                                report.held = true;
+                                return Ok(report);
+                            }
+                            Err(error) => {
+                                if matches!(self.membership.is_held(), Ok(false)) {
+                                    let _ = crate::queue::Queue::release_handoff(&handoff);
+                                    req_lock.remove();
+                                }
+                                return Err(error);
+                            }
                         }
                     }
-                    Err(error) => match StoreSays::of(error) {
-                        StoreSays::Nothing => return Ok(report),
-                        StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
-                            tracing::warn!(%error, "files: a conflict copy's placement is still pending; it waits");
-                            report.held = true;
-                            return Ok(report);
+                    Err(error) => {
+                        if matches!(self.membership.is_held(), Ok(false)) {
+                            let _ = crate::queue::Queue::release_handoff(&handoff);
+                            req_lock.remove();
+                            return Err(FilesError::Storage("the domain was left".into()));
                         }
-                        StoreSays::PlacementPending(_) => return Ok(report),
-                        StoreSays::Refused(why) if pending.conflict_of.is_some() => {
-                            return self.keep_refused(
-                                pending,
-                                report,
-                                why.to_string(),
-                                false,
-                                req_lock,
-                            );
+                        match StoreSays::of(error) {
+                            StoreSays::Nothing => return Ok(report),
+                            StoreSays::PlacementPending(error) if pending.conflict_of.is_some() => {
+                                tracing::warn!(%error, "files: a conflict copy's placement is still pending; it waits");
+                                report.held = true;
+                                return Ok(report);
+                            }
+                            StoreSays::PlacementPending(_) => return Ok(report),
+                            StoreSays::Refused(why) if pending.conflict_of.is_some() => {
+                                return self.keep_refused(
+                                    pending,
+                                    report,
+                                    why.to_string(),
+                                    false,
+                                    req_lock,
+                                );
+                            }
+                            StoreSays::Refused(error) | StoreSays::Uncertain(error) => {
+                                return Err(error.into());
+                            }
                         }
-                        StoreSays::Refused(error) | StoreSays::Uncertain(error) => {
-                            return Err(error.into());
-                        }
-                    },
+                    }
                 }
             }
             // Source is no longer authoritative on disk. A crash before this unlink

@@ -403,9 +403,11 @@ fn follow_stream(
 
 /// Tell `tx` of every change of `session`, until it ends or nobody listens.
 async fn follow(tx: &mpsc::Sender<Reply>, session_arc: &Arc<Mutex<LiveSession>>, entry_id: String) {
-    let mut watch = {
+    let (mut watched_replica, mut watch) = {
         let guard = session_arc.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.source().replica.watch()
+        let replica = Arc::clone(&guard.source().replica);
+        let watch = replica.watch();
+        (replica, watch)
     };
     let _ = watch.borrow_and_update();
     // The replica `watch` is of ended: the session goes on over another one, or ends.
@@ -430,16 +432,21 @@ async fn follow(tx: &mpsc::Sender<Reply>, session_arc: &Arc<Mutex<LiveSession>>,
 
     loop {
         let session_clone = Arc::clone(session_arc);
+        let current_replica = Arc::clone(&watched_replica);
         let snap = match tokio::task::spawn_blocking(move || {
             let mut locked = session_clone.lock().unwrap_or_else(PoisonError::into_inner);
             let snap = locked.sync_from_replica(now_ms());
-            let watch = (!snap.closed && replica_ended).then(|| locked.source().replica.watch());
+            let next_replica = Arc::clone(&locked.source().replica);
+            let switched = !Arc::ptr_eq(&current_replica, &next_replica);
+            let watch = (!snap.closed && (replica_ended || switched))
+                .then(|| (Arc::clone(&next_replica), next_replica.watch()));
             (snap, watch)
         })
         .await
         {
             Ok((snap, again)) => {
-                if let Some(again) = again {
+                if let Some((next_replica, again)) = again {
+                    watched_replica = next_replica;
                     replica_ended = again.has_changed().is_err();
                     watch = again;
                 }

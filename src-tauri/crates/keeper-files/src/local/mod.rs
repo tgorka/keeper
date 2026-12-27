@@ -488,7 +488,8 @@ pub(crate) enum LegacyOwnership {
 /// Complete the filesystem purge for departure generation `expected` under the cross-process
 /// queue/lifecycle lock, only if `purge_pending == Some(expected)`, `departures == expected`, and
 /// `left` is still set. Revalidates under the lock whether another domain now shares `layout`,
-/// and never blind-wipes drafts or queue entries stamped for another domain.
+/// never blind-wipes drafts or queue entries stamped for another domain, and deletes this domain's
+/// local ownership rows ONLY after cleanup and ambiguity marking succeed.
 pub(crate) fn complete_pending_purge(
     layout: &Layout,
     store: &LocalStore,
@@ -500,7 +501,7 @@ pub(crate) fn complete_pending_purge(
         && store.left()?.is_some()
     {
         purge_for_departure_locked(layout, store, expected)?;
-        store.clear_purge_pending(expected)?;
+        store.finish_purge_rows(expected)?;
         Ok(true)
     } else {
         Ok(false)
@@ -543,15 +544,24 @@ struct DraftHeader {
     ambiguous_owner: bool,
 }
 
-fn read_draft_header(path: &Path) -> Result<Option<DraftHeader>, FilesError> {
+enum DraftHeaderRead {
+    Present(DraftHeader),
+    Missing,
+    Malformed,
+}
+
+fn read_draft_header(path: &Path) -> Result<DraftHeaderRead, FilesError> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DraftHeaderRead::Missing);
+        }
         Err(error) => return Err(FilesError::storage("live draft", &error)),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|_| FilesError::Storage("live draft: unreadable header".to_owned()))
+    match serde_json::from_slice(&bytes) {
+        Ok(header) => Ok(DraftHeaderRead::Present(header)),
+        Err(_) => Ok(DraftHeaderRead::Malformed),
+    }
 }
 
 /// Whether `db_path`'s `_syncular_units` proves it is solely a replica of `domain` (e.g. a
@@ -721,11 +731,13 @@ pub(crate) fn is_shared_layout(layout: &Layout, store: &LocalStore) -> bool {
                     continue;
                 }
                 match read_draft_header(&path) {
-                    Ok(Some(header)) if header.domain.as_deref().is_some_and(|d| d != domain) => {
+                    Ok(DraftHeaderRead::Present(header))
+                        if header.domain.as_deref().is_some_and(|d| d != domain) =>
+                    {
                         return true;
                     }
-                    Ok(_) => {}
-                    Err(_) => return true,
+                    Ok(DraftHeaderRead::Present(_) | DraftHeaderRead::Missing) => {}
+                    Ok(DraftHeaderRead::Malformed) | Err(_) => return true,
                 }
             }
         }
@@ -794,27 +806,52 @@ pub(crate) fn classify_unstamped(
 
 /// Durably stamp `"ambiguous_owner": true` on an unstamped draft or `.copy` JSON file so no
 /// remaining domain can adopt it after the departing domain's ownership evidence is removed.
+///
+/// Returns a retryable [`FilesError::Storage`] on lock contention (`WouldBlock`), inode mismatch,
+/// unreadable JSON, or directory sync failure so callers retain `fence_pending` / `purge_pending`
+/// and local ownership rows until the marker is durably persisted.
 fn mark_draft_ambiguous(path: &Path, is_json: bool) -> Result<(), FilesError> {
     use std::io::Write as _;
     let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
     let _lock = if is_json {
         let lock_path = path.with_added_extension("lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(fail)?;
-        match file.try_lock() {
-            Ok(()) if crate::queue::same_inode(&file, &lock_path) => Some(file),
-            Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-            Err(std::fs::TryLockError::Error(error))
-                if error.kind() == std::io::ErrorKind::Unsupported =>
-            {
-                None
+        let mut acquired = None;
+        for _ in 0..4 {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&lock_path)
+                .map_err(fail)?;
+            match file.try_lock() {
+                Ok(()) if crate::queue::same_inode(&file, &lock_path) => {
+                    acquired = Some(Some(file));
+                    break;
+                }
+                Ok(()) => {
+                    drop(file);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(FilesError::Storage(
+                        "live draft: busy while marking ambiguous owner".to_owned(),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(error))
+                    if error.kind() == std::io::ErrorKind::Unsupported =>
+                {
+                    acquired = Some(None);
+                    break;
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(fail(error)),
             }
-            Err(std::fs::TryLockError::Error(error)) => return Err(fail(error)),
+        }
+        match acquired {
+            Some(lock) => lock,
+            None => {
+                return Err(FilesError::Storage(
+                    "live draft: lock inode unstable while marking ambiguous owner".to_owned(),
+                ));
+            }
         }
     } else {
         None
@@ -824,10 +861,12 @@ fn mark_draft_ambiguous(path: &Path, is_json: bool) -> Result<(), FilesError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(fail(error)),
     };
-    let Ok(serde_json::Value::Object(mut obj)) =
-        serde_json::from_slice::<serde_json::Value>(&bytes)
+    let serde_json::Value::Object(mut obj) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|_| FilesError::Storage("live draft: unreadable ambiguous draft".to_owned()))?
     else {
-        return Ok(());
+        return Err(FilesError::Storage(
+            "live draft: ambiguous draft is not a JSON object".to_owned(),
+        ));
     };
     if obj
         .get("ambiguous_owner")
@@ -856,7 +895,9 @@ fn mark_draft_ambiguous(path: &Path, is_json: bool) -> Result<(), FilesError> {
     }
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
-        let _ = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(fail)?;
     }
     Ok(())
 }
@@ -879,7 +920,7 @@ fn tmp_protected_by_other_or_lock(tmp_path: &Path, departing_domain: &str) -> bo
                 return true;
             }
         }
-        if let Ok(Some(header)) = read_draft_header(&json_path) {
+        if let Ok(DraftHeaderRead::Present(header)) = read_draft_header(&json_path) {
             if header
                 .domain
                 .as_deref()
@@ -957,10 +998,10 @@ fn purge_domain_drafts(
             }
             continue;
         }
-        let header = match read_draft_header(&path) {
-            Ok(Some(header)) => header,
-            Ok(None) => continue,
-            Err(_) => {
+        let header = match read_draft_header(&path)? {
+            DraftHeaderRead::Present(header) => header,
+            DraftHeaderRead::Missing => continue,
+            DraftHeaderRead::Malformed => {
                 if clean_orphans && !is_shared {
                     remove_file(&path)?;
                     if is_json {
@@ -1138,7 +1179,7 @@ pub(crate) fn finish_rejoin(
     } else if let Some(d) = store.purge_pending()? {
         let current = store.departures()?;
         purge_for_departure_locked(layout, store, current)?;
-        store.clear_purge_pending(d)?;
+        store.finish_purge_rows(d)?;
         current
     } else if let Some(d) = store.upgrade_legacy_left()? {
         // Legacy `30232adf5` wrote the same `left` marker for both `leave` and shared-layout

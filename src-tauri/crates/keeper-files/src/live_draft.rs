@@ -2259,4 +2259,180 @@ mod tests {
             "01OTHERENTRY00000000000000"
         ));
     }
+
+    /// Blocker 1 (re-check #5): When another process holds an ambiguous unstamped draft's
+    /// `.json.lock` during `fence_left`, `mark_draft_ambiguous` MUST fail with a retryable error
+    /// so `fence_pending` and `beta`'s ownership rows are retained until the lock is released and
+    /// retry durably writes `ambiguous_owner = true`.
+    #[cfg(unix)]
+    #[test]
+    fn busy_draft_lock_during_fence_left_retains_ownership_rows_until_retry_marks_ambiguous() {
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+        let alpha_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
+        let beta_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
+        alpha_store
+            .pin("main", "e-shared-busy", 1)
+            .expect("alpha pin");
+        beta_store
+            .pin("main", "e-shared-busy", 1)
+            .expect("beta pin");
+
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+        let draft_path = drafts_dir.join(format!("{:x}.json", Sha256::digest(b"e-shared-busy")));
+        let mut ambig = draft("e-shared-busy");
+        ambig.domain = None;
+        ambig.membership = None;
+        std::fs::write(&draft_path, serde_json::to_vec(&ambig).expect("json"))
+            .expect("write draft");
+
+        // Hold an exclusive flock on the ambiguous draft's `.json.lock` while `beta` fences.
+        let lock_path = draft_lock_path(&draft_path);
+        let held_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock");
+        held_lock.lock().expect("lock draft");
+
+        let first = crate::local::fence_left(&layout, at, "beta");
+        assert!(
+            first.is_err(),
+            "fence_left must return retryable error when ambiguous draft lock is busy"
+        );
+        assert!(crate::local::has_left(&layout, at, "beta"));
+        assert_eq!(beta_store.fence_pending().expect("fence_pending"), Some(1));
+        assert_eq!(
+            beta_store.pins("main").expect("beta pins").len(),
+            1,
+            "beta's ownership rows must stay intact until ambiguity marking succeeds"
+        );
+
+        // Even after the lock releases (before retry), `alpha` still cannot adopt the draft
+        // because `beta`'s ownership row was preserved.
+        drop(held_lock);
+        let alpha_drafts = LiveDrafts::new(
+            &layout,
+            &alpha_store,
+            Membership::now(&alpha_store).expect("alpha m"),
+        );
+        assert!(
+            alpha_drafts.all().is_empty(),
+            "alpha must not adopt ambiguous draft while beta's fence is pending"
+        );
+
+        // Retry completes ambiguity marking and drops `beta`'s ownership rows cleanly.
+        assert!(
+            crate::local::complete_pending_fence(&layout, &beta_store, 1).expect("retry fence")
+        );
+        assert_eq!(beta_store.fence_pending().expect("cleared"), None);
+        assert!(beta_store
+            .pins("main")
+            .expect("beta pins cleared")
+            .is_empty());
+        let marked = read(&draft_path).expect("read marked draft");
+        assert!(
+            marked.ambiguous_owner,
+            "retry must durably mark ambiguous_owner = true"
+        );
+        std::fs::remove_file(state.join("beta.sqlite")).expect("remove beta replica");
+        assert!(
+            alpha_drafts.all().is_empty(),
+            "alpha must never adopt ambiguous draft after beta's ownership rows are removed"
+        );
+    }
+
+    /// Blocker 2 (re-check #5): When an ambiguous unstamped draft is temporarily unreadable
+    /// (`chmod 000`) during `fence_left`, cleanup MUST fail and retain `fence_pending` and
+    /// `beta`'s ownership rows until permissions return and retry durably marks it ambiguous.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_ambiguous_draft_during_fence_left_retains_ownership_rows_until_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let state = dir.path().join("state");
+        let layout = Layout::under(&state);
+        let at = "https://hq.example/";
+        std::fs::create_dir_all(&state).expect("state dir");
+        std::fs::write(state.join("alpha.sqlite"), b"").expect("alpha replica");
+        std::fs::write(state.join("beta.sqlite"), b"").expect("beta replica");
+
+        let alpha_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "alpha").expect("alpha store"));
+        let beta_store =
+            Arc::new(LocalStore::open(&layout.local_db, at, "beta").expect("beta store"));
+        alpha_store
+            .pin("main", "e-shared-unreadable", 1)
+            .expect("alpha pin");
+        beta_store
+            .pin("main", "e-shared-unreadable", 1)
+            .expect("beta pin");
+
+        let drafts_dir = layout.live_drafts_dir();
+        std::fs::create_dir_all(&drafts_dir).expect("drafts dir");
+        let draft_path =
+            drafts_dir.join(format!("{:x}.json", Sha256::digest(b"e-shared-unreadable")));
+        let mut ambig = draft("e-shared-unreadable");
+        ambig.domain = None;
+        ambig.membership = None;
+        std::fs::write(&draft_path, serde_json::to_vec(&ambig).expect("json"))
+            .expect("write draft");
+        std::fs::set_permissions(&draft_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let first = crate::local::fence_left(&layout, at, "beta");
+        std::fs::set_permissions(&draft_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600");
+        assert!(
+            first.is_err(),
+            "fence_left must fail when an ambiguous draft cannot be read"
+        );
+        assert!(crate::local::has_left(&layout, at, "beta"));
+        assert_eq!(beta_store.fence_pending().expect("fence_pending"), Some(1));
+        assert_eq!(
+            beta_store.pins("main").expect("beta pins").len(),
+            1,
+            "beta's ownership rows must stay intact until unreadable draft is processed"
+        );
+
+        let alpha_drafts = LiveDrafts::new(
+            &layout,
+            &alpha_store,
+            Membership::now(&alpha_store).expect("alpha m"),
+        );
+        assert!(
+            alpha_drafts.all().is_empty(),
+            "alpha must not adopt draft before beta's retry finishes"
+        );
+
+        assert!(
+            crate::local::complete_pending_fence(&layout, &beta_store, 1).expect("retry fence")
+        );
+        assert_eq!(beta_store.fence_pending().expect("cleared"), None);
+        assert!(beta_store
+            .pins("main")
+            .expect("beta pins cleared")
+            .is_empty());
+        let marked = read(&draft_path).expect("read marked draft");
+        assert!(
+            marked.ambiguous_owner,
+            "retry must durably mark ambiguous_owner = true"
+        );
+        std::fs::remove_file(state.join("beta.sqlite")).expect("remove beta replica");
+        assert!(
+            alpha_drafts.all().is_empty(),
+            "alpha must never adopt ambiguous draft after retry"
+        );
+    }
 }

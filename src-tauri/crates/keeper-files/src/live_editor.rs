@@ -1855,6 +1855,10 @@ pub struct LiveSyncSnapshot {
 /// One open live collaborative file session backed by a [`Source`] (real SQLite replica).
 pub struct LiveSession {
     source: Source,
+    /// Target replica from a `move_to` that was deferred because membership continuity could not
+    /// be confirmed while the local store was unreadable. Never installed until `held_again`
+    /// returns `Confirmed`; cleared on `Departed` or session close.
+    pending_rebind: Option<Source>,
     entry_id: String,
     live_key: String,
     role: LiveRole,
@@ -2491,6 +2495,7 @@ impl LiveSession {
 
         let mut session = Self {
             source,
+            pending_rebind: None,
             entry_id: entry_id.to_owned(),
             live_key: live_key.clone(),
             role,
@@ -2868,11 +2873,44 @@ impl LiveSession {
     }
 
     fn close_departed(&mut self) {
+        self.pending_rebind = None;
         if let Some(place) = self.draft_place.take() {
             place.remove();
         }
         self.draft_kept = None;
         self.closed = true;
+    }
+
+    /// Retry any `move_to` target that was deferred while the local store was unreadable.
+    /// Installs `pending_rebind` only on positive `Confirmed` continuity; closes and discards
+    /// it on `Departed`; keeps waiting on `Deferred`.
+    fn finish_pending_rebind(&mut self) {
+        if self.closed {
+            self.pending_rebind = None;
+            return;
+        }
+        let Some(target) = self.pending_rebind.clone() else {
+            return;
+        };
+        let Some(drafts) = &mut self.drafts else {
+            self.pending_rebind = None;
+            self.source = target;
+            self.came_back();
+            self.open_window();
+            return;
+        };
+        match drafts.held_again() {
+            crate::live_draft::RebindContinuity::Confirmed => {
+                self.pending_rebind = None;
+                self.source = target;
+                self.came_back();
+                self.open_window();
+            }
+            crate::live_draft::RebindContinuity::Departed => {
+                self.close_departed();
+            }
+            crate::live_draft::RebindContinuity::Deferred => {}
+        }
     }
 
     /// The app is being left and may be killed: everything typed goes into the outbox, and what
@@ -2915,15 +2953,20 @@ impl LiveSession {
         }
         if let Some(drafts) = &mut self.drafts {
             match drafts.held_again() {
-                crate::live_draft::RebindContinuity::Confirmed => {}
+                crate::live_draft::RebindContinuity::Confirmed => {
+                    self.pending_rebind = None;
+                }
                 crate::live_draft::RebindContinuity::Departed => {
                     self.close_departed();
                     return;
                 }
                 crate::live_draft::RebindContinuity::Deferred => {
+                    self.pending_rebind = Some(source);
                     return;
                 }
             }
+        } else {
+            self.pending_rebind = None;
         }
         self.source = source;
         self.came_back();
@@ -2935,6 +2978,7 @@ impl LiveSession {
     /// written of a domain that may just have been left: the draft from before stays, or went
     /// with the domain.
     pub fn end(&mut self) {
+        self.pending_rebind = None;
         if self.closed {
             return;
         }
@@ -4306,6 +4350,7 @@ impl LiveSession {
     /// Polls the SQLite replica for remote CRDT merges, outside-change merges, outbox refusals,
     /// role revocation, `no_eligible_writer`, and presence updates.
     pub fn sync_from_replica(&mut self, current_ms: i64) -> LiveSyncSnapshot {
+        self.finish_pending_rebind();
         if self.drafts.as_ref().is_some_and(LiveDrafts::left) {
             self.close_departed();
         }
