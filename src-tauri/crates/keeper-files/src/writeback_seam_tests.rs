@@ -802,9 +802,16 @@ fn a_folder_moved_aside_before_a_crash_goes_back_to_its_path() {
 /// path, never by a copy, and nothing stays in keeper's own folder.
 #[test]
 fn a_folder_moved_aside_on_a_volume_without_no_clobber_goes_back_whole() {
-    crate::folder::seam::NO_CLOBBER.with(|on| on.set(true));
-    crate::folder::seam::NO_LINK.with(|on| on.set(true));
-    let (_world, folder) = delete_elsewhere_with(folder_at, |_| {});
+    let (_world, folder) = delete_elsewhere_with(
+        |path| {
+            folder_at(path);
+            crate::folder::seam::NO_CLOBBER.with(|on| on.set(true));
+            crate::folder::seam::NO_LINK.with(|on| on.set(true));
+        },
+        |_| {},
+    );
+    crate::folder::seam::NO_CLOBBER.with(|on| on.set(false));
+    crate::folder::seam::NO_LINK.with(|on| on.set(false));
     assert_eq!(set_aside(folder.path()), 0, "nothing stays hidden");
     assert_eq!(
         fs::read(folder.path().join("a.txt/inside.md")).expect("inside"),

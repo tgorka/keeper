@@ -1468,6 +1468,10 @@ pub(crate) struct Seam {
     pub(crate) ending: Option<Hook>,
     /// Runs in the look after a stop, once each file is found and before one is read.
     pub(crate) found: Option<Hook>,
+    /// Runs right before `note_looks` commits the batch of a look after a stop.
+    pub(crate) before_note_looks: Option<Hook>,
+    /// Runs in pull-only `keep` right after verifying pre-stop `unsure` rows, before `follow_drive`.
+    pub(crate) after_keep_unsure: Option<Hook>,
     /// Runs while a file that is taken away has no name of its own.
     pub(crate) aside: Option<Hook>,
     /// Runs after a folder's binding is proven, before it is walked.
@@ -1899,7 +1903,7 @@ fn place_no_clobber(
     match sync.rename_no_clobber(aside, dir, name) {
         Err(error) if crate::folder::no_clobber_unsupported(&error) => {
             if !matches!(sync.file(aside), Ok(Some(_))) {
-                return sync.rename_if_absent(aside, dir, name);
+                return sync.rename_exfat_if_absent(aside, dir, name);
             }
             sync.link_or_copy(aside, dir, name)?;
             if let Err(error) = sync.remove_file(aside) {
@@ -2044,9 +2048,11 @@ impl Files {
         let mut sent_ok = true;
         let mut stirred = false;
         self.structure(&mut scans, &mut sent_ok, &mut stirred)?;
-        if sent_ok {
+        if sent_ok && whole && paused.is_empty() {
             for scan in &scans {
-                self.settle_deferred_folder_holds(&scan.drive, &scan.disk)?;
+                if !scan.disk.incomplete {
+                    self.settle_deferred_folder_holds(&scan.drive, &scan.disk)?;
+                }
             }
         }
         let mut puts = Vec::new();
@@ -2686,10 +2692,13 @@ impl Files {
             Ok(()) => {}
             // keeper's own folder is on another volume than the file (one
             // mounted inside the folder): removed in place, right after one
-            // more look.
+            // more look and content verification.
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
                 forget();
-                return matches!(dir.file(leaf), Ok(Some((_, sample))) if identity_of(seen, &sample))
+                return matches!(dir.file(leaf), Ok(Some((_, sample)))
+                    if identity_of(seen, &sample)
+                        && content_of(&dir.path().join(leaf), &sample).as_deref()
+                            == Some(seen.content_id.as_str()))
                     && dir.remove_file(leaf).is_ok();
             }
             Err(error) => {
@@ -2712,7 +2721,11 @@ impl Files {
         {
             return false;
         }
-        if matches!(sync.file(aside), Ok(Some((_, sample))) if identity_of(seen, &sample)) {
+        if matches!(sync.file(aside), Ok(Some((_, sample)))
+            if identity_of(seen, &sample)
+                && content_of(&sync.path().join(aside), &sample).as_deref()
+                    == Some(seen.content_id.as_str()))
+        {
             match sync.remove_file(aside) {
                 Ok(()) => {
                     forget();
@@ -2912,7 +2925,13 @@ impl Files {
         let deleted = entry
             .as_ref()
             .is_some_and(|entry| entry.lifecycle != Lifecycle::Live);
-        if deleted && sample.is_some_and(|sample| identity_of(seen, sample)) {
+        if deleted
+            && sample.is_some_and(|sample| {
+                identity_of(seen, sample)
+                    && content_of(&sync.path().join(aside), sample).as_deref()
+                        == Some(seen.content_id.as_str())
+            })
+        {
             if sync.remove_file(aside).is_err() {
                 return Ok(false);
             }

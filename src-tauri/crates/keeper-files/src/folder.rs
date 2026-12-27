@@ -57,8 +57,10 @@ pub(crate) mod seam {
         pub(crate) static MID_COPY: RefCell<Option<Look>> = const { RefCell::new(None) };
         /// Runs right after hard-linking in `link_and_unlink`, before unlinking
         /// the source; given the source path.
+        #[cfg(unix)]
         pub(crate) static AFTER_LINK: RefCell<Option<Look>> = const { RefCell::new(None) };
         /// Makes the unlink half of `link_and_unlink` fail with PermissionDenied.
+        #[cfg(unix)]
         pub(crate) static FAIL_UNLINK: Cell<bool> = const { Cell::new(false) };
         /// Each directory flushed, in order.
         pub(crate) static DIR_SYNCS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
@@ -94,6 +96,7 @@ pub(crate) mod seam {
         });
     }
 
+    #[cfg(unix)]
     pub(crate) fn after_link(source: &Path) {
         AFTER_LINK.with(|hook| {
             if let Some(hook) = hook.borrow().as_ref() {
@@ -102,6 +105,7 @@ pub(crate) mod seam {
         });
     }
 
+    #[cfg(unix)]
     pub(crate) fn fail_unlink() -> bool {
         FAIL_UNLINK.with(Cell::get)
     }
@@ -562,12 +566,24 @@ impl DirHandle {
         }
     }
 
-    /// Move `name` here to `to_name` in `to` only while nothing holds
-    /// `to_name` there: a no-clobber rename, and where the volume has none, a
-    /// plain atomic rename after a look finds the name free (never a hard-link
-    /// plus unlink that could unlink a concurrently replaced user source).
-    /// Never across volumes.
+    /// Move `name` here to `to_name` in `to` atomically only while nothing
+    /// holds `to_name` there: requires an atomic no-clobber rename and refuses
+    /// when unavailable rather than falling back to a non-atomic check-then-rename
+    /// or hard-link-then-unlink. Never across volumes.
     pub(crate) fn rename_if_absent(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        self.rename_no_clobber(name, to, to_name)
+    }
+
+    /// Best-effort no-clobber rename for exFAT-only paths where neither
+    /// `RENAME_NOREPLACE` nor hard links exist (copy fallback in
+    /// [`Self::link_or_copy`] and directory recovery). Never used for regular
+    /// user-file moves or private temp publication.
+    pub(crate) fn rename_exfat_if_absent(
         &self,
         name: &OsStr,
         to: &DirHandle,
@@ -638,7 +654,7 @@ impl DirHandle {
         if copied.is_ok() {
             seam::mid_copy(&to.path.join(to_name));
         }
-        let placed = copied.and_then(|()| to.rename_if_absent(&temp, to, to_name));
+        let placed = copied.and_then(|()| to.rename_exfat_if_absent(&temp, to, to_name));
         if let Err(error) = placed {
             let _ = rustix::fs::unlinkat(&to.fd, &temp, AtFlags::empty());
             return Err(error);
@@ -1016,6 +1032,15 @@ impl DirHandle {
         }
     }
 
+    pub(crate) fn rename_exfat_if_absent(
+        &self,
+        name: &OsStr,
+        to: &DirHandle,
+        to_name: &OsStr,
+    ) -> io::Result<()> {
+        self.rename_if_absent(name, to, to_name)
+    }
+
     /// The regular file `name` here as `to_name` in `to` too, never over
     /// anything there: a hard link (`true`), or a copy (`false`), written
     /// under a name of keeper's beside `to_name`, flushed, and only then
@@ -1043,7 +1068,7 @@ impl DirHandle {
             .open(to.path.join(&temp))?;
         let copied = io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
         drop(file);
-        let placed = copied.and_then(|()| to.rename_if_absent(&temp, to, to_name));
+        let placed = copied.and_then(|()| to.rename_exfat_if_absent(&temp, to, to_name));
         if let Err(error) = placed {
             let _ = std::fs::remove_file(to.path.join(&temp));
             return Err(error);
@@ -1562,5 +1587,26 @@ mod tests {
             unlink_res.is_err(),
             "publish_if_absent must propagate unlink errors"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_if_absent_refuses_without_atomic_no_clobber() {
+        use super::seam::NO_CLOBBER;
+        let folder = tempfile::TempDir::new().expect("folder");
+        let dir = DirHandle::open(folder.path()).expect("open");
+        std::fs::write(folder.path().join("a.txt"), b"user file").expect("a");
+        NO_CLOBBER.with(|on| on.set(true));
+        let res = dir.rename_if_absent("a.txt".as_ref(), &dir, "b.txt".as_ref());
+        NO_CLOBBER.with(|on| on.set(false));
+        assert!(
+            res.is_err(),
+            "rename_if_absent must refuse rather than falling back to statat+rename_over"
+        );
+        assert_eq!(
+            std::fs::read(folder.path().join("a.txt")).expect("a intact"),
+            b"user file"
+        );
+        assert!(!folder.path().join("b.txt").exists());
     }
 }

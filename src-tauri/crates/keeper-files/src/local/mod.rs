@@ -66,10 +66,43 @@ use crate::{Files, FilesError, Layout, Target};
 
 pub use store::{DriveRow, FolderBinding, LocalStore, MarkCleanup, PendingRow, Row, Seen};
 
-/// Per-drive post-stop state cached once for a pin sweep.
-struct SweepSkip<'a> {
+/// Per-drive post-stop state lazily cached across a pin sweep, keyed by each entry's
+/// resolved drive (not the pin's originating drive) so cross-drive moves respect the
+/// destination drive's post-stop state.
+struct SweepDriveState {
     unwalked: bool,
-    held_rows: &'a HashSet<String>,
+    held_rows: HashSet<String>,
+}
+
+struct SweepCache<'a> {
+    files: &'a Files,
+    by_drive: std::collections::HashMap<String, SweepDriveState>,
+}
+
+impl<'a> SweepCache<'a> {
+    fn new(files: &'a Files) -> Self {
+        Self {
+            files,
+            by_drive: std::collections::HashMap::new(),
+        }
+    }
+
+    fn state(&mut self, drive: &str) -> Result<&SweepDriveState, FilesError> {
+        if !self.by_drive.contains_key(drive) {
+            let state = SweepDriveState {
+                unwalked: self.files.local.is_unwalked(drive)?,
+                held_rows: self.files.local.held_rows(drive)?,
+            };
+            self.by_drive.insert(drive.to_owned(), state);
+        }
+        self.by_drive
+            .get(drive)
+            .ok_or_else(|| FilesError::Row(format!("sweep cache missing {drive}")))
+    }
+
+    fn invalidate(&mut self, drive: &str) {
+        self.by_drive.remove(drive);
+    }
 }
 
 /// The release window a drive has when none is set: `keeper-sync`'s default.
@@ -1142,25 +1175,24 @@ impl Files {
         listed: Listed,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Materialized, FilesError> {
-        self.materialize_listed_inner(entry, listed, false, progress)
+        self.materialize_listed_inner(entry, listed, progress)
     }
 
-    /// Recovery fetch after a stop: publishing onto an absent path requires an
-    /// atomic no-clobber primitive (`publish_if_absent`), never a racy fallback.
+    /// Recovery fetch after a stop: publishing onto an absent path uses the
+    /// same atomic no-clobber primitive (`publish_if_absent`) as normal fetches.
     pub(crate) fn materialize_recovered(
         &self,
         entry: &Entry,
         listed: Listed,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Materialized, FilesError> {
-        self.materialize_listed_inner(entry, listed, true, progress)
+        self.materialize_listed_inner(entry, listed, progress)
     }
 
     fn materialize_listed_inner(
         &self,
         entry: &Entry,
         listed: Listed,
-        atomic_only: bool,
         progress: &mut dyn FnMut(Progress),
     ) -> Result<Materialized, FilesError> {
         let (Some(content_id), Some(size)) = (entry.content_id.clone(), entry.size) else {
@@ -1373,8 +1405,7 @@ impl Files {
         // was empty, never overwrite a save that landed after the last read.
         let published_at = self.now();
         let published = match before {
-            None if atomic_only => dir.publish_if_absent(tmp, &dir, leaf),
-            None => dir.rename_if_absent(tmp, &dir, leaf),
+            None => dir.publish_if_absent(tmp, &dir, leaf),
             Some(_) => dir.rename_over(tmp, &dir, leaf),
         };
         match published {
@@ -1483,7 +1514,7 @@ impl Files {
         root: &Entry,
         listed: Listed,
         from_sweep: bool,
-        sweep_skip: Option<&SweepSkip<'_>>,
+        mut sweep_cache: Option<&mut SweepCache<'_>>,
         labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
@@ -1503,7 +1534,13 @@ impl Files {
                 }
                 Kind::File => {
                     self.fetch_one(
-                        &entry, listed, from_sweep, sweep_skip, labelled, report, progress,
+                        &entry,
+                        listed,
+                        from_sweep,
+                        sweep_cache.as_deref_mut(),
+                        labelled,
+                        report,
+                        progress,
                     )?;
                 }
             }
@@ -1517,7 +1554,7 @@ impl Files {
         entry: &Entry,
         listed: Listed,
         from_sweep: bool,
-        sweep_skip: Option<&SweepSkip<'_>>,
+        mut sweep_cache: Option<&mut SweepCache<'_>>,
         labelled: &HashSet<String>,
         report: &mut Pinned,
         progress: &mut dyn FnMut(Progress),
@@ -1525,6 +1562,7 @@ impl Files {
         if entry.lifecycle != Lifecycle::Live {
             return Ok(());
         }
+        let drive = listed.entry.drive.clone();
         let path = listed.path.clone();
         // A labelled entry is never pinned or fetched here (ruling 56): a
         // device with no label holds none of it, whatever pins its path.
@@ -1532,20 +1570,22 @@ impl Files {
             report.left_out.push(path);
             return Ok(());
         }
-        let dest = self.local_path(&listed.entry.drive, &path)?;
+        let dest = self.local_path(&drive, &path)?;
         // Until the first walk after a stop finishes on a write-back drive, do not fetch
         // missing files or recreate missing folders (which would overwrite recorded folder
         // inodes before renamed folders are recognized). Existing matching files may still
         // be adopted, and pull-only `keep` fetches missing files safely without write-back.
         // On a write-back drive, entries still unsure or held after a stop are handled by
         // `after_stop` (so `sync_pins` never recreates a renamed folder or fetches over a
-        // held file behind write-back's back). Both checks use per-drive cached state.
+        // held file behind write-back's back). Both checks use per-drive cached state keyed
+        // by each entry's current resolved drive.
         if from_sweep {
-            if let Some(skip) = sweep_skip {
-                if skip.unwalked && std::fs::symlink_metadata(&dest).is_err() {
+            if let Some(cache) = sweep_cache.as_deref_mut() {
+                let state = cache.state(&drive)?;
+                if state.unwalked && std::fs::symlink_metadata(&dest).is_err() {
                     return Ok(());
                 }
-                if skip.held_rows.contains(&entry.id) {
+                if state.held_rows.contains(&entry.id) {
                     return Ok(());
                 }
             }
@@ -1562,7 +1602,7 @@ impl Files {
                 && row.fetch_tmp.is_none()
                 && std::fs::symlink_metadata(&dest).is_err()
                 && self.local.seen(&entry.id)?.is_some_and(|seen| {
-                    seen.drive == listed.entry.drive
+                    seen.drive == drive
                         && crate::writeback::fold_path(&seen.path)
                             == crate::writeback::fold_path(&path)
                         && entry.content_id.as_deref() == Some(seen.content_id.as_str())
@@ -1577,7 +1617,17 @@ impl Files {
                     report.arrived.push(path);
                 }
             }
-            Err(FilesError::Local(refusal)) => report.refused.push(refusal),
+            Err(FilesError::Local(refusal)) => {
+                if matches!(
+                    refusal,
+                    LocalRefusal::Looking { .. } | LocalRefusal::ToCheck { .. }
+                ) {
+                    if let Some(cache) = sweep_cache {
+                        cache.invalidate(&drive);
+                    }
+                }
+                report.refused.push(refusal);
+            }
             Err(FilesError::Labelled(path)) => report.left_out.push(path),
             Err(FilesError::Storage(error)) => return Err(FilesError::Storage(error)),
             Err(other) => report.failed.push((path, other.to_string())),
@@ -1602,6 +1652,7 @@ impl Files {
         self.guard_left()?;
         let mut reports = Vec::new();
         let labelled = self.labelled_entries()?;
+        let mut sweep_cache = skip_unwalked.then(|| SweepCache::new(self));
         for drive in self.local.drives()? {
             let Some(folder) = drive.folder.as_deref() else {
                 continue;
@@ -1613,35 +1664,30 @@ impl Files {
                 continue;
             }
             let drive_pins = self.local.pins(&drive.drive)?;
+            let drive_pin_set: HashSet<String> = drive_pins.iter().cloned().collect();
             let rules = self.pin_rule_set(&drive.drive)?;
-            let mut roots: Vec<String> = drive_pins.clone();
+            let mut roots: Vec<String> = drive_pins;
             if !rules.is_empty() {
                 if let Ok(found) = self.drive(&drive.drive) {
                     roots = vec![found.root_id];
                 }
             }
-            let held_rows = if skip_unwalked {
-                self.local.held_rows(&drive.drive)?
-            } else {
-                HashSet::new()
-            };
-            let sweep_skip = skip_unwalked.then_some(SweepSkip {
-                unwalked: skip_unwalked && self.local.is_unwalked(&drive.drive)?,
-                held_rows: &held_rows,
-            });
             for id in roots {
                 let Some(entry) = self.entry(&id)?.filter(|e| e.lifecycle == Lifecycle::Live)
                 else {
                     continue;
                 };
                 let listed = self.listed(&entry)?;
+                if only.is_some_and(|only| only != listed.entry.drive) {
+                    continue;
+                }
                 let mut report = Pinned::of(listed.clone());
-                if drive_pins.contains(&id) {
+                if drive_pin_set.contains(&id) {
                     self.fetch_under(
                         &entry,
                         listed,
                         true,
-                        sweep_skip.as_ref(),
+                        sweep_cache.as_mut(),
                         &labelled,
                         &mut report,
                         progress,
@@ -1651,7 +1697,7 @@ impl Files {
                         &drive.drive,
                         &entry,
                         listed,
-                        sweep_skip.as_ref(),
+                        sweep_cache.as_mut(),
                         &rules,
                         &labelled,
                         &mut report,
@@ -1673,7 +1719,7 @@ impl Files {
         drive: &str,
         root: &Entry,
         listed: Listed,
-        sweep_skip: Option<&SweepSkip<'_>>,
+        mut sweep_cache: Option<&mut SweepCache<'_>>,
         rules: &RuleSet,
         labelled: &HashSet<String>,
         report: &mut Pinned,
@@ -1702,7 +1748,7 @@ impl Files {
                                 &child,
                                 child_listed,
                                 true,
-                                sweep_skip,
+                                sweep_cache.as_deref_mut(),
                                 labelled,
                                 report,
                                 progress,
@@ -1721,7 +1767,15 @@ impl Files {
                     && rules.source_of(&path, file.size) == PinSource::Rule
                 {
                     let listed = self.listed_at(&file, drive.to_owned(), path.to_string());
-                    self.fetch_one(&file, listed, true, sweep_skip, labelled, report, progress)?;
+                    self.fetch_one(
+                        &file,
+                        listed,
+                        true,
+                        sweep_cache.as_deref_mut(),
+                        labelled,
+                        report,
+                        progress,
+                    )?;
                 }
             }
         }

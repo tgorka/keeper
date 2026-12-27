@@ -255,6 +255,10 @@ impl Files {
             self.set_pin_floor(&drive, rule.below)?;
         }
         self.reconcile_keep_unsure(&drive, &rule.folder, &generation)?;
+        #[cfg(test)]
+        if let Some(hook) = &self.seam.after_keep_unsure {
+            hook(self);
+        }
         self.follow_drive(&drive)?;
         let mut report = KeepReport {
             drive: drive.clone(),
@@ -310,7 +314,10 @@ impl Files {
         if bound.generation != generation {
             return Ok(());
         }
+        let drive_dev = bound.dir.id().map_or(0, |(dev, _)| dev);
         let mut clean: Vec<&str> = Vec::new();
+        let mut seen_updates: Vec<Seen> = Vec::new();
+        let mut displaced: Vec<(u64, u64, &str)> = Vec::new();
         for was in &unsure {
             let Some((dir, leaf)) = reach(&bound.dir, &was.path) else {
                 continue;
@@ -337,24 +344,32 @@ impl Files {
                 && after.mtime_ns == sample.mtime_ns
                 && after.inode == sample.inode;
             if read == was.content_id && unchanged {
+                if was.inode != 0 && after.inode != was.inode {
+                    displaced.push((drive_dev, was.inode, was.content_id.as_str()));
+                }
                 if !identity_of(was, &after) {
-                    let _ = self.local.set_seen(
-                        &Seen {
-                            size: after.size,
-                            mtime_ns: after.mtime_ns,
-                            inode: after.inode,
-                            ..was.clone()
-                        },
-                        generation,
-                    )?;
+                    seen_updates.push(Seen {
+                        size: after.size,
+                        mtime_ns: after.mtime_ns,
+                        inode: after.inode,
+                        ..was.clone()
+                    });
                 }
                 clean.push(was.entry_id.as_str());
             }
         }
         if !clean.is_empty() {
-            let _ = self
-                .local
-                .looked_at_in(drive, generation, &[], &clean, &[], &[])?;
+            let _ = self.local.looked_at_in(
+                drive,
+                generation,
+                drive_dev,
+                &[],
+                &clean,
+                &seen_updates,
+                &[],
+                &displaced,
+                &[],
+            )?;
         }
         Ok(())
     }
@@ -691,7 +706,7 @@ impl Files {
         }))
         .map_err(std::io::Error::other)
         .and_then(|bytes| left.write_new(part, &bytes))
-        .and_then(|()| left.rename_if_absent(part, &left, note))
+        .and_then(|()| left.publish_if_absent(part, &left, note))
         .and_then(|()| left.sync());
         if written.is_err() {
             let _ = left.remove_file(part);
@@ -808,7 +823,7 @@ impl Files {
         };
         let placed = left
             .copy_new(&mut source, &temp)
-            .and_then(|()| left.rename_if_absent(&temp, left, name))
+            .and_then(|()| left.publish_if_absent(&temp, left, name))
             .and_then(|()| left.sync());
         if placed.is_err() {
             let _ = left.remove_file(&temp);
