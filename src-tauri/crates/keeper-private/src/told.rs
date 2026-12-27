@@ -441,15 +441,58 @@ pub(crate) fn ops_digest(ops: &[&Map<String, Value>]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// Parses a canonical decimal sequence/revision number (`"0"` or `[1-9][0-9]*`).
-pub(crate) fn canonical_seq(raw: &str) -> Option<u128> {
-    if raw == "0" {
-        return Some(0);
+/// Whether `raw` is a canonical non-negative decimal integer (`"0"` or `[1-9][0-9]*`),
+/// with no fixed integer-width ceiling (matching `keeper-files-api::rules::history`).
+pub(crate) fn is_canonical_decimal(raw: &str) -> bool {
+    raw == "0"
+        || (matches!(raw.as_bytes().first(), Some(b'1'..=b'9'))
+            && raw.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `raw` is a canonical positive decimal integer (`[1-9][0-9]*`).
+pub(crate) fn is_positive_decimal(raw: &str) -> bool {
+    raw != "0" && is_canonical_decimal(raw)
+}
+
+/// Numeric ordering of two canonical decimal strings.
+pub(crate) fn cmp_decimal(a: &str, b: &str) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+/// Returns `raw + 1` for a canonical non-negative decimal string.
+pub(crate) fn next_decimal(raw: &str) -> String {
+    let mut digits = raw.as_bytes().to_vec();
+    for b in digits.iter_mut().rev() {
+        if *b < b'9' {
+            *b += 1;
+            return digits.into_iter().map(char::from).collect();
+        }
+        *b = b'0';
     }
-    if raw.starts_with('0') || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    digits.insert(0, b'1');
+    digits.into_iter().map(char::from).collect()
+}
+
+/// Returns `raw - 1` for a canonical positive decimal string (`"1"` -> `"0"`).
+pub(crate) fn prev_decimal(raw: &str) -> Option<String> {
+    if !is_positive_decimal(raw) {
         return None;
     }
-    raw.parse::<u128>().ok()
+    if raw == "1" {
+        return Some("0".to_owned());
+    }
+    let mut digits = raw.as_bytes().to_vec();
+    for b in digits.iter_mut().rev() {
+        if *b > b'0' {
+            *b -= 1;
+            break;
+        }
+        *b = b'9';
+    }
+    if digits.len() > 1 && digits[0] == b'0' {
+        digits.remove(0);
+    }
+    Some(digits.into_iter().map(char::from).collect())
 }
 
 /// Whether `s` is a 64-character lowercase hexadecimal digest.
@@ -678,7 +721,7 @@ const EVENT_DESCRIPTORS: [&str; 9] = [
 
 /// Validated `files.history` query parameters (`keeper-files-api::history::HistoryParams`).
 pub(crate) struct HistoryQuery<'a> {
-    pub(crate) after: u128,
+    pub(crate) after: &'a str,
     pub(crate) limit: usize,
     pub(crate) entity_id: Option<&'a str>,
     pub(crate) actor_id: Option<&'a str>,
@@ -689,11 +732,18 @@ pub(crate) struct HistoryQuery<'a> {
 impl<'a> HistoryQuery<'a> {
     pub(crate) fn parse(params: &'a Value) -> Option<Self> {
         const HISTORY_LIMIT: usize = 100;
+        const PARAMS_KEYS: [&str; 4] = ["version", "after", "limit", "filter"];
         let obj = params.as_object()?;
+        if !obj.keys().all(|k| PARAMS_KEYS.contains(&k.as_str())) {
+            return None;
+        }
         if obj.get("version").and_then(Value::as_u64) != Some(1) {
             return None;
         }
-        let after = canonical_seq(obj.get("after")?.as_str()?)?;
+        let after = obj
+            .get("after")?
+            .as_str()
+            .filter(|s| is_canonical_decimal(s))?;
         let limit = obj
             .get("limit")
             .and_then(Value::as_u64)
@@ -743,7 +793,7 @@ impl<'a> HistoryQuery<'a> {
 /// Validated `files.history` event header metadata extracted by
 /// [`validate_history_event`].
 pub(crate) struct ValidatedEvent<'a> {
-    pub(crate) seq: u128,
+    pub(crate) seq: &'a str,
     pub(crate) id: &'a str,
     pub(crate) domain: &'a str,
     pub(crate) page_key: &'a str,
@@ -844,7 +894,7 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
 
     let id = req_str("id")?;
     let domain = req_str("domain")?;
-    let seq = canonical_seq(req_str("seq")?).filter(|n| *n >= 1)?;
+    let seq = req_str("seq").filter(|s| is_positive_decimal(s))?;
     let page_key = req_str("page_key")?;
     let descriptor = req_str("descriptor")?;
     if !EVENT_DESCRIPTORS.contains(&descriptor) {
@@ -895,15 +945,31 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
     }
     let has_any_job = job_id.is_some() || job_ordinal.is_some() || job_attempt_id.is_some();
     let has_all_job = job_id.is_some() && job_ordinal.is_some() && job_attempt_id.is_some();
-    // Job columns appear either on a direct job event (`origin_class == "job"`)
-    // or on a person's proposal approval inheriting a job's proposal
-    // (`origin_class == "human"` with `approval_basis.basis == "proposal"`,
-    // `syncular/README.md:2078`).
-    if has_any_job
-        && (!has_all_job
-            || !(origin_class == "job"
-                || (origin_class == "human" && matches!(basis, ValidBasis::Proposal(_)))))
+    // Direct job events always carry a complete job triple (`parse.rs:84`).
+    // Inherited job columns are allowed only on a person's `files.decide`
+    // approval of a job's proposal (`syncular/README.md:2078`).
+    if origin_class == "job" {
+        if !has_all_job {
+            return None;
+        }
+    } else if has_any_job
+        && !(has_all_job
+            && descriptor == "files.decide"
+            && origin_class == "human"
+            && matches!(basis, ValidBasis::Proposal(_)))
     {
+        return None;
+    }
+    let origin_basis_ok = match origin_class {
+        "human" => matches!(
+            basis,
+            ValidBasis::Direct | ValidBasis::Proposal(_) | ValidBasis::Release
+        ),
+        "import" => matches!(basis, ValidBasis::Import),
+        "agent" | "tool" | "job" => matches!(basis, ValidBasis::Grant | ValidBasis::Approval(_)),
+        _ => false,
+    };
+    if !origin_basis_ok {
         return None;
     }
     match basis {
@@ -948,10 +1014,34 @@ pub(crate) fn validate_history_event(event: &Value) -> Option<ValidatedEvent<'_>
     if is_reversal != reverses_event_id.is_some() {
         return None;
     }
-    if descriptor == "files.acknowledge"
-        && (origin_class != "human" || !matches!(basis, ValidBasis::Direct))
-    {
-        return None;
+    match descriptor {
+        "files.acknowledge" => {
+            if origin_class != "human" || !matches!(basis, ValidBasis::Direct) {
+                return None;
+            }
+        }
+        "files.decide" => {
+            if origin_class != "human" || !matches!(basis, ValidBasis::Proposal(_)) {
+                return None;
+            }
+        }
+        "files.import" => {
+            if origin_class != "import" || !matches!(basis, ValidBasis::Import) {
+                return None;
+            }
+        }
+        "files.reverse" => {
+            if origin_class == "import"
+                || matches!(basis, ValidBasis::Import | ValidBasis::Proposal(_))
+            {
+                return None;
+            }
+        }
+        _ => {
+            if origin_class == "import" || matches!(basis, ValidBasis::Import) {
+                return None;
+            }
+        }
     }
     let op_count = ev
         .get("op_count")
@@ -1130,7 +1220,7 @@ pub(crate) fn validate_history_op<'a>(
         if let Some(val) = map.get(rev_key) {
             if !val.is_null() {
                 let raw = val.as_str()?;
-                if canonical_seq(raw).is_none_or(|n| n == 0) {
+                if !is_positive_decimal(raw) {
                     return None;
                 }
             }
@@ -1154,11 +1244,10 @@ pub(crate) fn validate_history_op<'a>(
         }
     }
 
-    let rev_num = |key: &str| {
+    let rev_str = |key: &str| {
         map.get(key)
             .and_then(Value::as_str)
-            .and_then(canonical_seq)
-            .filter(|n| *n >= 1)
+            .filter(|s| is_positive_decimal(s))
     };
     let keys_within = |obj: &Map<String, Value>, allowed: &[&str]| {
         obj.keys().all(|k| allowed.contains(&k.as_str()))
@@ -1169,7 +1258,7 @@ pub(crate) fn validate_history_op<'a>(
             if map.get("before_revision").is_some_and(|v| !v.is_null())
                 || map.get("before_content_id").is_some_and(|v| !v.is_null())
                 || map.get("before_value").is_some_and(|v| !v.is_null())
-                || rev_num("after_revision") != Some(1)
+                || rev_str("after_revision") != Some("1")
             {
                 return None;
             }
@@ -1217,8 +1306,8 @@ pub(crate) fn validate_history_op<'a>(
             }
         }
         "replace" => {
-            let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
-            if arev != brev.saturating_add(1) {
+            let (brev, arev) = (rev_str("before_revision")?, rev_str("after_revision")?);
+            if arev != next_decimal(brev) {
                 return None;
             }
             let before_cid = map
@@ -1255,12 +1344,12 @@ pub(crate) fn validate_history_op<'a>(
             let carried = is_carried_move_values(bv, av);
             if carried {
                 if map.get("before_revision").is_none_or(Value::is_null) {
-                    if rev_num("after_revision") != Some(1) {
+                    if rev_str("after_revision") != Some("1") {
                         return None;
                     }
                 } else {
-                    let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
-                    if arev != brev.saturating_add(1) {
+                    let (brev, arev) = (rev_str("before_revision")?, rev_str("after_revision")?);
+                    if arev != next_decimal(brev) {
                         return None;
                     }
                 }
@@ -1276,8 +1365,8 @@ pub(crate) fn validate_history_op<'a>(
                     return None;
                 }
             } else {
-                let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
-                if arev != brev.saturating_add(1) {
+                let (brev, arev) = (rev_str("before_revision")?, rev_str("after_revision")?);
+                if arev != next_decimal(brev) {
                     return None;
                 }
                 for req in ["parent_id", "name", "name_fold"] {
@@ -1324,8 +1413,8 @@ pub(crate) fn validate_history_op<'a>(
             }
         }
         "delete" | "restore" => {
-            let (brev, arev) = (rev_num("before_revision")?, rev_num("after_revision")?);
-            if arev != brev.saturating_add(1) {
+            let (brev, arev) = (rev_str("before_revision")?, rev_str("after_revision")?);
+            if arev != next_decimal(brev) {
                 return None;
             }
             let (want_before, want_after) = if operation == "delete" {
@@ -1359,12 +1448,12 @@ pub(crate) fn validate_history_op<'a>(
 /// rebuilt replay that omits them.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HistoryReplay {
-    current_revision: Option<u128>,
+    current_revision: Option<String>,
     current_name: Option<String>,
     current_content: Option<String>,
     current_drive_key: Option<String>,
     current_deleted: bool,
-    event_digests: HashMap<(u128, String), [u8; 32]>,
+    event_digests: HashMap<(String, String), [u8; 32]>,
     history: EntryHistory,
 }
 
@@ -1387,13 +1476,13 @@ impl HistoryReplay {
     fn apply_explicit_op(
         &mut self,
         op: &Map<String, Value>,
-        event_start_rev: Option<u128>,
-    ) -> Option<u128> {
+        event_start_rev: Option<&str>,
+    ) -> Option<String> {
         if self.history.incomplete {
             return None;
         }
         let of = |key: &str| op.get(key).and_then(Value::as_str);
-        let rev_of = |key: &str| of(key).and_then(canonical_seq).filter(|n| *n >= 1);
+        let rev_of = |key: &str| of(key).filter(|s| is_positive_decimal(s));
         let val_u64 = |key: &str, field: &str| {
             op.get(key)
                 .and_then(|v| v.get(field))
@@ -1405,8 +1494,8 @@ impl HistoryReplay {
         };
 
         let expected_after = match event_start_rev {
-            None => 1_u128,
-            Some(prev) => prev.saturating_add(1),
+            None => "1".to_owned(),
+            Some(prev) => next_decimal(prev),
         };
 
         match operation {
@@ -1415,7 +1504,7 @@ impl HistoryReplay {
                     || self.current_revision.is_some()
                     || self.current_name.is_some()
                     || op.get("before_revision").is_some_and(|v| !v.is_null())
-                    || rev_of("after_revision") != Some(1)
+                    || rev_of("after_revision") != Some("1")
                 {
                     self.mark_incomplete();
                     return None;
@@ -1473,7 +1562,7 @@ impl HistoryReplay {
                 self.current_name = Some(name.to_owned());
                 self.current_drive_key = Some(drive_key.to_owned());
                 self.current_deleted = false;
-                Some(1)
+                Some("1".to_owned())
             }
             "replace" => {
                 let (Some(prev_rev), Some(active_name), Some(active_cid)) = (
@@ -1536,13 +1625,13 @@ impl HistoryReplay {
                 );
                 self.history
                     .rev_content
-                    .entry(brev.to_string())
+                    .entry(brev.to_owned())
                     .or_insert_with(|| before_cid.to_owned());
                 self.history
                     .rev_content
-                    .insert(arev.to_string(), after_cid.to_owned());
+                    .insert(arev.to_owned(), after_cid.to_owned());
                 self.current_content = Some(after_cid.to_owned());
-                Some(arev)
+                Some(arev.to_owned())
             }
             "move" => {
                 let Some(prev_rev) = event_start_rev else {
@@ -1601,9 +1690,9 @@ impl HistoryReplay {
                     );
                     self.history
                         .rev_content
-                        .insert(arev.to_string(), cid.to_owned());
+                        .insert(arev.to_owned(), cid.to_owned());
                 }
-                Some(arev)
+                Some(arev.to_owned())
             }
             "delete" | "restore" => {
                 let Some(prev_rev) = event_start_rev else {
@@ -1634,10 +1723,10 @@ impl HistoryReplay {
                 if let Some(cid) = self.current_content.as_deref() {
                     self.history
                         .rev_content
-                        .insert(arev.to_string(), cid.to_owned());
+                        .insert(arev.to_owned(), cid.to_owned());
                 }
                 self.current_deleted = is_delete;
-                Some(arev)
+                Some(arev.to_owned())
             }
             _ => {
                 self.mark_incomplete();
@@ -1646,7 +1735,7 @@ impl HistoryReplay {
         }
     }
 
-    pub(crate) fn record_event(&mut self, anchor: (u128, String), ops: &[&Map<String, Value>]) {
+    pub(crate) fn record_event(&mut self, anchor: (String, String), ops: &[&Map<String, Value>]) {
         if self.history.incomplete || ops.is_empty() {
             self.mark_incomplete();
             return;
@@ -1684,7 +1773,7 @@ impl HistoryReplay {
             return;
         }
 
-        let event_start_rev = self.current_revision;
+        let event_start_rev = self.current_revision.clone();
         let event_before_content = self.current_content.clone();
         let event_before_drive_key = self.current_drive_key.clone();
         let explicit_op_kind = explicit_ops
@@ -1693,17 +1782,17 @@ impl HistoryReplay {
             .and_then(Value::as_str);
 
         let next_rev = if let Some(&exp) = explicit_ops.first() {
-            let Some(arev) = self.apply_explicit_op(exp, event_start_rev) else {
+            let Some(arev) = self.apply_explicit_op(exp, event_start_rev.as_deref()) else {
                 self.mark_incomplete();
                 return;
             };
             arev
         } else {
-            let Some(prev_rev) = event_start_rev else {
+            let Some(prev_rev) = event_start_rev.as_deref() else {
                 self.mark_incomplete();
                 return;
             };
-            prev_rev.saturating_add(1)
+            next_decimal(prev_rev)
         };
 
         let explicit_before_drive_key = explicit_ops.first().and_then(|exp| {
@@ -1766,12 +1855,11 @@ impl HistoryReplay {
 
         // Validate every carried cross-drive descendant op against the event's
         // complete `(before -> after)` transition (`commit.rs:423-460`).
-        let rev_of = |op: &Map<String, Value>, key: &str| {
+        fn rev_of<'a>(op: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
             op.get(key)
                 .and_then(Value::as_str)
-                .and_then(canonical_seq)
-                .filter(|n| *n >= 1)
-        };
+                .filter(|s| is_positive_decimal(s))
+        }
         let want_carried_before_cid = if explicit_op_kind == Some("create") {
             self.current_content.as_deref()
         } else {
@@ -1781,15 +1869,15 @@ impl HistoryReplay {
         let mut carried_final_drive_key: Option<String> = None;
 
         for carried in &carried_ops {
-            let rev_ok = match event_start_rev {
+            let rev_ok = match event_start_rev.as_deref() {
                 None => {
                     explicit_op_kind == Some("create")
                         && carried.get("before_revision").is_none_or(Value::is_null)
-                        && rev_of(carried, "after_revision") == Some(1)
+                        && rev_of(carried, "after_revision") == Some("1")
                 }
                 Some(prev_rev) => {
                     rev_of(carried, "before_revision") == Some(prev_rev)
-                        && rev_of(carried, "after_revision") == Some(next_rev)
+                        && rev_of(carried, "after_revision") == Some(next_rev.as_str())
                 }
             };
             if !rev_ok {
@@ -1922,7 +2010,7 @@ impl HistoryReplay {
                 );
                 self.history
                     .rev_content
-                    .insert(next_rev.to_string(), cid.to_owned());
+                    .insert(next_rev.clone(), cid.to_owned());
             }
         }
 
@@ -1932,7 +2020,7 @@ impl HistoryReplay {
 
     pub(crate) fn matches_event(
         &self,
-        anchor: &(u128, String),
+        anchor: &(String, String),
         ops: &[&Map<String, Value>],
     ) -> bool {
         self.event_digests.get(anchor) == Some(&ops_digest(ops))
@@ -2018,52 +2106,39 @@ pub(crate) fn filter_files_history(
             .is_some_and(|cid| cid_blocked(entity_id, cid, None))
     };
 
-    // A `files.history` response without an `events` array or canonical
-    // `scanned_through` is not a valid `HistoryPage` and fails closed.
+    // A `files.history` response with missing/non-array `events`, extra page
+    // keys, invalid query params, out-of-order sequences, or invalid
+    // `scanned_through` cursor bounds is rejected whole so callers never
+    // advance pagination on a bad cursor (`review.rs:926`).
     let Some(Value::Array(events)) = row.remove("events") else {
         return None;
     };
     let scanned_str = row
         .get("scanned_through")
         .and_then(Value::as_str)
+        .filter(|s| is_canonical_decimal(s))
         .map(str::to_owned)?;
-    let scanned_seq = canonical_seq(&scanned_str)?;
-    let empty_page = || {
-        let mut out = Map::new();
-        out.insert("events".to_owned(), Value::Array(Vec::new()));
-        out.insert(
-            "scanned_through".to_owned(),
-            Value::String(scanned_str.clone()),
-        );
-        Some(out)
-    };
     if row.len() != 1 {
-        return empty_page();
+        return None;
     }
-    let Some(query) = HistoryQuery::parse(params) else {
-        return empty_page();
-    };
-    if scanned_seq < query.after || events.len() > query.limit {
-        return empty_page();
+    let query = HistoryQuery::parse(params)?;
+    if cmp_decimal(&scanned_str, query.after).is_lt() || events.len() > query.limit {
+        return None;
     }
     let mut prev_seq = query.after;
     for item in &events {
-        let Some(seq) = item
+        let seq = item
             .get("event")
             .and_then(|e| e.get("seq"))
             .and_then(Value::as_str)
-            .and_then(canonical_seq)
-            .filter(|n| *n > prev_seq)
-        else {
-            return empty_page();
-        };
+            .filter(|s| is_positive_decimal(s) && cmp_decimal(s, prev_seq).is_gt())?;
         prev_seq = seq;
     }
-    if scanned_seq < prev_seq {
-        return empty_page();
+    if cmp_decimal(&scanned_str, prev_seq).is_lt() {
+        return None;
     }
-    if events.len() == query.limit && (events.is_empty() || scanned_seq != prev_seq) {
-        return empty_page();
+    if events.len() == query.limit && (events.is_empty() || scanned_str != prev_seq) {
+        return None;
     }
 
     let mut kept_events = Vec::with_capacity(events.len());

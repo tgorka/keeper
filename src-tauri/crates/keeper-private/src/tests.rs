@@ -1970,7 +1970,11 @@ fn history_cache_anchors_multi_page_refreshes_and_rejects_malformed_initial_page
                     json!({"version": 1, "after": "0", "limit": limit, "filter": {"entity_id": eid}}),
                 )
                 .expect("query");
-            rows[0]["events"].as_array().expect("events").clone()
+            rows.first()
+                .and_then(|r| r.get("events"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
         };
 
         // Warm cache at seq 10 (binary-only so far).

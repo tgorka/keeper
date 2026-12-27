@@ -17,8 +17,9 @@ use crate::judged::{Judgements, MOST};
 use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
 use crate::told::{
-    all_ids, canonical_seq, filter_evidence_snapshot, filter_files_history, validate_event_ops,
-    validate_history_event, EntryHistory, HistoryReplay, Sight,
+    all_ids, cmp_decimal, filter_evidence_snapshot, filter_files_history, is_canonical_decimal,
+    is_positive_decimal, prev_decimal, validate_event_ops, validate_history_event, EntryHistory,
+    HistoryQuery, HistoryReplay, Sight,
 };
 use crate::{let_in, Agreement};
 
@@ -97,23 +98,23 @@ struct Kept {
 #[derive(Clone)]
 struct CachedHistory {
     replay: HistoryReplay,
-    last_event: (u128, String),
+    last_event: (String, String),
 }
 
 /// Extracts `(seq, event_id)` from one `files.history` event item when valid
-/// (canonical `seq >= 1` and non-empty `id`), used to prove continuity across
-/// page boundaries and incremental cache refreshes.
-fn event_anchor(item: &Value) -> Option<(u128, String)> {
+/// (canonical positive decimal `seq` and non-empty `id`), used to prove
+/// continuity across page boundaries and incremental cache refreshes.
+fn event_anchor(item: &Value) -> Option<(String, String)> {
     let event = item.get("event")?;
-    let seq = canonical_seq(event.get("seq")?.as_str()?)?;
-    if seq == 0 {
-        return None;
-    }
+    let seq = event
+        .get("seq")?
+        .as_str()
+        .filter(|s| is_positive_decimal(s))?;
     let id = event.get("id")?.as_str()?;
     if id.is_empty() {
         return None;
     }
-    Some((seq, id.to_owned()))
+    Some((seq.to_owned(), id.to_owned()))
 }
 
 /// Validates a single `files.history` response page against the contract:
@@ -124,10 +125,10 @@ fn event_anchor(item: &Value) -> Option<(u128, String)> {
 /// last_event.seq` when full (`events.len() == limit`).
 fn validate_history_page<'a>(
     page: &'a Map<String, Value>,
-    after_seq: u128,
+    after_seq: &str,
     limit: usize,
     expected_entity: Option<&str>,
-) -> Option<(&'a [Value], u128)> {
+) -> Option<(&'a [Value], &'a str)> {
     if page.len() != 2 {
         return None;
     }
@@ -135,8 +136,11 @@ fn validate_history_page<'a>(
     if events.len() > limit {
         return None;
     }
-    let scanned_seq = canonical_seq(page.get("scanned_through")?.as_str()?)?;
-    if scanned_seq < after_seq {
+    let scanned_seq = page
+        .get("scanned_through")?
+        .as_str()
+        .filter(|s| is_canonical_decimal(s))?;
+    if cmp_decimal(scanned_seq, after_seq).is_lt() {
         return None;
     }
     let mut prev_seq = after_seq;
@@ -146,7 +150,7 @@ fn validate_history_page<'a>(
             return None;
         }
         let ev = validate_history_event(item_obj.get("event")?)?;
-        if ev.seq <= prev_seq {
+        if cmp_decimal(ev.seq, prev_seq).is_le() {
             return None;
         }
         let ops = item_obj.get("ops")?.as_array()?;
@@ -159,7 +163,7 @@ fn validate_history_page<'a>(
         }
         prev_seq = ev.seq;
     }
-    if scanned_seq < prev_seq {
+    if cmp_decimal(scanned_seq, prev_seq).is_lt() {
         return None;
     }
     if events.len() == limit && (events.is_empty() || scanned_seq != prev_seq) {
@@ -1131,24 +1135,27 @@ impl Lesser {
         &self,
         entity_id: &str,
         base: Option<CachedHistory>,
-    ) -> (HistoryReplay, Option<(u128, String)>) {
+    ) -> (HistoryReplay, Option<(String, String)>) {
         let mut attempt = base;
         for _ in 0..2 {
             let (mut replay, mut after_seq, mut expected_anchor, mut last_event) =
                 match attempt.take() {
-                    Some(cached) if !cached.replay.is_incomplete() && cached.last_event.0 >= 1 => {
+                    Some(cached) if !cached.replay.is_incomplete() => {
                         let anchor = cached.last_event;
-                        let after_seq = anchor.0 - 1;
-                        (cached.replay, after_seq, Some(anchor.clone()), Some(anchor))
+                        if let Some(prev) = prev_decimal(&anchor.0) {
+                            (cached.replay, prev, Some(anchor.clone()), Some(anchor))
+                        } else {
+                            (HistoryReplay::default(), "0".to_owned(), None, None)
+                        }
                     }
-                    _ => (HistoryReplay::default(), 0_u128, None, None),
+                    _ => (HistoryReplay::default(), "0".to_owned(), None, None),
                 };
             let mut complete = false;
             let mut restarted = false;
             for _ in 0..HISTORY_PAGES {
                 let params = json!({
                     "version": 1,
-                    "after": after_seq.to_string(),
+                    "after": after_seq,
                     "limit": HISTORY_LIMIT,
                     "filter": { "entity_id": entity_id },
                 });
@@ -1169,14 +1176,14 @@ impl Lesser {
                     && page
                         .get("scanned_through")
                         .and_then(Value::as_str)
-                        .and_then(canonical_seq)
-                        .is_some_and(|scanned_seq| scanned_seq < after_seq)
+                        .filter(|s| is_canonical_decimal(s))
+                        .is_some_and(|scanned_seq| cmp_decimal(scanned_seq, &after_seq).is_lt())
                 {
                     restarted = true;
                     break;
                 }
                 let Some((events, _scanned_seq)) =
-                    validate_history_page(page, after_seq, HISTORY_LIMIT, Some(entity_id))
+                    validate_history_page(page, &after_seq, HISTORY_LIMIT, Some(entity_id))
                 else {
                     replay.mark_incomplete();
                     return (replay, None);
@@ -1247,8 +1254,11 @@ impl Lesser {
                     replay.mark_incomplete();
                     return (replay, None);
                 };
-                let next_after = next_anchor.0.saturating_sub(1);
-                if next_after <= after_seq {
+                let Some(next_after) = prev_decimal(&next_anchor.0) else {
+                    replay.mark_incomplete();
+                    return (replay, None);
+                };
+                if cmp_decimal(&next_after, &after_seq).is_le() {
                     replay.mark_incomplete();
                     return (replay, None);
                 }
@@ -1310,27 +1320,17 @@ impl Lesser {
             }
         }
 
-        let after_is_zero = params.get("after").and_then(Value::as_str) == Some("0");
-        let limit = params
-            .get("limit")
-            .and_then(Value::as_u64)
-            .and_then(|n| usize::try_from(n).ok())
-            .filter(|n| (1..=HISTORY_LIMIT).contains(n));
-        let filter = params.get("filter");
-        let has_narrow_filter = filter.is_some_and(|f| match f {
-            Value::Null => false,
-            Value::Object(map) => map.iter().any(|(k, v)| k != "entity_id" && !v.is_null()),
-            _ => true,
-        });
-        let single_entity = filter
-            .and_then(|f| f.get("entity_id"))
-            .and_then(Value::as_str);
+        let Some(query) = HistoryQuery::parse(params) else {
+            return Ok(Vec::new());
+        };
+        let after_is_zero = query.after == "0";
+        let has_narrow_filter = query.actor_id.is_some()
+            || query.origin_class.is_some()
+            || query.change_set_id.is_some();
+        let single_entity = query.entity_id;
         let valid_complete_events = if rows.len() == 1 && after_is_zero && !has_narrow_filter {
-            limit
-                .and_then(|lim| {
-                    validate_history_page(&rows[0], 0, lim, single_entity)
-                        .filter(|(events, _)| events.len() < lim)
-                })
+            validate_history_page(&rows[0], "0", query.limit, single_entity)
+                .filter(|(events, _)| events.len() < query.limit)
                 .map(|(events, _)| events)
         } else {
             None
@@ -1340,7 +1340,7 @@ impl Lesser {
         let mut histories: HashMap<String, Arc<EntryHistory>> = HashMap::new();
         if let (Some(first_events), None) = (valid_complete_events, single_entity) {
             let mut replays: HashMap<String, HistoryReplay> = HashMap::new();
-            let mut anchors: HashMap<String, (u128, String)> = HashMap::new();
+            let mut anchors: HashMap<String, (String, String)> = HashMap::new();
             for item in first_events {
                 let Some(item_anchor) = event_anchor(item) else {
                     continue;

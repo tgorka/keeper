@@ -3918,8 +3918,11 @@ mod tests {
             lesser
                 .replica
                 .remote_query("files.history", params)
-                .expect("filtered")[0]["events"]
-                .clone()
+                .expect("filtered")
+                .first()
+                .and_then(|r| r.get("events"))
+                .cloned()
+                .unwrap_or_else(|| json!([]))
         };
 
         // Missing create fields & one-sided optional fields on move/replace must fail validation.
@@ -5046,6 +5049,97 @@ mod tests {
                         rows.is_empty(),
                         "non-array events must return no rows: {rows:?}"
                     );
+                }
+            }
+
+            // Round-17 invariants: restrict inherited job columns to `files.decide`,
+            // reject malformed page framing whole (never returning an invalid cursor),
+            // require complete job triples for `origin_class: "job"`, enforce closed
+            // query params, and support canonical decimal cursors above `u128::MAX`.
+            {
+                let raw_query =
+                    |page: Value, params: Value| -> Vec<serde_json::Map<String, Value>> {
+                        let tables = Arc::new(Tables::new());
+                        *tables.remote.lock().expect("remote") =
+                            vec![page.as_object().expect("obj").clone()];
+                        let door = Door::new(None, Arc::new(EmptyTexts));
+                        let lesser = door.source(
+                            "https://example.invalid",
+                            &Source {
+                                database: domain.to_owned(),
+                                replica: tables,
+                                actor: "ana".to_owned(),
+                                client: "device".to_owned(),
+                            },
+                        );
+                        lesser
+                            .replica
+                            .remote_query("files.history", params)
+                            .expect("query")
+                    };
+
+                // 1. Backwards cursor and invalid full-page cursor reject whole page (0 rows).
+                let (page, mut p_back, _) = run_writer("ack", Some("r14revB"));
+                p_back["after"] = json!("4");
+                assert!(raw_query(page, p_back).is_empty());
+
+                let (mut full_bad, mut p_full, _) = run_writer("ack", Some("r14revB"));
+                p_full["limit"] = json!(1);
+                full_bad["scanned_through"] = json!("9");
+                assert!(raw_query(full_bad, p_full).is_empty());
+
+                // 2. Canonical decimal `after` > u128::MAX passes cleanly.
+                let empty_m = Manifest {
+                    domain: domain.to_owned(),
+                    ..Default::default()
+                };
+                let big_p = json!({"version": 1, "limit": 1, "after": "340282366920938463463374607431768211456"});
+                let big_page =
+                    serde_json::to_value(history(&empty_m, &actor, &big_p).expect("history"))
+                        .expect("json");
+                assert_eq!(json!(raw_query(big_page.clone(), big_p)), json!([big_page]));
+
+                // 3. Closed top-level query params reject unknown keys.
+                let (page, mut p_unk, _) = run_writer("ack", Some("r14revB"));
+                p_unk["unknown"] = json!(true);
+                assert!(raw_query(page, p_unk).is_empty());
+
+                // 4. `files.reverse` cannot carry proposal basis + inherited job columns.
+                let (mut job_rev, p_jrev, _) = run_writer("reverse", Some("r14child"));
+                let ev = &mut job_rev["events"][2]["event"];
+                ev["approval_basis"] = json!({
+                    "basis": "proposal", "proposal_id": ulid_of("r17pr"),
+                    "proposal_revision": "1", "proposal_digest": "3".repeat(64),
+                    "proposer_actor": "job:test", "proposer_client": "device"
+                });
+                ev["proposal_id"] = json!(ulid_of("r17pr"));
+                ev["job_id"] = json!(ulid_of("r17jb"));
+                ev["job_ordinal"] = json!(1);
+                ev["job_attempt_id"] = json!(ulid_of("r17at"));
+                assert_eq!(filter_page(job_rev, p_jrev, false), json!([]));
+
+                // 5. `files.decide` requires human origin + proposal basis, and `job` origin requires triple.
+                let (base_ren, p_ren, _) = run_writer("rename", Some("r14child"));
+                let mut decide_direct = base_ren.clone();
+                decide_direct["events"][1]["event"]["descriptor"] = json!("files.decide");
+                let mut decide_tool = base_ren.clone();
+                decide_tool["events"][1]["event"]["descriptor"] = json!("files.decide");
+                decide_tool["events"][1]["event"]["origin_class"] = json!("tool");
+                decide_tool["events"][1]["event"]["approval_basis"] = json!({
+                    "basis": "proposal", "proposal_id": ulid_of("r17pr"),
+                    "proposal_revision": "1", "proposal_digest": "3".repeat(64),
+                    "proposer_actor": "agent:test", "proposer_client": "device"
+                });
+                decide_tool["events"][1]["event"]["proposal_id"] = json!(ulid_of("r17pr"));
+                let mut job_no_triple = base_ren;
+                job_no_triple["events"][1]["event"]["origin_class"] = json!("job");
+                job_no_triple["events"][1]["event"]["actor_id"] = json!("job:test");
+                job_no_triple["events"][1]["event"]["approval_basis"] = json!({
+                    "basis": "grant", "grant_id": ulid_of("r17gr"),
+                    "grant_revision": "1", "mode": "apply"
+                });
+                for bad in [decide_direct, decide_tool, job_no_triple] {
+                    assert_eq!(filter_page(bad, p_ren.clone(), false), json!([]));
                 }
             }
         }
