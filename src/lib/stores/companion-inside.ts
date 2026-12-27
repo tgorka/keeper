@@ -20,6 +20,7 @@ import { linuxChords } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import { type CapabilitiesVm, companionOpen } from "@/lib/ipc/client";
 import {
+  type CompanionInsideRect,
   type CompanionInsideVm,
   type CompanionTarget,
   companionInsideDetach,
@@ -298,10 +299,81 @@ function toStone(): void {
 
 const goTo = (where: "stone" | "here"): void => (where === "stone" ? toStone() : show());
 
+type SayPlace = (place: CompanionInsideRect) => Promise<void>;
+
+export interface TurnQueue {
+  (place: CompanionInsideRect): void;
+  /** Drop any pending item and detach in-flight continuation (test cleanup). */
+  reset(): void;
+}
+
+/** One answer at a time and the newest place last: a late "shown" would leave the view over the map. */
+export function inTurn(say: SayPlace): TurnQueue {
+  let next: CompanionInsideRect | null = null;
+  let saying = false;
+  let generation = 0;
+  const run = async (mine: number) => {
+    saying = true;
+    while (next !== null && mine === generation) {
+      const place = next;
+      next = null;
+      try {
+        await say(place);
+      } catch (raw: unknown) {
+        if (mine === generation) logFailure("companion.inside.place")(raw);
+      }
+    }
+    if (mine === generation) saying = false;
+  };
+  const enqueue = ((place: CompanionInsideRect) => {
+    next = place;
+    if (!saying) void run(generation);
+  }) as TurnQueue;
+  enqueue.reset = () => {
+    generation += 1;
+    next = null;
+    saying = false;
+  };
+  return enqueue;
+}
+
+const ZERO_PLACE: CompanionInsideRect = { x: 0, y: 0, width: 0, height: 0, shown: false };
+
+/** The one serialized line to the shell, whichever slot or view switch speaks. */
+export const placeInside = inTurn(companionInsidePlace);
+
+const hiddenListeners = new Set<() => void>();
+
+/** Hear out-of-band hides so a mounted slot invalidates its cached `last` placement. */
+export function onInsideHidden(listener: () => void): () => void {
+  hiddenListeners.add(listener);
+  return () => hiddenListeners.delete(listener);
+}
+
+function hideOutOfBand(): void {
+  placeInside(ZERO_PLACE);
+  for (const listener of hiddenListeners) listener();
+}
+
+/** Whether a keeper surface currently hosts the inside view on screen. */
+const standsVisible = (): boolean =>
+  primaryViewStore.getState().view === COMPANION_VIEW || stoneInSight();
+
+/** Defensively hide the native inside view whenever no keeper surface hosts it. */
+function hideIfNotStanding(): void {
+  if (!getState().main || standsVisible()) return;
+  const { vm, opening } = getState();
+  if (opening === null && (vm.state === "none" || vm.place !== "inside")) return;
+  hideOutOfBand();
+}
+
 /** The conversation came to stand on the stone; the answer says that it stands there no more. */
 export function standOnStone(): () => void {
   setState({ onStone: true, stood: "stone" });
-  return () => setState({ onStone: false });
+  return () => {
+    setState({ onStone: false });
+    hideIfNotStanding();
+  };
 }
 
 /** T3 keeps a draft it was given, and the person may have changed it: it is never written there twice. */
@@ -603,12 +675,15 @@ export function followCompanionInside(): () => void {
     if (!live) return;
     heard = true;
     setState({ vm });
+    if (vm.state !== "none" && vm.place === "inside" && !standsVisible()) {
+      hideOutOfBand();
+    }
   };
   const follow = async () => {
     const unlisten = await listenCompanionInside(hear, ({ back, shrink }) => {
       if (!live) return;
       if (!shrink) setState({ left: { back }, enters: false });
-      else if (primaryViewStore.getState().view === COMPANION_VIEW || stoneInSight()) {
+      else if (standsVisible()) {
         toggleCompanion(true);
       }
     });
@@ -621,9 +696,9 @@ export function followCompanionInside(): () => void {
     if (!live) return;
     // What was heard meanwhile is newer.
     if (!heard) setState({ vm });
-    const stands = primaryViewStore.getState().view === COMPANION_VIEW || stoneInSight();
-    if (getState().vm.state !== "none" && !stands) {
-      await companionInsidePlace({ x: 0, y: 0, width: 0, height: 0, shown: false });
+    const current = getState().vm;
+    if (current.state !== "none" && current.place === "inside" && !standsVisible()) {
+      hideOutOfBand();
     }
   };
   follow().catch(logFailure("companion.inside.follow"));
@@ -633,6 +708,7 @@ export function followCompanionInside(): () => void {
       setState({ cameFrom: before.view, fromStone, stood: "here" });
     }
     if (view !== COMPANION_VIEW && before.view === COMPANION_VIEW) donePicking();
+    if (view !== before.view) hideIfNotStanding();
   });
   return () => {
     live = false;
@@ -647,6 +723,8 @@ export function resetCompanionInsideForTest(state: Partial<CompanionInsideStore>
   turn += 1;
   anew = null;
   asked.clear();
+  hiddenListeners.clear();
+  placeInside.reset();
   confirmed = state.window ?? false;
   setState({ ...START, ...state });
 }
