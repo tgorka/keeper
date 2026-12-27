@@ -326,12 +326,8 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
                 ) else {
                     return false;
                 };
-                crate::account_ipc::replica_matches_principal(&hq, &principal)
-                    && crate::account_move::preview_opt_in_decision_for_subject(&dir, &principal)
-                        .ok()
-                        .flatten()
-                        .as_deref()
-                        == Some("1")
+                crate::account_ipc::embedded_effective_opt_in(&dir, &principal, Some(&hq))
+                    .unwrap_or(false)
             });
             if allowed {
                 Vec::new()
@@ -871,13 +867,54 @@ pub async fn hq_pair_start() -> Result<Relayed<HqPairCodeVm>, IpcError> {
     hq()?.pair_start().await.map_err(error).map(Relayed::Here)
 }
 
-/// Redeem a code, or a pairing link, typed or pasted on this device.
-#[tauri::command]
-pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
+async fn hq_pair_redeem_with(
+    data_dir: Result<std::path::PathBuf, IpcError>,
+    code: String,
+) -> Result<HqStatusVm, IpcError> {
     if in_daemon_mode() {
         return Err(pair_refusal());
     }
-    let paired = hq()?.pair_redeem(&code).await.map_err(error);
+    let data_dir = data_dir?;
+    let service = hq()?;
+    // Invalidate any prior accountless/per-account Story S2 preview consent
+    // and bump `account_gen` across manual QR re-pairing so replacing the
+    // server or actor never inherits prior consent (Round 9, P0 #1).
+    let paired = crate::account_ipc::with_embedded_server_forget(&data_dir, async move {
+        service.pair_redeem(&code).await.map_err(error)
+    })
+    .await;
+    // Also after a failure: the pairing may be kept, and what came after it not.
+    crate::notify_permission::look();
+    let status = paired?;
+    mirror_server_url();
+    Ok(status)
+}
+
+/// Redeem a code, or a pairing link, typed or pasted on this device.
+#[tauri::command]
+pub async fn hq_pair_redeem(
+    state: tauri::State<'_, crate::ipc::AppState>,
+    code: String,
+) -> Result<HqStatusVm, IpcError> {
+    let data_dir = state
+        .platform
+        .data_dir()
+        .map_err(crate::ipc::state::to_ipc_error);
+    hq_pair_redeem_with(data_dir, code).await
+}
+
+async fn hq_pair_offer_accept_with(
+    data_dir: Result<std::path::PathBuf, IpcError>,
+) -> Result<HqStatusVm, IpcError> {
+    if in_daemon_mode() {
+        return Err(pair_refusal());
+    }
+    let data_dir = data_dir?;
+    let service = hq()?;
+    let paired = crate::account_ipc::with_embedded_server_forget(&data_dir, async move {
+        service.accept_offer().await.map_err(error)
+    })
+    .await;
     // Also after a failure: the pairing may be kept, and what came after it not.
     crate::notify_permission::look();
     let status = paired?;
@@ -887,16 +924,14 @@ pub async fn hq_pair_redeem(code: String) -> Result<HqStatusVm, IpcError> {
 
 /// Pair with the server of the link a scanned QR opened.
 #[tauri::command]
-pub async fn hq_pair_offer_accept() -> Result<HqStatusVm, IpcError> {
-    if in_daemon_mode() {
-        return Err(pair_refusal());
-    }
-    let paired = hq()?.accept_offer().await.map_err(error);
-    // Also after a failure: the pairing may be kept, and what came after it not.
-    crate::notify_permission::look();
-    let status = paired?;
-    mirror_server_url();
-    Ok(status)
+pub async fn hq_pair_offer_accept(
+    state: tauri::State<'_, crate::ipc::AppState>,
+) -> Result<HqStatusVm, IpcError> {
+    let data_dir = state
+        .platform
+        .data_dir()
+        .map_err(crate::ipc::state::to_ipc_error);
+    hq_pair_offer_accept_with(data_dir).await
 }
 
 /// Forget the link a scanned QR opened.
@@ -2324,10 +2359,12 @@ mod tests {
     async fn pairing_a_code_in_daemon_mode_is_refused() {
         crate::shell_mode::act_as_shell_for_test();
         for refused in [
-            hq_pair_redeem("0000-0000".to_owned())
+            hq_pair_redeem_with(Ok(std::path::PathBuf::new()), "0000-0000".to_owned())
                 .await
                 .expect_err("refused"),
-            hq_pair_offer_accept().await.expect_err("refused"),
+            hq_pair_offer_accept_with(Ok(std::path::PathBuf::new()))
+                .await
+                .expect_err("refused"),
         ] {
             assert_eq!(refused.message, PAIR_IN_DAEMON_MODE);
             assert_eq!(refused.code, IpcErrorCode::Unsupported);

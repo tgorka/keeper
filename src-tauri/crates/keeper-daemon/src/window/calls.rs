@@ -1357,17 +1357,37 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
         }
         "account_settings_preview" => {
             let ask: settings_preview::AccountSettingsPreviewAsk = read_args(args)?;
+            let epoch_at_entry = host.opt_in_epoch.load(std::sync::atomic::Ordering::SeqCst);
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             let subject_reader = host.subject_reader.clone();
-            blocking_with(host, move |hq| {
+            // Serialize live preview against opt-in/forget/server-forget
+            // transitions and reject stale results if `opt_in_epoch` moved
+            // (Round 9, P0 #2).
+            let _gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
+            if host.opt_in_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch_at_entry {
+                return Ok(Err(refusal(
+                    "settings_preview",
+                    "account or consent state changed while building settings preview; try again",
+                    false,
+                )));
+            }
+            let answer = blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
                 settings_preview::preview_live(&hq, &store, &data_dir, ask, subject_reader.as_ref())
                     .map_err(|detail| refusal("settings_preview", detail, false))
             })
-            .await
+            .await;
+            if host.opt_in_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch_at_entry {
+                return Ok(Err(refusal(
+                    "settings_preview",
+                    "account or consent state changed while building settings preview; try again",
+                    false,
+                )));
+            }
+            answer
         }
         "account_settings_preview_opt_in" => {
             let ask: settings_preview::OptInAsk = read_args(args)?;
@@ -1384,6 +1404,16 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 return Ok(Err(refusal(
                     "settings_preview_opt_in",
                     "server or account state changed while updating settings preview; try again",
+                    false,
+                )));
+            }
+            // Check protected-store admission AFTER acquiring `_gate` and BEFORE
+            // any silent `verify_pairing_subject()` HTTP attestation or keyring
+            // persistence (Round 9, P1 #5).
+            if !crate::state::may_work_now(&data_dir) {
+                return Ok(Err(refusal(
+                    "locked",
+                    crate::state::locked_sentence(),
                     false,
                 )));
             }

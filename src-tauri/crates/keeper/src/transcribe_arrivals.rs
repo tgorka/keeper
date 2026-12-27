@@ -168,22 +168,25 @@ fn resolve_embedded_device_for_principal(
     account: &str,
     principal: &crate::account_move::PreviewPrincipal,
 ) -> Option<String> {
-    // Validate principal-scoped consent FIRST before inspecting either a live
-    // `settings_owner` replica grant or any legacy cached `account.<id>.device_id`
-    // row, so a surviving grant or cached ID after an account switch/crash can
-    // never leak the previous person's device binding (P1 #6).
-    let opted_in = crate::account_move::preview_opt_in_decision_for_subject(dir, principal)
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("1");
+    // Validate principal-scoped consent AND active pairing ownership FIRST
+    // before inspecting either a live `settings_owner` replica grant or any
+    // legacy cached `account.<id>.device_id` row, so a surviving grant or
+    // cached ID after an account switch/crash can never leak the previous
+    // person's device binding (P1 #6, Round 9 P0 #1).
+    let hq = crate::hq_ipc::service();
+    let ownership = hq.as_ref().map(|service| service.pairing_ownership());
+    let expected_subject =
+        crate::account_ipc::expected_subject_for_pairing(principal, ownership.as_ref())?;
+    let opted_in =
+        crate::account_move::preview_opt_in_decision_for_expected(dir, expected_subject.as_deref())
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
     if !opted_in {
         return None;
     }
-    if let Some(hq) = crate::hq_ipc::service() {
-        if !crate::account_ipc::replica_matches_principal(&hq, principal) {
-            return None;
-        }
+    if let Some(hq) = hq {
         let personal = hq
             .domains()
             .borrow()
@@ -215,9 +218,12 @@ fn resolve_embedded_device_for_principal(
     if let Some(id) = crate::account_move::bound_id(dir, account) {
         return Some(id);
     }
-    crate::account_move::preview_bound_device_decision_for_subject(dir, principal)
-        .ok()
-        .flatten()
+    crate::account_move::preview_bound_device_decision_for_expected(
+        dir,
+        expected_subject.as_deref(),
+    )
+    .ok()
+    .flatten()
 }
 
 fn this_device_at(platform: &dyn Platform, dir: &Path, account_toml: &Path) -> Option<String> {
@@ -447,6 +453,35 @@ fn power() -> Option<bool> {
     on_mains("")
 }
 
+/// Fast checkpoint revalidation for queued/in-flight automatic arrival jobs
+/// (`Job::check` during audio hearing and voice-bank re-embedding, Round 9 P1 #6):
+/// verifies the protected store is unlocked AND the current principal/consent/
+/// pairing still authorizes `of.device`.
+pub(crate) fn is_authorized_for_job(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    of: &Arriving,
+) -> bool {
+    is_authorized_for_job_at(
+        platform,
+        data_dir,
+        &crate::account_ipc::descriptor_path(data_dir),
+        of,
+    )
+}
+
+fn is_authorized_for_job_at(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    account_toml: &Path,
+    of: &Arriving,
+) -> bool {
+    if !crate::ipc::state::may_work_now(data_dir) {
+        return false;
+    }
+    this_device_at(platform, data_dir, account_toml).as_deref() == Some(of.device.as_str())
+}
+
 /// Whether the drive is still named for this Mac under the current verified
 /// principal and active opt-in consent (Round 8, P1 #6).
 pub(crate) fn is_still_ours(platform: &dyn Platform, data_dir: &Path, of: &Arriving) -> bool {
@@ -464,10 +499,7 @@ fn is_still_ours_at(
     account_toml: &Path,
     of: &Arriving,
 ) -> bool {
-    if !crate::ipc::state::may_work_now(data_dir) {
-        return false;
-    }
-    if this_device_at(platform, data_dir, account_toml).as_deref() != Some(of.device.as_str()) {
+    if !is_authorized_for_job_at(platform, data_dir, account_toml, of) {
         return false;
     }
     match drives::read(platform, data_dir, &of.device, false, Vec::new()) {

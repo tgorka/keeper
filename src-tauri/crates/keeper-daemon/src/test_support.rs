@@ -182,12 +182,85 @@ pub(crate) async fn holding_opened_with_subject(
     sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
     subject_hash: Option<&str>,
 ) -> Arc<Hq> {
+    holding_opened_with_pairing_actor(
+        at,
+        data_dir,
+        domain,
+        "ana",
+        seed,
+        routes,
+        opener,
+        sign_in,
+        subject_hash.is_some(),
+        subject_hash,
+    )
+    .await
+    .0
+}
+
+struct CountingPaired {
+    inner: Paired,
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Platform for CountingPaired {
+    fn data_dir(&self) -> Result<PathBuf, CoreError> {
+        self.inner.data_dir()
+    }
+    fn keychain_set(&self, key: &str, item: &str) -> Result<(), CoreError> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.keychain_set(key, item)
+    }
+    fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
+        self.inner.keychain_get(key)
+    }
+    fn keychain_delete(&self, key: &str) -> Result<(), CoreError> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.keychain_delete(key)
+    }
+    fn open_url(&self, url: &str) -> Result<(), CoreError> {
+        self.inner.open_url(url)
+    }
+    fn notify(
+        &self,
+        title: &str,
+        body: &str,
+        target: &keeper_core::vm::NotifyTarget,
+    ) -> Result<(), CoreError> {
+        self.inner.notify(title, body, target)
+    }
+    fn sidecar_path(&self, name: &str) -> Result<PathBuf, CoreError> {
+        self.inner.sidecar_path(name)
+    }
+    fn exclude_from_backup(&self, path: &Path) -> Result<(), CoreError> {
+        self.inner.exclude_from_backup(path)
+    }
+    fn set_badge_count(&self, count: Option<u32>) -> Result<(), CoreError> {
+        self.inner.set_badge_count(count)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn holding_opened_with_pairing_actor(
+    at: (&str, &str),
+    data_dir: &Path,
+    domain: &str,
+    actor: &str,
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
+    opener: Arc<dyn keeper_ports::Opener>,
+    sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
+    bound: bool,
+    subject_hash: Option<&str>,
+) -> (Arc<Hq>, Arc<std::sync::atomic::AtomicUsize>) {
     use keeper_ports::Replica as _;
     let server = keeper_ports::server::ServerUrl::parse(at.0)
         .expect("url")
         .expect("an address");
     keeper_core::registry::set_agents_server_url(data_dir, Some(&server)).expect("server");
-    let path = keeper_hq_client::databases::replica(data_dir, &server, domain, "ana");
+    let path = keeper_hq_client::databases::replica(data_dir, &server, domain, actor);
     std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
     let replica = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
         database: domain.to_owned(),
@@ -201,16 +274,23 @@ pub(crate) async fn holding_opened_with_subject(
     replica.close();
     replica.join();
     seed(&keeper_hq_client::databases::replica(
-        data_dir, &server, domain, "ana",
+        data_dir, &server, domain, actor,
     ));
-    let mut item = json!({"token": at.1, "actorId": "ana", "clientId": "dev1", "name": "x"});
+    let mut item = json!({"token": at.1, "actorId": actor, "clientId": "dev1", "name": "x"});
+    if bound {
+        item["bound"] = json!({"attestedAtMs": 1, "windowMs": 86_400_000});
+    }
     if let Some(hash) = subject_hash {
         item["subjectHash"] = json!(hash);
     }
-    let device = Paired {
-        dir: data_dir.to_path_buf(),
-        key: format!("agents-server/{}", server.as_str()),
-        item: item.to_string().into(),
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let device = CountingPaired {
+        inner: Paired {
+            dir: data_dir.to_path_buf(),
+            key: format!("agents-server/{}", server.as_str()),
+            item: item.to_string().into(),
+        },
+        writes: Arc::clone(&writes),
     };
     let hq = Hq::new(
         Arc::new(device),
@@ -226,7 +306,7 @@ pub(crate) async fn holding_opened_with_subject(
         assert!(Instant::now() < deadline, "{domain}'s replica did not open");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    hq
+    (hq, writes)
 }
 
 /// The agents server the test `Hq` is paired with: nothing answers there.
@@ -437,6 +517,7 @@ pub struct Discovers {
     more: std::sync::Mutex<serde_json::Map<String, serde_json::Value>>,
     /// What a sign-in of [`SignedIn`]'s is answered: whether it is taken.
     takes: tokio::sync::watch::Sender<Option<bool>>,
+    attest_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Discovers {
@@ -466,7 +547,14 @@ impl Discovers {
             store: std::sync::Mutex::default(),
             more: std::sync::Mutex::default(),
             takes: tokio::sync::watch::Sender::new(None),
+            attest_calls: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    /// Number of `POST /clients/self/attest` requests received by this mock.
+    #[must_use]
+    pub fn attest_calls(&self) -> usize {
+        self.attest_calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// [`Self::of`], and the domain of a group beside it.
@@ -670,6 +758,8 @@ mod discovers {
             })
         }
         fn attest<'a>(&'a self, _: &'a ServerUrl, _: &'a str, _: &'a str) -> Answer<'a, Attested> {
+            self.attest_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             unreachable()
         }
         fn enrolments<'a>(&'a self, _: &'a ServerUrl, _: &'a str) -> Answer<'a, Vec<Enrolment>> {

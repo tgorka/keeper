@@ -208,6 +208,7 @@ pub(crate) enum PreviewPrincipal {
 /// eligible for `principal`:
 /// - `None` (accountless opt-in) is ONLY eligible under `NoAccountConfigured`.
 /// - `Some(expected)` is ONLY eligible under `SignedIn(cur)` with `cur == expected`.
+#[cfg(test)]
 pub(crate) fn preview_subject_matches(
     data_dir: &Path,
     principal: &PreviewPrincipal,
@@ -224,6 +225,7 @@ pub(crate) fn preview_subject_matches(
 /// but the stored consenting principal hash is ineligible for `principal`
 /// (wrong person, signed out, or accountless opt-in after an account was
 /// configured), returns `Ok(None)` fail-closed.
+#[cfg(test)]
 pub(crate) fn preview_opt_in_decision_for_subject(
     data_dir: &Path,
     principal: &PreviewPrincipal,
@@ -235,8 +237,46 @@ pub(crate) fn preview_opt_in_decision_for_subject(
     Ok(raw)
 }
 
+/// Expected-subject-verified Story S2 opt-in lookup (supports both OIDC
+/// `(iss, sub)` hashes and manual `(server, actor_id)` hashes).
+pub(crate) fn preview_opt_in_decision_for_expected(
+    data_dir: &Path,
+    expected_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    let raw = preview_opt_in_decision(data_dir)?;
+    if raw.as_deref() == Some("1")
+        && preview_subject_decision(data_dir)?.as_deref() != expected_subject
+    {
+        return Ok(None);
+    }
+    Ok(raw)
+}
+
+/// Expected-subject-verified Story S2 machine fingerprint lookup.
+pub(crate) fn preview_machine_decision_for_expected(
+    data_dir: &Path,
+    expected_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    if preview_subject_decision(data_dir)?.as_deref() != expected_subject {
+        return Ok(None);
+    }
+    preview_machine_decision(data_dir)
+}
+
+/// Expected-subject-verified Story S2 bound device ID lookup.
+pub(crate) fn preview_bound_device_decision_for_expected(
+    data_dir: &Path,
+    expected_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    if preview_subject_decision(data_dir)?.as_deref() != expected_subject {
+        return Ok(None);
+    }
+    preview_bound_device_decision(data_dir)
+}
+
 /// Principal-verified Story S2 machine fingerprint lookup: returns `Ok(None)`
 /// whenever the stored consenting principal hash is ineligible for `principal`.
+#[cfg(test)]
 pub(crate) fn preview_machine_decision_for_subject(
     data_dir: &Path,
     principal: &PreviewPrincipal,
@@ -249,6 +289,7 @@ pub(crate) fn preview_machine_decision_for_subject(
 
 /// Principal-verified Story S2 bound device ID lookup: returns `Ok(None)`
 /// whenever the stored consenting principal hash is ineligible for `principal`.
+#[cfg(test)]
 pub(crate) fn preview_bound_device_decision_for_subject(
     data_dir: &Path,
     principal: &PreviewPrincipal,
@@ -1942,6 +1983,105 @@ mod tests {
             preview_bound_device_decision(dir.path()).expect("bound cleared"),
             None,
             "embedded opt-out must delete cached bound device ID"
+        );
+
+        // 5. Round 9 (P1 #4): `current_preview_principal_at` MUST read OIDC
+        //    sessions strictly via `keychain_get_readonly` and NEVER call the
+        //    mutating `keychain_get` path (which migrates Linux credentials).
+        struct ReadonlyOnlyPlatform {
+            dir: std::path::PathBuf,
+            items: std::collections::HashMap<String, String>,
+        }
+        impl Platform for ReadonlyOnlyPlatform {
+            fn data_dir(&self) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn keychain_set(&self, _: &str, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Err(keeper_core::error::CoreError::Unsupported(
+                    "mutating keychain_set forbidden in read-only principal lookup".to_owned(),
+                ))
+            }
+            fn keychain_get(
+                &self,
+                _: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Err(keeper_core::error::CoreError::Unsupported(
+                    "mutating keychain_get forbidden in read-only principal lookup".to_owned(),
+                ))
+            }
+            fn keychain_get_readonly(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Ok(self.items.get(key).cloned())
+            }
+            fn keychain_delete(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Err(keeper_core::error::CoreError::Unsupported(
+                    "mutating keychain_delete forbidden in read-only principal lookup".to_owned(),
+                ))
+            }
+            fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(
+                &self,
+                _: &str,
+            ) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+        }
+        let dir_ro = tempfile::tempdir().expect("tempdir ro");
+        let ro_toml = dir_ro.path().join("account.toml");
+        let toml_text = "version = 1\nid = \"acme\"\nname = \"Acme\"\n\n[auth]\nissuer = \"https://id.example\"\nclient_id = \"keeper\"\n\n[config]\nurl = \"https://git.example/acme/config.git\"\nbranch = \"main\"\n";
+        std::fs::write(&ro_toml, toml_text).expect("write valid descriptor");
+        let parsed = keeper_core::org_account::descriptor::load_readonly_nofollow(&ro_toml)
+            .expect("parse")
+            .expect("some");
+        let stored_session = keeper_core::org_account::session::StoredSession::new(
+            &parsed,
+            keeper_core::org_account::session::SessionDraft {
+                iss: "https://id.example".to_owned(),
+                sub: "alice".to_owned(),
+                login: "alice".to_owned(),
+                display_name: "Alice".to_owned(),
+                email: None,
+                roles: Vec::new(),
+                access_token: "tok".to_owned(),
+                refresh_token: None,
+                access_expires_ms: Some(i64::MAX),
+                id_token: String::new(),
+                sign_in: Some("s1".to_owned()),
+            },
+        );
+        let mut items = std::collections::HashMap::new();
+        items.insert(
+            keeper_core::org_account::session::session_key("acme"),
+            serde_json::to_string(&stored_session).expect("serialize session"),
+        );
+        let ro_platform = ReadonlyOnlyPlatform {
+            dir: dir_ro.path().to_path_buf(),
+            items,
+        };
+        let expected_alice =
+            crate::account_ipc::preview_subject_hash("https://id.example", "alice");
+        assert_eq!(
+            crate::account_ipc::current_preview_principal_at(&ro_platform, &ro_toml),
+            Ok(PreviewPrincipal::SignedIn(expected_alice)),
+            "principal lookup must succeed via keychain_get_readonly without calling keychain_get"
         );
     }
 }

@@ -1339,9 +1339,10 @@ impl Hq {
         };
         let stored = serde_json::to_string(&record).map_err(json_sentence)?;
         self.platform.keychain_set(&keychain_key(server), &stored)?;
-        let subject_mirror = record.subject_hash.clone();
+        let ownership =
+            crate::pairing_ownership_of(Some(server), Some(&record), inner.authorization.removed);
         inner.pairing = Some(record);
-        self.set_pairing_subject_state(subject_mirror);
+        self.set_pairing_ownership_state(ownership);
         Ok(true)
     }
 
@@ -1369,8 +1370,13 @@ impl Hq {
                     tracing::warn!(%error, "the agents server pairing could not be kept")
                 }
             }
+            let ownership = crate::pairing_ownership_of(
+                Some(server),
+                Some(&record),
+                inner.authorization.removed,
+            );
             inner.pairing = Some(record);
-            self.set_pairing_subject_state(None);
+            self.set_pairing_ownership_state(ownership);
         }
         self.consider_sign_in();
     }

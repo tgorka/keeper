@@ -397,21 +397,6 @@ pub enum AccountPrincipalState {
 /// `Err(())` when the descriptor or secret store could not be read.
 pub type SubjectReader = Arc<dyn Fn() -> Result<AccountPrincipalState, ()> + Send + Sync>;
 
-/// Returns `true` ONLY when `stored_subject` is eligible for `principal`:
-/// - `None` (accountless opt-in) is ONLY eligible when `NoAccountConfigured`.
-/// - `Some(expected)` is ONLY eligible when `SignedIn(cur)` with `cur == expected`.
-#[must_use]
-pub(crate) fn subject_matches_principal(
-    stored_subject: Option<&str>,
-    principal: &AccountPrincipalState,
-) -> bool {
-    match (stored_subject, principal) {
-        (None, AccountPrincipalState::NoAccountConfigured) => true,
-        (Some(expected), AccountPrincipalState::SignedIn(cur)) => cur == expected,
-        _ => false,
-    }
-}
-
 /// Reads the current [`AccountPrincipalState`] strictly read-only from
 /// `account_toml` (bounded, symlink-refusing via `load_readonly_nofollow`) and
 /// `secrets` (verifying `Binding::session` so a stale session from another
@@ -441,20 +426,49 @@ pub(crate) fn read_principal_state_readonly(
     ))
 }
 
-/// Checks whether `hq`'s active agents-server pairing belongs to `principal`
-/// (Round 8, P0 #1):
-/// - `SignedIn(cur)` requires `hq.pairing_subject_hash() == Some(cur)`.
-/// - `NoAccountConfigured` requires `hq.pairing_subject_hash().is_none()`
-///   (manual QR pairing only; never an OIDC-enrolled previous person's replica).
+/// Resolves the required `ACCOUNT_SETTINGS_PREVIEW_SUBJECT` value for
+/// `(principal, ownership)`, or `None` when the combination is disqualified
+/// (Round 9, P0 #1):
+/// - `SignedIn(cur)` requires `VerifiedOidc { subject_hash == cur }`.
+/// - `NoAccountConfigured` requires `Manual { server, actor_id }` (bound to
+///   `preview_manual_subject_hash(server, actor_id)`) or `Unpaired` (`None`).
+///   An `UnverifiedOidc` or `VerifiedOidc` pairing is NEVER accepted under
+///   `NoAccountConfigured`.
 /// - `SignedOut` never matches.
-pub(crate) fn replica_matches_principal(hq: &Hq, principal: &AccountPrincipalState) -> bool {
-    match principal {
-        AccountPrincipalState::NoAccountConfigured => hq.pairing_subject_hash().is_none(),
-        AccountPrincipalState::SignedOut => false,
-        AccountPrincipalState::SignedIn(cur) => {
-            hq.pairing_subject_hash().as_deref() == Some(cur.as_str())
-        }
+pub(crate) fn expected_subject_for_pairing(
+    principal: &AccountPrincipalState,
+    ownership: &keeper_hq_client::PairingOwnership,
+) -> Option<Option<String>> {
+    match (principal, ownership) {
+        (
+            AccountPrincipalState::SignedIn(cur),
+            keeper_hq_client::PairingOwnership::VerifiedOidc { subject_hash },
+        ) if subject_hash == cur => Some(Some(cur.clone())),
+        (
+            AccountPrincipalState::NoAccountConfigured,
+            keeper_hq_client::PairingOwnership::Manual { server, actor_id },
+        ) => Some(Some(
+            keeper_core::org_account::session::preview_manual_subject_hash(server, actor_id),
+        )),
+        (
+            AccountPrincipalState::NoAccountConfigured,
+            keeper_hq_client::PairingOwnership::Unpaired,
+        ) => Some(None),
+        _ => None,
     }
+}
+
+/// Checks whether a stored `ACCOUNT_SETTINGS_PREVIEW_SUBJECT` value is
+/// authorized for BOTH `principal` AND `ownership` (Round 9, P0 #1).
+pub(crate) fn consent_matches_pairing(
+    stored_subject: Option<&str>,
+    principal: &AccountPrincipalState,
+    ownership: &keeper_hq_client::PairingOwnership,
+) -> bool {
+    let Some(expected) = expected_subject_for_pairing(principal, ownership) else {
+        return false;
+    };
+    stored_subject == expected.as_deref()
 }
 
 /// `keeperd`'s `Hq`, and whether its start has ended (opened, failed, or
@@ -570,10 +584,11 @@ impl DaemonHq {
                         Err(_) => return false,
                     };
                     match (self.subject_reader)() {
-                        Ok(principal) => {
-                            subject_matches_principal(stored_subject.as_deref(), &principal)
-                                && replica_matches_principal(&hq, &principal)
-                        }
+                        Ok(principal) => consent_matches_pairing(
+                            stored_subject.as_deref(),
+                            &principal,
+                            &hq.pairing_ownership(),
+                        ),
                         Err(()) => false,
                     }
                 })();

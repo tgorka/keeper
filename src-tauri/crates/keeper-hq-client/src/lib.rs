@@ -180,6 +180,46 @@ pub enum HqError {
     Io(#[from] std::io::Error),
 }
 
+/// Positive ownership classification of this `Hq`'s active agents-server
+/// pairing so Story S2 preview, consent policies, and arrivals never conflate
+/// unpaired, manual QR pairing, unverified legacy OIDC credentials, and
+/// server-verified OIDC credentials (Round 9, P0 #1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairingOwnership {
+    /// No active pairing (or device has been removed by the server).
+    Unpaired,
+    /// Paired manually with a code/QR (`bound == None`); scoped to `(server, actor_id)`.
+    Manual { server: String, actor_id: String },
+    /// Enrolled/adopted via OIDC (`bound == Some(_)`) before `subject_hash`
+    /// was recorded and not yet server-attested with a principal hash.
+    UnverifiedOidc,
+    /// Enrolled or attested via OIDC with a server-verified SHA-256 `(iss, sub)` hash.
+    VerifiedOidc { subject_hash: String },
+}
+
+pub(crate) fn pairing_ownership_of(
+    server: Option<&ServerUrl>,
+    pairing: Option<&Pairing>,
+    removed: bool,
+) -> PairingOwnership {
+    if removed {
+        return PairingOwnership::Unpaired;
+    }
+    let (Some(server), Some(pairing)) = (server, pairing) else {
+        return PairingOwnership::Unpaired;
+    };
+    if let Some(subject_hash) = pairing.subject_hash.clone() {
+        PairingOwnership::VerifiedOidc { subject_hash }
+    } else if pairing.bound.is_some() {
+        PairingOwnership::UnverifiedOidc
+    } else {
+        PairingOwnership::Manual {
+            server: server.as_str().to_owned(),
+            actor_id: pairing.actor_id.clone(),
+        }
+    }
+}
+
 /// What a device keeps of its pairing with one server, in the keychain.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -518,12 +558,12 @@ pub struct Hq {
     lifecycle: tokio::sync::Mutex<()>,
     /// Short sections only, never across an await.
     inner: Mutex<Inner>,
-    /// Mirror of `inner.pairing.as_ref().and_then(|p| p.subject_hash.clone())`
+    /// Mirror of `pairing_ownership_of(inner.server, inner.pairing, inner.authorization.removed)`
     /// kept behind its own leaf lock so consent policies can verify replica
     /// ownership without ever taking `self.inner`.
-    pairing_subject: Mutex<Option<String>>,
-    /// Monotonic counter bumped whenever `inner.pairing` or its `subject_hash`
-    /// changes so `UnitExclusionPolicy::generation` invalidates immediately.
+    pairing_ownership: Mutex<PairingOwnership>,
+    /// Monotonic counter bumped whenever `inner.pairing`, `inner.server`, or
+    /// `inner.authorization.removed` changes pairing ownership.
     pairing_subject_gen: AtomicU64,
     contacts: Arc<Contacts>,
     status: watch::Sender<HqStatusVm>,
@@ -741,7 +781,7 @@ impl Hq {
             device_host: Box::new(device_host),
             lifecycle: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner::default()),
-            pairing_subject: Mutex::new(None),
+            pairing_ownership: Mutex::new(PairingOwnership::Unpaired),
             pairing_subject_gen: AtomicU64::new(0),
             contacts: Arc::default(),
             status,
@@ -857,19 +897,30 @@ impl Hq {
         Some((server.as_str().to_owned(), state_dir))
     }
 
-    /// Updates the lock-free pairing-subject mirror and bumps the pairing
+    /// Updates the lock-free pairing-ownership mirror and bumps the pairing
     /// generation counter so consent policies re-evaluate immediately.
-    pub(crate) fn set_pairing_subject_state(&self, subject: Option<String>) {
-        *lock(&self.pairing_subject) = subject;
+    pub(crate) fn set_pairing_ownership_state(&self, ownership: PairingOwnership) {
+        *lock(&self.pairing_ownership) = ownership;
         self.pairing_subject_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Positive ownership classification of this device's active agents-server
+    /// pairing (unpaired, manual `(server, actor_id)`, unverified legacy OIDC,
+    /// or server-verified OIDC `subject_hash`).
+    pub fn pairing_ownership(&self) -> PairingOwnership {
+        lock(&self.pairing_ownership).clone()
     }
 
     /// The SHA-256 `(iss, sub)` subject hash of the OIDC principal whose
     /// sign-in enrolled or attested this device's active agents-server pairing
-    /// (`None` when unpaired, paired via QR code without OIDC sign-in, or an
-    /// older pairing not yet attested with principal binding).
+    /// (`Some` ONLY when [`Self::pairing_ownership`] is [`PairingOwnership::VerifiedOidc`]).
     pub fn pairing_subject_hash(&self) -> Option<String> {
-        lock(&self.pairing_subject).clone()
+        match lock(&self.pairing_ownership).clone() {
+            PairingOwnership::VerifiedOidc { subject_hash } => Some(subject_hash),
+            PairingOwnership::Unpaired
+            | PairingOwnership::Manual { .. }
+            | PairingOwnership::UnverifiedOidc => None,
+        }
     }
 
     /// Monotonic counter bumped whenever this `Hq` installs, replaces, clears,
@@ -1310,11 +1361,11 @@ impl Hq {
             inner.server = server.clone();
             inner.address_refused = address_refused;
             inner.pairing = pairing.clone();
-            self.set_pairing_subject_state(
-                pairing
-                    .as_ref()
-                    .and_then(|pairing| pairing.subject_hash.clone()),
-            );
+            self.set_pairing_ownership_state(pairing_ownership_of(
+                server.as_ref(),
+                pairing.as_ref(),
+                authorization.removed,
+            ));
             inner.holder = Some(match (&holding, &pairing) {
                 (Some(server), Some(pairing)) => HqHolderVm::Person {
                     server: server.as_str().to_owned(),
@@ -1323,7 +1374,15 @@ impl Hq {
                 },
                 _ => HqHolderVm::Nobody,
             });
+            let removed_changed = inner.authorization.removed != authorization.removed;
             inner.authorization = authorization.clone();
+            if removed_changed {
+                self.set_pairing_ownership_state(pairing_ownership_of(
+                    inner.server.as_ref(),
+                    inner.pairing.as_ref(),
+                    inner.authorization.removed,
+                ));
+            }
             inner.waiting_stale = waiting_stale;
             inner.domains = domains;
             inner.private_stale = private_stale;
@@ -2416,7 +2475,15 @@ impl Hq {
                     }
                 }
             }
+            let removed_changed = inner.authorization.removed != authorization.removed;
             inner.authorization = authorization.clone();
+            if removed_changed {
+                self.set_pairing_ownership_state(pairing_ownership_of(
+                    inner.server.as_ref(),
+                    inner.pairing.as_ref(),
+                    inner.authorization.removed,
+                ));
+            }
             if !kept {
                 let task = self.keep_later(generation, data_dir.clone(), server.clone(), less);
                 inner.tasks.push(task);

@@ -33,20 +33,30 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::daemon_hq::{
-    replica_matches_principal, subject_matches_principal, AccountPrincipalState, SubjectReader,
+    consent_matches_pairing, expected_subject_for_pairing, AccountPrincipalState, SubjectReader,
 };
 use crate::state::{locked_sentence, may_work_now, StateStore};
 
+/// Resolves the current [`AccountPrincipalState`] from `subject_reader` (or
+/// `NoAccountConfigured` when no reader is wired).
+fn read_current_principal(
+    subject_reader: Option<&SubjectReader>,
+) -> Result<AccountPrincipalState, ()> {
+    match subject_reader {
+        Some(reader) => reader(),
+        None => Ok(AccountPrincipalState::NoAccountConfigured),
+    }
+}
+
 /// Returns `Ok(true)` ONLY when `wire/state.db` explicitly records opt-in
-/// (`"1"`), the stored consenting subject hash matches the current
-/// [`AccountPrincipalState`] read via `subject_reader`, AND `hq`'s active
-/// agents-server pairing belongs to that same principal (Round 8, P0 #1):
-/// - `stored_subject == None` is ONLY eligible under `NoAccountConfigured`
-///   with an unbound (`pairing_subject_hash().is_none()`) pairing.
-/// - `stored_subject == Some(expected)` is ONLY eligible under `SignedIn(cur)`
-///   with `cur == expected` AND `hq.pairing_subject_hash() == Some(cur)`.
-/// - Any read error, missing reader for a subject-scoped row, or replica-owner
-///   mismatch fails closed.
+/// (`"1"`) AND the stored consenting subject hash matches the required subject
+/// for `(principal, hq.pairing_ownership())` (Round 9, P0 #1):
+/// - `SignedIn(cur)` requires `VerifiedOidc { cur }` AND `stored == Some(cur)`.
+/// - `NoAccountConfigured` requires `Manual { server, actor_id }` with
+///   `stored == Some(preview_manual_subject_hash(server, actor_id))`, or
+///   `Unpaired` with `stored == None`.
+/// - `UnverifiedOidc` and `VerifiedOidc` are NEVER accepted under
+///   `NoAccountConfigured`, and `SignedOut` never matches.
 fn effective_opt_in_for_hq(
     hq: &Hq,
     store: &StateStore,
@@ -63,16 +73,14 @@ fn effective_opt_in_for_hq(
     let stored_subject = store
         .try_account_settings_preview_subject()
         .map_err(|error| error.to_string())?;
-    match subject_reader {
-        Some(reader) => match reader() {
-            Ok(principal) => Ok(
-                subject_matches_principal(stored_subject.as_deref(), &principal)
-                    && replica_matches_principal(hq, &principal),
-            ),
-            Err(()) => Ok(false),
-        },
-        None => Ok(stored_subject.is_none() && hq.pairing_subject_hash().is_none()),
-    }
+    let Ok(principal) = read_current_principal(subject_reader) else {
+        return Ok(false);
+    };
+    Ok(consent_matches_pairing(
+        stored_subject.as_deref(),
+        &principal,
+        &hq.pairing_ownership(),
+    ))
 }
 
 /// Arguments to `window.call("account_settings_preview_opt_in")`.
@@ -416,18 +424,19 @@ pub fn set_opt_in(
     }
     let machine = validate_machine_fingerprint(ask.machine.as_deref())?;
     let subject = validate_subject_hash(ask.subject.as_deref())?;
-    if ask.enabled {
+    let effective_subject = if ask.enabled {
         // Validate identity path (no symlink) before persisting opt-in.
         let _ = read_device_id_nofollow(data_dir)?;
-        // Enforce strict principal binding AND active replica ownership before
-        // persisting opt-in:
-        // - If an OIDC account is configured and signed in, `subject` MUST be
-        //   present and match that exact principal.
-        // - If an OIDC account is configured and signed out, opt-in is refused.
-        // - If no account is configured, `subject` MUST be absent.
-        // - Whenever a personal domain is already open on `hq`, `hq`'s active
-        //   pairing MUST belong to that same principal so Person B can never
-        //   enable preview over Person A's open replica (Round 8, P0 #1).
+        // Enforce strict principal binding AND active pairing ownership before
+        // persisting opt-in (Round 9, P0 #1):
+        // - `SignedIn(cur)` requires caller `subject == Some(cur)` AND either
+        //   `VerifiedOidc { cur }` or `Unpaired` (with no personal domain open).
+        // - `NoAccountConfigured` requires caller `subject == None` AND either
+        //   `Manual { server, actor_id }` (binding consent to
+        //   `preview_manual_subject_hash(server, actor_id)`) or `Unpaired`.
+        //   Legacy `UnverifiedOidc` and `VerifiedOidc` pairings are ALWAYS
+        //   refused under `NoAccountConfigured`.
+        // - `SignedOut` is always refused.
         let verified_principal = match subject_reader {
             Some(reader) => match reader() {
                 Ok(AccountPrincipalState::NoAccountConfigured) => {
@@ -471,18 +480,49 @@ pub fn set_opt_in(
                 AccountPrincipalState::NoAccountConfigured
             }
         };
-        if personal_domain(hq).is_some() && !replica_matches_principal(hq, &verified_principal) {
-            return Err(
-                "this device's agents server is not signed in as the current account yet; wait for sign-in to finish and try again"
-                    .to_owned(),
-            );
+        let ownership = hq.pairing_ownership();
+        match &verified_principal {
+            AccountPrincipalState::NoAccountConfigured => {
+                match expected_subject_for_pairing(&verified_principal, &ownership) {
+                    Some(bound_subject) => bound_subject,
+                    None => {
+                        return Err(
+                            "this device's agents server is paired to an account; forget this server or sign in before enabling settings preview"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            AccountPrincipalState::SignedIn(cur) => match &ownership {
+                keeper_hq_client::PairingOwnership::VerifiedOidc { subject_hash }
+                    if subject_hash == cur =>
+                {
+                    Some(cur.clone())
+                }
+                keeper_hq_client::PairingOwnership::Unpaired if personal_domain(hq).is_none() => {
+                    Some(cur.clone())
+                }
+                _ => {
+                    return Err(
+                        "this device's agents server is not signed in as the current account yet; wait for sign-in to finish and try again"
+                            .to_owned(),
+                    );
+                }
+            },
+            AccountPrincipalState::SignedOut => {
+                return Err(
+                    "Sign in to your account before enabling account settings preview.".to_owned(),
+                );
+            }
         }
-    }
+    } else {
+        None
+    };
     store
         .set_account_settings_preview_opt_in_for_subject(
             ask.enabled,
             machine.as_deref(),
-            subject.as_deref(),
+            effective_subject.as_deref(),
         )
         .map_err(|error| error.to_string())?;
     if !ask.enabled {
@@ -539,6 +579,15 @@ pub fn preview_live(
         return Err(locked_sentence().to_owned());
     }
 
+    // Capture a consistent epoch + principal snapshot BEFORE inspecting local
+    // or replica state so any concurrent sign-out, forget, lock, or pairing
+    // replacement mid-preview discards stale results (Round 9, P0 #2).
+    let epoch_before = (
+        crate::state::preview_consent_generation(),
+        keeper_keyed::transition_count(),
+        hq.pairing_generation(),
+    );
+    let principal_before = read_current_principal(subject_reader);
     let opted_in = effective_opt_in_for_hq(hq, store, subject_reader)?;
     let cached_bound_id = if opted_in {
         store
@@ -681,6 +730,28 @@ pub fn preview_live(
     } else {
         cached_bound_id
     };
+
+    // Validate consistent lock, consent, pairing, and principal state BEFORE
+    // publishing preview results; discard any stale snapshot (Round 9, P0 #2).
+    if !may_work_now(data_dir) {
+        return Err(locked_sentence().to_owned());
+    }
+    let epoch_after = (
+        crate::state::preview_consent_generation(),
+        keeper_keyed::transition_count(),
+        hq.pairing_generation(),
+    );
+    let principal_after = read_current_principal(subject_reader);
+    let opted_in_after = effective_opt_in_for_hq(hq, store, subject_reader)?;
+    if epoch_after != epoch_before
+        || principal_after != principal_before
+        || opted_in_after != opted_in
+    {
+        return Err(
+            "account or consent state changed while building settings preview; try again"
+                .to_owned(),
+        );
+    }
 
     Ok(AccountSettingsPreviewAnswer {
         opted_in,

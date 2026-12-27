@@ -2198,3 +2198,324 @@ async fn s2_daemon_queued_opt_in_is_rejected_after_server_forget() {
     drop(headless.stop().await);
     hq.shutdown().await;
 }
+
+/// Round 9 (P0 #1, P0 #2, P1 #5):
+/// 1. Legacy OIDC pairing (`bound = Some(_)`, `subject_hash = None` ->
+///    `PairingOwnership::UnverifiedOidc`) MUST be refused under
+///    `NoAccountConfigured` (never accepted as accountless), AND manual QR
+///    accountless consent binds strictly to `(server, actor_id)` so replacing
+///    the actor invalidates old consent automatically.
+/// 2. `preview_live` MUST discard a stale snapshot when principal/consent
+///    changes mid-preview.
+/// 3. Locked `account_settings_preview_opt_in` with a supplied `subject` on an
+///    upgraded legacy OIDC pairing MUST fail closed BEFORE calling
+///    `verify_pairing_subject()`, making 0 `attest` requests and 0 keychain
+///    writes.
+#[tokio::test]
+async fn s2_round9_legacy_oidc_manual_binding_stale_preview_and_locked_attest_guard() {
+    use crate::daemon_hq::AccountPrincipalState;
+
+    let subject_a = crate::state::preview_subject_hash("https://id.example", "alice");
+    let subject_b = crate::state::preview_subject_hash("https://id.example", "bob");
+
+    // 1a. Legacy OIDC pairing (`bound = true, subject_hash = None`) is
+    //     classified as `UnverifiedOidc` and NEVER accepted as accountless.
+    let hub_legacy = Hub::new();
+    let dir_legacy = private_dir();
+    let (opener_l, opened_l) = FaithfulHubOpener::new(hub_legacy.clone(), "dev1");
+    let routes_l = Discovers::opening(ACTOR, "dev1", DOMAIN);
+    let (hq_legacy, writes_legacy) = crate::test_support::holding_opened_with_pairing_actor(
+        (TEST_SERVER, "keeper-test"),
+        dir_legacy.path(),
+        DOMAIN,
+        ACTOR,
+        |_| (),
+        Arc::clone(&routes_l) as Arc<dyn keeper_hq_client::routes::Routes>,
+        Arc::new(opener_l),
+        Arc::new(crate::test_support::SignedIn),
+        true,
+        None,
+    )
+    .await;
+    assert_eq!(
+        hq_legacy.pairing_ownership(),
+        keeper_hq_client::PairingOwnership::UnverifiedOidc
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while hq_legacy.domain_link(DOMAIN).is_none() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lock_l = DataLock::acquire(dir_legacy.path(), "legacy oidc test").expect("lock");
+    let store_l = StateStore::open(&lock_l).expect("state store");
+    let no_account: crate::daemon_hq::SubjectReader =
+        Arc::new(|| Ok(AccountPrincipalState::NoAccountConfigured));
+
+    // Seed a remote row into the legacy OIDC replica to prove it never leaks.
+    {
+        let link = hq_legacy.domain_link(DOMAIN).expect("link");
+        link.source
+            .replica
+            .subscribe(keeper_ports::Unit::of("settings_owner", ACTOR))
+            .expect("subscribe for test");
+        let mut row = serde_json::Map::new();
+        row.insert("id".into(), Value::String("*/ui.start_view".into()));
+        row.insert("owner_actor".into(), Value::String(ACTOR.into()));
+        row.insert("device".into(), Value::String("*".into()));
+        row.insert("key".into(), Value::String("ui.start_view".into()));
+        row.insert("value".into(), Value::String("chat".into()));
+        row.insert("value_blob".into(), Value::Null);
+        row.insert("revision".into(), json!(1));
+        row.insert("updated_by_client".into(), Value::String("dev1".into()));
+        row.insert("updated_at_ms".into(), json!(10));
+        hub_legacy.put(VALUES, row);
+        for rep in opened_l
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            rep.sync_now();
+        }
+    }
+
+    let legacy_err = crate::window::settings_preview::set_opt_in(
+        &hq_legacy,
+        &store_l,
+        dir_legacy.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: None,
+            subject: None,
+        },
+        100,
+        Some(&no_account),
+    )
+    .expect_err("legacy OIDC pairing must be refused under NoAccountConfigured");
+    assert!(
+        legacy_err.contains("paired to an account"),
+        "unexpected refusal: {legacy_err}"
+    );
+    // Even if accountless opt-in was forced into wire/state.db, preview_live
+    // MUST stay strictly local-only and expose ZERO rows from legacy OIDC replica.
+    store_l
+        .set_account_settings_preview_opt_in_for_subject(true, None, None)
+        .expect("force accountless opt-in");
+    let legacy_preview = crate::window::settings_preview::preview_live(
+        &hq_legacy,
+        &store_l,
+        dir_legacy.path(),
+        crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        Some(&no_account),
+    )
+    .expect("preview on legacy OIDC");
+    assert!(!legacy_preview.opted_in);
+    assert!(legacy_preview
+        .report
+        .entries
+        .iter()
+        .all(|e| e.key != "ui.start_view"));
+    assert_eq!(
+        crate::window::settings_preview::bound_device_id(
+            &hq_legacy,
+            &store_l,
+            dir_legacy.path(),
+            Some(&no_account),
+        )
+        .expect("bound"),
+        None
+    );
+
+    // 1b. Manual QR pairing binds accountless consent to `(server, actor_id)`;
+    //     replacing the actor invalidates old accountless consent immediately.
+    let dir_m = private_dir();
+    let (opener_m1, _opened_m1) = FaithfulHubOpener::new(Hub::new(), "dev1");
+    let (hq_m1, _) = crate::test_support::holding_opened_with_pairing_actor(
+        (TEST_SERVER, "keeper-test"),
+        dir_m.path(),
+        DOMAIN,
+        "ana",
+        |_| (),
+        Discovers::opening("ana", "dev1", DOMAIN),
+        Arc::new(opener_m1),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(
+        hq_m1.pairing_ownership(),
+        keeper_hq_client::PairingOwnership::Manual {
+            server: TEST_SERVER.to_owned(),
+            actor_id: "ana".to_owned(),
+        }
+    );
+    let lock_m = DataLock::acquire(dir_m.path(), "manual actor binding test").expect("lock");
+    let store_m = StateStore::open(&lock_m).expect("store");
+    crate::window::settings_preview::set_opt_in(
+        &hq_m1,
+        &store_m,
+        dir_m.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: None,
+            subject: None,
+        },
+        110,
+        Some(&no_account),
+    )
+    .expect("manual opt-in for ana");
+    let expected_ana_hash =
+        keeper_core::org_account::session::preview_manual_subject_hash(TEST_SERVER, "ana");
+    assert_eq!(
+        store_m
+            .try_account_settings_preview_subject()
+            .expect("read stored manual hash")
+            .as_deref(),
+        Some(expected_ana_hash.as_str()),
+        "manual opt-in must bind consent to (server, actor_id)"
+    );
+    assert!(
+        crate::window::settings_preview::preview_live(
+            &hq_m1,
+            &store_m,
+            dir_m.path(),
+            crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+            Some(&no_account),
+        )
+        .expect("preview for ana")
+        .opted_in
+    );
+
+    // Replace manual pairing with actor `bob` on the same server -> old
+    // accountless consent for `ana` is immediately disqualified!
+    let dir_m2 = private_dir();
+    let (opener_m2, _opened_m2) = FaithfulHubOpener::new(Hub::new(), "dev1");
+    let (hq_m2, _) = crate::test_support::holding_opened_with_pairing_actor(
+        (TEST_SERVER, "keeper-test"),
+        dir_m2.path(),
+        DOMAIN,
+        "bob",
+        |_| (),
+        Discovers::opening("bob", "dev1", DOMAIN),
+        Arc::new(opener_m2),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+        false,
+        None,
+    )
+    .await;
+    assert!(
+        !crate::window::settings_preview::preview_live(
+            &hq_m2,
+            &store_m,
+            dir_m.path(),
+            crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+            Some(&no_account),
+        )
+        .expect("preview after manual actor replacement")
+        .opted_in,
+        "manual consent bound to ana must be disqualified once paired as bob"
+    );
+
+    // 2. Stale mid-preview snapshot discard (P0 #2): a `subject_reader` that
+    //    switches from Person A to Person B between initial admission and
+    //    pre-return revalidation causes `preview_live` to discard the report.
+    let dir_s = private_dir();
+    let (opener_s, _opened_s) = FaithfulHubOpener::new(Hub::new(), "dev1");
+    let hq_s = crate::test_support::holding_opened_with_subject(
+        (TEST_SERVER, "keeper-test"),
+        dir_s.path(),
+        DOMAIN,
+        |_| (),
+        Discovers::opening(ACTOR, "dev1", DOMAIN),
+        Arc::new(opener_s),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+        Some(&subject_a),
+    )
+    .await;
+    let lock_s = DataLock::acquire(dir_s.path(), "stale preview test").expect("lock");
+    let store_s = StateStore::open(&lock_s).expect("store");
+    store_s
+        .set_account_settings_preview_opt_in_for_subject(true, None, Some(&subject_a))
+        .expect("opt-in Alice");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let switching_reader: crate::daemon_hq::SubjectReader = {
+        let calls = Arc::clone(&calls);
+        let a = subject_a.clone();
+        let b = subject_b.clone();
+        Arc::new(move || {
+            // First 2 reads (principal_before + effective_opt_in_for_hq before
+            // replica inspection) see Alice; post-inspect validation sees Bob.
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n < 2 {
+                Ok(AccountPrincipalState::SignedIn(a.clone()))
+            } else {
+                Ok(AccountPrincipalState::SignedIn(b.clone()))
+            }
+        })
+    };
+    let stale_err = crate::window::settings_preview::preview_live(
+        &hq_s,
+        &store_s,
+        dir_s.path(),
+        crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        Some(&switching_reader),
+    )
+    .expect_err("mid-preview principal transition must discard stale snapshot");
+    assert!(
+        stale_err.contains("changed while building settings preview"),
+        "unexpected stale-preview error: {stale_err}"
+    );
+
+    // 3. Locked opt-in with supplied `subject` on upgraded legacy OIDC pairing
+    //    MUST fail closed BEFORE silent `verify_pairing_subject()` (P1 #5):
+    //    0 `attest` HTTP requests and 0 keychain writes!
+    drop(store_l);
+    drop(lock_l);
+    let writes_before = writes_legacy.load(std::sync::atomic::Ordering::SeqCst);
+    let attest_before = routes_l.attest_calls();
+    let lock_headless =
+        Arc::new(DataLock::acquire(dir_legacy.path(), "locked attest test").expect("lock"));
+    let store_h = StateStore::open(&lock_headless).expect("store");
+    store_h
+        .set_many(&[
+            ("daemon.mode", "daemon".to_owned()),
+            ("wire.enabled", "1".to_owned()),
+        ])
+        .expect("seed daemon mode");
+    drop(store_h);
+    let headless_l = Headless::start_holding(
+        lock_headless,
+        keeper_wire::Limits::default(),
+        DaemonHq::started(Arc::clone(&hq_legacy), dir_legacy.path()),
+    )
+    .expect("headless starts");
+    let ch_l = attach(&headless_l, report()).await;
+    {
+        let _shut = crate::state::test_shut::shut(dir_legacy.path());
+        let locked_err = call(
+            &ch_l,
+            "account_settings_preview_opt_in",
+            json!({"enabled": true, "subject": subject_a}),
+        )
+        .await
+        .expect_err("locked opt-in with subject must fail closed");
+        assert_eq!(locked_err["reason"], "locked");
+        assert_eq!(
+            routes_l.attest_calls(),
+            attest_before,
+            "locked opt-in MUST NOT invoke silent attest HTTP call"
+        );
+        assert_eq!(
+            writes_legacy.load(std::sync::atomic::Ordering::SeqCst),
+            writes_before,
+            "locked opt-in MUST NOT write to keychain"
+        );
+    }
+
+    drop(ch_l);
+    drop(headless_l.stop().await);
+    hq_s.shutdown().await;
+    hq_m2.shutdown().await;
+    hq_m1.shutdown().await;
+    hq_legacy.shutdown().await;
+}

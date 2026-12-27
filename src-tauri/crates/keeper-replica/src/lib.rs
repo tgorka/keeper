@@ -118,16 +118,34 @@ pub trait UnitExclusionPolicy: Send + Sync {
     fn may_work_now(&self) -> bool {
         true
     }
+    /// Scope keys controlled by this policy whose presence in `_syncular_units`
+    /// triggers live transport-boundary `excluded_scope_keys()` revalidation
+    /// even when the process generation counter did not change (Round 9, P1 #3).
+    fn managed_scope_keys(&self) -> &[&'static str] {
+        &["settings_owner"]
+    }
+}
+
+/// Live transport-boundary consent guard captured at unit reconciliation.
+struct ConsentGuard {
+    policy: Arc<dyn UnitExclusionPolicy>,
+    admitted_gen: u64,
+    admitted_excluded: Vec<String>,
+    /// `true` whenever any scope key in `policy.managed_scope_keys()` is
+    /// registered in `SyncClient` (or `units()` could not be inspected), so
+    /// `GatedTransport::check()` revalidates `policy.excluded_scope_keys()`
+    /// live even if the process generation counter did not increment.
+    has_sensitive_units: bool,
 }
 
 /// The client's transport behind a gate and an origin check.
 pub(crate) struct GatedTransport {
     inner: HostTransport,
     open: Arc<AtomicBool>,
-    /// Optional live consent guard `(policy, admitted_generation)` checked
-    /// before sending network pull requests AND before returning pull
-    /// responses to `SyncClient`.
-    consent_guard: Option<(Arc<dyn UnitExclusionPolicy>, u64)>,
+    /// Optional live consent guard checked before sending network pull
+    /// requests, before returning pull responses, AND before admitting inbound
+    /// WebSocket frames to `SyncClient`.
+    consent_guard: Option<ConsentGuard>,
     /// The replica's server; `None` for a replica that never links.
     origin: Option<url::Origin>,
     /// The object store the server last announced for this database.
@@ -155,17 +173,25 @@ impl GatedTransport {
                 "this replica's network is closed",
             ));
         }
-        if let Some((policy, expected_gen)) = &self.consent_guard {
-            if !policy.may_work_now() {
+        if let Some(guard) = &self.consent_guard {
+            if !guard.policy.may_work_now() {
                 return Err(TransportError::new(
                     CLOSED,
                     "this device's protected store is locked",
                 ));
             }
-            if policy.generation() != *expected_gen {
+            if guard.policy.generation() != guard.admitted_gen {
                 return Err(TransportError::new(
                     CONSENT_CHANGED,
                     "consent decision changed during sync round",
+                ));
+            }
+            if guard.has_sensitive_units
+                && guard.policy.excluded_scope_keys() != guard.admitted_excluded
+            {
+                return Err(TransportError::new(
+                    CONSENT_CHANGED,
+                    "authoritative consent eligibility changed during sync round",
                 ));
             }
         }
@@ -1321,7 +1347,7 @@ impl Owner {
         // Evaluate consent policy and reconcile persisted registrations (both
         // explicit AND window-held, completed AND pending) BEFORE `open`
         // returns and BEFORE any network pull runs.
-        let mut admitted_guard: Option<(Arc<dyn UnitExclusionPolicy>, u64)> = None;
+        let mut admitted_guard: Option<ConsentGuard> = None;
         let excluded_at_open = if let Some(policy) = &exclusion_policy {
             let mut settled = None;
             for _ in 0..4 {
@@ -1331,7 +1357,14 @@ impl Owner {
                     .release_units_matching_scope_keys(&excluded)
                     .map_err(ReplicaError::Client)?;
                 if policy.generation() == gen_before {
-                    admitted_guard = Some((Arc::clone(policy), gen_before));
+                    let has_sensitive_units =
+                        Self::client_has_sensitive_units(&client, policy.as_ref());
+                    admitted_guard = Some(ConsentGuard {
+                        policy: Arc::clone(policy),
+                        admitted_gen: gen_before,
+                        admitted_excluded: excluded.clone(),
+                        has_sensitive_units,
+                    });
                     settled = Some(excluded);
                     break;
                 }
@@ -1359,6 +1392,10 @@ impl Owner {
         client
             .subscribe_many(units_to_subscribe)
             .map_err(ReplicaError::Client)?;
+        if let Some(guard) = transport.consent_guard.as_mut() {
+            guard.has_sensitive_units =
+                Self::client_has_sensitive_units(&client, guard.policy.as_ref());
+        }
         let outbox = client.status_snapshot().outbox;
         let link = if linked {
             LinkState::Connecting
@@ -1400,10 +1437,13 @@ impl Owner {
             #[cfg(test)]
             inbound_binary_dropped: 0,
         };
-        // Re-verify consent generation after `subscribe_many` so any opt-out
-        // racing initial unit subscription is reconciled before returning.
-        if let Some((policy, expected_gen)) = &owner.transport.consent_guard {
-            if policy.generation() != *expected_gen {
+        // Re-verify consent generation and live exclusions after `subscribe_many`
+        // so any opt-out racing initial unit subscription is reconciled before returning.
+        if let Some(guard) = &owner.transport.consent_guard {
+            if guard.policy.generation() != guard.admitted_gen
+                || (guard.has_sensitive_units
+                    && guard.policy.excluded_scope_keys() != guard.admitted_excluded)
+            {
                 owner.reconcile_excluded_units()?;
             }
         }
@@ -1412,11 +1452,23 @@ impl Owner {
         Ok(owner)
     }
 
+    fn client_has_sensitive_units(client: &SyncClient, policy: &dyn UnitExclusionPolicy) -> bool {
+        let managed = policy.managed_scope_keys();
+        if managed.is_empty() {
+            return false;
+        }
+        client.units().map_or(true, |units| {
+            units
+                .iter()
+                .any(|unit| managed.iter().any(|key| unit.scopes.contains_key(*key)))
+        })
+    }
+
     /// Reconcile persisted registrations (explicit and window-held) against
     /// `self.exclusion_policy` and bind `self.transport.consent_guard` to the
-    /// verified generation BEFORE any network pull or WebSocket open runs.
-    /// Returns `Err` (aborting network activity fail-closed) if reconciliation
-    /// fails or consent keeps mutating.
+    /// verified generation and exclusion set BEFORE any network pull or
+    /// WebSocket open runs. Returns `Err` (aborting network activity
+    /// fail-closed) if reconciliation fails or consent keeps mutating.
     fn reconcile_excluded_units(&mut self) -> Result<(), ReplicaError> {
         let Some(policy) = self.exclusion_policy.as_ref().map(Arc::clone) else {
             return Ok(());
@@ -1439,7 +1491,14 @@ impl Owner {
                 ));
             }
             if policy.generation() == gen_before {
-                self.transport.consent_guard = Some((policy, gen_before));
+                let has_sensitive_units =
+                    Self::client_has_sensitive_units(&self.client, policy.as_ref());
+                self.transport.consent_guard = Some(ConsentGuard {
+                    policy,
+                    admitted_gen: gen_before,
+                    admitted_excluded: excluded,
+                    has_sensitive_units,
+                });
                 return Ok(());
             }
         }
@@ -1578,7 +1637,12 @@ impl Owner {
                     self.client
                         .subscribe(unit.scopes)
                         .map(|_| ())
-                        .map_err(ReplicaError::Client)
+                        .map_err(ReplicaError::Client)?;
+                    if let Some(guard) = self.transport.consent_guard.as_mut() {
+                        guard.has_sensitive_units =
+                            Self::client_has_sensitive_units(&self.client, guard.policy.as_ref());
+                    }
+                    Ok(())
                 })();
                 let _ = reply.send(outcome);
             }
@@ -1613,6 +1677,10 @@ impl Owner {
                         .client
                         .set_window(&window_base(&base), &units)
                         .map_err(ReplicaError::Client)?;
+                    if let Some(guard) = self.transport.consent_guard.as_mut() {
+                        guard.has_sensitive_units =
+                            Self::client_has_sensitive_units(&self.client, guard.policy.as_ref());
+                    }
                     self.dirty |= !matches!(effects.sync, SyncIntent::None);
                     Ok(())
                 })();
@@ -2161,11 +2229,11 @@ impl Owner {
         // If consent changed mid-round, immediately reconcile excluded units
         // and mark dirty so the next round pulls only allowed units without
         // triggering network backoff.
-        let consent_aborted = self
-            .transport
-            .consent_guard
-            .as_ref()
-            .is_some_and(|(policy, admitted_gen)| policy.generation() != *admitted_gen);
+        let consent_aborted = self.transport.consent_guard.as_ref().is_some_and(|guard| {
+            guard.policy.generation() != guard.admitted_gen
+                || (guard.has_sensitive_units
+                    && guard.policy.excluded_scope_keys() != guard.admitted_excluded)
+        });
         if consent_aborted {
             if let Err(error) = self.reconcile_excluded_units() {
                 self.schedule.round_done(
@@ -6032,6 +6100,70 @@ pub(crate) mod tests {
                 .iter()
                 .any(|u| u.scopes.contains_key("settings_owner")),
             "consent change on inbound WS delta must reconcile excluded settings_owner immediately"
+        );
+        owner.stop();
+
+        // Case 1b (Round 9, P1 #3): Authoritative principal/consent eligibility
+        // flips off WITHOUT incrementing `policy.gen` (simulating an out-of-band
+        // descriptor corruption or external Keychain session swap) while
+        // `settings_owner` is admitted -> `take_frames()` MUST STILL drop the
+        // live WS binary delta BEFORE `on_realtime_binary`, close the socket,
+        // and reconcile `settings_owner` out of `_syncular_units`.
+        policy.opted_in.store(true, Ordering::SeqCst);
+        policy.gen.fetch_add(1, Ordering::SeqCst);
+        {
+            let (wake_seed, _woken_seed) = mpsc::channel();
+            let mut seed = Owner::open_with_policy(
+                &spec,
+                Arc::new(AtomicBool::new(true)),
+                wake_seed,
+                Some(Arc::clone(&policy) as Arc<dyn UnitExclusionPolicy>),
+            )
+            .expect("seed open 1b");
+            ask(&mut seed, |reply| {
+                Command::Subscribe(Unit::of("settings_owner", "ana"), reply)
+            });
+            seed.stop();
+        }
+        let (wake1b, _woken1b) = mpsc::channel();
+        let mut owner = Owner::open_with_policy(
+            &spec,
+            Arc::new(AtomicBool::new(true)),
+            wake1b,
+            Some(Arc::clone(&policy) as Arc<dyn UnitExclusionPolicy>),
+        )
+        .expect("reopen for case 1b");
+        owner.new_socket().expect("connect ws #1b");
+        sent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server sent ws #1b binary delta");
+        // Flip opted_in WITHOUT touching `policy.gen`!
+        policy.opted_in.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while owner.inbound_binary_dropped == 0 && Instant::now() < deadline {
+            owner.take_frames();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            owner.inbound_binary_dropped, 1,
+            "out-of-band consent loss WITHOUT generation increment must still drop live WS binary delta"
+        );
+        assert_eq!(
+            owner.inbound_binary_admitted, 0,
+            "out-of-band consent loss must never admit binary delta to on_realtime_binary"
+        );
+        assert!(
+            !owner.connected(),
+            "out-of-band consent loss on inbound WS delta must release the socket"
+        );
+        assert!(
+            !owner
+                .client
+                .units()
+                .expect("units")
+                .iter()
+                .any(|u| u.scopes.contains_key("settings_owner")),
+            "out-of-band consent loss must reconcile excluded settings_owner immediately"
         );
         owner.stop();
 
