@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use keeper_core::platform::Platform;
 use keeper_core::vm::{IpcError, RecordingHitVm};
 use keeper_files::recordings::{Arrival, Holding};
 use keeper_hq_client::arrivals::{
@@ -180,6 +181,9 @@ fn resolve_embedded_device_for_principal(
         return None;
     }
     if let Some(hq) = crate::hq_ipc::service() {
+        if !crate::account_ipc::replica_matches_principal(&hq, principal) {
+            return None;
+        }
         let personal = hq
             .domains()
             .borrow()
@@ -216,11 +220,12 @@ fn resolve_embedded_device_for_principal(
         .flatten()
 }
 
-fn this_device(dir: &Path) -> Option<String> {
+fn this_device_at(platform: &dyn Platform, dir: &Path, account_toml: &Path) -> Option<String> {
     if !crate::ipc::state::may_work_now(dir) {
         return None;
     }
-    let account = crate::account_ipc::descriptor()?.id;
+    let account =
+        keeper_core::org_account::descriptor::load_readonly_nofollow(account_toml).ok()??;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
         return match crate::relay::call_blocking_as::<Option<String>>(
@@ -231,8 +236,13 @@ fn this_device(dir: &Path) -> Option<String> {
             _ => None,
         };
     }
-    let principal = crate::account_ipc::current_preview_principal();
-    resolve_embedded_device_for_principal(dir, &account, &principal)
+    let principal =
+        crate::account_ipc::current_preview_principal_at(platform, account_toml).ok()?;
+    resolve_embedded_device_for_principal(dir, &account.id, &principal)
+}
+
+fn this_device(platform: &dyn Platform, dir: &Path) -> Option<String> {
+    this_device_at(platform, dir, &crate::account_ipc::descriptor_path(dir))
 }
 
 /// One drive as it was read: [`keeper_daemon::window::arrivals::ArrivalsDrive`], which
@@ -251,13 +261,15 @@ struct Drive {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod drives {
+    use keeper_core::platform::Platform;
     use keeper_daemon::window::arrivals::{self, ArrivalsAsk, ArrivalsDrive};
 
-    use super::Drive;
+    use super::{this_device, Drive, NOT_BOUND};
 
     /// The person's own drives on this Mac; with `recordings`, what arrived in those
     /// it is named for, and what each of `folders` holds.
     pub(super) fn read(
+        platform: &dyn Platform,
         dir: &std::path::Path,
         device: &str,
         recordings: bool,
@@ -268,7 +280,7 @@ mod drives {
             recordings,
             folders,
         };
-        let read = asked(dir, &ask)?.into_iter().map(|of| Drive {
+        let read = asked(platform, dir, &ask)?.into_iter().map(|of| Drive {
             id: of.id,
             name: of.name,
             folder: of.folder,
@@ -280,7 +292,11 @@ mod drives {
         Ok(read.collect())
     }
 
-    fn asked(dir: &std::path::Path, ask: &ArrivalsAsk) -> Result<Vec<ArrivalsDrive>, String> {
+    fn asked(
+        platform: &dyn Platform,
+        dir: &std::path::Path,
+        ask: &ArrivalsAsk,
+    ) -> Result<Vec<ArrivalsDrive>, String> {
         if !crate::ipc::state::may_work_now(dir) {
             return Err(crate::ipc::state::locked_sentence().to_owned());
         }
@@ -288,6 +304,9 @@ mod drives {
             let args = serde_json::to_value(ask).map_err(|error| error.to_string())?;
             return crate::relay::call_blocking_as("arrivals_read", args)
                 .map_err(|error| error.message);
+        }
+        if this_device(platform, dir).as_deref() != Some(ask.device.as_str()) {
+            return Err(NOT_BOUND.to_owned());
         }
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
@@ -298,6 +317,7 @@ mod drives {
     }
 
     pub(super) fn say(
+        platform: &dyn Platform,
         dir: &std::path::Path,
         device: &str,
         drive: &str,
@@ -315,6 +335,9 @@ mod drives {
                 .map(drop)
                 .map_err(|error| error.message);
         }
+        if this_device(platform, dir).as_deref() != Some(device) {
+            return Err(NOT_BOUND.to_owned());
+        }
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
@@ -325,9 +348,12 @@ mod drives {
 /// Nothing transcribes there, so nobody asks.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod drives {
+    use keeper_core::platform::Platform;
+
     use super::Drive;
 
     pub(super) fn read(
+        _platform: &dyn Platform,
         _dir: &std::path::Path,
         _device: &str,
         _recordings: bool,
@@ -337,6 +363,7 @@ mod drives {
     }
 
     pub(super) fn say(
+        _platform: &dyn Platform,
         _dir: &std::path::Path,
         _device: &str,
         _drive: &str,
@@ -420,12 +447,30 @@ fn power() -> Option<bool> {
     on_mains("")
 }
 
-/// Whether the drive is still named for this Mac.
-pub(crate) fn is_still_ours(data_dir: &Path, of: &Arriving) -> bool {
+/// Whether the drive is still named for this Mac under the current verified
+/// principal and active opt-in consent (Round 8, P1 #6).
+pub(crate) fn is_still_ours(platform: &dyn Platform, data_dir: &Path, of: &Arriving) -> bool {
+    is_still_ours_at(
+        platform,
+        data_dir,
+        &crate::account_ipc::descriptor_path(data_dir),
+        of,
+    )
+}
+
+fn is_still_ours_at(
+    platform: &dyn Platform,
+    data_dir: &Path,
+    account_toml: &Path,
+    of: &Arriving,
+) -> bool {
     if !crate::ipc::state::may_work_now(data_dir) {
         return false;
     }
-    match drives::read(data_dir, &of.device, false, Vec::new()) {
+    if this_device_at(platform, data_dir, account_toml).as_deref() != Some(of.device.as_str()) {
+        return false;
+    }
+    match drives::read(platform, data_dir, &of.device, false, Vec::new()) {
         Ok(drives) => drives.iter().any(|drive| {
             drive.id == of.drive && transcriber::named(&drive.words) == Some(of.device.as_str())
         }),
@@ -449,7 +494,7 @@ fn round(app: &AppHandle) -> Result<(), String> {
     if !crate::ipc::state::may_work_now(&dir) {
         return Ok(());
     }
-    let Some(device) = this_device(&dir) else {
+    let Some(device) = this_device(state.platform.as_ref(), &dir) else {
         return Ok(());
     };
     // Nothing touches a recordings folder while something is written into one.
@@ -462,7 +507,7 @@ fn round(app: &AppHandle) -> Result<(), String> {
             .map(|wrote| (wrote.drive.clone(), wrote.folder.clone()))
             .collect()
     });
-    let mut drives = drives::read(&dir, &device, true, folders)?;
+    let mut drives = drives::read(state.platform.as_ref(), &dir, &device, true, folders)?;
     take_away(&dir, &drives);
 
     let free = || {
@@ -517,7 +562,7 @@ fn round(app: &AppHandle) -> Result<(), String> {
                 return Ok(());
             }
             // Its rows may have moved on while it came: only what they name is heard.
-            let whole = drives::read(&dir, &device, true, Vec::new())?
+            let whole = drives::read(state.platform.as_ref(), &dir, &device, true, Vec::new())?
                 .into_iter()
                 .filter(|one| one.id == drive)
                 .flat_map(|one| one.arrivals.unwrap_or_default())
@@ -687,7 +732,7 @@ fn on_disk(folder: &Path) -> std::io::Result<Vec<Holding>> {
 // Settings
 // ---------------------------------------------------------------------------
 
-fn settings_vm(dir: &Path) -> ArrivalsVm {
+fn settings_vm(platform: &dyn Platform, dir: &Path) -> ArrivalsVm {
     let refused = |refusal: &str| ArrivalsVm {
         drives: Vec::new(),
         refusal: Some(refusal.to_owned()),
@@ -695,13 +740,20 @@ fn settings_vm(dir: &Path) -> ArrivalsVm {
     if !crate::ipc::state::may_work_now(dir) {
         return refused(crate::ipc::state::locked_sentence());
     }
-    if !jobs::transcription_supported() || crate::account_ipc::descriptor().is_none() {
+    if !jobs::transcription_supported() {
         return ArrivalsVm::default();
     }
-    let Some(device) = this_device(dir) else {
+    match keeper_core::org_account::descriptor::load_readonly_nofollow(
+        &crate::account_ipc::descriptor_path(dir),
+    ) {
+        Ok(Some(_)) => {}
+        Ok(None) => return ArrivalsVm::default(),
+        Err(_) => return refused(NOT_BOUND),
+    }
+    let Some(device) = this_device(platform, dir) else {
         return refused(NOT_BOUND);
     };
-    match drives::read(dir, &device, false, Vec::new()) {
+    match drives::read(platform, dir, &device, false, Vec::new()) {
         Ok(drives) => ArrivalsVm {
             drives: drives
                 .into_iter()
@@ -726,7 +778,11 @@ fn settings_vm(dir: &Path) -> ArrivalsVm {
 #[tauri::command]
 pub async fn transcription_arrivals(state: State<'_, AppState>) -> Result<ArrivalsVm, IpcError> {
     let platform = std::sync::Arc::clone(&state.platform);
-    jobs::off_main(move || Ok(settings_vm(&jobs::data_dir(platform.as_ref())?))).await
+    jobs::off_main(move || {
+        let dir = jobs::data_dir(platform.as_ref())?;
+        Ok(settings_vm(platform.as_ref(), &dir))
+    })
+    .await
 }
 
 /// This Mac transcribes what arrives in the drive `profile_id`, or no longer does.
@@ -742,14 +798,23 @@ pub async fn transcription_arrivals_set(
         if !crate::ipc::state::may_work_now(&dir) {
             return Err(jobs::refused(crate::ipc::state::locked_sentence()));
         }
-        let device = this_device(&dir).ok_or_else(|| jobs::refused(NOT_BOUND))?;
-        drives::say(&dir, &device, &profile_id, here, now_ms()).map_err(jobs::refused)?;
+        let device =
+            this_device(platform.as_ref(), &dir).ok_or_else(|| jobs::refused(NOT_BOUND))?;
+        drives::say(
+            platform.as_ref(),
+            &dir,
+            &device,
+            &profile_id,
+            here,
+            now_ms(),
+        )
+        .map_err(jobs::refused)?;
         if here {
             come_back(Duration::from_secs(2));
         } else {
             jobs::stop_arrivals();
         }
-        Ok(settings_vm(&dir))
+        Ok(settings_vm(platform.as_ref(), &dir))
     })
     .await
 }
@@ -990,6 +1055,74 @@ mod tests {
         assert_eq!(
             resolve_embedded_device_for_principal(dir.path(), "acme", &PreviewPrincipal::SignedOut),
             None
+        );
+
+        // Round 8 (P1 #6): `is_still_ours_at` MUST re-verify current principal
+        // and fail closed when consent is absent, mismatched, or account.toml
+        // is missing/corrupt — never reusing `of.device` blindly.
+        struct TestPlatform(PathBuf);
+        impl Platform for TestPlatform {
+            fn data_dir(&self) -> Result<PathBuf, keeper_core::error::CoreError> {
+                Ok(self.0.clone())
+            }
+            fn keychain_set(&self, _: &str, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn keychain_get(
+                &self,
+                _: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Ok(None)
+            }
+            fn keychain_delete(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(&self, _: &str) -> Result<PathBuf, keeper_core::error::CoreError> {
+                Ok(self.0.clone())
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+        }
+        let platform = TestPlatform(dir.path().to_path_buf());
+        let arriving = Arriving {
+            device: "01JLEGACYALICEDEV000000000".to_owned(),
+            drive: "files-a".to_owned(),
+            id: "outside.omi.one".to_owned(),
+        };
+        assert!(
+            !is_still_ours_at(
+                &platform,
+                dir.path(),
+                &dir.path().join("account.toml"),
+                &arriving,
+            ),
+            "is_still_ours must fail closed when account.toml is absent or principal mismatches"
+        );
+        std::fs::write(dir.path().join("account.toml"), "not = [valid toml")
+            .expect("write malformed descriptor");
+        assert!(
+            !is_still_ours_at(
+                &platform,
+                dir.path(),
+                &dir.path().join("account.toml"),
+                &arriving,
+            ),
+            "is_still_ours must fail closed on malformed account.toml"
         );
     }
 }

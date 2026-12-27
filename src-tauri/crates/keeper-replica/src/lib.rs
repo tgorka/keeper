@@ -1245,6 +1245,10 @@ struct Owner {
     /// Optional live consent/exclusion policy checked on open, before every
     /// sync round/socket open, and on subscribe/set_window commands.
     exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
+    #[cfg(test)]
+    inbound_binary_admitted: usize,
+    #[cfg(test)]
+    inbound_binary_dropped: usize,
 }
 
 impl Owner {
@@ -1391,6 +1395,10 @@ impl Owner {
             settle: None,
             pull_only: false,
             exclusion_policy,
+            #[cfg(test)]
+            inbound_binary_admitted: 0,
+            #[cfg(test)]
+            inbound_binary_dropped: 0,
         };
         // Re-verify consent generation after `subscribe_many` so any opt-out
         // racing initial unit subscription is reconciled before returning.
@@ -1850,6 +1858,27 @@ impl Owner {
         if !self.settled() || !self.online() {
             return;
         }
+        // Fail closed on protected-store lock BEFORE draining WebSocket binary
+        // deltas or starting any round/socket, and apply backoff so locked
+        // replicas never spin in a tight wake loop (P1 #4, P1 #7).
+        if self
+            .exclusion_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.may_work_now())
+        {
+            self.release_socket();
+            let now = Instant::now();
+            if self.schedule.http.ready(now) {
+                self.schedule.round_done(
+                    &RoundVerdict::Unreachable(
+                        "this device's protected store is locked".to_owned(),
+                    ),
+                    now,
+                );
+            }
+            self.dirty = true;
+            return;
+        }
         self.take_frames();
         let asked = self
             .client
@@ -1914,28 +1943,76 @@ impl Owner {
     /// The frames the socket's reader queued since the last call.
     fn take_frames(&mut self) {
         for frame in self.transport.inner.take_inbound() {
-            match frame {
-                // Hello, presence and wake frames come as text; only a
-                // presence fanout changes a peer, and telling them apart
-                // here would parse each frame twice.
-                Inbound::Text(text) => {
-                    self.client.on_realtime_text(&text);
-                    if let Some(scope) = refused_presence(&text) {
-                        self.gate.refused(&scope, self.rounds_on_socket);
-                    }
-                    self.presence += 1;
-                }
-                Inbound::Binary(bytes) => {
-                    self.client.on_realtime_binary(&mut self.transport, &bytes)
-                }
-                // The socket ended under the reader (a peer close, an I/O
-                // error, a failed send): the client releases it and asks for
-                // a reconnect and a catch-up.
-                Inbound::Disconnected(error) => {
-                    self.client.realtime_lost(&mut self.transport, &error)
-                }
+            if !self.handle_inbound_frame(frame) {
+                break;
             }
         }
+    }
+
+    /// Process one inbound WebSocket frame after checking protected-store lock
+    /// and consent admission. Returns `false` when admission failed and all
+    /// remaining queued frames must be discarded without reaching Syncular
+    /// (`on_realtime_binary` commits deltas and advances the replica cursor
+    /// BEFORE acknowledging, so admission MUST run before it — P1 #4).
+    fn handle_inbound_frame(&mut self, frame: Inbound) -> bool {
+        match frame {
+            // Hello, presence and wake frames come as text; only a
+            // presence fanout changes a peer, and telling them apart
+            // here would parse each frame twice.
+            Inbound::Text(text) => {
+                if let Err(err) = self.transport.check() {
+                    self.abort_inbound_admission(&err);
+                    return false;
+                }
+                self.client.on_realtime_text(&text);
+                if let Some(scope) = refused_presence(&text) {
+                    self.gate.refused(&scope, self.rounds_on_socket);
+                }
+                self.presence += 1;
+                true
+            }
+            Inbound::Binary(bytes) => {
+                if let Err(err) = self.transport.check() {
+                    #[cfg(test)]
+                    {
+                        self.inbound_binary_dropped += 1;
+                    }
+                    self.abort_inbound_admission(&err);
+                    return false;
+                }
+                #[cfg(test)]
+                {
+                    self.inbound_binary_admitted += 1;
+                }
+                self.client.on_realtime_binary(&mut self.transport, &bytes);
+                true
+            }
+            // The socket ended under the reader (a peer close, an I/O
+            // error, a failed send): the client releases it and asks for
+            // a reconnect and a catch-up.
+            Inbound::Disconnected(error) => {
+                self.client.realtime_lost(&mut self.transport, &error);
+                true
+            }
+        }
+    }
+
+    fn abort_inbound_admission(&mut self, err: &TransportError) {
+        self.release_socket();
+        if err.code == CONSENT_CHANGED {
+            let _ = self.reconcile_excluded_units();
+        } else if self
+            .exclusion_policy
+            .as_ref()
+            .is_some_and(|policy| !policy.may_work_now())
+        {
+            let now = Instant::now();
+            if self.schedule.http.ready(now) {
+                self.schedule
+                    .round_done(&RoundVerdict::Unreachable(err.message.clone()), now);
+            }
+        }
+        self.dirty = true;
     }
 
     /// A socket of its own: whatever the last one saw is gone first, and
@@ -2044,13 +2121,30 @@ impl Owner {
             return;
         }
         // Reconcile persisted (explicit + window-held) units against the live
-        // consent policy BEFORE any network pull runs; fail closed on error.
+        // consent policy BEFORE any network pull runs; fail closed on error
+        // and schedule backoff so locked replicas never spin in a tight loop.
         if let Err(error) = self.reconcile_excluded_units() {
-            tracing::warn!(
-                database = %self.database,
-                %error,
-                "consent reconciliation failed before sync round; skipping network pull"
-            );
+            let now = Instant::now();
+            if self
+                .exclusion_policy
+                .as_ref()
+                .is_some_and(|policy| !policy.may_work_now())
+            {
+                self.release_socket();
+                tracing::debug!(
+                    database = %self.database,
+                    %error,
+                    "protected store locked before sync round; backing off"
+                );
+            } else {
+                tracing::warn!(
+                    database = %self.database,
+                    %error,
+                    "consent reconciliation failed before sync round; backing off"
+                );
+            }
+            self.schedule
+                .round_done(&RoundVerdict::Unreachable(error.to_string()), now);
             self.dirty = true;
             return;
         }
@@ -2073,7 +2167,12 @@ impl Owner {
             .as_ref()
             .is_some_and(|(policy, admitted_gen)| policy.generation() != *admitted_gen);
         if consent_aborted {
-            let _ = self.reconcile_excluded_units();
+            if let Err(error) = self.reconcile_excluded_units() {
+                self.schedule.round_done(
+                    &RoundVerdict::Unreachable(error.to_string()),
+                    Instant::now(),
+                );
+            }
             self.dirty = true;
             if matches!(
                 &outcome,
@@ -5766,14 +5865,263 @@ pub(crate) mod tests {
         assert_eq!(err.code, CLOSED);
         assert_eq!(*seen.lock().expect("seen count"), 1);
 
-        // Reset counter: while locked, `Owner::round()` MUST skip sending any
-        // network request completely.
+        // Reset counter: while locked, `Owner::round()` and `Owner::drive()`
+        // MUST skip sending any network request AND schedule exponential
+        // backoff (never returning Duration::ZERO for a tight spin loop).
         *seen.lock().expect("clear seen") = 0;
         owner.round();
         assert_eq!(
             *seen.lock().expect("seen after locked round"),
             0,
             "Owner::round() must send zero network requests while protected store is locked"
+        );
+        let wake = owner
+            .schedule
+            .next_wake(Instant::now(), owner.dirty, owner.connected())
+            .expect("backoff wake scheduled");
+        assert!(
+            wake > Duration::ZERO,
+            "locked replica must schedule non-zero backoff instead of tight spin loop, got {wake:?}"
+        );
+        // Repeated `drive()` ticks while locked stay backed off and send zero requests.
+        owner.drive();
+        owner.drive();
+        assert_eq!(
+            *seen.lock().expect("seen after locked drive"),
+            0,
+            "repeated Owner::drive() while locked must send zero requests"
+        );
+        let wake2 = owner
+            .schedule
+            .next_wake(Instant::now(), owner.dirty, owner.connected())
+            .expect("backoff wake stays scheduled");
+        assert!(wake2 > Duration::ZERO);
+        owner.stop();
+    }
+
+    /// Round 8 (P1 #4): live WebSocket `Inbound::Binary` deltas MUST be
+    /// dropped BEFORE reaching `SyncClient::on_realtime_binary` whenever the
+    /// protected store is locked OR the consent generation has changed; the
+    /// WebSocket MUST be closed, and consent changes MUST reconcile excluded
+    /// units immediately.
+    #[test]
+    fn realtime_binary_delta_dropped_when_locked_or_consent_changed() {
+        use std::sync::atomic::AtomicU64;
+        use tungstenite::Message;
+
+        struct SwitchPolicy {
+            gen: AtomicU64,
+            opted_in: AtomicBool,
+            unlocked: AtomicBool,
+        }
+        impl UnitExclusionPolicy for SwitchPolicy {
+            fn generation(&self) -> u64 {
+                self.gen.load(Ordering::SeqCst)
+            }
+            fn excluded_scope_keys(&self) -> Vec<String> {
+                if self.opted_in.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    vec!["settings_owner".to_owned()]
+                }
+            }
+            fn may_work_now(&self) -> bool {
+                self.unlocked.load(Ordering::SeqCst)
+            }
+        }
+
+        // Local WebSocket server that pushes one tagged binary delta frame to
+        // each accepted socket as soon as it connects, signaling `sent_tx`.
+        let (sent_tx, sent_rx) = mpsc::channel();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ws");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let sent_tx = sent_tx.clone();
+                std::thread::spawn(move || {
+                    let Ok(mut ws) = tungstenite::accept(stream) else {
+                        return;
+                    };
+                    let mut payload = vec![syncular_client::REALTIME_TAG_DELTA];
+                    payload.extend_from_slice(b"simulated-ssp2-binary-delta");
+                    if ws.send(Message::Binary(payload.into())).is_ok() {
+                        let _ = sent_tx.send(());
+                    }
+                    while ws.read().is_ok() {}
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut spec = linked(dir.path(), port);
+        // Empty initial units so `Owner::open_with_policy` starts with
+        // `sync_needed() == false` (Case 3 proves `on_realtime_binary` flips it).
+        spec.units.clear();
+        let policy = Arc::new(SwitchPolicy {
+            gen: AtomicU64::new(1),
+            opted_in: AtomicBool::new(true),
+            unlocked: AtomicBool::new(true),
+        });
+        // Persist a `settings_owner` unit and reopen so `sync_needed` starts
+        // `false` while `_syncular_units` holds `settings_owner`.
+        {
+            let (wake, _woken) = mpsc::channel();
+            let mut seed_owner = Owner::open_with_policy(
+                &spec,
+                Arc::new(AtomicBool::new(true)),
+                wake,
+                Some(Arc::clone(&policy) as Arc<dyn UnitExclusionPolicy>),
+            )
+            .expect("seed open");
+            ask(&mut seed_owner, |reply| {
+                Command::Subscribe(Unit::of("settings_owner", "ana"), reply)
+            });
+            seed_owner.stop();
+        }
+
+        let (wake, _woken) = mpsc::channel();
+        let mut owner = Owner::open_with_policy(
+            &spec,
+            Arc::new(AtomicBool::new(true)),
+            wake,
+            Some(Arc::clone(&policy) as Arc<dyn UnitExclusionPolicy>),
+        )
+        .expect("reopen");
+        assert!(
+            owner
+                .client
+                .units()
+                .expect("units")
+                .iter()
+                .any(|u| u.scopes.contains_key("settings_owner")),
+            "persisted settings_owner unit should be present after reopen while opted in"
+        );
+
+        // Case 1: Consent flips off while the live WS pushes a binary delta ->
+        // `take_frames()` MUST intercept and drop it BEFORE
+        // `on_realtime_binary`, close the socket, and reconcile
+        // `settings_owner` out of `_syncular_units`.
+        owner.new_socket().expect("connect ws #1");
+        sent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server sent ws #1 binary delta");
+        policy.opted_in.store(false, Ordering::SeqCst);
+        policy.gen.fetch_add(1, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while owner.inbound_binary_dropped == 0 && Instant::now() < deadline {
+            owner.take_frames();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            owner.inbound_binary_dropped, 1,
+            "live WS binary delta must be received and dropped by admission guard on consent change"
+        );
+        assert_eq!(
+            owner.inbound_binary_admitted, 0,
+            "binary delta after consent change must never reach on_realtime_binary"
+        );
+        assert!(
+            !owner.connected(),
+            "consent change on inbound WS delta must release the socket"
+        );
+        assert!(
+            !owner
+                .client
+                .units()
+                .expect("units")
+                .iter()
+                .any(|u| u.scopes.contains_key("settings_owner")),
+            "consent change on inbound WS delta must reconcile excluded settings_owner immediately"
+        );
+        owner.stop();
+
+        // Case 2a: Protected store locks while a live WS pushes a binary delta ->
+        // `take_frames()` MUST drop it BEFORE `on_realtime_binary`, release
+        // the socket, leave `sync_needed == false`, and schedule backoff.
+        policy.opted_in.store(true, Ordering::SeqCst);
+        policy.gen.fetch_add(1, Ordering::SeqCst);
+        let (wake2, _woken2) = mpsc::channel();
+        let mut owner = Owner::open_with_policy(
+            &spec,
+            Arc::new(AtomicBool::new(true)),
+            wake2,
+            Some(Arc::clone(&policy) as Arc<dyn UnitExclusionPolicy>),
+        )
+        .expect("reopen for case 2");
+        assert!(!owner.client.sync_needed());
+        owner.new_socket().expect("connect ws #2");
+        sent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server sent ws #2 binary delta");
+        policy.unlocked.store(false, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while owner.inbound_binary_dropped == 0 && Instant::now() < deadline {
+            owner.take_frames();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            owner.inbound_binary_dropped, 1,
+            "live WS binary delta while locked must be dropped by admission guard"
+        );
+        assert_eq!(
+            owner.inbound_binary_admitted, 0,
+            "binary delta while protected store locked must never reach on_realtime_binary"
+        );
+        assert!(
+            !owner.client.sync_needed(),
+            "locked replica must not pass binary delta to SyncClient"
+        );
+        assert!(
+            !owner.connected(),
+            "protected-store lock must release the WebSocket"
+        );
+        assert!(
+            owner
+                .schedule
+                .next_wake(Instant::now(), owner.dirty, owner.connected())
+                .is_some_and(|d| d > Duration::ZERO),
+            "locked replica must schedule non-zero backoff"
+        );
+
+        // Case 2b: `Owner::drive()` while locked also drops queued frames,
+        // closes any open socket, and preserves non-zero backoff without
+        // invoking `on_realtime_binary`.
+        policy.unlocked.store(true, Ordering::SeqCst);
+        owner.new_socket().expect("connect ws #2b");
+        sent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server sent ws #2b binary delta");
+        std::thread::sleep(Duration::from_millis(30));
+        policy.unlocked.store(false, Ordering::SeqCst);
+        owner.drive();
+        assert_eq!(owner.inbound_binary_admitted, 0);
+        assert!(!owner.client.sync_needed());
+        assert!(!owner.connected());
+        assert!(
+            owner
+                .schedule
+                .next_wake(Instant::now(), owner.dirty, owner.connected())
+                .is_some_and(|d| d > Duration::ZERO),
+            "drive() while locked must maintain non-zero backoff"
+        );
+
+        // Case 3 (control): When unlocked and consent is unchanged, the exact
+        // same WS binary delta DOES reach `on_realtime_binary` (incrementing
+        // `inbound_binary_admitted` and raising `sync_needed`), proving Cases
+        // 1 & 2 exercised live binary delivery.
+        policy.unlocked.store(true, Ordering::SeqCst);
+        owner.new_socket().expect("connect ws #3");
+        sent_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server sent ws #3 binary delta");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while owner.inbound_binary_admitted == 0 && Instant::now() < deadline {
+            owner.take_frames();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            owner.inbound_binary_admitted >= 1 && owner.client.sync_needed(),
+            "control check: admitted WS binary delta must reach on_realtime_binary"
         );
         owner.stop();
     }

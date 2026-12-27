@@ -111,20 +111,7 @@ pub fn bump_preview_consent_generation() -> u64 {
 /// Non-secret 64-hex SHA-256 hash identifying an OIDC principal `(iss, sub)`.
 #[must_use]
 pub fn preview_subject_hash(iss: &str, sub: &str) -> String {
-    use sha2::{Digest as _, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"keeper-settings-preview-subject-v1\0");
-    hasher.update(iss.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(sub.as_bytes());
-    let digest = hasher.finalize();
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
-    }
-    out
+    keeper_core::org_account::session::preview_subject_hash(iss, sub)
 }
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
@@ -990,12 +977,39 @@ impl StateStore {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
         if enabled {
+            let prev_subject: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    [ACCOUNT_SETTINGS_PREVIEW_SUBJECT],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| self.sqlite(error))?
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            let next_subject = subject
+                .map(str::trim)
+                .filter(|sub| !sub.is_empty())
+                .map(str::to_owned);
+            let principal_changed = prev_subject != next_subject;
             tx.execute(
                 "INSERT INTO settings(key, value) VALUES (?1, '1') \
                  ON CONFLICT(key) DO UPDATE SET value = '1'",
                 [ACCOUNT_SETTINGS_PREVIEW_OPT_IN],
             )
             .map_err(|error| self.sqlite(error))?;
+            if principal_changed {
+                // Never inherit a previous principal's cached binding or
+                // machine fingerprint across principal transitions (P0 #2).
+                tx.execute(
+                    "DELETE FROM settings WHERE key IN (?1, ?2)",
+                    [
+                        ACCOUNT_SETTINGS_BOUND_DEVICE_ID,
+                        ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+                    ],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
             if let Some(fp) = machine.map(str::trim).filter(|fp| !fp.is_empty()) {
                 tx.execute(
                     "INSERT INTO settings(key, value) VALUES (?1, ?2) \
@@ -1004,7 +1018,7 @@ impl StateStore {
                 )
                 .map_err(|error| self.sqlite(error))?;
             }
-            if let Some(sub) = subject.map(str::trim).filter(|sub| !sub.is_empty()) {
+            if let Some(sub) = next_subject.as_deref() {
                 tx.execute(
                     "INSERT INTO settings(key, value) VALUES (?1, ?2) \
                      ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -1025,11 +1039,15 @@ impl StateStore {
                 [ACCOUNT_SETTINGS_PREVIEW_OPT_IN],
             )
             .map_err(|error| self.sqlite(error))?;
+            // Delete machine fingerprint, consenting subject, AND cached bound
+            // device ID on opt-out so a disqualified binding can never survive
+            // or be returned in `OptInAnswer` (P0 #2).
             tx.execute(
-                "DELETE FROM settings WHERE key IN (?1, ?2)",
+                "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
                 [
                     ACCOUNT_SETTINGS_PREVIEW_MACHINE,
                     ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
+                    ACCOUNT_SETTINGS_BOUND_DEVICE_ID,
                 ],
             )
             .map_err(|error| self.sqlite(error))?;

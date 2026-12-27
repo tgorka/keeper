@@ -174,6 +174,27 @@ struct ForgeBindingOnly {
     binding: Binding,
 }
 
+/// Non-secret 64-hex SHA-256 hash identifying an OIDC principal `(iss, sub)`.
+/// Shared across `keeper-hq-client`, `keeper-daemon`, and `keeper` so consent,
+/// pairing ownership, and cross-mode verification agree byte-for-byte.
+#[must_use]
+pub fn preview_subject_hash(iss: &str, sub: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"keeper-settings-preview-subject-v1\0");
+    hasher.update(iss.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(sub.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 /// What every keychain item of an account begins with.
 const ITEMS: &str = "account/";
 

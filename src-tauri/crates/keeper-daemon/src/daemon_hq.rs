@@ -431,12 +431,30 @@ pub(crate) fn read_principal_state_readonly(
     };
     let session: keeper_core::org_account::session::StoredSession =
         serde_json::from_str(&raw).map_err(|_| ())?;
-    if !session.matches_binding(&keeper_core::org_account::session::Binding::session(&d)) {
+    if !session.matches_binding(&keeper_core::org_account::session::Binding::session(&d))
+        || session.check_roles(&d).is_err()
+    {
         return Ok(AccountPrincipalState::SignedOut);
     }
     Ok(AccountPrincipalState::SignedIn(
         crate::state::preview_subject_hash(&session.iss, &session.sub),
     ))
+}
+
+/// Checks whether `hq`'s active agents-server pairing belongs to `principal`
+/// (Round 8, P0 #1):
+/// - `SignedIn(cur)` requires `hq.pairing_subject_hash() == Some(cur)`.
+/// - `NoAccountConfigured` requires `hq.pairing_subject_hash().is_none()`
+///   (manual QR pairing only; never an OIDC-enrolled previous person's replica).
+/// - `SignedOut` never matches.
+pub(crate) fn replica_matches_principal(hq: &Hq, principal: &AccountPrincipalState) -> bool {
+    match principal {
+        AccountPrincipalState::NoAccountConfigured => hq.pairing_subject_hash().is_none(),
+        AccountPrincipalState::SignedOut => false,
+        AccountPrincipalState::SignedIn(cur) => {
+            hq.pairing_subject_hash().as_deref() == Some(cur.as_str())
+        }
+    }
 }
 
 /// `keeperd`'s `Hq`, and whether its start has ended (opened, failed, or
@@ -498,19 +516,30 @@ impl DaemonHq {
         let hosts_dir = data_dir.to_path_buf();
         let opt_in_dir = data_dir.to_path_buf();
         let policy_subject_reader = Arc::clone(&subject_reader);
+        let policy_hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>> =
+            Arc::new(std::sync::OnceLock::new());
+        let policy_hq_for_policy = Arc::clone(&policy_hq);
         // Story S2: generation-checked live consent policy reconciling any
         // persisted `settings_owner` registration (explicit or window-held,
         // completed or pending) BEFORE the replica owner starts or sends any
         // pull round whenever this device is locked, not explicitly opted in,
-        // or signed in as a different OIDC principal than the consenting one.
+        // or signed in as a different OIDC principal than the consenting one
+        // or the active agents-server pairing.
         struct DaemonConsentPolicy {
             data_dir: PathBuf,
             subject_reader: SubjectReader,
+            hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>>,
         }
         impl keeper_replica::UnitExclusionPolicy for DaemonConsentPolicy {
             fn generation(&self) -> u64 {
+                let hq_gen = self
+                    .hq
+                    .get()
+                    .and_then(std::sync::Weak::upgrade)
+                    .map_or(0, |hq| hq.pairing_generation());
                 crate::state::preview_consent_generation()
                     .wrapping_add(keeper_keyed::transition_count())
+                    .wrapping_add(hq_gen)
             }
             fn may_work_now(&self) -> bool {
                 crate::state::may_work_now(&self.data_dir)
@@ -520,6 +549,9 @@ impl DaemonHq {
                     if !crate::state::may_work_now(&self.data_dir) {
                         return false;
                     }
+                    let Some(hq) = self.hq.get().and_then(std::sync::Weak::upgrade) else {
+                        return false;
+                    };
                     let opted_in = crate::state::read_setting_readonly(
                         &self.data_dir,
                         crate::state::ACCOUNT_SETTINGS_PREVIEW_OPT_IN,
@@ -540,6 +572,7 @@ impl DaemonHq {
                     match (self.subject_reader)() {
                         Ok(principal) => {
                             subject_matches_principal(stored_subject.as_deref(), &principal)
+                                && replica_matches_principal(&hq, &principal)
                         }
                         Err(()) => false,
                     }
@@ -555,6 +588,7 @@ impl DaemonHq {
             keeper_replica::SyncularOpener::with_exclusion_policy(Arc::new(DaemonConsentPolicy {
                 data_dir: opt_in_dir,
                 subject_reader: policy_subject_reader,
+                hq: policy_hq_for_policy,
             }));
         let hq = Hq::new(
             platform,
@@ -564,6 +598,7 @@ impl DaemonHq {
             "keeper".to_owned(),
             move || device_hosts(&hosts_dir),
         );
+        let _ = policy_hq.set(Arc::downgrade(&hq));
         // A drive-write approval card reads the file from the drive's domain
         // under the download grant (120.2), as the app's window does.
         hq.set_card_files(Arc::new(CardFiles(Arc::downgrade(&hq))));

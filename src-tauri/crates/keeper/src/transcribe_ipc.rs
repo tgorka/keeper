@@ -1383,11 +1383,9 @@ fn transcribe(job: &Job) -> Result<PathBuf, Stop> {
         });
     }
     // Another Mac may have been chosen for the drive meanwhile, and transcribes it too.
-    if job
-        .arriving
-        .as_ref()
-        .is_some_and(|arriving| !arrivals::is_still_ours(&data_dir, arriving))
-    {
+    if job.arriving.as_ref().is_some_and(|arriving| {
+        !arrivals::is_still_ours(job.platform.as_ref(), &data_dir, arriving)
+    }) {
         return Err(Stop::GaveWay);
     }
     finish(job, &plan.out_json, &plan.out_md, &transcript, parts)?;

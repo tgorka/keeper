@@ -103,6 +103,7 @@ impl keeper_hq_client::signin::SignIn for SignedIn {
             client_id: "keeper".to_owned(),
             scopes: Vec::new(),
             sign_in: Some("1".to_owned()),
+            subject_hash: None,
         })
     }
     fn fresh_token<'a>(
@@ -167,6 +168,20 @@ pub(crate) async fn holding_opened(
     opener: Arc<dyn keeper_ports::Opener>,
     sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
 ) -> Arc<Hq> {
+    holding_opened_with_subject(at, data_dir, domain, seed, routes, opener, sign_in, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn holding_opened_with_subject(
+    at: (&str, &str),
+    data_dir: &Path,
+    domain: &str,
+    seed: impl FnOnce(&Path),
+    routes: Arc<dyn keeper_hq_client::routes::Routes>,
+    opener: Arc<dyn keeper_ports::Opener>,
+    sign_in: Arc<dyn keeper_hq_client::signin::SignIn>,
+    subject_hash: Option<&str>,
+) -> Arc<Hq> {
     use keeper_ports::Replica as _;
     let server = keeper_ports::server::ServerUrl::parse(at.0)
         .expect("url")
@@ -188,12 +203,14 @@ pub(crate) async fn holding_opened(
     seed(&keeper_hq_client::databases::replica(
         data_dir, &server, domain, "ana",
     ));
+    let mut item = json!({"token": at.1, "actorId": "ana", "clientId": "dev1", "name": "x"});
+    if let Some(hash) = subject_hash {
+        item["subjectHash"] = json!(hash);
+    }
     let device = Paired {
         dir: data_dir.to_path_buf(),
         key: format!("agents-server/{}", server.as_str()),
-        item: json!({"token": at.1, "actorId": "ana", "clientId": "dev1", "name": "x"})
-            .to_string()
-            .into(),
+        item: item.to_string().into(),
     };
     let hq = Hq::new(
         Arc::new(device),

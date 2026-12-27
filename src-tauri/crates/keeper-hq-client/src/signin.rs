@@ -87,6 +87,11 @@ pub struct AccountSignIn {
     /// `auth_time` decides neither (R1096-06). `None` signed out, or a
     /// session stored before the mark existed.
     pub sign_in: Option<String>,
+    /// Non-secret SHA-256 `(iss, sub)` hash of the signed-in OIDC principal
+    /// (`None` when signed out). Recorded on [`Pairing`] during enrolment and
+    /// attestation so Story S2 preview and arrivals can positively verify
+    /// personal-domain replica ownership.
+    pub subject_hash: Option<String>,
 }
 
 impl AccountSignIn {
@@ -94,9 +99,11 @@ impl AccountSignIn {
     fn same_account(&self, other: &AccountSignIn) -> bool {
         AccountSignIn {
             sign_in: None,
+            subject_hash: None,
             ..self.clone()
         } == AccountSignIn {
             sign_in: None,
+            subject_hash: None,
             ..other.clone()
         }
     }
@@ -186,7 +193,11 @@ impl OrgAccount {
     }
 }
 
-fn account_of(d: &AccountDescriptor, sign_in: Option<String>) -> AccountSignIn {
+fn account_of(
+    d: &AccountDescriptor,
+    sign_in: Option<String>,
+    subject_hash: Option<String>,
+) -> AccountSignIn {
     AccountSignIn {
         account: d.id.clone(),
         issuer: d.auth.issuer.clone(),
@@ -199,6 +210,7 @@ fn account_of(d: &AccountDescriptor, sign_in: Option<String>) -> AccountSignIn {
             .cloned()
             .collect(),
         sign_in,
+        subject_hash,
     }
 }
 
@@ -215,15 +227,18 @@ impl SignIn for OrgAccount {
                 },
             );
         match session {
-            Ok(Some(session)) => AccountState::SignedIn(account_of(&d, session.sign_in)),
-            Ok(None) => AccountState::SignedOut(account_of(&d, None)),
+            Ok(Some(session)) => {
+                let hash = session::preview_subject_hash(&session.iss, &session.sub);
+                AccountState::SignedIn(account_of(&d, session.sign_in, Some(hash)))
+            }
+            Ok(None) => AccountState::SignedOut(account_of(&d, None, None)),
             Err(error @ AccountError::Internal(_)) => {
                 tracing::info!(%error, "whether somebody is signed in to the account could not be read");
-                AccountState::Unread(account_of(&d, None))
+                AccountState::Unread(account_of(&d, None, None))
             }
             Err(error) => {
                 tracing::debug!(%error, "the account's session cannot sign this device in to the agents server");
-                AccountState::SignedOut(account_of(&d, None))
+                AccountState::SignedOut(account_of(&d, None, None))
             }
         }
     }
@@ -234,7 +249,7 @@ impl SignIn for OrgAccount {
             // against, or not at all: its issuer is the one the session is
             // bound to and the token endpoint is asked of (R1096-01).
             let d = (self.descriptor)().ok_or(TokenError::Changed)?;
-            if !account_of(&d, None).same_account(account) {
+            if !account_of(&d, None, None).same_account(account) {
                 return Err(TokenError::Changed);
             }
             let http = (self.http)().map_err(TokenError::Unavailable)?;
@@ -452,7 +467,7 @@ enum Attempted {
 }
 
 /// What an attestation ended in.
-enum Attest {
+pub(super) enum Attest {
     /// Attested; the next is due by this.
     Kept(Bound),
     /// Not now; try again after [`ATTEST_RETRY`].
@@ -945,8 +960,19 @@ impl Hq {
                     .or_else(|| pairing.host.clone())
             }),
         };
+        let subject_hash = match state {
+            AccountState::SignedIn(account) => account.subject_hash.clone(),
+            _ => None,
+        };
         match self
-            .keep_enrolled(server, enrolled, started_from, &sent_host, enrolled_host)
+            .keep_enrolled(
+                server,
+                enrolled,
+                started_from,
+                &sent_host,
+                enrolled_host,
+                subject_hash,
+            )
             .await
         {
             Ok(()) => Attempted::Kept,
@@ -978,6 +1004,7 @@ impl Hq {
         started_from: Option<String>,
         sent_host: &str,
         enrolled_host: Option<String>,
+        subject_hash: Option<String>,
     ) -> Result<(), HqError> {
         let lifecycle = self.lifecycle.lock().await;
         let key = keychain_key(server);
@@ -1016,6 +1043,7 @@ impl Hq {
             }),
             host: known_host(sent_host),
             enrolled_host,
+            subject_hash,
         };
         let mut authorization = Authorization::listed(
             enrolled.discovery.databases.clone(),
@@ -1146,7 +1174,7 @@ impl Hq {
         }
     }
 
-    async fn attest(&self, generation: u64) -> Attest {
+    pub(super) async fn attest(&self, generation: u64) -> Attest {
         let state = self.sign_in.account();
         let account = match &state {
             AccountState::SignedIn(account) => account,
@@ -1206,7 +1234,13 @@ impl Hq {
                     window_ms: if window > 0 { window } else { ATTEST_WINDOW_MS },
                 };
                 match self
-                    .keep_attested(generation, &server, &pairing, bound)
+                    .keep_attested(
+                        generation,
+                        &server,
+                        &pairing,
+                        bound,
+                        account.subject_hash.as_deref(),
+                    )
                     .await
                 {
                     Ok(true) => {
@@ -1289,6 +1323,7 @@ impl Hq {
         server: &ServerUrl,
         pairing: &Pairing,
         bound: Bound,
+        subject_hash: Option<&str>,
     ) -> Result<bool, HqError> {
         let _lifecycle = self.lifecycle.lock().await;
         let mut inner = lock(&self.inner);
@@ -1297,11 +1332,16 @@ impl Hq {
         }
         let record = Pairing {
             bound: Some(bound),
+            subject_hash: subject_hash
+                .map(str::to_owned)
+                .or_else(|| pairing.subject_hash.clone()),
             ..pairing.clone()
         };
         let stored = serde_json::to_string(&record).map_err(json_sentence)?;
         self.platform.keychain_set(&keychain_key(server), &stored)?;
+        let subject_mirror = record.subject_hash.clone();
         inner.pairing = Some(record);
+        self.set_pairing_subject_state(subject_mirror);
         Ok(true)
     }
 
@@ -1316,6 +1356,7 @@ impl Hq {
             }
             let record = Pairing {
                 bound: None,
+                subject_hash: None,
                 ..pairing.clone()
             };
             match serde_json::to_string(&record) {
@@ -1329,6 +1370,7 @@ impl Hq {
                 }
             }
             inner.pairing = Some(record);
+            self.set_pairing_subject_state(None);
         }
         self.consider_sign_in();
     }
@@ -1370,6 +1412,7 @@ mod tests {
             client_id: "keeper".to_owned(),
             scopes: vec!["openid".to_owned(), "urn:x:aud".to_owned()],
             sign_in: Some("first".to_owned()),
+            subject_hash: None,
         }
     }
 

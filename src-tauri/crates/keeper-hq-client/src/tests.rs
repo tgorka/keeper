@@ -177,6 +177,7 @@ impl World {
             bound: None,
             host: Some("test".to_owned()),
             enrolled_host: Some("test".to_owned()),
+            subject_hash: None,
         };
         self.platform
             .keychain_set(

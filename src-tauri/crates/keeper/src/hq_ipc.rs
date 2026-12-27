@@ -281,18 +281,30 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     let host_platform = Arc::clone(&platform);
     let models_platform = Arc::clone(&platform);
     let opt_in_platform = Arc::clone(&platform);
+    let policy_hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>> =
+        Arc::new(std::sync::OnceLock::new());
+    let policy_hq_for_policy = Arc::clone(&policy_hq);
     // Story S2: generation-checked live consent policy reconciling any
     // persisted `settings_owner` registration (explicit or window-held,
     // completed or pending) BEFORE the replica owner thread starts or sends
     // any pull round whenever this device is locked, not explicitly opted in,
-    // or signed in as a different OIDC principal than the consenting one.
+    // or signed in as a different OIDC principal than the consenting one or
+    // the active agents-server pairing.
     struct EmbeddedConsentPolicy {
         platform: Arc<dyn keeper_core::platform::Platform>,
+        hq: Arc<std::sync::OnceLock<std::sync::Weak<Hq>>>,
     }
     impl keeper_replica::UnitExclusionPolicy for EmbeddedConsentPolicy {
         fn generation(&self) -> u64 {
+            let hq_gen = self
+                .hq
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .map_or(0, |hq| hq.pairing_generation());
             crate::account_ipc::preview_consent_generation()
                 .wrapping_add(keeper_keyed::transition_count())
+                .wrapping_add(crate::account_ipc::account_generation())
+                .wrapping_add(hq_gen)
         }
         fn may_work_now(&self) -> bool {
             self.platform
@@ -305,17 +317,21 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
                 if !crate::ipc::state::may_work_now(&dir) {
                     return false;
                 }
-                let Ok(principal) = crate::account_ipc::current_preview_principal_for_policy(
+                let Some(hq) = self.hq.get().and_then(std::sync::Weak::upgrade) else {
+                    return false;
+                };
+                let Ok(principal) = crate::account_ipc::current_preview_principal_readonly(
                     self.platform.as_ref(),
                     &dir,
                 ) else {
                     return false;
                 };
-                crate::account_move::preview_opt_in_decision_for_subject(&dir, &principal)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some("1")
+                crate::account_ipc::replica_matches_principal(&hq, &principal)
+                    && crate::account_move::preview_opt_in_decision_for_subject(&dir, &principal)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some("1")
             });
             if allowed {
                 Vec::new()
@@ -326,6 +342,7 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     }
     let opener = SyncularOpener::with_exclusion_policy(Arc::new(EmbeddedConsentPolicy {
         platform: opt_in_platform,
+        hq: policy_hq_for_policy,
     }));
     let hq = Hq::new(
         platform,
@@ -335,6 +352,7 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
         "keeper".to_owned(),
         move || crate::account_ipc::device_hosts(host_platform.as_ref()),
     );
+    let _ = policy_hq.set(Arc::downgrade(&hq));
     if !set(&hq) {
         return HQ.get().map_or(hq, Arc::clone);
     }

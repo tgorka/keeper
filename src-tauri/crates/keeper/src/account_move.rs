@@ -1487,8 +1487,15 @@ mod tests {
         // Shared daemon+embedded context validator also enters while sign-out
         // holds RUNTIME.gate (proving the daemon branch is serialized too).
         let id_daemon = identity_at_entry.clone();
+        let dir_daemon = dir_path.clone();
         let daemon_check_task = tokio::spawn(async move {
-            crate::account_ipc::check_opt_in_context_for_test(true, gen_at_entry, id_daemon).await
+            crate::account_ipc::check_opt_in_context_for_test(
+                &dir_daemon,
+                true,
+                gen_at_entry,
+                id_daemon,
+            )
+            .await
         });
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1757,6 +1764,184 @@ mod tests {
             platform.keychain_get(&key).expect("read after rollback"),
             None,
             "failed account-switch cleanup must delete the newly stored session"
+        );
+    }
+
+    /// Round 8 (P0 #2 & P1 #5):
+    /// 1. Embedded principal lookup (`current_preview_principal_at`) MUST fail
+    ///    closed (`Err(())`) on malformed `account.toml` and on valid symlinked
+    ///    `account.toml`, and `run_embedded_preview_opt_in_checked_at` MUST
+    ///    refuse accountless opt-in when `account.toml` is corrupt or a symlink
+    ///    (never collapsing descriptor faults into `NoAccountConfigured`).
+    /// 2. Embedded opt-out (`enabled: false`) MUST clear cached
+    ///    `account.settings_bound_device_id` and return `bound_device_id: None`.
+    #[tokio::test]
+    async fn embedded_principal_lookup_fails_closed_on_faulty_or_symlinked_descriptor_and_opt_out_clears_binding(
+    ) {
+        struct MemPlatform {
+            dir: std::path::PathBuf,
+            items: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        }
+        impl Platform for MemPlatform {
+            fn data_dir(&self) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn keychain_set(
+                &self,
+                key: &str,
+                value: &str,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                self.items
+                    .lock()
+                    .expect("lock")
+                    .insert(key.to_owned(), value.to_owned());
+                Ok(())
+            }
+            fn keychain_get(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Ok(self.items.lock().expect("lock").get(key).cloned())
+            }
+            fn keychain_delete(&self, key: &str) -> Result<(), keeper_core::error::CoreError> {
+                self.items.lock().expect("lock").remove(key);
+                Ok(())
+            }
+            fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(
+                &self,
+                _: &str,
+            ) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let toml_path = dir.path().join("account.toml");
+        let platform: std::sync::Arc<dyn Platform> = std::sync::Arc::new(MemPlatform {
+            dir: dir.path().to_path_buf(),
+            items: std::sync::Mutex::new(std::collections::HashMap::new()),
+        });
+
+        // 1. Absent descriptor -> NoAccountConfigured.
+        assert_eq!(
+            crate::account_ipc::current_preview_principal_at(platform.as_ref(), &toml_path),
+            Ok(PreviewPrincipal::NoAccountConfigured)
+        );
+
+        // 2. Malformed descriptor -> Err(()) fail-closed, NEVER NoAccountConfigured,
+        //    and embedded opt-in refuses without persisting anything.
+        std::fs::write(&toml_path, "version = \"broken\"\n[[[").expect("write corrupt toml");
+        assert!(
+            crate::account_ipc::current_preview_principal_at(platform.as_ref(), &toml_path)
+                .is_err(),
+            "malformed account.toml must return Err(()) fail-closed"
+        );
+        let (gen, id) = crate::account_ipc::capture_account_opt_in_epoch();
+        let err = crate::account_ipc::run_embedded_preview_opt_in_checked_at(
+            std::sync::Arc::clone(&platform),
+            dir.path().to_path_buf(),
+            toml_path.clone(),
+            true,
+            gen,
+            id.clone(),
+        )
+        .await
+        .expect_err("malformed account.toml must refuse accountless opt-in");
+        assert!(
+            err.message.contains("Could not verify"),
+            "unexpected refusal on malformed account.toml: {}",
+            err.message
+        );
+        assert_eq!(
+            preview_opt_in_decision(dir.path()).expect("opt-in remains unset"),
+            None
+        );
+
+        // 3. Valid symlinked descriptor (Unix) -> Err(()) fail-closed, NEVER
+        //    followed even if the target is a valid account descriptor.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("real-account.toml");
+            std::fs::write(
+                &target,
+                "version = 1\nid = \"acme\"\nname = \"Acme\"\n\n[auth]\nissuer = \"https://id.example\"\nclient_id = \"keeper\"\n\n[config]\nurl = \"https://git.example/acme/config.git\"\nbranch = \"main\"\n",
+            )
+            .expect("write valid target toml");
+            std::fs::remove_file(&toml_path).expect("remove corrupt toml");
+            std::os::unix::fs::symlink(&target, &toml_path).expect("symlink account.toml");
+            assert!(
+                crate::account_ipc::current_preview_principal_at(platform.as_ref(), &toml_path)
+                    .is_err(),
+                "symlinked account.toml must return Err(()) fail-closed"
+            );
+            let (gen, id) = crate::account_ipc::capture_account_opt_in_epoch();
+            crate::account_ipc::run_embedded_preview_opt_in_checked_at(
+                std::sync::Arc::clone(&platform),
+                dir.path().to_path_buf(),
+                toml_path.clone(),
+                true,
+                gen,
+                id,
+            )
+            .await
+            .expect_err("symlinked account.toml must refuse opt-in");
+            assert_eq!(
+                preview_opt_in_decision(dir.path()).expect("still unset after symlink refusal"),
+                None
+            );
+            std::fs::remove_file(&toml_path).expect("remove symlink");
+        }
+
+        // 4. Embedded opt-out (enabled: false) clears cached bound device ID
+        //    and returns `bound_device_id: None` (P0 #2).
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            crate::account_ipc::persist_embedded_preview_opt_in_for_test(
+                dir.path(),
+                true,
+                None,
+                None,
+            )
+            .expect("seed opt-in");
+            crate::wire::persist_preview_bound_device(dir.path(), "01JSTALEBOUNDDEV0000000000")
+                .expect("seed bound device");
+        }
+        registry::set_setting(
+            dir.path(),
+            "account.settings_bound_device_id",
+            "01JSTALEBOUNDDEV0000000000",
+        )
+        .expect("mirror bound device");
+        let answer =
+            crate::account_ipc::run_embedded_preview_opt_in(dir.path().to_path_buf(), false, None)
+                .await
+                .expect("embedded opt-out succeeds");
+        assert!(!answer.opted_in);
+        assert_eq!(
+            answer.bound_device_id, None,
+            "embedded opt-out must NEVER return a cached binding"
+        );
+        assert_eq!(
+            preview_bound_device_decision(dir.path()).expect("bound cleared"),
+            None,
+            "embedded opt-out must delete cached bound device ID"
         );
     }
 }

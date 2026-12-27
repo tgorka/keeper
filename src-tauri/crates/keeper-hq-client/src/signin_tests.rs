@@ -98,6 +98,7 @@ fn snapshot(account: &Account) -> AccountSignIn {
         client_id: CLIENT.to_owned(),
         scopes: SCOPES.iter().map(|s| (*s).to_owned()).collect(),
         sign_in: account.signed_in.then(|| account.sign_in.to_string()),
+        subject_hash: None,
     }
 }
 
@@ -406,6 +407,7 @@ impl World {
             bound,
             host: Some(host.clone()),
             enrolled_host: Some(host.clone()),
+            subject_hash: None,
         };
         self.platform
             .keychain_set(

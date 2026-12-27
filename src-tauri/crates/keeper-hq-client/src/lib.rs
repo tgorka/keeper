@@ -203,6 +203,11 @@ struct Pairing {
     /// either ([`Hq::reopen`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enrolled_host: Option<String>,
+    /// Non-secret SHA-256 `(iss, sub)` hash of the OIDC principal whose sign-in
+    /// enrolled or attested this device credential (`None` for QR-code pairings
+    /// or credentials minted before principal binding was recorded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject_hash: Option<String>,
 }
 
 impl std::fmt::Debug for Pairing {
@@ -513,6 +518,13 @@ pub struct Hq {
     lifecycle: tokio::sync::Mutex<()>,
     /// Short sections only, never across an await.
     inner: Mutex<Inner>,
+    /// Mirror of `inner.pairing.as_ref().and_then(|p| p.subject_hash.clone())`
+    /// kept behind its own leaf lock so consent policies can verify replica
+    /// ownership without ever taking `self.inner`.
+    pairing_subject: Mutex<Option<String>>,
+    /// Monotonic counter bumped whenever `inner.pairing` or its `subject_hash`
+    /// changes so `UnitExclusionPolicy::generation` invalidates immediately.
+    pairing_subject_gen: AtomicU64,
     contacts: Arc<Contacts>,
     status: watch::Sender<HqStatusVm>,
     /// Ticks on every change a view of the Agents window reads again on.
@@ -729,6 +741,8 @@ impl Hq {
             device_host: Box::new(device_host),
             lifecycle: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner::default()),
+            pairing_subject: Mutex::new(None),
+            pairing_subject_gen: AtomicU64::new(0),
             contacts: Arc::default(),
             status,
             changes,
@@ -841,6 +855,50 @@ impl Hq {
         let data_dir = self.platform.data_dir().ok()?;
         let state_dir = databases::files_state(&data_dir, server, database, &pairing.actor_id);
         Some((server.as_str().to_owned(), state_dir))
+    }
+
+    /// Updates the lock-free pairing-subject mirror and bumps the pairing
+    /// generation counter so consent policies re-evaluate immediately.
+    pub(crate) fn set_pairing_subject_state(&self, subject: Option<String>) {
+        *lock(&self.pairing_subject) = subject;
+        self.pairing_subject_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The SHA-256 `(iss, sub)` subject hash of the OIDC principal whose
+    /// sign-in enrolled or attested this device's active agents-server pairing
+    /// (`None` when unpaired, paired via QR code without OIDC sign-in, or an
+    /// older pairing not yet attested with principal binding).
+    pub fn pairing_subject_hash(&self) -> Option<String> {
+        lock(&self.pairing_subject).clone()
+    }
+
+    /// Monotonic counter bumped whenever this `Hq` installs, replaces, clears,
+    /// or updates the OIDC `subject_hash` of its active pairing.
+    pub fn pairing_generation(&self) -> u64 {
+        self.pairing_subject_gen.load(Ordering::SeqCst)
+    }
+
+    /// Ensures an active OIDC-bound pairing has a server-verified
+    /// `subject_hash`: if already recorded, returns it immediately without
+    /// network I/O; if `bound` is set but `subject_hash` was not recorded yet
+    /// (e.g. a device upgraded from an older release), runs one silent
+    /// `attest` against the server using the current OIDC session and returns
+    /// the verified hash on success (never stamping a hash if the server
+    /// refuses with `hq.attest.other_person` or any other error).
+    pub async fn verify_pairing_subject(&self) -> Option<String> {
+        let (existing, should_attest, generation) = {
+            let inner = lock(&self.inner);
+            let existing = inner.pairing.as_ref().and_then(|p| p.subject_hash.clone());
+            let should_attest = existing.is_none()
+                && inner.pairing.as_ref().is_some_and(|p| p.bound.is_some())
+                && !inner.authorization.removed;
+            (existing, should_attest, inner.generation)
+        };
+        if existing.is_some() || !should_attest {
+            return existing;
+        }
+        let _ = self.attest(generation).await;
+        self.pairing_subject_hash()
     }
 
     /// A domain this device holds, linked, as `keeper-files` opens it
@@ -1252,6 +1310,11 @@ impl Hq {
             inner.server = server.clone();
             inner.address_refused = address_refused;
             inner.pairing = pairing.clone();
+            self.set_pairing_subject_state(
+                pairing
+                    .as_ref()
+                    .and_then(|pairing| pairing.subject_hash.clone()),
+            );
             inner.holder = Some(match (&holding, &pairing) {
                 (Some(server), Some(pairing)) => HqHolderVm::Person {
                     server: server.as_str().to_owned(),
@@ -3332,6 +3395,7 @@ impl Hq {
             bound: None,
             host: known_host(&host),
             enrolled_host: known_host(&host),
+            subject_hash: None,
         };
         let mut authorization = Authorization::listed(
             redeemed.discovery.databases.clone(),

@@ -32,17 +32,23 @@ use keeper_settings::{identity, moved, Translate};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
-use crate::daemon_hq::{subject_matches_principal, AccountPrincipalState, SubjectReader};
+use crate::daemon_hq::{
+    replica_matches_principal, subject_matches_principal, AccountPrincipalState, SubjectReader,
+};
 use crate::state::{locked_sentence, may_work_now, StateStore};
 
 /// Returns `Ok(true)` ONLY when `wire/state.db` explicitly records opt-in
-/// (`"1"`) AND the stored consenting subject hash is eligible for the current
-/// [`AccountPrincipalState`] read via `subject_reader`:
-/// - `stored_subject == None` is ONLY eligible under `NoAccountConfigured`.
+/// (`"1"`), the stored consenting subject hash matches the current
+/// [`AccountPrincipalState`] read via `subject_reader`, AND `hq`'s active
+/// agents-server pairing belongs to that same principal (Round 8, P0 #1):
+/// - `stored_subject == None` is ONLY eligible under `NoAccountConfigured`
+///   with an unbound (`pairing_subject_hash().is_none()`) pairing.
 /// - `stored_subject == Some(expected)` is ONLY eligible under `SignedIn(cur)`
-///   with `cur == expected`.
-/// - Any read error or missing reader for a subject-scoped row fails closed.
-fn effective_opt_in(
+///   with `cur == expected` AND `hq.pairing_subject_hash() == Some(cur)`.
+/// - Any read error, missing reader for a subject-scoped row, or replica-owner
+///   mismatch fails closed.
+fn effective_opt_in_for_hq(
+    hq: &Hq,
     store: &StateStore,
     subject_reader: Option<&SubjectReader>,
 ) -> Result<bool, String> {
@@ -59,13 +65,13 @@ fn effective_opt_in(
         .map_err(|error| error.to_string())?;
     match subject_reader {
         Some(reader) => match reader() {
-            Ok(principal) => Ok(subject_matches_principal(
-                stored_subject.as_deref(),
-                &principal,
-            )),
+            Ok(principal) => Ok(
+                subject_matches_principal(stored_subject.as_deref(), &principal)
+                    && replica_matches_principal(hq, &principal),
+            ),
             Err(()) => Ok(false),
         },
-        None => Ok(stored_subject.is_none()),
+        None => Ok(stored_subject.is_none() && hq.pairing_subject_hash().is_none()),
     }
 }
 
@@ -273,7 +279,7 @@ pub fn bound_device_id(
     if !may_work_now(data_dir) {
         return Err(locked_sentence().to_owned());
     }
-    let opted_in = effective_opt_in(store, subject_reader)?;
+    let opted_in = effective_opt_in_for_hq(hq, store, subject_reader)?;
     if !opted_in {
         return Ok(None);
     }
@@ -316,7 +322,7 @@ pub fn try_opt_in_bind(
     if !may_work_now(data_dir) {
         return Err(locked_sentence().to_owned());
     }
-    if !effective_opt_in(store, subject_reader)? {
+    if !effective_opt_in_for_hq(hq, store, subject_reader)? {
         return Ok(OptInBindStatus::NotOptedIn);
     }
     let Some(domain) = personal_domain(hq) else {
@@ -413,12 +419,16 @@ pub fn set_opt_in(
     if ask.enabled {
         // Validate identity path (no symlink) before persisting opt-in.
         let _ = read_device_id_nofollow(data_dir)?;
-        // Enforce strict principal binding before persisting opt-in:
+        // Enforce strict principal binding AND active replica ownership before
+        // persisting opt-in:
         // - If an OIDC account is configured and signed in, `subject` MUST be
         //   present and match that exact principal.
         // - If an OIDC account is configured and signed out, opt-in is refused.
         // - If no account is configured, `subject` MUST be absent.
-        match subject_reader {
+        // - Whenever a personal domain is already open on `hq`, `hq`'s active
+        //   pairing MUST belong to that same principal so Person B can never
+        //   enable preview over Person A's open replica (Round 8, P0 #1).
+        let verified_principal = match subject_reader {
             Some(reader) => match reader() {
                 Ok(AccountPrincipalState::NoAccountConfigured) => {
                     if subject.is_some() {
@@ -427,6 +437,7 @@ pub fn set_opt_in(
                                 .to_owned(),
                         );
                     }
+                    AccountPrincipalState::NoAccountConfigured
                 }
                 Ok(AccountPrincipalState::SignedOut) => {
                     return Err(
@@ -441,6 +452,7 @@ pub fn set_opt_in(
                                 .to_owned(),
                         );
                     }
+                    AccountPrincipalState::SignedIn(cur)
                 }
                 Err(()) => {
                     return Err(
@@ -456,7 +468,14 @@ pub fn set_opt_in(
                             .to_owned(),
                     );
                 }
+                AccountPrincipalState::NoAccountConfigured
             }
+        };
+        if personal_domain(hq).is_some() && !replica_matches_principal(hq, &verified_principal) {
+            return Err(
+                "this device's agents server is not signed in as the current account yet; wait for sign-in to finish and try again"
+                    .to_owned(),
+            );
         }
     }
     store
@@ -468,12 +487,10 @@ pub fn set_opt_in(
         .map_err(|error| error.to_string())?;
     if !ask.enabled {
         unsubscribe_settings_owner(hq)?;
-        let bound_device_id = store
-            .try_account_settings_bound_device_id()
-            .map_err(|error| error.to_string())?;
+        // Never return a cached or disqualified binding on opt-out (P0 #2).
         return Ok(OptInAnswer {
             opted_in: false,
-            bound_device_id,
+            bound_device_id: None,
             status: OptInBindStatus::NotOptedIn,
         });
     }
@@ -522,7 +539,7 @@ pub fn preview_live(
         return Err(locked_sentence().to_owned());
     }
 
-    let opted_in = effective_opt_in(store, subject_reader)?;
+    let opted_in = effective_opt_in_for_hq(hq, store, subject_reader)?;
     let cached_bound_id = if opted_in {
         store
             .try_account_settings_bound_device_id()
@@ -735,7 +752,7 @@ pub async fn follow_opt_in(
         let opt_in_decision = if !may_work_now(&data_dir) {
             None
         } else {
-            match effective_opt_in(&store, subject_reader.as_ref()) {
+            match effective_opt_in_for_hq(&hq, &store, subject_reader.as_ref()) {
                 Ok(allowed) => Some(allowed),
                 Err(error) => {
                     tracing::warn!(

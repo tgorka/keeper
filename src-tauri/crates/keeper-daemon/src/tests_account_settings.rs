@@ -377,8 +377,8 @@ async fn daemon_mode_does_not_apply_account_settings_from_device_a_to_device_b()
         refused_first["detail"]
             .as_str()
             .unwrap_or_default()
-            .contains("which of your devices transcribes"),
-        "expected NOT_KNOWN on unopted call, got {refused_first}"
+            .contains("not authorized"),
+        "expected arrivals authorization refusal on unopted call, got {refused_first}"
     );
 
     // Syncing after unopted `arrivals_read` MUST STILL pull 0 settings rows!
@@ -459,13 +459,13 @@ async fn daemon_mode_does_not_apply_account_settings_from_device_a_to_device_b()
     );
     let refused_unbound = call(&channel_b, "arrivals_read", ask)
         .await
-        .expect_err("second arrivals_read STILL refuses because Device B is unbound");
+        .expect_err("second arrivals_read STILL refuses because Device B is unopted/unbound");
     assert!(
         refused_unbound["detail"]
             .as_str()
             .unwrap_or_default()
-            .contains("which of your devices transcribes"),
-        "expected NOT_KNOWN for unbound device, got {refused_unbound}"
+            .contains("not authorized"),
+        "expected arrivals authorization refusal for unbound device, got {refused_unbound}"
     );
 
     assert_eq!(
@@ -1649,10 +1649,12 @@ async fn s2_forget_preview_state_clears_authoritative_opt_in_binding_and_fingerp
 async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon() {
     use crate::daemon_hq::AccountPrincipalState;
 
+    let subject_a = crate::state::preview_subject_hash("https://id.example", "alice");
+    let subject_b = crate::state::preview_subject_hash("https://id.example", "bob");
     let hub = Hub::new();
     let dir = private_dir();
     let (opener, opened) = FaithfulHubOpener::new(hub.clone(), "dev1");
-    let hq = holding_opened(
+    let hq = crate::test_support::holding_opened_with_subject(
         (TEST_SERVER, "keeper-test"),
         dir.path(),
         DOMAIN,
@@ -1660,6 +1662,7 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         Discovers::opening(ACTOR, "dev1", DOMAIN),
         Arc::new(opener),
         Arc::new(keeper_hq_client::signin::NoAccount),
+        Some(&subject_a),
     )
     .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -1673,8 +1676,6 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
     let lock = DataLock::acquire(dir.path(), "subject mismatch test").expect("lock");
     let store = StateStore::open(&lock).expect("state store");
 
-    let subject_a = crate::state::preview_subject_hash("https://id.example", "alice");
-    let subject_b = crate::state::preview_subject_hash("https://id.example", "bob");
     let current = Arc::new(std::sync::Mutex::new(AccountPrincipalState::SignedIn(
         subject_a.clone(),
     )));
@@ -1879,28 +1880,135 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
     )
     .expect_err("subject-less opt-in RPC must be rejected when an account is signed in");
 
-    // Accountless opt-in persisted while NoAccountConfigured MUST become
-    // ineligible the moment an account is configured (SignedOut or SignedIn).
-    *current.lock().unwrap_or_else(PoisonError::into_inner) =
-        AccountPrincipalState::NoAccountConfigured;
-    crate::window::settings_preview::set_opt_in(
+    // Round 8 (P0 #1): Person B submitting fresh opt-in with Person B's own
+    // valid subject while Person A's granted replica is still open MUST be
+    // refused fail-closed, AND even if `wire/state.db` is forced to Person B's
+    // subject, `preview_live` STILL returns a local-only report with ZERO rows
+    // from Person A's replica (`"chat"` never leaks!).
+    let mismatch_opt_err = crate::window::settings_preview::set_opt_in(
         &hq,
         &store,
         dir.path(),
         crate::window::settings_preview::OptInAsk {
             enabled: true,
+            machine: Some("b".repeat(64)),
+            subject: Some(subject_b.clone()),
+        },
+        106,
+        Some(&reader),
+    )
+    .expect_err("Person B opt-in must be refused while Person A's replica is open");
+    assert!(
+        mismatch_opt_err.contains("not signed in as the current account"),
+        "expected replica-owner mismatch refusal, got: {mismatch_opt_err}"
+    );
+    store
+        .set_account_settings_preview_opt_in_for_subject(
+            true,
+            Some(&"b".repeat(64)),
+            Some(&subject_b),
+        )
+        .expect("force Person B consent into wire/state.db");
+    // Changing principal in wire/state.db MUST also wipe Person A's cached binding.
+    assert_eq!(
+        store
+            .try_account_settings_bound_device_id()
+            .expect("bound cleared on principal switch"),
+        None
+    );
+    let preview_b_forced = crate::window::settings_preview::preview_live(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        Some(&reader),
+    )
+    .expect("preview_live under Person B with forced consent on Person A's replica");
+    assert!(
+        !preview_b_forced.opted_in,
+        "mismatched replica owner must keep preview disqualified even with matching stored subject"
+    );
+    assert!(matches!(
+        preview_b_forced.report.account_state,
+        keeper_settings::policy::AccountState::UnknownNotSynced(_)
+    ));
+    assert!(
+        preview_b_forced
+            .report
+            .entries
+            .iter()
+            .all(|e| e.key != "ui.start_view" && e.value_on_account == "absent"),
+        "Person A's 'chat' row must NEVER leak into Person B's preview: {:?}",
+        preview_b_forced.report.entries
+    );
+
+    // Round 8 (P0 #2): submitting `enabled: false` under Person B after
+    // Person A's binding MUST clear cached binding and return `bound_device_id: None`.
+    store
+        .set_account_settings_bound_device_id(&person_a_device_id)
+        .expect("re-seed Person A cached binding");
+    let opt_out_b = crate::window::settings_preview::set_opt_in(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: false,
             machine: None,
             subject: None,
         },
-        106,
+        107,
+        Some(&reader),
+    )
+    .expect("opt-out under Person B");
+    assert!(!opt_out_b.opted_in);
+    assert_eq!(
+        opt_out_b.bound_device_id, None,
+        "opt-out must NEVER return a disqualified cached binding"
+    );
+    assert_eq!(
+        store
+            .try_account_settings_bound_device_id()
+            .expect("bound cleared on opt-out"),
+        None,
+        "opt-out must delete ACCOUNT_SETTINGS_BOUND_DEVICE_ID from wire/state.db"
+    );
+
+    // Accountless opt-in on a standalone non-OIDC `Hq` MUST become ineligible
+    // the moment an account is configured (SignedOut or SignedIn).
+    let dir_standalone = private_dir();
+    let (opener_s, _opened_s) = FaithfulHubOpener::new(Hub::new(), "dev1");
+    let hq_standalone = holding_opened(
+        (TEST_SERVER, "keeper-test"),
+        dir_standalone.path(),
+        DOMAIN,
+        |_| (),
+        Discovers::opening(ACTOR, "dev1", DOMAIN),
+        Arc::new(opener_s),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+    let lock_s = DataLock::acquire(dir_standalone.path(), "standalone test").expect("lock");
+    let store_s = StateStore::open(&lock_s).expect("state store");
+    *current.lock().unwrap_or_else(PoisonError::into_inner) =
+        AccountPrincipalState::NoAccountConfigured;
+    crate::window::settings_preview::set_opt_in(
+        &hq_standalone,
+        &store_s,
+        dir_standalone.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: None,
+            subject: None,
+        },
+        108,
         Some(&reader),
     )
     .expect("accountless opt-in allowed when no account configured");
     assert!(
         crate::window::settings_preview::preview_live(
-            &hq,
-            &store,
-            dir.path(),
+            &hq_standalone,
+            &store_s,
+            dir_standalone.path(),
             crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
             Some(&reader),
         )
@@ -1914,10 +2022,10 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         *current.lock().unwrap_or_else(PoisonError::into_inner) = configured_state;
         assert_eq!(
             crate::window::settings_preview::try_opt_in_bind(
-                &hq,
-                &store,
-                dir.path(),
-                107,
+                &hq_standalone,
+                &store_s,
+                dir_standalone.path(),
+                109,
                 true,
                 Some(&reader),
             )
@@ -1927,9 +2035,9 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
         );
         assert!(
             !crate::window::settings_preview::preview_live(
-                &hq,
-                &store,
-                dir.path(),
+                &hq_standalone,
+                &store_s,
+                dir_standalone.path(),
                 crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
                 Some(&reader),
             )
@@ -1941,65 +2049,103 @@ async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon()
     // SignedOut must also reject opt-in RPCs.
     *current.lock().unwrap_or_else(PoisonError::into_inner) = AccountPrincipalState::SignedOut;
     crate::window::settings_preview::set_opt_in(
-        &hq,
-        &store,
-        dir.path(),
+        &hq_standalone,
+        &store_s,
+        dir_standalone.path(),
         crate::window::settings_preview::OptInAsk {
             enabled: true,
             machine: None,
             subject: None,
         },
-        108,
+        110,
         Some(&reader),
     )
     .expect_err("signed-out account must reject opt-in");
 
+    hq_standalone.shutdown().await;
     hq.shutdown().await;
 }
 
-/// Round 7 (P0 #4): a queued daemon `window.call("account_settings_preview_opt_in")`
-/// that entered before or during `hq_server_forget` MUST be invalidated by
-/// `WindowHost::opt_in_epoch` and persist ZERO consent once `opt_in_gate` is
-/// released.
+/// Round 7 & Round 8 (P0 #3, P0 #4, P1 #6):
+/// - Real `window.call("account_settings_preview_forget")` MUST keep
+///   `opt_in_gate` held across BOTH epoch increments so a concurrent waiter
+///   acquiring `opt_in_gate` immediately observes `epoch >= before + 2` (and
+///   a queued `account_settings_preview_opt_in` is refused with zero restored
+///   consent).
+/// - Real `window.call("arrivals_read")` and `window.call("arrivals_say")`
+///   MUST refuse requests whose device ID is not currently authorized under
+///   principal-scoped effective consent.
 #[tokio::test]
 async fn s2_daemon_queued_opt_in_is_rejected_after_server_forget() {
     let hub = Hub::new();
     let dir = private_dir();
     let (headless, hq, _opened) = start_keeperd_for_alpha(dir.path(), hub, &[]).await;
-    let channel = attach(&headless, report()).await;
+    let channel = Arc::new(attach(&headless, report()).await);
     let host = Arc::clone(headless.window_host());
 
-    // Hold `opt_in_gate` as `hq_server_forget` does while a concurrent
-    // `window.call("account_settings_preview_opt_in")` arrives over the real
-    // shell channel and blocks on the gate.
-    let forget_guard = Arc::clone(&host.opt_in_gate).lock_owned().await;
-    let queued = tokio::spawn(async move {
+    // Part 1 (P0 #3): run the REAL `account_settings_preview_forget` RPC and
+    // verify `opt_in_gate` is held until AFTER the second epoch bump.
+    let epoch_before = host.opt_in_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    let forget_call = call(&channel, "account_settings_preview_forget", json!({}));
+    forget_call
+        .await
+        .expect("real account_settings_preview_forget succeeds");
+    let epoch_after = host.opt_in_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        epoch_after,
+        epoch_before + 2,
+        "account_settings_preview_forget must bump opt_in_epoch twice"
+    );
+
+    // Concurrency proof over the real `account_settings_preview_forget` RPC:
+    // hold `opt_in_gate` briefly so `forget` starts waiting, queue a second
+    // `opt_in_gate` lock behind it, and verify the moment `forget` drops
+    // `opt_in_gate` the epoch is ALREADY `epoch_after + 2` (never intermediate
+    // `+ 1`!).
+    let start_gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
+    let ch_forget = Arc::clone(&channel);
+    let ch_opt_in = Arc::clone(&channel);
+    let forget_task = tokio::spawn(async move {
+        call(&ch_forget, "account_settings_preview_forget", json!({})).await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let queued_opt_in = tokio::spawn(async move {
         call(
-            &channel,
+            &ch_opt_in,
             "account_settings_preview_opt_in",
             json!({ "enabled": true }),
         )
         .await
     });
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
     assert!(
-        !queued.is_finished(),
-        "opt-in call must wait behind opt_in_gate held by server forget"
+        !forget_task.is_finished() && !queued_opt_in.is_finished(),
+        "both real forget and queued opt-in must wait behind opt_in_gate"
     );
+    let host_check = Arc::clone(&host);
+    let gate_observer = tokio::spawn(async move {
+        let _g = host_check.opt_in_gate.lock().await;
+        host_check
+            .opt_in_epoch
+            .load(std::sync::atomic::Ordering::SeqCst)
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drop(start_gate);
 
-    // Server forget clears state, bumps opt_in_epoch, and releases gate.
-    headless
-        .store()
-        .clear_account_settings_preview_state()
-        .expect("clear state");
-    host.opt_in_epoch
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    drop(forget_guard);
-
-    let err = queued
+    forget_task
         .await
-        .expect("join queued call")
-        .expect_err("queued opt-in must be refused after server forget");
+        .expect("join real forget")
+        .expect("real forget succeeds");
+    let observed_after_gate = gate_observer.await.expect("join observer");
+    assert_eq!(
+        observed_after_gate,
+        epoch_after + 2,
+        "opt_in_gate must NEVER drop before the final opt_in_epoch increment"
+    );
+    let err = queued_opt_in
+        .await
+        .expect("join queued opt-in")
+        .expect_err("queued opt-in must be refused after real account_settings_preview_forget");
     let detail = err["detail"].as_str().unwrap_or("");
     assert!(
         detail.contains("server or account state changed"),
@@ -2016,6 +2162,37 @@ async fn s2_daemon_queued_opt_in_is_rejected_after_server_forget() {
             .expect("read opt_in")
             .as_deref(),
         Some("unset")
+    );
+
+    // Part 2 (P1 #6): daemon `arrivals_read` and `arrivals_say` MUST refuse
+    // work when effective consent / bound device does not authorize `device`.
+    let read_err = call(
+        &channel,
+        "arrivals_read",
+        json!({"device": "01JSTALEDEV000000000000000", "recordings": false, "folders": []}),
+    )
+    .await
+    .expect_err("arrivals_read must refuse unauthorized device");
+    assert!(
+        read_err["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not authorized"),
+        "expected arrivals authorization refusal, got: {read_err}"
+    );
+    let say_err = call(
+        &channel,
+        "arrivals_say",
+        json!({"device": "01JSTALEDEV000000000000000", "drive": "d1", "transcribes": true}),
+    )
+    .await
+    .expect_err("arrivals_say must refuse unauthorized device");
+    assert!(
+        say_err["detail"]
+            .as_str()
+            .unwrap_or("")
+            .contains("not authorized"),
+        "expected arrivals authorization refusal, got: {say_err}"
     );
 
     drop(headless.stop().await);

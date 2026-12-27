@@ -1274,10 +1274,30 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
         }
         "arrivals_read" => {
             let ask: arrivals::ArrivalsAsk = read_args(args)?;
+            let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
+            let subject_reader = host.subject_reader.clone();
             blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                // Validate principal-scoped effective consent, replica ownership,
+                // and bound device ID BEFORE accepting arrivals work so a
+                // surviving grant from a previous principal cannot authorize it
+                // (P1 #6).
+                let current_device = settings_preview::bound_device_id(
+                    &hq,
+                    &store,
+                    &data_dir,
+                    subject_reader.as_ref(),
+                )
+                .map_err(|detail| refusal("arrivals", detail, false))?;
+                if current_device.as_deref() != Some(ask.device.as_str()) {
+                    return Err(refusal(
+                        "arrivals",
+                        "this device is not authorized for arrivals under the current account",
+                        false,
+                    ));
                 }
                 // In daemon mode `settings_preview` (`set_opt_in` / `follow_opt_in`)
                 // is the sole owner of `settings_owner` subscriptions, so arrivals
@@ -1293,10 +1313,26 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 drive,
                 transcribes,
             } = read_args(args)?;
+            let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
+            let subject_reader = host.subject_reader.clone();
             blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                let current_device = settings_preview::bound_device_id(
+                    &hq,
+                    &store,
+                    &data_dir,
+                    subject_reader.as_ref(),
+                )
+                .map_err(|detail| refusal("arrivals", detail, false))?;
+                if current_device.as_deref() != Some(device.as_str()) {
+                    return Err(refusal(
+                        "arrivals",
+                        "this device is not authorized for arrivals under the current account",
+                        false,
+                    ));
                 }
                 let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
                 let open = |domain: &str| read_here(&hq, domain);
@@ -1343,7 +1379,7 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
             let subject_reader = host.subject_reader.clone();
-            let gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
+            let _gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
             if host.opt_in_epoch.load(std::sync::atomic::Ordering::SeqCst) != epoch_at_entry {
                 return Ok(Err(refusal(
                     "settings_preview_opt_in",
@@ -1351,8 +1387,12 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     false,
                 )));
             }
+            if ask.enabled && ask.subject.is_some() {
+                if let Ok(hq) = host.hq() {
+                    let _ = hq.verify_pairing_subject().await;
+                }
+            }
             blocking_with(host, move |hq| {
-                let _held = gate;
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
@@ -1373,11 +1413,13 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             read_args::<NoArgs>(args)?;
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
-            let gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
+            // Hold `_gate` across BOTH epoch bumps AND the blocking forget so
+            // no queued `account_settings_preview_opt_in` can acquire the gate
+            // before the final epoch increment completes (P0 #3).
+            let _gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
             host.opt_in_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let answer = blocking_with(host, move |hq| {
-                let _held = gate;
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
