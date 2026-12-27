@@ -3029,7 +3029,7 @@ impl Hq {
     /// current pairing), preventing a concurrent Save or `send_waiting` that
     /// raced with departure cleanup from recreating or publishing a drained
     /// waiting file (INV-2).
-    pub(super) fn waiting_write_allowed(&self, database: &str, actor: &str) -> bool {
+    pub(crate) fn waiting_write_allowed(&self, database: &str, actor: &str) -> bool {
         let inner = lock(&self.inner);
         let Some(pairing) = &inner.pairing else {
             return false;
