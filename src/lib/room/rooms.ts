@@ -54,6 +54,7 @@ export const ROOMS = {
   bridges: ONE_COLUMN,
   recording: ONE_COLUMN,
   recordings: ONE_COLUMN,
+  settings: { width: 640, prefer: 721, height: 320 },
 } as const satisfies Record<string, RoomAsked>;
 
 export type RoomView = keyof typeof ROOMS;

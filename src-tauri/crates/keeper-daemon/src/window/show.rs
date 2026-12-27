@@ -574,7 +574,7 @@ mod tests {
             ],
         )
         .expect("runtime builds");
-        let _ = local_slot.set(local);
+        let _ = local_slot.set(local.downgrade());
         let host = Arc::new(TestHost::new(surfaces));
         let host_dyn: Arc<dyn WireHost> = host.clone();
         let wire = runtime.wire_dispatcher(host_dyn);

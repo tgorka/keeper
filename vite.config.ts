@@ -5,6 +5,7 @@ import { defineConfig } from "vite";
 import { a2uiTrim } from "./scripts/vite-a2ui-trim";
 import { journeyCspPlugin } from "./scripts/vite-journey-csp";
 import { pdfjsAssetsPlugin } from "./scripts/vite-pdfjs-assets";
+import { unlockCspPlugin } from "./scripts/vite-unlock-csp";
 
 const host = process.env.TAURI_DEV_HOST;
 const parsedVitePort = Number(process.env.VITE_PORT);
@@ -27,7 +28,7 @@ const mockShell = {
   name: "keeper-dev-mock-shell",
   apply: "serve" as const,
   transformIndexHtml: (_html: string, context: { path: string }) =>
-    context.path === "/study.html"
+    context.path === "/study.html" || context.path === "/unlock.html"
       ? []
       : [
           {
@@ -56,6 +57,7 @@ export default defineConfig(async () => ({
     mockShell,
     a2uiTrim({ apply: "build" }),
     journeyCspPlugin(),
+    unlockCspPlugin(),
     pdfjsAssetsPlugin(),
   ],
 
@@ -87,6 +89,7 @@ export default defineConfig(async () => ({
         journey: path.resolve(__dirname, "journey.html"),
         messages: path.resolve(__dirname, "messages.html"),
         study: path.resolve(__dirname, "study.html"),
+        unlock: path.resolve(__dirname, "unlock.html"),
       },
     },
   },

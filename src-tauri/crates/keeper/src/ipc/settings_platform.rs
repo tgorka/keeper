@@ -159,11 +159,14 @@ fn this_device() -> Option<keeper_core::disclosure::Device> {
 /// page or added at document start — before any of keeper's scripts.
 pub fn platform_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     let builder = tauri::plugin::Builder::new("keeper-platform");
+    let locked = crate::window_lock::is_locked();
     match serde_json::to_string(&platform_facts()) {
-        Ok(facts) => builder.js_init_script(format!("window.__KEEPER_PLATFORM__ = {facts};")),
+        Ok(facts) => builder.js_init_script(format!(
+            "window.__KEEPER_PLATFORM__ = {facts}; window.__KEEPER_WINDOW_LOCKED__ = {locked};"
+        )),
         Err(error) => {
             tracing::error!(%error, "platform facts: could not write them for the webview");
-            builder
+            builder.js_init_script(format!("window.__KEEPER_WINDOW_LOCKED__ = {locked};"))
         }
     }
     .build()

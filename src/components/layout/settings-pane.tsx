@@ -17,11 +17,15 @@
 import {
   SETTINGS_TRAVEL_SENTENCE,
   type SettingsDrillOwner,
+  type SettingsLayout,
 } from "@/components/settings/settings-categories";
 import { SettingsBody } from "@/components/settings/settings-dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useShellLayout } from "@/hooks/use-shell-layout";
 import { goToRootView } from "@/lib/go-to-view";
+import { usePaneWidth } from "@/lib/room/pane-width";
+import { useRoom } from "@/lib/room/room";
+import { cn } from "@/lib/utils";
 
 /** The pane heading. */
 export const SETTINGS_PANE_TITLE = "Settings";
@@ -29,8 +33,15 @@ export const SETTINGS_PANE_TITLE = "Settings";
 /** The phone shell's back, in a category: it returns to the category list. */
 export const SETTINGS_PHONE_BACK_TO_LIST = "Back to all settings";
 
+/** Pane widths below this use `drill` so the 208 px category rail never overflows a narrow stone. */
+export const SETTINGS_RAIL_MIN_WIDTH = 768;
+
 export function SettingsPane({ owner }: { owner?: SettingsDrillOwner }) {
   const { phone } = useShellLayout();
+  const paneWidth = usePaneWidth();
+  const room = useRoom();
+  const narrow = !phone && paneWidth > 0 && paneWidth < SETTINGS_RAIL_MIN_WIDTH;
+  const desktopLayout: SettingsLayout = narrow ? "drill" : "rail";
   // `open` is the hydration signal every section takes, and a mounted pane is
   // unambiguously open — the pane only exists while it is the active view, so
   // there is no closed state to represent.
@@ -58,8 +69,12 @@ export function SettingsPane({ owner }: { owner?: SettingsDrillOwner }) {
           </div>
         </ScrollArea>
       ) : (
-        // The rail keeps its category list still, so it scrolls the sections itself.
-        <SettingsBody open onOpenChange={leave} layout="rail" />
+        // Keep one mounted `SettingsBody` across stone (`drill`) <-> full screen (`rail`) resizes.
+        <div
+          className={cn("flex min-h-0 min-w-0 flex-1 flex-col", narrow && "overflow-y-auto p-4")}
+        >
+          <SettingsBody open onOpenChange={leave} layout={desktopLayout} within={room.within} />
+        </div>
       )}
     </section>
   );

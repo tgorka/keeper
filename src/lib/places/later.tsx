@@ -137,6 +137,13 @@ export const ROOMS_SIGN = {
   cloth: "blue",
 } as const satisfies PlaceSign;
 
+export const SETTINGS_SIGN = {
+  id: "settings",
+  title: "Settings",
+  icon: "gear",
+  cloth: "green",
+} as const satisfies PlaceSign;
+
 export const WINDOWS_SIGN = {
   id: "windows",
   title: "Windows",

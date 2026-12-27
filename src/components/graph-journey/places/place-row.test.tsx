@@ -516,4 +516,28 @@ describe("a row that one press opens", () => {
     expect(open).not.toHaveBeenCalled();
     expect(onSelect).toHaveBeenCalledWith("pin:a");
   });
+
+  it("does not double Open on a row whose title already begins with Open", () => {
+    function OpenRow() {
+      return (
+        <PlaceRows
+          label="Rows"
+          rows={[{ id: "open:account", title: "Open Account", opens: true, target: to }]}
+          width={600}
+          returnedTo={null}
+          selected={null}
+          openAt={0}
+          onTop={() => {}}
+          acts={useActs()}
+          driveOf={() => undefined}
+          onSelect={onSelect}
+          onTarget={open}
+        />
+      );
+    }
+    render(<OpenRow />);
+    const detach = screen.getByRole("button", { name: "Open Account" });
+    expect(detach).toHaveAttribute("title", "Open Account");
+    expect(screen.queryByRole("button", { name: "Open Open Account" })).toBeNull();
+  });
 });

@@ -8,27 +8,29 @@ use keeper_recordings::transcription::{Speaker, Transcript, TranscriptionLanguag
 
 /// A line surer than this is written. Of 2 757 words of public speech, read, on the
 /// phone and at a meeting, 4 stand in lines below it.
-const LINE: f32 = 0.75;
+const LINE: f64 = 0.75;
 /// A whole recording surer than this holds speech. Public recordings were 0.94 sure
 /// and more, among them one with noise over the talk; one with no speech in it, a
-/// pendant that rubbed against cloth, was 0.61.
-const WHOLE: f32 = 0.80;
+/// pendant that rubbed against cloth, was 0.61. When a noisy recording still holds
+/// at least [`WHOLE_KEEP`] sure words averaging at least [`WHOLE`], those survive.
+const WHOLE: f64 = 0.80;
+const WHOLE_KEEP: usize = 20;
 
 /// Who spoke less than this may be a scrap of somebody else.
 const SCRAP_S: f64 = 30.0;
 /// How like a scrap must be to somebody: two people were at most 0.54 alike.
 const LIKE: f32 = 0.55;
 /// And how much more like them than like anybody else.
-const CLEARLY: f32 = 0.25;
+const CLEARLY: f32 = 0.15;
 
-fn sureness<'a>(lines: impl IntoIterator<Item = &'a Utterance>) -> Option<f32> {
+fn sureness<'a>(lines: impl IntoIterator<Item = &'a Utterance>) -> Option<f64> {
     let (sum, count) = lines
         .into_iter()
         .flat_map(|line| &line.words)
-        .fold((0.0_f32, 0_u32), |(sum, n), word| {
-            (sum + word.confidence, n + 1)
+        .fold((0.0_f64, 0_u64), |(sum, n), word| {
+            (sum + f64::from(word.confidence), n + 1)
         });
-    (count > 0).then_some(sum / count as f32)
+    (count > 0).then_some(sum / count as f64)
 }
 
 /// Take out what the model made of noise; answers how many words that was. Speakers
@@ -36,12 +38,17 @@ fn sureness<'a>(lines: impl IntoIterator<Item = &'a Utterance>) -> Option<f32> {
 pub fn leave_out_the_unsure(transcript: &mut Transcript) -> usize {
     let words = |t: &Transcript| t.utterances.iter().map(|u| u.words.len()).sum::<usize>();
     let before = words(transcript);
-    if sureness(&transcript.utterances).is_some_and(|sure| sure < WHOLE) {
-        transcript.utterances.clear();
-    }
+    let before_sure = sureness(&transcript.utterances);
     transcript
         .utterances
         .retain(|line| sureness([line]).is_none_or(|sure| sure >= LINE));
+    let kept_words = words(transcript);
+    let kept_sure = sureness(&transcript.utterances);
+    if before_sure.is_some_and(|sure| sure < WHOLE)
+        && (kept_words < WHOLE_KEEP || kept_sure.is_some_and(|sure| sure < WHOLE))
+    {
+        transcript.utterances.clear();
+    }
     settle(transcript);
     before - words(transcript)
 }
@@ -216,6 +223,75 @@ mod tests {
         ]);
         assert_eq!(leave_out_the_unsure(&mut talk), 1);
         assert_eq!((ids(&talk), talk.utterances.len()), (vec!["S1"], 1));
+    }
+
+    #[test]
+    fn real_speech_in_a_long_noisy_recording_survives_the_whole_recording_check() {
+        let noise_words = "n ".repeat(59) + "n"; // 60 noisy words @ 0.55
+        let real_words = "word ".repeat(24) + "word"; // 25 sure words @ 0.90
+        let mut mixed = transcript(&[
+            ("S1", "mixed", None, &[(10.0, &real_words, 0.90)]),
+            ("S2", "mixed", None, &[(40.0, &noise_words, 0.55)]),
+        ]);
+        // Whole-recording mean before filtering is ~0.65 (< WHOLE = 0.80),
+        // yet 25 sure words averaging 0.90 must survive.
+        assert_eq!(leave_out_the_unsure(&mut mixed), 60);
+        assert_eq!((ids(&mixed), mixed.utterances.len()), (vec!["S1"], 1));
+    }
+
+    #[test]
+    fn borderline_noise_crumbs_do_not_bypass_the_whole_recording_check() {
+        let noise_words = "n ".repeat(59) + "n"; // 60 noisy words @ 0.55
+        let borderline = "b ".repeat(24) + "b"; // 25 barely-above-LINE words @ 0.76 (< WHOLE)
+        let mut noisy = transcript(&[
+            ("S1", "mixed", None, &[(10.0, &borderline, 0.76)]),
+            ("S2", "mixed", None, &[(40.0, &noise_words, 0.55)]),
+        ]);
+        assert_eq!(leave_out_the_unsure(&mut noisy), 85);
+        assert!(noisy.utterances.is_empty() && noisy.speakers.is_empty());
+    }
+
+    #[test]
+    fn exact_threshold_words_are_not_lost_to_float_accumulation() {
+        let noise_words = "n ".repeat(59) + "n";
+        let exact_whole = "w ".repeat(23) + "w"; // 24 words each at 0.80_f32
+        let mut mixed = transcript(&[
+            ("S1", "mixed", None, &[(10.0, &exact_whole, 0.80_f32)]),
+            ("S2", "mixed", None, &[(40.0, &noise_words, 0.55_f32)]),
+        ]);
+        assert_eq!(leave_out_the_unsure(&mut mixed), 60);
+        assert_eq!((ids(&mixed), mixed.utterances.len()), (vec!["S1"], 1));
+
+        let exact_line = "l ".repeat(23) + "l"; // 24 words each at 0.75_f32
+        let mut clean = transcript(&[
+            (
+                "S1",
+                "mixed",
+                None,
+                &[(10.0, "a b c d e f g h i j", 0.95_f32)],
+            ),
+            ("S2", "mixed", None, &[(10.0, &exact_line, 0.75_f32)]),
+        ]);
+        assert_eq!(leave_out_the_unsure(&mut clean), 0);
+        assert_eq!(clean.utterances.len(), 2);
+    }
+
+    #[test]
+    fn a_scrap_merges_when_margin_reaches_clearly_and_stays_separate_below_it() {
+        // S1 = [1, 0], S2 = [0.45, 0.893] (distinct speakers, likeness 0.45).
+        // S3 = [0.80, 0.60]: like S1 = 0.80, like S2 = 0.896 (margin 0.096 < 0.15) -> kept separate.
+        // S4 = [0.90, 0.436]: like S1 = 0.90, like S2 = 0.794 (margin 0.106 < 0.15) -> kept separate.
+        // S5 = [0.94, 0.341]: like S1 = 0.94, like S2 = 0.728 (margin 0.212 >= 0.15) -> joins S1.
+        let mut talk = transcript(&[
+            ("S1", "mixed", Some([1.0, 0.0]), &[(40.0, "long", 1.0)]),
+            ("S2", "mixed", Some([0.45, 0.893]), &[(40.0, "long", 1.0)]),
+            ("S3", "mixed", Some([0.80, 0.60]), &[(5.0, "ambig", 1.0)]),
+            ("S4", "mixed", Some([0.90, 0.436]), &[(5.0, "close", 1.0)]),
+            ("S5", "mixed", Some([0.94, 0.341]), &[(5.0, "clear", 1.0)]),
+        ]);
+        join_scraps(&mut talk);
+        assert_eq!(ids(&talk), ["S1", "S2", "S3", "S4"]);
+        assert_eq!(talk.utterances[4].speaker, "S1");
     }
 
     #[test]
