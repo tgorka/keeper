@@ -2141,7 +2141,7 @@ async fn neighbours_missing_graph_tables_do_not_crash_or_mark_partial() {
     let dir = tempfile::tempdir().unwrap();
     let replica_path = std::sync::Arc::new(std::sync::Mutex::new(std::path::PathBuf::new()));
     let capture_path = std::sync::Arc::clone(&replica_path);
-    let hq = crate::test_support::holding_linked(dir.path(), "work", move |path| {
+    let hq = holding_without_rounds(dir.path(), "work", move |path| {
         *capture_path.lock().unwrap() = path.to_path_buf();
         seed_work(path);
         let conn = rusqlite::Connection::open(path).expect("the replica");
@@ -2289,7 +2289,7 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
     use keeper_testkit::companion::{FakeClock, ENVIRONMENT as FAKE_ENV};
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
     let (server, state_dir) = hq.files_state("work").expect("files_state");
     let layout = keeper_files::Layout::under(&state_dir);
 
@@ -2812,7 +2812,7 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
         "work",
         seed_work_neighbours,
         routes,
-        Arc::new(keeper_replica::SyncularOpener),
+        Arc::new(NoRoundsOpener),
         Arc::new(keeper_hq_client::signin::NoAccount),
     )
     .await;
@@ -3306,8 +3306,7 @@ async fn neighbours_rebind_during_final_marker_read_returns_stale() {
     use keeper_files::local::LocalStore;
 
     let dir_a = tempfile::tempdir().unwrap();
-    let hq_a =
-        crate::test_support::holding_linked(dir_a.path(), "work", seed_work_neighbours).await;
+    let hq_a = holding_without_rounds(dir_a.path(), "work", seed_work_neighbours).await;
     let mount_a = dir_a.path().join("mount-a");
     {
         let files = crate::ports::open_files(&hq_a, "work").expect("open work a");
@@ -3322,8 +3321,7 @@ async fn neighbours_rebind_during_final_marker_read_returns_stale() {
         .to_owned();
 
     let dir_b = tempfile::tempdir().unwrap();
-    let hq_b =
-        crate::test_support::holding_linked(dir_b.path(), "work", seed_work_neighbours).await;
+    let hq_b = holding_without_rounds(dir_b.path(), "work", seed_work_neighbours).await;
 
     let shell_a: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq_a), dir_a.path())),
@@ -5604,7 +5602,7 @@ async fn neighbours_clear_bindings_cache_fails_closed_with_zero_sidecars_and_upd
     use keeper_files::read_only::{clear_bindings_cache, invalidate_bindings};
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
     let (server, state_dir) = hq.files_state("work").expect("files_state");
     let layout = keeper_files::Layout::under(&state_dir);
 
@@ -5753,7 +5751,7 @@ async fn watch_drives_bumps_drives_revision_on_parent_lifecycle_and_ignores_unre
     use keeper_testkit::companion::ENVIRONMENT as FAKE_ENV;
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
     let drive_dir = dir.path().join("watch-files");
     {
         let files = crate::ports::open_files(&hq, "work").expect("open files");
@@ -5987,7 +5985,7 @@ async fn watch_drives_bumps_drives_revision_on_files_entry_sources_label_insert(
     use keeper_testkit::companion::ENVIRONMENT as FAKE_ENV;
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
 
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
@@ -6269,7 +6267,7 @@ async fn watch_drives_bumps_drives_revision_when_newly_held_domain_appears() {
     };
     let hq = Hq::new(
         Arc::new(device),
-        Arc::new(keeper_replica::SyncularOpener),
+        Arc::new(NoRoundsOpener),
         Arc::clone(&routes) as Arc<dyn Routes>,
         Arc::new(keeper_hq_client::signin::NoAccount),
         "keeper on test".to_owned(),
@@ -6381,7 +6379,7 @@ async fn watch_drives_detects_same_length_position_3_rename_and_single_batch_lab
     use keeper_testkit::companion::ENVIRONMENT as FAKE_ENV;
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", |path| {
+    let hq = holding_without_rounds(dir.path(), "work", |path| {
         seed_work_neighbours(path);
         let conn = rusqlite::Connection::open(path).expect("open seeded replica");
         conn.execute(
@@ -6750,7 +6748,7 @@ async fn watch_drives_wakes_on_local_only_invalidation_without_hq_tick() {
     use keeper_files::local::LocalStore;
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
     let drive_dir = dir.path().join("watch-local-wake");
     {
         let files = crate::ports::open_files(&hq, "work").expect("open files");
@@ -6864,7 +6862,7 @@ async fn watch_drives_wakes_on_local_only_invalidation_without_hq_tick() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watch_drives_suspends_when_companion_is_off_and_baselines_on_enable() {
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
 
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
@@ -7023,7 +7021,7 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
     use keeper_testkit::companion::{FakeCompanionServer, Script, ENVIRONMENT as FAKE_ENV};
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
     let (server, state_dir) = hq.files_state("work").expect("files_state");
     let layout = keeper_files::Layout::under(&state_dir);
 
@@ -7436,7 +7434,7 @@ async fn watch_drives_invalidates_transient_foreground_mount_aba_and_pre_baselin
     use keeper_testkit::companion::{FakeCompanionServer, Script, ENVIRONMENT as FAKE_ENV};
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
     let (server, state_dir) = hq.files_state("work").expect("files_state");
     let layout = keeper_files::Layout::under(&state_dir);
 
@@ -7921,7 +7919,7 @@ async fn watch_drives_cancels_in_progress_scan_on_switch_off() {
     let _reset_hook = ResetVisHook;
 
     let dir = tempfile::tempdir().unwrap();
-    let hq = crate::test_support::holding_linked(dir.path(), "work", seed_work_neighbours).await;
+    let hq = holding_without_rounds(dir.path(), "work", seed_work_neighbours).await;
 
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
