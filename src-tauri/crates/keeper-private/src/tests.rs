@@ -3767,9 +3767,81 @@ fn read_all_skips_labelled_and_oversized_unread_files() {
 }
 
 #[test]
+fn names_a_change_refuses_mixed_open_and_private_events() {
+    let world = World::five();
+    let ev_mixed = id("evmixed");
+    world.tables.put(
+        "kg_events",
+        json!({"id": ev_mixed, "graph": DOMAIN, "graph_seq": "10", "op_count": 2}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": format!("{ev_mixed}/0"), "event_id": ev_mixed, "ordinal": 0, "graph": DOMAIN,
+            "entity_type": "node", "entity_id": id("nopen"), "operation": "create",
+            "after_value": json!({"id": id("nopen"), "title": "open"}).to_string()}),
+    );
+    world.tables.put(
+        "kg_event_ops",
+        json!({"id": format!("{ev_mixed}/1"), "event_id": ev_mixed, "ordinal": 1, "graph": DOMAIN,
+            "entity_type": "node", "entity_id": id("nprops"), "operation": "create",
+            "after_value": json!({"id": id("nprops"), "title": "props"}).to_string()}),
+    );
+    assert!(
+        world
+            .door
+            .names_a_change(SERVER, &world.source, &json!({"event_id": ev_mixed}))
+            .expect("names_a_change mixed"),
+        "mixed event touching both an open and a private node must be refused"
+    );
+}
+
+#[test]
+fn read_all_fails_closed_on_double_encoded_sources_and_dedupes_shared_content() {
+    let world = World::new();
+    world.folder("folder", "root", "folder");
+    world.file("double", "folder", "double encoded text\n", false);
+    world.tables.put(
+        "files_entry_sources",
+        json!({"id": id("double"), "sources": "\"[]\""}),
+    );
+    world.file("dup1", "folder", OPEN, false);
+    world.file("dup2", "folder", OPEN, false);
+
+    let left = world
+        .door
+        .read_all(SERVER, &world.source, std::time::Duration::from_secs(2))
+        .expect("read_all");
+    assert_eq!(left, 1, "double-encoded sources entry stays unread");
+    assert!(world.sees("dup1") && world.sees("dup2"));
+    assert!(!world.sees("double"));
+    assert_eq!(
+        world.shelf.fetched.load(Ordering::SeqCst),
+        1,
+        "shared content_id is fetched at most once in a batch"
+    );
+}
+
+#[test]
 fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
     let world = World::five();
-    let priv_preview = json!({
+    let assert_private = |op: &str, rows: Vec<serde_json::Map<String, Value>>| {
+        *world.tables.remote.lock().expect("remote") = rows;
+        let err = world
+            .lesser()
+            .replica
+            .remote_query(op, json!({}))
+            .expect_err("private preview_reversal must reject");
+        assert!(
+            matches!(
+                err,
+                keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
+            ),
+            "{op}: expected private rejection, got {err:?}"
+        );
+    };
+
+    // Purely private graph.preview_reversal
+    let graph_priv = json!({
         "target_event_id": id("evpriv"),
         "outcome": "ready",
         "reason": null,
@@ -3786,22 +3858,98 @@ fn preview_reversal_remote_query_rejects_private_instead_of_empty() {
     .as_object()
     .expect("preview")
     .clone();
-    *world.tables.remote.lock().expect("remote") = vec![priv_preview];
+    assert_private("graph.preview_reversal", vec![graph_priv]);
 
-    for op in ["graph.preview_reversal", "files.preview_reversal"] {
-        let err = world
-            .lesser()
-            .replica
-            .remote_query(op, json!({}))
-            .expect_err("private preview_reversal must reject");
-        assert!(
-            matches!(
-                err,
-                keeper_ports::ReplicaError::Rejected { ref code, .. } if code == crate::CODE
-            ),
-            "{op}: expected private rejection, got {err:?}"
-        );
-    }
+    // Mixed (open + private) graph.preview_reversal must reject atomically
+    let graph_mixed = json!({
+        "target_event_id": id("evmix"),
+        "outcome": "ready",
+        "reason": null,
+        "detail": null,
+        "expected": [
+            {"entity_type": "node", "entity_id": id("nopen"), "revision": "1"},
+            {"entity_type": "node", "entity_id": id("nprops"), "revision": "1"}
+        ],
+        "plan": {
+            "target_event_id": id("evmix"),
+            "target_delta_digest": "d",
+            "target_graph_seq": "2",
+            "retained": [],
+            "ops": [
+                {"entity_type": "node", "entity_id": id("nopen"), "operation": "delete"},
+                {"entity_type": "node", "entity_id": id("nprops"), "operation": "delete"}
+            ]
+        }
+    })
+    .as_object()
+    .expect("mixed")
+    .clone();
+    assert_private("graph.preview_reversal", vec![graph_mixed]);
+
+    // Real keeper_files_api::reversal::Preview shape: purely private, mixed, and unheard WireOp
+    let files_priv = json!({
+        "target_event_id": id("evfpriv"),
+        "status": "ready",
+        "plan": [{"op": "delete", "id": id("props"), "expected_revision": "1"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("files priv")
+    .clone();
+    assert_private("files.preview_reversal", vec![files_priv]);
+
+    let files_mixed = json!({
+        "target_event_id": id("evfmix"),
+        "status": "ready",
+        "plan": [
+            {"op": "delete", "id": id("open"), "expected_revision": "1"},
+            {"op": "delete", "id": id("props"), "expected_revision": "1"}
+        ],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("files mixed")
+    .clone();
+    assert_private("files.preview_reversal", vec![files_mixed]);
+
+    let files_unheard = json!({
+        "target_event_id": id("evfunh"),
+        "status": "ready",
+        "plan": [{"op": "delete", "id": id("nheard"), "expected_revision": "1"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("files unheard")
+    .clone();
+    assert_private("files.preview_reversal", vec![files_unheard]);
+
+    // Purely open files.preview_reversal passes through untouched
+    let files_open = json!({
+        "target_event_id": id("evfopen"),
+        "status": "ready",
+        "plan": [{"op": "delete", "id": id("open"), "expected_revision": "1"}],
+        "code": null,
+        "detail": null
+    })
+    .as_object()
+    .expect("files open")
+    .clone();
+    *world.tables.remote.lock().expect("remote") = vec![files_open.clone()];
+    let open_got = world
+        .lesser()
+        .replica
+        .remote_query("files.preview_reversal", json!({}))
+        .expect("open files.preview_reversal passes");
+    assert_eq!(open_got.len(), 1);
+
+    // Malformed multi-row response fails closed
+    assert_private(
+        "files.preview_reversal",
+        vec![files_open.clone(), files_open],
+    );
 
     // Genuinely empty server answer stays empty (not disguised as private).
     world.tables.remote.lock().expect("remote").clear();

@@ -77,9 +77,9 @@ const JUDGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// How many files one call has brought, how large they may be and how long it
 /// goes on starting another one.
 const FETCHES: usize = 4;
-/// How many explicitly referenced unread files a single remote query or
-/// change-admission check may fetch and judge (still bounded by `FETCH_MOST`
-/// and `FETCH_LOOKS`).
+/// How many explicitly referenced unread files a single change-admission check
+/// (`Door::names_a_change`) may fetch and judge (bounded by `MOST` and
+/// `FETCH_LOOKS`).
 const REMOTE_QUERY_FETCHES: usize = 32;
 const FETCH_MOST: u64 = 1024 * 1024;
 const FETCH_LOOKS: Duration = Duration::from_secs(2);
@@ -536,24 +536,49 @@ impl Door {
         let replica = source.replica.as_ref();
         let mut hidden = self.inner.current(server, &source.database, replica)?;
         let lesser = self.source(server, source);
-        for (table, id) in [
-            ("kg_proposals", "proposal_id"),
-            ("files_proposals", "proposal_id"),
-            ("kg_events", "id"),
-            ("files_events", "id"),
+        for (table, id, ops_table) in [
+            ("kg_proposals", "proposal_id", None),
+            ("files_proposals", "proposal_id", None),
+            ("kg_events", "id", Some("kg_event_ops")),
+            ("files_events", "id", Some("files_event_ops")),
         ] {
-            if !hidden.meta.columns.contains_key(table) {
+            let Some(cols) = hidden.meta.columns.get(table) else {
                 continue;
-            }
-            let sql = format!(
-                "SELECT count(*) AS many FROM {table} \
-                 WHERE {id} IN (SELECT value FROM json_each(?1))"
-            );
-            let count = |r: &dyn Replica| -> Result<Option<i64>, ReplicaError> {
-                let rows = r.query(&sql, std::slice::from_ref(&ids_json))?;
-                Ok(rows.first().and_then(|row| row.get("many")?.as_i64()))
             };
-            if count(replica)? != count(lesser.replica.as_ref())? {
+            let has_op_count = ops_table.is_some() && cols.iter().any(|c| c == "op_count");
+            let sql = if has_op_count {
+                format!(
+                    "SELECT count(*) AS many, coalesce(sum(op_count), 0) AS ops FROM {table} \
+                     WHERE {id} IN (SELECT value FROM json_each(?1))"
+                )
+            } else {
+                format!(
+                    "SELECT count(*) AS many, 0 AS ops FROM {table} \
+                     WHERE {id} IN (SELECT value FROM json_each(?1))"
+                )
+            };
+            let ops_sql = ops_table
+                .filter(|t| hidden.meta.columns.contains_key(*t))
+                .map(|t| {
+                    format!(
+                        "SELECT count(*) AS many FROM {t} \
+                         WHERE event_id IN (SELECT value FROM json_each(?1))"
+                    )
+                });
+            let counts = |r: &dyn Replica| -> Result<[Option<i64>; 3], ReplicaError> {
+                let rows = r.query(&sql, std::slice::from_ref(&ids_json))?;
+                let many = rows.first().and_then(|row| row.get("many")?.as_i64());
+                let ops = rows.first().and_then(|row| row.get("ops")?.as_i64());
+                let op_rows = match &ops_sql {
+                    Some(q) => {
+                        let rows = r.query(q, std::slice::from_ref(&ids_json))?;
+                        rows.first().and_then(|row| row.get("many")?.as_i64())
+                    }
+                    None => Some(0),
+                };
+                Ok([many, ops, op_rows])
+            };
+            if counts(replica)? != counts(lesser.replica.as_ref())? {
                 if !hidden.unread.is_empty() {
                     let referenced = change_referenced_ids(replica, &hidden, table, &ids_json)?;
                     let labelled = labelled_entries(replica, &hidden)?;
@@ -568,7 +593,7 @@ impl Door {
                         )
                     {
                         hidden = self.inner.current(server, &source.database, replica)?;
-                        if count(replica)? == count(lesser.replica.as_ref())? {
+                        if counts(replica)? == counts(lesser.replica.as_ref())? {
                             continue;
                         }
                     }
@@ -1180,6 +1205,9 @@ impl Inner {
             if cancel::is_over() || started.elapsed() > look_limit {
                 break;
             }
+            if self.judged.has(&unread.content) {
+                continue;
+            }
             let bound = most.min(unread.max_bytes);
             let at = At {
                 server,
@@ -1288,15 +1316,18 @@ fn without_notes(answer: &Value, left: &impl Fn(&str) -> bool) -> Option<Value> 
 }
 
 /// Whether a `files_entry_sources.sources` cell holds a non-empty array (as JSON
-/// or as its text), failing closed on malformed non-null values.
+/// or as its text), failing closed on malformed or double-encoded non-null values.
 fn non_empty_sources(cell: &Value) -> bool {
-    match cell {
+    let check_parsed = |value: &Value| match value {
         Value::Array(items) => !items.is_empty(),
-        Value::String(text) => {
-            serde_json::from_str::<Value>(text).map_or(true, |parsed| non_empty_sources(&parsed))
-        }
         Value::Null => false,
         _ => true,
+    };
+    match cell {
+        Value::String(text) => {
+            serde_json::from_str::<Value>(text).map_or(true, |parsed| check_parsed(&parsed))
+        }
+        other => check_parsed(other),
     }
 }
 
@@ -1309,6 +1340,7 @@ fn labelled_entries(
     if !hidden.meta.columns.contains_key("files_entry_sources") {
         return Ok(HashSet::new());
     }
+    cancel::check()?;
     let rows = replica.query("SELECT id, sources FROM files_entry_sources", &[])?;
     Ok(rows
         .into_iter()
@@ -1387,6 +1419,7 @@ fn change_referenced_ids(
         "SELECT {} FROM {target_table} WHERE {id_col} IN (SELECT value FROM json_each(?1))",
         present.join(", ")
     );
+    cancel::check()?;
     let rows = replica.query(&sql, std::slice::from_ref(ids_json))?;
     let mut found = HashSet::new();
     for row in rows {
@@ -2233,25 +2266,41 @@ impl Replica for Lesser {
             also,
             from_elsewhere: true,
         };
-        let kept: Vec<Map<String, Value>> = rows
+        if matches!(
+            operation_id,
+            "graph.preview_reversal" | "files.preview_reversal"
+        ) {
+            let private = || ReplicaError::Rejected {
+                code: crate::CODE.to_owned(),
+                message: crate::SENTENCE.to_owned(),
+            };
+            if rows.len() != 1 {
+                return Err(private());
+            }
+            let Some(row) = rows.into_iter().next() else {
+                return Err(private());
+            };
+            let value = Value::Object(row);
+            let unheard = match operation_id {
+                "files.preview_reversal" => unheard_files_preview(&value, &hidden.meta.known),
+                "graph.preview_reversal" => unheard_graph_preview(&value, &hidden.meta.known),
+                _ => false,
+            };
+            if unheard || sight.tells(&value) {
+                return Err(private());
+            }
+            return match value {
+                Value::Object(row) => Ok(vec![row]),
+                _ => Err(private()),
+            };
+        }
+        Ok(rows
             .into_iter()
             .filter_map(|row| match sight.without(Value::Object(row)) {
                 Some(Value::Object(row)) => Some(row),
                 _ => None,
             })
-            .collect();
-        if kept.is_empty()
-            && matches!(
-                operation_id,
-                "graph.preview_reversal" | "files.preview_reversal"
-            )
-        {
-            return Err(ReplicaError::Rejected {
-                code: crate::CODE.to_owned(),
-                message: crate::SENTENCE.to_owned(),
-            });
-        }
-        Ok(kept)
+            .collect())
     }
 
     fn remote_command(
@@ -2303,5 +2352,93 @@ impl Replica for Lesser {
 
     fn join(&self) -> bool {
         self.inner.join()
+    }
+}
+
+/// Whether `value` is a `files.preview_reversal` row referencing any `WireOp`
+/// entry/parent or conflict detail id absent from `known` (or malformed `plan`).
+fn unheard_files_preview(value: &Value, known: &HashSet<String>) -> bool {
+    let Some(fields) = value.as_object() else {
+        return true;
+    };
+    if let Some(plan) = fields.get("plan").filter(|v| !v.is_null()) {
+        let Some(ops) = plan.as_array() else {
+            return true;
+        };
+        for op in ops {
+            let Some(op_map) = op.as_object() else {
+                return true;
+            };
+            match op_map.get("id").and_then(Value::as_str) {
+                Some(id) if known.contains(id) => {}
+                _ => return true,
+            }
+            if let Some(parent) = op_map.get("parent_id").filter(|v| !v.is_null()) {
+                match parent.as_str() {
+                    Some(id) if known.contains(id) => {}
+                    _ => return true,
+                }
+            }
+        }
+    }
+    if let Some(detail) = fields.get("detail").filter(|v| !v.is_null()) {
+        if unheard_entry_fields(detail, known) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Recursively check `files.preview_reversal` detail fields for unheard entry ULIDs.
+fn unheard_entry_fields(value: &Value, known: &HashSet<String>) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|v| unheard_entry_fields(v, known)),
+        Value::Object(map) => {
+            for key in ["id", "entity_id", "entry_id", "parent_id", "target_id"] {
+                if let Some(id) = map.get(key).and_then(Value::as_str) {
+                    if keeper_graph_protocol::is_ulid(id) && !known.contains(id) {
+                        return true;
+                    }
+                }
+            }
+            map.values().any(|v| unheard_entry_fields(v, known))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a `graph.preview_reversal` row names any node/entry id (including
+/// edge endpoints and content owners) absent from `known`.
+fn unheard_graph_preview(value: &Value, known: &HashSet<String>) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|v| unheard_graph_preview(v, known)),
+        Value::Object(map) => {
+            for key in [
+                "node_id",
+                "entry_id",
+                "from_id",
+                "to_id",
+                "owner_node_id",
+                "merged_into_id",
+            ] {
+                if let Some(id) = map.get(key).and_then(Value::as_str) {
+                    if keeper_graph_protocol::is_ulid(id) && !known.contains(id) {
+                        return true;
+                    }
+                }
+            }
+            if matches!(
+                map.get("entity_type").and_then(Value::as_str),
+                Some("node" | "entry")
+            ) {
+                if let Some(id) = map.get("entity_id").and_then(Value::as_str) {
+                    if keeper_graph_protocol::is_ulid(id) && !known.contains(id) {
+                        return true;
+                    }
+                }
+            }
+            map.values().any(|v| unheard_graph_preview(v, known))
+        }
+        _ => false,
     }
 }

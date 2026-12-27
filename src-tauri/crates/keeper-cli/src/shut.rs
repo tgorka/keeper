@@ -55,14 +55,43 @@ pub(crate) fn units_for_door(
     units
 }
 
-/// Wait, at most `limit` in total, for each opened `source` to finish its
-/// initial sync round and (when connected and holding drives) pull any pending
-/// drive snapshots so [`Door`] sees both graph nodes and file entries. Returns
-/// immediately when a link is offline, refused, closed, or local.
+/// Reserve execution time for the verb itself out of an optional `--deadline`,
+/// matching `search::patience`: when `deadline` is set, at least
+/// `min(2s, deadline / 2)` stays available for `Shut::call` so a blackholed
+/// server or large unread backlog never starves the verb.
+pub(crate) fn prep_budget(
+    deadline: Option<Duration>,
+    elapsed: Duration,
+    default_cap: Duration,
+) -> Duration {
+    match deadline {
+        Some(total) => {
+            let reserve = Duration::from_secs(2).min(total / 2);
+            let prep_cap = total.saturating_sub(reserve);
+            prep_cap.saturating_sub(elapsed).min(default_cap)
+        }
+        None => default_cap,
+    }
+}
+
+/// Wait, at most `limit` in total (sliced fairly across sources), for each
+/// opened `source` to finish its initial sync round and (when connected and
+/// holding drives) pull any pending drive snapshots so [`Door`] sees both
+/// graph nodes and file entries. Returns immediately when a link is offline,
+/// refused, closed, or local.
 pub(crate) async fn settle_for_door(state: &Path, url: &str, sources: &[Source], limit: Duration) {
-    let deadline = tokio::time::Instant::now() + limit;
+    if limit.is_zero() || sources.is_empty() {
+        return;
+    }
+    let total_deadline = tokio::time::Instant::now() + limit;
     let base = url.trim_end_matches('/');
-    for source in sources {
+    for (idx, source) in sources.iter().enumerate() {
+        let Some(total_left) = total_deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
+            break;
+        };
+        let remaining_domains = u32::try_from(sources.len() - idx).unwrap_or(1).max(1);
+        let deadline = tokio::time::Instant::now() + (total_left / remaining_domains);
         let mut rx = source.replica.watch();
         source.replica.sync_now();
         loop {
@@ -90,13 +119,20 @@ pub(crate) async fn settle_for_door(state: &Path, url: &str, sources: &[Source],
         let dir = state.join(format!("{}.files", source.database));
         let layout = Layout::under(&dir);
         let (base_owned, held) = (base.to_owned(), source.clone());
-        let subscribed = tokio::task::spawn_blocking(move || {
-            let files = Files::new(&base_owned, held, None, &layout).ok()?;
-            let drives = files.subscribe_drives().ok()?;
-            Some((files, drives))
-        })
+        let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            continue;
+        };
+        let subscribed = tokio::time::timeout(
+            left,
+            tokio::task::spawn_blocking(move || {
+                let files = Files::new(&base_owned, held, None, &layout).ok()?;
+                let drives = files.subscribe_drives().ok()?;
+                Some((files, drives))
+            }),
+        )
         .await
         .ok()
+        .and_then(|res| res.ok())
         .flatten();
         let Some((files, drives)) = subscribed else {
             continue;
@@ -111,11 +147,18 @@ pub(crate) async fn settle_for_door(state: &Path, url: &str, sources: &[Source],
             if rx.borrow_and_update().link != LinkState::Connected {
                 break;
             }
+            let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                break;
+            };
             let (f, d) = (Arc::clone(&files), Arc::clone(&drives));
-            let pending = tokio::task::spawn_blocking(move || f.drives_pending(&d).ok())
-                .await
-                .ok()
-                .flatten();
+            let pending = tokio::time::timeout(
+                left,
+                tokio::task::spawn_blocking(move || f.drives_pending(&d).ok()),
+            )
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten();
             if pending.is_none_or(|list| list.is_empty()) {
                 break;
             }
@@ -134,31 +177,50 @@ pub(crate) async fn settle_for_door(state: &Path, url: &str, sources: &[Source],
 }
 
 /// Read unread unlabelled taggable files of each connected `source` through
-/// `door` within `limit` in total, caching verdicts in `private.db` so
-/// one-shot CLI verbs do not hide open notes for want of having been read.
+/// `door` within `limit` in total (sliced fairly across connected sources and
+/// strictly bounded by both `keeper_private::with_deadline` and
+/// `tokio::time::timeout`), caching verdicts in `private.db` so one-shot CLI
+/// verbs do not hide open notes for want of having been read.
 pub(crate) async fn warm_for_door(door: &Door, url: &str, sources: &[Source], limit: Duration) {
     if limit.is_zero() {
         return;
     }
-    let deadline = tokio::time::Instant::now() + limit;
-    for source in sources {
-        if source.replica.state().link != LinkState::Connected {
-            continue;
-        }
-        let Some(left) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+    let connected: Vec<&Source> = sources
+        .iter()
+        .filter(|source| source.replica.state().link == LinkState::Connected)
+        .collect();
+    if connected.is_empty() {
+        return;
+    }
+    let total_deadline = tokio::time::Instant::now() + limit;
+    for (idx, source) in connected.iter().enumerate() {
+        let Some(total_left) = total_deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
             break;
         };
-        let (door, server, source) = (door.clone(), url.to_owned(), source.clone());
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Err(error) = door.read_all(&server, &source, left) {
+        let remaining_domains = u32::try_from(connected.len() - idx).unwrap_or(1).max(1);
+        let slice = total_left / remaining_domains;
+        if slice.is_zero() {
+            break;
+        }
+        let (door, server, source) = (door.clone(), url.to_owned(), (*source).clone());
+        let off = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let off_thread = Arc::clone(&off);
+        let handle = tokio::task::spawn_blocking(move || {
+            let until = std::time::Instant::now() + slice;
+            if let Err(error) = keeper_private::with_deadline(until, off_thread, || {
+                door.read_all(&server, &source, slice)
+            }) {
                 tracing::debug!(
                     domain = %source.database,
                     %error,
                     "cli: unread texts were not read before running verb"
                 );
             }
-        })
-        .await;
+        });
+        if tokio::time::timeout(slice, handle).await.is_err() {
+            off.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -253,6 +315,38 @@ impl Shut {
         if shut {
             return Err(refused());
         }
+        // `graph.reverse` and `files.reverse` have `Effect::Decide` and execute
+        // against the raw replica, where `files_events` may not be synced locally.
+        // Gate them atomically through `Door`'s `Lesser::remote_query` preview
+        // before running the reversal.
+        if matches!(spec.id, "graph.reverse" | "files.reverse") {
+            if let Some(event_id) = input
+                .get("event_id")
+                .and_then(Value::as_str)
+                .filter(|id| id.len() == 26 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                let (preview_op, preview_params) = if spec.id == "files.reverse" {
+                    (
+                        "files.preview_reversal",
+                        json!({"version": 1, "event_id": event_id}),
+                    )
+                } else {
+                    (
+                        "graph.preview_reversal",
+                        json!({"version": 1, "context_id": null, "event_id": event_id}),
+                    )
+                };
+                let lesser = door.source(server, source);
+                if let Err(error) = lesser.replica.remote_query(preview_op, preview_params) {
+                    return match error {
+                        keeper_ports::ReplicaError::Rejected { ref code, .. } if code == CODE => {
+                            Err(refused())
+                        }
+                        other => Err(unknown(&other)),
+                    };
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -321,22 +415,48 @@ mod tests {
 
     #[test]
     fn units_for_door_adds_graph_and_files_units_without_duplicates() {
-        let base = keeper_graph::client::units("mine", "ana", "cli");
-        let combined = units_for_door(base.clone(), "mine", "ana", "cli");
-        assert!(combined.len() > base.len(), "files units were added");
-        let mut seen = std::collections::HashSet::new();
-        for unit in &combined {
-            let key = serde_json::to_string(&unit.scopes).expect("scopes json");
-            assert!(seen.insert(key), "duplicate unit scope: {:?}", unit.scopes);
+        for base in [
+            keeper_graph::client::units("mine", "ana", "cli"),
+            keeper_jobs::Jobs::units("mine", 1_700_000_000_000),
+        ] {
+            let combined = units_for_door(base.clone(), "mine", "ana", "cli");
+            assert!(combined.len() > base.len(), "files units were added");
+            let mut seen = std::collections::HashSet::new();
+            for unit in &combined {
+                let key = serde_json::to_string(&unit.scopes).expect("scopes json");
+                assert!(seen.insert(key), "duplicate unit scope: {:?}", unit.scopes);
+            }
+            assert!(
+                combined.iter().any(|u| {
+                    u.scopes
+                        .get(keeper_files::DOMAIN_VARIABLE)
+                        .is_some_and(|v| v == "mine")
+                }),
+                "files_head unit must be present"
+            );
         }
-        assert!(
-            combined.iter().any(|u| {
-                u.scopes
-                    .get(keeper_files::DOMAIN_VARIABLE)
-                    .is_some_and(|v| v == "mine")
-            }),
-            "files_head unit must be present"
+    }
+
+    #[test]
+    fn prep_budget_always_reserves_time_for_verb_execution() {
+        let short = prep_budget(
+            Some(Duration::from_millis(400)),
+            Duration::ZERO,
+            Duration::from_secs(5),
         );
+        assert_eq!(short, Duration::from_millis(200));
+        let medium = prep_budget(
+            Some(Duration::from_secs(5)),
+            Duration::ZERO,
+            Duration::from_secs(5),
+        );
+        assert_eq!(medium, Duration::from_secs(3));
+        let after_prep = prep_budget(
+            Some(Duration::from_millis(400)),
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+        );
+        assert_eq!(after_prep, Duration::ZERO);
     }
 
     #[tokio::test]
@@ -365,5 +485,62 @@ mod tests {
             !dir.path().join("mine.files").exists(),
             "domains without files_head grant must not create .files state"
         );
+    }
+
+    #[test]
+    fn admit_gates_unsynced_files_reverse_through_preview_reversal() {
+        use keeper_runtime_api::{CliHint, Kind, Schema};
+        let tables = Arc::new(keeper_testkit::tables::Tables::new());
+        let event_id = "01J00000000000000000EVFPRV";
+        let unheard_entry = "01J00000000000000000NHEARD";
+        *tables.remote.lock().expect("remote") = vec![json!({
+            "target_event_id": event_id,
+            "status": "ready",
+            "plan": [{"op": "delete", "id": unheard_entry, "expected_revision": "1"}],
+            "code": null,
+            "detail": null
+        })
+        .as_object()
+        .expect("preview")
+        .clone()];
+        let source = Source {
+            database: "mine".to_owned(),
+            replica: tables,
+            actor: "ana".to_owned(),
+            client: "cli".to_owned(),
+        };
+        let shut = Shut {
+            door: Door::unread(),
+            server: "https://hq.example".to_owned(),
+            sources: vec![source.clone()],
+        };
+        let spec = OperationSpec {
+            id: "files.reverse",
+            kind: Kind::Command,
+            effect: Effect::Decide,
+            summary: "reverse",
+            scope: Scope::Domain("/target"),
+            private: Private::NotReached,
+            proposal: ProposalForm::None,
+            input: Schema::default,
+            output: Schema::default,
+            concise: &[],
+            page: None,
+            cli: CliHint {
+                words: &["files", "reverse"],
+                positional: &[],
+            },
+            wire_forbid: &[],
+            wire_fix: &[],
+            to_proposal: None,
+            wire_refuse: None,
+            wire_gate: None,
+            vectors: &[],
+        };
+        let err = shut
+            .admit(&spec, &source, &json!({"event_id": event_id}))
+            .expect_err("unsynced private/unheard files.reverse must be refused");
+        assert_eq!(err.code, ErrorCode::Refused);
+        assert_eq!(err.reason, keeper_private::CODE);
     }
 }

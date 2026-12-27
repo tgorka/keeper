@@ -428,22 +428,23 @@ async fn run(
         && !context_read(&verb.id)
         && !matches!(
             verb.id.as_str(),
-            "graph.status" | "graph.sync" | "graph.enqueue" | "graph.discard"
+            "graph.status"
+                | "graph.sync"
+                | "graph.enqueue"
+                | "graph.discard"
+                | "graph.pending"
+                | "graph.export"
         );
     if settle_door {
-        let settle_budget = deadline
-            .map(|d| d.saturating_sub(began.elapsed()))
-            .unwrap_or(Duration::from_secs(5))
-            .min(Duration::from_secs(5));
+        let settle_budget =
+            crate::shut::prep_budget(deadline, began.elapsed(), Duration::from_secs(5));
         crate::shut::settle_for_door(&local.state, &url, &sources, settle_budget).await;
     }
     let token = std::env::var("KEEPER_GRAPH_TOKEN").ok();
     let door = crate::shut::door_over(&local.state, &url, &sources, token.as_deref());
     if settle_door {
-        let warm_budget = deadline
-            .map(|d| d.saturating_sub(began.elapsed()))
-            .unwrap_or(Duration::from_secs(2))
-            .min(Duration::from_secs(2));
+        let warm_budget =
+            crate::shut::prep_budget(deadline, began.elapsed(), Duration::from_secs(2));
         crate::shut::warm_for_door(&door, &url, &sources, warm_budget).await;
     }
     let dispatcher = match crate::compose::build_searching(

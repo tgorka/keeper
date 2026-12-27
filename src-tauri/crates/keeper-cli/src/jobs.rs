@@ -323,7 +323,7 @@ async fn run(
     }
     let began = std::time::Instant::now();
     let deadline = deadline_ms.map(Duration::from_millis);
-    let settle_budget = deadline.map_or(opening.wait, |d| opening.wait.min(d));
+    let settle_budget = crate::shut::prep_budget(deadline, began.elapsed(), opening.wait);
     crate::shut::settle_for_door(&local.state, url, &sources, settle_budget).await;
 
     let mut input: Map<String, Value> = parsed.input;
@@ -335,10 +335,14 @@ async fn run(
     }
     let config = crate::graph::serve_config(&local.state);
     let door = crate::shut::door_over(&local.state, url, &sources, Some(&token));
-    let warm_budget = deadline
-        .map_or(opening.wait, |d| opening.wait.min(d))
-        .saturating_sub(began.elapsed())
-        .min(Duration::from_secs(2));
+    let warm_budget = crate::shut::prep_budget(
+        deadline,
+        began.elapsed(),
+        opening
+            .wait
+            .saturating_sub(began.elapsed())
+            .min(Duration::from_secs(2)),
+    );
     crate::shut::warm_for_door(&door, url, &sources, warm_budget).await;
     let built = crate::compose::build_searching(
         config,
