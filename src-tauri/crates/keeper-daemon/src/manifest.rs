@@ -229,6 +229,7 @@ pub static STORES: &[Store] = &[
 
     // Staged files that can remain after an interrupted write.
     shell(".settings-device-id.tmp", State, Local, Overwrite, Plain("identify the device before opening")).by(Owner::DaemonAndShell),
+    shell(".settings-preview-staging/", State, Rebuildable, CreateNew, Plain("ephemeral offline dry-run copy, refused on protected devices")),
     shell(".telemetry-*.tmp", State, Local, CreateNew, Plain("honour consent at startup")),
     shell(".keeper.*.tmp", State, Local, Overwrite, Sealed),
 
@@ -293,6 +294,7 @@ pub static STORES: &[Store] = &[
     daemon("hq", "hq/last-server.json", State, Local, Replace, Sealed),
     daemon("hq", "hq/servers/*/authorization.json", State, Local, Replace, Plain("read by the extension and the closed service")),
     daemon("accounts", "hq/servers/*/domains.json", State, Rebuildable, Replace, Plain("read by the extension and the closed service")),
+    daemon("hq", "hq/servers/*.waiting-stale.json", State, Local, Replace, Plain("read beside server directories before opening replicas")),
     daemon("hq", "hq/decisions.json", State, Unsent, Overwrite, Sealed),
     daemon("sessions", "hq/choices.json", State, Local, Overwrite, Sealed),
     daemon("hq", "hq/focus-withheld.json", State, Local, Overwrite, Sealed),
@@ -328,6 +330,7 @@ pub static STORES: &[Store] = &[
     daemon("hq", "hq/drive-ticks-seen.json.new", State, Local, Overwrite, Sealed),
     daemon("hq", "hq/servers/*/authorization.json.new", State, Local, Overwrite, Plain("read by the extension and the closed service")),
     daemon("accounts", "hq/servers/*/domains.json.new", State, Rebuildable, Overwrite, Plain("read by the extension and the closed service")),
+    daemon("hq", "hq/servers/*.waiting-stale.json.new", State, Local, Overwrite, Plain("read beside server directories before opening replicas")),
     daemon("calendar", "hq/servers/*/*/*.recordings.tmp", State, Local, Overwrite, Sealed),
     daemon("jobs", "hq/servers/*/*/*.jobs/jobs-queue.json.tmp", State, Unsent, Overwrite, Sealed),
     daemon("files", "hq/servers/*/*/*.files/files-queue.json.tmp", State, Unsent, Overwrite, Sealed),

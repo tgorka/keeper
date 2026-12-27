@@ -163,6 +163,7 @@ pub fn http() -> reqwest::Client {
 /// A keychain in memory and a scratch data directory.
 pub struct FakePlatform {
     pub keychain: Mutex<HashMap<String, String>>,
+    pub fail_keychain_set: std::sync::atomic::AtomicBool,
     pub data_dir: PathBuf,
 }
 
@@ -178,6 +179,7 @@ impl Default for FakePlatform {
         std::fs::create_dir_all(&data_dir).expect("scratch dir");
         FakePlatform {
             keychain: Mutex::new(HashMap::new()),
+            fail_keychain_set: std::sync::atomic::AtomicBool::new(false),
             data_dir,
         }
     }
@@ -194,6 +196,16 @@ impl Platform for FakePlatform {
         Ok(self.data_dir.clone())
     }
     fn keychain_set(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        if self
+            .fail_keychain_set
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(CoreError::Platform(
+                keeper_core::error::PlatformError::Keychain(
+                    "simulated keychain write failure".to_owned(),
+                ),
+            ));
+        }
         self.keychain
             .lock()
             .expect("keychain")

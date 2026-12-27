@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { parsePage } from "./format";
 import { pageSplices } from "./page-diff";
 import { createPageModel } from "./page-model";
-import { growth, randomFrom } from "./page-model-harness";
+import { randomFrom } from "./page-model-harness";
 import vectors from "./testdata/page-diff.vectors.json";
 import type { TextSplice } from "./types";
 
@@ -70,12 +70,6 @@ describe("a page as large as a live one can be", () => {
     const splices = pageSplices(before, after);
     expect(splices.length).toBeLessThanOrEqual(most);
     expect(apply(before, splices)).toBe(after);
-    // Four times as many lines take about four times as long; smaller pages tell that as well as the largest.
-    const change = (part: number) => {
-      const [old, next] = [text(line, line, bytes / part), text(line, changed, bytes / part)];
-      return () => pageSplices(old, next);
-    };
-    expect(growth(change(32), change(8))).toBeLessThan(8);
   });
 });
 

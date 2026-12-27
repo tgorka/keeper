@@ -459,4 +459,12 @@ describe("the label bounds river.css sets", () => {
     expect(css).toMatch(/\.journey-label \{[^}]*max-width: 88%;/);
     expect(LABEL_MAX_WIDTH).toBe(0.88);
   });
+
+  it("omits the folder icon on a narrow right bank while keeping place links' own icons", () => {
+    const css = readFileSync(resolve(__dirname, "river.css"), "utf8");
+    const narrow = /@container \(max-width: 940px\) \{([\s\S]*?)\n\}/.exec(css)?.[1] ?? "";
+    expect(narrow).toMatch(
+      /\.journey-plane\s+\.journey-stone\[data-place="right"\]:not\(\.place-link\)\s+\.journey-kind\s*\{\s*display:\s*none;\s*\}/,
+    );
+  });
 });

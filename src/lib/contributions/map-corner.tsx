@@ -23,28 +23,48 @@ import { useMapPenOnly } from "./map-pen-only";
 import { useOfflineWord } from "./offline-word";
 
 const NOT_MADE = "keeper could not make a page.";
+const WAITING_FOR_DRIVES = "Waiting for your drives.";
+const NO_WRITABLE_DRIVE = "No drive is ready to write to yet.";
 
 const logMayWrite = logFailure("journey.mayWrite");
 
-/** Whether the person may write in some drive here; asked again as the shelf has news, as a drive that came. */
-function useMayWrite(asked: boolean): boolean {
-  const [may, setMay] = useState(false);
+type WriteState = "loading" | "none" | "ready";
+
+/**
+ * Whether the person may write in some drive here: starts loading so the button stands in place from the first
+ * moment, and is asked again as the shelf has news or as drives arrive on the map.
+ */
+function useWriteState(asked: boolean, drives: readonly string[]): WriteState {
+  const [state, setState] = useState<WriteState>("loading");
+  const drivesKey = drives.join("\0");
+  const lookRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!asked) return;
     let live = true;
+    let seq = 0;
     const shelf = keeperbookShelf();
-    const look = () =>
-      void shelf.drives().then((drives) => {
-        if (live) setMay(drives.length > 0);
+    const look = () => {
+      const mine = ++seq;
+      void shelf.drives().then((list) => {
+        if (live && mine === seq) setState(list.length > 0 ? "ready" : "none");
       }, logMayWrite);
+    };
+    lookRef.current = look;
     look();
     const stop = shelf.subscribe(look);
     return () => {
       live = false;
+      lookRef.current = null;
       stop();
     };
   }, [asked]);
-  return asked && may;
+  const prevKey = useRef(drivesKey);
+  useEffect(() => {
+    if (prevKey.current === drivesKey) return;
+    prevKey.current = drivesKey;
+    if (asked && drivesKey !== "") lookRef.current?.();
+  }, [asked, drivesKey]);
+  return asked ? state : "none";
 }
 
 /** The menu's button has the focus when the map comes with none, and again once the menu closes. */
@@ -69,7 +89,14 @@ export default function MapCorner({ drives, at, onRefuse }: MapCornerProps) {
   const bar = useMapBarSlot();
   const menu = useMenuFocus(wide);
   const shown = useCapabilitiesStore((s) => phoneSurfaceFor("keeperbook", s.capabilities) !== null);
-  const mayWrite = useMayWrite((wide || bar !== null) && shown);
+  const writeState = useWriteState((wide || bar !== null) && shown, drives);
+  const ready = writeState === "ready";
+  const reason =
+    writeState === "loading"
+      ? WAITING_FOR_DRIVES
+      : writeState === "none"
+        ? NO_WRITABLE_DRIVE
+        : undefined;
   const penOnly = useMapPenOnly(wide ? "corner" : "bar", onRefuse);
   const [making, setMaking] = useState(false);
   const here = useRef(true);
@@ -86,7 +113,7 @@ export default function MapCorner({ drives, at, onRefuse }: MapCornerProps) {
   // The level goes a moment after the person has: where they are is the view's to say.
   const onMap = () => here.current && primaryViewStore.getState().view === RIVER_VIEW;
   const make = async () => {
-    if (making) return;
+    if (making || !ready) return;
     setMaking(true);
     try {
       await newInKeeperbook(at, keeperbookShelf(), onMap);
@@ -124,12 +151,15 @@ export default function MapCorner({ drives, at, onRefuse }: MapCornerProps) {
         {penOnly.mark}
         {createPortal(
           <>
-            {mayWrite && (
+            {shown && (
               <button
                 type="button"
+                disabled={!ready}
                 aria-busy={making}
+                aria-description={reason}
+                title={reason}
                 onClick={() => void make()}
-                className="flex h-11 items-center gap-2 rounded-sm px-3 text-foreground text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex h-11 min-w-11 items-center gap-2 rounded-sm px-3 text-foreground text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {sign}
                 <span className="max-[30rem]:sr-only">New page</span>
@@ -152,8 +182,15 @@ export default function MapCorner({ drives, at, onRefuse }: MapCornerProps) {
       >
         <Menu className="size-5" aria-hidden />
       </button>
-      {mayWrite && (
-        <button type="button" aria-busy={making} onClick={() => void make()}>
+      {shown && (
+        <button
+          type="button"
+          disabled={!ready}
+          aria-busy={making}
+          aria-description={reason}
+          title={reason}
+          onClick={() => void make()}
+        >
           {sign}
           New page
         </button>

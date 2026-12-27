@@ -20,7 +20,6 @@
 //! A connection's documents (`crate::connections`) go the same way, each under
 //! a key of its own. An empty text takes one of them away.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use keeper_ports::{LinkState, RowOp, Source, CONFLICT};
@@ -52,23 +51,70 @@ fn documents() -> impl Iterator<Item = &'static str> {
 
 /// The keys of the connections' documents that wait in `dir`.
 pub(crate) fn waiting_connections(dir: &Path) -> Result<Vec<String>, SettingsError> {
-    let files = match std::fs::read_dir(dir) {
-        Ok(files) => files,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(waiting_error(&error)),
-    };
     let first = waiting_name(connections::PREFIX);
     let mut keys = Vec::new();
-    for file in files {
-        let name = file.map_err(|error| waiting_error(&error))?.file_name();
+    for name in waiting_io::list(dir)? {
         let key = name
-            .to_str()
-            .and_then(|name| name.strip_prefix(&first)?.strip_suffix(".json"))
+            .strip_prefix(&first)
+            .and_then(|rest| rest.strip_suffix(".json"))
             .map(|rest| format!("{}{rest}", connections::PREFIX));
-        keys.extend(key.filter(|key| connections::name_of(key).is_some()));
+        keys.extend(key.filter(|key| connections::name_of(key).is_some_and(connections::is_name)));
     }
     keys.sort();
     Ok(keys)
+}
+
+/// Whether `name` carries the sealed file ending (`.kseal`) under the exact
+/// Unicode case-folding rule `keeper_ports::sealed` uses
+/// (`keeper_paths::names::same_entry_folded`), catching `.kseal`, `.KSEAL`,
+/// `.Kseal`, and `.kſeal` even on case-sensitive volumes.
+#[must_use]
+pub fn has_sealed_ending(name: &str) -> bool {
+    let Some((at, _)) = name.rmatch_indices('.').next() else {
+        return false;
+    };
+    let (stem, end) = name.split_at(at);
+    !stem.is_empty()
+        && keeper_paths::names::same_entry_folded(end, keeper_ports::sealed::SEALED_ENDING)
+}
+
+/// Whether `entry` is a sealed companion of `plain` under the exact Unicode
+/// case-folding rule `keeper_ports::sealed` uses (`same_entry_folded`).
+#[must_use]
+pub fn is_sealed_companion(entry: &str, plain: &str) -> bool {
+    let Some((at, _)) = entry.rmatch_indices('.').next() else {
+        return false;
+    };
+    let (stem, end) = entry.split_at(at);
+    keeper_paths::names::same_entry_folded(end, keeper_ports::sealed::SEALED_ENDING)
+        && keeper_paths::names::same_entry_folded(stem, plain)
+}
+
+/// Remove every readable waiting document in `dir` and then remove `dir` if
+/// empty (used when the person leaves a domain).
+///
+/// Fails closed: if `dir` holds a sealed (`.kseal`), unreadable, symlinked,
+/// non-regular, or corrupt waiting file, that file is **never** deleted and an
+/// error is returned.
+///
+/// # Errors
+///
+/// One or more files in `dir` could not be verified or removed safely.
+pub fn drop_waiting(dir: &Path) -> Result<(), SettingsError> {
+    waiting_io::drop_dir(dir)
+}
+
+/// Like [`drop_waiting`], additionally rejecting any symbolic link at ANY path
+/// component strictly below `root` down to `dir` so a symlinked server or
+/// database directory inside a data directory can never redirect cleanup
+/// outside `root`.
+///
+/// # Errors
+///
+/// `dir` escapes `root`, traverses a symbolic link below `root`, or contains a
+/// waiting file that could not be verified or removed safely.
+pub fn drop_waiting_under(root: &Path, dir: &Path) -> Result<(), SettingsError> {
+    waiting_io::drop_dir_under(root, dir)
 }
 
 /// Whether `text` takes the connection `key` away: its document is never empty.
@@ -562,37 +608,482 @@ fn waiting_file(dir: &Path, key: &str) -> PathBuf {
 }
 
 pub(crate) fn held(dir: &Path, key: &str) -> Result<Option<Waiting>, SettingsError> {
-    match std::fs::read(waiting_file(dir, key)) {
-        Ok(bytes) => serde_json::from_slice::<Waiting>(&bytes)
-            .map(|held| (held.key == key).then_some(held))
-            .map_err(|error| SettingsError::Malformed(error.to_string())),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(waiting_error(&error)),
-    }
+    waiting_io::read(dir, key)
 }
 
 /// Whole or not at all, and on the disk before it is answered as waiting.
 fn keep(dir: &Path, waiting: &Waiting) -> Result<(), SettingsError> {
-    let bytes =
-        serde_json::to_vec(waiting).map_err(|error| SettingsError::Malformed(error.to_string()))?;
-    std::fs::create_dir_all(dir)
-        .and_then(|()| {
-            let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-            staged.write_all(&bytes)?;
-            staged.as_file().sync_all()?;
-            staged.persist(waiting_file(dir, &waiting.key))?;
-            Ok(())
-        })
-        .map_err(|error| waiting_error(&error))
+    waiting_io::write(dir, waiting)
 }
 
 fn withdraw(dir: &Path, key: &str) -> Result<(), SettingsError> {
-    match std::fs::remove_file(waiting_file(dir, key)) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(waiting_error(&error)),
-        _ => Ok(()),
-    }
+    let _ = waiting_io::remove(dir, key)?;
+    Ok(())
 }
 
 fn waiting_error(error: &std::io::Error) -> SettingsError {
     SettingsError::Table(format!("a waiting document: {error}"))
+}
+
+/// Single filesystem seam for `<waiting_dir>` (`settings_waiting`).
+///
+/// Ready for encryption story 1.8 to swap directly to
+/// `keeper_ports::sealed::Store::SettingsWaiting` via `keeper_ports::sealed::files()`.
+/// Intentionally does **not** call `keeper_ports::sealed::files()` yet (which
+/// requires the startup side installer from 1.8), while already matching its
+/// fail-closed guarantees:
+/// - Uses `keeper_ports::sealed::open_folder` on Unix so dangling ancestor
+///   symlinks and searchable-but-unlistable directories fail closed instead of
+///   looking absent.
+/// - Only an absent file (with no `.kseal` companion, checked case-insensitively)
+///   returns `Ok(None)`.
+/// - Unreadable, symlinked, non-regular, `.kseal`, corrupt-JSON, or
+///   key-mismatched files return an error and are **never** treated as empty,
+///   **never** overwritten, and **never** deleted.
+/// - Note: before story 1.8 switches this seam to `keeper_ports::sealed::files()`
+///   (which uses dirfd `openat(..., O_NOFOLLOW | O_NONBLOCK)`), pathname checks
+///   cannot completely eliminate external out-of-process TOCTOU replacement.
+mod waiting_io {
+    use std::ffi::OsString;
+    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, PoisonError};
+
+    use keeper_ports::sealed::{plain_names, SEALED_ENDING};
+    use keeper_settings_api::connections;
+
+    use super::{
+        documents, has_sealed_ending, is_sealed_companion, waiting_error, waiting_file, Waiting,
+    };
+    use crate::SettingsError;
+
+    /// Serialises read/write/remove operations on waiting files within one
+    /// process so a concurrent write cannot race a read-before-replace check.
+    static IO_LOCK: Mutex<()> = Mutex::new(());
+
+    enum ReadOutcome {
+        Absent,
+        Open(Waiting),
+        Closed(SettingsError),
+    }
+
+    fn append_ending(path: &Path, ending: &str) -> PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(ending);
+        PathBuf::from(os)
+    }
+
+    /// True only for canonical publishable keys (`documents()` or
+    /// `connections/<valid-name>.toml`), making `waiting_name`'s `/` -> `-`
+    /// mapping injective so key-mismatched files cannot pass `read` or `drop_dir`.
+    fn is_canonical_waiting_key(key: &str) -> bool {
+        documents().any(|known| known == key)
+            || connections::name_of(key).is_some_and(connections::is_name)
+    }
+
+    #[cfg(unix)]
+    fn check_dir_mode(dir: &Path, follow_leaf: bool) -> Result<bool, SettingsError> {
+        use keeper_ports::sealed::{open_folder, LinkedFolder};
+        let linked = if follow_leaf {
+            LinkedFolder::Followed
+        } else {
+            LinkedFolder::Refused
+        };
+        match open_folder(dir, linked) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(error) => Err(waiting_error(&error)),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn check_dir_mode(dir: &Path, follow_leaf: bool) -> Result<bool, SettingsError> {
+        if !follow_leaf {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SettingsError::Table(
+                        "refusing to delete through a symbolic link waiting folder".to_owned(),
+                    ));
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        match std::fs::metadata(dir) {
+            Ok(meta) if meta.is_dir() => {
+                let _ = std::fs::read_dir(dir).map_err(|error| waiting_error(&error))?;
+                Ok(true)
+            }
+            Ok(_) => Err(SettingsError::Table(
+                "a waiting document folder is not a directory".to_owned(),
+            )),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let mut cur = Some(dir);
+                while let Some(path) = cur {
+                    match std::fs::symlink_metadata(path) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(SettingsError::Table(
+                                "a waiting document ancestor is a broken symbolic link".to_owned(),
+                            ));
+                        }
+                        Ok(meta) if meta.is_dir() => {
+                            let _ = std::fs::read_dir(path).map_err(|err| waiting_error(&err))?;
+                            return Ok(false);
+                        }
+                        Ok(_) => {
+                            return Err(SettingsError::Table(
+                                "a waiting document ancestor is not a directory".to_owned(),
+                            ));
+                        }
+                        Err(err) if err.kind() == ErrorKind::NotFound => {
+                            cur = path.parent();
+                        }
+                        Err(err) => return Err(waiting_error(&err)),
+                    }
+                }
+                Ok(false)
+            }
+            Err(error) => Err(waiting_error(&error)),
+        }
+    }
+
+    fn check_dir(dir: &Path) -> Result<bool, SettingsError> {
+        check_dir_mode(dir, true)
+    }
+
+    fn has_sealed_companion(path: &Path) -> Result<bool, SettingsError> {
+        let sealed = append_ending(path, SEALED_ENDING);
+        match std::fs::symlink_metadata(&sealed) {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(waiting_error(&error)),
+        }
+        // Catch mixed-case & Unicode-folded `.kseal` companions (e.g. `.KSEAL`,
+        // `.Kseal`, `.kſeal`) even on case-sensitive volumes.
+        let (Some(parent), Some(plain_name)) =
+            (path.parent(), path.file_name().and_then(|n| n.to_str()))
+        else {
+            return Ok(false);
+        };
+        let entries = match std::fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(waiting_error(&error)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| waiting_error(&error))?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| is_sealed_companion(name, plain_name))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn read_regular_file(path: &Path) -> Result<Option<Vec<u8>>, SettingsError> {
+        if has_sealed_companion(path)? {
+            return Err(SettingsError::Table(
+                "a sealed waiting document stands here".to_owned(),
+            ));
+        }
+
+        let lmeta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(waiting_error(&error)),
+        };
+        if lmeta.file_type().is_symlink() {
+            return Err(SettingsError::Table(
+                "a waiting document is a symbolic link".to_owned(),
+            ));
+        }
+        if !lmeta.file_type().is_file() {
+            return Err(SettingsError::Table(
+                "a waiting document is not a regular file".to_owned(),
+            ));
+        }
+
+        let mut file = std::fs::File::open(path).map_err(|error| waiting_error(&error))?;
+        let fmeta = file.metadata().map_err(|error| waiting_error(&error))?;
+        if !fmeta.file_type().is_file() {
+            return Err(SettingsError::Table(
+                "a waiting document is not a regular file".to_owned(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+                return Err(SettingsError::Table(
+                    "a waiting document changed while opening".to_owned(),
+                ));
+            }
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| waiting_error(&error))?;
+        Ok(Some(bytes))
+    }
+
+    fn read_locked(dir: &Path, key: &str) -> ReadOutcome {
+        match check_dir(dir) {
+            Ok(false) => return ReadOutcome::Absent,
+            Ok(true) => {}
+            Err(error) => return ReadOutcome::Closed(error),
+        }
+        let path = waiting_file(dir, key);
+        let bytes = match read_regular_file(&path) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return ReadOutcome::Absent,
+            Err(error) => return ReadOutcome::Closed(error),
+        };
+        match serde_json::from_slice::<Waiting>(&bytes) {
+            Ok(held) if held.key == key && is_canonical_waiting_key(&held.key) => {
+                ReadOutcome::Open(held)
+            }
+            Ok(_) => ReadOutcome::Closed(SettingsError::Malformed(
+                "waiting document key does not match file name".to_owned(),
+            )),
+            Err(error) => ReadOutcome::Closed(SettingsError::Malformed(error.to_string())),
+        }
+    }
+
+    pub(super) fn list(dir: &Path) -> Result<Vec<String>, SettingsError> {
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        if !check_dir(dir)? {
+            return Ok(Vec::new());
+        }
+        let entries = std::fs::read_dir(dir).map_err(|error| waiting_error(&error))?;
+        let mut raw = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| waiting_error(&error))?;
+            raw.push(entry.file_name());
+        }
+        Ok(plain_names(raw))
+    }
+
+    pub(super) fn read(dir: &Path, key: &str) -> Result<Option<Waiting>, SettingsError> {
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        match read_locked(dir, key) {
+            ReadOutcome::Absent => Ok(None),
+            ReadOutcome::Open(held) => Ok(Some(held)),
+            ReadOutcome::Closed(error) => Err(error),
+        }
+    }
+
+    pub(super) fn write(dir: &Path, waiting: &Waiting) -> Result<(), SettingsError> {
+        if !is_canonical_waiting_key(&waiting.key) {
+            return Err(SettingsError::Malformed(
+                "waiting document key is not a canonical publishable key".to_owned(),
+            ));
+        }
+        let bytes = serde_json::to_vec(waiting)
+            .map_err(|error| SettingsError::Malformed(error.to_string()))?;
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        if let ReadOutcome::Closed(error) = read_locked(dir, &waiting.key) {
+            return Err(error);
+        }
+        ensure_private_dir(dir).map_err(|error| waiting_error(&error))?;
+        let mut staged =
+            tempfile::NamedTempFile::new_in(dir).map_err(|error| waiting_error(&error))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            staged
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| waiting_error(&error))?;
+        }
+        staged
+            .write_all(&bytes)
+            .and_then(|()| staged.as_file().sync_all())
+            .map_err(|error| waiting_error(&error))?;
+        staged
+            .persist(waiting_file(dir, &waiting.key))
+            .map_err(|error| waiting_error(&error.error))?;
+        sync_dir(dir).map_err(|error| waiting_error(&error))
+    }
+
+    pub(super) fn remove(dir: &Path, key: &str) -> Result<bool, SettingsError> {
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        match read_locked(dir, key) {
+            ReadOutcome::Absent => Ok(false),
+            ReadOutcome::Closed(error) => Err(error),
+            ReadOutcome::Open(_) => {
+                match std::fs::remove_file(waiting_file(dir, key)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(waiting_error(&error)),
+                }
+                sync_dir(dir).map_err(|error| waiting_error(&error))?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn is_unfinished_name(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        name.starts_with(".tmp")
+            || lower.ends_with(".tmp")
+            || lower.ends_with(".new")
+            || lower.ends_with(".part")
+    }
+
+    pub(super) fn drop_dir(dir: &Path) -> Result<(), SettingsError> {
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        drop_dir_locked(dir)
+    }
+
+    pub(super) fn drop_dir_under(root: &Path, dir: &Path) -> Result<(), SettingsError> {
+        let _guard = IO_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let rel = dir.strip_prefix(root).map_err(|_| {
+            SettingsError::Table("waiting directory lies outside data root".to_owned())
+        })?;
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            let std::path::Component::Normal(part) = comp else {
+                return Err(SettingsError::Table(
+                    "waiting directory path contains non-normal component".to_owned(),
+                ));
+            };
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(waiting_error(&error)),
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(SettingsError::Table(
+                        "refusing to delete waiting files through a symbolic link under data root"
+                            .to_owned(),
+                    ));
+                }
+                Ok(meta) if !meta.is_dir() => {
+                    return Err(SettingsError::Table(
+                        "a waiting document ancestor is not a directory".to_owned(),
+                    ));
+                }
+                Ok(_) => {}
+            }
+        }
+        drop_dir_locked(dir)
+    }
+
+    fn drop_dir_locked(dir: &Path) -> Result<(), SettingsError> {
+        // Never follow a symlinked waiting directory during cleanup so files
+        // outside `<data_dir>` cannot be deleted through a linked folder.
+        if !check_dir_mode(dir, false)? {
+            return Ok(());
+        }
+        let entries = std::fs::read_dir(dir).map_err(|error| waiting_error(&error))?;
+        let mut names: Vec<OsString> = Vec::new();
+        for entry in entries {
+            names.push(entry.map_err(|error| waiting_error(&error))?.file_name());
+        }
+
+        let mut first_err: Option<SettingsError> = None;
+        for raw_name in names {
+            let path = dir.join(&raw_name);
+            let Some(name) = raw_name.to_str() else {
+                first_err.get_or_insert_with(|| {
+                    SettingsError::Table("a waiting document has a non-UTF-8 name".to_owned())
+                });
+                continue;
+            };
+            if has_sealed_ending(name) {
+                first_err.get_or_insert_with(|| {
+                    SettingsError::Table("a sealed waiting document stands here".to_owned())
+                });
+                continue;
+            }
+            if is_unfinished_name(name) {
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                        if let Err(error) = std::fs::remove_file(&path) {
+                            if error.kind() != ErrorKind::NotFound {
+                                first_err.get_or_insert_with(|| waiting_error(&error));
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        first_err.get_or_insert_with(|| {
+                            SettingsError::Table(
+                                "a waiting staging entry is not a regular file".to_owned(),
+                            )
+                        });
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        first_err.get_or_insert_with(|| waiting_error(&error));
+                    }
+                }
+                continue;
+            }
+
+            let verified = read_regular_file(&path).and_then(|opt| match opt {
+                None => Ok(false),
+                Some(bytes) => {
+                    let held = serde_json::from_slice::<Waiting>(&bytes)
+                        .map_err(|error| SettingsError::Malformed(error.to_string()))?;
+                    if !is_canonical_waiting_key(&held.key) || waiting_file(dir, &held.key) != path
+                    {
+                        return Err(SettingsError::Malformed(
+                            "waiting document key does not match file name".to_owned(),
+                        ));
+                    }
+                    Ok(true)
+                }
+            });
+            match verified {
+                Ok(true) => {
+                    if let Err(error) = std::fs::remove_file(&path) {
+                        if error.kind() != ErrorKind::NotFound {
+                            first_err.get_or_insert_with(|| waiting_error(&error));
+                        }
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    first_err.get_or_insert(error);
+                }
+            }
+        }
+
+        if let Some(error) = first_err {
+            return Err(error);
+        }
+        sync_dir(dir).map_err(|error| waiting_error(&error))?;
+        match std::fs::remove_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(waiting_error(&error)),
+        }
+    }
+
+    #[cfg(unix)]
+    fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if dir.exists() {
+            return Ok(());
+        }
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+
+    #[cfg(not(unix))]
+    fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)
+    }
+
+    #[cfg(unix)]
+    fn sync_dir(dir: &Path) -> std::io::Result<()> {
+        std::fs::File::open(dir)?.sync_all()
+    }
+
+    #[cfg(not(unix))]
+    fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
 }
