@@ -11,9 +11,7 @@ export type GraphStoneViewVm = { mode: GraphStoneMode,
  */
 rows: number, 
 /**
- * `updated` (most recently updated first), `date` (newest first), `title`,
- * `order` (the drive's own order) or a property key (ascending), always
- * after the members' priority. Where nobody chose, `updated` (D-126).
+ * `updated` (default, D-126), `date`, `title`, `order` or a property key, after priority.
  */
 sort: string, 
 /**

@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "881288666b266abe56c2454a48ab9a7330eb0506821f015a3e213dc6463ae92f";
+export const MODULE_DIGEST = "4166344d7cd8cc954e7d5a9d78a74a290053bcad94e7e49bef189971d5c56ebc";
 
 /**
  * `graph.acknowledge`.
@@ -645,11 +645,7 @@ export type GraphFindInput = {
    */
   properties?: Array<string>;
   /**
-   * `updated` (most recently updated first), `date` (newest first), `title`,
-   * `order` (the drive's own order) or a property key (ascending), always
-   * after priority: lower first, and what has none last. When absent,
-   * `updated` in a search; a collection's own members stand as `graph.river`
-   * lists them: by the sort saved on it, else `updated` (D-126).
+   * `updated` (default, D-126), `date`, `title`, `order` or a property key, after priority.
    */
   sort?: string | null;
   /**
@@ -1043,31 +1039,31 @@ export type GraphRiverEdgeVm = {
  */
 export type GraphRiverInput = {
   /**
-   * The most stones: 1 to `graphRiverMaxStones`.
+   * Max stones: 1 to `graphRiverMaxStones`.
    */
   budget?: number;
   /**
-   * The collection to frame (a member: its collection); else the root.
+   * Collection to frame (member: its collection); else root.
    */
   focus?: string | null;
   /**
-   * `journey` (one level) or `chart` (unfolded banks).
+   * `journey` (one level) or `chart` (unfolded).
    */
   layout?: GraphRiverLayout;
   /**
-   * The lowest priority drawn.
+   * Lowest priority drawn.
    */
   min_priority?: GraphRiverPriority;
   /**
-   * A display mode for every stone, over its stored view.
+   * Display mode for every stone, over stored view.
    */
   mode?: GraphStoneMode | null;
   /**
-   * Journey's page, from 0.
+   * Journey page, from 0.
    */
   page?: number;
   /**
-   * Journey's child stones per page: 1 to 5; 4 when absent.
+   * Child stones per page: 1 to 5 (default 4).
    */
   page_size?: number | null;
   /**
@@ -1075,17 +1071,16 @@ export type GraphRiverInput = {
    */
   rows_per_stone?: number | null;
   /**
-   * The row whose incoming links are drawn.
+   * Row whose incoming links are drawn.
    */
   selected?: string | null;
   /**
-   * A sort for every stone, after priority: `updated`, `date`, `title`,
-   * `order` or a property key.
+   * Sort after priority: `updated`, `date`, `title`, `order` or property.
    */
   sort?: string | null;
   target: GraphEditTarget;
   /**
-   * Chart: collections drawn unfolded.
+   * Chart: unfolded collections.
    */
   unfold?: Array<string>;
 };

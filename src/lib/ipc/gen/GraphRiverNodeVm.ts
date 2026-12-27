@@ -42,7 +42,6 @@ source?: string,
  */
 stands_for?: GraphStandsFor, 
 /**
- * Last update time in ms since 1970 (later of the node and its drive
- * entry), when known from their event ids (D-126).
+ * Last update in ms since 1970 (D-126).
  */
 updated_ms?: number, };

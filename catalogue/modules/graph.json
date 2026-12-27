@@ -3945,7 +3945,7 @@
             "x-cli-flag": "property"
           },
           "sort": {
-            "description": "`updated` (most recently updated first), `date` (newest first), `title`,\n`order` (the drive's own order) or a property key (ascending), always\nafter priority: lower first, and what has none last. When absent,\n`updated` in a search; a collection's own members stand as `graph.river`\nlists them: by the sort saved on it, else `updated` (D-126).",
+            "description": "`updated` (default, D-126), `date`, `title`, `order` or a property key, after priority.",
             "type": [
               "string",
               "null"
@@ -6559,11 +6559,11 @@
         "properties": {
           "budget": {
             "default": 9,
-            "description": "The most stones: 1 to `graphRiverMaxStones`.",
+            "description": "Max stones: 1 to `graphRiverMaxStones`.",
             "type": "integer"
           },
           "focus": {
-            "description": "The collection to frame (a member: its collection); else the root.",
+            "description": "Collection to frame (member: its collection); else root.",
             "type": [
               "string",
               "null"
@@ -6572,12 +6572,12 @@
           "layout": {
             "$ref": "#/$defs/GraphRiverLayout",
             "default": "journey",
-            "description": "`journey` (one level) or `chart` (unfolded banks)."
+            "description": "`journey` (one level) or `chart` (unfolded)."
           },
           "min_priority": {
             "$ref": "#/$defs/GraphRiverPriority",
             "default": "normal",
-            "description": "The lowest priority drawn."
+            "description": "Lowest priority drawn."
           },
           "mode": {
             "anyOf": [
@@ -6588,15 +6588,15 @@
                 "type": "null"
               }
             ],
-            "description": "A display mode for every stone, over its stored view."
+            "description": "Display mode for every stone, over stored view."
           },
           "page": {
             "default": 0,
-            "description": "Journey's page, from 0.",
+            "description": "Journey page, from 0.",
             "type": "integer"
           },
           "page_size": {
-            "description": "Journey's child stones per page: 1 to 5; 4 when absent.",
+            "description": "Child stones per page: 1 to 5 (default 4).",
             "type": [
               "integer",
               "null"
@@ -6610,14 +6610,14 @@
             ]
           },
           "selected": {
-            "description": "The row whose incoming links are drawn.",
+            "description": "Row whose incoming links are drawn.",
             "type": [
               "string",
               "null"
             ]
           },
           "sort": {
-            "description": "A sort for every stone, after priority: `updated`, `date`, `title`,\n`order` or a property key.",
+            "description": "Sort after priority: `updated`, `date`, `title`, `order` or property.",
             "type": [
               "string",
               "null"
@@ -6628,7 +6628,7 @@
           },
           "unfold": {
             "default": [],
-            "description": "Chart: collections drawn unfolded.",
+            "description": "Chart: unfolded collections.",
             "items": {
               "type": "string"
             },
