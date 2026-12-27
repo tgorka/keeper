@@ -439,65 +439,33 @@ fn existing_ancestor(path: &Path) -> Option<&Path> {
     path.ancestors().find(|candidate| candidate.is_dir())
 }
 
-/// Delete all per-domain filesystem state under `layout`, preserving `.lock` files so active
-/// cross-process `flock` inodes stay stable across departures and rejoins.
-pub(crate) fn purge_layout(layout: &Layout) -> Result<(), FilesError> {
-    remove_tree(&layout.cache_dir)?;
-    remove_tree(&layout.plans_dir)?;
-    purge_live_drafts(&layout.live_drafts_dir())?;
-    remove_file(&layout.queue_file)?;
+/// Delete leftover staging/handoff files beside `layout.queue_file` for a confirmed single-domain
+/// departure, preserving `files-queue.json.lock` (and any active per-request `.lock` file) so
+/// cross-process `flock` inodes stay stable.
+fn purge_single_domain_queue_sidecars(layout: &Layout) -> Result<(), FilesError> {
     remove_file(&layout.queue_file.with_added_extension("tmp"))?;
     if let (Some(dir), Some(name)) = (
         layout.queue_file.parent(),
         layout.queue_file.file_name().and_then(|name| name.to_str()),
     ) {
         let prefix = format!("{name}.");
+        let main_lock = format!("{name}.lock");
         if let Ok(read) = std::fs::read_dir(dir) {
             for item in read.flatten() {
                 let file = item.file_name();
                 let file = file.to_string_lossy();
-                if file.starts_with(&prefix)
-                    && (file.ends_with(".handoff")
-                        || file.ends_with(".json.tmp")
-                        || file.ends_with(".tmp"))
+                if !file.starts_with(&prefix) {
+                    continue;
+                }
+                if file.ends_with(".handoff")
+                    || file.ends_with(".json.tmp")
+                    || file.ends_with(".tmp")
                 {
                     remove_file(&item.path())?;
+                } else if file.ends_with(".lock") && file != main_lock {
+                    crate::queue::try_remove_unused_lock(&item.path(), &layout.queue_file);
                 }
             }
-        }
-    }
-    Ok(())
-}
-
-/// Remove every draft, copy, words, and temp file under `dir` while leaving `.lock` files intact
-/// so no active cross-process lock inode is unlinked. Removes `dir` if empty.
-fn purge_live_drafts(dir: &Path) -> Result<(), FilesError> {
-    let read = match std::fs::read_dir(dir) {
-        Ok(read) => read,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(FilesError::storage("leave", &error)),
-    };
-    let mut kept_lock = false;
-    for item in read {
-        let item = item.map_err(|error| FilesError::storage("leave", &error))?;
-        let path = item.path();
-        if path.is_dir() {
-            remove_tree(&path)?;
-        } else if path.extension().is_some_and(|ext| ext == "lock") {
-            kept_lock = true;
-        } else {
-            remove_file(&path)?;
-        }
-    }
-    if !kept_lock {
-        match std::fs::remove_dir(dir) {
-            Ok(()) => {}
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) => {}
-            Err(error) => return Err(FilesError::storage("leave", &error)),
         }
     }
     Ok(())
@@ -519,8 +487,8 @@ pub(crate) enum LegacyOwnership {
 
 /// Complete the filesystem purge for departure generation `expected` under the cross-process
 /// queue/lifecycle lock, only if `purge_pending == Some(expected)`, `departures == expected`, and
-/// `left` is still set. Revalidates under the lock whether another domain now shares `layout`:
-/// if shared, restricts cleanup strictly to the departing domain instead of wiping the directory.
+/// `left` is still set. Revalidates under the lock whether another domain now shares `layout`,
+/// and never blind-wipes drafts or queue entries stamped for another domain.
 pub(crate) fn complete_pending_purge(
     layout: &Layout,
     store: &LocalStore,
@@ -539,6 +507,28 @@ pub(crate) fn complete_pending_purge(
     }
 }
 
+/// Complete a shared-layout domain-scoped `fence_left` cleanup for generation `expected` under
+/// `files-queue.json.lock` while `store`'s local ownership rows are still present. Marks any
+/// ambiguous unstamped entries/drafts durably as `ambiguous_owner = true` before calling
+/// [`LocalStore::finish_fence_rows`] to drop this domain's local ownership rows.
+pub(crate) fn complete_pending_fence(
+    layout: &Layout,
+    store: &LocalStore,
+    expected: i64,
+) -> Result<bool, FilesError> {
+    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
+    if store.fence_pending()? == Some(expected)
+        && store.departures()? == expected
+        && store.left()?.is_some()
+    {
+        fence_cleanup_locked(layout, store, expected)?;
+        store.finish_fence_rows(expected)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
 /// Minimal header of a live draft or `.copy` file for domain/generation inspection without
 /// requiring the `module` feature.
 #[derive(serde::Deserialize)]
@@ -549,6 +539,8 @@ struct DraftHeader {
     domain: Option<String>,
     #[serde(default)]
     membership: Option<i64>,
+    #[serde(default)]
+    ambiguous_owner: bool,
 }
 
 fn read_draft_header(path: &Path) -> Result<Option<DraftHeader>, FilesError> {
@@ -800,15 +792,122 @@ pub(crate) fn classify_unstamped(
     LegacyOwnership::Ambiguous
 }
 
-/// Remove drafts/copies belonging to `store.domain()` from `layout.live_drafts_dir()`.
-/// When `stale_before` is `Some(generation)`, only drafts with `membership_is_stale(membership, generation)`
-/// are removed; when `None` (during `fence_left`), all drafts owned by `store.domain()` are removed.
-/// Sibling and ambiguous unstamped drafts are preserved untouched.
+/// Durably stamp `"ambiguous_owner": true` on an unstamped draft or `.copy` JSON file so no
+/// remaining domain can adopt it after the departing domain's ownership evidence is removed.
+fn mark_draft_ambiguous(path: &Path, is_json: bool) -> Result<(), FilesError> {
+    use std::io::Write as _;
+    let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
+    let _lock = if is_json {
+        let lock_path = path.with_added_extension("lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .map_err(fail)?;
+        match file.try_lock() {
+            Ok(()) if crate::queue::same_inode(&file, &lock_path) => Some(file),
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::Error(error))
+                if error.kind() == std::io::ErrorKind::Unsupported =>
+            {
+                None
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(fail(error)),
+        }
+    } else {
+        None
+    };
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fail(error)),
+    };
+    let Ok(serde_json::Value::Object(mut obj)) =
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+    else {
+        return Ok(());
+    };
+    if obj
+        .get("ambiguous_owner")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return Ok(());
+    }
+    obj.insert("ambiguous_owner".to_owned(), serde_json::Value::Bool(true));
+    let encoded = serde_json::to_vec(&serde_json::Value::Object(obj))
+        .map_err(|_| FilesError::Storage("live draft: encode ambiguous marker".to_owned()))?;
+    let staging = path.with_added_extension(format!("{}.tmp", ulid::Ulid::new()));
+    let write_res = (|| -> Result<(), FilesError> {
+        let mut out = std::fs::File::create(&staging).map_err(fail)?;
+        out.write_all(&encoded).map_err(fail)?;
+        out.sync_all().map_err(fail)?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&staging);
+        return Err(error);
+    }
+    if let Err(error) = std::fs::rename(&staging, path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(fail(error));
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
+}
+
+/// Whether `tmp_path` (`<draft>.json.<ulid>.tmp` or similar) appears to belong to an active
+/// writer holding `<draft>.json.lock` or a draft stamped for another domain.
+fn tmp_protected_by_other_or_lock(tmp_path: &Path, departing_domain: &str) -> bool {
+    let Some(name) = tmp_path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    let Some(dir) = tmp_path.parent() else {
+        return true;
+    };
+    if let Some(idx) = name.find(".json.") {
+        let json_name = &name[..idx + ".json".len()];
+        let json_path = dir.join(json_name);
+        let lock_path = json_path.with_added_extension("lock");
+        if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&lock_path) {
+            if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                return true;
+            }
+        }
+        if let Ok(Some(header)) = read_draft_header(&json_path) {
+            if header
+                .domain
+                .as_deref()
+                .is_some_and(|d| d != departing_domain)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Scoped cleanup of `layout.live_drafts_dir()` for `store.domain()`. Never blind-wipes drafts
+/// stamped for another domain, never deletes `ambiguous_owner` drafts, and never removes an
+/// active writer's locked `.tmp` file.
+///
+/// When `stale_before` is `Some(generation)`, deletes only entries with
+/// `membership_is_stale(membership, generation)`. When `mark_ambiguous` is `true`, durably
+/// stamps `"ambiguous_owner": true` on ambiguous unstamped drafts before returning. When
+/// `clean_orphans` is `true` (confirmed single-domain departure), also removes orphaned unlocked
+/// `.tmp` / `.words` / subdirectories and tries `remove_dir` if empty.
 fn purge_domain_drafts(
     layout: &Layout,
     store: &LocalStore,
     is_shared: bool,
     stale_before: Option<i64>,
+    mark_ambiguous: bool,
+    clean_orphans: bool,
 ) -> Result<(), FilesError> {
     let drafts_dir = layout.live_drafts_dir();
     let read = match std::fs::read_dir(&drafts_dir) {
@@ -818,60 +917,203 @@ fn purge_domain_drafts(
     };
     let domain = store.domain();
     let state_dir = layout.local_db.parent().unwrap_or_else(|| Path::new("."));
+    let mut kept_any = false;
+    let mut words_files = Vec::new();
     for item in read {
         let item = item.map_err(|error| FilesError::storage("live drafts", &error))?;
         let path = item.path();
-        let is_json = path.extension().is_some_and(|ext| ext == "json");
-        let is_copy = path.extension().is_some_and(|ext| ext == "copy");
-        if !is_json && !is_copy {
+        if path.is_dir() {
+            if clean_orphans && !is_shared {
+                remove_tree(&path)?;
+            } else {
+                kept_any = true;
+            }
             continue;
         }
-        let Ok(Some(header)) = read_draft_header(&path) else {
+        let ext = path.extension().and_then(|e| e.to_str());
+        if ext == Some("lock") {
+            kept_any = true;
             continue;
+        }
+        if ext == Some("tmp") {
+            if clean_orphans && !is_shared && !tmp_protected_by_other_or_lock(&path, domain) {
+                remove_file(&path)?;
+            } else {
+                kept_any = true;
+            }
+            continue;
+        }
+        if ext == Some("words") {
+            words_files.push(path);
+            continue;
+        }
+        let is_json = ext == Some("json");
+        let is_copy = ext == Some("copy");
+        if !is_json && !is_copy {
+            if clean_orphans && !is_shared {
+                remove_file(&path)?;
+            } else {
+                kept_any = true;
+            }
+            continue;
+        }
+        let header = match read_draft_header(&path) {
+            Ok(Some(header)) => header,
+            Ok(None) => continue,
+            Err(_) => {
+                if clean_orphans && !is_shared {
+                    remove_file(&path)?;
+                    if is_json {
+                        crate::queue::try_remove_unused_lock(
+                            &path.with_added_extension("lock"),
+                            &path,
+                        );
+                    }
+                } else {
+                    kept_any = true;
+                }
+                continue;
+            }
         };
-        let owned_by_us = match header.domain.as_deref() {
-            Some(d) => d == domain,
+        if header.ambiguous_owner {
+            kept_any = true;
+            continue;
+        }
+        let ownership = match header.domain.as_deref() {
+            Some(d) if d == domain => LegacyOwnership::Mine,
+            Some(_) => LegacyOwnership::Other,
             None => match header.entry_id.as_deref() {
                 Some(entry_id) => {
                     classify_unstamped(state_dir, store, is_shared, None, entry_id, None)
-                        == LegacyOwnership::Mine
                 }
-                None => !is_shared,
+                None if !is_shared => LegacyOwnership::Mine,
+                None => LegacyOwnership::Ambiguous,
             },
         };
-        if !owned_by_us {
-            continue;
-        }
-        if let Some(generation) = stale_before {
-            if !crate::membership_is_stale(header.membership, generation) {
-                continue;
+        match ownership {
+            LegacyOwnership::Mine => {
+                let stale = match stale_before {
+                    Some(generation) => crate::membership_is_stale(header.membership, generation),
+                    None => true,
+                };
+                if !stale {
+                    kept_any = true;
+                    continue;
+                }
+                if is_copy {
+                    remove_file(&path.with_extension("words"))?;
+                    remove_file(&path)?;
+                } else {
+                    remove_file(&path)?;
+                    crate::queue::try_remove_unused_lock(&path.with_added_extension("lock"), &path);
+                }
+            }
+            LegacyOwnership::Ambiguous => {
+                if mark_ambiguous {
+                    mark_draft_ambiguous(&path, is_json)?;
+                }
+                kept_any = true;
+            }
+            LegacyOwnership::Other => {
+                kept_any = true;
             }
         }
-        if is_copy {
-            remove_file(&path.with_extension("words"))?;
-            remove_file(&path)?;
+    }
+    if clean_orphans && !is_shared && !words_files.is_empty() {
+        if let Ok(entries) = crate::queue::Queue::new(layout.queue_file.clone()).load_raw() {
+            let queued_paths: std::collections::HashSet<PathBuf> = entries
+                .into_iter()
+                .filter_map(|pending| match pending.body {
+                    Some(crate::queue::PendingBody::Source(path)) => Some(path),
+                    _ => None,
+                })
+                .collect();
+            for path in words_files {
+                if !path.with_extension("copy").exists() && !queued_paths.contains(&path) {
+                    remove_file(&path)?;
+                } else {
+                    kept_any = true;
+                }
+            }
         } else {
-            remove_file(&path)?;
-            crate::queue::try_remove_unused_lock(&path.with_added_extension("lock"), &path);
+            kept_any = true;
+        }
+    } else if !words_files.is_empty() {
+        kept_any = true;
+    }
+    if clean_orphans && !kept_any {
+        match std::fs::remove_dir(&drafts_dir) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                ) => {}
+            Err(error) => return Err(FilesError::storage("leave", &error)),
         }
     }
     Ok(())
 }
 
 /// Purge departed state for `store.domain()` at departure `generation` while holding
-/// `files-queue.json.lock`. Runs whole-directory `purge_layout` only when confirmed unshared;
-/// when another domain shares `layout`, purges strictly `store.domain()`'s departed entries.
+/// `files-queue.json.lock`. Removes `cache/` and `plans/` only when initially unshared, then
+/// re-checks `is_shared_layout` and runs strictly domain-scoped cleanup of `live-drafts/` and
+/// `files-queue.json` so a sibling draft or queue entry published concurrently is never deleted.
 fn purge_for_departure_locked(
     layout: &Layout,
     store: &LocalStore,
     generation: i64,
 ) -> Result<(), FilesError> {
     if !is_shared_layout(layout, store) {
-        return purge_layout(layout);
+        remove_tree(&layout.cache_dir)?;
+        remove_tree(&layout.plans_dir)?;
     }
+    // Re-evaluate sharing RIGHT BEFORE touching drafts or queue: a sibling domain may have
+    // published its first stamped draft while `cache/` or `plans/` was being removed.
+    let is_shared_now = is_shared_layout(layout, store);
     let queue = crate::queue::Queue::new(layout.queue_file.clone());
-    queue.purge_domain_entries_locked(store, true, Some(generation), &layout.live_drafts_dir())?;
-    purge_domain_drafts(layout, store, true, Some(generation))?;
+    queue.purge_domain_entries_locked(
+        store,
+        is_shared_now,
+        Some(generation),
+        is_shared_now,
+        !is_shared_now,
+        &layout.live_drafts_dir(),
+    )?;
+    purge_domain_drafts(
+        layout,
+        store,
+        is_shared_now,
+        Some(generation),
+        is_shared_now,
+        !is_shared_now,
+    )?;
+    if !is_shared_now {
+        purge_single_domain_queue_sidecars(layout)?;
+    }
+    Ok(())
+}
+
+/// Domain-scoped cleanup for a shared-layout `fence_left` while holding `files-queue.json.lock`
+/// and while `store`'s local ownership rows are still intact. Purges entries/drafts owned by
+/// `store.domain()` from generations `< generation` and durably marks ambiguous unstamped entries
+/// and drafts with `ambiguous_owner = true`.
+fn fence_cleanup_locked(
+    layout: &Layout,
+    store: &LocalStore,
+    generation: i64,
+) -> Result<(), FilesError> {
+    let is_shared = is_shared_layout(layout, store);
+    let queue = crate::queue::Queue::new(layout.queue_file.clone());
+    queue.purge_domain_entries_locked(
+        store,
+        is_shared,
+        Some(generation),
+        true,
+        false,
+        &layout.live_drafts_dir(),
+    )?;
+    purge_domain_drafts(layout, store, is_shared, Some(generation), true, false)?;
     Ok(())
 }
 
@@ -881,11 +1123,19 @@ pub(crate) fn finish_rejoin(
     layout: &Layout,
     store: &std::sync::Arc<LocalStore>,
 ) -> Result<(), FilesError> {
-    if store.purge_pending()?.is_none() && store.left()?.is_none() {
+    if store.purge_pending()?.is_none()
+        && store.fence_pending()?.is_none()
+        && store.left()?.is_none()
+    {
         return Ok(());
     }
     let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
-    let generation = if let Some(d) = store.purge_pending()? {
+    let generation = if let Some(d) = store.fence_pending()? {
+        let current = store.departures()?;
+        fence_cleanup_locked(layout, store, current)?;
+        store.finish_fence_rows(d)?;
+        current
+    } else if let Some(d) = store.purge_pending()? {
         let current = store.departures()?;
         purge_for_departure_locked(layout, store, current)?;
         store.clear_purge_pending(d)?;
@@ -925,16 +1175,21 @@ pub fn leave(layout: &Layout, server: &str, domain: &str) -> Result<(), FilesErr
     }
     let store = LocalStore::open(&layout.local_db, server, domain)?;
     // From here on nobody who began before writes into what is taken away now,
-    // and any crash before `purge_layout` finishes is completed before rejoin.
+    // and any crash before `purge_for_departure_locked` finishes is completed before rejoin.
     let generation = store.mark_left_and_purge()?;
     let _ = complete_pending_purge(layout, &store, generation)?;
     Ok(())
 }
 
 /// Record that this device left `domain` and drop only its rows in the local
-/// store (`mark_left`) plus its own queued puts and live drafts, keeping shared
-/// directory state (`cache/`, `plans/`, `files-queue.json`, and sibling domains'
-/// entries) intact when another domain shares `layout`.
+/// store plus its own queued puts and live drafts, keeping shared directory
+/// state (`cache/`, `plans/`, `files-queue.json`, and sibling domains' entries)
+/// intact when another domain shares `layout`.
+///
+/// Durably commits `left`, incremented `departures`, and `fence_pending` BEFORE
+/// running fallible filesystem cleanup so a transient queue/draft read failure
+/// never leaves the old membership active; local ownership rows are retained
+/// until cleanup succeeds and marks any ambiguous unstamped entries durably.
 ///
 /// # Errors
 ///
@@ -944,15 +1199,9 @@ pub fn fence_left(layout: &Layout, server: &str, domain: &str) -> Result<(), Fil
         return Ok(());
     }
     let store = LocalStore::open(&layout.local_db, server, domain)?;
-    let _lock = crate::queue::lock_queue_file(&layout.queue_file)?;
-    // Purge this domain's owned queue entries and drafts BEFORE `mark_left` removes its
-    // local ownership rows (and before the caller removes `<domain>.sqlite`), while sibling
-    // and ambiguous unstamped entries stay untouched.
-    let is_shared = is_shared_layout(layout, &store);
-    let queue = crate::queue::Queue::new(layout.queue_file.clone());
-    queue.purge_domain_entries_locked(&store, is_shared, None, &layout.live_drafts_dir())?;
-    purge_domain_drafts(layout, &store, is_shared, None)?;
-    store.mark_left()
+    let generation = store.mark_fence_pending()?;
+    let _ = complete_pending_fence(layout, &store, generation)?;
+    Ok(())
 }
 
 /// Whether this device recorded leaving the domain whose state `layout` holds.

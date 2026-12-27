@@ -2905,18 +2905,24 @@ impl LiveSession {
     }
 
     /// Follow the same file on `source`: the domain's replica was opened anew over the same
-    /// file on this disk, with its outbox. If the session is already closed or the domain was
-    /// left and rejoined while this session stayed open, closes the session and discards any
-    /// draft BEFORE touching `self.source`, so pre-departure edits can never reach the new replica.
+    /// file on this disk, with its outbox. Requires positive membership continuity (`Ok(true)`)
+    /// before installing a new replica: if the domain departed, closes the session and discards
+    /// any draft without touching `self.source`; if the store is temporarily unreadable, defers
+    /// rebinding and keeps the existing `self.source` and baseline generation untouched.
     pub fn move_to(&mut self, source: Source) {
         if self.closed {
             return;
         }
         if let Some(drafts) = &mut self.drafts {
-            drafts.held_again();
-            if drafts.left() {
-                self.close_departed();
-                return;
+            match drafts.held_again() {
+                crate::live_draft::RebindContinuity::Confirmed => {}
+                crate::live_draft::RebindContinuity::Departed => {
+                    self.close_departed();
+                    return;
+                }
+                crate::live_draft::RebindContinuity::Deferred => {
+                    return;
+                }
             }
         }
         self.source = source;
@@ -3082,6 +3088,7 @@ impl LiveSession {
             domain: None,
             membership: None,
             membership_unverified: false,
+            ambiguous_owner: false,
         };
         match drafts.save(&place, &draft) {
             Ok(SavedDraft::Verified) => {

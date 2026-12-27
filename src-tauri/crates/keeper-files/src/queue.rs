@@ -111,6 +111,11 @@ pub struct Pending {
     /// `None` only on queues written before membership generations existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership: Option<i64>,
+    /// Set durably when a departing domain in a shared layout observes an unstamped put whose
+    /// ownership is ambiguous across domains. Permanently prevents any remaining domain from
+    /// adopting, sending, deleting, or restamping it after one domain's ownership rows go away.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous_owner: bool,
 }
 
 impl Pending {
@@ -152,6 +157,7 @@ impl Pending {
             && self.refused == other.refused
             && self.written == other.written
             && self.landed == other.landed
+            && self.ambiguous_owner == other.ambiguous_owner
     }
 }
 
@@ -302,6 +308,49 @@ impl Queue {
         ))
     }
 
+    /// Non-blocking version of [`Self::lock_request`]: returns `Ok(Some(lock))` if the exclusive
+    /// per-request lock on the verified live inode was acquired immediately, or `Ok(None)` if
+    /// another flusher currently holds it. Safe to call while holding [`QueueLock`] because it
+    /// never blocks.
+    pub(crate) fn try_lock_request(
+        &self,
+        request_id: &str,
+    ) -> Result<Option<RequestLock>, FilesError> {
+        let fail = |error: std::io::Error| FilesError::storage("request lock", &error);
+        if let Some(dir) = self.file.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(fail)?;
+        }
+        let path = self.request_lock_path(request_id);
+        for _ in 0..MAX_REQUEST_LOCK_RETRIES {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&path)
+                .map_err(fail)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    if same_inode(&file, &path) {
+                        return Ok(Some(RequestLock {
+                            path,
+                            file: Some(file),
+                        }));
+                    }
+                    drop(file);
+                }
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(error))
+                    if error.kind() == std::io::ErrorKind::Unsupported =>
+                {
+                    tracing::warn!(%error, "files: request lock unsupported on this volume");
+                    return Ok(Some(RequestLock { path, file: None }));
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(fail(error)),
+            }
+        }
+        Ok(None)
+    }
+
     /// Re-read the live queue entry for `request_id` (filtered by this queue's domain and
     /// membership generation). Used under [`RequestLock`] to revalidate state before staging or
     /// settlement.
@@ -355,6 +404,9 @@ impl Queue {
         store: &crate::local::LocalStore,
         is_shared: bool,
     ) -> bool {
+        if pending.ambiguous_owner {
+            return false;
+        }
         match pending.domain.as_deref() {
             Some(entry_domain) => entry_domain == store.domain(),
             None => {
@@ -397,35 +449,87 @@ impl Queue {
     /// Purge entries owned by `store.domain()` while the caller already holds [`QueueLock`].
     /// When `stale_before` is `Some(generation)`, removes only entries with
     /// `membership_is_stale(entry.membership, generation)`; when `None` (during `fence_left`),
-    /// removes all entries positively owned by `store.domain()`. Sibling and ambiguous entries
-    /// stay untouched.
+    /// removes all entries positively owned by `store.domain()`.
+    ///
+    /// When `mark_ambiguous` is `true`, any unstamped entry in a shared layout whose ownership is
+    /// [`crate::local::LegacyOwnership::Ambiguous`] is durably stamped `ambiguous_owner = true`
+    /// before this domain's ownership evidence is deleted, so no remaining sibling can adopt it
+    /// afterwards. When `remove_if_empty` is `true` (confirmed unshared single-domain departure),
+    /// unlinks `files-queue.json` if nothing remains.
     pub(crate) fn purge_domain_entries_locked(
         &self,
         store: &crate::local::LocalStore,
         is_shared: bool,
         stale_before: Option<i64>,
+        mark_ambiguous: bool,
+        remove_if_empty: bool,
         drafts_dir: &std::path::Path,
     ) -> Result<usize, FilesError> {
         let raw = self.load_raw()?;
         if raw.is_empty() {
+            if remove_if_empty && !is_shared {
+                match std::fs::remove_file(&self.file) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(FilesError::storage("queue", &error)),
+                }
+            }
             return Ok(0);
         }
+        let state_dir = self.file.parent();
         let mut keep = Vec::with_capacity(raw.len());
         let mut removed = Vec::new();
-        for entry in raw {
-            let owned = self.entry_owned_by(&entry, store, is_shared);
-            let should_remove = owned
-                && match stale_before {
-                    Some(generation) => crate::membership_is_stale(entry.membership, generation),
-                    None => true,
-                };
-            if should_remove {
-                removed.push(entry);
-            } else {
+        let mut marked_ambiguous = false;
+        for mut entry in raw {
+            if entry.ambiguous_owner {
                 keep.push(entry);
+                continue;
+            }
+            let ownership = match entry.domain.as_deref() {
+                Some(entry_domain) if entry_domain == store.domain() => {
+                    crate::local::LegacyOwnership::Mine
+                }
+                Some(_) => crate::local::LegacyOwnership::Other,
+                None => match state_dir {
+                    Some(dir) => crate::local::classify_unstamped(
+                        dir,
+                        store,
+                        is_shared,
+                        Some(&entry.request_id),
+                        entry.entry_id(),
+                        Some(entry.place().0),
+                    ),
+                    None if !is_shared => crate::local::LegacyOwnership::Mine,
+                    None => crate::local::LegacyOwnership::Ambiguous,
+                },
+            };
+            match ownership {
+                crate::local::LegacyOwnership::Mine => {
+                    let should_remove = match stale_before {
+                        Some(generation) => {
+                            crate::membership_is_stale(entry.membership, generation)
+                        }
+                        None => true,
+                    };
+                    if should_remove {
+                        removed.push(entry);
+                    } else {
+                        keep.push(entry);
+                    }
+                }
+                crate::local::LegacyOwnership::Ambiguous => {
+                    if mark_ambiguous {
+                        entry.ambiguous_owner = true;
+                        marked_ambiguous = true;
+                    }
+                    keep.push(entry);
+                }
+                crate::local::LegacyOwnership::Other => {
+                    keep.push(entry);
+                }
             }
         }
-        if removed.is_empty() {
+        if removed.is_empty() && !marked_ambiguous {
             return Ok(0);
         }
         if keep.is_empty() && !is_shared {
@@ -720,6 +824,7 @@ mod tests {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         }
     }
 

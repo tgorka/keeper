@@ -559,6 +559,7 @@ mod tests {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         }
     }
 

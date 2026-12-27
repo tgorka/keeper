@@ -352,6 +352,13 @@ impl LocalStore {
         format!("purge_pending:{}:{}", self.server, self.domain)
     }
 
+    /// The `meta` key recording that a shared-layout domain-scoped departure cleanup (`fence_left`)
+    /// has not finished yet; while set, this domain's local ownership rows stay intact so cleanup
+    /// can classify and mark ambiguous unstamped entries before deleting them.
+    fn fence_key(&self) -> String {
+        format!("fence_pending:{}:{}", self.server, self.domain)
+    }
+
     /// The departure generation recorded by an unfinished full directory purge, if any.
     pub(crate) fn purge_pending(&self) -> Result<Option<i64>, FilesError> {
         let conn = self.conn();
@@ -372,6 +379,26 @@ impl LocalStore {
         }
     }
 
+    /// The departure generation recorded by an unfinished domain-scoped `fence_left` cleanup, if any.
+    pub(crate) fn fence_pending(&self) -> Result<Option<i64>, FilesError> {
+        let conn = self.conn();
+        let value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.fence_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match value {
+            None => Ok(None),
+            Some(text) => text
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|_| FilesError::Storage("local: bad fence_pending value".into())),
+        }
+    }
+
     /// Record that the full directory purge for departure generation `expected` finished.
     /// Clears the marker only if it still names `expected`.
     pub(crate) fn clear_purge_pending(&self, expected: i64) -> Result<(), FilesError> {
@@ -384,23 +411,24 @@ impl LocalStore {
         Ok(())
     }
 
-    /// Clear the `left` marker only if `departures == expected` and `purge_pending` is absent.
-    /// Prevents a concurrent `leave()` that advanced `departures` from having its fresh `left`
-    /// marker accidentally cleared by an in-flight rejoin of an earlier generation.
+    /// Clear the `left` marker only if `departures == expected` and neither `purge_pending` nor
+    /// `fence_pending` is set. Prevents a concurrent `leave()` or `fence_left()` that advanced
+    /// `departures` from having its fresh `left` marker accidentally cleared by an in-flight
+    /// rejoin of an earlier generation.
     pub(crate) fn clear_left_if_generation(&self, expected: i64) -> Result<bool, FilesError> {
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
-        let has_purge: bool = tx
+        let has_pending: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
-                params![self.purge_key()],
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 OR key = ?2)",
+                params![self.purge_key(), self.fence_key()],
                 |row| row.get(0),
             )
             .map_err(db_err)?;
         let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
-        if has_purge || current != expected {
+        if has_pending || current != expected {
             return Ok(false);
         }
         let removed = tx
@@ -442,7 +470,7 @@ impl LocalStore {
         let keys = stmt
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(db_err)?;
-        let exact_tags = ["left", "departures", "purge_pending"];
+        let exact_tags = ["left", "departures", "purge_pending", "fence_pending"];
         let prefix_tags = [
             "volume",
             "pin_floor",
@@ -577,14 +605,14 @@ impl LocalStore {
         if !marked {
             return Ok(None);
         }
-        let has_purge: bool = tx
+        let has_pending: bool = tx
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
-                params![self.purge_key()],
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1 OR key = ?2)",
+                params![self.purge_key(), self.fence_key()],
                 |row| row.get(0),
             )
             .map_err(db_err)?;
-        if has_purge {
+        if has_pending {
             return Ok(None);
         }
         let current = departures(&tx, &self.departures_key()).map_err(db_err)?;
@@ -619,11 +647,64 @@ impl LocalStore {
         self.mark_left_inner(true)
     }
 
-    fn mark_left_inner(&self, purge_pending: bool) -> Result<i64, FilesError> {
+    /// Durably record a shared-layout departure (`left` + incremented `departures` +
+    /// `fence_pending = <new departures>`) BEFORE any fallible filesystem cleanup, while retaining
+    /// this domain's local ownership rows until [`Self::finish_fence_rows`] runs after cleanup
+    /// succeeds.
+    pub(crate) fn mark_fence_pending(&self) -> Result<i64, FilesError> {
         let mut conn = self.conn();
         let tx = conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.left_key(), &self.domain],
+        )
+        .map_err(db_err)?;
+        let left = departures(&tx, &self.departures_key()).map_err(db_err)? + 1;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.departures_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![self.fence_key(), left.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(left)
+    }
+
+    /// Delete this domain's local ownership rows and clear `fence_pending` once domain-scoped
+    /// filesystem cleanup for generation `expected` has succeeded.
+    pub(crate) fn finish_fence_rows(&self, expected: i64) -> Result<bool, FilesError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let pending: Option<String> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![self.fence_key()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        if pending.as_deref() != Some(expected.to_string().as_str()) {
+            return Ok(false);
+        }
+        self.delete_domain_rows(&tx)?;
+        tx.execute(
+            "DELETE FROM meta WHERE key = ?1 AND value = ?2",
+            params![self.fence_key(), expected.to_string()],
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(true)
+    }
+
+    fn delete_domain_rows(&self, tx: &rusqlite::Transaction<'_>) -> Result<(), FilesError> {
         tx.execute(
             "DELETE FROM materialized WHERE server = ?1 AND domain = ?2",
             params![&self.server, &self.domain],
@@ -659,6 +740,15 @@ impl LocalStore {
             )
             .map_err(db_err)?;
         }
+        Ok(())
+    }
+
+    fn mark_left_inner(&self, purge_pending: bool) -> Result<i64, FilesError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        self.delete_domain_rows(&tx)?;
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![self.left_key(), &self.domain],

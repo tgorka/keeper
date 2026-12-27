@@ -82,6 +82,11 @@ pub(crate) struct LiveDraft {
     /// until overwritten once validated against the current generation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub membership_unverified: bool,
+    /// Set durably when a departing domain in a shared layout observes an unstamped draft whose
+    /// ownership is ambiguous across domains. Permanently prevents any remaining domain from
+    /// adopting, sending, or deleting it after the departing domain's ownership rows are removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous_owner: bool,
 }
 
 /// One edit on its way ([`Sent`]), as what it changed.
@@ -277,6 +282,18 @@ pub(crate) enum SavedDraft {
     Unverified,
 }
 
+/// Result of checking membership continuity during [`LiveDrafts::held_again`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RebindContinuity {
+    /// Positive `Ok(true)` continuity confirmed against the current generation.
+    Confirmed,
+    /// Confirmed left or superseded by a departure.
+    Departed,
+    /// Store could not be read: defer installing a different replica while preserving the
+    /// existing source and original membership generation.
+    Deferred,
+}
+
 #[derive(Clone)]
 enum DraftMembership {
     /// Confirmed held at this exact departure generation.
@@ -402,33 +419,40 @@ impl LiveDrafts {
     }
 
     /// The domain's replica was reopened on this device (`LiveSession::move_to` /
-    /// `LiveRegistry::hold`). Respects continuity identically to [`Self::resolve_membership`]:
+    /// `LiveRegistry::hold`). Requires positive `Ok(true)` continuity before returning
+    /// [`RebindContinuity::Confirmed`]:
     /// - `Departed` stays `Departed` permanently (never resurrects departed edits).
-    /// - `Unknown` promotes to `Known(0)` only if `departures == 0` and held; any `departures > 0`
-    ///   or `left` set transitions permanently to `Departed`.
-    /// - `Known(g)` stays `Known(g)` only while `departures == g` and held; any departure
-    ///   (`left` set or `departures != g`) transitions permanently to `Departed`.
-    pub(crate) fn held_again(&mut self) {
+    /// - `Unknown` promotes to `Known(0)` only if `departures == 0` and `is_held() == Ok(true)`;
+    ///   any `departures > 0` or `is_held() == Ok(false)` transitions permanently to `Departed`;
+    ///   read errors stay `Unknown` and return [`RebindContinuity::Deferred`].
+    /// - `Known(g)` returns [`RebindContinuity::Confirmed`] only when `is_held() == Ok(true)`;
+    ///   `Ok(false)` transitions permanently to `Departed`; read errors keep `Known(g)` intact
+    ///   and return [`RebindContinuity::Deferred`] so callers do not install a different replica.
+    pub(crate) fn held_again(&mut self) -> RebindContinuity {
         let current_state = {
             self.membership
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
         };
-        let next = match current_state {
-            DraftMembership::Departed => DraftMembership::Departed,
+        let (next, continuity) = match current_state {
+            DraftMembership::Departed => (DraftMembership::Departed, RebindContinuity::Departed),
             DraftMembership::Unknown => match Membership::now(&self.store) {
                 Ok(m) if m.departures() == 0 => match m.is_held() {
-                    Ok(true) => DraftMembership::Known(m),
-                    Ok(false) => DraftMembership::Departed,
-                    Err(_) => DraftMembership::Unknown,
+                    Ok(true) => (DraftMembership::Known(m), RebindContinuity::Confirmed),
+                    Ok(false) => (DraftMembership::Departed, RebindContinuity::Departed),
+                    Err(_) => (DraftMembership::Unknown, RebindContinuity::Deferred),
                 },
-                Ok(_) => DraftMembership::Departed,
-                Err(_) => DraftMembership::Unknown,
+                Ok(_) => (DraftMembership::Departed, RebindContinuity::Departed),
+                Err(_) => (DraftMembership::Unknown, RebindContinuity::Deferred),
             },
             DraftMembership::Known(previous) => match previous.is_held() {
-                Ok(true) | Err(_) => DraftMembership::Known(previous),
-                Ok(false) => DraftMembership::Departed,
+                Ok(true) => (
+                    DraftMembership::Known(previous),
+                    RebindContinuity::Confirmed,
+                ),
+                Ok(false) => (DraftMembership::Departed, RebindContinuity::Departed),
+                Err(_) => (DraftMembership::Known(previous), RebindContinuity::Deferred),
             },
         };
         let mut guard = self
@@ -436,6 +460,7 @@ impl LiveDrafts {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         *guard = next;
+        continuity
     }
 
     /// An entry id comes from the server, so it is no part of a path.
@@ -459,15 +484,27 @@ impl LiveDrafts {
     /// session can adopt, overwrite, or unlink this draft while this session is alive.
     pub(crate) fn claim_new_place(&self, entry_id: &str) -> Result<OwnedDraft, FilesError> {
         let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
-        std::fs::create_dir_all(&self.dir).map_err(fail)?;
         let path = self.new_place(entry_id);
         let lock_path = draft_lock_path(&path);
-        match try_lock_live_inode(&lock_path, true).map_err(fail)? {
-            DraftLockAttempt::Locked(lock) => Ok(OwnedDraft { path, lock }),
-            DraftLockAttempt::WouldBlock | DraftLockAttempt::Missing => Err(FilesError::Storage(
-                "live draft: newly generated draft path was locked".into(),
-            )),
+        for attempt in 0..2 {
+            std::fs::create_dir_all(&self.dir).map_err(fail)?;
+            match try_lock_live_inode(&lock_path, true) {
+                Ok(DraftLockAttempt::Locked(lock)) => return Ok(OwnedDraft { path, lock }),
+                Ok(DraftLockAttempt::WouldBlock | DraftLockAttempt::Missing) => {
+                    return Err(FilesError::Storage(
+                        "live draft: newly generated draft path was locked".into(),
+                    ));
+                }
+                Err(error) if attempt == 0 && error.kind() == std::io::ErrorKind::NotFound => {
+                    // A concurrent purge may have removed the empty `live-drafts/` directory
+                    // right after `create_dir_all`; recreate once and retry.
+                }
+                Err(error) => return Err(fail(error)),
+            }
         }
+        Err(FilesError::Storage(
+            "live draft: could not create draft lock".into(),
+        ))
     }
 
     /// Attempt to claim exclusive ownership of an existing candidate draft file without blocking,
@@ -528,6 +565,9 @@ impl LiveDrafts {
     }
 
     fn draft_owned_by_us(&self, draft: &LiveDraft, domain: &str, is_shared: bool) -> bool {
+        if draft.ambiguous_owner {
+            return false;
+        }
         match draft.domain.as_deref() {
             Some(d) => d == domain,
             None => {
@@ -927,11 +967,18 @@ impl LiveDrafts {
 fn write_whole(dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), FilesError> {
     use std::io::Write as _;
     let fail = |error: std::io::Error| FilesError::storage("live draft", &error);
-    std::fs::create_dir_all(dir).map_err(fail)?;
     // Unique per write so concurrent or interrupted writers never collide on one `.tmp` pathname.
     let staging = path.with_added_extension(format!("{}.tmp", ulid::Ulid::new()));
     let write_staging = || -> Result<(), FilesError> {
-        let mut file = std::fs::File::create(&staging).map_err(fail)?;
+        std::fs::create_dir_all(dir).map_err(fail)?;
+        let mut file = match std::fs::File::create(&staging) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(dir).map_err(fail)?;
+                std::fs::File::create(&staging).map_err(fail)?
+            }
+            Err(error) => return Err(fail(error)),
+        };
         file.write_all(bytes).map_err(fail)?;
         file.sync_all().map_err(fail)?;
         Ok(())
@@ -1185,6 +1232,7 @@ impl Files {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         };
         let mut copy = self.conflict_copy_among(&refused, queue)?;
         copy.request_id = first_request(id);
@@ -1220,6 +1268,7 @@ mod tests {
             domain: Some("alpha".to_owned()),
             membership: Some(0),
             membership_unverified: false,
+            ambiguous_owner: false,
         }
     }
 
@@ -1468,6 +1517,7 @@ mod tests {
                     landed: false,
                     domain: domain.map(str::to_owned),
                     membership: generation,
+                    ambiguous_owner: false,
                 }
             };
         let seeded_queue = vec![
@@ -1756,6 +1806,7 @@ mod tests {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         };
         queue1.save(std::slice::from_ref(&entry1)).expect("save q1");
 
@@ -1889,6 +1940,7 @@ mod tests {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         };
         let alpha_owned = make_put("req-alpha-owned", "e-alpha-1", "root-a");
         let alpha_orphan = make_put("req-alpha-orphan", "e-orphan-1", "root-orphan");
@@ -2075,6 +2127,7 @@ mod tests {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         };
         alpha_q0
             .save(std::slice::from_ref(&alpha_entry))
@@ -2127,6 +2180,7 @@ mod tests {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         };
         beta_q
             .save(std::slice::from_ref(&beta_entry))

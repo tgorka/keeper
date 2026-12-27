@@ -643,23 +643,48 @@ impl Files {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         };
         // A put to the same place that never reached the store (its upload
         // cut, or made offline) was never sent: this put replaces it rather
         // than racing it into a conflict copy of the person's own bytes.
         let _queue_guard = self.lock_queue();
         // Again, in the step that writes it, serialized under the queue file lock.
-        self.queue.mutate(|waiting| {
+        let coalesced_locks = self.queue.mutate(|waiting| {
             self.still_relied_with(&pending.op, relies, waiting)?;
+            let mut coalesced = Vec::new();
             waiting.retain(|earlier| {
-                !matches!(earlier.body, Some(PendingBody::Source(_)))
+                if !matches!(earlier.body, Some(PendingBody::Source(_)))
                     || !same_place(&earlier.op, &pending.op)
-                    // Preserve a started handoff even when offline or its directory is unreadable.
-                    || !matches!(self.queue.handoff(&earlier.request_id).try_exists(), Ok(false))
+                {
+                    return true;
+                }
+                // Require the non-blocking exclusive per-request lock before coalescing an
+                // earlier `Source`: if another flusher actively holds `RequestLock`, keep
+                // `earlier` untouched so an in-flight upload cannot be orphaned before handoff
+                // publication.
+                let Ok(Some(lock)) = self.queue.try_lock_request(&earlier.request_id) else {
+                    return true;
+                };
+                // Preserve a started handoff even when offline or its directory is unreadable.
+                if !matches!(
+                    self.queue.handoff(&earlier.request_id).try_exists(),
+                    Ok(false)
+                ) {
+                    drop(lock);
+                    return true;
+                }
+                coalesced.push(lock);
+                false
             });
             waiting.push(pending.clone());
-            Ok((true, ()))
+            Ok((true, coalesced))
         })?;
+        // Safe to unlink superseded request lock files now that the updated queue without them
+        // is durably persisted on disk and we hold their verified live-inode locks.
+        for lock in coalesced_locks {
+            lock.remove();
+        }
         let here = self.here_of(&pending.drive, &pending.op);
         let record =
             crate::local::pending_row(&pending.request_id, &pending.op, &pending.content_id);
@@ -1488,6 +1513,7 @@ impl Files {
             landed: false,
             domain: None,
             membership: None,
+            ambiguous_owner: false,
         })
     }
 
