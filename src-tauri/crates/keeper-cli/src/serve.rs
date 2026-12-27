@@ -174,6 +174,9 @@ pub fn main(mut args: Args, printer: &Printer) -> u8 {
         };
         args.url = server.as_str().to_owned();
     }
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&args.state)) {
+        return refusal.print(printer);
+    }
     if let Err(sentence) = crate::state::claim(&args.state) {
         return refuse(printer, "state_not_ours", &sentence);
     }
@@ -411,7 +414,8 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
     let jobs = crate::jobs::bindings_over(&args.state, &args.url, &listed_sources);
     let files =
         crate::files::bindings_over(&args.state, &args.url, &listed_sources, token.as_deref());
-    let host = wire_host(&args.state, policy, held);
+    let door = crate::shut::door_over(&args.state, &args.url, &listed_sources, token.as_deref());
+    let host = wire_host(&args.state, policy, held).behind(door.clone());
     let config = crate::graph::serve_config(&args.state);
     // The index of what the socket reaches, and of nothing else opened here;
     // none where the server no longer knows this device.
@@ -442,6 +446,7 @@ async fn serve(args: Args, writes: WriteMode, lock: Arc<DataLock>, printer: &Pri
         search,
         organisation,
         group_inbox_text,
+        &door,
     ) {
         Ok(dispatch) => Arc::new(dispatch),
         Err(error) => {

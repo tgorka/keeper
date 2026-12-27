@@ -35,7 +35,7 @@ use keeper_runtime_api::{
     BoxFuture, Contributions, DomainRef, Facts, Listener, Module, OpError, OpenProposals,
     OperationSpec, ProposalMade, Reply, WireHost, WirePolicy,
 };
-use keeper_wire::{Dispatch, Hooks, Launcher, Limits, ServeError, Server};
+use keeper_wire::{Dispatch, Hooks, Launcher, Limits, LockState, ServeError, Server};
 use keeper_wire_api::DataLock;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
@@ -135,6 +135,8 @@ fn contributions(module: &str) -> &'static Contributions {
 pub enum HeadlessError {
     /// `daemon.mode` is not `daemon` for this data directory (exit 3).
     Embedded,
+    /// This data directory is locked by protection; use [`LockedHeadless`] (D-118).
+    Locked,
     State(StateError),
     /// `a2ui/a2ui.db` did not open.
     A2ui(String),
@@ -148,11 +150,170 @@ impl std::fmt::Display for HeadlessError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Embedded => f.write_str("daemon mode is off for this data directory"),
+            Self::Locked => f.write_str("keeper's data on this device is locked"),
             Self::State(error) => write!(f, "wire/state.db: {error}"),
             Self::A2ui(error) => write!(f, "{A2UI_DB}: {error}"),
             Self::Start(error) => write!(f, "keeper's modules did not start: {error}"),
             Self::NoCatalogue(module) => write!(f, "no catalogue for module {module}"),
             Self::Serve(error) => write!(f, "keeper's socket did not start: {error}"),
+        }
+    }
+}
+
+/// Why `keeperd` runs its small locked service instead of opening stores
+/// (D-118, AD-13, E02-REQ-16, INV-6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockedState {
+    /// Protected and locked: no key held yet.
+    Locked,
+    /// Protected and needing recovery before opening.
+    Recovery,
+}
+
+impl LockedState {
+    /// The `ServerHello.state` / systemd `STATUS=` word for this state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Locked => keeper_wire_api::STATE_LOCKED,
+            Self::Recovery => keeper_wire_api::STATE_RECOVERY,
+        }
+    }
+
+    const fn wire(self) -> LockState {
+        match self {
+            Self::Locked => LockState::Locked,
+            Self::Recovery => LockState::Recovery,
+        }
+    }
+}
+
+/// Optional `open_window` handler for [`LockedHeadless`] (seam for Story 2.5's
+/// standalone unlock window; defaults to answering `locked` or `recovery`).
+pub type LockedOpenWindow = Arc<dyn Fn(Option<String>) -> BoxFuture<'static, Reply> + Send + Sync>;
+
+struct LockedLauncher {
+    version: String,
+    state: LockedState,
+    on_open: Option<LockedOpenWindow>,
+}
+
+impl Launcher for LockedLauncher {
+    fn app_version(&self) -> String {
+        self.version.clone()
+    }
+
+    fn has_window(&self) -> bool {
+        false
+    }
+
+    fn switch(&self) -> Option<u64> {
+        None
+    }
+
+    fn open_window(&self, link: Option<String>) -> BoxFuture<'static, Reply> {
+        if let Some(on_open) = &self.on_open {
+            return on_open(link);
+        }
+        let error = match self.state {
+            LockedState::Locked => crate::shell::device_locked(),
+            LockedState::Recovery => crate::shell::device_recovery(),
+        };
+        Box::pin(async move { Err(error) })
+    }
+}
+
+/// `keeperd`'s small locked service (D-118, AD-13, E02-REQ-16): holds
+/// `keeper.lock`, serves `wire.sock` answering only `open_window` and
+/// `"locked"` / `"recovery"`, opens zero databases, touches zero credentials,
+/// and starts zero network or background tasks.
+pub struct LockedHeadless {
+    server: Server,
+    lock: Arc<DataLock>,
+    state: LockedState,
+}
+
+impl LockedHeadless {
+    /// Start the locked service under `lock` with default wire limits. Must
+    /// run inside a tokio runtime.
+    pub fn start(lock: Arc<DataLock>, state: LockedState) -> Result<Self, HeadlessError> {
+        Self::start_with_open_window(lock, state, None)
+    }
+
+    /// [`Self::start`] with an optional `open_window` handler (Story 2.5 seam).
+    pub fn start_with_open_window(
+        lock: Arc<DataLock>,
+        state: LockedState,
+        on_open: Option<LockedOpenWindow>,
+    ) -> Result<Self, HeadlessError> {
+        let launcher = Arc::new(LockedLauncher {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            state,
+            on_open,
+        });
+        let server = Server::start_locked(
+            Arc::clone(&lock),
+            launcher,
+            state.wire(),
+            Limits::default(),
+            Hooks::default(),
+        )
+        .map_err(HeadlessError::Serve)?;
+        tracing::info!(
+            target: "keeper::daemon",
+            listener = "daemon",
+            state = state.as_str(),
+            doors = "",
+            socket = %server.socket().display(),
+            "daemon.ready"
+        );
+        tracing::info!(
+            target: "keeper::daemon",
+            stores = "",
+            "daemon.stores"
+        );
+        Ok(Self {
+            server,
+            lock,
+            state,
+        })
+    }
+
+    /// Whether this service is locked or in recovery.
+    #[must_use]
+    pub const fn state(&self) -> LockedState {
+        self.state
+    }
+
+    /// The socket's path.
+    #[must_use]
+    pub fn socket(&self) -> &Path {
+        self.server.socket()
+    }
+
+    /// Stop draining `wire.sock`, unlink the socket, and hand back the lock.
+    pub async fn stop(self) -> Arc<DataLock> {
+        self.stop_reporting().await.lock
+    }
+
+    /// [`Self::stop`], reporting whether the lock must stay held until exit.
+    pub async fn stop_reporting(self) -> Stopped {
+        let Self { server, lock, .. } = self;
+        let drained = tokio::time::timeout(FRONT_WITHIN, server.drain())
+            .await
+            .is_ok();
+        if drained {
+            tracing::info!(target: "keeper::daemon", "keeper's locked socket drained");
+        } else {
+            tracing::warn!(
+                target: "keeper::daemon",
+                "keeper's locked socket did not drain within the stop's bound; keeperd keeps the data directory's lock until it exits"
+            );
+            std::mem::forget(Arc::clone(&lock));
+        }
+        Stopped {
+            lock,
+            lock_kept: !drained,
         }
     }
 }
@@ -224,6 +385,36 @@ impl WireHost for DaemonHost {
         })
     }
 
+    fn names_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        input: &serde_json::Value,
+        changes: bool,
+    ) -> bool {
+        if let keeper_runtime_api::Addressed::Vault(vault) = place {
+            // Plain local-only vaults (not backed by a synced drive) have no
+            // graph nodes or drive folders; the shell's OpenVaults enforces
+            // all property/text/tag rules on them. Synced drive vaults
+            // (`files-*`) always go through the live host and fail closed if
+            // unbound or unreadable.
+            if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+                return false;
+            }
+        }
+        self.live().names_private(place, input, changes)
+    }
+    fn without_private(
+        &self,
+        place: &keeper_runtime_api::Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        if let keeper_runtime_api::Addressed::Vault(vault) = place {
+            if !vault.starts_with(keeper_files_api::roles::DRIVE_ID_PREFIX) {
+                return Some(answer);
+            }
+        }
+        self.live().without_private(place, answer)
+    }
     fn actor(&self, domain: &DomainRef) -> Option<String> {
         self.live().actor(domain)
     }
@@ -1110,6 +1301,9 @@ impl Headless {
             companion,
         } = owned;
         let data_dir = lock.data_dir().to_path_buf();
+        if keeper_keyed::is_dir_shut(&data_dir) {
+            return Err(HeadlessError::Locked);
+        }
         // A refused start creates nothing and leaves the one-time migration
         // to the first start in daemon mode or the first `--service` start
         // (which skips the refusal and runs the migration as it opens the

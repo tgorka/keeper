@@ -4892,3 +4892,136 @@ async fn claims_only_heartbeats_skip_changes_and_wake_live_only_when_session_ope
 
     hq.shutdown().await;
 }
+
+#[tokio::test]
+async fn startup_failure_before_holder_publishes_failed_and_recovers_on_retry() {
+    use std::sync::atomic::AtomicBool;
+
+    struct FlakyKeychain {
+        inner: Arc<FakePlatform>,
+        fail_read: Arc<AtomicBool>,
+    }
+
+    impl Platform for FlakyKeychain {
+        fn data_dir(&self) -> Result<PathBuf, keeper_core::error::CoreError> {
+            self.inner.data_dir()
+        }
+        fn keychain_set(
+            &self,
+            key: &str,
+            value: &str,
+        ) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.keychain_set(key, value)
+        }
+        fn keychain_get(&self, key: &str) -> Result<Option<String>, keeper_core::error::CoreError> {
+            if self.fail_read.load(Ordering::SeqCst) {
+                return Err(keeper_core::error::CoreError::Platform(
+                    keeper_core::error::PlatformError::Keychain("keychain locked".to_owned()),
+                ));
+            }
+            self.inner.keychain_get(key)
+        }
+        fn keychain_delete(&self, key: &str) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.keychain_delete(key)
+        }
+        fn open_url(&self, url: &str) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.open_url(url)
+        }
+        fn notify(
+            &self,
+            title: &str,
+            body: &str,
+            target: &keeper_core::vm::NotifyTarget,
+        ) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.notify(title, body, target)
+        }
+        fn sidecar_path(&self, name: &str) -> Result<PathBuf, keeper_core::error::CoreError> {
+            self.inner.sidecar_path(name)
+        }
+        fn exclude_from_backup(
+            &self,
+            path: &std::path::Path,
+        ) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.exclude_from_backup(path)
+        }
+        fn set_badge_count(&self, count: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+            self.inner.set_badge_count(count)
+        }
+    }
+
+    let w = World::new();
+    let server = ServerUrl::parse("https://hq.example")
+        .expect("valid")
+        .expect("some");
+    keeper_core::registry::set_agents_server_url(&w.data_dir(), Some(&server))
+        .expect("store server");
+    let pairing = Pairing {
+        token: "tok-1".to_owned(),
+        actor_id: "ana".to_owned(),
+        client_id: "ana.1".to_owned(),
+        name: "keeper on test".to_owned(),
+        host: Some("test".to_owned()),
+        enrolled_host: None,
+        bound: None,
+    };
+    w.platform
+        .keychain_set(
+            &keychain_key(&server),
+            &serde_json::to_string(&pairing).expect("json"),
+        )
+        .expect("seed pairing");
+
+    let fail_read = Arc::new(AtomicBool::new(true));
+    let platform = Arc::new(FlakyKeychain {
+        inner: Arc::clone(&w.platform),
+        fail_read: Arc::clone(&fail_read),
+    });
+    let hq = Hq::new(
+        platform as Arc<dyn Platform>,
+        Arc::clone(&w.opener) as Arc<dyn Opener>,
+        Arc::clone(&w.routes) as Arc<dyn Routes>,
+        Arc::new(signin::NoAccount),
+        "keeper on test".to_owned(),
+        || DeviceHosts::same("test"),
+    );
+
+    assert!(
+        hq.start().await.is_err(),
+        "keychain error fails initial start"
+    );
+    assert_eq!(
+        hq.status().borrow().holder,
+        Some(HqHolderVm::Failed),
+        "startup failure before reading holder must publish Failed instead of staying None"
+    );
+
+    // Clear the keychain fault and trigger retry_failed() (as a resubscribing window does).
+    fail_read.store(false, Ordering::SeqCst);
+    hq.retry_failed();
+    until("holder recovered after retry_failed", || {
+        matches!(
+            hq.status().borrow().holder,
+            Some(HqHolderVm::Person { ref actor_id, ref client_id, .. })
+                if actor_id == "ana" && client_id == "ana.1"
+        )
+    })
+    .await;
+
+    hq.shutdown().await;
+}
+
+#[tokio::test]
+async fn mark_holder_failed_publishes_failed_before_start_and_recovers_on_start() {
+    let w = World::new();
+    let hq = w.hq();
+    assert_eq!(hq.status().borrow().holder, None);
+
+    hq.mark_holder_failed();
+    assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Failed));
+
+    hq.start()
+        .await
+        .expect("start succeeds once preflight finishes");
+    assert_eq!(hq.status().borrow().holder, Some(HqHolderVm::Nobody));
+    hq.shutdown().await;
+}

@@ -557,6 +557,9 @@ mod tests {
             refused: refused.map(str::to_owned),
             written: false,
             landed: false,
+            domain: None,
+            membership: None,
+            ambiguous_owner: false,
         }
     }
 

@@ -57,7 +57,7 @@ use crate::protocol::okf::{Of, On, Profile, ProfileName};
 use crate::protocol::vocabulary::{
     EDGE_FIELDS, NODE_FIELDS, RESERVED_KINDS, RESERVED_RELATIONS, TAG_FIELDS,
 };
-use crate::river::{self, text, Item, Reader, RiverError, ACTIVE, LINKS_TO, NODE};
+use crate::river::{self, text, Item, Reader, RiverError, ACTIVE, LINKS_TO};
 use crate::ui::{Graph as Rows, ReadError};
 
 mod answer;
@@ -671,10 +671,11 @@ pub(crate) fn vocabulary() -> keeper_cypher::GraphBuilder {
 impl Drawn {
     fn read(source: &Source) -> Result<Self, RiverError> {
         let rows = Rows::new(source.replica.as_ref(), &source.database);
+        let node_sql = river::node_sql(rows.updated_schema()?);
         let domain = [json!(source.database)];
         let nodes = rows.query(
             &format!(
-                "SELECT {NODE}, n.description AS description, n.properties AS properties, \
+                "SELECT {node_sql}, n.description AS description, n.properties AS properties, \
                    n.description_source_id AS description_source_id, n.lifecycle AS lifecycle, \
                    n.lifecycle_revision AS lifecycle_revision, n.revision AS revision \
                  FROM kg_nodes n WHERE n.graph = ?1 AND {ACTIVE} AND n.kind <> 'Vocabulary' \
@@ -887,6 +888,7 @@ impl Drawn {
                     date: None,
                     source: None,
                     stands_for: None,
+                    updated_ms: None,
                 },
                 incoming: river::len(nodes.len()),
                 extension: None,

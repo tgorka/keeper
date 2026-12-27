@@ -536,9 +536,10 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
     const sort = within(view).getByRole("combobox", { name: "Sort" });
     // The priority goes before every sort.
     expect([...(sort as HTMLSelectElement).options].map((option) => option.text)).toEqual([
-      "Priority, then drive order",
+      "Priority, then updated",
       "Priority, then date",
       "Priority, then title",
+      "Priority, then order",
     ]);
     fireEvent.change(sort, { target: { value: "title" } });
     fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
@@ -573,11 +574,11 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
     );
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
     const view = within(panel()).getByRole("region", { name: "View" });
-    expect(within(view).getByRole("combobox", { name: "Sort" })).toHaveValue("order");
+    expect(within(view).getByRole("combobox", { name: "Sort" })).toHaveValue("updated");
     fireEvent.change(within(view).getByRole("combobox", { name: "Rows" }), {
       target: { value: "3" },
     });
-    // A member's first priority changes how it is listed; nobody changed the view.
+    // A member's priority does not count as a change of the view.
     await act(async () => {
       await t.call("graph.edit", {
         target: TARGET,
@@ -585,7 +586,7 @@ describe("edit (E02-REQ-25, E02-REQ-31)", () => {
       });
       t.accept();
     });
-    await waitFor(() => expect(stoneOf(RIVER_IDS.agents)?.dataset.viewSort).toBe("title"));
+    await waitFor(() => expect(stoneOf(RIVER_IDS.agents)?.dataset.viewSort).toBe("updated"));
     expect(within(view).queryByText(/Changed elsewhere/)).toBeNull();
     fireEvent.click(within(panel()).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(called(t, "graph.edit")).toHaveLength(2));

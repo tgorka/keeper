@@ -178,11 +178,10 @@ pub fn is_dir_shut(dir: &Path) -> bool {
     }
 }
 
-/// Monotonic count of protected-store state transitions (`lock`, `unlock`,
-/// initial standing) in this process. Checked by transport admission guards so
-/// an in-flight sync round detects locking even if unlocked again before the
-/// round finishes.
-pub fn transition_count() -> u64 {
+/// Monotonic transition counter bumped whenever this process's keyed state
+/// changes (unlock, lock begin, lock finish, or initial decision).
+#[must_use]
+pub fn generation() -> u64 {
     HELD.read().unwrap_or_else(PoisonError::into_inner).told
 }
 
@@ -831,5 +830,21 @@ mod tests {
             Arc::into_inner(open).is_some(),
             "somebody still has the key"
         );
+    }
+
+    #[test]
+    fn generation_advances_across_lock_and_unlock_transitions() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let device = Device::new(dir.path(), &["keeper.db"]);
+        let g0 = generation();
+        let keyed = begin().expect("begun").locked(&device).expect("told");
+        let g1 = generation();
+        assert!(g1 > g0, "initial locked decision advances generation");
+        keyed.unlock(key(), Core::FirstStart).expect("open");
+        let g2 = generation();
+        assert!(g2 > g1, "unlock advances generation");
+        keyed.lock();
+        let g3 = generation();
+        assert!(g3 > g2, "lock advances generation");
     }
 }

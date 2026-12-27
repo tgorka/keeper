@@ -552,7 +552,7 @@ impl DaemonHq {
                     .and_then(std::sync::Weak::upgrade)
                     .map_or(0, |hq| hq.pairing_generation());
                 crate::state::preview_consent_generation()
-                    .wrapping_add(keeper_keyed::transition_count())
+                    .wrapping_add(keeper_keyed::generation())
                     .wrapping_add(hq_gen)
             }
             fn may_work_now(&self) -> bool {
@@ -703,10 +703,23 @@ impl DaemonHq {
             ended();
             return;
         }
+        // Defense in depth (D-118, E02-REQ-14, E02-REQ-16): never touch the
+        // keyring, open replicas, or dial the network while this data directory
+        // is shut by protection.
+        if keeper_keyed::is_dir_shut(&self.data_dir) {
+            tracing::warn!(
+                target: "keeper::daemon",
+                "keeper's data is locked; agents server does not start"
+            );
+            self.ready.store(true, Ordering::Release);
+            ended();
+            return;
+        }
         let this = self.clone();
         let task = tokio::spawn(async move {
             let first = this.checked(true).await;
             if let Some(Preflight::Silent(_)) = first {
+                this.hq.mark_holder_failed();
                 this.ready.store(true, Ordering::Release);
                 ended();
                 if !this.retried().await {
@@ -715,6 +728,9 @@ impl DaemonHq {
                 tracing::info!(target: "keeper::daemon", "the secret store answered; keeper's background service opens this device's domains");
             } else if first.is_none() {
                 // Stopped, or the check did not finish.
+                if !*this.stopping.borrow() {
+                    this.hq.mark_holder_failed();
+                }
                 this.ready.store(true, Ordering::Release);
                 ended();
                 return;

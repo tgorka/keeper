@@ -463,12 +463,12 @@ async fn a_page_contained_and_tagged_is_there_once() {
     assert_eq!(page.count, 3);
 }
 
-/// D-54 for a topic: while nothing in it has a priority, what it contains
-/// keeps its place in the drive's own order and what it only tags comes after
-/// that by title; a priority of either, a page that is only tagged too, and
-/// all are by priority and title. One that only tags is by title.
+/// D-126 for a topic: where nobody chose a sort it defaults to `updated`
+/// (priority first, then last updated DESC, then title ASC) over both contained
+/// and tagged members; explicit `order` keeps contained members in the drive's
+/// order with tagged members after by title.
 #[tokio::test(flavor = "current_thread")]
-async fn a_topic_keeps_the_drives_order_until_something_in_it_has_a_number() {
+async fn a_topic_defaults_to_updated_and_keeps_priority_first() {
     const TOPIC: u32 = 70;
     let drive = |contains: bool, number: Option<u8>| {
         alpha(move |s| {
@@ -489,30 +489,31 @@ async fn a_topic_keeps_the_drives_order_until_something_in_it_has_a_number() {
             s.tag(75, "sea/coast", &[73, 74]);
         })
     };
-    for (contains, number, sort, expected) in [
-        (true, None, "order", &["Wind", "Tide", "Beach", "Swell"][..]),
-        (
-            true,
-            Some(99),
-            "title",
-            &["Swell", "Beach", "Tide", "Wind"][..],
-        ),
-        (false, None, "title", &["Beach", "Swell"][..]),
+    for (contains, number, expected) in [
+        (true, None, &["Beach", "Swell", "Tide", "Wind"][..]),
+        (true, Some(99), &["Swell", "Beach", "Tide", "Wind"][..]),
+        (false, None, &["Beach", "Swell"][..]),
     ] {
         let w = drive(contains, number);
         let ask = json!({"focus": id(TOPIC), "rows_per_stone": 8, "min_priority": "low"});
         let frame = w.frame(ask).await;
-        assert_eq!(rows(&frame, TOPIC), expected, "{sort}");
+        assert_eq!(rows(&frame, TOPIC), expected);
         let view = frame.stones.iter().find(|s| s.node.id == id(TOPIC));
         let view = view.map(|s| (s.view.sort.as_str(), s.view.sort_chosen));
-        assert_eq!(view, Some((sort, false)));
+        assert_eq!(view, Some(("updated", false)));
         let list = w.found(json!({"collection": id(TOPIC)})).await;
-        assert_eq!(hits(&list), expected, "{sort}");
+        assert_eq!(hits(&list), expected);
         let input = json!({"node": id(TOPIC), "level": 0});
         let level: GraphLevelVm = w.ask("graph.level", ALPHA, input).await;
         let members: Vec<&str> = level.members.iter().map(|m| m.title.as_str()).collect();
-        assert_eq!(members, expected, "{sort}");
+        assert_eq!(members, expected);
     }
+    // Explicit `order` still keeps contained members in drive order, then tagged by title.
+    let w = drive(true, None);
+    let ordered = w
+        .frame(json!({"focus": id(TOPIC), "rows_per_stone": 8, "sort": "order"}))
+        .await;
+    assert_eq!(rows(&ordered, TOPIC), ["Wind", "Tide", "Beach", "Swell"]);
 }
 
 /// A topic is no member of its own, whether it carries its tag or contains

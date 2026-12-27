@@ -26,8 +26,9 @@ mod history;
 mod lent;
 
 pub use history::{
-    Consent, ConsentScope, DriveError, DriveFacts, Drives, History, Reader, SessionFile,
-    StoreError, Written,
+    Consent, ConsentScope, DriveError, DriveFacts, Drives, History, NeighbourDriveQuery,
+    NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest, NeighbourNoteTarget, Reader,
+    ResolvedNeighbourKind, ResolvedNeighbourNode, SessionFile, StoreError, Written,
 };
 pub use lent::{Clock, Redacted, Redactor, SecretError, Secrets, Switch};
 
@@ -777,6 +778,107 @@ pub enum WindowSession {
     Expired,
 }
 
+/// One recorded file change from a `ready`, non-conversation-only checkpoint
+/// of a local conversation, paired with its `root_run` scope directory.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NeighbourCheckpointFile {
+    pub scope_cwd: String,
+    pub path: String,
+    pub at_ms: u64,
+}
+
+impl std::fmt::Debug for NeighbourCheckpointFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourCheckpointFile")
+            .field("at_ms", &self.at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One explicit pull-request association carried on a conversation's projection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NeighbourPull {
+    pub host: Option<String>,
+    pub repository: String,
+    pub number: u64,
+    pub url: String,
+    pub at_ms: u64,
+}
+
+impl std::fmt::Debug for NeighbourPull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourPull")
+            .field("number", &self.number)
+            .field("at_ms", &self.at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One candidate `keeper://d/…` token taken from a completed local user message.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NeighbourNoteToken {
+    pub token: String,
+    pub at_ms: u64,
+}
+
+impl std::fmt::Debug for NeighbourNoteToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourNoteToken")
+            .field("at_ms", &self.at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a conversation ran in an explicit worktree, no worktree, or an
+/// explicit worktree whose wire value was invalid/oversized (never falls back
+/// to the project's main checkout).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub enum WorktreeBase {
+    #[default]
+    Absent,
+    Explicit(String),
+    Invalid,
+}
+
+impl std::fmt::Debug for WorktreeBase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Absent => f.write_str("Absent"),
+            Self::Explicit(_) => f.write_str("Explicit(<path>)"),
+            Self::Invalid => f.write_str("Invalid"),
+        }
+    }
+}
+
+/// Typed, bounded neighbour evidence extracted from one opening snapshot of a
+/// local conversation (`CompanionServer::neighbour_facts`, Story 3.3). Never
+/// carries raw frames, message prose, diffs, authors or credentials.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct NeighbourFacts {
+    /// The thread's explicit worktree state (`Absent`, `Explicit(root)`, or `Invalid`).
+    pub worktree: WorktreeBase,
+    /// Checkpoint file paths with their `root_run` scope `cwd`, newest first.
+    pub checkpoint_files: Vec<NeighbourCheckpointFile>,
+    /// Explicit pull-request associations (excluding `stack-dismissed`), newest first.
+    pub pulls: Vec<NeighbourPull>,
+    /// Candidate `keeper://d/…` tokens from completed local user messages, newest first.
+    pub note_tokens: Vec<NeighbourNoteToken>,
+    /// `true` when any snapshot bound cut entries or the server reported omitted text/files.
+    pub partial: bool,
+}
+
+impl std::fmt::Debug for NeighbourFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NeighbourFacts")
+            .field("worktree", &self.worktree)
+            .field("checkpoint_files", &self.checkpoint_files.len())
+            .field("pulls", &self.pulls.len())
+            .field("note_tokens", &self.note_tokens.len())
+            .field("partial", &self.partial)
+            .finish()
+    }
+}
+
 /// Local speech transcriber status on this device's companion server
 /// (`GET /api/voice/status`, CV/AD-14).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1014,6 +1116,21 @@ pub trait CompanionServer: Send + Sync {
     ) -> BoxFuture<'_, Result<String, SpeechFault>> {
         Box::pin(async { Err(SpeechFault::Unsupported(None)) })
     }
+    /// Read one opening snapshot of `thread_id` on this device's companion server,
+    /// verifying that the discovered server matches `expected_environment_id` and
+    /// `still_eligible()` holds immediately before subscribing, bounded by `deadline`,
+    /// and that the snapshot matches `(thread_id, expected_project_id)`, then closing
+    /// the socket immediately (Story 3.3).
+    fn neighbour_facts(
+        &self,
+        _expected_environment_id: &str,
+        _thread_id: &str,
+        _expected_project_id: &str,
+        _deadline: std::time::Duration,
+        _still_eligible: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> BoxFuture<'_, Result<NeighbourFacts, CompanionError>> {
+        Box::pin(async { Ok(NeighbourFacts::default()) })
+    }
 }
 
 #[cfg(test)]
@@ -1088,6 +1205,34 @@ mod tests {
         let printed = format!("{req:?}");
         assert!(!printed.contains("SENTINEL"), "{printed}");
         assert!(printed.contains("pcm16_bytes: 20"), "{printed}");
+    }
+
+    /// Neighbour facts never print paths, URLs, or candidate tokens in `Debug`.
+    #[test]
+    fn neighbour_facts_debug_omits_sensitive_fields() {
+        let facts = NeighbourFacts {
+            worktree: WorktreeBase::Explicit("/SENTINEL/worktree".to_owned()),
+            checkpoint_files: vec![NeighbourCheckpointFile {
+                scope_cwd: "/SENTINEL/cwd".to_owned(),
+                path: "SENTINEL/file.rs".to_owned(),
+                at_ms: 10,
+            }],
+            pulls: vec![NeighbourPull {
+                host: Some("github.com".to_owned()),
+                repository: "SENTINEL/repo".to_owned(),
+                number: 42,
+                url: "https://github.com/SENTINEL/repo/pull/42".to_owned(),
+                at_ms: 20,
+            }],
+            note_tokens: vec![NeighbourNoteToken {
+                token: "keeper://d/work/node/SENTINEL".to_owned(),
+                at_ms: 30,
+            }],
+            partial: true,
+        };
+        let printed = format!("{facts:?}");
+        assert!(!printed.contains("SENTINEL"), "{printed}");
+        assert!(printed.contains("checkpoint_files: 1"), "{printed}");
     }
 
     /// Only what the person alone can mend ends a watch.

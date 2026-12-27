@@ -18,9 +18,11 @@
 import { Database } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
+import { KeptTextView } from "@/components/kept-text-view";
 import { SystemTheme } from "@/components/system-theme";
 import { Toaster } from "@/components/ui/sonner";
 import { useCloseReport } from "@/hooks/use-close-report";
+import { usePrincipalMirrors } from "@/hooks/use-hq-holder-mirror";
 import { useEditorsKey } from "@/hooks/use-turn";
 import { DesktopJourneyFileWindow, DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { coreClient } from "@/lib/core";
@@ -104,6 +106,7 @@ export function Crumb({ text }: { text: string }) {
 }
 
 export function JourneyWindow({ search }: { search: string }) {
+  usePrincipalMirrors();
   useCloseReport();
   const editors = useEditorsKey();
   const [resolved, setResolved] = useState<Resolved>({ kind: "resolving" });
@@ -165,6 +168,7 @@ export function JourneyWindow({ search }: { search: string }) {
         </>
       )}
       {/* A file or a node is written in here: what the disk does not take is said here too. */}
+      <KeptTextView />
       <Toaster />
     </main>
   );

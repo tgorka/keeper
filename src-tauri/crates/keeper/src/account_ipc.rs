@@ -4633,7 +4633,7 @@ pub async fn account_settings_preview(
         return Err(refusal(crate::ipc::state::locked_sentence()));
     }
     let account_gen_before = account_generation();
-    let lock_gen_before = keeper_keyed::transition_count();
+    let lock_gen_before = keeper_keyed::generation();
     let platform = Arc::clone(&state.platform);
     let policy = policy.unwrap_or_default();
     let redaction = redaction.unwrap_or_default();
@@ -4815,7 +4815,7 @@ pub async fn account_settings_preview(
             return Err(refusal(crate::ipc::state::locked_sentence()));
         }
         if account_generation() != account_gen_before
-            || keeper_keyed::transition_count() != lock_gen_before
+            || keeper_keyed::generation() != lock_gen_before
         {
             return Err(refusal(
                 "Account or consent state changed while building settings preview. Try again.",
@@ -4836,7 +4836,7 @@ pub async fn account_settings_preview(
         let epoch_before = (
             account_generation(),
             preview_consent_generation(),
-            keeper_keyed::transition_count(),
+            keeper_keyed::generation(),
             hq.as_ref().map(|s| s.pairing_generation()),
         );
         let account_toml = descriptor_path(&data_dir);
@@ -5089,7 +5089,7 @@ pub async fn account_settings_preview(
         let epoch_after = (
             account_generation(),
             preview_consent_generation(),
-            keeper_keyed::transition_count(),
+            keeper_keyed::generation(),
             hq_after.as_ref().map(|s| s.pairing_generation()),
         );
         let principal_after = current_preview_principal_at(platform.as_ref(), &account_toml);

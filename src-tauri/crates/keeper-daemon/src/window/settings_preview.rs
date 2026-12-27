@@ -584,7 +584,7 @@ pub fn preview_live(
     // replacement mid-preview discards stale results (Round 9, P0 #2).
     let epoch_before = (
         crate::state::preview_consent_generation(),
-        keeper_keyed::transition_count(),
+        keeper_keyed::generation(),
         hq.pairing_generation(),
     );
     let principal_before = read_current_principal(subject_reader);
@@ -741,7 +741,7 @@ pub fn preview_live(
     }
     let epoch_after = (
         crate::state::preview_consent_generation(),
-        keeper_keyed::transition_count(),
+        keeper_keyed::generation(),
         hq.pairing_generation(),
     );
     let principal_after = read_current_principal(subject_reader);

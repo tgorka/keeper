@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_core::Stream;
+use keeper_private::Door;
 use keeper_rooms_api::{
     DomainTarget, RoomArchiveInput, RoomCreateInput, RoomFollowEvent, RoomFollowInput,
     RoomInviteInput, RoomLeaveInput, RoomMarkReadInput, RoomPageInput, RoomPresenceInput,
@@ -16,8 +17,8 @@ use keeper_rooms_api::{
     RoomSendInput, RoomsListInput, MODULE, OPERATIONS,
 };
 use keeper_runtime_api::{
-    Bindings, BoxStream, CallContext, Contributions, ErrorCode, Manifest, Module, OpError, Read,
-    Reply, Write,
+    Bindings, BoxStream, CallContext, Caller, Contributions, ErrorCode, Manifest, Module, OpError,
+    Read, Reply, Write,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -33,6 +34,9 @@ pub struct RoomsBinding {
 /// The `rooms` runtime module.
 pub struct RoomsModule {
     bindings: Arc<Vec<RoomsBinding>>,
+    /// The same rooms for whoever is not the person: without those about a file
+    /// that is marked private.
+    lesser: Arc<Vec<RoomsBinding>>,
 }
 
 /// Sentence returned when a domain is not held on this device (never names it).
@@ -42,9 +46,34 @@ impl RoomsModule {
     #[must_use]
     pub fn new(bindings: Vec<RoomsBinding>) -> Self {
         Self {
+            lesser: lesser(&bindings, &Door::unread()),
             bindings: Arc::new(bindings),
         }
     }
+
+    /// The module with `door` between its rooms and whoever is not the person.
+    #[must_use]
+    pub fn behind(mut self, door: &Door) -> Self {
+        self.lesser = lesser(&self.bindings, door);
+        self
+    }
+
+    /// The rooms as `caller` reads them.
+    fn read_by(&self) -> impl Fn(&Caller) -> Arc<Vec<RoomsBinding>> + Send + Sync + 'static {
+        let (own, lesser) = (Arc::clone(&self.bindings), Arc::clone(&self.lesser));
+        move |caller| Arc::clone(if caller.is_local() { &own } else { &lesser })
+    }
+}
+
+fn lesser(bindings: &[RoomsBinding], door: &Door) -> Arc<Vec<RoomsBinding>> {
+    let each = bindings.iter().map(|binding| {
+        let source = door.source(&binding.server, binding.rooms.source());
+        RoomsBinding {
+            server: binding.server.clone(),
+            rooms: Arc::new(Rooms::new(source)),
+        }
+    });
+    Arc::new(each.collect())
 }
 
 fn not_held() -> OpError {
@@ -181,11 +210,11 @@ impl Module for RoomsModule {
     }
 
     fn bind(&self, bindings: &mut Bindings) {
-        let held = Arc::clone(&self.bindings);
+        let read_by = self.read_by();
         bindings.read(
             "rooms.list",
-            move |_: CallContext<Read>, input: RoomsListInput| {
-                let held = Arc::clone(&held);
+            move |context: CallContext<Read>, input: RoomsListInput| {
+                let held = read_by(context.caller());
                 async move {
                     blocking(&held, move |b| {
                         let rooms = binding_of(b, &input.target)?;
@@ -202,11 +231,11 @@ impl Module for RoomsModule {
             },
         );
 
-        let held = Arc::clone(&self.bindings);
+        let read_by = self.read_by();
         bindings.read(
             "rooms.read",
-            move |_: CallContext<Read>, input: RoomReadInput| {
-                let held = Arc::clone(&held);
+            move |context: CallContext<Read>, input: RoomReadInput| {
+                let held = read_by(context.caller());
                 async move {
                     blocking(&held, move |b| {
                         let rooms = binding_of(b, &input.target)?;
@@ -219,11 +248,11 @@ impl Module for RoomsModule {
             },
         );
 
-        let held = Arc::clone(&self.bindings);
+        let read_by = self.read_by();
         bindings.read(
             "rooms.page",
-            move |_: CallContext<Read>, input: RoomPageInput| {
-                let held = Arc::clone(&held);
+            move |context: CallContext<Read>, input: RoomPageInput| {
+                let held = read_by(context.caller());
                 async move {
                     blocking(&held, move |b| {
                         let rooms = binding_of(b, &input.target)?;
@@ -243,11 +272,11 @@ impl Module for RoomsModule {
             },
         );
 
-        let held = Arc::clone(&self.bindings);
+        let read_by = self.read_by();
         bindings.stream(
             "rooms.follow",
-            move |_: CallContext<Read>, input: RoomFollowInput| {
-                follow_stream(Arc::clone(&held), input)
+            move |context: CallContext<Read>, input: RoomFollowInput| {
+                follow_stream(read_by(context.caller()), input)
             },
         );
 

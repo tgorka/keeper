@@ -32,6 +32,7 @@ use rusqlite::ffi;
 
 use crate::device::{id, Id, Root};
 use crate::key::Key;
+use crate::migration::{self, ConnectionMatch, OpenPermit};
 use crate::refusal::Why;
 
 /// How the data stands, as the program told it.
@@ -233,9 +234,14 @@ pub(crate) fn proving<T>(open: &Arc<Open>, work: impl FnOnce() -> T) -> T {
 
 /// Whether SQLite may put what it sorts into a file of its own: those pages
 /// pass by the key.
+///
+/// The `"keeper-keyed"` VFS never allows unencrypted temporary-file spills.
+/// In `State::Never`, normal connections use SQLite's restored native VFS
+/// (`shim::step_aside`) and never enter `shim::open`, whereas any connection
+/// explicitly opened via `"keeper-keyed"` (such as [`crate::open_for_migration`])
+/// retains no-spill enforcement for its entire lifetime.
 pub(crate) fn may_spill() -> bool {
-    HELD.read()
-        .is_ok_and(|held| matches!(held.state, State::Never))
+    false
 }
 
 /// Whether a database that is in no file may be opened. Before the program has
@@ -297,6 +303,17 @@ pub(crate) fn open_file(
             Some(_) => open_native(true).code,
         };
     }
+    if let Some(permit) = migration::match_thread_open(file) {
+        return match permit {
+            OpenPermit::Plain => open_native(false).code,
+            OpenPermit::Cipher => {
+                if how.brings_a_key {
+                    return Why::KeyInAddress.code();
+                }
+                open_native(true).code
+            }
+        };
+    }
     // A thread died as it told the state: nothing opens any more.
     let Ok(held) = HELD.read() else {
         return Why::Untold.code();
@@ -305,7 +322,16 @@ pub(crate) fn open_file(
         State::Untold => return Why::Untold.code(),
         State::Never => {
             drop(held);
-            return open_native(false).code;
+            return match migration::match_dir_open(file) {
+                Some(OpenPermit::Cipher) => {
+                    if how.brings_a_key {
+                        Why::KeyInAddress.code()
+                    } else {
+                        open_native(true).code
+                    }
+                }
+                Some(OpenPermit::Plain) | None => open_native(false).code,
+            };
         }
         State::Locked(roots) if roots.iter().any(|root| root.inside(file).is_some()) => {
             return Why::Locked.code();
@@ -315,14 +341,32 @@ pub(crate) fn open_file(
         }
         State::Locked(_) | State::Closing(_) => {
             drop(held);
-            return open_native(false).code;
+            return match migration::match_dir_open(file) {
+                Some(OpenPermit::Cipher) => {
+                    if how.brings_a_key {
+                        Why::KeyInAddress.code()
+                    } else {
+                        open_native(true).code
+                    }
+                }
+                Some(OpenPermit::Plain) | None => open_native(false).code,
+            };
         }
         State::Open(open) => open,
     };
 
     let Some(rest) = open.root.inside(file) else {
         drop(held);
-        return open_native(false).code;
+        return match migration::match_dir_open(file) {
+            Some(OpenPermit::Cipher) => {
+                if how.brings_a_key {
+                    Why::KeyInAddress.code()
+                } else {
+                    open_native(true).code
+                }
+            }
+            Some(OpenPermit::Plain) | None => open_native(false).code,
+        };
     };
     if how.brings_a_key {
         return Why::KeyInAddress.code();
@@ -465,17 +509,37 @@ pub(crate) fn for_connection<T>(
     if let Some(open) = being_proven() {
         return Ok(open.root.inside(file).map(|_| give(&open.key)));
     }
+    let give = match migration::match_thread_connection(file, brings_a_key, give)? {
+        ConnectionMatch::Handled(handled) => return Ok(handled),
+        ConnectionMatch::NotMatched(give) => give,
+    };
     let held = HELD.read().map_err(|_| Why::Untold)?;
     match &held.state {
         State::Untold => Err(Why::Untold),
-        State::Never => Ok(None),
+        State::Never => {
+            drop(held);
+            match migration::match_dir_connection(file, brings_a_key, give)? {
+                ConnectionMatch::Handled(handled) => Ok(handled),
+                ConnectionMatch::NotMatched(_) => Ok(None),
+            }
+        }
         State::Locked(roots) => match roots.iter().any(|root| root.inside(file).is_some()) {
             true => Err(Why::Locked),
-            false => Ok(None),
+            false => {
+                drop(held);
+                match migration::match_dir_connection(file, brings_a_key, give)? {
+                    ConnectionMatch::Handled(handled) => Ok(handled),
+                    ConnectionMatch::NotMatched(_) => Ok(None),
+                }
+            }
         },
         State::Open(open) | State::Closing(open) => {
             if open.root.inside(file).is_none() {
-                return Ok(None);
+                drop(held);
+                return match migration::match_dir_connection(file, brings_a_key, give)? {
+                    ConnectionMatch::Handled(handled) => Ok(handled),
+                    ConnectionMatch::NotMatched(_) => Ok(None),
+                };
             }
             if brings_a_key {
                 return Err(Why::KeyInAddress);

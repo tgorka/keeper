@@ -196,6 +196,16 @@ pub(crate) fn main(args: Args, printer: &Printer) -> u8 {
 fn sentence(answer: &Value) -> String {
     let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
     if answer["ok"] != true {
+        if matches!(
+            answer["reason"].as_str(),
+            Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+        ) {
+            return format!(
+                "Failed: {} ({}).",
+                text(&answer["error"]),
+                text(&answer["detail"])
+            );
+        }
         return format!("{}: {}", text(&answer["code"]), text(&answer["error"]));
     }
     match answer["run"].as_object() {
@@ -214,6 +224,9 @@ fn run(args: Args) -> Result<Value, Value> {
     let (Some(state), Some(token_file)) = (args.state, args.token_file) else {
         return Err(never("usage", "transcripts needs --state and --token-file"));
     };
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&state)) {
+        return Err(refusal.document());
+    }
     let wait = Duration::from_millis(args.wait_ms);
     let opened = files::Args {
         state,

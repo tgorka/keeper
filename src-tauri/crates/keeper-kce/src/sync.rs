@@ -2,6 +2,7 @@
 //! Transport and device admission belong to the caller.
 
 mod document;
+mod private;
 mod projection;
 mod rules;
 mod state;

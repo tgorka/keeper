@@ -111,6 +111,7 @@ pub(crate) fn history(
         vault: input.vault.clone(),
         note: input.note.clone(),
         revisions,
+        path: None,
     })
 }
 

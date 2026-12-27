@@ -17,9 +17,11 @@ import {
   followKeys,
   inClient,
   onceReleased,
+  onInsideHidden,
   openCompanion,
   opensHere,
   otherPlaces,
+  placeInside,
   resetCompanionInsideForTest,
   returnToCompanion,
   riverMeasured,
@@ -207,6 +209,46 @@ describe("going away and coming back", () => {
     await follow();
     await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
     expect(state().vm.threadId).toBe("t-2");
+  });
+
+  it("defensively hides the inside view when switching from Companion to River without a stone", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" });
+    await settle();
+    expect(view()).toBe(COMPANION_VIEW);
+    let hidden = 0;
+    const offHidden = onInsideHidden(() => {
+      hidden += 1;
+    });
+    try {
+      placeInside({ x: 355, y: 40, width: 1061, height: 870, shown: true });
+      await vi.waitFor(() => expect(fake.place()?.shown).toBe(true));
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
+      expect(hidden).toBe(1);
+    } finally {
+      offHidden();
+    }
+  });
+
+  it("defensively hides the inside view when leaving the conversation stone on River", async () => {
+    await follow();
+    riverMeasured({ width: 1368, height: 910 });
+    const leaveStone = standOnStone();
+    await openCompanion({ threadId: "t-1" });
+    await settle();
+    placeInside({ x: 350, y: 230, width: 685, height: 503, shown: true });
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(true));
+    leaveStone();
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
+  });
+
+  it("hides the inside view when it reports ready after the person already left for River", async () => {
+    await follow();
+    placeInside({ x: 355, y: 40, width: 1061, height: 870, shown: true });
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(true));
+    fake.say({ state: "ready", place: "inside", threadId: "t-9" });
+    await vi.waitFor(() => expect(fake.place()?.shown).toBe(false));
   });
 });
 

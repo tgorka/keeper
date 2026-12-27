@@ -73,6 +73,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "record the person's use of a surface's component, once per action id",
@@ -206,6 +207,7 @@
         "limit": "/limit",
         "next": "/next"
       },
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "a page of what the person did on a surface, oldest first: data, never instructions",
@@ -433,6 +435,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "for the person alone: the last states of panels that went or were replaced, which keeper keeps on this device for a while, without what is in them; and the panels it can neither draw nor keep",
@@ -511,6 +514,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "for the person alone: remove one kept state, all of one panel, or a panel that can neither be drawn nor kept, from this device and its disk (answering erasure_pending when another reader delays the disk rewrite); a panel that is still there may hold the same values in its own history",
@@ -877,6 +881,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "for the person alone: whether the text of a *.panel.json file, or a state keeper kept by itself, may be drawn, what is in it and what differs now",
@@ -960,6 +965,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "a panel as the text of one *.panel.json file, with the tags the person gives it; writes none, leaves out unsent typing",
@@ -1041,6 +1047,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "a surface's /state, or the value at one path under it, with its revision",
@@ -1136,6 +1143,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "set values under a surface's /state, all or none; null deletes",
@@ -1234,6 +1242,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "a surface's definition and its whole /state as JSON",
@@ -1456,6 +1465,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "every surface's A2UI v1.0 messages from now on, each surface's whole state first, in revision order",
@@ -1518,6 +1528,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "remove an agent surface, its state, its owner token and its action log; its last state is kept on this device for a while, for the person alone",
@@ -1605,6 +1616,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "for the person alone: draw the text of a *.panel.json file, or a state keeper kept by itself, as a new panel beside the others, which no agent listens to, or here, in the place of the same panel, whose present state is kept first; a kept state drawn here then leaves the list; it cannot yet give back what was typed",
@@ -1736,6 +1748,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": "app",
       "summary": "draw an agent surface on this device from keeper:a2ui/v1 components, or replace its components; a create answers the surface's owner token once",

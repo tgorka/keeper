@@ -289,25 +289,19 @@ export function useNotesBody(vaultId: string | null, noteId: string | null): Use
     await saveNote(vaultId, noteId);
   }, [vaultId, noteId]);
 
-  // keeper quits, or the system ends it: rescue the exact dirty snapshot synchronously BEFORE
-  // awaiting `save()` so a hung save IPC cannot prevent shutdown from persisting the note inside
-  // Rust's 3 s budget, then settle on success.
+  // keeper quits or locks: rescue the dirty snapshot synchronously into `unsaved-files/`
+  // without writing unfinished notes into the vault/drive file (E01-REQ-23).
   useEffect(
     () =>
-      writesWhenAsked(async () => {
+      writesWhenAsked(() => {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = undefined;
         if (vaultId === null || noteId === null) return;
         const snap = readNoteDocument(vaultId, noteId);
         if (!snap.dirty) return;
         snap.held?.rescue(snap.text, snap.edit, true, snap.base);
-        await save();
-        const now = readNoteDocument(vaultId, noteId);
-        if (now.generation === snap.generation) {
-          if (now.dirty) now.held?.rescue(now.text, now.edit, true, now.base);
-        } else if (snap.subscriptionId === null) {
-          snap.held?.rescue(snap.text, snap.edit, false, snap.base);
-        }
       }),
-    [save, vaultId, noteId],
+    [vaultId, noteId],
   );
 
   const onEdit = useCallback(

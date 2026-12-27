@@ -1025,7 +1025,34 @@ impl Session {
         };
         let mut rows = source.replica.remote_query(name, params)?;
         ensure!(rows.len() == 1 && current()? == generation, UNAVAILABLE);
-        Ok(Value::Object(rows.pop().context(UNAVAILABLE)?))
+        // What cites a file the snapshot does not have, a private one among them, is
+        // told to nobody here.
+        let db = sync::open(&binding.root, &source.client)?;
+        let mut file = db.prepare("SELECT 1 FROM files WHERE entry_id=?")?;
+        let mut held = |entry: &str| file.exists([entry]).unwrap_or(false);
+        cited(Value::Object(rows.pop().context(UNAVAILABLE)?), &mut held).context(UNAVAILABLE)
+    }
+}
+
+/// `value` without the members of its lists that cite a file that is not `held`;
+/// `None` when it cites one itself.
+fn cited(value: Value, held: &mut impl FnMut(&str) -> bool) -> Option<Value> {
+    match value {
+        Value::Array(all) => {
+            let kept = all.into_iter().filter_map(|value| cited(value, held));
+            Some(Value::Array(kept.collect()))
+        }
+        Value::Object(fields) => {
+            let entry = fields.get("entry_id").and_then(Value::as_str);
+            if entry.is_some_and(|entry| !held(entry)) {
+                return None;
+            }
+            let kept = fields
+                .into_iter()
+                .map(|(key, value)| Some((key, cited(value, held)?)));
+            Some(Value::Object(kept.collect::<Option<_>>()?))
+        }
+        other => Some(other),
     }
 }
 

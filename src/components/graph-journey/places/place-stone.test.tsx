@@ -7,6 +7,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
+import { createPortal } from "react-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { RIVER_DRIVES } from "../../../../dev/river-fixture";
@@ -68,9 +69,10 @@ function stone(shown: PlaceVm, props: Partial<PlaceStoneProps> = {}) {
       />
     </ul>
   );
-  const { rerender } = render(draw(shown));
+  const { rerender, unmount } = render(draw(shown));
   return {
     ...heard,
+    unmount,
     redraw: (next: PlaceVm, more?: Partial<PlaceStoneProps>) => rerender(draw(next, more)),
   };
 }
@@ -1155,5 +1157,238 @@ describe("bankEdges", () => {
   it("draws none for a neighbour without a box", () => {
     expect(bankEdges([link("a"), link("b")], [box(200)], BOUNDS)).toHaveLength(1);
     expect(bankEdges([], [], BOUNDS)).toEqual([]);
+  });
+});
+
+describe("lazy PlaceFace.body slot on the ordinary Stone (all-in-river E02-REQ-02)", () => {
+  it("loads an inline body inside Stone, recovers on retry or loader change, and calls onLeave on unmount", async () => {
+    let failA = true;
+    const loadA = vi.fn(async () => {
+      if (failA) throw new Error("network");
+      return function InlineA({ bodyKey }: { bodyKey?: string }) {
+        return (
+          <div>
+            <p>Inline body for {bodyKey}</p>
+            <input aria-label="Inline text" />
+            <input type="checkbox" aria-label="Inline check" />
+            <input type="radio" aria-label="Inline radio" />
+            {createPortal(
+              <div data-testid="portaled-popup">
+                <button type="button">Portaled option</button>
+              </div>,
+              document.body,
+            )}
+          </div>
+        );
+      };
+    });
+    const loadB = vi.fn(async () => {
+      return function InlineB({ bodyKey }: { bodyKey?: string }) {
+        return <p>Second loader for {bodyKey}</p>;
+      };
+    });
+    const cancel = vi.fn();
+    const onLeave = vi.fn();
+    const { onKeyDown, redraw, unmount } = stone(
+      place("settings", {
+        crumb: "Account & device",
+        cancel,
+        cancelLabel: "All settings",
+        body: loadA,
+        bodyKey: "account",
+        onLeave,
+        rows: [],
+        acts: [],
+        empty: "",
+      }),
+    );
+
+    expect(screen.getByText("Settings › Account & device")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pinned" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "All settings" })).toHaveFocus();
+
+    // Error state offers Retry, and switching to a distinct loader B is never blocked by A's failure.
+    expect(await screen.findByText("This could not be loaded.")).toBeInTheDocument();
+    redraw(
+      place("settings", {
+        crumb: "Notes",
+        cancel,
+        cancelLabel: "All settings",
+        body: loadB,
+        bodyKey: "notes",
+        onLeave,
+        rows: [],
+        acts: [],
+        empty: "",
+      }),
+    );
+    expect(await screen.findByText("Second loader for notes")).toBeInTheDocument();
+
+    // Switching back to loader A still shows retry until Retry clears its failure.
+    redraw(
+      place("settings", {
+        crumb: "Account & device",
+        cancel,
+        cancelLabel: "All settings",
+        body: loadA,
+        bodyKey: "account",
+        onLeave,
+        rows: [],
+        acts: [],
+        empty: "",
+      }),
+    );
+    expect(screen.getByText("This could not be loaded.")).toBeInTheDocument();
+    failA = false;
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Inline body for account")).toBeInTheDocument();
+
+    const surface = document.querySelector(".place-stone-surface");
+    expect(surface).toHaveClass("dark", "room-river");
+
+    // Single-key shortcuts inside the inline form do not leak to the map.
+    const input = screen.getByRole("textbox", { name: "Inline text" });
+    input.focus();
+    fireEvent.keyDown(input, { key: "ArrowLeft" });
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    // Held Escape (repeat: true) inside an input is consumed without blurring or calling cancel.
+    const repeated = new KeyboardEvent("keydown", {
+      key: "Escape",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    input.dispatchEvent(repeated);
+    expect(repeated.defaultPrevented).toBe(true);
+    expect(input).toHaveFocus();
+    expect(cancel).not.toHaveBeenCalled();
+
+    // First non-repeat Escape inside a text input blurs the field without calling cancel; second Escape calls cancel.
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).not.toHaveFocus();
+    expect(cancel).not.toHaveBeenCalled();
+    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(onKeyDown).not.toHaveBeenCalled();
+
+    // Checkbox and radio inputs inside the surface exit in 1 Escape press.
+    const check = screen.getByRole("checkbox", { name: "Inline check" });
+    check.focus();
+    fireEvent.keyDown(check, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(2);
+
+    const radio = screen.getByRole("radio", { name: "Inline radio" });
+    radio.focus();
+    fireEvent.keyDown(radio, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(3);
+
+    // Portaled overlay events (target outside stone) do not trigger cancel or get swallowed by StoneBody.
+    const portaledBtn = screen.getByRole("button", { name: "Portaled option" });
+    fireEvent.keyDown(portaledBtn, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(3);
+    expect(onKeyDown).toHaveBeenCalledTimes(1);
+
+    // Open modal dialog (`underDialog()`) blocks Stone's Escape handler even for elements inside stone.
+    const dialog = document.createElement("div");
+    dialog.setAttribute("role", "dialog");
+    document.body.append(dialog);
+    fireEvent.keyDown(screen.getByRole("button", { name: "All settings" }), { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(3);
+    dialog.remove();
+
+    // Unmounting Stone calls onLeave once (after the StrictMode-safe microtask).
+    expect(onLeave).not.toHaveBeenCalled();
+    unmount();
+    await Promise.resolve();
+    expect(onLeave).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps existing Field and NumberControl Escape contracts unchanged outside .place-stone-surface", () => {
+    const cancel = vi.fn();
+    const { redraw } = stone(
+      place("recordings", {
+        fields: [{ id: "title", label: "Title", value: "", change: () => {} }],
+        cancel,
+        acts: [],
+      }),
+    );
+    const field = screen.getByRole("textbox", { name: "Title" });
+    field.focus();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    redraw(
+      place("recordings", {
+        fields: [],
+        settings: [
+          {
+            id: "limit",
+            label: "Limit",
+            value: "5 minutes",
+            layer: "this device",
+            control: {
+              kind: "number",
+              value: 5,
+              unit: "minutes",
+              min: 1,
+              max: 60,
+              put: async () => null,
+            },
+          },
+        ],
+        cancel,
+        acts: [],
+      }),
+    );
+    const num = screen.getByRole("textbox", { name: "Limit minutes" });
+    num.focus();
+    // Unedited NumberControl passes Escape directly to Stone's cancel in 1 press.
+    fireEvent.keyDown(num, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(2);
+    // Edited NumberControl clears its draft on 1st Escape and calls cancel on 2nd.
+    fireEvent.change(num, { target: { value: "12" } });
+    fireEvent.keyDown(num, { key: "Escape" });
+    expect(num).toHaveValue("5");
+    expect(cancel).toHaveBeenCalledTimes(2);
+    fireEvent.keyDown(num, { key: "Escape" });
+    expect(cancel).toHaveBeenCalledTimes(3);
+  });
+
+  it("restores focus, scroller scrollTop, and body scrollTop via returnTo when leaving a crumb sub-view", () => {
+    const cancel = vi.fn();
+    const rows: PlaceRow[] = [
+      { id: "category:account", title: "Account & device" },
+      { id: "category:notifications", title: "Notifications & dock" },
+      { id: "category:privacy", title: "Privacy & diagnostics" },
+    ];
+    const { redraw } = stone(
+      place("settings", {
+        crumb: "Privacy & diagnostics",
+        cancel,
+        cancelLabel: "All settings",
+        rows: [],
+        acts: [],
+        empty: "",
+      }),
+    );
+    expect(screen.getByRole("button", { name: "All settings" })).toHaveFocus();
+
+    redraw(
+      place("settings", {
+        crumb: undefined,
+        cancel: undefined,
+        cancelLabel: undefined,
+        rows,
+        acts: [],
+        returnTo: { row: "category:privacy", top: 96, bodyTop: 32, seq: 1 },
+      }),
+    );
+
+    expect(row("category:privacy")).toHaveFocus();
+    const scroller = document.querySelector<HTMLElement>(".journey-face-scroller");
+    const bodyEl = document.querySelector<HTMLElement>(".place-stone-body");
+    expect(scroller?.scrollTop).toBe(96);
+    expect(bodyEl?.scrollTop).toBe(32);
   });
 });

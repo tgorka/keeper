@@ -30,16 +30,27 @@ impl Latch {
         Ok(out)
     }
 
-    /// Reads the structure and says whether `root` made it for `header`.
-    pub(crate) fn read(bytes: &[u8], root: &Secret, header: &Header) -> Result<Self, FormatError> {
+    /// Reads the structure without verifying the MAC (before `K` is known,
+    /// paragraphs 14, 20, 73, 75): header and sequence only.
+    pub(crate) fn parse_unverified(bytes: &[u8]) -> Result<(Header, u64), FormatError> {
         let mut take = Take::new(bytes);
         take.magic(MAGIC)?;
         take.version(VERSION)?;
-        let named = Header::take(&mut take)?;
+        let header = Header::take(&mut take)?;
         let seq = take.counter()?;
-        let mac: [u8; 32] = take.array()?;
+        let _mac: [u8; 32] = take.array()?;
         take.end()?;
-        let body = &bytes[..bytes.len() - mac.len()];
+        Ok((header, seq))
+    }
+
+    /// Reads the structure and says whether `root` made it for `header`.
+    pub(crate) fn read(bytes: &[u8], root: &Secret, header: &Header) -> Result<Self, FormatError> {
+        let (named, seq) = Self::parse_unverified(bytes)?;
+        let mac_start = bytes.len() - 32;
+        let body = &bytes[..mac_start];
+        let mac: [u8; 32] = bytes[mac_start..]
+            .try_into()
+            .map_err(|_| FormatError::Malformed)?;
         let fits = named == *header
             && key(root, header).is_ok_and(|key| crypto::mac_fits(&key, body, &mac));
         Ok(Self {

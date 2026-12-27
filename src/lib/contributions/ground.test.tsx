@@ -29,9 +29,9 @@ import {
 import { isQuiet } from "@/lib/quiet";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { clearWindowPlace, readWindowPlace } from "@/lib/room/place-of-window";
-import { riverFailureStore } from "@/lib/room/river-state";
-import { type Room, useRoom } from "@/lib/room/room";
-import { ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
+import { type Rect, type Room, useRoom } from "@/lib/room/room";
+import { NOTES_STONES, ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import {
   openCompanion,
@@ -394,13 +394,17 @@ describe("leaving", () => {
   });
 
   it("keeps what was typed at every way out, and leaves the focus of the menu alone", async () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true },
+      hydrated: true,
+    });
     await opened();
-    const settings = screen.getByRole("button", { name: "Settings" });
-    settings.focus();
-    fireEvent.click(settings);
-    expect(view()).toBe("settings");
+    const keeperbook = screen.getByRole("button", { name: "Keeperbook" });
+    keeperbook.focus();
+    fireEvent.click(keeperbook);
+    expect(view()).toBe("keeperbook");
     expect(kept).toEqual(["the words"]);
-    expect(settings).toHaveFocus();
+    expect(keeperbook).toHaveFocus();
   });
 
   it("takes the last way that was pressed while the view thinks", async () => {
@@ -419,6 +423,58 @@ describe("leaving", () => {
     fireEvent.click(screen.getByRole("button", { name: "Chats" }));
     await act(async () => answer(true));
     expect(view()).toBe("inbox");
+  });
+
+  it("lets a superseding setView(RIVER_VIEW, onCommit) replace an earlier pending toMap step while keeping bare setView(RIVER_VIEW) plain (R4)", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    const commits: string[] = [];
+    // 1. First onCommit targeting the map (e.g. window.show #1).
+    act(() =>
+      primaryViewStore.getState().setView("journey" as PrimaryView, () => commits.push("first")),
+    );
+    // 2. Superseding onCommit targeting the map (e.g. window.show #2 or goBack) replaces #1.
+    act(() =>
+      primaryViewStore.getState().setView("journey" as PrimaryView, () => commits.push("second")),
+    );
+    // 3. A bare setView(RIVER_VIEW) without onCommit stays plain and does NOT displace #2.
+    act(() => primaryViewStore.getState().setView("journey" as PrimaryView));
+    expect(commits).toEqual([]);
+
+    await act(async () => answer(true));
+    expect(view()).toBe("journey");
+    expect(commits).toEqual(["second"]);
+  });
+
+  it("skips onCommit if leaveHiddenView synchronously reverts a target view hidden while holdViewDoor was pending (R4)", async () => {
+    await opened();
+    let answer = (_: boolean) => {};
+    act(
+      () =>
+        void room.beforeLeave(
+          () =>
+            new Promise((done) => {
+              answer = done;
+            }),
+        ),
+    );
+    const committed = vi.fn();
+    act(() => primaryViewStore.getState().setView("inbox", committed));
+    // Home hides "inbox" before the standing room approves leaving.
+    act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: ["inbox"] })));
+    await act(async () => answer(true));
+    // `leaveHiddenView` synchronously reverted the switch back to "sync", so `onCommit` never ran.
+    expect(view()).toBe("sync");
+    expect(committed).not.toHaveBeenCalled();
   });
 
   it("defers opener focus until held Escape or Enter is released, and respects intervening focus", async () => {
@@ -688,10 +744,29 @@ describe("without a map", () => {
   });
 
   it("draws a view outside the table without the map", () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true },
+      hydrated: true,
+    });
+    render(<AppShell />);
+    go("journey");
+    go("keeperbook");
+    expect(document.querySelector('[data-slot="ground"]')).toBeNull();
+  });
+
+  it("opens Settings in a room over the River when River is there, and directly without Ground when River is not-here (E02-REQ-01, Story 1.6)", async () => {
     render(<AppShell />);
     go("journey");
     go("settings");
+    expect(await screen.findByRole("region", { name: "Settings" })).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="ground"]')).not.toBeNull();
+    expect(map.room).toMatchObject({ view: "settings", width: 640, prefer: 721, height: 320 });
+    expect(map.mounts).toBe(1);
+
+    // When the River fails (riverState === "not-here"), Settings still opens directly without Ground.
+    act(() => riverFailureStore.getState().setFailed(true));
     expect(document.querySelector('[data-slot="ground"]')).toBeNull();
+    expect(screen.getByRole("region", { name: "Settings" })).toBeInTheDocument();
   });
 });
 
@@ -711,7 +786,8 @@ describe("RoomGround bridge for Back and Forward", () => {
     await opened();
     expect(map.rooms?.isHere("sync")).toBe(true);
     expect(map.rooms?.isHere("files")).toBe(true);
-    expect(map.rooms?.isHere("settings")).toBe(false);
+    expect(map.rooms?.isHere("settings")).toBe(true);
+    expect(map.rooms?.isHere("keeperbook")).toBe(false);
     expect(map.rooms?.isHere("graph")).toBe(false);
 
     act(() =>
@@ -905,5 +981,76 @@ describe("RoomGround bridge for Back and Forward", () => {
     expect(box()).not.toHaveAttribute("data-hidden");
     act(() => map.room?.door.makeWay(false));
     expect(box()).not.toHaveAttribute("data-hidden");
+  });
+
+  it("mirrors Ground's mount lifecycle into riverGroundStore so non-room views keep Linux Alt+1..5 live (B2)", async () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true },
+      hydrated: true,
+    });
+    expect(riverGroundStore.getState().mounted).toBe(false);
+    await opened();
+    expect(riverGroundStore.getState().mounted).toBe(true);
+
+    // Settings is a room over the River: Ground stays mounted so Linux Alt+1..5 stay River flags.
+    go("settings");
+    await screen.findByRole("region", { name: "Settings" });
+    expect(riverGroundStore.getState().mounted).toBe(true);
+
+    // Leaving Ground for a non-room view (Keeperbook) unmounts Ground and clears mounted.
+    go("keeperbook");
+    await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(false));
+
+    // Returning to a room over the River mounts Ground again.
+    go("sync");
+    await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(true));
+  });
+
+  it("deduplicates identical multi-stone faces structurally and clears stones while dynamic need is active", async () => {
+    let renders = 0;
+    const notesRoom: { current: Room | null } = { current: null };
+    function NotesStub() {
+      notesRoom.current = useRoom();
+      renders += 1;
+      return <div data-testid="notes-stub" />;
+    }
+    primaryViewStore.setState({ view: "notes" });
+    render(<Ground view={{ id: "notes", title: "Notes" }} pane={<NotesStub />} />);
+    await screen.findByTestId("notes-stub");
+
+    expect(map.room?.stones).toBe(NOTES_STONES);
+
+    const bounds: Rect = { left: 251, top: 182, width: 1076, height: 543 };
+    const makeFaces = (): Record<string, Rect> => ({
+      rail: { left: 0, top: 0, width: 197, height: 543 },
+      list: { left: 249, top: 0, width: 257, height: 543 },
+      editor: { left: 558, top: 0, width: 518, height: 543 },
+    });
+
+    act(() => map.room?.door.place(bounds, makeFaces()));
+    expect(notesRoom.current?.faces).toEqual(makeFaces());
+    const afterFirstPlace = renders;
+
+    // Repeated structurally identical `faces` objects (as from standRoom's layout effect)
+    // must cause ZERO extra re-renders.
+    act(() => {
+      map.room?.door.place({ ...bounds }, makeFaces());
+      map.room?.door.place({ ...bounds }, makeFaces());
+    });
+    expect(renders).toBe(afterFirstPlace);
+
+    // Requesting dynamic width (split panels 840 or assistant dock 1136) disables multi-stone
+    // tiers cleanly and immediately clears faces passed to Room without waiting for the map.
+    act(() => notesRoom.current?.need(840));
+    expect(map.room?.width).toBe(840);
+    expect(map.room?.stones).toBeUndefined();
+    expect(notesRoom.current?.faces).toBeNull();
+    act(() => notesRoom.current?.need(1136));
+    expect(map.room?.width).toBe(1136);
+    expect(map.room?.stones).toBeUndefined();
+    expect(notesRoom.current?.faces).toBeNull();
+    act(() => notesRoom.current?.need(0));
+    expect(map.room?.width).toBe(648);
+    expect(map.room?.stones).toBe(NOTES_STONES);
   });
 });

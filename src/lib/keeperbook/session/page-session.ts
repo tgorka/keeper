@@ -1744,15 +1744,22 @@ export class Page {
 
   /** A page that ended before a disk took it, for the same person's next opening of it. */
   get left(): Orphan {
-    const { head, unsent, latest } = this.journal;
+    const { head, unsent, latest, pendingCleanup } = this.journal;
+    let releasedInherited = false;
     return {
       head: { ...head, within: latest, erased: {} },
       text: { ...this.stand(this.inner.text), id: head.id },
       acts: unsent.map((one) => ({ journal: head.id, ...one })),
-      // Called once somebody has all of it.
+      gone: pendingCleanup.gone,
+      move: pendingCleanup.move,
+      // Called once somebody has all of it on disk (releasing this lock and every inherited ancestor lock).
       release: () => {
         if (!this.released) this.parts.release();
         this.released = true;
+        if (!releasedInherited) {
+          releasedInherited = true;
+          for (const done of pendingCleanup.written) done();
+        }
       },
     };
   }

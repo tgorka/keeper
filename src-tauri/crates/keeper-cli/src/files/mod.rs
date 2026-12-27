@@ -71,6 +71,7 @@ use crate::grammar::{
 };
 use crate::graph::Local;
 use crate::output::Printer;
+use crate::shut::{self, Shut};
 use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK};
 
 pub(crate) use mirror::busy;
@@ -345,6 +346,11 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
             _ => EXIT_OK,
         };
     }
+    match answer["reason"].as_str() {
+        Some(keeper_wire_api::STATE_LOCKED) => return crate::EXIT_LOCKED,
+        Some(keeper_wire_api::STATE_RECOVERY) => return crate::EXIT_RECOVERY,
+        _ => {}
+    }
     match answer["code"].as_str().unwrap_or_default() {
         "unanswered" => EXIT_FAILURE,
         "usage"
@@ -356,6 +362,7 @@ pub(crate) fn exit_code(answer: &Value) -> u8 {
         | "not_a_file"
         | "left"
         | "left_out"
+        | "no_file_list"
         | "unknown_operation"
         | "sync.credential_refused" => EXIT_CONFIG,
         code if keeper_files_api::refusal::Code::ALL.iter().any(|known| {
@@ -660,6 +667,9 @@ fn open_as(
     extra: &[keeper_ports::Unit],
     opener: fn(ReplicaSpec) -> Result<SyncularReplica, ReplicaError>,
 ) -> Result<Source, Value> {
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&args.state)) {
+        return Err(refusal.document());
+    }
     std::fs::create_dir_all(&args.state).map_err(|e| failure("storage", &e.to_string()))?;
     let url = args.url.trim_end_matches('/');
     let replica = opener(ReplicaSpec {
@@ -1069,6 +1079,40 @@ fn releases_answer(
     json!({ "releases": releases, "scanned_through": page.scanned_through })
 }
 
+/// `answer` of a verb not on the catalogue yet, as a caller on the socket would
+/// have it: refused where `command` is about something marked private, and without
+/// what says something of that.
+fn through(
+    args: &Args,
+    source: &Source,
+    command: &Command,
+    answer: impl FnOnce() -> Result<Value, Value>,
+) -> Result<Value, Value> {
+    let token = token(args)?;
+    let sources = std::slice::from_ref(source);
+    let door = shut::door_over(&args.state, &args.url, sources, Some(&token));
+    let refused = |error: OpError| failure(&error.reason, &error.detail);
+    let unknown = |error: ReplicaError| failure("replica", &error.to_string());
+    let place = match command {
+        Command::Pin { at, .. }
+        | Command::Unpin { at }
+        | Command::Materialize { at }
+        | Command::Dehydrate { at } => {
+            json!({"drive": at.drive, "entry": at.entry, "path": at.path})
+        }
+        _ => Value::Null,
+    };
+    if door
+        .names(&args.url, source, &place, false)
+        .map_err(unknown)?
+    {
+        return Err(refused(shut::refused()));
+    }
+    door.without(&args.url, source, answer()?)
+        .map_err(unknown)?
+        .ok_or_else(|| refused(shut::refused()))
+}
+
 /// A verb not on the catalogue yet, on its own opened domain, as 116.4's
 /// and 119.1's verbs ran it.
 fn run(args: &Args, command: &Command) -> Value {
@@ -1118,7 +1162,7 @@ fn run(args: &Args, command: &Command) -> Value {
             | Command::Releases { .. } => None,
             _ => Some(files.on_round().map_err(|e| files_failure(&e))),
         };
-        let mut answer = answer(&files, command)?;
+        let mut answer = through(args, &source, command, || answer(&files, command))?;
         answer["ok"] = json!(true);
         answer["at"] = at;
         answer["flushed"] = json!(flushed);
@@ -1147,6 +1191,16 @@ fn sentence_with_actors(
     actors: &std::collections::BTreeMap<String, String>,
 ) -> String {
     if answer["ok"] != true {
+        if matches!(
+            answer["reason"].as_str(),
+            Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+        ) {
+            return format!(
+                "Failed: {} ({}).",
+                answer["error"].as_str().unwrap_or("UNAVAILABLE"),
+                answer["detail"].as_str().unwrap_or_default()
+            );
+        }
         return format!(
             "{}: {}",
             answer["code"].as_str().unwrap_or("error"),
@@ -1361,6 +1415,9 @@ pub(crate) fn fixed(args: &[OsString], printer: &Printer) -> Option<u8> {
         Ok(args) => args,
         Err(sentence) => return Some(crate::usage_text(printer, &sentence)),
     };
+    if let Some(refusal) = crate::modes::Refusal::protection(crate::state::closed(&args.state)) {
+        return Some(refusal.print(printer));
+    }
     match &command {
         Command::Keep(keep) => return Some(keep::run(&args, keep, printer)),
         Command::Mirror(mirror) => return Some(mirror::run(&args, mirror, printer)),
@@ -1664,15 +1721,27 @@ async fn dispatch(
         );
     }
     let config = crate::graph::serve_config(&args.state);
+    let judged = FilesBinding {
+        server: binding.server.clone(),
+        domain: binding.domain.clone(),
+        open: Arc::clone(&binding.open),
+    };
+    let door = shut::door(&args.state, vec![judged]);
     let (_, dispatcher) = crate::compose::build_files_cli(
         config,
         Some(&args.url),
         Vec::new(),
         Vec::new(),
         vec![binding],
+        &door,
     )
     .map_err(|error| failure("start_refused", &error.to_string()))?;
-    let call = dispatcher.call(&verb.id, Value::Object(input));
+    let shut = Arc::new(Shut {
+        door,
+        server: args.url.clone(),
+        sources: vec![source.clone()],
+    });
+    let call = shut.call(&dispatcher, &verb.id, Value::Object(input));
     let reply = match deadline_ms {
         Some(ms) => tokio::time::timeout(Duration::from_millis(ms), call)
             .await
@@ -1715,13 +1784,37 @@ pub(crate) fn bindings_over(
     sources: &[Source],
     token: Option<&str>,
 ) -> Vec<FilesBinding> {
+    bindings_with(state, url, sources, token, true)
+}
+
+/// Like [`bindings_over`], without subscribing units on `sources`: for a
+/// read-only [`keeper_private::Door`] that reads already-subscribed files and
+/// never alters replica subscriptions on unlisted or pull-only domains.
+pub(crate) fn door_bindings(
+    state: &Path,
+    url: &str,
+    sources: &[Source],
+    token: Option<&str>,
+) -> Vec<FilesBinding> {
+    bindings_with(state, url, sources, token, false)
+}
+
+fn bindings_with(
+    state: &Path,
+    url: &str,
+    sources: &[Source],
+    token: Option<&str>,
+    subscribe: bool,
+) -> Vec<FilesBinding> {
     let base = url.trim_end_matches('/');
     sources
         .iter()
         .map(|source| {
-            for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
-                if let Err(error) = source.replica.subscribe(unit) {
-                    tracing::info!(domain = %source.database, %error, "files: a domain's files are not subscribed");
+            if subscribe {
+                for unit in keeper_files::units(&source.database, &source.actor, &source.client) {
+                    if let Err(error) = source.replica.subscribe(unit) {
+                        tracing::info!(domain = %source.database, %error, "files: a domain's files are not subscribed");
+                    }
                 }
             }
             let dir = state.join(format!("{}.files", source.database));

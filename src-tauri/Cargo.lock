@@ -4512,6 +4512,7 @@ dependencies = [
  "keeper-notes-api",
  "keeper-paths",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms-api",
  "keeper-runtime",
@@ -4663,6 +4664,7 @@ dependencies = [
  "keeper-agents",
  "keeper-core",
  "keeper-graph-api",
+ "keeper-graph-protocol",
  "keeper-hq-client",
  "keeper-notes",
  "keeper-notes-api",
@@ -4734,6 +4736,7 @@ dependencies = [
  "keeper-paths",
  "keeper-ported",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms",
  "keeper-rooms-api",
@@ -4802,6 +4805,7 @@ dependencies = [
  "keeper-link-api",
  "keeper-paths",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -4877,6 +4881,7 @@ dependencies = [
  "keeper-link-api",
  "keeper-ported",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-runtime",
  "keeper-runtime-api",
@@ -4999,6 +5004,7 @@ dependencies = [
  "keeper-graph-api",
  "keeper-jobs-api",
  "keeper-ports",
+ "keeper-private",
  "keeper-runtime-api",
  "keeper-testkit",
  "serde",
@@ -5030,6 +5036,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "httparse",
+ "keeper-graph-protocol",
  "keeper-paths",
  "lru",
  "ort",
@@ -5050,11 +5057,14 @@ dependencies = [
 name = "keeper-key"
 version = "0.14.4"
 dependencies = [
+ "command-fds",
  "futures-core",
  "keeper-paths",
  "keeper-vault",
  "nix 0.31.3",
  "rustix",
+ "serde",
+ "serde_json",
  "static_assertions",
  "tempfile",
  "thiserror 2.0.21",
@@ -5072,6 +5082,7 @@ dependencies = [
  "keeper-paths",
  "keeper-vault",
  "rusqlite",
+ "rustix",
  "tempfile",
  "thiserror 2.0.21",
  "zeroize",
@@ -5171,6 +5182,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-migrate"
+version = "0.14.4"
+dependencies = [
+ "fs4",
+ "hex",
+ "keeper-a2ui",
+ "keeper-a2ui-api",
+ "keeper-core",
+ "keeper-daemon",
+ "keeper-daemon-api",
+ "keeper-files",
+ "keeper-graph",
+ "keeper-keyed",
+ "keeper-paths",
+ "keeper-ports",
+ "keeper-recordings",
+ "keeper-replica",
+ "keeper-vault",
+ "keeper-wire-api",
+ "matrix-sdk",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "keeper-notes"
 version = "0.14.4"
 dependencies = [
@@ -5203,6 +5247,7 @@ dependencies = [
  "keeper-runtime-api",
  "schemars 1.2.1",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -5292,6 +5337,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "keeper-private"
+version = "0.14.4"
+dependencies = [
+ "hex",
+ "keeper-graph-protocol",
+ "keeper-paths",
+ "keeper-ports",
+ "keeper-testkit",
+ "rusqlite",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "keeper-recorder"
 version = "0.14.4"
 dependencies = [
@@ -5361,6 +5423,7 @@ dependencies = [
  "futures-core",
  "keeper-link-api",
  "keeper-ports",
+ "keeper-private",
  "keeper-replica",
  "keeper-rooms-api",
  "keeper-runtime",
@@ -5701,6 +5764,7 @@ dependencies = [
  "keeper-logfile",
  "keeper-matrix",
  "keeper-notes",
+ "keeper-paths",
  "keeper-ports",
  "keeper-replica",
  "keeper-runtime",
@@ -5708,6 +5772,7 @@ dependencies = [
  "keeper-search",
  "keeper-sessions",
  "keeper-testkit",
+ "keeper-vault",
  "keeper-wire",
  "keeper-wire-api",
  "matrix-sdk",

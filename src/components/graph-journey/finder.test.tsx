@@ -108,8 +108,13 @@ describe("the stone's filter (E02-REQ-27, E05-REQ-03)", () => {
       target: { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain },
       text: "harbor",
       limit: 100,
-      sort: "title",
+      sort: "updated",
     });
+    expect(
+      [...(screen.getByRole("combobox", { name: "Sort files" }) as HTMLSelectElement).options].map(
+        (option) => option.text,
+      ),
+    ).toEqual(["Updated", "Date", "Title"]);
     expect(screen.getByText("8 matches")).toBeInTheDocument();
     const walk = within(results()).getByRole("link", { name: /Harbor walk/ });
     expect(walk).toHaveTextContent("Harbor walk");
@@ -336,12 +341,18 @@ describe("Entries (E02-REQ-29)", () => {
     expect(within(list).getAllByRole("listitem").length).toBeLessThanOrEqual(MAX_MOUNTED);
   });
 
-  it("keeps the sort picked here when the first priority changes how the stone is listed", async () => {
+  it("defaults to updated and keeps the sort picked here across priority edits", async () => {
     const t = rig();
     await opened();
     await travel(RIVER_IDS.agents);
     const sort = () => screen.getByRole("combobox", { name: "Sort files" });
-    expect(sort()).toHaveValue("order");
+    expect(sort()).toHaveValue("updated");
+    expect([...(sort() as HTMLSelectElement).options].map((option) => option.text)).toEqual([
+      "Updated",
+      "Date",
+      "Title",
+      "Order",
+    ]);
     fireEvent.change(sort(), { target: { value: "date" } });
     await act(async () => {
       await t.call("graph.edit", {
@@ -352,7 +363,7 @@ describe("Entries (E02-REQ-29)", () => {
     });
     const stone = () =>
       document.querySelector<HTMLElement>(`[data-stone="${RIVER_IDS.agents}"]`)?.dataset;
-    await waitFor(() => expect(stone()?.viewSort).toBe("title"));
+    await waitFor(() => expect(stone()?.viewSort).toBe("updated"));
     expect(sort()).toHaveValue("date");
     expect(finds(t)[finds(t).length - 1]).toMatchObject({ sort: "date" });
   });

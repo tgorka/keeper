@@ -484,18 +484,19 @@ export function editBuffer(vaultId: string, noteId: string, text: string): void 
   const current = readNoteDocument(vaultId, noteId);
   void current.held?.turn;
   const nextEdit = current.edit + 1;
+  const dirty = current.saving || text !== current.base;
   mutate(vaultId, noteId, (document) => {
-    const dirty = document.saving || text !== document.base;
+    const isDirty = document.saving || text !== document.base;
     return {
       text,
       edit: nextEdit,
-      dirty,
-      pending: !dirty ? null : document.pending,
+      dirty: isDirty,
+      pending: !isDirty ? null : document.pending,
     };
   });
-  if (current.saving) {
+  if (dirty) {
     current.held?.rescue(text, nextEdit, true, current.base);
-  } else if (text === current.base) {
+  } else {
     current.held?.saved(nextEdit);
   }
 }
@@ -503,6 +504,10 @@ export function editBuffer(vaultId: string, noteId: string, text: string): void 
 /** Take the arrived revision: its body becomes the buffer and the new base, and
  *  its block comes with it — accepting half a document would be a lie. */
 export function acceptPending(vaultId: string, noteId: string): void {
+  const current = readNoteDocument(vaultId, noteId);
+  if (current.pending !== null) {
+    current.held?.saved(current.edit);
+  }
   mutate(vaultId, noteId, (document) => {
     if (document.pending === null) {
       return {};

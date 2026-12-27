@@ -30,7 +30,11 @@ fn not_found() -> ToolError {
 /// A read's refusal. One about the link is [`not_found`]; any other is keeper
 /// not answering, and keeps its own sentence.
 fn refused(error: ToolError) -> ToolError {
-    if error.code == Code::NotFound.as_str() || error.code == Code::InvalidArgument.as_str() {
+    if error.code == Code::NotFound.as_str()
+        || error.code == Code::InvalidArgument.as_str()
+        || (error.code == Code::Refused.as_str()
+            && error.message == keeper_wire_api::sentence(Code::Refused, "private"))
+    {
         not_found()
     } else {
         error

@@ -177,6 +177,8 @@ async fn an_agent_reads_one_collection_at_the_three_levels() {
         .await;
     assert!(text(&found).contains("\"graph.level\""), "{}", text(&found));
 
+    // While `tides.md` (bound to `FIRST`) is unread, `FIRST` is left out of
+    // listings and refused directly as private.
     for (level, said) in [
         (0, "What harbor is."),
         (1, "An overview of harbor."),
@@ -185,7 +187,7 @@ async fn an_agent_reads_one_collection_at_the_three_levels() {
         let pages = agent
             .pages(json!({"node": node_id(TOPIC), "level": level}))
             .await;
-        assert_eq!(pages.len(), 2, "ten members, then four");
+        assert_eq!(pages.len(), 2, "ten members, then three");
         assert_eq!(pages[0]["level"], level);
         assert_eq!(pages[0]["state"], "current");
         assert_eq!(pages[0]["text"], said);
@@ -195,7 +197,7 @@ async fn an_agent_reads_one_collection_at_the_three_levels() {
             .flat_map(|page| page["members"].as_array().unwrap())
             .map(|member| member["text"].as_str().unwrap())
             .collect();
-        let expected: Vec<String> = (FIRST..FIRST + PAGES)
+        let expected: Vec<String> = (FIRST + 1..FIRST + PAGES)
             .map(|n| format!("Page {n} of harbor."))
             .collect();
         assert_eq!(members, expected);
@@ -206,12 +208,13 @@ async fn an_agent_reads_one_collection_at_the_three_levels() {
     assert_eq!(root[0]["state"], "members");
     assert_eq!(root[0]["members"][0]["title"], "Wiki");
 
-    // A page's text comes through the files module: offline, from the file
-    // cache.
+    // Asking directly for a node whose taggable file has not been read yet is
+    // refused as private; once the file is in the local cache and judged open,
+    // both direct reads and collection listings include it.
     agent.serve.go_offline();
     let page = json!({"node": node_id(FIRST), "level": 2});
-    let away = agent.pages(page).await;
-    assert_eq!(away[0]["state"], "unreadable", "{}", away[0]);
+    let (refused, told) = agent.raw(LISTED, page, None).await;
+    assert!(refused && told.contains("private"), "{told}");
     let id = keeper_testkit::blob_id(TEXT.as_bytes());
     let cache = agent.serve.path().join("harbor.files/cache/sha256");
     fs::create_dir_all(&cache).unwrap();
@@ -222,6 +225,18 @@ async fn an_agent_reads_one_collection_at_the_three_levels() {
         assert_eq!(read[0]["state"], "current", "{}", read[0]);
         assert_eq!(read[0]["text"], TEXT);
     }
+    let pages = agent
+        .pages(json!({"node": node_id(TOPIC), "level": 0}))
+        .await;
+    let members: Vec<&str> = pages
+        .iter()
+        .flat_map(|page| page["members"].as_array().unwrap())
+        .map(|member| member["text"].as_str().unwrap())
+        .collect();
+    let expected: Vec<String> = (FIRST..FIRST + PAGES)
+        .map(|n| format!("Page {n} of harbor."))
+        .collect();
+    assert_eq!(members, expected);
 
     // A node of the other domain, and that domain itself, are unknown ones.
     let unknown = agent

@@ -59,7 +59,7 @@ import { newChatStore } from "@/lib/stores/new-chat";
 import { notesFiltersStore } from "@/lib/stores/notes-filters";
 import { notesVaultsStore } from "@/lib/stores/notes-vaults";
 import { panelsStore } from "@/lib/stores/panels";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import type { RoomSelection } from "@/lib/stores/rooms";
 import { searchStore } from "@/lib/stores/search";
 import { searchSurfaceStore } from "@/lib/stores/search-surface";
@@ -82,8 +82,11 @@ export type PaletteActionHandler = (context: PaletteActionContext | null) => voi
  */
 export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   // --- Navigation (view switches) ---
+  "open-river": () => primaryViewStore.getState().setView(RIVER_VIEW),
+  "open-home": () => primaryViewStore.getState().setView("home"),
   "open-inbox": () => primaryViewStore.getState().setView("inbox"),
   "open-archive": () => primaryViewStore.getState().setView("archive"),
+  "open-agents": () => primaryViewStore.getState().setView("agents"),
   "open-approval": () => primaryViewStore.getState().setView("approval"),
   "open-bridges": () => primaryViewStore.getState().setView("bridges"),
   // Story 16.3: switch to the Recording view. The action is registry-gated on the
@@ -96,6 +99,12 @@ export const paletteActionHandlers: Record<string, PaletteActionHandler> = {
   // place recordings land. Registry-gated on the same `recording` capability,
   // in Rust, for the same reason.
   "open-recordings": () => primaryViewStore.getState().setView("recordings"),
+  "open-sync": () => primaryViewStore.getState().setView("sync"),
+  "open-files": () => primaryViewStore.getState().setView("files"),
+  "open-notes": () => primaryViewStore.getState().setView("notes"),
+  "open-keeperbook": () => primaryViewStore.getState().setView("keeperbook"),
+  "open-graph": () => primaryViewStore.getState().setView("graph"),
+  "open-settings": () => primaryViewStore.getState().setView("settings"),
 
   // --- Recording verbs (Story 20.4, FR-48) --- registry-gated on the
   // `recording` capability in Rust (dropped, not disabled, when off), and
