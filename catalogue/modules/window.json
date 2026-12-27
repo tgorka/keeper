@@ -83,6 +83,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "run one of keeper's window's commands on keeper's background service, as the person",
@@ -217,6 +218,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "the items of one of keeper's window's streams after the last one it holds, waiting a bounded while for one",
@@ -328,6 +330,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "leaves_out",
       "proposal": "none",
       "scope": {
         "domain": "/target"
@@ -424,6 +427,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "start one of keeper's window's streams on keeper's background service, as the person",
@@ -470,6 +474,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "end one of keeper's window's streams",

@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "3152c33920bab633bb195474dfb749b2a8ef4321da004892ffef15ae8b031040";
+export const MODULE_DIGEST = "9efb4a3750c6d953308a3207592b44a5edb403e335f01d7a4b87b3abac124a11";
 
 /**
  * `graph.acknowledge`.

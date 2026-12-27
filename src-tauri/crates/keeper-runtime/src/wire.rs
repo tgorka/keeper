@@ -37,6 +37,10 @@
 //!    held ∩ eligible now), and a vault (`Scope::Vault`, 123.8) must be one
 //!    the host reaches (ticked ∩ held): anything else is `NOT_FOUND`,
 //!    identical bytes;
+//!    then what is marked private: an operation that said nothing about it, or
+//!    that cannot leave it out, is `REFUSED` (`reads_private`, before the
+//!    reach); a read asked for one that is, `REFUSED` (`private`); a write that
+//!    touches one runs only in its proposal form, whatever the write mode;
 //! 7. the entry's `wire_gate`; `to_proposal` and `wire_fix` where the call
 //!    is a proposal;
 //! 8. the open-proposal caps, the write burst limit and the `present` rate
@@ -56,6 +60,8 @@
 //!     stream after `wire.web` went off) it ends `REFUSED` (`web_off`), once
 //!     its domain or vault left the reach it ends `NOT_FOUND` (123.8), and
 //!     once its module's window closed, `UNAVAILABLE` (`window_closed`);
+//!     an answer, and each event of a stream, is looked through once more for
+//!     what is marked private before it goes out;
 //! 11. one log line: operation, class, door, outcome code; for an `a2ui.*`
 //!     call also the `surface` and `revision` its answer names (empty when
 //!     it names none), never the input.
@@ -66,14 +72,16 @@
 //! (A2UI/AD-6).
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use keeper_app_api::{DomainVm, DomainsVm};
 use keeper_runtime_api::{
-    runtime_only, stream_error, BoxStream, Caller, DomainRef, Door, EdgeFacts, Effect, ErrorCode,
-    Facts, Fixed, Gate, Handler, Hosted, Kind, Listener, OpError, OpenProposals, OperationSpec,
-    ProposalForm, ProposalMade, Reply, Scope, WireHost, WirePolicy, WriteMode,
+    runtime_only, stream_error, Addressed, BoxStream, Caller, DomainRef, Door, EdgeFacts, Effect,
+    ErrorCode, Facts, Fixed, Gate, Handler, Hosted, Kind, Listener, OpError, OpenProposals,
+    OperationSpec, Private, ProposalForm, ProposalMade, Reply, Scope, WireHost, WirePolicy,
+    WriteMode,
 };
 use serde_json::Value;
 use tokio::sync::watch;
@@ -167,6 +175,10 @@ pub mod reason {
     pub const SURFACES_REFUSED: &str = "surfaces_refused";
     /// Too many `present` calls in a minute (A2UI/AD-8).
     pub const PRESENT_RATE: &str = "present_rate";
+    /// One note, file or node its owner marked private was asked for.
+    pub const PRIVATE: &str = "private";
+    /// An operation that cannot leave out what is marked private.
+    pub const READS_PRIVATE: &str = "reads_private";
     /// A module hosted in keeper's window while no window is attached
     /// (KD/AD-5).
     pub const WINDOW_CLOSED: &str = "window_closed";
@@ -184,6 +196,10 @@ const NAMING: [(&str, &str, bool); 2] = [
     ("app.capabilities", "operations", false),
     ("app.modules", "modules", true),
 ];
+
+/// Tells a program where a note of a vault lies, by the note's id: what a vault's
+/// folder says about the note is known by its place alone.
+const NOTE_PLACE: &str = "notes.history";
 
 /// `link.resolve`: the one operation whose answer names domains it was not
 /// asked with as a `{server, domain}` pair (`Scope::App`), so its reach is
@@ -305,6 +321,12 @@ impl WireHost for ClosedHost {
     }
     fn facts(&self, _: &DomainRef) -> Box<dyn Facts + Send + '_> {
         Box::new(NoFacts)
+    }
+    fn names_private(&self, _: &Addressed, _: &Value, _: bool) -> bool {
+        true
+    }
+    fn without_private(&self, _: &Addressed, _: Value) -> Option<Value> {
+        None
     }
     fn actor(&self, _: &DomainRef) -> Option<String> {
         None
@@ -862,19 +884,45 @@ impl WireDispatcher {
         // present-rate reservation and idempotency insert.
         let defer_reach = spec.id == crate::WINDOW_SHOW_OP;
         let show_begun = defer_reach.then(std::time::Instant::now);
+        if spec.private == Private::Undeclared {
+            return Err(refused(reason::READS_PRIVATE));
+        }
         // 6. The reach.
         let domain = if defer_reach {
             None
         } else {
             self.reach(&policy, spec, &input)?
         };
+        if spec.private == Private::Refuses {
+            return Err(refused(reason::READS_PRIVATE));
+        }
         // A group's domain is read, never changed, and no proposal is made
         // to it either (D-52).
         if spec.effect == Effect::Write && domain.as_ref().is_some_and(|d| !self.own(&policy, d)) {
             return Err(refused(reason::GROUP_READ_ONLY));
         }
-        // 7. The gate.
+        // What is marked private: nobody here hears of it, and only the person
+        // changes it.
+        let mut private = false;
         let mut gated = false;
+        let place = addressed(spec, domain.as_ref(), &input);
+        if let Some(place) = &place {
+            private = self.names_private(spec, place, &input).await?
+                || self.changes_private_note(door, spec, place, &input).await?;
+        }
+        if private {
+            if spec.effect != Effect::Write {
+                return Err(refused(reason::PRIVATE));
+            }
+            if plan == Plan::Run {
+                if spec.proposal == ProposalForm::None {
+                    return Err(refused(reason::PRIVATE));
+                }
+                plan = Plan::Propose;
+                gated = true;
+            }
+        }
+        // 7. The gate.
         if let Some(gate) = spec.wire_gate {
             let verdict = match &domain {
                 Some(domain) => gate(&input, &*self.host.facts(domain)),
@@ -926,6 +974,8 @@ impl WireDispatcher {
             expires_at_ms: sent.get("expires_at_ms").and_then(Value::as_u64),
             change_bytes,
             gated,
+            place,
+            private,
         };
         // 8 & 9. Limits and the idempotency table, then the handler.
         // Lock order is always `table` -> `limits` so replays of an in-flight
@@ -977,8 +1027,8 @@ impl WireDispatcher {
                 let this = self.clone();
                 let task = tokio::spawn(async move {
                     let answer = if defer_reach {
-                        match this.reach(&policy, spec, &sent) {
-                            Ok(_) => this.run(target, sent, &made, &policy, guard).await,
+                        match this.shown(&policy, spec, &sent).await {
+                            Ok(()) => this.run(target, sent, &made, &policy, guard).await,
                             Err(err) => Err(err),
                         }
                     } else {
@@ -1116,6 +1166,102 @@ impl WireDispatcher {
         Ok(guard)
     }
 
+    /// Whether `input` names something of `place` that is marked private, off
+    /// the async workers. A question nobody could answer is answered yes.
+    async fn names_private(
+        &self,
+        spec: &OperationSpec,
+        place: &Addressed,
+        input: &Value,
+    ) -> Result<bool, OpError> {
+        let changes = match spec.private {
+            Private::CarriesNone | Private::NotReached => return Ok(false),
+            Private::Proposes => true,
+            Private::Undeclared | Private::LeavesOut | Private::Refuses => false,
+        };
+        let (host, place, input) = (Arc::clone(&self.host), place.clone(), input.clone());
+        tokio::task::spawn_blocking(move || host.names_private(&place, &input, changes))
+            .await
+            .map_err(|_| OpError::new(ErrorCode::Internal, "handler", "panicked"))
+    }
+
+    /// Whether `input` changes a note of a vault that is private by where it lies.
+    /// The note is named by its id, so its module says first where that is.
+    async fn changes_private_note(
+        &self,
+        door: Door,
+        spec: &OperationSpec,
+        place: &Addressed,
+        input: &Value,
+    ) -> Result<bool, OpError> {
+        let (Addressed::Vault(vault), Effect::Write) = (place, spec.effect) else {
+            return Ok(false);
+        };
+        let Some(note) = input.get("note") else {
+            return Ok(false);
+        };
+        let entry = self.runtime.inner.operations.get(NOTE_PLACE);
+        let Some(Handler::Read(history)) = entry.map(|entry| &entry.handler) else {
+            return Ok(true);
+        };
+        let context = runtime_only::context(Caller::Wire { door }, runtime_only::read());
+        let asked = serde_json::json!({ "vault": vault, "note": note, "limit": 1 });
+        let answer = history(context, asked).await?;
+        let Some(path) = answer.get("path") else {
+            return Ok(true);
+        };
+        let lies = serde_json::json!({ "vault": vault, "path": path });
+        self.names_private(spec, place, &lies).await
+    }
+
+    /// The reach of a `present` call and what it may show, which are asked once
+    /// it has its place in the rate ([`crate::WINDOW_SHOW_OP`]).
+    async fn shown(
+        &self,
+        policy: &WirePolicy,
+        spec: &OperationSpec,
+        input: &Value,
+    ) -> Result<(), OpError> {
+        let domain = self.reach(policy, spec, input)?;
+        if let Some(place) = addressed(spec, domain.as_ref(), input) {
+            if self.names_private(spec, &place, input).await? {
+                return Err(refused(reason::PRIVATE));
+            }
+        }
+        Ok(())
+    }
+
+    /// `answer` as it goes out: without what is marked private. Of a change that
+    /// touched it only what became of the request is told.
+    async fn told(&self, spec: &OperationSpec, made: &Made, answer: Reply) -> Reply {
+        let writes = spec.effect == Effect::Write;
+        if made.private {
+            return match answer {
+                Ok(value) => Ok(sealed(value).unwrap_or(Value::Null)),
+                Err(error) => Err(OpError::new(error.code, error.reason, reason::PRIVATE)),
+            };
+        }
+        let leaves = matches!(spec.private, Private::LeavesOut | Private::Proposes);
+        let place = match &made.place {
+            // What is shown takes its place in the rate before its domain is reached.
+            None => addressed(spec, made.domain.as_ref(), &Value::Null),
+            place => place.clone(),
+        };
+        let (Some(place), true, Ok(value)) = (place, leaves, &answer) else {
+            return answer;
+        };
+        let (host, value) = (Arc::clone(&self.host), value.clone());
+        let looked = tokio::task::spawn_blocking(move || {
+            // An answer to a change that is itself about something private is
+            // sealed: it is done, whatever may be said of it.
+            let seal = if writes { sealed(value.clone()) } else { None };
+            host.without_private(&place, value).or(seal)
+        })
+        .await
+        .map_err(|_| OpError::new(ErrorCode::Internal, "handler", "panicked"))?;
+        looked.ok_or_else(|| refused(reason::PRIVATE))
+    }
+
     /// Run `spec`'s handler on `input` as a wire caller; a proposal's answer
     /// goes to the host's record.
     async fn run(
@@ -1167,9 +1313,12 @@ impl WireDispatcher {
             return self.link_answer(policy, answer);
         }
         if !made.proposal {
-            return answer;
+            return self.told(spec, made, answer).await;
         }
-        let answer = answer?;
+        let answer = match answer {
+            Ok(answer) => answer,
+            failed => return self.told(spec, made, failed).await,
+        };
         let Some(domain) = &made.domain else {
             return Ok(answer);
         };
@@ -1192,7 +1341,7 @@ impl WireDispatcher {
                 answer: &answer,
             })?;
         }
-        Ok(answer)
+        self.told(spec, made, Ok(answer)).await
     }
 
     /// `app.domains` for a wire caller: the visible set only (AC2).
@@ -1314,8 +1463,16 @@ impl WireDispatcher {
         if self.hosted(spec.id) == (Hosted::Shell { attached: false }) {
             return stream_error(window_closed());
         }
-        if let Err(error) = self.reach(&policy, spec, &input) {
-            return stream_error(error);
+        if spec.private == Private::Undeclared {
+            return stream_error(refused(reason::READS_PRIVATE));
+        }
+        let place = match self.reach(&policy, spec, &input) {
+            Ok(domain) => addressed(spec, domain.as_ref(), &input)
+                .filter(|_| spec.private == Private::LeavesOut),
+            Err(error) => return stream_error(error),
+        };
+        if spec.private == Private::Refuses {
+            return stream_error(refused(reason::READS_PRIVATE));
         }
         let Some(Handler::Stream(handler)) = self
             .runtime
@@ -1344,15 +1501,20 @@ impl WireDispatcher {
         );
         let mut check = tokio::time::interval(std::time::Duration::from_millis(STREAM_RECHECK_MS));
         check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        Box::pin(Reached {
+        let mut reached = Reached {
             dispatcher: self.clone(),
             door,
             spec,
             input,
             inner,
             check,
+            place,
+            looking: None,
             ended: false,
-        })
+        };
+        // Nothing is told before it is known whether it may be.
+        reached.look(None);
+        Box::pin(reached)
     }
 
     /// Step 10: why a stream may no longer run, or `None` while it may: its
@@ -1380,7 +1542,28 @@ struct Reached {
     input: Value,
     inner: BoxStream<'static, Reply>,
     check: tokio::time::Interval,
+    /// Whose private things are left out of it, where it could say any.
+    place: Option<Addressed>,
+    /// An event on its way out, being looked through.
+    looking: Option<tokio::task::JoinHandle<Result<Option<Value>, OpError>>>,
     ended: bool,
+}
+
+impl Reached {
+    /// Look `event` through before it goes out, and whether what the stream is
+    /// asked about is private by now.
+    fn look(&mut self, event: Option<Value>) {
+        let Some(place) = self.place.clone() else {
+            return;
+        };
+        let (host, input) = (Arc::clone(&self.dispatcher.host), self.input.clone());
+        self.looking = Some(tokio::task::spawn_blocking(move || {
+            if host.names_private(&place, &input, false) {
+                return Err(refused(reason::PRIVATE));
+            }
+            Ok(event.and_then(|event| host.without_private(&place, event)))
+        }));
+    }
 }
 
 impl futures_core::Stream for Reached {
@@ -1401,20 +1584,42 @@ impl futures_core::Stream for Reached {
                 return Poll::Ready(Some(Err(error)));
             }
         }
-        match this.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(item)) => {
-                if let Some(error) = this.dispatcher.ended_by(this.door, this.spec, &this.input) {
-                    this.ended = true;
-                    return Poll::Ready(Some(Err(error)));
+        loop {
+            if let Some(looking) = &mut this.looking {
+                let looked = std::task::ready!(std::pin::Pin::new(looking).poll(cx));
+                this.looking = None;
+                let looked = looked.unwrap_or_else(|_| {
+                    Err(OpError::new(ErrorCode::Internal, "handler", "panicked"))
+                });
+                match looked {
+                    Ok(Some(event)) => return Poll::Ready(Some(Ok(event))),
+                    Ok(None) => {}
+                    Err(error) => {
+                        this.ended = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
                 }
-                this.ended = item.is_err();
-                Poll::Ready(Some(item))
             }
-            Poll::Ready(None) => {
-                this.ended = true;
-                Poll::Ready(None)
+            match std::task::ready!(this.inner.as_mut().poll_next(cx)) {
+                Some(item) => {
+                    if let Some(error) = this.dispatcher.ended_by(this.door, this.spec, &this.input)
+                    {
+                        this.ended = true;
+                        return Poll::Ready(Some(Err(error)));
+                    }
+                    match item {
+                        Ok(event) if this.place.is_some() => this.look(Some(event)),
+                        item => {
+                            this.ended = item.is_err();
+                            return Poll::Ready(Some(item));
+                        }
+                    }
+                }
+                None => {
+                    this.ended = true;
+                    return Poll::Ready(None);
+                }
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -1429,4 +1634,52 @@ struct Made {
     expires_at_ms: Option<u64>,
     change_bytes: u64,
     gated: bool,
+    /// What it addresses, where something in it may be marked private.
+    place: Option<Addressed>,
+    /// It touches something marked private.
+    private: bool,
+}
+
+/// What a call of `spec` addresses, where something in it may be marked private.
+fn addressed(spec: &OperationSpec, domain: Option<&DomainRef>, input: &Value) -> Option<Addressed> {
+    match spec.scope {
+        Scope::App => None,
+        Scope::Domain(_) => domain.cloned().map(Addressed::Domain),
+        Scope::Vault(pointer) => {
+            let vault = input.pointer(pointer)?.as_str()?;
+            Some(Addressed::Vault(vault.to_owned()))
+        }
+    }
+}
+
+/// What is told of a request about something private: what became of it and by
+/// which ids it can be asked after, and no other word.
+fn sealed(answer: Value) -> Option<Value> {
+    const TOLD: [&str; 13] = [
+        "ok",
+        "outcome",
+        "status",
+        "state",
+        "error",
+        "request_id",
+        "proposal_id",
+        "proposal_revision",
+        "proposal_digest",
+        "revision",
+        "digest",
+        "operations",
+        "expires_at_ms",
+    ];
+    let Value::Object(fields) = answer else {
+        return None;
+    };
+    let kept: serde_json::Map<String, Value> = fields
+        .into_iter()
+        .filter_map(|(key, value)| match value {
+            Value::Object(_) => sealed(value).map(|value| (key, value)),
+            Value::Array(_) => None,
+            value => TOLD.contains(&key.as_str()).then_some((key, value)),
+        })
+        .collect();
+    (!kept.is_empty()).then_some(Value::Object(kept))
 }

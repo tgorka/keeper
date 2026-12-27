@@ -1077,11 +1077,12 @@ impl Hq {
         let wanted = stored.as_deref().map(ServerUrl::parse);
         let unchanged = {
             let inner = lock(&self.inner);
-            match &wanted {
-                None | Some(Ok(None)) => inner.server.is_none() && !inner.address_refused,
-                Some(Ok(Some(server))) => inner.server.as_ref() == Some(server),
-                Some(Err(_)) => inner.address_refused,
-            }
+            !matches!(inner.local_open, LocalOpen::Failed(_))
+                && match &wanted {
+                    None | Some(Ok(None)) => inner.server.is_none() && !inner.address_refused,
+                    Some(Ok(Some(server))) => inner.server.as_ref() == Some(server),
+                    Some(Err(_)) => inner.address_refused,
+                }
         };
         if unchanged {
             // An account signed in or out, or another account set up: a
@@ -1137,17 +1138,61 @@ impl Hq {
         }
     }
 
+    /// Record that startup cannot read this device's holder yet (for example,
+    /// daemon preflight found an unavailable secret store) without setting
+    /// `local_open` to `Failed`, so windows show a retryable state instead of
+    /// spinning while the caller manages retries.
+    pub fn mark_holder_failed(&self) {
+        {
+            let mut inner = lock(&self.inner);
+            if inner.holder.is_none() {
+                inner.holder = Some(HqHolderVm::Failed);
+            }
+        }
+        self.publish();
+        self.status.send_modify(|_| {});
+    }
+
+    /// Retry local startup in the background when an earlier start failed
+    /// before this device's holder could be read. A no-op once open or stopped.
+    pub fn retry_failed(self: &Arc<Self>) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if !matches!(lock(&self.inner).local_open, LocalOpen::Failed(_)) {
+            return;
+        }
+        let hq = Arc::clone(self);
+        tokio::spawn(async move {
+            match hq.reconcile().await {
+                Ok(()) => hq.follow_windows(),
+                Err(error) => tracing::warn!(%error, "the agents server could not retry startup"),
+            }
+        });
+    }
+
     /// The lifecycle lock is held. While the replicas on disk reopen, a
     /// session not found is still arriving ([`LocalOpen`]); once they are
     /// open, or the reopen failed, every open waiting on them is told to ask
     /// again through the status — even when it reads the same.
     async fn restart(&self) -> Result<(), HqError> {
-        lock(&self.inner).local_open = LocalOpen::Opening;
+        let before_gen = {
+            let mut inner = lock(&self.inner);
+            inner.local_open = LocalOpen::Opening;
+            inner.generation
+        };
         // A new link asks again for every grants unit the server refused.
         lock(&self.grants_asked).clear();
         let reopened = self.reopen().await;
         if let Err(error) = &reopened {
-            lock(&self.inner).local_open = LocalOpen::Failed(error.to_string());
+            let mut inner = lock(&self.inner);
+            inner.local_open = LocalOpen::Failed(error.to_string());
+            // When `reopen` fails before reading the disk/keychain holder
+            // (`generation` did not advance), publish `Failed` rather than
+            // leaving `holder` absent forever.
+            if inner.generation == before_gen {
+                inner.holder = Some(HqHolderVm::Failed);
+            }
         }
         self.publish();
         self.status.send_modify(|_| {});

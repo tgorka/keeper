@@ -78,7 +78,7 @@ pub use wire_vm::{
 };
 
 use keeper_runtime_api::{
-    CliHint, Effect, Fixed, Kind, OperationSpec, PageSpec, ProposalForm, Schema, Scope,
+    CliHint, Effect, Fixed, Kind, OperationSpec, PageSpec, Private, ProposalForm, Schema, Scope,
 };
 
 /// The module's id.
@@ -338,6 +338,7 @@ const fn base(
         effect,
         summary,
         scope: Scope::Domain("/target"),
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -473,7 +474,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (derived::<TargetOnly>, entries),
         &["graph", "pending"],
         &[],
-    ),
+    ).treats(Private::LeavesOut),
     command(
         "graph.resume",
         Effect::Write,
@@ -504,14 +505,14 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (derived::<Query>, queried),
         &["graph", "query"],
         &["/source"],
-    ),
+    ).treats(Private::Refuses),
     read(
         "graph.inspect",
         "look up one node, edge or content",
         (derived::<Inspect>, inspected),
         &["graph", "inspect"],
         &["/entity", "/id"],
-    ),
+    ).treats(Private::LeavesOut),
     OperationSpec {
         page: SCANNED,
         ..read(
@@ -520,7 +521,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<Page>, paged),
             &["graph", "history"],
             &[],
-        )
+        ).treats(Private::LeavesOut)
     },
     OperationSpec {
         page: SCANNED,
@@ -530,7 +531,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<Page>, paged),
             &["graph", "unreviewed"],
             &[],
-        )
+        ).treats(Private::LeavesOut)
     },
     OperationSpec {
         proposal: ProposalForm::Itself,
@@ -573,7 +574,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (derived::<ProposalRead>, revisions),
         &["graph", "proposal"],
         &["/proposal_id"],
-    ),
+    ).treats(Private::LeavesOut),
     OperationSpec {
         page: LISTED,
         ..read(
@@ -582,7 +583,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<Proposals>, listed),
             &["graph", "proposals"],
             &[],
-        )
+        ).treats(Private::LeavesOut)
     },
     command(
         "graph.acknowledge",
@@ -598,7 +599,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (derived::<EventId>, previewed),
         &["graph", "preview-reversal"],
         &["/event_id"],
-    ),
+    ).treats(Private::LeavesOut),
     command(
         "graph.reverse",
         Effect::Decide,
@@ -613,7 +614,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (derived::<TargetOnly>, status),
         &["graph", "status"],
         &[],
-    ),
+    ).treats(Private::CarriesNone),
     OperationSpec {
         page: WALKED,
         ..read(
@@ -622,7 +623,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<Outline>, walked),
             &["graph", "outline"],
             &["/collection"],
-        )
+        ).treats(Private::LeavesOut)
     },
     OperationSpec {
         page: WALKED,
@@ -632,7 +633,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<Neighbours>, walked),
             &["graph", "neighbours"],
             &["/node"],
-        )
+        ).treats(Private::LeavesOut)
     },
     OperationSpec {
         concise: &["/domain", "/revision", "/scope", "/coverage", "/matched_nodes", "/continuation"],
@@ -643,7 +644,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<ContextMapInput>, derived::<ContextMapAnswer>),
             &["graph", "context-map"],
             &[],
-        )
+        ).treats(Private::LeavesOut)
     },
     OperationSpec {
         concise: &["/domain", "/revision", "/scope", "/coverage", "/continuation"],
@@ -654,7 +655,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<ContextQueryInput>, derived::<ContextQueryAnswer>),
             &["graph", "context-query"],
             &[],
-        )
+        ).treats(Private::LeavesOut)
     },
     OperationSpec {
         concise: &["/allowed"],
@@ -664,7 +665,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (derived::<ContextCheckInput>, derived::<ContextCheckAnswer>),
             &["graph", "context-check"],
             &[],
-        )
+        ).treats(Private::CarriesNone)
     },
     read(
         "graph.river",
@@ -672,14 +673,14 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (lean_defs::<River>, lean::<GraphRiverFrameVm>),
         &["graph", "river"],
         &[],
-    ),
+    ).treats(Private::LeavesOut),
     read(
         "graph.view_node",
         "the inspector's model of one node: properties with their locks, source locator and incoming links, from this device's replica",
         (derived::<ViewNode>, lean::<GraphViewNodeVm>),
         &["graph", "view-node"],
         &["/node"],
-    ),
+    ).treats(Private::LeavesOut),
     OperationSpec {
         page: FOUND,
         ..read(
@@ -688,7 +689,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (lean_defs::<Find>, lean::<GraphFindVm>),
             &["graph", "find"],
             &[],
-        )
+        ).treats(Private::LeavesOut)
     },
     OperationSpec {
         page: FOUND,
@@ -698,7 +699,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (lean_defs::<Search>, lean::<GraphSearchVm>),
             &["graph", "search"],
             &["/text"],
-        )
+        ).treats(Private::LeavesOut)
     },
     read(
         "graph.cypher",
@@ -706,14 +707,14 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (derived::<Cypher>, lean::<GraphCypherVm>),
         &["graph", "cypher"],
         &["/query"],
-    ),
+    ).treats(Private::LeavesOut),
     read(
         "graph.vocabulary",
         "the kinds, relations, properties, tags and functions a Cypher query can name here, with counts",
         (derived::<Vocabulary>, lean::<GraphVocabularyVm>),
         &["graph", "vocabulary"],
         &[],
-    ),
+    ).treats(Private::LeavesOut),
     OperationSpec {
         page: FOUND,
         ..read(
@@ -722,7 +723,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (lean_defs::<Level>, lean::<GraphLevelVm>),
             &["graph", "level"],
             &["/node"],
-        )
+        ).treats(Private::LeavesOut)
     },
     OperationSpec {
         page: FOUND,
@@ -732,7 +733,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             (lean_defs::<Notes>, lean::<GraphNotesVm>),
             &["graph", "notes"],
             &["/drive"],
-        )
+        ).treats(Private::LeavesOut)
     },
     read(
         "graph.rules",
@@ -740,7 +741,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (lean_defs::<Rules>, lean::<GraphRulesVm>),
         &["graph", "rules"],
         &["/node"],
-    ),
+    ).treats(Private::LeavesOut),
     base(
         "graph.watch",
         Kind::Stream,
@@ -749,7 +750,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         (derived::<Watch>, lean::<GraphWatchEventVm>),
         &["graph", "watch"],
         &[],
-    ),
+    ).treats(Private::LeavesOut),
     OperationSpec {
         proposal: ProposalForm::Via("graph.propose"),
         to_proposal: Some(edit_to_proposal),

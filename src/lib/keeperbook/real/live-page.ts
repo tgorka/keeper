@@ -351,9 +351,11 @@ export class SessionPage extends Someone {
     const store: JournalStore = {
       write: (change) => disk.write(change, () => window.alive),
       heads: (principal) => (window.alive ? disk.heads(principal) : never()),
+      allHeads: () => (window.alive ? disk.allHeads() : never()),
       read: (id) => (window.alive ? disk.read(id) : never()),
       pictures: (owner) => (window.alive ? disk.pictures(owner) : never()),
       pictureOwners: (principal) => (window.alive ? disk.pictureOwners(principal) : never()),
+      allPictureOwners: () => (window.alive ? disk.allPictureOwners() : never()),
     };
     const opening = openPageSession({
       client: mine,

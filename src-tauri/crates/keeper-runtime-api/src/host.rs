@@ -68,6 +68,14 @@ impl DomainRef {
     }
 }
 
+/// What a call addresses, where something in it may be marked private.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Addressed {
+    Domain(DomainRef),
+    /// A notes vault, by its id: the notes of one drive's folder.
+    Vault(String),
+}
+
 /// The policy of one wire call (MA/AD-5 step 1).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WirePolicy {
@@ -198,6 +206,20 @@ pub trait WireHost: Send + Sync {
     }
     /// What a gate may ask of `domain`'s replica.
     fn facts(&self, domain: &DomainRef) -> Box<dyn Facts + Send + '_>;
+    /// Whether `input` names something of `place` that its owner marked private,
+    /// or that could not be read to tell: by an id, a link or a path. With
+    /// `changes` also whether something of that kind lies in a folder it names.
+    /// May wait for a disk, and for the server to bring one text. Every host
+    /// says so itself: no answer would be right for all of them.
+    fn names_private(&self, place: &Addressed, input: &serde_json::Value, changes: bool) -> bool;
+    /// `answer` without whatever in it says something of `place` that is marked
+    /// private; `None` when the answer itself is about that. As
+    /// [`WireHost::names_private`], a host says so itself.
+    fn without_private(
+        &self,
+        place: &Addressed,
+        answer: serde_json::Value,
+    ) -> Option<serde_json::Value>;
     /// The device's person in `domain` (`Fixed::DeviceActor`).
     fn actor(&self, domain: &DomainRef) -> Option<String>;
     /// The dispatcher's clock, in Unix milliseconds (XR-9).

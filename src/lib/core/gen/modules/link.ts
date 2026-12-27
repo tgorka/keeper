@@ -5,7 +5,7 @@ import type { LinkResolveInput } from "@/lib/ipc/gen/LinkResolveInput";
 import type { LinkTargetVm } from "@/lib/ipc/gen/LinkTargetVm";
 
 /** The SHA-256 of `catalogue/modules/link.json` these types were generated from. */
-export const MODULE_DIGEST = "00d20b9a73c2225b4193fc7847f0ee96aa87e7a130b01b8aa5db1eb763ed2613";
+export const MODULE_DIGEST = "dacc81b750a9a43a486d1288d7a56a0970fee93d0a12576b4262ecada3e0f740";
 
 export type { LinkResolveInput };
 export type { LinkTargetVm };

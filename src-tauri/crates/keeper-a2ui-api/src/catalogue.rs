@@ -20,7 +20,7 @@
 //! module in its own compositions (A2UI/AD-1).
 
 use keeper_runtime_api::{
-    CliHint, Effect, Kind, OperationSpec, PageSpec, ProposalForm, Schema, Scope,
+    CliHint, Effect, Kind, OperationSpec, PageSpec, Private, ProposalForm, Schema, Scope,
 };
 
 use crate::op::{
@@ -57,6 +57,7 @@ const fn op(
         effect,
         summary,
         scope: Scope::App,
+        private: Private::of(effect),
         proposal: ProposalForm::None,
         input,
         output,
@@ -87,7 +88,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         None,
         &["a2ui", "upsert"],
         SURFACE,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "a2ui.surface_delete",
         (Kind::Command, Effect::Present),
@@ -97,7 +99,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         None,
         &["a2ui", "delete"],
         SURFACE,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "a2ui.state_patch",
         (Kind::Command, Effect::Present),
@@ -106,7 +109,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         None,
         &["a2ui", "patch"],
         SURFACE,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "a2ui.state_get",
         (Kind::Query, Effect::Read),
@@ -115,7 +119,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         None,
         &["a2ui", "get"],
         SURFACE,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "a2ui.state_snapshot",
         (Kind::Query, Effect::Read),
@@ -124,7 +129,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         None,
         &["a2ui", "snapshot"],
         SURFACE,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "a2ui.action_poll",
         (Kind::Query, Effect::Read),
@@ -137,7 +143,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         }),
         &["a2ui", "actions"],
         SURFACE,
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "a2ui.state_watch",
         (Kind::Stream, Effect::Read),
@@ -147,7 +154,8 @@ pub static OPERATIONS: &[OperationSpec] = &[
         None,
         &["a2ui", "watch"],
         &[],
-    ),
+    )
+    .treats(Private::CarriesNone),
     op(
         "a2ui.action_emit",
         (Kind::Command, Effect::Decide),
@@ -170,6 +178,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
             &["a2ui", "export"],
             SURFACE,
         )
+        .treats(Private::CarriesNone)
     },
     op(
         "a2ui.state_check",

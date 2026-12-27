@@ -60,6 +60,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "approve or reject a proposal a program made through the local socket, as rendered",
@@ -180,6 +181,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "the proposals programs made through the local socket, as this device recorded them",
@@ -374,6 +376,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "the local socket's switches on this device: on or off, the reach list, the write mode, the ticked vaults, surfaces, the Web door and daemon mode; and the companion's",
@@ -695,6 +698,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "not_reached",
       "proposal": "none",
       "scope": "app",
       "summary": "change the local socket's switches, or the companion's, on this device; a field left out stays",

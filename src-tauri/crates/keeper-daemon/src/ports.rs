@@ -252,7 +252,7 @@ fn build(hq: &Hq, domain: &str, transfer: bool) -> Result<(DomainLink, Files), S
 /// The vaults keeper's window reports holding: what reach names (the
 /// window's report), read here and never opened — every vault read is the
 /// window's, through the `notes` proxy.
-struct WindowVaults(ShellLink);
+pub(crate) struct WindowVaults(pub(crate) ShellLink);
 
 fn windows() -> VaultError {
     VaultError::Unavailable("notes are read in keeper's window".to_owned())
@@ -264,6 +264,11 @@ impl NotesVaults for WindowVaults {
             .report()
             .map(|report| report.vaults)
             .unwrap_or_default()
+    }
+    fn default_template(&self, vault: &str) -> Option<String> {
+        self.0
+            .report()
+            .and_then(|report| report.vault_default_templates.get(vault).cloned())
     }
     fn search(&self, _: &str, _: &str, _: usize) -> Result<Vec<NoteHit>, VaultError> {
         Err(windows())

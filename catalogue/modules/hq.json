@@ -121,6 +121,7 @@
         "type": "object"
       },
       "page": null,
+      "private": "carries_none",
       "proposal": "none",
       "scope": {
         "domain": "/target"

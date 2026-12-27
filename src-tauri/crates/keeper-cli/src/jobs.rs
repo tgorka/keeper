@@ -42,6 +42,7 @@ use serde_json::{json, Map, Value};
 use crate::grammar::{Parsed, Verb, TOKEN_ENV, WAIT_MS};
 use crate::graph::Local;
 use crate::output::Printer;
+use crate::shut::Shut;
 use crate::{EXIT_CONFIG, EXIT_DEFERRED, EXIT_FAILURE, EXIT_OK};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -173,7 +174,7 @@ struct Device<'a> {
 }
 
 /// Open `domain`'s replica beside the state with the jobs' units, and its jobs.
-fn open(device: &Device<'_>, domain: &str) -> Result<(Jobs, Arc<dyn Replica>), Value> {
+fn open(device: &Device<'_>, domain: &str) -> Result<(Jobs, Source), Value> {
     std::fs::create_dir_all(device.state).map_err(|e| failure("storage", &e.to_string()))?;
     let base = device.url.trim_end_matches('/');
     let replica = SyncularReplica::open(ReplicaSpec {
@@ -192,12 +193,12 @@ fn open(device: &Device<'_>, domain: &str) -> Result<(Jobs, Arc<dyn Replica>), V
     let replica: Arc<dyn Replica> = Arc::new(replica);
     let source = Source {
         database: domain.to_owned(),
-        replica: Arc::clone(&replica),
+        replica,
         actor: device.actor.to_owned(),
         client: device.client.to_owned(),
     };
-    let jobs = Jobs::new(source, &device.state.join(format!("{domain}.jobs")));
-    Ok((jobs, replica))
+    let state = device.state.join(format!("{domain}.jobs"));
+    Ok((Jobs::new(source.clone(), &state), source))
 }
 
 /// Wait, at most `limit`, for the server's first answer to `replica`.
@@ -324,10 +325,12 @@ async fn run(
         .collect();
     let mut opened = Opened(Vec::with_capacity(selected.len()));
     let mut bindings = Vec::with_capacity(selected.len());
+    let mut sources = Vec::with_capacity(selected.len());
     for domain in selected {
         match open(&device, domain) {
-            Ok((jobs, replica)) => {
-                opened.0.push(replica);
+            Ok((jobs, source)) => {
+                opened.0.push(Arc::clone(&source.replica));
+                sources.push(source);
                 bindings.push(JobsBinding {
                     server: url.to_owned(),
                     jobs,
@@ -348,12 +351,26 @@ async fn run(
         );
     }
     let config = crate::graph::serve_config(&local.state);
-    let dispatcher =
-        match crate::compose::build(config, Some(url), Vec::new(), bindings, Vec::new()) {
-            Ok((_, dispatcher)) => dispatcher,
-            Err(error) => return failure("start_refused", &error.to_string()),
-        };
-    let call = dispatcher.call(&verb.id, Value::Object(input));
+    let door = crate::shut::door_over(&local.state, url, &sources, Some(&token));
+    let built = crate::compose::build_searching(
+        config,
+        Some(url),
+        Vec::new(),
+        bindings,
+        Vec::new(),
+        None,
+        Some(&door),
+    );
+    let dispatcher = match built {
+        Ok((_, dispatcher)) => dispatcher,
+        Err(error) => return failure("start_refused", &error.to_string()),
+    };
+    let shut = Arc::new(Shut {
+        door,
+        server: url.to_owned(),
+        sources,
+    });
+    let call = shut.call(&dispatcher, &verb.id, Value::Object(input));
     let reply = match deadline_ms {
         Some(ms) => tokio::time::timeout(Duration::from_millis(ms), call)
             .await

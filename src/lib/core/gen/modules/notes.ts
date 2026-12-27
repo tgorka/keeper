@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/notes.json` these types were generated from. */
-export const MODULE_DIGEST = "aa471d57e106d1332cbce773dc633a2d58219c6f5f3c4b9248a172aebe00a804";
+export const MODULE_DIGEST = "0cd8b803b696f3c407903e0f9dc7be6dd49959b701729c013733fc889000339a";
 
 /**
  * `notes.create`'s answer: the note, and what keeper could not do as asked.
@@ -45,6 +45,10 @@ export type CreateInput = {
  */
 export type HistoryAnswer = {
   note: string;
+  /**
+   * The note's vault-relative path, told to a program on the socket.
+   */
+  path?: string | null;
   revisions: Array<Revision>;
   vault: string;
 };
@@ -176,6 +180,10 @@ export type NotesReadAnswer = {
    */
   next?: string | null;
   note: string;
+  /**
+   * The note's vault-relative path, told to a program on the socket.
+   */
+  path?: string | null;
   /**
    * The file's revision; a page read under another one is of another body.
    */

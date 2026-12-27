@@ -43,7 +43,7 @@
 //! The shared vectors are `syncular/link.vectors.json`: this crate's tests and
 //! the webview's twin (`src/lib/links/keeper-link.ts`) pass every one.
 
-use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, ProposalForm, Scope};
+use keeper_runtime_api::{CliHint, Effect, Kind, OperationSpec, Private, ProposalForm, Scope};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -512,6 +512,7 @@ pub static OPERATIONS: &[OperationSpec] = &[OperationSpec {
     // No `{server, domain}` in the input: the wire's reach is applied to the
     // answer (`keeper-runtime`'s dispatcher), as for `app.domains`.
     scope: Scope::App,
+    private: Private::CarriesNone,
     proposal: ProposalForm::None,
     input: schema::<LinkResolveInput>,
     output: schema::<LinkTargetVm>,

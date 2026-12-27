@@ -78,6 +78,8 @@ pub enum HqHolderVm {
         actor_id: String,
         client_id: String,
     },
+    /// Local startup failed before this device's holder could be read from disk or keychain.
+    Failed,
 }
 
 /// The agents server as Settings shows it.

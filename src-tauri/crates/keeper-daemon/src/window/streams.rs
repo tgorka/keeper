@@ -458,6 +458,12 @@ pub fn subscribe(
         "hq_status" => {
             read_args::<NoArgs>(args)?;
             hq.and_then(|hq| {
+                if matches!(
+                    hq.status().borrow().holder,
+                    Some(keeper_hq_client::vm::HqHolderVm::Failed)
+                ) {
+                    hq.retry_failed();
+                }
                 let mut status = hq.status();
                 subscriptions.start(Mode::Latest, None, move |sink| {
                     tokio::spawn(async move {

@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/window.json` these types were generated from. */
-export const MODULE_DIGEST = "58e98dcc763d980dccdc02244c83a5a499a3ec1f1dd690b690e612307e021209";
+export const MODULE_DIGEST = "e1ffc1eca829805d37fd7debd3c816f061a2b19b26f233c35dbc4ceb43ced6b5";
 
 /**
  * `window.call`'s input: one of the window's commands, by its name, with

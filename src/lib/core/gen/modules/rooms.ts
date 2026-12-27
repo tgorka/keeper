@@ -2,7 +2,7 @@
 // run `bun run gen:core-types`; `bun run check:core-types` fails on any difference.
 
 /** The SHA-256 of `catalogue/modules/rooms.json` these types were generated from. */
-export const MODULE_DIGEST = "15ff5ea83a8a85926e092efc0cf19c2830a3269586759ebe8ab8fe1b75d3ddda";
+export const MODULE_DIGEST = "be9f74e9193a65944191412c131ba751853a5957e1e7f04333597d2840023d2b";
 
 /**
  * Whether a room actor is a person or an agent.
