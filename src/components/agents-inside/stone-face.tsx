@@ -13,6 +13,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
 import type {
@@ -22,6 +23,8 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import { underDialog } from "@/lib/chord";
 import { sayFailure } from "@/lib/failure";
+import { keptPlaces } from "@/lib/places/kept";
+import { COMPANION_PLACE_ID } from "@/lib/places/requested-place";
 import { LEAST_VIEW } from "@/lib/places/stone-room";
 import {
   companionInsideStore,
@@ -98,6 +101,11 @@ function Links({
   );
 }
 
+const companionFlag = () =>
+  keptPlaces.doc
+    .get()
+    ?.pins.some((pin) => pin?.kind === "place" && pin.id === COMPANION_PLACE_ID) === true;
+
 export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: DrawnFaceProps) {
   const hint = useId();
   const [listing, setListing] = useState(false);
@@ -138,6 +146,9 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
     // One the person has just begun is none yet: nothing takes its place when they come back to it.
     keep.current(threadId === null ? null : { threadId, environmentId });
   }, [there, threadId, environmentId, opening]);
+
+  // Its own flag it has none: Companion's brings it back, where that stands.
+  const flag = useSyncExternalStore(keptPlaces.doc.subscribe, companionFlag);
 
   // Nothing leads anywhere any more: there is no list of it.
   if (listing && links.length === 0) setListing(false);
@@ -220,7 +231,7 @@ export function StoneFace({ title, links, Glyph, onTarget, kept, onKept }: Drawn
         <button
           type="button"
           data-slot="stone-away"
-          title="Put away: the map under it. Its flag brings it back."
+          title={`Put away: the map under it. ${flag ? "Companion" : "Shift+F11"} brings it back.`}
           className={BAR_BUTTON}
           onClick={() => onTarget({ to: "under" })}
         >

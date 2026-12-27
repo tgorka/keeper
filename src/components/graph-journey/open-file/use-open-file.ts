@@ -29,8 +29,8 @@ export interface FileFace {
 
 /** The way out of the open file, held by what draws it. */
 export interface FileDoor {
-  /** Goes once the viewer said that the file may be left. */
-  leave(go: () => void): void;
+  /** Goes once the viewer said that the file may be left; `stays` when it did not go. */
+  leave(go: () => void, stays?: () => void): void;
   /** What Escape does when the viewer had no use for it: out of the full room, else off the file. */
   back(): void;
   /** Whether a key or a paste is the viewer's: it has the focus, or the pointer. */
@@ -56,8 +56,8 @@ export interface OpenFileState {
   /** It is open and not to be seen: an answer stands in its place, and the map is the person's. */
   setHidden(hidden: boolean): void;
   door: { current: FileDoor | null };
-  /** Goes at once while no file is open, else when it may be left. */
-  leave(go: () => void): void;
+  /** Goes at once while no file is open, else when it may be left; `stays` when it did not go. */
+  leave(go: () => void, stays?: () => void): void;
   /** `go`, asked first as `leave` does, but for a way `unless` says leaves nothing. */
   first<To extends unknown[]>(
     go: (...to: To) => void,
@@ -92,9 +92,9 @@ export function useOpenFile(detached: boolean): OpenFileState {
     },
     [detached],
   );
-  const leave = useCallback((go: () => void) => {
+  const leave = useCallback((go: () => void, stays?: () => void) => {
     if (door.current === null) go();
-    else door.current.leave(go);
+    else door.current.leave(go, stays);
   }, []);
   const room = face === null ? "full" : wanted;
   return useMemo(

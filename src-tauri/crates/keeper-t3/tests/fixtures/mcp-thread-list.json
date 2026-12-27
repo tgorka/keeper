@@ -1,0 +1,179 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "content-type": "application/json",
+      "accept": "application/json, text/event-stream",
+      "authorization": "Bearer fake-list-token-one",
+      "mcp-session-id": "fake-mcp-session",
+      "mcp-protocol-version": "2025-06-18"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "tools/call",
+      "params": {
+        "name": "t3_thread_list",
+        "arguments": {
+          "environmentId": "30000000-0000-4000-8000-00000000000b",
+          "allProjects": true,
+          "limit": 100,
+          "includeSubagents": false,
+          "settled": false
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 1,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"projectId\":null,\"currentThreadId\":null,\"threads\":[{\"threadId\":\"30000000-0000-4000-8000-000000000002\",\"projectId\":\"30000000-0000-4000-8000-000000000003\",\"title\":\"Works on\",\"link\":\"[Works on](t3-thread://v2/30000000-0000-4000-8000-00000000000b/30000000-0000-4000-8000-000000000002)\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"status\":\"running\",\"latestRunId\":\"run:thread:30000000-0000-4000-8000-000000000002:ordinal:1\",\"providerInstanceId\":\"stub\",\"model\":\"default\",\"runtimeMode\":\"approval-required\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"waitingForInput\":false,\"parentThreadId\":null,\"relationshipToParent\":null,\"itemCount\":3,\"createdAt\":\"2026-12-26T12:36:14.603Z\",\"updatedAt\":\"2026-12-26T12:36:15.776Z\"},{\"threadId\":\"30000000-0000-4000-8000-000000000004\",\"projectId\":\"30000000-0000-4000-8000-000000000003\",\"title\":\"Asks for approval\",\"link\":\"[Asks for approval](t3-thread://v2/30000000-0000-4000-8000-00000000000b/30000000-0000-4000-8000-000000000004)\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"status\":\"running\",\"latestRunId\":\"run:thread:30000000-0000-4000-8000-000000000004:ordinal:1\",\"providerInstanceId\":\"stub\",\"model\":\"default\",\"runtimeMode\":\"approval-required\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"waitingForInput\":true,\"parentThreadId\":null,\"relationshipToParent\":null,\"itemCount\":4,\"createdAt\":\"2026-12-26T12:36:14.480Z\",\"updatedAt\":\"2026-12-26T12:36:14.897Z\"},{\"threadId\":\"30000000-0000-4000-8000-000000000005\",\"projectId\":\"30000000-0000-4000-8000-000000000003\",\"title\":\"Asks a question\",\"link\":\"[Asks a question](t3-thread://v2/30000000-0000-4000-8000-00000000000b/30000000-0000-4000-8000-000000000005)\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"status\":\"running\",\"latestRunId\":\"run:thread:30000000-0000-4000-8000-000000000005:ordinal:1\",\"providerInstanceId\":\"stub\",\"model\":\"default\",\"runtimeMode\":\"approval-required\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"waitingForInput\":true,\"parentThreadId\":null,\"relationshipToParent\":null,\"itemCount\":3,\"createdAt\":\"2026-12-26T12:36:14.346Z\",\"updatedAt\":\"2026-12-26T12:36:14.857Z\"},{\"threadId\":\"30000000-0000-4000-8000-000000000006\",\"projectId\":\"30000000-0000-4000-8000-000000000003\",\"title\":\"Is quiet\",\"link\":\"[Is quiet](t3-thread://v2/30000000-0000-4000-8000-00000000000b/30000000-0000-4000-8000-000000000006)\",\"createdBy\":\"user\",\"creationSource\":\"web\",\"status\":\"idle\",\"latestRunId\":null,\"providerInstanceId\":\"stub\",\"model\":\"default\",\"runtimeMode\":\"approval-required\",\"interactionMode\":\"default\",\"linkedPullRequest\":null,\"pullRequests\":[],\"pullRequestCount\":0,\"openPullRequestCount\":0,\"settled\":false,\"settledAt\":null,\"snoozed\":false,\"snoozedUntil\":null,\"pinned\":false,\"blockedOnThreadWait\":false,\"pendingBackgroundTasks\":[],\"waitingForInput\":false,\"parentThreadId\":null,\"relationshipToParent\":null,\"itemCount\":0,\"createdAt\":\"2026-12-26T12:36:14.764Z\",\"updatedAt\":\"2026-12-26T12:36:14.848Z\"}],\"nextCursor\":null,\"total\":4}"
+          }
+        ],
+        "structuredContent": {
+          "projectId": null,
+          "currentThreadId": null,
+          "threads": [
+            {
+              "threadId": "30000000-0000-4000-8000-000000000002",
+              "projectId": "30000000-0000-4000-8000-000000000003",
+              "title": "Works on",
+              "link": "[Works on](t3-thread://v2/30000000-0000-4000-8000-00000000000b/30000000-0000-4000-8000-000000000002)",
+              "createdBy": "user",
+              "creationSource": "web",
+              "status": "running",
+              "latestRunId": "run:thread:30000000-0000-4000-8000-000000000002:ordinal:1",
+              "providerInstanceId": "stub",
+              "model": "default",
+              "runtimeMode": "approval-required",
+              "interactionMode": "default",
+              "linkedPullRequest": null,
+              "pullRequests": [],
+              "pullRequestCount": 0,
+              "openPullRequestCount": 0,
+              "settled": false,
+              "settledAt": null,
+              "snoozed": false,
+              "snoozedUntil": null,
+              "pinned": false,
+              "blockedOnThreadWait": false,
+              "pendingBackgroundTasks": [],
+              "waitingForInput": false,
+              "parentThreadId": null,
+              "relationshipToParent": null,
+              "itemCount": 3,
+              "createdAt": "2026-12-26T12:36:14.603Z",
+              "updatedAt": "2026-12-26T12:36:15.776Z"
+            },
+            {
+              "threadId": "30000000-0000-4000-8000-000000000004",
+              "projectId": "30000000-0000-4000-8000-000000000003",
+              "title": "Asks for approval",
+              "link": "[Asks for approval](t3-thread://v2/30000000-0000-4000-8000-00000000000b/30000000-0000-4000-8000-000000000004)",
+              "createdBy": "user",
+              "creationSource": "web",
+              "status": "running",
+              "latestRunId": "run:thread:30000000-0000-4000-8000-000000000004:ordinal:1",
+              "providerInstanceId": "stub",
+              "model": "default",
+              "runtimeMode": "approval-required",
+              "interactionMode": "default",
+              "linkedPullRequest": null,
+              "pullRequests": [],
+              "pullRequestCount": 0,
+              "openPullRequestCount": 0,
+              "settled": false,
+              "settledAt": null,
+              "snoozed": false,
+              "snoozedUntil": null,
+              "pinned": false,
+              "blockedOnThreadWait": false,
+              "pendingBackgroundTasks": [],
+              "waitingForInput": true,
+              "parentThreadId": null,
+              "relationshipToParent": null,
+              "itemCount": 4,
+              "createdAt": "2026-12-26T12:36:14.480Z",
+              "updatedAt": "2026-12-26T12:36:14.897Z"
+            },
+            {
+              "threadId": "30000000-0000-4000-8000-000000000005",
+              "projectId": "30000000-0000-4000-8000-000000000003",
+              "title": "Asks a question",
+              "link": "[Asks a question](t3-thread://v2/30000000-0000-4000-8000-00000000000b/30000000-0000-4000-8000-000000000005)",
+              "createdBy": "user",
+              "creationSource": "web",
+              "status": "running",
+              "latestRunId": "run:thread:30000000-0000-4000-8000-000000000005:ordinal:1",
+              "providerInstanceId": "stub",
+              "model": "default",
+              "runtimeMode": "approval-required",
+              "interactionMode": "default",
+              "linkedPullRequest": null,
+              "pullRequests": [],
+              "pullRequestCount": 0,
+              "openPullRequestCount": 0,
+              "settled": false,
+              "settledAt": null,
+              "snoozed": false,
+              "snoozedUntil": null,
+              "pinned": false,
+              "blockedOnThreadWait": false,
+              "pendingBackgroundTasks": [],
+              "waitingForInput": true,
+              "parentThreadId": null,
+              "relationshipToParent": null,
+              "itemCount": 3,
+              "createdAt": "2026-12-26T12:36:14.346Z",
+              "updatedAt": "2026-12-26T12:36:14.857Z"
+            },
+            {
+              "threadId": "30000000-0000-4000-8000-000000000006",
+              "projectId": "30000000-0000-4000-8000-000000000003",
+              "title": "Is quiet",
+              "link": "[Is quiet](t3-thread://v2/30000000-0000-4000-8000-00000000000b/30000000-0000-4000-8000-000000000006)",
+              "createdBy": "user",
+              "creationSource": "web",
+              "status": "idle",
+              "latestRunId": null,
+              "providerInstanceId": "stub",
+              "model": "default",
+              "runtimeMode": "approval-required",
+              "interactionMode": "default",
+              "linkedPullRequest": null,
+              "pullRequests": [],
+              "pullRequestCount": 0,
+              "openPullRequestCount": 0,
+              "settled": false,
+              "settledAt": null,
+              "snoozed": false,
+              "snoozedUntil": null,
+              "pinned": false,
+              "blockedOnThreadWait": false,
+              "pendingBackgroundTasks": [],
+              "waitingForInput": false,
+              "parentThreadId": null,
+              "relationshipToParent": null,
+              "itemCount": 0,
+              "createdAt": "2026-12-26T12:36:14.764Z",
+              "updatedAt": "2026-12-26T12:36:14.848Z"
+            }
+          ],
+          "nextCursor": null,
+          "total": 4
+        },
+        "isError": false
+      }
+    }
+  }
+}

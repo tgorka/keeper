@@ -164,7 +164,7 @@
       "component": "graph",
       "documentArea": "none",
       "condition": {
-        "capability": null,
+        "capability": "graphView",
         "tier": null
       },
       "web": false

@@ -14,13 +14,13 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use keeper_companion_api::{
-    CompanionNeedVm, CompanionNeedsVm, CompanionReason, NeedsInput, ThreadNeeds, ThreadState,
+    CompanionNeedVm, CompanionNeedsVm, CompanionReason, NeedsInput, ThreadState,
 };
 use keeper_ports::companion::{Pending, ThreadWatchEvent};
 use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 
-use super::state::state;
+use super::state::{needs_of, state};
 use super::NEXT_WAIT;
 use crate::{lock, Companion, Fault};
 
@@ -114,15 +114,15 @@ async fn waiting(companion: &Companion) -> CompanionNeedsVm {
         let asked = asks.threads.get(&row.thread_id);
         let title = companion.clean(&row.title);
         for (request, pending) in asked.into_iter().flat_map(|asked| &asked.requests) {
+            let Some(asks_for) = needs_of(*pending) else {
+                continue;
+            };
             needs.push(CompanionNeedVm {
                 key: key(&environment, &row.thread_id, request),
                 environment_id: environment.clone(),
                 thread_id: row.thread_id.clone(),
                 title: title.clone(),
-                needs: match pending {
-                    Pending::Question => ThreadNeeds::Question,
-                    Pending::Approval => ThreadNeeds::Approval,
-                },
+                needs: asks_for,
             });
         }
     }

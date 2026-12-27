@@ -25,6 +25,12 @@ keeper-keyed = { path = "../keeper-keyed" }
 dirs = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "signal", "net"] }
 
+# `keeperd --keep-key` (D-118, AD-12): the keeper of the key, and the socket it
+# listens on. Linux alone.
+[target.'cfg(target_os = "linux")'.dependencies]
+keeper-key = { path = "../keeper-key" }
+keeper-wire = { path = "../keeper-wire" }
+
 [dependencies]
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

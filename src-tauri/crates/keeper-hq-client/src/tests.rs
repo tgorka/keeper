@@ -277,10 +277,21 @@ async fn pairing_registers_the_host_not_the_display_name() {
 
 async fn status_until(hq: &Hq, what: &str, ok: impl Fn(&HqStatusVm) -> bool) -> HqStatusVm {
     let mut watch = hq.status();
-    let reached = tokio::time::timeout(Duration::from_secs(3), watch.wait_for(|s| ok(s))).await;
-    let status = hq.status().borrow().clone();
-    assert!(reached.is_ok(), "{what}: {status:#?}");
-    status
+    // Clone and release `watch::Ref` immediately: holding a `RwLockReadGuard`
+    // while borrowing `hq.status()` a second time deadlocks under Linux's
+    // writer-preferring `std::sync::RwLock` whenever a background `publish()`
+    // / `say_figures()` waits for the write lock in between.
+    let reached = tokio::time::timeout(Duration::from_secs(3), watch.wait_for(|s| ok(s)))
+        .await
+        .ok()
+        .and_then(|res| res.ok().map(|status| status.clone()));
+    match reached {
+        Some(status) => status,
+        None => {
+            let status = hq.status().borrow().clone();
+            panic!("{what}: {status:#?}");
+        }
+    }
 }
 
 fn generation(hq: &Hq) -> u64 {

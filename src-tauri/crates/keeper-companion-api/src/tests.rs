@@ -28,6 +28,7 @@ fn every_operation_has_its_effect() {
         (WORKFLOW_ANSWER, Effect::Decide),
         (WORKFLOW_CANCEL, Effect::Decide),
         (WORKFLOW_START, Effect::Decide),
+        (OTHER_MACHINES, Effect::Decide),
         (SETTINGS, Effect::Secret),
         (WINDOW, Effect::Secret),
         (WINDOW_SIGN_IN, Effect::Secret),
@@ -81,6 +82,7 @@ fn the_atlas_list_is_the_five_marked_operations() {
         WINDOW_SIGN_IN,
         NEEDS,
         SETTINGS,
+        OTHER_MACHINES,
         CONNECT,
         DISCONNECT,
         KEEP,
@@ -105,6 +107,61 @@ fn a_projects_key_leaves_through_no_door() {
         }
     }
     assert_eq!(told, [THREADS, NEXT, SETTINGS]);
+}
+
+/// AA/AD-11: what the person's other machines are called is told to their windows
+/// alone: no operation a door reaches answers it.
+#[test]
+fn a_machines_name_leaves_through_no_door() {
+    let mut told = Vec::new();
+    for spec in OPERATIONS {
+        let answer = (spec.output)().to_value().to_string();
+        if answer.contains("LinkedMachineVm") || answer.contains("ThreadMachineVm") {
+            assert_eq!(spec.effect, Effect::Secret, "{}", spec.id);
+            told.push(spec.id);
+        }
+    }
+    assert_eq!(told, [THREADS, NEXT]);
+}
+
+/// Each way a machine gives no list has a sentence of its own that names it and
+/// guesses nothing.
+#[test]
+fn a_machine_that_gives_no_list_says_why() {
+    assert_eq!(machine_sentence(MachineState::Answers, "birch"), None);
+    let mut said = BTreeSet::new();
+    for state in [
+        MachineState::Silent,
+        MachineState::Expired,
+        MachineState::Refused,
+        MachineState::TooOld,
+    ] {
+        let sentence = machine_sentence(state, "birch").expect("a sentence");
+        assert!(sentence.contains("birch"), "{sentence}");
+        assert!(sentence.ends_with('.'), "{sentence}");
+        // The server cannot tell it from switched off, or moved.
+        assert!(!sentence.contains("asleep"), "{sentence}");
+        let nameless = machine_sentence(state, " ").expect("a sentence");
+        assert!(nameless.contains("inked machine"), "{nameless}");
+        assert!(said.insert(sentence));
+    }
+}
+
+/// That machines are left out is said where there are any, whatever the reason.
+#[test]
+fn a_list_without_the_other_machines_says_so() {
+    use OtherMachinesAccess::{Off, On, TakenBack, Unknown};
+    assert_eq!(others_sentence(Off, false, 0), None);
+    assert_eq!(others_sentence(On, false, 0), None);
+    let one = others_sentence(Off, false, 1).expect("one");
+    assert!(one.contains("1 other machine are"), "{one}");
+    let two = others_sentence(Off, false, 2).expect("two");
+    assert!(two.contains("2 other machines"), "{two}");
+    assert!(others_sentence(TakenBack, false, 0).is_some());
+    assert!(others_sentence(On, true, 0).is_some());
+    // Not "off": it may hold, and can be given back.
+    let unsure = others_sentence(Unknown, false, 0).expect("a sentence");
+    assert!(unsure.contains("could not check"), "{unsure}");
 }
 
 /// Every reason has its own wire spelling and one sentence, and serializes
@@ -219,6 +276,7 @@ fn a_windows_answers_print_nothing() {
     }
     let send = SendInput {
         thread_id: "t1".to_owned(),
+        environment_id: None,
         text: "SENTINEL-MESSAGE-BODY".to_owned(),
         command_id: "cmd-1".to_owned(),
         message_id: None,

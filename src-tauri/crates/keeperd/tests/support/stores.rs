@@ -55,7 +55,13 @@ fn present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-fn walk(root: &Path, dir: &Path, missing: &mut Vec<String>) -> io::Result<()> {
+fn walk_with(
+    root: &Path,
+    dir: &Path,
+    missing: &mut Vec<String>,
+    on_dir: &mut impl FnMut(&Path),
+) -> io::Result<()> {
+    on_dir(dir);
     let Some(entries) = present(std::fs::read_dir(dir))? else {
         return Ok(());
     };
@@ -81,10 +87,14 @@ fn walk(root: &Path, dir: &Path, missing: &mut Vec<String>) -> io::Result<()> {
                     && store.path.matches('/').count() == relative.split('/').count()
             })
         {
-            walk(root, &path, missing)?;
+            walk_with(root, &path, missing, on_dir)?;
         }
     }
     Ok(())
+}
+
+fn walk(root: &Path, dir: &Path, missing: &mut Vec<String>) -> io::Result<()> {
+    walk_with(root, dir, missing, &mut |_| {})
 }
 
 pub fn check(data: &Path) {
@@ -97,12 +107,30 @@ pub fn check(data: &Path) {
 
 #[test]
 fn store_manifest_walk_skips_managed_trees_and_vanished_directories() {
-    use std::os::unix::ffi::OsStrExt as _;
     let root = tempfile::tempdir().unwrap();
     let tree = root.path().join("accounts/one/sdk");
     std::fs::create_dir_all(&tree).unwrap();
-    // Names inside a managed tree need not even be Unicode.
-    std::fs::write(tree.join(std::ffi::OsStr::from_bytes(&[0xff])), []).unwrap();
+    std::fs::write(tree.join("inside-managed"), []).unwrap();
+    // APFS on macOS requires valid UTF-8 filenames and rejects raw bytes with EILSEQ;
+    // elsewhere also prove non-Unicode names inside a managed tree are never inspected.
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::fs::write(tree.join(std::ffi::OsStr::from_bytes(&[0xff])), []).unwrap();
+    }
+    let mut visited = Vec::new();
+    let mut missing = Vec::new();
+    walk_with(root.path(), root.path(), &mut missing, &mut |dir| {
+        visited.push(dir.to_path_buf());
+    })
+    .unwrap();
+    assert!(missing.is_empty(), "{missing:?}");
+    assert!(visited.contains(&root.path().join("accounts/one")));
+    assert!(
+        !visited.contains(&tree),
+        "managed tree {} must not be walked: {visited:?}",
+        tree.display()
+    );
     check(root.path());
     walk(root.path(), &root.path().join("gone"), &mut Vec::new()).unwrap();
     assert!(present::<()>(Err(io::ErrorKind::PermissionDenied.into())).is_err());

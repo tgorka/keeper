@@ -81,8 +81,23 @@ export function registerLegacySessionsRedirect(handler: () => void): void {
   legacySessionsRedirect = handler;
 }
 
+/**
+ * What stands between a press and another view: the room the view stands in (D-123) asks the view first, and then lets `go`. While
+ * nobody has to be asked it goes at once. `view` is where `go` leads. Every way to a view leads through {@link PrimaryViewState.setView}, so none passes it by.
+ */
+type ViewDoor = (go: () => void, view: PrimaryView) => void;
+let viewDoor: ViewDoor | null = null;
+
+/** Holds the way to another view until the answer is called. */
+export function holdViewDoor(door: ViewDoor): () => void {
+  viewDoor = door;
+  return () => {
+    if (viewDoor === door) viewDoor = null;
+  };
+}
+
 /** The vanilla store instance, created once at module load and shared app-wide. */
-export const primaryViewStore = createStore<PrimaryViewState>()((set) => ({
+export const primaryViewStore = createStore<PrimaryViewState>()((set, get) => ({
   view: "inbox",
   setView: (view) => {
     if ((view as string) === "sessions") {
@@ -93,7 +108,9 @@ export const primaryViewStore = createStore<PrimaryViewState>()((set) => ({
       }
       return;
     }
-    set({ view });
+    const go = () => set({ view });
+    if (viewDoor === null || get().view === view) go();
+    else viewDoor(go, view);
   },
 }));
 

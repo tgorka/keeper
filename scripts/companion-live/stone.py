@@ -395,3 +395,87 @@ def asked_about(world):
 for one in (stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about):
     one.world = Stone
 SCENARIOS = [stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about]
+
+
+def stone_after_window(world):
+    """The separate window was the last choice; it is closed and keeper starts
+    again. What is pressed on the Companion's stone first after that start is
+    done: a row opens the window, and "Open on the stone" stands on the stone at
+    the first press of a mouse that moves to it and does not wait. A press that
+    comes with the buttons chooses the row under them, and the next one is the
+    button's; where the pointer never moved the stone says so first."""
+    [first] = world.begin(PICNIC)
+    world.opened(first)
+    row = world.map_row("Plan the picnic")
+    act = "[...document.querySelectorAll('.place-stone-act')].find((e) => /^Open on the stone/.test(e.textContent.trim()))"
+
+    def anew():
+        world.tap(world.named("Separate window"))
+        world.state("ready", place="window")
+        wait("the window", lambda: world.windows("Companion"))
+        time.sleep(1)
+        world.close("Companion")
+        world.close("keeper")
+        world.app.wait(20)
+        world.keeper()
+        world.place_on_map("Companion")
+        time.sleep(1)
+
+    def places():
+        """On the row's words, and on its button."""
+        world.run("xdotool", "windowactivate", "--sync", world.windows("keeper")[-1])
+        time.sleep(0.5)
+        left, top = world.corner()
+        x, y, width, height = world.box(row)
+        words = left + round(x + 60), top + round(y + height / 2)
+        x, y, width, height = world.box(act)
+        return words, (left + round(x + width / 2), top + round(y + height / 2))
+
+    def button():
+        """As a hand does it: to the row, on to the button in some 0.3 s, and pressed."""
+        (x, y), (to_x, to_y) = places()
+        way = ["mousemove", x, y, "sleep", 0.2]
+        for step in range(1, 13):
+            way += ["mousemove", round(x + (to_x - x) * step / 12), round(y + (to_y - y) * step / 12), "sleep", 0.025]
+        world.run("xdotool", *way, "click", 1)
+
+    def the_rows():
+        time.sleep(1)
+        said = world.own(f"({row}).closest('.place-row').className")
+        assert "journey-face-row-selected" in said, said
+        same(world.state()["state"], "none", "nothing opened")
+
+    def on_stone():
+        world.state("ready", place="inside")
+        wait("the conversation's stone", lambda: world.own(STANDS))
+
+    for turn in ("the button", "the row, then the button", "too soon, and again", "never moved, told, and again"):
+        print(" ", turn)
+        anew()
+        if turn == "the button":
+            button()
+        elif turn.startswith("the row"):
+            world.twice(row)
+            world.state("ready", place="window")
+            wait("the window the row opened", lambda: world.windows("Companion"))
+            time.sleep(1)
+            button()
+        else:
+            words, there = places()
+            # Two moves at once come to the page as one, which never left where it began.
+            began = ["mousemove", *words, "sleep", 0.05] if turn.startswith("too soon") else []
+            world.run("xdotool", *began, "mousemove", *there, "click", 1)
+            the_rows()
+            if turn.startswith("never"):
+                world.run("xdotool", "click", 1)
+                says = wait("why nothing opened", lambda: world.text(".place-stone-refusal"), 5)
+                print("  the stone says:", says)
+                assert "was not pressed yet" in says, says
+                world.shot("told")
+                the_rows()
+            world.run("xdotool", "click", 1)
+        on_stone()
+
+
+SCENARIOS.append(stone_after_window)
+stone_after_window.world = Stone

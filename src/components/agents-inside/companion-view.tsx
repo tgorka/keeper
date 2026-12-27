@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useListFolded } from "@/hooks/use-companion-inside";
+import { conversationKey, isFresh } from "@/lib/conversation-key";
 import { useCompanion } from "@/lib/stores/companion";
 import { foldCompanion, useCompanionInside } from "@/lib/stores/companion-inside";
 import { useNewestToast } from "@/lib/stores/newest-toast";
@@ -27,7 +28,10 @@ function Announced() {
   const [said, setSaid] = useState("");
   useEffect(() => {
     if (active === null) return;
-    const needs = active.rows.filter(({ state }) => state === "needs_you").map(({ id }) => id);
+    // One of an older list needed them then; whether it does now nobody knows.
+    const needs = active.rows
+      .filter((row) => row.state === "needs_you" && isFresh(row))
+      .map(conversationKey);
     const had = known.current;
     known.current = new Set(needs);
     if (had === null) return;

@@ -1,5 +1,6 @@
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { requestedPlaceStore, resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { homeVm } from "@/test/home-vm";
@@ -13,6 +14,7 @@ import {
   companionWhere,
   detachCompanion,
   followCompanionInside,
+  followKeys,
   inClient,
   onceReleased,
   openCompanion,
@@ -24,11 +26,14 @@ import {
   showCompanion,
   shrinkCompanion,
   standOnStone,
+  standsNow,
   stoneAnew,
   toggleCompanion,
+  useShrunk,
 } from "./companion-inside";
 import { homeStore } from "./hidden-views";
 import { openPinnedConversation, resetPinnedCompanionForTest } from "./pinned-companion";
+import { platformStore } from "./platform";
 import { primaryViewStore, RIVER_VIEW } from "./primary-view";
 
 const last = <T>(all: readonly T[]): T | undefined => all[all.length - 1];
@@ -373,6 +378,24 @@ describe("the map's stone", () => {
     expect(state()).toMatchObject({ onStone: true, full: false, refusal: null });
   });
 
+  it("is on nobody's stone under a view of keeper's, and one key there changes no preference", async () => {
+    await follow();
+    await openCompanion({ threadId: "t-1" }, { where: "stone" });
+    const off = standOnStone();
+    expect(standsNow()).toBe("stone");
+    primaryViewStore.setState({ view: "sync" });
+    expect(standsNow()).toBe("here");
+    const { result } = renderHook(useShrunk);
+    expect(result.current).toBe(true);
+    toggleCompanion();
+    expect(view()).toBe(COMPANION_VIEW);
+    expect(state().full).toBe(false);
+    // And back to the view it was pressed in.
+    toggleCompanion();
+    expect(view()).toBe("sync");
+    off();
+  });
+
   it("tells a press from a step back, once", async () => {
     await follow();
     // A map that is on screen forgets by itself what it kept of the stone. One nobody came to stand for,
@@ -389,6 +412,13 @@ describe("the map's stone", () => {
     await openCompanion({ threadId: "t-2" }, { where: "stone" });
     requestedPlaceStore.setState(({ seq }) => ({ placeId: null, seq: seq + 1 }));
     expect(stoneAnew()).toBe(false);
+    // Under a view of keeper's the stone stands there still: its flag opens nothing with the map.
+    const off = standOnStone();
+    primaryViewStore.setState({ view: "sync" });
+    await openCompanion({ threadId: "t-2" }, { where: "stone" });
+    expect(view()).toBe(RIVER_VIEW);
+    expect(stoneAnew()).toBe(false);
+    off();
   });
 
   it("has the person in the client in all three, by what stands on the screen", async () => {
@@ -555,11 +585,18 @@ it("gives the conversation a window of its own and takes it back", async () => {
 });
 
 describe("a key that is held", () => {
-  const key = (type: string, code: string, repeat = false) =>
-    window.dispatchEvent(new KeyboardEvent(type, { code, key: code, repeat }));
+  let offKeys = () => {};
+  beforeEach(() => {
+    offKeys = followKeys();
+  });
+  afterEach(() => {
+    offKeys();
+    platformStore.setState(platformStore.getInitialState(), true);
+  });
+  const key = (type: string, code: string, repeat = false, metaKey = false) =>
+    window.dispatchEvent(new KeyboardEvent(type, { code, key: code, repeat, metaKey }));
 
-  it("is let go before the client gets the keyboard", async () => {
-    await follow();
+  it("is let go before the client gets the keyboard", () => {
     const run = vi.fn();
     key("keydown", "Enter");
     onceReleased(run);
@@ -569,11 +606,61 @@ describe("a key that is held", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
-  it("went down in the client: its repeats here hold nothing back", async () => {
-    await follow();
+  it("went down in the client: its repeats here hold nothing back", () => {
     key("keydown", "F6", true);
     const run = vi.fn();
     onceReleased(run);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("went down with Command: a Mac says it is up with Command alone, and Caps Lock never", () => {
+    const run = vi.fn();
+    key("keydown", "CapsLock");
+    key("keydown", "Enter");
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run, "Enter was down before it, and is").not.toHaveBeenCalled();
+    key("keyup", "Enter");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps other modifiers and a second Command key held on a Mac until they go up", () => {
+    const run = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "ShiftLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run, "Shift is still down").not.toHaveBeenCalled();
+    key("keyup", "ShiftLeft");
+    expect(run).toHaveBeenCalledTimes(1);
+
+    const run2 = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "MetaRight", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run2);
+    key("keyup", "MetaLeft");
+    expect(run2, "the other Command key is still down").not.toHaveBeenCalled();
+    key("keyup", "MetaRight");
+    expect(run2).toHaveBeenCalledTimes(1);
+  });
+
+  it("went down with the logo key on Linux, which says when each is up", () => {
+    platformStore.setState({
+      desktop: { chord: "linux" } as NonNullable<
+        ReturnType<typeof platformStore.getState>["desktop"]
+      >,
+    });
+    const run = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run).not.toHaveBeenCalled();
+    key("keyup", "KeyK");
     expect(run).toHaveBeenCalledTimes(1);
   });
 });

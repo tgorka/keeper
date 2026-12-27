@@ -17,7 +17,7 @@
  */
 
 import { useCommandState } from "cmdk";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Command,
   CommandDialog,
@@ -26,6 +26,7 @@ import {
   CommandInput,
   CommandList,
 } from "@/components/ui/command";
+import { useReturnFocus } from "@/hooks/use-return-focus";
 import { useTelemetryOpening } from "@/hooks/use-telemetry";
 import { offeredResults } from "@/lib/action-views";
 import { readChord } from "@/lib/chord";
@@ -74,29 +75,10 @@ export function CommandPalette() {
   // The cmdk-highlighted item's value (a chat id or action id), tracked in a ref so
   // the keydown handler can read the current selection synchronously for ⌘Enter.
   const selectedValue = useRef("");
-  // Remember the element focused before the palette opened so dismissing via
-  // Escape returns focus there (CommandPalette has no `<DialogTrigger>`).
-  const returnFocusRef = useRef<HTMLElement | null>(null);
-  const dispatchedRef = useRef(false);
+  // Dismissed, the palette gives the focus back to where it was opened from.
+  const { onCloseAutoFocus, leadsElsewhere } = useReturnFocus(isOpen);
 
   const { mode, needle } = useMemo(() => parseInput(value), [value]);
-
-  useLayoutEffect(() => {
-    if (isOpen) {
-      dispatchedRef.current = false;
-      const active = document.activeElement;
-      // Preserve the original return target if the palette reopens while
-      // focus is still inside a dialog (e.g. a rapid close/reopen < 100 ms).
-      if (
-        active instanceof HTMLElement &&
-        active.closest('[data-slot="dialog-content"]') !== null
-      ) {
-        return;
-      }
-      returnFocusRef.current =
-        active instanceof HTMLElement && active !== document.body ? active : null;
-    }
-  }, [isOpen]);
 
   // Reset the input whenever the palette opens so it never reopens pre-filled.
   useEffect(() => {
@@ -157,22 +139,22 @@ export function CommandPalette() {
   // inbox first (same reason as peek) so the conversation is visible from any view.
   const openChat = useCallback(
     (chat: PaletteChatVm) => {
-      dispatchedRef.current = true;
+      leadsElsewhere();
       peekChat(chat);
       close();
     },
-    [close, peekChat],
+    [close, leadsElsewhere, peekChat],
   );
 
   // Dispatch an action by id with the open-chat context, then close.
   const runAction = useCallback(
     async (id: string) => {
-      dispatchedRef.current = true;
+      leadsElsewhere();
       const ctx = roomsStore.getState().selected;
       close();
       await dispatchPaletteAction(id, ctx);
     },
-    [close],
+    [close, leadsElsewhere],
   );
 
   const hasRoomResults = results.contacts.length > 0 || results.chats.length > 0;
@@ -185,14 +167,7 @@ export function CommandPalette() {
     <CommandDialog
       open={isOpen}
       onOpenChange={onOpenChange}
-      onCloseAutoFocus={(event) => {
-        const target = returnFocusRef.current;
-        returnFocusRef.current = null;
-        if (!dispatchedRef.current && target?.isConnected) {
-          event.preventDefault();
-          target.focus({ preventScroll: true });
-        }
-      }}
+      onCloseAutoFocus={onCloseAutoFocus}
       className="w-[640px] max-w-[640px]"
     >
       <Command

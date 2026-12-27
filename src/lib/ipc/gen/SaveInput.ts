@@ -3,4 +3,9 @@
 /**
  * `companion.save`'s input.
  */
-export type SaveInput = { threadId: string, };
+export type SaveInput = { threadId: string, 
+/**
+ * The environment that holds the conversation: another than this device's
+ * own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+ */
+environmentId?: string, };

@@ -39,6 +39,8 @@ export interface Indexed {
   rows: readonly SavedRecording[];
   total: number;
   inDrive: ReadonlyMap<string, number>;
+  /** Each drive's newest indexed page, by profile id, so an older drive is not doubted when another fills the top page. */
+  byDrive?: ReadonlyMap<string, readonly SavedRecording[]>;
 }
 
 const EVERY = {
@@ -57,12 +59,17 @@ export async function readIndex(profiles: readonly RecordingProfileVm[]): Promis
   const { rows, total } = await searchRecordings(EVERY);
   const keptIn = new Map<string, string>();
   const inDrive = new Map<string, number>();
+  const byDrive = new Map<string, SavedRecording[]>();
   if (rows.length > 0) {
     await Promise.all(
       profiles.map(async ({ id }) => {
         try {
           const found = await searchRecordings({ ...EVERY, profileId: id });
           inDrive.set(id, found.total);
+          byDrive.set(
+            id,
+            found.rows.map((hit) => ({ ...hit, profileId: id })),
+          );
           for (const { sessionId } of found.rows) keptIn.set(sessionId, id);
         } catch (raw) {
           // Its recordings are matched by where they lie alone.
@@ -75,6 +82,7 @@ export async function readIndex(profiles: readonly RecordingProfileVm[]): Promis
     rows: rows.map((hit) => ({ ...hit, profileId: keptIn.get(hit.sessionId) ?? null })),
     total,
     inDrive,
+    byDrive,
   };
 }
 
@@ -148,16 +156,23 @@ export function joined(
   const add = (hit: SavedRecording, ms: number | null) =>
     list.push({ hit, ms: ms ?? Number.NEGATIVE_INFINITY });
   let { total } = index;
-  const taken = new Set<SavedRecording>();
+  const taken = new Set<string>();
 
   for (const at of drives) {
     if (at.profileId === null) continue;
     const profile = profiles.find(({ id }) => id === at.profileId);
     const root = profile?.subfolder ?? "";
     const known = new Map<string, SavedRecording>();
-    for (const hit of index.rows) {
-      if (hit.profileId === at.profileId) known.set(spelled(`${root}/${hit.relativePath}`), hit);
+    const ofDrive =
+      index.byDrive?.get(at.profileId) ??
+      index.rows.filter((hit) => hit.profileId === at.profileId);
+    let oldestIndexed = Number.POSITIVE_INFINITY;
+    for (const hit of ofDrive) {
+      known.set(spelled(`${root}/${hit.relativePath}`), hit);
+      oldestIndexed = Math.min(oldestIndexed, hit.startedTs ?? Number.NEGATIVE_INFINITY);
     }
+    const indexCut =
+      ofDrive.length > 0 && (index.inDrive.get(at.profileId) ?? ofDrive.length) > ofDrive.length;
     // Of two folders with one recording from elsewhere each side may have taken another: its id says it.
     const same = (id: string | undefined) =>
       id === undefined ? undefined : [...known].find(([, hit]) => hit.sessionId === id);
@@ -166,7 +181,7 @@ export function joined(
       index.rows.find(
         (hit) =>
           hit.profileId === null &&
-          !taken.has(hit) &&
+          !taken.has(hit.sessionId) &&
           (profile === undefined || hit.absolutePath.startsWith(`${profile.recordingsRoot}/`)) &&
           `/${spelled(hit.absolutePath)}`.endsWith(`/${folder}`),
       );
@@ -181,8 +196,14 @@ export function joined(
       oldest = Math.min(oldest, ms ?? Number.NEGATIVE_INFINITY);
       if (hit === undefined) {
         add(ofRows(at, row), ms);
+        // Folder names carry minute precision while `startedTs` has seconds; treat equal-minute
+        // boundary rows on a truncated index page as beyond the page rather than doubtful.
+        const beyondIndexPage =
+          indexCut && ms !== null && Math.floor(ms / 60_000) <= Math.floor(oldestIndexed / 60_000);
         // Of one from elsewhere its document is enough for the index, and that is on this device.
-        if (row.here || row.outside) doubtful.push(`${at.profileId}/${folder}`);
+        if ((row.here || row.outside) && !beyondIndexPage) {
+          doubtful.push(`${at.profileId}/${folder}`);
+        }
       } else {
         const { domain, profileId } = at;
         const named = spelled(row.folder);
@@ -192,7 +213,7 @@ export function joined(
         const entry = row.folderId;
         const inDrive = placeOf(at, row);
         add({ ...hit, domain, profileId, elsewhere: !here, entry, inDrive }, hit.startedTs ?? ms);
-        taken.add(hit);
+        taken.add(hit.sessionId);
         found += 1;
         known.delete(folder);
         // Written anew by its source, under another name now, or its sound came since: the index has
@@ -213,7 +234,7 @@ export function joined(
       // Its document is here and its audio is in no folder of the drive: that is no recording.
       if (hit.outside?.here === false && !cut && !at.unread) {
         nowhere += 1;
-        taken.add(hit);
+        taken.add(hit.sessionId);
         continue;
       }
       if (!cut || (hit.startedTs ?? Number.NEGATIVE_INFINITY) > oldest) {
@@ -221,13 +242,13 @@ export function joined(
         if (!at.unread) doubtful.push(`${at.profileId}/${folder}`);
       }
       add({ ...hit, domain: at.domain }, hit.startedTs);
-      taken.add(hit);
+      taken.add(hit.sessionId);
     }
     const inIndex = index.inDrive.get(at.profileId) ?? found + nowhere;
     // The index lists a page: it may hold more of the drive than was compared here.
     total += Math.max(at.total + unsent, inIndex - nowhere) - inIndex;
   }
-  for (const hit of index.rows) if (!taken.has(hit)) add(hit, hit.startedTs);
+  for (const hit of index.rows) if (!taken.has(hit.sessionId)) add(hit, hit.startedTs);
 
   list.sort((a, b) => (a.ms === b.ms ? 0 : b.ms - a.ms));
   return {

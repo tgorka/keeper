@@ -63,6 +63,7 @@
   "keeper-testkit": "provider",
   "keeper-vault": "leaf",
   "keeper-sealed": "provider",
+  "keeper-key": "provider",
   "keeper-wire": "transport",
   "keeper-wire-api": "transport",
   "keeper-transcribe": "composition-root"

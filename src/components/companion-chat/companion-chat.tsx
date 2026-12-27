@@ -344,7 +344,8 @@ function useConversationAudience(
   const told = useCompanion((state) => state.told);
   const storeRow = useCompanion(
     (state) =>
-      state.active?.rows.find((row) => row.id === threadId) ??
+      // Another machine may hold one of the same id: the chat is of this device's.
+      state.active?.rows.find((row) => row.id === threadId && row.machine.here) ??
       state.other?.page?.rows.find((row) => row.id === threadId) ??
       null,
   );

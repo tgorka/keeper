@@ -9,6 +9,7 @@
 import { type CoreWatch, coreClient } from "@/lib/core";
 import type { DomainVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { afterQuiet } from "@/lib/quiet";
 import { AGAIN_MS, CHANGED_WAIT_MS } from "./drive-folders";
 import { type ModuleNodes, NO_NODES, type NodeAt, type SettingsNode } from "./module-nodes";
 
@@ -26,6 +27,8 @@ interface Drive extends DomainVm {
   /** It moved, and the read for that is set. */
   moved: boolean;
   timer: ReturnType<typeof setTimeout> | undefined;
+  /** Its time came while it was quiet: takes the read back that waits for the end of that. */
+  held(): void;
 }
 
 const waitAfter = (tries: number) => AGAIN_MS[Math.min(tries, AGAIN_MS.length - 1)];
@@ -101,7 +104,11 @@ export function followNodes(
 
   const readIn = (drive: Drive, ms: number) => {
     clearTimeout(drive.timer);
-    drive.timer = setTimeout(() => void read(drive), ms);
+    drive.held();
+    // Until it is read it stays set, so whatever comes while it is quiet is one read after it.
+    drive.timer = setTimeout(() => {
+      drive.held = afterQuiet(() => void read(drive));
+    }, ms);
   };
   /** Something failed: ask again, unless that is set already. */
   const again = (drive: Drive) => {
@@ -176,6 +183,7 @@ export function followNodes(
             tries: 0,
             moved: false,
             timer: undefined,
+            held: () => {},
           }));
           for (const drive of drives) void read(drive);
           if (drives.length === 0) later();
@@ -194,6 +202,7 @@ export function followNodes(
     clearTimeout(listing);
     for (const drive of drives) {
       clearTimeout(drive.timer);
+      drive.held();
       drive.watch?.stop();
     }
   };

@@ -19,6 +19,9 @@ pub const SUN_PATH_BYTES: usize = if cfg!(target_os = "macos") { 104 } else { 10
 pub const WIRE_DIR: &str = "wire";
 /// The socket's file name.
 pub const SOCKET_FILE: &str = "wire.sock";
+/// The file name of the private line to the program that keeps the key (D-118,
+/// AD-12). It lies beside [`SOCKET_FILE`] and carries none of its operations.
+pub const KEY_SOCKET_FILE: &str = "key.sock";
 
 /// Why the place refuses.
 #[derive(Debug)]
@@ -97,6 +100,12 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join(WIRE_DIR).join(SOCKET_FILE)
 }
 
+/// `<data dir>/wire/key.sock`.
+#[must_use]
+pub fn key_socket_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(WIRE_DIR).join(KEY_SOCKET_FILE)
+}
+
 /// The path's bytes and its NUL must fit `sun_path` (104 on macOS, 108 on
 /// Linux). A path that does not is refused, never shortened or moved.
 pub fn check_path_len(socket: &Path) -> Result<(), PlaceError> {
@@ -159,24 +168,39 @@ fn checked_dir(dir: &Path) -> Result<Option<std::fs::Metadata>, PlaceError> {
 /// with a wider mode to 0700 and check again, refuse a symlink or another
 /// owner's. Returns the socket's path, its length checked.
 pub fn prepare_wire_dir(data_dir: &Path) -> Result<PathBuf, PlaceError> {
-    let socket = socket_path(data_dir);
+    prepare_wire_dir_for(data_dir, SOCKET_FILE)
+}
+
+/// [`prepare_wire_dir`] for [`KEY_SOCKET_FILE`].
+pub fn prepare_wire_dir_for_key(data_dir: &Path) -> Result<PathBuf, PlaceError> {
+    prepare_wire_dir_for(data_dir, KEY_SOCKET_FILE)
+}
+
+fn prepare_wire_dir_for(data_dir: &Path, file: &str) -> Result<PathBuf, PlaceError> {
+    let socket = data_dir.join(WIRE_DIR).join(file);
     check_path_len(&socket)?;
     let dir = data_dir.join(WIRE_DIR);
+    if checked_dir(&dir)?.is_none() {
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {}
+            // Another process of keeper's (e.g. keeperd and keeper-key) may
+            // create `wire/` at the same moment; verify what stands there below.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io(&dir)(error)),
+        }
+    }
     match checked_dir(&dir)? {
+        Some(meta) if meta.mode() & 0o777 != 0o700 => {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(io(&dir))?;
+        }
+        Some(_) => return Ok(socket),
         None => {
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&dir)
-                .map_err(io(&dir))?;
-            // The umask can only narrow 0700; set it exactly all the same.
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(io(&dir))?;
+            return Err(PlaceError::DirUnsafe {
+                path: dir,
+                reason: "disappeared",
+            })
         }
-        Some(meta) if meta.mode() & 0o077 != 0 => {
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(io(&dir))?;
-        }
-        Some(_) => {}
     }
     match checked_dir(&dir)? {
         Some(meta) if meta.mode() & 0o077 == 0 => Ok(socket),
@@ -194,8 +218,17 @@ pub fn prepare_wire_dir(data_dir: &Path) -> Result<PathBuf, PlaceError> {
 /// The client's side, before dialling: the data directory and `wire/` pass
 /// the server's checks, and the path fits. Nothing is created or changed.
 pub fn check_for_dial(data_dir: &Path) -> Result<PathBuf, PlaceError> {
+    check_for_dial_to(data_dir, SOCKET_FILE)
+}
+
+/// [`check_for_dial`] for [`KEY_SOCKET_FILE`].
+pub fn check_for_key_dial(data_dir: &Path) -> Result<PathBuf, PlaceError> {
+    check_for_dial_to(data_dir, KEY_SOCKET_FILE)
+}
+
+fn check_for_dial_to(data_dir: &Path, file: &str) -> Result<PathBuf, PlaceError> {
     check_data_dir(data_dir)?;
-    let socket = socket_path(data_dir);
+    let socket = data_dir.join(WIRE_DIR).join(file);
     check_path_len(&socket)?;
     let dir = data_dir.join(WIRE_DIR);
     match checked_dir(&dir)? {

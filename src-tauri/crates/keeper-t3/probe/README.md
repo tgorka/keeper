@@ -22,6 +22,19 @@ them to `../tests/fixtures/`:
   e-mail, a real port — and replace it;
 - run `cargo nextest run -p keeper-t3` and `bun run check:secrets`.
 
+`linked.ts` records what two servers linked to each other answer: keeper's second credential, `/mcp`, and the socket's word on a
+machine that stands still, refuses the link or whose link ran out (`mcp-*`, `ws-linked-thread-*`, `claims-linked.json`):
+
+    bun linked.ts --server /path/to/t3
+
+## Two linked machines (AA/AD-11)
+
+    probe/linked.sh --server /path/to/t3
+
+runs the ignored `live_linked` test in the same sandbox: it starts `alder` and `birch` itself, links them, and shows birch's
+conversations through keeper's module; then birch stands still, comes back, takes the link back, and the link runs out; then both
+credentials are given back. Links are read once a minute, so it takes some three minutes.
+
 ## The live test (OKR-1)
 
     probe/live.sh --server /path/to/t3 [--port 3792]

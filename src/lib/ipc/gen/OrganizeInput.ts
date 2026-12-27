@@ -4,7 +4,12 @@ import type { OrganizeChange } from "./OrganizeChange";
 /**
  * `companion.organize`'s input.
  */
-export type OrganizeInput = { threadId: string, change: OrganizeChange, 
+export type OrganizeInput = { threadId: string, 
+/**
+ * The environment that holds the conversation: another than this device's
+ * own is refused ([`OTHER_MACHINE`]); without it this device's is meant.
+ */
+environmentId?: string, change: OrganizeChange, 
 /**
  * Until when a snooze lasts; only with `snooze`.
  */
