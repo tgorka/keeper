@@ -341,7 +341,7 @@ separate windows are a computer’s alone (D-116).
 While no server answers the map says **Offline** under the breadcrumb, and names a drive that does not answer when the others
 do. What it shows then is what the device has.
 
-On a tablet held sideways the map has the whole screen, where that is at least 940 by 772 points; a smaller one keeps the
+On a tablet held sideways the map has the whole screen, where that is at least 940 by 684 points; a smaller one keeps the
 bar with the way back. Under the breadcrumb are the way to the menu and **New page**,
 which makes a page and opens it in Keeperbook, also without a connection: in the notebook you stand on, else on the drive you
 stand on, in the notebook you used last there. Where that drive cannot be written, or on All drives, it is the drive Keeperbook

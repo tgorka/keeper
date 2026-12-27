@@ -158,6 +158,13 @@ are (`env(safe-area-inset-*)`, `--safe-*` in `src/index.css`), and whatever a pe
 stands off them. Two cases walk from the first start to the shelf, one with the gestures and one
 with a taskbar, and find no button under the bar on any step.
 
+A person can also set a larger display and a larger text (Samsung: Screen zoom, Font size), and
+keeper has less room then. A third case walks the first start at the largest display with a large
+text, and the walk's `f3` looks at a page, Settings, the map and the shelf at each of `SIZES`
+(display densities and text sizes, `320:1.0,360:1.3`), sideways and upright: nothing may be cut,
+covered or out of a finger's reach (`assets/whole.js`). The map is the smaller one, without *New
+Keeperbook page*, where the wide one does not fit (`use-wide-map.ts`).
+
 With `WALK_LINK='keeper://agents/pair?server=…&code=…'` the script runs `KeeperbookWalkTest`
 instead: one person's way from a keeper nobody has used, started by that link and paired
 with its server, to a page written with the pen, and to the same page after keeper was
@@ -166,6 +173,17 @@ throwaway server with one drive the person may write and no page in it, and it c
 keeper's data, so it runs on an emulator only. A server on this computer is within its reach
 at `http://127.0.0.1:<port>` after `adb reverse tcp:<port> tcp:<port>`, and its object store
 the same way.
+
+A throwaway server makes no river map. Before the first case that needs one the script therefore puts
+the drive's own folders and pages on the device's map, and sixty made-up notes
+(`scripts/android-map-rows.py`, an emulator only).
+
+## The system's bars
+
+Android draws its clock and the line at the foot over keeper, in dark or in light signs, and takes the
+device's day for both at keeper's start. keeper's own day, a page's paper and a dark menu change while
+it is open, so the page looks at the colour under them (`src/lib/system-bars.ts`) and says it at every
+change (`system_bars`, `PagePlugin.kt`).
 
 ## The keyboard
 
@@ -207,6 +225,14 @@ Keeperbook is keeper: one package, one sign-in, one copy of each drive (story 4.
   buffer can fail. Each answer of `wet_ink` and the event `wet-ink://state` say whether a stroke
   that begins now would show, with a number that rises: the page believes the higher one,
   and draws the wet stroke itself while the layer is off.
+
+- **Choices that last.** "Pen only" and the pen's settings lie in the page's cookies, which the WebView
+  writes to the disk up to half a minute later. They are written at once (`choices_keep`,
+  `PagePlugin.kt`), so that a keeper that is ended the next moment still knows them. The page's other
+  small choices are written when keeper goes behind another app.
+- **Back under the pen.** The hand that holds the pen can cause Android's Back. While the pen lies on
+  the paper Back does nothing at all, and what is being written stays; after the lift it closes what
+  the page has open, then the page. Escape still gives up what is under way.
 
 ## Sign and sideload
 
