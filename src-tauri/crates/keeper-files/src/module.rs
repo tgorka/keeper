@@ -162,13 +162,25 @@ fn small(at: &std::path::Path, most: u64) -> Option<Vec<u8>> {
 
 impl keeper_private::Texts for ToJudge {
     fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
+        if keeper_private::deadline_over() {
+            return None;
+        }
         let files = self.open(at)?;
         files.read_here(at.entry, content, most)
     }
 
     fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {
+        if keeper_private::deadline_over() {
+            return None;
+        }
         let files = self.open(at)?;
+        if keeper_private::deadline_over() {
+            return None;
+        }
         let entry = files.entry(at.entry).ok()??;
+        if keeper_private::deadline_over() {
+            return None;
+        }
         let fetched = files.obtain_body(&entry, content, size, &mut |_| {}, &|content| {
             files.now_theirs(content);
         });
@@ -5306,5 +5318,295 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bound_folder_read_here_aborts_parent_walk_on_deadline() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        use keeper_ports::{
+            BlobBody, CommandResult, Covered, Delivery, Peer, RefusedCommit, Replica, ReplicaError,
+            ReplicaState, RowOp, RowWrites, RowsAt, Source, Unit, UploadRefusal, WindowBase,
+            WindowState,
+        };
+        use keeper_testkit::tables::Tables;
+        use serde_json::{Map, Value};
+        use sha2::{Digest as _, Sha256};
+
+        struct ParentCancellingReplica {
+            inner: Arc<Tables>,
+            off: Arc<AtomicBool>,
+            target_parent: String,
+            parent_lookups: Arc<AtomicUsize>,
+            after_cancel: Arc<AtomicUsize>,
+        }
+
+        impl Replica for ParentCancellingReplica {
+            fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+                self.inner.mutate(ops)
+            }
+            fn query(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                if self.off.load(Ordering::SeqCst) {
+                    self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                if sql.contains("FROM files_entries WHERE id = ?")
+                    && params.first().and_then(Value::as_str) == Some(self.target_parent.as_str())
+                    && self.parent_lookups.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    self.off.store(true, Ordering::SeqCst);
+                }
+                self.inner.query(sql, params)
+            }
+            fn query_at(&self, sql: &str, params: &[Value]) -> Result<RowsAt, ReplicaError> {
+                if self.off.load(Ordering::SeqCst) {
+                    self.after_cancel.fetch_add(1, Ordering::SeqCst);
+                }
+                self.inner.query_at(sql, params)
+            }
+            fn query_covered(
+                &self,
+                sql: &str,
+                params: &[Value],
+                base: &WindowBase,
+                units: &[String],
+            ) -> Result<Covered, ReplicaError> {
+                self.inner.query_covered(sql, params, base, units)
+            }
+            fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+                self.inner.subscribe(unit)
+            }
+            fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
+                self.inner.set_window(base, units)
+            }
+            fn window_state(&self, base: &WindowBase) -> Result<WindowState, ReplicaError> {
+                self.inner.window_state(base)
+            }
+            fn set_presence(
+                &self,
+                scope_key: &str,
+                doc: Option<Value>,
+            ) -> Result<(), ReplicaError> {
+                self.inner.set_presence(scope_key, doc)
+            }
+            fn presence(&self, scope_key: &str) -> Result<Vec<Peer>, ReplicaError> {
+                self.inner.presence(scope_key)
+            }
+            fn commit_with_blobs(
+                &self,
+                blobs: Vec<BlobBody>,
+                ops: Vec<RowOp>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.commit_with_blobs(blobs, ops)
+            }
+            fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.fetch_blob(blob)
+            }
+            fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+                self.inner.cached_blob(blob)
+            }
+            fn delivery(&self, commit_id: &str) -> Result<Delivery, ReplicaError> {
+                self.inner.delivery(commit_id)
+            }
+            fn row_writes(
+                &self,
+                table: &str,
+                row_id: &str,
+                field: Option<&str>,
+            ) -> Result<RowWrites, ReplicaError> {
+                self.inner.row_writes(table, row_id, field)
+            }
+            fn refused_commits(&self, table: &str) -> Result<Vec<RefusedCommit>, ReplicaError> {
+                self.inner.refused_commits(table)
+            }
+            fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+                self.inner.granted(table, variable)
+            }
+            fn revoked_units(&self, base: &WindowBase) -> Result<Vec<String>, ReplicaError> {
+                self.inner.revoked_units(base)
+            }
+            fn upload_refusals(&self) -> Vec<UploadRefusal> {
+                self.inner.upload_refusals()
+            }
+            fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+                self.inner.blob_cache_bytes()
+            }
+            fn mutate_superseding(
+                &self,
+                ops: Vec<RowOp>,
+                earlier: Vec<String>,
+            ) -> Result<String, ReplicaError> {
+                self.inner.mutate_superseding(ops, earlier)
+            }
+            fn remote_query(
+                &self,
+                operation_id: &str,
+                params: Value,
+            ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+                self.inner.remote_query(operation_id, params)
+            }
+            fn remote_command(
+                &self,
+                operation_id: &str,
+                request_id: &str,
+                params: Value,
+            ) -> Result<CommandResult, ReplicaError> {
+                self.inner.remote_command(operation_id, request_id, params)
+            }
+            fn sync_now(&self) {
+                self.inner.sync_now()
+            }
+            fn state(&self) -> ReplicaState {
+                self.inner.state()
+            }
+            fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+                self.inner.watch()
+            }
+            fn close(&self) {
+                self.inner.close()
+            }
+            fn join(&self) -> bool {
+                self.inner.join()
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let drive_dir = dir.path().join("drive-notes");
+        let deep_dir = drive_dir.join("a").join("b").join("c").join("d");
+        std::fs::create_dir_all(&deep_dir).expect("dirs");
+        let body = b"Open deep note on disk.\n";
+        std::fs::write(deep_dir.join("deep.md"), body).expect("write note");
+        let cid = format!("sha256:{:x}", Sha256::digest(body));
+
+        let tables = Arc::new(Tables::new());
+        let domain = "mine";
+        let server = "https://hq.example";
+        let root_id = "01J00000000000000000000001";
+        let d1 = "01J00000000000000000000002";
+        let d2 = "01J00000000000000000000003";
+        let d3 = "01J00000000000000000000004";
+        let d4 = "01J00000000000000000000005";
+        let file_id = "01J00000000000000000000006";
+        for (id, parent, name, kind, content, size) in [
+            (root_id, root_id, "notes", "dir", None, None),
+            (d1, root_id, "a", "dir", None, None),
+            (d2, d1, "b", "dir", None, None),
+            (d3, d2, "c", "dir", None, None),
+            (d4, d3, "d", "dir", None, None),
+            (
+                file_id,
+                d4,
+                "deep.md",
+                "file",
+                Some(cid.as_str()),
+                Some(body.len() as u64),
+            ),
+        ] {
+            tables.put(
+                "files_entries",
+                json!({
+                    "id": id,
+                    "parent_id": parent,
+                    "name": name,
+                    "name_fold": name,
+                    "kind": kind,
+                    "domain": domain,
+                    "drive_key": "mine/notes",
+                    "lifecycle": "live",
+                    "content_id": content,
+                    "size": size,
+                    "media_type": null,
+                    "mtime_ms": 1,
+                    "mode": "normal",
+                    "revision": "1",
+                    "created_event_id": "e1",
+                    "updated_event_id": "e1",
+                    "updated_seq": "1",
+                    "author_actor": "ana",
+                    "author_client": "dev1",
+                }),
+            );
+        }
+
+        let off = Arc::new(AtomicBool::new(false));
+        let parent_lookups = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let files_replica: Arc<dyn Replica> = Arc::new(ParentCancellingReplica {
+            inner: Arc::clone(&tables),
+            off: Arc::clone(&off),
+            target_parent: d4.to_owned(),
+            parent_lookups: Arc::clone(&parent_lookups),
+            after_cancel: Arc::clone(&after_cancel),
+        });
+        let files_source = Source {
+            database: domain.to_owned(),
+            replica: Arc::clone(&files_replica),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let layout = crate::Layout::under(&dir.path().join("state"));
+        let store = crate::local::LocalStore::open(&layout.local_db, server, domain).expect("open");
+        store.set_folder("notes", &drive_dir).expect("set folder");
+        drop(store);
+
+        let binding = FilesBinding {
+            server: server.to_owned(),
+            domain: domain.to_owned(),
+            open: Arc::new({
+                let layout = layout.clone();
+                let files_source = files_source.clone();
+                move || {
+                    Files::new(server, files_source.clone(), None, &layout)
+                        .map_err(|e| e.to_string())
+                }
+            }),
+        };
+        let module = FilesModule::new(vec![binding]);
+        let door = module.door(None);
+        // `Door::source()` wraps the raw `tables` handle while `Files::read_here`
+        // traverses parents through its own separate `files_replica` handle.
+        let door_source = Source {
+            database: domain.to_owned(),
+            replica: Arc::clone(&tables) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let lesser = door.source(server, &door_source);
+
+        let err = keeper_private::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&off),
+            || {
+                lesser
+                    .replica
+                    .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            },
+        )
+        .expect_err("bound-folder parent walk must abort on deadline");
+        assert_eq!(err, ReplicaError::Client("search_too_long".to_owned()));
+        assert_eq!(
+            parent_lookups.load(Ordering::SeqCst),
+            1,
+            "expected cancellation during first parent lookup"
+        );
+        assert_eq!(
+            after_cancel.load(Ordering::SeqCst),
+            0,
+            "bound-folder path walk must execute ZERO extra SQL statements after cancel"
+        );
+
+        // Reset `off` and verify the cancelled probe did NOT poison `away` cache:
+        // the very next non-cancelled read judges `deep.md` from disk and shows it.
+        off.store(false, Ordering::SeqCst);
+        let rows = lesser
+            .replica
+            .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            .expect("follow-up query must succeed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], file_id);
     }
 }

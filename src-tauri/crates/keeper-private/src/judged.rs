@@ -367,14 +367,26 @@ impl Judgements {
     /// Judge `bytes`, when they are those of `content`. A text the rule cannot
     /// read to the end of its tags is not open. Returns the plain-text verdict.
     pub(crate) fn judge(&self, content: &str, bytes: &[u8]) -> Option<bool> {
+        if crate::cancel::is_over() {
+            return None;
+        }
         if content != content_id(bytes) {
             return None;
         }
         let verdict = read_bytes(bytes);
-        self.known().insert(content.to_owned(), verdict);
-        self.moved.fetch_add(1, Ordering::AcqRel);
         if let Some(path) = &self.path {
             let mut slot = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            if crate::cancel::is_over() {
+                return None;
+            }
+            {
+                let mut known = self.known();
+                if crate::cancel::is_over() {
+                    return None;
+                }
+                known.insert(content.to_owned(), verdict);
+            }
+            self.moved.fetch_add(1, Ordering::AcqRel);
             if slot.is_none() {
                 match open(path) {
                     Ok((conn, _)) => *slot = Some(conn),
@@ -405,6 +417,12 @@ impl Judgements {
                     );
                 }
             }
+        } else {
+            if crate::cancel::is_over() {
+                return None;
+            }
+            self.known().insert(content.to_owned(), verdict);
+            self.moved.fetch_add(1, Ordering::AcqRel);
         }
         Some(verdict.text)
     }
@@ -413,11 +431,15 @@ impl Judgements {
     /// id and parsing its verdict outside the locks, then persisting all new
     /// verdicts in one SQLite transaction. Reports both newly judged in-memory
     /// contents and how many were durably persisted. Never opens or creates the
-    /// backing SQLite file when nothing new is judged.
+    /// backing SQLite file when nothing new is judged or when an active thread
+    /// deadline has already expired.
     pub(crate) fn judge_batch(&self, items: &[(String, Vec<u8>)]) -> BatchOutcome {
         let mut evaluated: Vec<(String, Verdict)> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
         for (content, bytes) in items {
+            if crate::cancel::is_over() {
+                return BatchOutcome::default();
+            }
             if content == EMPTY || !seen.insert(content.as_str()) {
                 continue;
             }
@@ -426,28 +448,48 @@ impl Judgements {
             }
             evaluated.push((content.clone(), read_bytes(bytes)));
         }
-        if evaluated.is_empty() {
+        if evaluated.is_empty() || crate::cancel::is_over() {
             return BatchOutcome::default();
         }
-        let mut fresh: Vec<(String, Verdict)> = Vec::new();
+        // Fast path: skip the file lock entirely when every item is already known.
         {
-            let mut known = self.known();
-            for (content, verdict) in evaluated {
-                if let std::collections::hash_map::Entry::Vacant(slot) = known.entry(content) {
-                    let key = slot.key().clone();
-                    slot.insert(verdict);
-                    fresh.push((key, verdict));
-                }
+            let known = self.known();
+            if evaluated
+                .iter()
+                .all(|(content, _)| known.contains_key(content.as_str()))
+            {
+                return BatchOutcome::default();
             }
         }
-        if fresh.is_empty() {
-            return BatchOutcome::default();
-        }
-        let judged = fresh.len();
-        self.moved
-            .fetch_add(u64::try_from(judged).unwrap_or(u64::MAX), Ordering::AcqRel);
-        let persisted = if let Some(path) = &self.path {
+        if let Some(path) = &self.path {
+            // Acquire `self.file` before committing into `self.known` so a
+            // caller cancelled while waiting on the database mutex aborts
+            // cleanly without opening `private.db`, writing rows, or stranding
+            // unpersisted entries in memory.
             let mut slot = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            if crate::cancel::is_over() {
+                return BatchOutcome::default();
+            }
+            let mut fresh: Vec<(String, Verdict)> = Vec::new();
+            {
+                let mut known = self.known();
+                if crate::cancel::is_over() {
+                    return BatchOutcome::default();
+                }
+                for (content, verdict) in evaluated {
+                    if let std::collections::hash_map::Entry::Vacant(entry) = known.entry(content) {
+                        let key = entry.key().clone();
+                        entry.insert(verdict);
+                        fresh.push((key, verdict));
+                    }
+                }
+            }
+            if fresh.is_empty() {
+                return BatchOutcome::default();
+            }
+            let judged = fresh.len();
+            self.moved
+                .fetch_add(u64::try_from(judged).unwrap_or(u64::MAX), Ordering::AcqRel);
             if slot.is_none() {
                 match open(path) {
                     Ok((conn, _)) => *slot = Some(conn),
@@ -459,7 +501,7 @@ impl Judgements {
                     }
                 }
             }
-            if let Some(file) = slot.as_mut() {
+            let persisted = if let Some(file) = slot.as_mut() {
                 match persist_batch(file, &fresh) {
                     Ok(()) => judged,
                     Err(error) => {
@@ -472,11 +514,32 @@ impl Judgements {
                 }
             } else {
                 0
+            };
+            return BatchOutcome { judged, persisted };
+        }
+
+        if crate::cancel::is_over() {
+            return BatchOutcome::default();
+        }
+        let mut fresh = 0usize;
+        {
+            let mut known = self.known();
+            for (content, verdict) in evaluated {
+                if let std::collections::hash_map::Entry::Vacant(entry) = known.entry(content) {
+                    entry.insert(verdict);
+                    fresh += 1;
+                }
             }
-        } else {
-            judged
-        };
-        BatchOutcome { judged, persisted }
+        }
+        if fresh == 0 {
+            return BatchOutcome::default();
+        }
+        self.moved
+            .fetch_add(u64::try_from(fresh).unwrap_or(u64::MAX), Ordering::AcqRel);
+        BatchOutcome {
+            judged: fresh,
+            persisted: fresh,
+        }
     }
 }
 
@@ -880,5 +943,74 @@ mod tests {
         let mut both = vec![content_id(b""), content_id(b"a")];
         both.sort();
         assert_eq!(open, both);
+    }
+
+    #[test]
+    fn judge_batch_skips_db_open_and_persist_when_cancelled_while_waiting_on_file_lock() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let home = tempfile::tempdir().expect("home");
+        let path = home.path().join("private.db");
+        let judged = Arc::new(Judgements::at(Some(&path)));
+        let bytes = b"Open words waiting behind file mutex.\n".to_vec();
+        let cid = content_id(&bytes);
+
+        let off = Arc::new(AtomicBool::new(false));
+        let entering = Arc::new(AtomicBool::new(false));
+
+        // Hold the database mutex while a foreground caller attempts `judge_batch`.
+        let guard = judged.file.lock().expect("file lock");
+        let worker_judged = Arc::clone(&judged);
+        let worker_off = Arc::clone(&off);
+        let worker_entering = Arc::clone(&entering);
+        let worker_cid = cid.clone();
+        let worker_bytes = bytes.clone();
+        let handle = std::thread::spawn(move || {
+            crate::with_deadline(
+                Instant::now() + Duration::from_secs(60),
+                worker_off,
+                move || {
+                    worker_entering.store(true, Ordering::Release);
+                    worker_judged.judge_batch(&[(worker_cid, worker_bytes)])
+                },
+            )
+        });
+        while !entering.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Let the worker thread reach `self.file.lock()`, then cancel and release.
+        std::thread::sleep(Duration::from_millis(20));
+        off.store(true, Ordering::Release);
+        drop(guard);
+
+        let outcome = handle.join().expect("worker joined");
+        assert_eq!(
+            outcome,
+            BatchOutcome::default(),
+            "cancelled caller must not persist after acquiring file mutex"
+        );
+        assert!(
+            !path.exists(),
+            "cancelled caller must not create private.db after acquiring file mutex"
+        );
+        assert!(
+            !judged.has(&cid),
+            "cancelled caller must not strand unpersisted verdict in memory"
+        );
+        assert_eq!(judged.moved(), 0);
+
+        // A subsequent uncancelled call creates private.db and persists cleanly.
+        let persisted = judged.judge_batch(&[(cid.clone(), bytes)]);
+        assert_eq!(
+            persisted,
+            BatchOutcome {
+                judged: 1,
+                persisted: 1,
+            }
+        );
+        assert!(path.exists());
+        assert!(judged.has(&cid));
     }
 }

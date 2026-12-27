@@ -51,6 +51,12 @@ pub fn with_deadline<T>(at: Instant, off: Arc<AtomicBool>, f: impl FnOnce() -> T
 }
 
 /// Whether any active deadline on this thread has expired or been cancelled.
+#[must_use]
+pub fn deadline_over() -> bool {
+    is_over()
+}
+
+/// Whether any active deadline on this thread has expired or been cancelled.
 pub(crate) fn is_over() -> bool {
     ACTIVE.with(|stack| {
         let stack = stack.borrow();

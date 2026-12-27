@@ -76,7 +76,7 @@ struct UntilReplica {
 
 impl UntilReplica {
     fn check(&self) -> Result<(), ReplicaError> {
-        if self.until.over() {
+        if self.until.over() || keeper_private::deadline_over() {
             return Err(ReplicaError::Client("search_too_long".to_owned()));
         }
         Ok(())
@@ -256,8 +256,12 @@ fn bounded_source(source: &Source, until: Option<&Until>) -> Source {
     }
 }
 
+fn deadline_over(until: Option<&Until>) -> bool {
+    until.is_some_and(Until::over) || keeper_private::deadline_over()
+}
+
 fn search_error(error: RiverError, until: Option<&Until>) -> OpError {
-    if until.is_some_and(Until::over) {
+    if deadline_over(until) {
         return asked::too_long();
     }
     river_error(error)
@@ -315,7 +319,7 @@ fn search_inner(
     ) {
         return Ok(answer);
     }
-    if until.is_some_and(Until::over) {
+    if deadline_over(until) {
         return Err(asked::too_long());
     }
     let mut question = SearchQuestion {
@@ -338,21 +342,21 @@ fn search_inner(
         let ranking =
             index.and_then(|index| index.rank(&input.target.server, &source.database, &question));
         // An index stops then and answers nothing, which is no index missing.
-        if until.is_some_and(Until::over) {
+        if deadline_over(until) {
             return Err(asked::too_long());
         }
         let Some(ranking) = ranking else {
             let mut answer = by_name(&bounded, input, text, until)?;
             answer.index.problem =
                 index.and_then(|index| index.problem(&input.target.server, &source.database));
-            if until.is_some_and(Until::over) {
+            if deadline_over(until) {
                 return Err(asked::too_long());
             }
             return Ok(answer);
         };
         if scope.is_none() {
             scope = find::scope(&reader, &filters).map_err(|e| search_error(e, until))?;
-            if until.is_some_and(Until::over) {
+            if deadline_over(until) {
                 return Err(asked::too_long());
             }
         }
@@ -373,12 +377,12 @@ fn search_inner(
             answer.index = ranking.index;
             break there;
         }
-        if until.is_some_and(Until::over) {
+        if deadline_over(until) {
             return Err(asked::too_long());
         }
         question.most = question.most.saturating_mul(FURTHER);
     };
-    if until.is_some_and(Until::over) {
+    if deadline_over(until) {
         return Err(asked::too_long());
     }
     let Some(page) = Page::of(&reader, &filters, scope.as_ref(), there, until)
@@ -386,7 +390,7 @@ fn search_inner(
     else {
         return Err(asked::too_long());
     };
-    if until.is_some_and(Until::over) {
+    if deadline_over(until) {
         return Err(asked::too_long());
     }
     answer.hits = page.hits;
@@ -471,7 +475,7 @@ impl Page {
         there: There,
         until: Option<&Until>,
     ) -> Result<Option<Self>, RiverError> {
-        if until.is_some_and(Until::over) {
+        if deadline_over(until) {
             return Ok(None);
         }
         let There {
@@ -500,7 +504,7 @@ impl Page {
         let Some(mut folders) = folders_until(reader, &entries, until)? else {
             return Ok(None);
         };
-        if until.is_some_and(Until::over) {
+        if deadline_over(until) {
             return Ok(None);
         }
         // Read a moment after the ranked were: what went meanwhile is left
@@ -690,7 +694,7 @@ fn by_name(
     text: &str,
     until: Option<&Until>,
 ) -> Result<GraphSearchVm, OpError> {
-    if until.is_some_and(Until::over) {
+    if deadline_over(until) {
         return Err(asked::too_long());
     }
     let text: String = text.chars().take(find::MAX_TEXT).collect();
@@ -699,7 +703,7 @@ fn by_name(
     else {
         return Err(asked::too_long());
     };
-    if until.is_some_and(Until::over) {
+    if deadline_over(until) {
         return Err(asked::too_long());
     }
     let hits = page

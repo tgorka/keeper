@@ -3330,7 +3330,9 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
         inner: Arc<Tables>,
         off: Arc<AtomicBool>,
         mode: CancelOn,
+        cancel_on_trigger: bool,
         matched: Arc<AtomicUsize>,
+        schema_queries: Arc<AtomicUsize>,
         after_cancel: Arc<AtomicUsize>,
     }
 
@@ -3339,13 +3341,22 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
             if self.off.load(Ordering::SeqCst) {
                 self.after_cancel.fetch_add(1, Ordering::SeqCst);
             }
+            if sql.contains("pragma_table_info") {
+                self.schema_queries.fetch_add(1, Ordering::SeqCst);
+            }
             let hit = match self.mode {
                 CancelOn::Schema => sql.contains("pragma_table_info"),
                 CancelOn::Snapshot => is_query_at && sql.contains("AS entries"),
-                CancelOn::OuterMovingRevision => is_query_at && sql.contains("FROM files_entries"),
+                CancelOn::OuterMovingRevision => {
+                    is_query_at
+                        && !sql.contains("json_group_array")
+                        && sql.contains("files_entries")
+                }
             };
             if hit && self.matched.fetch_add(1, Ordering::SeqCst) == 0 {
-                self.off.store(true, Ordering::SeqCst);
+                if self.cancel_on_trigger {
+                    self.off.store(true, Ordering::SeqCst);
+                }
                 return true;
             }
             false
@@ -3470,6 +3481,43 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
         }
     }
 
+    // 0. Control: a moving revision on the actual outer query (not the snapshot
+    // query) genuinely triggers a retry with a second schema discovery read.
+    {
+        let w = World::new();
+        w.file("open1", "root", OPEN, true);
+        let off = Arc::new(AtomicBool::new(false));
+        let matched = Arc::new(AtomicUsize::new(0));
+        let schema_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let source = Source {
+            database: DOMAIN.to_owned(),
+            replica: Arc::new(CountingCancelReplica {
+                inner: Arc::clone(&w.tables),
+                off: Arc::clone(&off),
+                mode: CancelOn::OuterMovingRevision,
+                cancel_on_trigger: false,
+                matched: Arc::clone(&matched),
+                schema_queries: Arc::clone(&schema_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "device".to_owned(),
+        };
+        let lesser = w.door.source(SERVER, &source);
+        let rows = lesser
+            .replica
+            .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+            .expect("retry control must succeed");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(matched.load(Ordering::SeqCst), 2, "outer query ran twice");
+        assert_eq!(
+            schema_queries.load(Ordering::SeqCst),
+            2,
+            "moving revision must trigger a second schema discovery"
+        );
+    }
+
     // 1. Cold schema discovery, cold snapshot query, and retry loop each abort
     // with ZERO extra SQL queries and leave `Door` usable afterwards.
     for (label, mode) in [
@@ -3481,6 +3529,7 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
         w.file("open1", "root", OPEN, true);
         let off = Arc::new(AtomicBool::new(false));
         let matched = Arc::new(AtomicUsize::new(0));
+        let schema_queries = Arc::new(AtomicUsize::new(0));
         let after_cancel = Arc::new(AtomicUsize::new(0));
         let source = Source {
             database: DOMAIN.to_owned(),
@@ -3488,7 +3537,9 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
                 inner: Arc::clone(&w.tables),
                 off: Arc::clone(&off),
                 mode,
+                cancel_on_trigger: true,
                 matched: Arc::clone(&matched),
+                schema_queries: Arc::clone(&schema_queries),
                 after_cancel: Arc::clone(&after_cancel),
             }),
             actor: "ana".to_owned(),
@@ -3511,6 +3562,11 @@ fn lesser_aborts_cold_snapshot_read_here_and_retry_loop_on_deadline() {
             "{label}"
         );
         assert_eq!(matched.load(Ordering::SeqCst), 1, "{label}: trigger ran");
+        assert_eq!(
+            schema_queries.load(Ordering::SeqCst),
+            1,
+            "{label}: only initial schema discovery ran"
+        );
         assert_eq!(
             after_cancel.load(Ordering::SeqCst),
             0,

@@ -1055,6 +1055,13 @@ impl Inner {
                     }
                 }
                 None => {
+                    if cancel::is_over() {
+                        return ReadHere {
+                            judged,
+                            capped: false,
+                            cancelled: true,
+                        };
+                    }
                     lock(&self.away).insert(unread.content.clone(), Instant::now());
                 }
             }

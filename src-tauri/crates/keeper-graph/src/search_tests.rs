@@ -1812,7 +1812,9 @@ fn search_cancels_inside_door_source_with_zero_extra_sql() {
         inner: Arc<dyn Replica>,
         off: Arc<AtomicBool>,
         trigger: Trigger,
+        cancel_on_trigger: bool,
         triggered: Arc<AtomicUsize>,
+        schema_queries: Arc<AtomicUsize>,
         after_cancel: Arc<AtomicUsize>,
     }
 
@@ -1821,12 +1823,19 @@ fn search_cancels_inside_door_source_with_zero_extra_sql() {
             if self.off.load(Ordering::SeqCst) {
                 self.after_cancel.fetch_add(1, Ordering::SeqCst);
             }
+            if sql.contains("pragma_table_info") {
+                self.schema_queries.fetch_add(1, Ordering::SeqCst);
+            }
             let hit = match self.trigger {
                 Trigger::ColdSchema => sql.contains("pragma_table_info"),
-                Trigger::RetryLoop => is_query_at && sql.contains("FROM kg_nodes"),
+                Trigger::RetryLoop => {
+                    is_query_at && !sql.contains("json_group_array") && sql.contains("kg_nodes")
+                }
             };
             if hit && self.triggered.fetch_add(1, Ordering::SeqCst) == 0 {
-                self.off.store(true, Ordering::SeqCst);
+                if self.cancel_on_trigger {
+                    self.off.store(true, Ordering::SeqCst);
+                }
                 return true;
             }
             false
@@ -1982,6 +1991,40 @@ fn search_cancels_inside_door_source_with_zero_extra_sql() {
     }))
     .expect("search input");
 
+    // Control: without cancellation, the retry trigger hits the rewritten outer
+    // query (not the initial snapshot) and drives a genuine second schema read.
+    for (mode_label, idx) in [
+        ("ranked", Some(&*w.told as &dyn SearchIndex)),
+        ("name-only", None),
+    ] {
+        let off = Arc::new(AtomicBool::new(false));
+        let triggered = Arc::new(AtomicUsize::new(0));
+        let schema_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let raw_source = Source {
+            database: DB.to_owned(),
+            replica: Arc::new(InnerDoorReplica {
+                inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+                off: Arc::clone(&off),
+                trigger: Trigger::RetryLoop,
+                cancel_on_trigger: false,
+                triggered: Arc::clone(&triggered),
+                schema_queries: Arc::clone(&schema_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let door = Door::new(None, Arc::new(OpenTexts));
+        let lesser = door.source(SERVER, &raw_source);
+        let ok = search(&lesser, &input, idx, None).expect("retry control must succeed");
+        assert_eq!(shown(&ok), ["Pilot station"], "{mode_label}");
+        assert!(
+            schema_queries.load(Ordering::SeqCst) >= 2,
+            "{mode_label}: moving revision on outer query must trigger a second schema read"
+        );
+    }
+
     for trigger in [Trigger::ColdSchema, Trigger::RetryLoop] {
         for (mode_label, idx) in [
             ("ranked", Some(&*w.told as &dyn SearchIndex)),
@@ -1989,6 +2032,7 @@ fn search_cancels_inside_door_source_with_zero_extra_sql() {
         ] {
             let off = Arc::new(AtomicBool::new(false));
             let triggered = Arc::new(AtomicUsize::new(0));
+            let schema_queries = Arc::new(AtomicUsize::new(0));
             let after_cancel = Arc::new(AtomicUsize::new(0));
             let raw_source = Source {
                 database: DB.to_owned(),
@@ -1996,7 +2040,9 @@ fn search_cancels_inside_door_source_with_zero_extra_sql() {
                     inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
                     off: Arc::clone(&off),
                     trigger,
+                    cancel_on_trigger: true,
                     triggered: Arc::clone(&triggered),
+                    schema_queries: Arc::clone(&schema_queries),
                     after_cancel: Arc::clone(&after_cancel),
                 }),
                 actor: "ana".to_owned(),
@@ -2018,6 +2064,11 @@ fn search_cancels_inside_door_source_with_zero_extra_sql() {
                 "{mode_label}: expected trigger to fire once"
             );
             assert_eq!(
+                schema_queries.load(Ordering::SeqCst),
+                1,
+                "{mode_label}: must not start a second schema discovery after cancel"
+            );
+            assert_eq!(
                 after_cancel.load(Ordering::SeqCst),
                 0,
                 "{mode_label}: must execute ZERO SQL statements after cancellation inside Door::source()"
@@ -2030,5 +2081,68 @@ fn search_cancels_inside_door_source_with_zero_extra_sql() {
                 .expect("follow-up non-cancelled search on same Door::source must succeed");
             assert_eq!(shown(&ok), ["Pilot station"], "{mode_label}");
         }
+    }
+
+    // Expired outer deadline with a live inner deadline must still map to
+    // `DeadlineExceeded / search_too_long` (never `Unavailable / storage_unavailable`),
+    // both when pre-expired and when the outer deadline trips mid-search.
+    for (mode_label, idx) in [
+        ("ranked", Some(&*w.told as &dyn SearchIndex)),
+        ("name-only", None),
+    ] {
+        let door = Door::new(None, Arc::new(OpenTexts));
+        let raw_source = Source {
+            database: DB.to_owned(),
+            replica: Arc::clone(&w.replica) as Arc<dyn Replica>,
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let lesser = door.source(SERVER, &raw_source);
+        let live_inner = Until {
+            at: Instant::now() + Duration::from_secs(60),
+            off: Arc::new(AtomicBool::new(false)),
+        };
+        let err =
+            keeper_private::with_deadline(Instant::now(), Arc::new(AtomicBool::new(true)), || {
+                search(&lesser, &input, idx, Some(&live_inner))
+            })
+            .expect_err("pre-expired outer deadline must fail search");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{mode_label} pre");
+        assert_eq!(err.reason, "search_too_long", "{mode_label} pre");
+
+        // Mid-flight outer cancellation during schema discovery while inner is live.
+        let outer_off = Arc::new(AtomicBool::new(false));
+        let triggered = Arc::new(AtomicUsize::new(0));
+        let schema_queries = Arc::new(AtomicUsize::new(0));
+        let after_cancel = Arc::new(AtomicUsize::new(0));
+        let mid_raw = Source {
+            database: DB.to_owned(),
+            replica: Arc::new(InnerDoorReplica {
+                inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+                off: Arc::clone(&outer_off),
+                trigger: Trigger::ColdSchema,
+                cancel_on_trigger: true,
+                triggered: Arc::clone(&triggered),
+                schema_queries: Arc::clone(&schema_queries),
+                after_cancel: Arc::clone(&after_cancel),
+            }),
+            actor: "ana".to_owned(),
+            client: "dev1".to_owned(),
+        };
+        let mid_door = Door::new(None, Arc::new(OpenTexts));
+        let mid_lesser = mid_door.source(SERVER, &mid_raw);
+        let err = keeper_private::with_deadline(
+            Instant::now() + Duration::from_secs(60),
+            Arc::clone(&outer_off),
+            || search(&mid_lesser, &input, idx, Some(&live_inner)),
+        )
+        .expect_err("mid-flight outer deadline must fail search");
+        assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{mode_label} mid");
+        assert_eq!(err.reason, "search_too_long", "{mode_label} mid");
+        assert_eq!(
+            after_cancel.load(Ordering::SeqCst),
+            0,
+            "{mode_label} mid: zero extra SQL after outer cancellation"
+        );
     }
 }

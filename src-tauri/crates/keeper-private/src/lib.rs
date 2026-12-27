@@ -28,7 +28,7 @@ mod sql;
 mod tests;
 mod told;
 
-pub use cancel::with_deadline;
+pub use cancel::{deadline_over, with_deadline};
 pub use door::{At, Door, NoteVault, Texts, Warmed};
 pub use hidden::{can_hold_a_tag, is_json_document, is_saved_panel, max_bytes_for};
 pub use judged::{judge_bytes, MOST, PANEL_MAX_BYTES, RULE};

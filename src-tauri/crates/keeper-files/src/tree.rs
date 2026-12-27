@@ -288,6 +288,11 @@ pub(crate) fn path_through_in(
         if below.len() == MAX_DEPTH {
             return Err(too_deep());
         }
+        if keeper_private::deadline_over() {
+            return Err(FilesError::Replica(keeper_ports::ReplicaError::Client(
+                "search_too_long".to_owned(),
+            )));
+        }
         let parent_id = current.parent_id.clone();
         below.push(current);
         current = query_entry(source, &parent_id)?
