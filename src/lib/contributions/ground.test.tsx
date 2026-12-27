@@ -394,13 +394,17 @@ describe("leaving", () => {
   });
 
   it("keeps what was typed at every way out, and leaves the focus of the menu alone", async () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true },
+      hydrated: true,
+    });
     await opened();
-    const settings = screen.getByRole("button", { name: "Settings" });
-    settings.focus();
-    fireEvent.click(settings);
-    expect(view()).toBe("settings");
+    const keeperbook = screen.getByRole("button", { name: "Keeperbook" });
+    keeperbook.focus();
+    fireEvent.click(keeperbook);
+    expect(view()).toBe("keeperbook");
     expect(kept).toEqual(["the words"]);
-    expect(settings).toHaveFocus();
+    expect(keeperbook).toHaveFocus();
   });
 
   it("takes the last way that was pressed while the view thinks", async () => {
@@ -740,10 +744,29 @@ describe("without a map", () => {
   });
 
   it("draws a view outside the table without the map", () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true },
+      hydrated: true,
+    });
+    render(<AppShell />);
+    go("journey");
+    go("keeperbook");
+    expect(document.querySelector('[data-slot="ground"]')).toBeNull();
+  });
+
+  it("opens Settings in a room over the River when River is there, and directly without Ground when River is not-here (E02-REQ-01, Story 1.6)", async () => {
     render(<AppShell />);
     go("journey");
     go("settings");
+    expect(await screen.findByRole("region", { name: "Settings" })).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="ground"]')).not.toBeNull();
+    expect(map.room).toMatchObject({ view: "settings", width: 640, prefer: 721, height: 320 });
+    expect(map.mounts).toBe(1);
+
+    // When the River fails (riverState === "not-here"), Settings still opens directly without Ground.
+    act(() => riverFailureStore.getState().setFailed(true));
     expect(document.querySelector('[data-slot="ground"]')).toBeNull();
+    expect(screen.getByRole("region", { name: "Settings" })).toBeInTheDocument();
   });
 });
 
@@ -763,7 +786,8 @@ describe("RoomGround bridge for Back and Forward", () => {
     await opened();
     expect(map.rooms?.isHere("sync")).toBe(true);
     expect(map.rooms?.isHere("files")).toBe(true);
-    expect(map.rooms?.isHere("settings")).toBe(false);
+    expect(map.rooms?.isHere("settings")).toBe(true);
+    expect(map.rooms?.isHere("keeperbook")).toBe(false);
     expect(map.rooms?.isHere("graph")).toBe(false);
 
     act(() =>
@@ -960,12 +984,21 @@ describe("RoomGround bridge for Back and Forward", () => {
   });
 
   it("mirrors Ground's mount lifecycle into riverGroundStore so non-room views keep Linux Alt+1..5 live (B2)", async () => {
+    capabilitiesStore.setState({
+      capabilities: { ...DEFAULT_CAPABILITIES, trayIcon: true, notes: true },
+      hydrated: true,
+    });
     expect(riverGroundStore.getState().mounted).toBe(false);
     await opened();
     expect(riverGroundStore.getState().mounted).toBe(true);
 
-    // Leaving Ground for a non-room view (Settings) unmounts Ground and clears mounted.
+    // Settings is a room over the River: Ground stays mounted so Linux Alt+1..5 stay River flags.
     go("settings");
+    await screen.findByRole("region", { name: "Settings" });
+    expect(riverGroundStore.getState().mounted).toBe(true);
+
+    // Leaving Ground for a non-room view (Keeperbook) unmounts Ground and clears mounted.
+    go("keeperbook");
     await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(false));
 
     // Returning to a room over the River mounts Ground again.

@@ -423,6 +423,36 @@ describe("check:journey-chunks' analysis (INV-15, E02-REQ-07)", () => {
     expect(report.elsewhere.map(({ name }) => name)).toEqual(["keeper's file viewers"]);
   });
 
+  it("counts Settings as a feed after the map and allows its Settings stone body on ELSEWHERE, while rejecting other Settings chunks", () => {
+    const SETTINGS = "/repo/src/lib/places/settings.tsx";
+    const BODY = "/repo/src/components/settings/settings-stone-body.tsx";
+    const allowedChunks = [
+      ...loading(
+        SETTINGS,
+        { code: noise(8), dynamicImports: ["assets/settings-body-x.js"] },
+        FEEDS,
+      ),
+      chunk("assets/settings-body-x.js", {
+        name: "settings-stone-body",
+        isDynamicEntry: true,
+        facadeModuleId: BODY,
+        moduleIds: [BODY],
+        code: noise(25),
+      }),
+    ];
+    const allowed = analyse(allowedChunks);
+    expect(allowed.ok).toBe(true);
+    expect(allowed.later.map(({ name }) => name)).toEqual(["Settings"]);
+    expect(allowed.elsewhere).toHaveLength(1);
+    expect(allowed.elsewhere[0]).toMatchObject({ name: "Settings stone body", allowed: true });
+
+    const rejected = analyse(
+      loading("/repo/src/components/settings/settings-dialog.tsx", {}, FEEDS),
+    );
+    expect(rejected.ok).toBe(false);
+    expect(rejected.elsewhere.map(({ allowed: ok }) => ok)).toEqual([false]);
+  });
+
   it("does not name what an entry has loaded already", () => {
     const chunks = change(withJourney(), VIEW, { dynamicImports: ["assets/vendor-x.js"] });
     const report = analyse(chunks);
