@@ -13,13 +13,12 @@
 import { toast } from "sonner";
 import { editCounts, followEdits } from "@/lib/close-edits";
 import {
-  beginWriteAllDrain,
   chatDraftRevision,
   draftsWritten,
   failedChatDrafts,
   followFailedChatDrafts,
   hasActiveChatWrites,
-  hasPendingRegisteredWrites,
+  lostWorkRevision,
   writeAllNow,
 } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
@@ -263,6 +262,7 @@ export function startCloseReport(): CloseReport {
       return await look();
     }
     const reason = said.kind === "locking" ? "lock" : "quit";
+    const lostBefore = lostWorkRevision();
     numbered(said);
     // Synchronously snapshot every mounted dirty `useKeptDraft` editor (sessions, graph nodes,
     // recording notes, embedded files) before dispatching the flush so none stay page-only.
@@ -274,12 +274,8 @@ export function startCloseReport(): CloseReport {
     // notes rescue synchronously BEFORE `flushTexts` snapshots `untold()`.
     const deadline = Date.now() + STOP_ANSWERED_WITHIN_MS;
     const remainingMs = () => Math.max(0, deadline - Date.now());
-    // An agent's panel can take new words, or drop some, while everything else is being written.
-    const nothingDropped = beginWriteAllDrain();
     const runBoundedWriting = () => {
-      const writing = writeAllNow(reason).then(
-        async (confirmed) => (await draftsWritten()) && confirmed,
-      );
+      const writing = writeAllNow(reason).then(async (all) => (await draftsWritten()) && all);
       beforeChatRev = chatDraftRevision();
       return remainingMs() <= 0
         ? Promise.resolve(false)
@@ -309,10 +305,7 @@ export function startCloseReport(): CloseReport {
         rescueAllKeptDrafts();
         beforeSnap = afterSnap;
       }
-      const chatChanged =
-        chatDraftRevision() !== beforeChatRev ||
-        hasActiveChatWrites() ||
-        hasPendingRegisteredWrites();
+      const chatChanged = chatDraftRevision() !== beforeChatRev || hasActiveChatWrites();
       if (chatChanged && remainingMs() > 0) {
         draftsOk = (await runBoundedWriting()) && draftsOk;
       }
@@ -360,10 +353,10 @@ export function startCloseReport(): CloseReport {
     const confirmedList = [...confirmedIds];
     const all =
       draftsOk &&
+      lostWorkRevision() === lostBefore &&
       flushed &&
       !missedEdit &&
       !missedChat &&
-      nothingDropped() &&
       untold().length === 0 &&
       failedList.length === 0;
     if (failedList.length > 0) {

@@ -3483,3 +3483,161 @@ async fn updated_sort_handles_folder_entries_ulid_edges_level_and_archived_view_
         .collect();
     assert_eq!(found_titles, ["Newer", "Older"]);
 }
+
+#[test]
+fn find_excluded_tags_obeys_hierarchy_and_combines_with_included_tags() {
+    const BOX: u32 = 200;
+    let dir = tempdir().expect("tempdir");
+    let replica = open(dir.path());
+    let mut s = Seed::new();
+    s.node(ROOT, "Collection", "tgdrive", json!({}));
+    s.node(BOX, "Collection", "Recordings", json!({}));
+    s.edge("contains", ROOT, BOX, json!({}));
+    let rec_plain = BOX + 1;
+    let rec_silence = BOX + 2;
+    let rec_meeting = BOX + 3;
+    let prefix_trap = BOX + 4;
+    let untagged = BOX + 5;
+    for (n, title) in [
+        (rec_plain, "Plain"),
+        (rec_silence, "Silence"),
+        (rec_meeting, "Meeting"),
+        (prefix_trap, "PrefixTrap"),
+        (untagged, "Untagged"),
+    ] {
+        s.node(n, "Resource", title, json!({}));
+        s.edge("contains", BOX, n, json!({}));
+    }
+    s.tag(901, "recording", &[rec_plain]);
+    s.tag(902, "recording/silence", &[rec_silence]);
+    s.tag(903, "recording/meeting", &[rec_meeting]);
+    s.tag(904, "recordings", &[prefix_trap]);
+    replica.mutate(s.ops).expect("seed");
+    let source = Source {
+        database: DB.to_owned(),
+        replica: Arc::clone(&replica) as Arc<dyn Replica>,
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+
+    let find_titles = |extra: Value| -> Vec<String> {
+        let mut body = json!({"target": target(), "collection": id(BOX), "direct": true});
+        for (k, v) in extra.as_object().expect("obj") {
+            body[k] = v.clone();
+        }
+        let input: keeper_graph_api::Find = serde_json::from_value(body).expect("find");
+        let parsed = crate::find::parse(&input).expect("parsed");
+        let vm = crate::find::find(&source, &parsed).expect("vm");
+        let mut titles: Vec<String> = vm
+            .groups
+            .into_iter()
+            .flat_map(|g| g.hits)
+            .map(|h| h.node.title)
+            .collect();
+        titles.sort();
+        titles
+    };
+
+    // Excluding parent tag excludes the tag itself and descendants, never sibling prefixes (`recordings`).
+    assert_eq!(
+        find_titles(json!({"excluded_tags": ["recording"]})),
+        ["PrefixTrap", "Untagged"]
+    );
+    // Excluding child tag excludes only that branch; normalisation folds case, `#`, and spaces around `/`.
+    assert_eq!(
+        find_titles(json!({"excluded_tags": ["#Recording / Silence"]})),
+        ["Meeting", "Plain", "PrefixTrap", "Untagged"]
+    );
+    // Including parent tag while excluding a child tag keeps the remaining sub-hierarchy.
+    assert_eq!(
+        find_titles(json!({"tags": ["recording"], "excluded_tags": ["recording/silence"]})),
+        ["Meeting", "Plain"]
+    );
+    // Contradictory include/exclude returns empty cleanly.
+    assert!(
+        find_titles(json!({"tags": ["recording/silence"], "excluded_tags": ["recording"]}))
+            .is_empty()
+    );
+    // Subtree (`direct: false`) and domain-wide (`collection` absent) both enforce `excluded_tags`.
+    let subtree_input: keeper_graph_api::Find = serde_json::from_value(json!({
+        "target": target(),
+        "collection": id(ROOT),
+        "direct": false,
+        "kind": "Resource",
+        "excluded_tags": ["recording"],
+    }))
+    .expect("subtree");
+    let mut subtree_titles: Vec<String> =
+        crate::find::find(&source, &crate::find::parse(&subtree_input).expect("p"))
+            .expect("vm")
+            .groups
+            .into_iter()
+            .flat_map(|g| g.hits)
+            .map(|h| h.node.title)
+            .collect();
+    subtree_titles.sort();
+    assert_eq!(subtree_titles, ["PrefixTrap", "Untagged"]);
+
+    let wide_input: keeper_graph_api::Find = serde_json::from_value(json!({
+        "target": target(),
+        "kind": "Resource",
+        "excluded_tags": ["recording"],
+    }))
+    .expect("wide");
+    let mut wide_titles: Vec<String> =
+        crate::find::find(&source, &crate::find::parse(&wide_input).expect("p"))
+            .expect("vm")
+            .groups
+            .into_iter()
+            .flat_map(|g| g.hits)
+            .map(|h| h.node.title)
+            .collect();
+    wide_titles.sort();
+    assert_eq!(wide_titles, ["PrefixTrap", "Untagged"]);
+
+    // On a topic (`keeper:tag`), `excluded_tags` drops matching sub-tags from the topic's members.
+    let topic = BOX + 10;
+    let mut t_ops = Seed::new();
+    t_ops.node(
+        topic,
+        "Collection",
+        "All Recordings",
+        json!({"keeper:tag": "recording"}),
+    );
+    t_ops.edge("contains", ROOT, topic, json!({}));
+    replica.mutate(t_ops.ops).expect("topic");
+    let topic_input: keeper_graph_api::Find = serde_json::from_value(json!({
+        "target": target(),
+        "collection": id(topic),
+        "direct": true,
+        "excluded_tags": ["recording/silence"],
+    }))
+    .expect("topic find");
+    let mut topic_titles: Vec<String> =
+        crate::find::find(&source, &crate::find::parse(&topic_input).expect("p"))
+            .expect("vm")
+            .groups
+            .into_iter()
+            .flat_map(|g| g.hits)
+            .map(|h| h.node.title)
+            .collect();
+    topic_titles.sort();
+    assert_eq!(topic_titles, ["Meeting", "Plain"]);
+
+    // Validation rejects invalid tags and lists over MAX_FILTERS.
+    let bad: keeper_graph_api::Find =
+        serde_json::from_value(json!({"target": target(), "excluded_tags": ["!!"]})).expect("bad");
+    let err = crate::find::parse(&bad).expect_err("invalid excluded tag");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert_eq!(err.reason, "/excluded_tags");
+
+    let too_many: Vec<String> = (0..=crate::find::MAX_FILTERS)
+        .map(|i| format!("t{i}"))
+        .collect();
+    let over: keeper_graph_api::Find =
+        serde_json::from_value(json!({"target": target(), "excluded_tags": too_many}))
+            .expect("over");
+    let err = crate::find::parse(&over).expect_err("too many excluded tags");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert_eq!(err.reason, "/excluded_tags");
+}

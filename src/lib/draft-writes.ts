@@ -20,83 +20,41 @@ export const DraftsAtOnce = createContext(false);
 /** Why open surfaces are asked to flush unsaved drafts (`quit` or `lock`). */
 export type FlushReason = "quit" | "lock";
 
-/** What a registered writer may tell of itself where its words can change, or be dropped, while others are written. */
-export interface RegisteredDraftWriterOptions {
-  /** Whether this writer has words now that it was not asked to write yet. */
-  hasPending?: () => boolean;
-  /**
-   * Called as a flush begins. The answer is called once every writer has settled: whether nothing was
-   * dropped unconfirmed meanwhile, and nothing waits.
-   */
-  beginDrain?: () => () => boolean;
-}
-
-interface RegisteredWriter {
-  write: (reason: FlushReason) => unknown;
-  options?: RegisteredDraftWriterOptions;
-}
-
 /** What writes the draft a composer still waits to write, by composer. */
-const waiting = new Set<RegisteredWriter>();
+const waiting = new Set<(reason: FlushReason) => unknown>();
 
-/** `write` writes what its composer still waits to write, whenever {@link writeAllNow} asks, until the answer is called. */
-export function writesWhenAsked(
-  write: (reason: FlushReason) => unknown,
-  options?: RegisteredDraftWriterOptions,
-): () => void {
-  const entry: RegisteredWriter = { write, options };
-  waiting.add(entry);
+/**
+ * `write` writes what its composer still waits to write, whenever {@link writeAllNow} asks, until the answer is called. One that
+ * answers `false`, or fails, says that not all of it is kept; any other answer says that it is.
+ */
+export function writesWhenAsked(write: (reason: FlushReason) => unknown): () => void {
+  waiting.add(write);
   return () => {
-    waiting.delete(entry);
+    waiting.delete(write);
   };
 }
 
-/** Whether a registered writer has words that it was not asked to write yet. */
-export function hasPendingRegisteredWrites(): boolean {
-  return [...waiting].some((entry) => entry.options?.hasPending?.() === true);
-}
-
-/**
- * Watch every registered writer that can drop words. The answer says, once all is written, whether none
- * dropped any unconfirmed since, and none has words waiting.
- */
-export function beginWriteAllDrain(): () => boolean {
-  const finalizers = [...waiting].flatMap((entry) => entry.options?.beginDrain?.() ?? []);
-  return () => !hasPendingRegisteredWrites() && finalizers.every((confirmed) => confirmed());
-}
-
-/** How often writers with new words are asked again in one flush, so that it ends. */
-const MAX_DRAIN_ROUNDS = 64;
-
 /**
  * Hand everything over that still waits, and once more what was refused before: keeper quits or locks.
- * Settles once each that answers with a promise is over, and those that have new words by then were asked
- * again. `false` where a writer answers `false`: its words are in this page alone, and nobody may say
- * that all is written. A failure is its writer's own to tell ({@link draftsWritten}).
+ * Settles once each that answers with a promise is over: whether none of them says that something is not kept. What Rust has of
+ * the drafts of chats {@link draftsWritten} knows.
  */
 export async function writeAllNow(reason: FlushReason = "quit"): Promise<boolean> {
   const refused = [...failed];
-  const confirmed = await askWriters(reason);
+  // All are called in this very task, also after one that throws.
+  const answers = await Promise.allSettled([...waiting].map(async (write) => write(reason)));
   for (const [key, entry] of refused) {
     // What was asked for since is newer (or already in flight).
     if (failed.get(key) === entry && !chats.has(key)) {
       ask(key, entry.write, entry.label, entry.turn).catch(logFailure("drafts.again"));
     }
   }
-  return confirmed;
-}
-
-/** Ask every writer in this very moment, and again those that have new words once all have settled. */
-async function askWriters(reason: FlushReason): Promise<boolean> {
-  const finalize = beginWriteAllDrain();
-  let asked = [...waiting];
-  for (let round = 0; round <= MAX_DRAIN_ROUNDS && asked.length > 0; round += 1) {
-    // One that throws as it is asked has failed as any other, and keeps none of the rest from writing.
-    const results = await Promise.allSettled(asked.map(async (entry) => await entry.write(reason)));
-    if (results.some((said) => said.status === "fulfilled" && said.value === false)) return false;
-    asked = [...waiting].filter((entry) => entry.options?.hasPending?.() === true);
+  let all = true;
+  for (const answer of answers) {
+    if (answer.status === "rejected") logFailure("drafts.writer")(answer.reason);
+    if (answer.status === "rejected" || answer.value === false) all = false;
   }
-  return finalize();
+  return all;
 }
 
 type Write = () => Promise<void>;
@@ -134,7 +92,27 @@ export function markChatDraftQueued(): void {
   queuedChatRevision += 1;
 }
 
-/** Monotonic revision of queued or started chat draft writes. */
+/**
+ * Something was begun that one of {@link writesWhenAsked} answers for: what {@link writeAllNow} said before says nothing of it, and
+ * whoever flushes asks again, as for a draft that was queued meanwhile.
+ */
+export function workBegan(): void {
+  queuedChatRevision += 1;
+}
+
+let lostRevision = 0;
+
+/** Something that was begun came to nothing. Whoever flushes from before that until after it does not say that all is kept. */
+export function workLost(): void {
+  lostRevision += 1;
+}
+
+/** Monotonic revision of {@link workLost}. */
+export function lostWorkRevision(): number {
+  return lostRevision;
+}
+
+/** Monotonic revision of queued or started chat draft writes, and of {@link workBegan}. */
 export function chatDraftRevision(): number {
   return queuedChatRevision + startedChatRevision;
 }

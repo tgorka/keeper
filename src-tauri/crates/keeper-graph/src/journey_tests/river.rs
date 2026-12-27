@@ -220,6 +220,10 @@ async fn a_text_or_property_out_of_bounds_is_refused() {
         invalid(w.find(json!({"properties": [bad]})).await, "/properties");
     }
     invalid(w.find(json!({"tags": ["!!"]})).await, "/tags");
+    invalid(
+        w.find(json!({"excluded_tags": ["!!"]})).await,
+        "/excluded_tags",
+    );
 }
 
 // ── E01-REQ-09 ─────────────────────────────────────────────────────────

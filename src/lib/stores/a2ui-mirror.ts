@@ -155,6 +155,10 @@ export interface A2uiMirrorOptions {
   onPaint?: (record: A2uiPaintRecord) => void;
   /** A monotonic clock in milliseconds; `performance.now` by default. */
   now?: () => number;
+  /** There is typed text that Rust does not have yet, or a sent one that it has to let go. */
+  onTypedBegan?: () => void;
+  /** Typed text that Rust did not confirm is gone from here: its panel went, or another person came. */
+  onTypedLost?: () => void;
 }
 
 export type A2uiDraftHydratedListener = (draft: unknown) => void;
@@ -186,13 +190,6 @@ export interface A2uiMirror {
   draft(surfaceId: string): unknown;
   /** Whether `surfaceId` has unsent or in-flight typed persistence waiting to be confirmed. */
   hasPendingTyped(surfaceId: string): boolean;
-  /** Whether any live surface has unsent, in-flight, or pending-discard typed persistence. */
-  hasAnyPendingTyped(): boolean;
-  /**
-   * Begin tracking discards across all panels for a shutdown window; the returned finalizer
-   * resolves `true` only when no unconfirmed discard occurred and no pending typing remains.
-   */
-  beginFlushWindow(): () => boolean;
   /**
    * Synchronously quarantine visible drafts across all live surfaces, cancel obsolete in-flight
    * reads, and revalidate every panel under its own authoritative turn on an account transition.
@@ -1818,6 +1815,10 @@ export function createA2uiMirror(
     while (recentDiscards.length > 128) {
       recentDiscards.shift();
     }
+    // A write on its way may still confirm it. Then this said too much, and a person is asked for nothing.
+    if (hasUnconfirmedDiscardsSince(globalDiscardSeq - 1)) {
+      options.onTypedLost?.();
+    }
   };
 
   const hasUnconfirmedDiscardsSince = (
@@ -1850,6 +1851,13 @@ export function createA2uiMirror(
       }
     }
     return false;
+  };
+
+  const becomesDirty = (state: TypedState) => {
+    if (!state.dirty) {
+      state.dirty = true;
+      options.onTypedBegan?.();
+    }
   };
 
   const emptyDraftFor = (surfaceId: string): Record<string, unknown> | unknown[] => {
@@ -2858,7 +2866,7 @@ export function createA2uiMirror(
               restoredDirty = q.dirty;
               state.turnSessionId = q.turnSessionId;
               if (q.dirty) {
-                state.dirty = true;
+                becomesDirty(state);
               }
               for (const [ptr, entry] of q.fieldEditVersions) {
                 if (entry.originTurn !== answer.turn) {
@@ -3128,7 +3136,7 @@ export function createA2uiMirror(
               restoredFromQuarantine &&
               (restoredDirty || state.pendingRetirements.size > 0)
             ) {
-              state.dirty = true;
+              becomesDirty(state);
             }
             if (!hasBindingsNow && ownerOrDocChanged) {
               const hadDraft = drafts.has(surfaceId);
@@ -3243,7 +3251,7 @@ export function createA2uiMirror(
             (!readCanConfirmAbsence &&
               (state.dirty || restoredDirty || state.pendingRetirements.size > 0))
           ) {
-            state.dirty = true;
+            becomesDirty(state);
             if (state.timer === null && state.writing === null) {
               state.timer = setTimeout(() => {
                 state.timer = null;
@@ -4323,20 +4331,6 @@ export function createA2uiMirror(
       state.quarantined?.dirty === true ||
       hasOwnerDiscardPending(state)
     );
-  };
-
-  const hasAnyPendingTyped = (): boolean => {
-    for (const id of typedStates.keys()) {
-      if (hasPendingTyped(id)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  const beginFlushWindow = (): (() => boolean) => {
-    const startSeq = globalDiscardSeq;
-    return () => !hasAnyPendingTyped() && !hasUnconfirmedDiscardsSince(startSeq);
   };
 
   interface FlushRequirement {
@@ -5512,7 +5506,7 @@ export function createA2uiMirror(
           }
           if (retiredAny && (state.mayBePersisted || state.dirty || state.writing !== null)) {
             state.version = nextVersion;
-            state.dirty = true;
+            becomesDirty(state);
             void sendTyped(surfaceId);
           }
           return;
@@ -5976,7 +5970,9 @@ export function createA2uiMirror(
         state.dirty = false;
         return;
       }
+      // Also where it was dirty already: whoever flushes has not heard of these words.
       state.dirty = true;
+      options.onTypedBegan?.();
       state.timer = setTimeout(() => {
         state.timer = null;
         void sendTyped(surfaceId);
@@ -5989,8 +5985,6 @@ export function createA2uiMirror(
       return jsonClone(drafts.get(surfaceId));
     },
     hasPendingTyped,
-    hasAnyPendingTyped,
-    beginFlushWindow,
     invalidateAccount() {
       revalidateSiblings(null);
     },

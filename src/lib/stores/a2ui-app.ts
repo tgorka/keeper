@@ -17,7 +17,7 @@
  *
  * This module imports no `@a2ui/*`: only `src/components/a2ui/**` may (A2UI/AD-13).
  */
-import { writesWhenAsked } from "@/lib/draft-writes";
+import { workBegan, workLost, writesWhenAsked } from "@/lib/draft-writes";
 import { logFailure } from "@/lib/failure";
 import { A2UI_UNKNOWN_SURFACE_REASON, isA2uiCallError } from "@/lib/ipc/a2ui-call-error";
 import {
@@ -104,7 +104,11 @@ function appTransport(): A2uiTransport {
 
 /** The document's one A2UI mirror, created on first use; it subscribes only once started. */
 export function a2uiApp(): A2uiMirror {
-  mirror ??= createA2uiMirror(appTransport(), { onPaint: boundedPaintLog(logA2uiPaint) });
+  mirror ??= createA2uiMirror(appTransport(), {
+    onPaint: boundedPaintLog(logA2uiPaint),
+    onTypedBegan: workBegan,
+    onTypedLost: workLost,
+  });
   return mirror;
 }
 
@@ -124,10 +128,7 @@ export function startA2uiSurfaces(): void {
     (target) => panelsStore.getState().closeTarget(target),
   );
   // Flush pending debounced A2UI typing as keeper quits or locks (`close-report.ts`).
-  unregisterFlush = writesWhenAsked(() => app.flushTyped(), {
-    hasPending: () => app.hasAnyPendingTyped(),
-    beginDrain: () => app.beginFlushWindow(),
-  });
+  unregisterFlush = writesWhenAsked(() => app.flushTyped());
   let lastAccountKey = accountOwnerKey(accountStore.getState().vm);
   unsubscribeAccount = accountStore.subscribe(({ vm }) => {
     const nextKey = accountOwnerKey(vm);

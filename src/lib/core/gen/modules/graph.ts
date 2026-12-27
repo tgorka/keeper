@@ -4,7 +4,7 @@
 import type { ContextCheckAnswer } from "./files";
 
 /** The SHA-256 of `catalogue/modules/graph.json` these types were generated from. */
-export const MODULE_DIGEST = "4166344d7cd8cc954e7d5a9d78a74a290053bcad94e7e49bef189971d5c56ebc";
+export const MODULE_DIGEST = "a72cd179d45abd9c4c0801758661f735b6cbe1a93c7397a0cb90a8e4e9368dda";
 
 /**
  * `graph.acknowledge`.
@@ -617,6 +617,11 @@ export type GraphFindInput = {
    * `text` is absent, all under it when `text` is present.
    */
   direct?: boolean | null;
+  /**
+   * Only nodes that carry none of these tags, nor a tag below them. One
+   * `--exclude-tag` per tag.
+   */
+  excluded_tags?: Array<string>;
   /**
    * Only nodes an active edge of each of these types ends on. One
    * `--incoming` per type.
@@ -1236,6 +1241,11 @@ export type GraphSearchInput = {
    * Only what is under this collection, at any depth.
    */
   collection?: string | null;
+  /**
+   * Exclude nodes that carry any of these tags, or a tag below them. One
+   * `--exclude-tag` per tag.
+   */
+  excluded_tags?: Array<string>;
   /**
    * Only nodes of this kind.
    */

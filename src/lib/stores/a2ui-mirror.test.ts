@@ -4886,14 +4886,19 @@ describe("typed text persistence (Story 1.4, AD-18)", () => {
       fake.setOwner("A");
       fake.agent.upsert(ID, { components: twoFieldForm });
       fake.setLocked(true);
-      const mirror = createA2uiMirror(fake.transport, { report: vi.fn(), onPaint: vi.fn() });
+      const [onTypedBegan, onTypedLost] = [vi.fn(), vi.fn()];
+      const mirror = createA2uiMirror(fake.transport, {
+        report: vi.fn(),
+        onTypedBegan,
+        onTypedLost,
+      });
       mirror.start();
       await flush();
-      const finalize = mirror.beginFlushWindow();
       mirror.rememberDraft(ID, { a: "late-locked" });
+      expect([onTypedBegan.mock.calls.length, onTypedLost.mock.calls.length]).toEqual([1, 0]);
       fake.agent.remove(ID);
       await flush();
-      expect(finalize()).toBe(false);
+      expect(onTypedLost).toHaveBeenCalled();
       mirror.dispose();
     }
     {
