@@ -70,8 +70,12 @@ export const COMPANION_VIEW = "companion" as PrimaryView;
 export interface PrimaryViewState {
   /** The active primary view; initial fallback before the launch rule lands on the River. */
   view: PrimaryView;
-  /** Switch the active primary view. */
-  setView: (view: PrimaryView) => void;
+  /**
+   * Switch the active primary view. When `onCommit` is given, it runs only once the
+   * switch commits (after any standing room's `holdViewDoor` approves, or immediately
+   * when no door is held or `view` is already active).
+   */
+  setView: (view: PrimaryView, onCommit?: () => void) => void;
 }
 
 let legacySessionsRedirect: (() => void) | null = null;
@@ -96,10 +100,15 @@ export function holdViewDoor(door: ViewDoor): () => void {
   };
 }
 
+/** Whether a standing room currently holds the view door (`beforeLeave` + `leaveKeepingDrafts`). */
+export function hasViewDoor(): boolean {
+  return viewDoor !== null;
+}
+
 /** The vanilla store instance, created once at module load and shared app-wide. */
 export const primaryViewStore = createStore<PrimaryViewState>()((set, get) => ({
   view: "inbox",
-  setView: (view) => {
+  setView: (view, onCommit) => {
     if ((view as string) === "sessions") {
       if (legacySessionsRedirect !== null) {
         legacySessionsRedirect();
@@ -108,7 +117,10 @@ export const primaryViewStore = createStore<PrimaryViewState>()((set, get) => ({
       }
       return;
     }
-    const go = () => set({ view });
+    const go = () => {
+      set({ view });
+      onCommit?.();
+    };
     if (viewDoor === null || get().view === view) go();
     else viewDoor(go, view);
   },

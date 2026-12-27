@@ -39,7 +39,7 @@ export const MOCK_ACTIONS = (
     ["open-agents", "Open Agents", null, null],
     ["open-sync", "Open Sync", null, null],
     ["open-files", "Open Files", null, null],
-    ["open-notes", "Open Notes", null, null],
+    ["open-notes", "Open Notes", "⌘6", "Alt+6"],
     ["open-keeperbook", "Open Keeperbook", null, null],
     ["open-graph", "Open Graph", null, null],
     ["open-settings", "Open Settings", null, null],

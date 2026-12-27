@@ -45,6 +45,25 @@ export const riverFailureStore = createStore<RiverFailureState>()((set) => ({
   setFailed: (failed) => set((state) => (state.failed === failed ? state : { failed })),
 }));
 
+export interface RiverGroundState {
+  /** Whether `<Ground>` (hosting the mounted River map and any room over it) is currently mounted. */
+  mounted: boolean;
+  setMounted: (mounted: boolean) => void;
+}
+
+/**
+ * Tracks whether `<Ground>` is actively mounted in the desktop shell.
+ *
+ * Non-room views (`settings`, `keeperbook`, `companion`), narrowed `<768px` PhoneShell
+ * layouts, and map/room error fallbacks unmount `<Ground>` even while `riverState === "there"`.
+ * When `<Ground>` is not mounted, `river-view.tsx`'s flag listener is not installed, so Linux
+ * `Alt+1..5` must stay live as view shortcuts rather than becoming dead keys.
+ */
+export const riverGroundStore = createStore<RiverGroundState>()((set) => ({
+  mounted: false,
+  setMounted: (mounted) => set((state) => (state.mounted === mounted ? state : { mounted })),
+}));
+
 /** Pure derivation of the shell's River state from registry, capabilities, home and failure. */
 export function deriveRiverState({
   registry,
@@ -83,18 +102,21 @@ export function currentRiverState(): RiverState {
 
 /**
  * Whether `Alt+1..5` belong to the River's flags rather than keeper's view chords 1..5
- * (AR/AD-9, E01-REQ-07). True on Linux while the River ground is active (`"there"`).
- * macOS binds `⌘1..5` for views and `Alt+1..5` for flags, so there is no collision there.
+ * (AR/AD-9, E01-REQ-07). True on Linux while `<Ground>` is mounted and the River ground
+ * is active (`"there"`). Non-room views (`settings`, `keeperbook`, `companion`) and
+ * narrowed PhoneShell unmount `<Ground>`, keeping `Alt+1..5` live there. macOS binds
+ * `⌘1..5` for views and `Alt+1..5` for flags, so there is no collision there.
  */
 export function riverFlagsOwnNumberChords(): boolean {
-  return linuxChords() && currentRiverState() === "there";
+  return linuxChords() && riverGroundStore.getState().mounted && currentRiverState() === "there";
 }
 
 /** Reactive twin of {@link riverFlagsOwnNumberChords} for palette and cheat-sheet rows. */
 export function useRiverFlagsOwnNumberChords(): boolean {
   const linux = usePlatformStore((s) => s.desktop?.chord === "linux");
+  const groundMounted = useStore(riverGroundStore, (s) => s.mounted);
   const riverState = useRiverState();
-  return linux && riverState === "there";
+  return linux && groundMounted && riverState === "there";
 }
 
 /**

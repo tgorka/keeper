@@ -328,9 +328,10 @@ describe("openKeeperLink", () => {
 
     primaryViewStore.setState({ view: "agents" });
     const doorTargets: PrimaryView[] = [];
+    const { leaveKeepingDrafts } = await import("@/lib/kept-drafts");
     const release = holdViewDoor((go, view) => {
       doorTargets.push(view);
-      go();
+      leaveKeepingDrafts(go);
     });
     const field = document.createElement("textarea");
     const blurredAt: string[] = [];
@@ -347,6 +348,61 @@ describe("openKeeperLink", () => {
         drive: "notes",
         folder: "docs",
         entryId: "E9",
+        open: true,
+      });
+    } finally {
+      field.remove();
+      release();
+    }
+  });
+
+  it("neither blurs activeElement nor parks a stale FilesTarget when holdViewDoor vetoes leaving (R4/M8)", async () => {
+    const pathLink = "keeper://d/alpha/path/docs/veto.md";
+    ipc.call.mockResolvedValueOnce({
+      kind: "path",
+      server: "https://hq.example",
+      domain: "alpha",
+      path: "docs/veto.md",
+    });
+    ipc.roots.mockResolvedValueOnce([{ domain: "alpha", drive: "notes" }]);
+    ipc.list.mockResolvedValueOnce(listing("docs", [{ id: "E10", path: "docs/veto.md" }]));
+
+    primaryViewStore.setState({ view: "agents" });
+    let pendingCommit: (() => void) | null = null;
+    const release = holdViewDoor((go) => {
+      pendingCommit = go;
+    });
+    const field = document.createElement("textarea");
+    let blurs = 0;
+    field.addEventListener("blur", () => {
+      blurs += 1;
+    });
+    document.body.append(field);
+    field.focus();
+    try {
+      // View link while door vetoes/holds: must NOT blur the active field prematurely.
+      expect(openLinkTarget({ kind: "view", view: "sync" })).toBe(true);
+      expect(primaryViewStore.getState().view).toBe("agents");
+      expect(blurs).toBe(0);
+      expect(document.activeElement).toBe(field);
+
+      // Path link while door vetoes/holds: must NOT blur OR park a stale FilesTarget.
+      pendingCommit = null;
+      expect(await openKeeperLink(pathLink)).toBe(true);
+      expect(primaryViewStore.getState().view).toBe("agents");
+      expect(filesTargetStore.getState().target).toBeNull();
+      expect(blurs).toBe(0);
+      expect(document.activeElement).toBe(field);
+
+      // Once the door approves, both view switch and FilesTarget commit together.
+      expect(pendingCommit).not.toBeNull();
+      (pendingCommit as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe("files");
+      expect(filesTargetStore.getState().target).toMatchObject({
+        domain: "alpha",
+        drive: "notes",
+        folder: "docs",
+        entryId: "E10",
         open: true,
       });
     } finally {

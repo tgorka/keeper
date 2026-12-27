@@ -12,6 +12,7 @@
  * here, in one place, before anything draws it. What a person asks for goes
  * through `go-to-view.ts` first, which says so instead.
  */
+import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { opensHere } from "@/lib/stores/companion-inside";
@@ -37,7 +38,7 @@ export * from "@/lib/stores/hidden-views";
  */
 function leaveHiddenView(from?: PrimaryView): void {
   const hidden = hiddenViews();
-  const { view, setView } = primaryViewStore.getState();
+  const { view } = primaryViewStore.getState();
   if (!hidden.includes(view) && !hidden.includes("inbox")) {
     return;
   }
@@ -48,14 +49,19 @@ function leaveHiddenView(from?: PrimaryView): void {
   if (opensHere()) present.push(COMPANION_VIEW);
   if (present.length > 0 && !present.includes(view)) {
     if (from !== undefined && present.includes(from)) {
-      setView(from);
+      primaryViewStore.setState({ view: from });
       return;
     }
     const riverFallback =
       !isReducedCapabilityPlatform(capabilities) &&
       !riverFailureStore.getState().failed &&
       present.includes(RIVER_VIEW);
-    setView(riverFallback ? RIVER_VIEW : present[0]);
+    const target = riverFallback ? RIVER_VIEW : present[0];
+    // Forced eviction (home/registry/capability update hid the active view): bypass
+    // any async `holdViewDoor` and flush drafts synchronously so `primaryView` lands
+    // on `RIVER_VIEW` (or `present[0]`) before React renders `AppShell` with an absent
+    // `activeView` and tears down `<Ground>`.
+    leaveKeepingDrafts(() => primaryViewStore.setState({ view: target }));
   }
 }
 

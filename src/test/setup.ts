@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { configure } from "@testing-library/react";
 import { beforeEach, vi } from "vitest";
 import type { ShellRegistryVm } from "@/lib/ipc/client";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { homeStore } from "@/lib/stores/hidden-views";
 import { resetLeafDraftsForTest } from "@/lib/stores/leaf-drafts";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
@@ -13,6 +14,8 @@ import SHELL_REGISTRY_SNAPSHOT from "../../catalogue/shell-registry.json";
 // home is settled with none, as on a device in no organisation.
 beforeEach(() => {
   resetLeafDraftsForTest();
+  riverFailureStore.getState().setFailed(false);
+  riverGroundStore.getState().setMounted(false);
   homeStore.setState({ home: null, settled: true });
   shellRegistryStore.setState({
     registry: SHELL_REGISTRY_SNAPSHOT as ShellRegistryVm,

@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useApprovalShortcut } from "@/hooks/use-approval-shortcut";
 import type { DesktopVm, ShellRegistryVm } from "@/lib/ipc/client";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -84,16 +84,23 @@ describe("useApprovalShortcut", () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
-  it("yields Alt+3 to the River's flags on Linux when River is present (AR/AD-9)", () => {
+  it("yields Alt+3 to the River's flags on Linux when Ground is mounted and River is present (AR/AD-9)", () => {
     setChord("linux");
+    riverGroundStore.getState().setMounted(true);
     renderHook(() => useApprovalShortcut());
     const event = press("3", { alt: true });
     expect(primaryViewStore.getState().view).toBe("inbox");
     expect(event.defaultPrevented).toBe(false);
+
+    // Non-room views unmount Ground: Alt+3 stays live.
+    riverGroundStore.getState().setMounted(false);
+    expect(press("3", { alt: true }).defaultPrevented).toBe(true);
+    expect(primaryViewStore.getState().view).toBe("approval");
   });
 
   it("keeps Alt+3 working on Linux when River is hidden, failed, or absent", () => {
     setChord("linux");
+    riverGroundStore.getState().setMounted(true);
     renderHook(() => useApprovalShortcut());
 
     homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] }));

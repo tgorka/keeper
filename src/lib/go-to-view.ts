@@ -49,12 +49,16 @@ export function viewIsThere(view: PrimaryView): boolean {
   return false;
 }
 
-/** Go to `view` and answer `true`, or say that it is hidden and answer `false`. */
-export function goToView(view: PrimaryView): boolean {
+/**
+ * Go to `view` and answer `true`, or say that it is hidden and answer `false`.
+ * `onCommit`, when given, runs only once the view switch actually commits
+ * (after any standing room's `holdViewDoor` approves).
+ */
+export function goToView(view: PrimaryView, onCommit?: () => void): boolean {
   if (!viewIsThere(view)) {
     return false;
   }
-  primaryViewStore.getState().setView(view);
+  primaryViewStore.getState().setView(view, onCommit);
   return true;
 }
 

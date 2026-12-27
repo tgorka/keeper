@@ -13,6 +13,7 @@ import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { capabilitiesStore, isReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { hiddenViews, homeStore } from "@/lib/stores/home";
 import {
+  hasViewDoor,
   primaryViewStore,
   RIVER_VIEW,
   registerLegacySessionsRedirect,
@@ -76,7 +77,11 @@ function landOnRiver(): boolean {
   }
   clearPendingRiver();
   if (primaryViewStore.getState().view !== RIVER_VIEW) {
-    leaveKeepingDrafts(() => primaryViewStore.getState().setView(RIVER_VIEW));
+    if (hasViewDoor()) {
+      primaryViewStore.getState().setView(RIVER_VIEW);
+    } else {
+      leaveKeepingDrafts(() => primaryViewStore.getState().setView(RIVER_VIEW));
+    }
   }
   return true;
 }

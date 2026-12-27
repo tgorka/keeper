@@ -15,6 +15,7 @@ import {
   deriveRiverState,
   riverFailureStore,
   riverFlagsOwnNumberChords,
+  riverGroundStore,
   shownActionShortcut,
   useRiverFlagsOwnNumberChords,
   useRiverState,
@@ -37,6 +38,7 @@ function registryWithRiver(): ShellRegistryVm {
 afterEach(() => {
   cleanup();
   riverFailureStore.getState().setFailed(false);
+  riverGroundStore.getState().setMounted(false);
   platformStore.setState({ desktop: null });
   homeStore.getState().reset();
   capabilitiesStore.setState({ capabilities: DEFAULT_CAPABILITIES, hydrated: false });
@@ -177,11 +179,19 @@ describe("currentRiverState, riverFlagsOwnNumberChords, and shownActionShortcut 
     expect(currentRiverState()).toBe("there");
 
     // macOS / default: River flags never suppress ⌘1..5.
+    riverGroundStore.getState().setMounted(true);
     platformStore.setState({ desktop: { chord: "apple" } as DesktopVm });
     expect(riverFlagsOwnNumberChords()).toBe(false);
 
-    // Linux + River present: flags own Alt+1..5.
+    // Linux + River present + Ground mounted: flags own Alt+1..5.
     platformStore.setState({ desktop: { chord: "linux" } as DesktopVm });
+    expect(riverFlagsOwnNumberChords()).toBe(true);
+
+    // Linux + River present + Ground UNMOUNTED (Settings/Keeperbook/Companion/PhoneShell):
+    // view chords stay live so Alt+1..5 never become dead keys.
+    riverGroundStore.getState().setMounted(false);
+    expect(riverFlagsOwnNumberChords()).toBe(false);
+    riverGroundStore.getState().setMounted(true);
     expect(riverFlagsOwnNumberChords()).toBe(true);
 
     // Linux + River failed / hidden / absent / not-yet: view chords stay active.
@@ -203,9 +213,16 @@ describe("currentRiverState, riverFlagsOwnNumberChords, and shownActionShortcut 
     const fullRegistry = registryWithRiver();
     capabilitiesStore.setState(DESKTOP_CAPABILITIES);
     shellRegistryStore.setState({ registry: fullRegistry, failed: false });
+    riverGroundStore.getState().setMounted(true);
     platformStore.setState({ desktop: { chord: "linux" } as DesktopVm });
 
     const { result } = renderHook(() => useRiverFlagsOwnNumberChords());
+    expect(result.current).toBe(true);
+
+    act(() => riverGroundStore.getState().setMounted(false));
+    expect(result.current).toBe(false);
+
+    act(() => riverGroundStore.getState().setMounted(true));
     expect(result.current).toBe(true);
 
     act(() => riverFailureStore.getState().setFailed(true));

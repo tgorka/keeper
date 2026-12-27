@@ -862,7 +862,9 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
     ],
     // Navigation actions for app views not already listed in `keeper_core::palette`
     // (all-in-river E01-REQ-10), each gated with the exact `Condition` of its
-    // `ViewContribution`. None carries a shortcut chip: no shipped JS hook binds one.
+    // `ViewContribution`. `open-notes` advertises `⌘6` (`Alt+6` on Linux, safely
+    // outside the River's `Alt+1..5` flags), matching `use-notes-shortcut.ts`; the
+    // rest carry `shortcut: None` because no shipped JS hook binds them.
     actions: &[
         ActionContribution {
             id: "open-home",
@@ -909,7 +911,7 @@ pub static CONTRIBUTIONS: Contributions = Contributions {
             title: "Open Notes",
             category: "Navigation",
             keywords: &["notes", "vault", "markdown"],
-            shortcut: None,
+            shortcut: Some("⌘6"),
             requires_open_chat: false,
             toggle_group: None,
             condition: Condition::on(CapabilityFlag::Notes),
@@ -1296,7 +1298,8 @@ mod tests {
         for action in CONTRIBUTIONS.actions {
             assert!(seen.insert(action.id), "duplicate action id: {}", action.id);
             assert_eq!(action.category, "Navigation", "{}", action.id);
-            assert_eq!(action.shortcut, None, "{}", action.id);
+            let expected_shortcut = (action.id == "open-notes").then_some("⌘6");
+            assert_eq!(action.shortcut, expected_shortcut, "{}", action.id);
             let view_id = action
                 .id
                 .strip_prefix("open-")

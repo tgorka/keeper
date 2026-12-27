@@ -16,7 +16,7 @@ vi.mock("@/lib/ipc/client", async (importOriginal) => {
 
 import { CheatSheetOverlay } from "@/components/cheat-sheet/cheat-sheet-overlay";
 import { AppShell } from "@/components/layout/app-shell";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { cheatSheetStore } from "@/lib/stores/cheat-sheet";
 import { homeStore } from "@/lib/stores/home";
@@ -154,8 +154,9 @@ describe("CheatSheetOverlay", () => {
     expect(screen.getByText("Archive / Unarchive Chat")).toBeInTheDocument();
   });
 
-  it("withholds Alt+1..5 chips on Linux while the River is active, keeping other chords (AR/AD-9)", async () => {
+  it("withholds Alt+1..5 chips on Linux while Ground is mounted and River is active, keeping other chords (AR/AD-9)", async () => {
     platformStore.setState({ desktop: { chord: "linux" } as DesktopVm });
+    riverGroundStore.getState().setMounted(true);
     cheatSheetSections.mockResolvedValue([
       {
         category: "Navigation",
@@ -175,6 +176,13 @@ describe("CheatSheetOverlay", () => {
             requiresOpenChat: false,
           },
           {
+            id: "open-notes",
+            title: "Open Notes",
+            shortcut: "Alt+6",
+            toggleGroup: null,
+            requiresOpenChat: false,
+          },
+          {
             id: "new-chat",
             title: "New Chat",
             shortcut: "Alt+N",
@@ -188,9 +196,17 @@ describe("CheatSheetOverlay", () => {
     await screen.findByText("Open Inbox");
     expect(screen.queryByText("Alt+1")).not.toBeInTheDocument();
     expect(screen.queryByText("Alt+4")).not.toBeInTheDocument();
+    expect(screen.getByText("Alt+6")).toBeInTheDocument();
     expect(screen.getByText("Alt+N")).toBeInTheDocument();
 
-    // Once River is hidden on Linux, Alt+1 and Alt+4 belong to the views again.
+    // Unmounting Ground (Settings/Keeperbook/Companion) restores Alt+1 and Alt+4.
+    act(() => riverGroundStore.getState().setMounted(false));
+    expect(screen.getByText("Alt+1")).toBeInTheDocument();
+    expect(screen.getByText("Alt+4")).toBeInTheDocument();
+
+    // Mounting Ground again hides them; hiding River restores them again.
+    act(() => riverGroundStore.getState().setMounted(true));
+    expect(screen.queryByText("Alt+1")).not.toBeInTheDocument();
     act(() => homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] })));
     expect(screen.getByText("Alt+1")).toBeInTheDocument();
     expect(screen.getByText("Alt+4")).toBeInTheDocument();

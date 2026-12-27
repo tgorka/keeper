@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useBridgesShortcut } from "@/hooks/use-bridges-shortcut";
 import type { DesktopVm, ShellRegistryVm } from "@/lib/ipc/client";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
@@ -77,16 +77,23 @@ describe("useBridgesShortcut", () => {
     expect(primaryViewStore.getState().view).toBe("inbox");
   });
 
-  it("yields Alt+4 to the River's flags on Linux when River is present (AR/AD-9)", () => {
+  it("yields Alt+4 to the River's flags on Linux when Ground is mounted and River is present (AR/AD-9)", () => {
     setChord("linux");
+    riverGroundStore.getState().setMounted(true);
     renderHook(() => useBridgesShortcut());
     const event = press("4", { alt: true });
     expect(primaryViewStore.getState().view).toBe("inbox");
     expect(event.defaultPrevented).toBe(false);
+
+    // Non-room views unmount Ground: Alt+4 stays live.
+    riverGroundStore.getState().setMounted(false);
+    expect(press("4", { alt: true }).defaultPrevented).toBe(true);
+    expect(primaryViewStore.getState().view).toBe("bridges");
   });
 
   it("keeps Alt+4 working on Linux when River is hidden, failed, or absent", () => {
     setChord("linux");
+    riverGroundStore.getState().setMounted(true);
     renderHook(() => useBridgesShortcut());
 
     homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] }));

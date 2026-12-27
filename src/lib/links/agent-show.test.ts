@@ -265,4 +265,84 @@ describe("agentShowStore (CV/AD-7, C3-REQ-08)", () => {
       unregRiver();
     }
   });
+
+  it("defers active/returnTo/FilesTarget mutations and avoids premature blur until async holdViewDoor approves (R4/M8)", () => {
+    const riverSnap = { focus: "folder-beta", selection: "doc-2" };
+    const restored: unknown[] = [];
+    const unregRiver = registerRiverShowHost({
+      snapshot: () => riverSnap,
+      restore: (snap) => restored.push(snap),
+    });
+
+    let pendingCommit: (() => void) | null = null;
+    const releaseDoor = holdViewDoor((go) => {
+      pendingCommit = go;
+    });
+    const button = document.createElement("button");
+    let blurs = 0;
+    button.addEventListener("blur", () => {
+      blurs += 1;
+    });
+    document.body.append(button);
+    button.focus();
+
+    try {
+      primaryViewStore.setState({ view: "notes" });
+
+      // 1. Node show while holdViewDoor holds/vetoes: no active, no returnTo, no blur.
+      agentShowStore.getState().receive(nodeEvent({ seq: 1, node: "n-1" }));
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(agentShowStore.getState().active).toBeNull();
+      expect(agentShowStore.getState().returnTo).toBeNull();
+      expect(blurs).toBe(0);
+      expect(document.activeElement).toBe(button);
+
+      // 2. Path show while holdViewDoor holds/vetoes: no active, no FilesTarget, no blur.
+      pendingCommit = null;
+      agentShowStore.getState().receive({
+        seq: 2,
+        server: "https://hq.example",
+        domain: "alpha",
+        by: "cli",
+        bringForward: true,
+        kind: "path",
+        path: "docs/veto.md",
+        drive: "notes",
+        folder: "docs",
+        entryId: "e-veto",
+      });
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(agentShowStore.getState().active).toBeNull();
+      expect(filesTargetStore.getState().target).toBeNull();
+      expect(blurs).toBe(0);
+
+      // Approving the door commits view, active, returnTo, and FilesTarget together.
+      expect(pendingCommit).not.toBeNull();
+      (pendingCommit as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe("files");
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 2, kind: "path" });
+      expect(agentShowStore.getState().returnTo?.view).toBe("notes");
+      expect(filesTargetStore.getState().target).toMatchObject({ entryId: "e-veto", open: true });
+
+      // 3. Back while the Files room vetoes leaving: banner/returnTo/River stay intact!
+      pendingCommit = null;
+      agentShowStore.getState().goBack();
+      expect(primaryViewStore.getState().view).toBe("files");
+      expect(agentShowStore.getState().active).toMatchObject({ seq: 2 });
+      expect(agentShowStore.getState().returnTo?.view).toBe("notes");
+      expect(restored).toEqual([]);
+
+      // Approving Back commits return to Notes and restores the River snapshot.
+      expect(pendingCommit).not.toBeNull();
+      (pendingCommit as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(agentShowStore.getState().active).toBeNull();
+      expect(agentShowStore.getState().returnTo).toBeNull();
+      expect(restored).toEqual([riverSnap]);
+    } finally {
+      button.remove();
+      releaseDoor();
+      unregRiver();
+    }
+  });
 });

@@ -156,4 +156,30 @@ describe("useNotifyNavigate", () => {
       release();
     }
   });
+
+  it("does not record bridgeRelinkStore when holdViewDoor vetoes leaving a standing room (R4)", async () => {
+    let pendingCommit: (() => void) | null = null;
+    const release = holdViewDoor((go) => {
+      pendingCommit = go;
+    });
+    try {
+      primaryViewStore.setState({ view: "notes" });
+      renderHook(() => useNotifyNavigate());
+      await waitFor(() => expect(registered).toBeTypeOf("function"));
+
+      fire({ kind: "bridge", accountId: "acct-3", networkId: "whatsapp" });
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(bridgeRelinkStore.getState().target).toBeNull();
+
+      // Once approved, switches to bridges and records the relink target.
+      (pendingCommit as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe("bridges");
+      expect(bridgeRelinkStore.getState().target).toEqual({
+        accountId: "acct-3",
+        networkId: "whatsapp",
+      });
+    } finally {
+      release();
+    }
+  });
 });

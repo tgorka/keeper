@@ -182,4 +182,34 @@ describe("useNotesOpenNote", () => {
       release();
     }
   });
+
+  it("defers vault activation and panel targeting until holdViewDoor approves leaving (R4)", async () => {
+    notesVaultsStore.getState().setActiveVaultId("vault-b");
+    let pendingCommit: (() => void) | null = null;
+    const release = holdViewDoor((go) => {
+      pendingCommit = go;
+    });
+    try {
+      primaryViewStore.setState({ view: "agents" });
+      renderHook(() => useNotesOpenNote());
+      await waitFor(() => expect(registered).toBeTypeOf("function"));
+
+      fire();
+      expect(primaryViewStore.getState().view).toBe("agents");
+      expect(setActiveVault).not.toHaveBeenCalled();
+      expect(activePanel(panelsStore.getState()).target).toBeNull();
+
+      // Once approved, switches to notes, activates the vault, and targets the note.
+      (pendingCommit as (() => void) | null)?.();
+      expect(primaryViewStore.getState().view).toBe("notes");
+      expect(setActiveVault).toHaveBeenCalledWith("vault-a");
+      expect(activePanel(panelsStore.getState()).target).toEqual({
+        kind: "note",
+        vaultId: "vault-a",
+        noteId: "new-1",
+      });
+    } finally {
+      release();
+    }
+  });
 });

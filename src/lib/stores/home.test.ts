@@ -8,7 +8,12 @@ import { riverFailureStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
 import { hiddenViews, homeSettled, homeStore } from "@/lib/stores/home";
-import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  COMPANION_VIEW,
+  holdViewDoor,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
 import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { homeVm, noOrganisation } from "@/test/home-vm";
 
@@ -209,5 +214,30 @@ describe("desktop hidden view returns to the River when present (E01-REQ-08)", (
     setView("notes");
     hide("notes");
     expect(view()).toBe("home");
+  });
+
+  it("forcibly evicts a hidden room synchronously to the River even with a pending/refusing holdViewDoor, flushing drafts (R3)", () => {
+    setView("notes");
+    const field = document.createElement("textarea");
+    const blurredAt: string[] = [];
+    field.addEventListener("blur", () => blurredAt.push(primaryViewStore.getState().view));
+    document.body.append(field);
+    field.focus();
+
+    // A refusing/pending door (simulating an async beforeLeave guard) must NOT block
+    // forced eviction when the home hides the standing room.
+    let doorCalls = 0;
+    const release = holdViewDoor(() => {
+      doorCalls += 1;
+    });
+    try {
+      hide("notes");
+      expect(view()).toBe(RIVER_VIEW);
+      expect(doorCalls).toBe(0);
+      expect(blurredAt).toEqual(["notes"]);
+    } finally {
+      release();
+      field.remove();
+    }
   });
 });

@@ -29,7 +29,7 @@ import {
 import { isQuiet } from "@/lib/quiet";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { clearWindowPlace, readWindowPlace } from "@/lib/room/place-of-window";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -905,5 +905,19 @@ describe("RoomGround bridge for Back and Forward", () => {
     expect(box()).not.toHaveAttribute("data-hidden");
     act(() => map.room?.door.makeWay(false));
     expect(box()).not.toHaveAttribute("data-hidden");
+  });
+
+  it("mirrors Ground's mount lifecycle into riverGroundStore so non-room views keep Linux Alt+1..5 live (B2)", async () => {
+    expect(riverGroundStore.getState().mounted).toBe(false);
+    await opened();
+    expect(riverGroundStore.getState().mounted).toBe(true);
+
+    // Leaving Ground for a non-room view (Settings) unmounts Ground and clears mounted.
+    go("settings");
+    await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(false));
+
+    // Returning to a room over the River mounts Ground again.
+    go("sync");
+    await waitFor(() => expect(riverGroundStore.getState().mounted).toBe(true));
   });
 });

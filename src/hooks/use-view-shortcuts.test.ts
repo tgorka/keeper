@@ -7,7 +7,7 @@ import {
   requestedPlaceStore,
   resetRequestedPlaceForTest,
 } from "@/lib/places/requested-place";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
@@ -122,8 +122,9 @@ describe("useViewShortcuts", () => {
     expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
   });
 
-  it("yields Alt+1 and Alt+2 to the River's flags on Linux when River is present, while keeping Alt+7 (AR/AD-9)", () => {
+  it("yields Alt+1 and Alt+2 to the River's flags on Linux when Ground is mounted and River is present, while keeping Alt+7 (AR/AD-9)", () => {
     setChord("linux");
+    riverGroundStore.getState().setMounted(true);
     renderHook(() => useViewShortcuts());
 
     const alt1 = press("1", { alt: true });
@@ -138,10 +139,19 @@ describe("useViewShortcuts", () => {
     expect(primaryViewStore.getState().view).toBe(RIVER_VIEW);
     expect(requestedPlaceStore.getState().placeId).toBe(COMPANION_PLACE_ID);
     expect(alt7.defaultPrevented).toBe(true);
+
+    // Non-room views (Settings/Keeperbook/Companion) unmount Ground: Alt+1..2 stay live.
+    riverGroundStore.getState().setMounted(false);
+    primaryViewStore.setState({ view: "settings" });
+    expect(press("1", { alt: true }).defaultPrevented).toBe(true);
+    expect(primaryViewStore.getState().view).toBe("inbox");
+    expect(press("2", { alt: true }).defaultPrevented).toBe(true);
+    expect(primaryViewStore.getState().view).toBe("archive");
   });
 
   it("keeps Alt+1 and Alt+2 working on Linux when River is hidden, failed, absent, or not yet hydrated", () => {
     setChord("linux");
+    riverGroundStore.getState().setMounted(true);
     renderHook(() => useViewShortcuts());
 
     homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] }));

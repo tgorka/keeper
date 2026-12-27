@@ -42,7 +42,7 @@ import {
   setWindowRoom,
   setWindowRoomPlace,
 } from "@/lib/room/place-of-window";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import type { Rect, RoomSize } from "@/lib/room/room";
 import {
   isRoomView,
@@ -191,6 +191,12 @@ function Standing({
   const id = view?.id ?? null;
   const roomIdRef = useRef<RoomView | null>(id);
   roomIdRef.current = id;
+  // Mirror `<Ground>`'s live mount state so Linux `Alt+1..5` yield to River flags only
+  // while `river-view.tsx` is actually mounted to handle them (never in Settings/Keeperbook/Companion).
+  useLayoutEffect(() => {
+    riverGroundStore.getState().setMounted(true);
+    return () => riverGroundStore.getState().setMounted(false);
+  }, []);
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);

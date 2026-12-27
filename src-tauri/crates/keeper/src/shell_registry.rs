@@ -573,6 +573,17 @@ mod tests {
             );
         }
 
+        // M5: `open-notes` advertises `⌘6` and relabels cleanly to `Alt+6` on Linux.
+        let open_notes = extra
+            .iter()
+            .find(|a| a.id == "open-notes")
+            .expect("open-notes action");
+        assert_eq!(open_notes.shortcut.as_deref(), Some("⌘6"));
+        assert_eq!(
+            keeper_core::platform::desktop::chord_label("⌘6", keeper_core::vm::ChordStyle::Linux),
+            "Alt+6"
+        );
+
         let sections = keeper_core::palette::registry_sections(true, true, false, false, &extra);
         let nav = sections
             .iter()
@@ -584,5 +595,54 @@ mod tests {
                 "Navigation section missing `{id}`"
             );
         }
+    }
+
+    /// M6: `keeper-graph`'s contributed `open-river` action is discoverable in
+    /// `PaletteIndex::query` by title/keywords (`river`, `map`, `journey`) and
+    /// appears in `registry_sections` under `Navigation`.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn graph_open_river_action_queries_and_projects_into_navigation() {
+        use keeper_runtime_api::Module as _;
+        let graph = keeper_graph::module::GraphModule::new(
+            keeper_graph::module::GraphConfig {
+                state: std::path::PathBuf::new(),
+                worker: None,
+                macos_evidence: false,
+                worker_sha256: None,
+                ledger: None,
+            },
+            Vec::new(),
+        );
+        let graph_actions: Vec<&'static ActionContribution> =
+            graph.manifest().contributions.actions.iter().collect();
+        let extra = present(graph_actions, &capabilities(false), true);
+        assert_eq!(ids(&extra), ["open-river"]);
+
+        let index = keeper_core::palette::PaletteIndex::new();
+        for needle in ["river", "map", "journey"] {
+            let res = index.query(
+                needle,
+                keeper_core::vm::PaletteMode::Action,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &extra,
+            );
+            assert!(
+                res.actions.iter().any(|a| a.id == "open-river"),
+                "query `{needle}` missing `open-river` in {:?}",
+                res.actions.iter().map(|a| &a.id).collect::<Vec<_>>()
+            );
+        }
+
+        let sections = keeper_core::palette::registry_sections(false, false, false, false, &extra);
+        let nav = sections
+            .iter()
+            .find(|s| s.category == "Navigation")
+            .expect("Navigation section");
+        assert!(nav.items.iter().any(|item| item.id == "open-river"));
     }
 }

@@ -2,7 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { useRecordingShortcut } from "@/hooks/use-recording-shortcut";
 import type { DesktopVm, ShellRegistryVm } from "@/lib/ipc/client";
-import { riverFailureStore } from "@/lib/room/river-state";
+import { riverFailureStore, riverGroundStore } from "@/lib/room/river-state";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { homeStore } from "@/lib/stores/home";
 import { platformStore } from "@/lib/stores/platform";
@@ -83,16 +83,23 @@ describe("useRecordingShortcut", () => {
     expect(primaryViewStore.getState().view).toBe("inbox");
   });
 
-  it("yields Alt+5 to the River's flags on Linux when River is present (AR/AD-9)", () => {
+  it("yields Alt+5 to the River's flags on Linux when Ground is mounted and River is present (AR/AD-9)", () => {
     setChord("linux");
+    riverGroundStore.getState().setMounted(true);
     renderHook(() => useRecordingShortcut());
     const event = press("5", { alt: true });
     expect(primaryViewStore.getState().view).toBe("inbox");
     expect(event.defaultPrevented).toBe(false);
+
+    // Non-room views unmount Ground: Alt+5 stays live.
+    riverGroundStore.getState().setMounted(false);
+    expect(press("5", { alt: true }).defaultPrevented).toBe(true);
+    expect(primaryViewStore.getState().view).toBe("recording");
   });
 
   it("keeps Alt+5 working on Linux when River is hidden, failed, or absent", () => {
     setChord("linux");
+    riverGroundStore.getState().setMounted(true);
     renderHook(() => useRecordingShortcut());
 
     homeStore.getState().applyHome(homeVm({ hiddenViews: [RIVER_VIEW] }));
