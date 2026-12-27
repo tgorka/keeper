@@ -96,6 +96,11 @@ function fakeClient(domains: DomainVm[] = [RIVER_DOMAIN]): Fake {
         return { domains };
       }
       if (operation === "graph.find") return findNodes(input as GraphFindInput);
+      if (operation === "link.resolve") {
+        const { link } = input as { link: string };
+        const [, domain, node] = /^keeper:\/\/d\/([^/]+)\/node\/(.+)$/.exec(link) ?? [];
+        return { kind: "node", server: RIVER_DOMAIN.server, domain, node };
+      }
       if (operation === "graph.view_node") {
         return riverViewNode(input as ViewNode);
       }
@@ -356,6 +361,9 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
       expect(await screen.findByText("This could not be loaded.")).toBeInTheDocument();
       const backBtn = screen.getByRole("button", { name: "Back to folder" });
       await waitFor(() => expect(backBtn).toHaveFocus());
+      // An arrow here is not for the map, which would leave the folder by it.
+      fireEvent.keyDown(backBtn, { key: "ArrowLeft" });
+      expect(screen.getByText("This could not be loaded.")).toBeInTheDocument();
       fireEvent.keyDown(backBtn, { key: "Escape" });
       expect(screen.queryByText("This could not be loaded.")).toBeNull();
       const restoredBar = await screen.findByRole("button", { name: "2 texts wait for you" });
@@ -413,22 +421,65 @@ describe("open (E02-REQ-09, E02-REQ-16)", () => {
         folder: targetId,
       });
 
-      // Close and simulate travel failure on a subsequent request: openFolder stays null cleanly.
+      // The folder is found, but the way to it fails: it says so, and nothing opens or stays waiting.
       fireEvent.click(screen.getByRole("button", { name: "Back to folder" }));
       expect(screen.queryByTestId("fake-folder-texts")).toBeNull();
-
-      fake.fail = STORAGE_FAILED;
-      openProposedTexts({
-        server: secondDrive.server,
-        domain: secondDrive.domain,
-        folder: TEAM_IDS.sessions,
-        link: `keeper://d/${secondDrive.domain}/node/${TEAM_IDS.sessions}`,
-        title: "Session records",
-      });
-      await screen.findByRole("alert");
+      const askForSessions = () =>
+        openProposedTexts({
+          server: secondDrive.server,
+          domain: secondDrive.domain,
+          folder: TEAM_IDS.sessions,
+          link: `keeper://d/${secondDrive.domain}/node/${TEAM_IDS.sessions}`,
+          title: "Session records",
+        });
+      const drawn = fake.frame;
+      // `locateLink` asks for a frame of one; what the map draws is asked for whole.
+      fake.frame = (input) => {
+        if (input.budget !== 1) throw STORAGE_FAILED;
+        return drawn(input);
+      };
+      askForSessions();
+      expect(await screen.findByRole("alert")).toHaveTextContent(STORAGE_FAILED.message);
       expect(proposedTextsStoneStore.getState().openFolder).toBeNull();
+
+      fake.frame = drawn;
+      askForSessions();
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(
+        `Review ${TEAM_IDS.sessions} (${secondDrive.domain})`,
+      );
     } finally {
-      fake.fail = null;
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
+  });
+
+  it("opens a folder's proposed texts while another drive cannot be read", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    resetRequestedPlaceForTest();
+    const [first, second] = RIVER_DRIVES;
+    const fake = fakeClient([first, second]);
+    fake.frame = (input) => {
+      if (input.target.domain === second.domain) throw STORAGE_FAILED;
+      return riverFrame(input);
+    };
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      folderTexts: async () => (props) => <p data-testid="fake-folder-texts">{props.at.folder}</p>,
+    };
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    try {
+      render(<RiverView shell={shell} />);
+      // The map is drawn, and says so of the other drive: that is no failed journey.
+      expect(await screen.findByText(`keeper could not read ${second.domain} here.`)).toBeVisible();
+      openProposedTexts({
+        server: first.server,
+        domain: first.domain,
+        folder: RIVER_IDS.journal,
+        link: `keeper://d/${first.domain}/node/${RIVER_IDS.journal}`,
+        title: "Journal",
+      });
+      expect(await screen.findByTestId("fake-folder-texts")).toHaveTextContent(RIVER_IDS.journal);
+    } finally {
       resetRequestedPlaceForTest();
       resetProposedTextsStoneForTest();
     }

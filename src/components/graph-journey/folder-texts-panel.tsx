@@ -3,7 +3,7 @@
  * E02-REQ-06). Loaded through `pressed.ts` so `journey lazy JS` pays zero bytes until a person
  * opens proposed texts on a folder stone.
  */
-import { type ComponentType, useEffect, useRef, useState } from "react";
+import { type ComponentType, type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { underDialog } from "@/lib/chord";
 import { logFailure } from "@/lib/failure";
 import type { FolderTextsStoneProps, JourneyShell } from "./shell-port";
@@ -72,24 +72,25 @@ export function FolderTextsPanel({
     const Panel = loaded.Component;
     return <Panel at={at} onClose={onClose} onChanged={onChanged} />;
   }
+  // As on the review itself: what is pressed here is not for the map, or an arrow would leave the folder.
+  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === "Escape") {
+      if (event.defaultPrevented || event.nativeEvent.isComposing || underDialog()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) onClose();
+      return;
+    }
+    if (event.key !== "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      event.stopPropagation();
+    }
+  };
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: Escape closes loading/error fallback cleanly.
+    // biome-ignore lint/a11y/noStaticElementInteractions: it hears the keys of the buttons in it.
     <div
-      className="folder-texts-stone"
+      className="dark room-river place-stone-surface folder-texts-stone"
       data-folder-texts-stone=""
-      onKeyDown={(event) => {
-        if (
-          event.key === "Escape" &&
-          !event.defaultPrevented &&
-          !event.repeat &&
-          !event.nativeEvent.isComposing &&
-          !underDialog()
-        ) {
-          event.preventDefault();
-          event.stopPropagation();
-          onClose();
-        }
-      }}
+      onKeyDown={onKeyDown}
     >
       <div className="folder-texts-head">
         <button
