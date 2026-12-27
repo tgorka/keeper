@@ -6,6 +6,7 @@ bun run check:core-frozen
 bun run check:crate-boundaries
 bun run check:catalogue
 bun run check:sync-retired
+bun run check:sqlcipher-pin
 bun run check:a2ui-api-lean
 bun run check:graph-boundary
 bun run check:facts-overlay

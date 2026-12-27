@@ -320,7 +320,9 @@ why (`docs/android.md` has the whole list):
 Policy (2026-07-11): `unsafe_code` stays denied workspace-wide; the `keeper` shell crate and
 the desktop-only `keeper-companion-host` crate may carry function-level, audited
 `#[allow(unsafe_code)]` exceptions for platform FFI with no safe binding. The graph worker
-`keeper-graph-query` carries exactly the eleven below (OD-1).
+`keeper-graph-query` carries exactly the eleven below (OD-1), and `keeper-keyed` the twelve
+production allowances (K01–K12, plus two test-only in `shim.rs`) that give a database its key
+(D-118).
 Current inventory:
 
 ### Graph worker `keeper-graph-query` (OD-1; story 110.5)
@@ -731,6 +733,66 @@ no framework outside its pinned allowlist, each entry naming its crate):
   `agents_choices` and the first `agents_sessions` batch and logs `agents probe: rows=<n>`
   (target `keeper::shell`), so the real-window end-to-end test proves the Agents window answers
   from keeperd. A release build has no such seam.
+
+### The key of every database: `keeper-keyed` (D-118)
+
+SQLite calls a program back only through C, and a database key is given through C. That is all this
+crate does with `unsafe`: twelve function-level allowances in two files, none on a crate or a module.
+`keeper-vault`, which makes the key, has none. A person's data passes through these functions, so
+an edit to one of them is reviewed again. Each carries a `// SAFETY:` comment, and no panic leaves
+any callback that SQLite invokes.
+
+| ID | Function | Boundary |
+|---|---|---|
+| K01 | `shim::install` | Copies SQLite's default file layer (`sqlite3_vfs`), caches native `xOpen`, puts `shim::open` in the copy and registers it |
+| K02 | `shim::step_aside` | Makes SQLite's own layer the default again; the copy stays on the list, unused |
+| K03 | `shim::open` | `xOpen`: judges under `HELD.read()`, calls cached native `xOpen`, checks header, or refuses before a file is opened |
+| K04 | `shim::brings_a_key` | Asks SQLite whether a file's address names a key of its own |
+| K05 | `shim::read_header` | Reads the first 16 bytes of an open file through SQLite's own `xRead`, propagating real I/O errors |
+| K06 | `shim::watch` | Copies a native `sqlite3_io_methods` table once per VFS and installs thin `xWrite`/`xLock`/`xClose` shims on newly created closed handles |
+| K07 | `shim::write` | `xWrite`: delegates to native `xWrite`; invalidates empty-creation provenance on the first successful non-empty write |
+| K08 | `shim::lock` | `xLock`: discharges any unclaimed live open reservation (an `ATTACH` bypassing `on_open`) and delegates to native `xLock` |
+| K09 | `shim::close` | `xClose`: cleans up the handle watch and any unclaimed live open reservation, then delegates to native `xClose` |
+| K10 | `hook::install` | Registers the auto-extension |
+| K11 | `hook::on_open` | The auto-extension: the connection's file name in, the key or a refusal out |
+| K12 | `hook::give` | `sqlite3_key`, then `PRAGMA cipher_compatibility = 4` |
+
+Two test-only allowances in `shim.rs` read the default layer's name and exercise `read_header` with mock `sqlite3_io_methods`. The hook alone does not do: SQLite has made the
+file by the time it runs, so a refusal would leave an empty one behind.
+
+What the design does not cover, and what is done about it:
+
+- **`ATTACH`** calls no hook. A test over the text of keeper's code and of the vendored syncular client
+  forbids it (`keeper-keyed/tests/scans.rs`), and with it `VACUUM INTO`, which attaches inside.
+- **`?vfs=` in a database's address** goes past the shim, not past the hook: what is locked stays
+  refused, but SQLite has made the file by then. The same test forbids it.
+- **The reason of a refusal** is an extended code of SQLite's `SQLITE_AUTH`, which
+  `keeper_keyed::refusal` reads. A library in between says "authorization denied".
+- **Windows:** nothing ships there. The crate has code for its paths that nobody has compiled, and the
+  data directory is told there by its spelling alone.
+- **The graph's projection** (`<actor>.projection`) stays a plain database below the data directory.
+  A separate, confined worker writes and reads it, which has neither the hook nor a key. It holds the
+  titles and texts of the graph's nodes. It moves into the closed folder before anybody can switch
+  protection on. The worker gets the name of a projection alone, and keeper hands it none that does
+  not begin as a plain database (`keeper-graph`'s `projection::header_ok`), so it cannot take a closed
+  store for a damaged one.
+- **What SQLite sorts and its temporary tables** pass by the key. They stay in memory while the data is
+  protected; a file for them is refused whatever a pragma asks for.
+- **A copy of a page put back in its place** is accepted, by SQLCipher as by any encryption of a disk.
+  Nothing here is proof against somebody who can write to the disk and gives the device back.
+- **Never protected** is not without any change: SQLCipher is compiled with `SQLITE_TEMP_STORE=2`, so
+  what SQLite sorts stays in memory by default, where the plain build puts it in a file. The files a
+  person has are the same to the byte.
+- **A `VACUUM` needs as much memory as the database is large**, for everybody and on every system: SQLite
+  builds the new one as a temporary database. On 2026-12-26 a 195 MiB database took 226 MiB at its peak
+  plain and closed alike (against 18 MiB with a temporary file, as before; closed took 1.0 s against
+  0.55 s plain). SQLCipher 4 also keeps 80 bytes per 4,096-byte page for its IV and HMAC, so a closed
+  database holds slightly fewer rows per page. A computer bears that. On a phone it is to be decided,
+  with the phones' version of protection, whether a large replica may be vacuumed at all; on Android
+  the plain build kept such data in memory already.
+- **Speed** (one computer, 2026-12-26, medians): a folder of 80 files opens in 0.12 ms instead of 0.09, a
+  search and a first start take as long as before. A question that reads every page of a large table
+  takes three times as long (20,000 names: 7 ms instead of 2).
 
 ### Existing platform exceptions
 

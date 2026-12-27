@@ -81,6 +81,7 @@ version = "0.41"
 features = [
     "bundled",
     "fallible_uint",
+    "serialize",
 ]
 
 [dependencies.ryu-js]
