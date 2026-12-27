@@ -228,7 +228,7 @@ impl Picked {
     /// Delete each copy of `left` one of `domains` is sure to have, and answer what stays: `domains`
     /// are those this device has open, and `states` the files state folder of every domain, account
     /// and server it ever held one for. One queue of theirs that cannot be read keeps every copy, as
-    /// a put in it may wait for any. No put that begins meanwhile may read a copy of `left`.
+    /// a put in it may wait for any.
     #[must_use]
     pub fn settle(&self, left: Vec<Left>, domains: &[Files], states: &[PathBuf]) -> Vec<Left> {
         if left.is_empty() {
@@ -243,11 +243,21 @@ impl Picked {
         };
         let mut asked: Vec<&Files> = domains.iter().filter(|files| files.linked()).collect();
         left.into_iter()
-            .filter_map(|copy| self.settled(copy, &wanted, &mut asked))
+            .filter_map(|copy| {
+                let again = || Wanted::read(domains, states);
+                self.settled(copy, &wanted, &mut asked, &again)
+            })
             .collect()
     }
 
-    fn settled(&self, mut copy: Left, wanted: &Wanted, asked: &mut Vec<&Files>) -> Option<Left> {
+    /// `again` reads anew what `wanted` was when all were asked about.
+    fn settled(
+        &self,
+        mut copy: Left,
+        wanted: &Wanted,
+        asked: &mut Vec<&Files>,
+        again: &dyn Fn() -> Result<Wanted, FilesError>,
+    ) -> Option<Left> {
         let Some(stamp) = copy.stamp.clone() else {
             return is_folder(&copy.path).then_some(copy);
         };
@@ -256,17 +266,22 @@ impl Picked {
             return None;
         }
         copy.waits = wanted.here.contains(&tail(&copy.path));
-        if copy.waits || wanted.anywhere.contains(&tail(&copy.path)) {
+        if wanted.names(&copy.path) {
             return Some(copy);
         }
-        let gone = held(asked, &copy.path, stamp.size).and_then(|had| {
-            if had {
-                self.remove(&copy.path, &stamp)
-                    .map_err(|error| FilesError::storage("picked copy", &error))?;
+        let mut gone = || -> Result<bool, FilesError> {
+            if !held(asked, &copy.path, stamp.size)? {
+                return Ok(false);
             }
-            Ok(had)
-        });
-        match gone {
+            // The server took its time, and a put may have begun to wait for this very copy.
+            if again()?.names(&copy.path) {
+                return Ok(false);
+            }
+            self.remove(&copy.path, &stamp)
+                .map_err(|error| FilesError::storage("picked copy", &error))?;
+            Ok(true)
+        };
+        match gone() {
             Ok(true) => None,
             Ok(false) => Some(copy),
             Err(error) => {
@@ -397,6 +412,11 @@ impl Wanted {
             read_by(&queue, &mut wanted.anywhere)?;
         }
         Ok(wanted)
+    }
+
+    fn names(&self, path: &Path) -> bool {
+        let tail = tail(path);
+        self.here.contains(&tail) || self.anywhere.contains(&tail)
     }
 }
 
@@ -537,8 +557,7 @@ impl Files {
                 continue;
             }
             let waits = wanted.here.contains(&tail(&path));
-            let arrived = !waits
-                && !wanted.anywhere.contains(&tail(&path))
+            let arrived = !wanted.names(&path)
                 && self.holds_in(&path, &made).unwrap_or_else(|error| {
                     tracing::warn!(%error, "files: whether an uploaded copy arrived is not known");
                     false

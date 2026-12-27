@@ -73,8 +73,10 @@ pub(crate) fn uploaded(files: &Files, sources: &[String], run: &UploadRunVm) {
         return;
     };
     if let Some(states) = states(data_dir) {
-        let waiting = files.let_go_sent(picked, sources, run, &states);
-        locked(&LEFT).extend(waiting);
+        let stay = files.let_go_sent(picked, sources, run, &states);
+        let mut left = locked(&LEFT);
+        left.retain(|copy| stay.iter().all(|one| one.path != copy.path));
+        left.extend(stay);
     }
 }
 
@@ -130,12 +132,11 @@ fn domains() -> Vec<Files> {
 
 /// Let what is left go where a drive is sure to have it. It may wait for a server, so nobody waits
 /// for it: it runs on a thread of its own, unless one does already.
-#[cfg_attr(desktop, allow(dead_code))]
 pub(crate) fn settle() {
     if HERE.get().is_none() || locked(&LEFT).is_empty() {
         return;
     }
-    let _ = tauri::async_runtime::spawn_blocking(|| {
+    tauri::async_runtime::spawn_blocking(|| {
         let Some((picked, data_dir)) = HERE.get() else {
             return;
         };
@@ -169,9 +170,11 @@ pub async fn picked_take(paths: Vec<String>) -> Result<Vec<String>, IpcError> {
     blocking(move || paths.into_iter().map(taken).collect()).await
 }
 
-/// The copies of picked files that are left here and that no drive is sure to have.
+/// The copies of picked files that are left here and that no drive is seen to have, as known now;
+/// they are asked about again behind the answer.
 #[tauri::command]
 pub async fn picked_left() -> Result<PickedLeftVm, IpcError> {
+    settle();
     Ok(left_vm(&locked(&LEFT)))
 }
 

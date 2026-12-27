@@ -572,6 +572,42 @@ fn a_copy_stays_while_a_queue_of_another_domain_names_it_or_cannot_be_read() {
 }
 
 #[test]
+fn a_put_that_begins_to_wait_while_the_drives_are_asked_keeps_its_copy() {
+    let world = World::new();
+    let other = device(&world);
+    let picked = phone_picks(&other);
+    let copy = pick(&other, &picked, "a.txt", b"same");
+    world.store.set_reachable(false);
+    assert_eq!(upload(&other, &picked, &[copy]).waiting, 1);
+    world.store.set_reachable(true);
+    // Its put is not in the queue when that is first read, and is once a drive was asked.
+    let states = [other.state.path().to_path_buf()];
+    let queue = Layout::under(&states[0]).queue_file;
+    let waits = fs::read(&queue).expect("the queue");
+    fs::write(&queue, b"[]").expect("write");
+    let late = queue.clone();
+    let then: Box<dyn FnOnce() + Send> = Box::new(move || fs::write(late, waits).expect("write"));
+    let dev = device_over(&world, |replica| Source {
+        database: DOMAIN.to_owned(),
+        replica: Arc::new(Racing {
+            inner: Arc::clone(replica),
+            watched: DOMAIN.to_owned(),
+            then: std::sync::Mutex::new(Some(then)),
+            sent: std::sync::Mutex::new(Vec::new()),
+        }),
+        actor: "ana".to_owned(),
+        client: "ana.1".to_owned(),
+    });
+    write(dev.picks.path(), "mine.txt", b"same");
+    upload(&dev, &picked, &[source(&dev, "mine.txt")]);
+
+    assert_eq!(settled(&dev, &picked, &states), ["a.txt"]);
+    assert_ne!(fs::read(&queue).expect("the queue"), b"[]", "it began then");
+    fs::write(&queue, b"[]").expect("write");
+    assert!(settled(&dev, &picked, &states).is_empty());
+}
+
+#[test]
 fn an_old_copy_goes_only_when_a_live_file_has_its_very_content() {
     let world = World::new();
     let dev = device(&world);
@@ -951,8 +987,9 @@ fn a_drive_with_a_put_waiting_to_be_sent_into_it_is_not_offered_for_delete_and_n
 }
 
 /// A replica that, the first time this device reads the live children of
-/// the folder `watched`, lets `then` run once the read is answered — a pull
-/// landing between two reads — and records each command it is asked to send.
+/// the folder `watched`, or the live files of one size of the domain `watched`,
+/// lets `then` run once the read is answered — a pull landing between two
+/// reads — and records each command it is asked to send.
 struct Racing {
     inner: Arc<FilesReplica>,
     watched: String,
@@ -970,9 +1007,11 @@ impl Replica for Racing {
         params: &[serde_json::Value],
     ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, ReplicaError> {
         let rows = self.inner.query(sql, params)?;
-        let children = sql.contains("lifecycle = 'live' ORDER BY name_fold, id")
+        let read = sql.contains("lifecycle = 'live' ORDER BY name_fold, id")
+            || sql.contains("AND size = ? AND lifecycle = 'live'");
+        let watched = read
             && params.first().and_then(serde_json::Value::as_str) == Some(self.watched.as_str());
-        if children {
+        if watched {
             let then = self
                 .then
                 .lock()
