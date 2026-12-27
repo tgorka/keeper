@@ -209,15 +209,20 @@ fn this_device(dir: &Path) -> Option<String> {
     if let Some(id) = crate::account_move::bound_id(dir, &account) {
         return Some(id);
     }
-    let opted_in = crate::account_move::preview_opt_in_decision(dir)
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("1");
-    if opted_in {
-        crate::account_move::preview_bound_device_decision(dir)
+    let current_subject = crate::account_ipc::current_preview_subject();
+    let opted_in =
+        crate::account_move::preview_opt_in_decision_for_subject(dir, current_subject.as_deref())
             .ok()
             .flatten()
+            .as_deref()
+            == Some("1");
+    if opted_in {
+        crate::account_move::preview_bound_device_decision_for_subject(
+            dir,
+            current_subject.as_deref(),
+        )
+        .ok()
+        .flatten()
     } else {
         None
     }

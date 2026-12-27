@@ -32,7 +32,36 @@ use keeper_settings::{identity, moved, Translate};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
+use crate::daemon_hq::SubjectReader;
 use crate::state::{locked_sentence, may_work_now, StateStore};
+
+/// Returns `Ok(true)` ONLY when `wire/state.db` explicitly records opt-in
+/// (`"1"`) AND any stored consenting subject hash matches the currently
+/// signed-in OIDC principal read via `subject_reader` (fail-closed on mismatch
+/// or read error).
+fn effective_opt_in(
+    store: &StateStore,
+    subject_reader: Option<&SubjectReader>,
+) -> Result<bool, String> {
+    let opted_in = store
+        .try_account_settings_preview_opt_in_raw()
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        == Some("1");
+    if !opted_in {
+        return Ok(false);
+    }
+    let stored_subject = store
+        .try_account_settings_preview_subject()
+        .map_err(|error| error.to_string())?;
+    let Some(expected) = stored_subject else {
+        return Ok(true);
+    };
+    let Some(reader) = subject_reader else {
+        return Ok(false);
+    };
+    Ok(matches!(reader(), Ok(Some(cur)) if cur == expected))
+}
 
 /// Arguments to `window.call("account_settings_preview_opt_in")`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -43,6 +72,11 @@ pub struct OptInAsk {
     /// signed-in account so reinstall adoption matches `settings_devices.machine`.
     #[serde(default)]
     pub machine: Option<String>,
+    /// Optional 64-hex-character SHA-256 hash identifying the consenting OIDC
+    /// principal `(iss, sub)` so consent can never carry over to another person
+    /// across a crash or failed cleanup.
+    #[serde(default)]
+    pub subject: Option<String>,
 }
 
 /// Non-secret model provider reference sent by the window so `keeperd` can
@@ -139,6 +173,15 @@ pub struct AccountSettingsPreviewAsk {
 
 /// Validates and normalizes an optional 64-char hex machine fingerprint.
 pub fn validate_machine_fingerprint(raw: Option<&str>) -> Result<Option<String>, String> {
+    validate_sha256_hex(raw, "machine fingerprint")
+}
+
+/// Validates and normalizes an optional 64-char hex consenting subject hash.
+pub fn validate_subject_hash(raw: Option<&str>) -> Result<Option<String>, String> {
+    validate_sha256_hex(raw, "subject hash")
+}
+
+fn validate_sha256_hex(raw: Option<&str>, label: &str) -> Result<Option<String>, String> {
     let Some(raw) = raw else {
         return Ok(None);
     };
@@ -147,7 +190,7 @@ pub fn validate_machine_fingerprint(raw: Option<&str>) -> Result<Option<String>,
         return Ok(None);
     }
     if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("machine fingerprint must be 64 hexadecimal characters".to_owned());
+        return Err(format!("{label} must be 64 hexadecimal characters"));
     }
     Ok(Some(trimmed.to_ascii_lowercase()))
 }
@@ -219,9 +262,14 @@ pub fn bound_device_id(
     hq: &Hq,
     store: &StateStore,
     data_dir: &Path,
+    subject_reader: Option<&SubjectReader>,
 ) -> Result<Option<String>, String> {
     if !may_work_now(data_dir) {
         return Err(locked_sentence().to_owned());
+    }
+    let opted_in = effective_opt_in(store, subject_reader)?;
+    if !opted_in {
+        return Ok(None);
     }
     if let Some(link) =
         personal_domain(hq).and_then(|d| hq.domain_link(&d).or_else(|| hq.domain_here(&d)))
@@ -240,18 +288,9 @@ pub fn bound_device_id(
             return Ok(live);
         }
     }
-    let opted_in = store
-        .try_account_settings_preview_opt_in_raw()
-        .map_err(|error| error.to_string())?
-        .as_deref()
-        == Some("1");
-    if opted_in {
-        store
-            .try_account_settings_bound_device_id()
-            .map_err(|error| error.to_string())
-    } else {
-        Ok(None)
-    }
+    store
+        .try_account_settings_bound_device_id()
+        .map_err(|error| error.to_string())
 }
 
 /// Runs one opt-in subscribe + `settings_devices` bind attempt over `hq` and
@@ -266,16 +305,12 @@ pub fn try_opt_in_bind(
     data_dir: &Path,
     now_ms: i64,
     nudge_sync: bool,
+    subject_reader: Option<&SubjectReader>,
 ) -> Result<OptInBindStatus, String> {
     if !may_work_now(data_dir) {
         return Err(locked_sentence().to_owned());
     }
-    let opted_in = store
-        .try_account_settings_preview_opt_in_raw()
-        .map_err(|error| error.to_string())?
-        .as_deref()
-        == Some("1");
-    if !opted_in {
+    if !effective_opt_in(store, subject_reader)? {
         return Ok(OptInBindStatus::NotOptedIn);
     }
     let Some(domain) = personal_domain(hq) else {
@@ -362,17 +397,34 @@ pub fn set_opt_in(
     data_dir: &Path,
     ask: OptInAsk,
     now_ms: i64,
+    subject_reader: Option<&SubjectReader>,
 ) -> Result<OptInAnswer, String> {
     if !may_work_now(data_dir) {
         return Err(locked_sentence().to_owned());
     }
     let machine = validate_machine_fingerprint(ask.machine.as_deref())?;
+    let subject = validate_subject_hash(ask.subject.as_deref())?;
     if ask.enabled {
         // Validate identity path (no symlink) before persisting opt-in.
         let _ = read_device_id_nofollow(data_dir)?;
+        // Defense in depth: when the caller supplies a consenting OIDC subject
+        // hash and `keeperd` has a subject reader, verify the current Keychain
+        // session still belongs to that exact principal before persisting.
+        if let (Some(expected), Some(reader)) = (subject.as_deref(), subject_reader) {
+            if !matches!(reader(), Ok(Some(cur)) if cur == expected) {
+                return Err(
+                    "signed-in account changed before settings preview opt-in completed; try again"
+                        .to_owned(),
+                );
+            }
+        }
     }
     store
-        .set_account_settings_preview_opt_in(ask.enabled, machine.as_deref())
+        .set_account_settings_preview_opt_in_for_subject(
+            ask.enabled,
+            machine.as_deref(),
+            subject.as_deref(),
+        )
         .map_err(|error| error.to_string())?;
     if !ask.enabled {
         unsubscribe_settings_owner(hq)?;
@@ -385,7 +437,7 @@ pub fn set_opt_in(
             status: OptInBindStatus::NotOptedIn,
         });
     }
-    let status = try_opt_in_bind(hq, store, data_dir, now_ms, true)?;
+    let status = try_opt_in_bind(hq, store, data_dir, now_ms, true, subject_reader)?;
     let bound_device_id = match &status {
         OptInBindStatus::Bound { device_id, .. } => Some(device_id.clone()),
         _ => store
@@ -424,19 +476,20 @@ pub fn preview_live(
     store: &StateStore,
     data_dir: &Path,
     ask: AccountSettingsPreviewAsk,
+    subject_reader: Option<&SubjectReader>,
 ) -> Result<AccountSettingsPreviewAnswer, String> {
     if !may_work_now(data_dir) {
         return Err(locked_sentence().to_owned());
     }
 
-    let opted_in = store
-        .try_account_settings_preview_opt_in_raw()
-        .map_err(|error| error.to_string())?
-        .as_deref()
-        == Some("1");
-    let cached_bound_id = store
-        .try_account_settings_bound_device_id()
-        .map_err(|error| error.to_string())?;
+    let opted_in = effective_opt_in(store, subject_reader)?;
+    let cached_bound_id = if opted_in {
+        store
+            .try_account_settings_bound_device_id()
+            .map_err(|error| error.to_string())?
+    } else {
+        None
+    };
 
     let daemon_agents_migrated = store.migrated_agents().map_err(|error| error.to_string())?
         || store.daemon_mode() == DaemonMode::Daemon;
@@ -542,12 +595,12 @@ pub fn preview_live(
 
     let report = diff_snapshot(&local, &replica_snapshot, ask.policy, ask.redaction);
     let table = report.render_table(false);
-    let bound_device_id = if matches!(replica_snapshot.account_state, AccountState::Synced) {
-        bound_for_client
-    } else if opted_in {
-        cached_bound_id
-    } else {
+    let bound_device_id = if !opted_in {
         None
+    } else if matches!(replica_snapshot.account_state, AccountState::Synced) {
+        bound_for_client
+    } else {
+        cached_bound_id
     };
 
     Ok(AccountSettingsPreviewAnswer {
@@ -598,6 +651,7 @@ pub async fn follow_opt_in(
     store: Arc<StateStore>,
     data_dir: PathBuf,
     opt_in_gate: Arc<tokio::sync::Mutex<()>>,
+    subject_reader: Option<SubjectReader>,
     mut quit: watch::Receiver<bool>,
 ) {
     let mut domains = hq.domains();
@@ -619,8 +673,8 @@ pub async fn follow_opt_in(
         let opt_in_decision = if !may_work_now(&data_dir) {
             None
         } else {
-            match store.try_account_settings_preview_opt_in_raw() {
-                Ok(raw) => Some(raw.as_deref() == Some("1")),
+            match effective_opt_in(&store, subject_reader.as_ref()) {
+                Ok(allowed) => Some(allowed),
                 Err(error) => {
                     tracing::warn!(
                         target: "keeper::daemon",
@@ -706,6 +760,7 @@ pub async fn follow_opt_in(
                 let store_step = Arc::clone(&store);
                 let dir_step = data_dir.clone();
                 let key_step = key.clone();
+                let reader_step = subject_reader.clone();
                 let now_ms = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
                 let result = tokio::task::spawn_blocking(move || {
                     let _held = guard;
@@ -723,8 +778,15 @@ pub async fn follow_opt_in(
                         return Ok(None);
                     }
                     let should_nudge = should_nudge_if_unbound || prev_bound.is_some();
-                    try_opt_in_bind(&hq_step, &store_step, &dir_step, now_ms, should_nudge)
-                        .map(Some)
+                    try_opt_in_bind(
+                        &hq_step,
+                        &store_step,
+                        &dir_step,
+                        now_ms,
+                        should_nudge,
+                        reader_step.as_ref(),
+                    )
+                    .map(Some)
                 })
                 .await;
                 match result {

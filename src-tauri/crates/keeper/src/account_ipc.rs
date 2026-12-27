@@ -193,6 +193,12 @@ struct Runtime {
     /// Serialize cancellation, the new latch and attempt ownership across
     /// concurrent commands. Never held while waiting for the async gate.
     sign_in_requests: Mutex<()>,
+    /// Monotonic generation bumped on every account lifecycle transition
+    /// (sign-out, forget, account setup/replacement, sign-in identity change,
+    /// or session refusal) under `RUNTIME.gate`. Checked by Story S2 preview
+    /// opt-in so a request that entered before or during an account transition
+    /// is rejected instead of restoring the previous person's consent (P0 #3).
+    account_gen: AtomicU64,
     /// When this process last found this device's log in the repository up
     /// to date — pushed, or already holding the same bytes — for which
     /// account and path, in seconds. The daily upload's own clock: a quiet
@@ -959,6 +965,8 @@ fn load_local(platform: &dyn Platform, inner: &mut Inner) -> bool {
             None
         }
     };
+    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+    bump_preview_consent_generation();
     inner.this_device = read_or_warn(
         registry::get_account_device_slug(&data_dir, &d.id),
         "this device's registered name; it is registered again",
@@ -1070,14 +1078,18 @@ fn watch_hq(app: &AppHandle) {
             let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
             let dir_boot = data_dir.clone();
             let hq_boot = Arc::clone(&hq);
+            let current_subject = current_preview_subject();
             let opted_in = tokio::task::spawn_blocking(move || {
                 if !crate::ipc::state::may_work_now(&dir_boot) {
                     return false;
                 }
-                let is_opted_in = crate::account_move::preview_opt_in_decision(&dir_boot)
-                    .ok()
-                    .flatten()
-                    .as_deref()
+                let is_opted_in = crate::account_move::preview_opt_in_decision_for_subject(
+                    &dir_boot,
+                    current_subject.as_deref(),
+                )
+                .ok()
+                .flatten()
+                .as_deref()
                     == Some("1");
                 if !is_opted_in {
                     with_embedded_subscribe_lock(|| {
@@ -1111,14 +1123,18 @@ fn watch_hq(app: &AppHandle) {
                 // opt-in/opt-out transitions under `RUNTIME.gate`.
                 let sync_gate = RUNTIME.gate.lock().await;
                 let dir_check = data_dir.clone();
+                let current_subject = current_preview_subject();
                 let state = tokio::task::spawn_blocking(move || {
                     if !crate::ipc::state::may_work_now(&dir_check) {
                         return None;
                     }
-                    let opted_in = crate::account_move::preview_opt_in_decision(&dir_check)
-                        .ok()
-                        .flatten()
-                        .as_deref()
+                    let opted_in = crate::account_move::preview_opt_in_decision_for_subject(
+                        &dir_check,
+                        current_subject.as_deref(),
+                    )
+                    .ok()
+                    .flatten()
+                    .as_deref()
                         == Some("1");
                     Some(opted_in)
                 })
@@ -1430,6 +1446,8 @@ fn refuse(inner: &mut Inner) {
     inner.devices.clear();
     inner.repo_faults.clear();
     clear_offers(inner);
+    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+    bump_preview_consent_generation();
 }
 
 /// Offers, what a restore said, and where a move put the settings belong to
@@ -1505,28 +1523,45 @@ async fn converge(
                 Ok(identity) => {
                     // Someone else signed in on this device: nothing of the
                     // previous person's — layers, forge connection, device
-                    // registration, sync time — carries over.
+                    // registration, sync time, Story S2 preview consent —
+                    // carries over. Also check any persisted Story S2
+                    // consenting subject hash on disk in case `known` was
+                    // `None` after an earlier crash or keychain wipe.
                     let someone_else = known
                         .as_ref()
                         .is_some_and(|k| k.iss != identity.iss || k.sub != identity.sub);
-                    if someone_else {
+                    let new_subject = preview_subject_hash(&identity.iss, &identity.sub);
+                    let stale_preview_subject =
+                        match crate::account_move::preview_subject_decision(&data_dir) {
+                            Ok(Some(saved)) => saved != new_subject,
+                            Ok(None) => false,
+                            Err(_) => true,
+                        };
+                    if someone_else || stale_preview_subject {
                         if let Err(error) = clear_preview_state_for_account_change(&data_dir).await
                         {
                             tracing::warn!(
                                 ?error,
-                                "account: could not clear previous person's preview state; refusing account switch"
+                                "account: could not clear previous person's preview state; rolling back new session and refusing account switch"
                             );
+                            rollback_new_session_on_failed_switch(platform.as_ref(), &d.id).await;
+                            RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+                            bump_preview_consent_generation();
                             update(|inner| {
+                                inner.identity = None;
+                                inner.grant_dead = true;
                                 inner.phase = AccountPhase::Idle;
                                 inner.problem = Some(AccountProblem::Failed(error.message));
                             });
                             return AccountAttemptVm::Failed;
                         }
-                        layers::install_account_layers(None);
-                        if let Err(error) = registry::forget_account_state(&data_dir, &d.id) {
-                            tracing::warn!(%error, "account: the previous person's state stayed");
+                        if someone_else {
+                            layers::install_account_layers(None);
+                            if let Err(error) = registry::forget_account_state(&data_dir, &d.id) {
+                                tracing::warn!(%error, "account: the previous person's state stayed");
+                            }
+                            crate::account_move::forget(&data_dir, &d.id);
                         }
-                        crate::account_move::forget(&data_dir, &d.id);
                     }
                     // Mark a new sign-in pending before step 7 writes
                     // `last_synced_ms` or `move_once` writes `moved`, so a
@@ -1550,6 +1585,8 @@ async fn converge(
                         inner.identity = Some(identity.clone());
                         inner.grant_dead = false;
                     });
+                    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+                    bump_preview_consent_generation();
                     identity
                 }
                 Err(ended) => {
@@ -2552,6 +2589,12 @@ pub async fn account_setup_confirm(
     // from none of them — its tokens must never reach the new hosts.
     let replaced = descriptor().filter(|previous| d.replaces(previous));
     if let Some(previous) = replaced {
+        // Clear Story S2 preview consent, binding, and fingerprint BEFORE
+        // signing out the previous OIDC session so a failed cleanup never
+        // leaves the previous session deleted while consent survives (P1 #4).
+        clear_preview_state_for_account_change(&data_dir).await?;
+        RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+        bump_preview_consent_generation();
         if let Ok(http) = http() {
             // The new sign-in's sheet opens next; a provider sign-out page
             // for the old account would only stand in its way.
@@ -2559,8 +2602,17 @@ pub async fn account_setup_confirm(
                 tracing::warn!(%error, "account: the previous account could not be signed out");
             }
         }
-        clear_preview_state_for_account_change(&data_dir).await?;
         forget_local_state(&data_dir, &previous.id)?;
+    } else if descriptor().is_none() {
+        let orphan_subject = match crate::account_move::preview_subject_decision(&data_dir) {
+            Ok(Some(_)) | Err(_) => true,
+            Ok(None) => false,
+        };
+        if orphan_subject {
+            clear_preview_state_for_account_change(&data_dir).await?;
+            RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+            bump_preview_consent_generation();
+        }
     }
     let path = descriptor_path(&data_dir);
     if let Some(parent) = path.parent() {
@@ -2614,6 +2666,8 @@ pub async fn account_setup_confirm(
         // session for this account is still in the keychain.
         inner.grant_dead = true;
     });
+    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+    bump_preview_consent_generation();
     drop(gate);
     let vm = Box::pin(sign_in_and_sync(
         Arc::clone(&state.platform),
@@ -3064,6 +3118,8 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
     // on sign-out so a different person signing in afterward never inherits
     // the previous person's consent or binding.
     clear_preview_state_for_account_change(&data_dir).await?;
+    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+    bump_preview_consent_generation();
     let http = http().map_err(|sentence| account_ipc_error(AccountError::Internal(sentence)))?;
     let end_session = oidc::sign_out(state.platform.as_ref(), http, &d).await;
     crate::account_move::clear_seeded(&data_dir, &d.id);
@@ -3078,6 +3134,8 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
         inner.problem = None;
         inner.phase = AccountPhase::Idle;
     });
+    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+    bump_preview_consent_generation();
     crate::hq_ipc::account_changed();
     match end_session {
         Ok(Some(end)) => present_end_session(
@@ -3098,19 +3156,22 @@ pub async fn account_sign_out(state: State<'_, AppState>) -> Result<AccountVm, I
 pub async fn account_forget(state: State<'_, AppState>) -> Result<AccountVm, IpcError> {
     let data_dir = state.platform.data_dir().map_err(to_ipc_error)?;
     let _gate = stop_running().await;
+    // Clear Story S2 preview consent, binding, and subject-derived fingerprint
+    // BEFORE signing out the OIDC session so a failed cleanup never deletes
+    // the session while consent survives (P1 #4).
+    clear_preview_state_for_account_change(&data_dir).await?;
+    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+    bump_preview_consent_generation();
     if let Some(d) = descriptor() {
         if let Ok(http) = http() {
             if let Err(error) = oidc::sign_out(state.platform.as_ref(), http, &d).await {
                 tracing::warn!(%error, "account: sign-out while forgetting finished with an error");
             }
         }
-        clear_preview_state_for_account_change(&data_dir).await?;
         forget_local_state(&data_dir, &d.id)?;
         // The repository connections this account's descriptor named go
         // with it; the built-in GitHub one stays until Disconnect.
         forges::tokens::forget_descriptor_sessions(state.platform.as_ref(), &d);
-    } else {
-        clear_preview_state_for_account_change(&data_dir).await?;
     }
     let path = descriptor_path(&data_dir);
     match std::fs::remove_file(&path) {
@@ -3127,6 +3188,8 @@ pub async fn account_forget(state: State<'_, AppState>) -> Result<AccountVm, Ipc
     layers::set_account_faults(Vec::new());
     keeper_hq_client::drive_settings::clear(&data_dir);
     let vm = update(|inner| *inner = Inner::default());
+    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst);
+    bump_preview_consent_generation();
     crate::hq_ipc::account_changed();
     // No turn models without an account (D-36): the loaded ones go now, and
     // a load still under way is dropped instead of published.
@@ -3253,6 +3316,116 @@ pub fn account_offer_add_provider(state: State<'_, AppState>, key: String) -> Re
 const PREVIEW_OPT_IN_KEY: &str = "account.settings_preview_opt_in";
 const PREVIEW_MACHINE_KEY: &str = "account.settings_preview_machine";
 const PREVIEW_BOUND_DEVICE_KEY: &str = "account.settings_bound_device_id";
+const PREVIEW_SUBJECT_KEY: &str = "account.settings_preview_subject";
+
+/// Process-local monotonic consent generation combined with `keeper-daemon`'s
+/// `wire/state.db` generation on desktop so every opt-in, opt-out, forget, or
+/// account transition invalidates any racing replica open/pull round (P0 #2).
+static LOCAL_PREVIEW_CONSENT_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn preview_consent_generation() -> u64 {
+    let local = LOCAL_PREVIEW_CONSENT_GEN.load(Ordering::SeqCst);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        local.wrapping_add(keeper_daemon::state::preview_consent_generation())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        local
+    }
+}
+
+pub(crate) fn bump_preview_consent_generation() -> u64 {
+    LOCAL_PREVIEW_CONSENT_GEN
+        .fetch_add(1, Ordering::SeqCst)
+        .wrapping_add(1)
+}
+
+/// Non-secret 64-hex SHA-256 hash identifying an OIDC principal `(iss, sub)`.
+/// Byte-for-byte identical to `keeper_daemon::state::preview_subject_hash`.
+#[must_use]
+pub(crate) fn preview_subject_hash(iss: &str, sub: &str) -> String {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        keeper_daemon::state::preview_subject_hash(iss, sub)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        use sha2::{Digest as _, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"keeper-settings-preview-subject-v1\0");
+        hasher.update(iss.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(sub.as_bytes());
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+/// Returns the SHA-256 subject hash of the currently signed-in OIDC identity
+/// in memory (`None` when signed out or no account configured).
+pub(crate) fn current_preview_subject() -> Option<String> {
+    lock(&RUNTIME.inner)
+        .identity
+        .as_ref()
+        .map(|id| preview_subject_hash(&id.iss, &id.sub))
+}
+
+/// Strictly read-only OIDC subject hash lookup for `EmbeddedConsentPolicy`:
+/// uses `RUNTIME.inner` once booted, or falls back to a read-only check of
+/// `account.toml` and the Keychain `StoredSession` binding before boot
+/// (never mutating Keychain; returning `Err(())` fail-closed on descriptor
+/// or Keychain errors).
+pub(crate) fn current_preview_subject_for_policy(
+    platform: &dyn Platform,
+    data_dir: &Path,
+) -> Result<Option<String>, ()> {
+    {
+        let inner = lock(&RUNTIME.inner);
+        if let Some(id) = inner.identity.as_ref() {
+            return Ok(Some(preview_subject_hash(&id.iss, &id.sub)));
+        }
+        if inner.descriptor.is_some() {
+            return Ok(None);
+        }
+    }
+    let path = descriptor_path(data_dir);
+    let d = match descriptor::load(&path) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(None),
+        Err(_) => return Err(()),
+    };
+    let Some(stored) = session::load_session(platform, &d.id).map_err(|_| ())? else {
+        return Ok(None);
+    };
+    if !stored.matches_binding(&session::Binding::session(&d)) {
+        return Ok(None);
+    }
+    Ok(Some(preview_subject_hash(&stored.iss, &stored.sub)))
+}
+
+/// Deletes a newly persisted OIDC session when switching accounts fails to
+/// clear the previous person's Story S2 preview state, so restarting never
+/// restores the new person alongside the previous person's consent (P1 #4).
+pub(crate) async fn rollback_new_session_on_failed_switch(
+    platform: &dyn Platform,
+    account_id: &str,
+) {
+    let held = session::hold(platform, &session::session_key(account_id)).await;
+    if let Err(del_err) = held.delete(platform) {
+        tracing::warn!(
+            %del_err,
+            account = %account_id,
+            "account: could not roll back newly stored session after preview cleanup failed"
+        );
+    }
+}
 
 /// Serializes embedded/mobile Story S2 opt-in, opt-out, and background
 /// follower binding so they never interleave or race each other.
@@ -3274,11 +3447,12 @@ pub(crate) fn with_embedded_subscribe_lock<T>(f: impl FnOnce() -> T) -> T {
 /// On desktop (`macos`/`linux`), writes `wire/state.db` FIRST (authoritative
 /// cross-mode store shared with `keeperd`) and mirrors to `keeper.db` so
 /// switching between embedded and daemon modes preserves both opt-in (`"1"`)
-/// and explicit opt-out (`"0"`).
+/// and explicit opt-out (`"0"`), along with the consenting principal hash.
 fn persist_embedded_preview_opt_in(
     data_dir: &Path,
     enabled: bool,
     machine: Option<&str>,
+    subject: Option<&str>,
 ) -> Result<(), IpcError> {
     let flag = if enabled { "1" } else { "0" };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3287,7 +3461,8 @@ fn persist_embedded_preview_opt_in(
         // desktop (checked first by both daemon and embedded modes). Mirror to
         // `keeper.db` best-effort so a secondary mirror error never leaves
         // `wire/state.db` committed while telling the caller opt-in failed.
-        crate::wire::persist_preview_opt_in(data_dir, enabled, machine).map_err(refusal)?;
+        crate::wire::persist_preview_opt_in(data_dir, enabled, machine, subject)
+            .map_err(refusal)?;
         if let Err(error) = registry::set_setting(data_dir, PREVIEW_OPT_IN_KEY, flag) {
             tracing::warn!(
                 %error,
@@ -3303,9 +3478,24 @@ fn persist_embedded_preview_opt_in(
                     );
                 }
             }
+            match subject {
+                Some(subj) => {
+                    if let Err(error) = registry::set_setting(data_dir, PREVIEW_SUBJECT_KEY, subj) {
+                        tracing::warn!(
+                            %error,
+                            "settings preview: could not mirror consenting subject into keeper.db"
+                        );
+                    }
+                }
+                None => {
+                    let _ = registry::delete_setting(data_dir, PREVIEW_SUBJECT_KEY);
+                }
+            }
         } else {
             let _ = registry::delete_setting(data_dir, PREVIEW_MACHINE_KEY);
+            let _ = registry::delete_setting(data_dir, PREVIEW_SUBJECT_KEY);
         }
+        bump_preview_consent_generation();
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -3315,9 +3505,20 @@ fn persist_embedded_preview_opt_in(
             if let Some(fp) = machine {
                 registry::set_setting(data_dir, PREVIEW_MACHINE_KEY, fp).map_err(to_ipc_error)?;
             }
+            match subject {
+                Some(subj) => {
+                    registry::set_setting(data_dir, PREVIEW_SUBJECT_KEY, subj)
+                        .map_err(to_ipc_error)?;
+                }
+                None => {
+                    let _ = registry::delete_setting(data_dir, PREVIEW_SUBJECT_KEY);
+                }
+            }
         } else {
             let _ = registry::delete_setting(data_dir, PREVIEW_MACHINE_KEY);
+            let _ = registry::delete_setting(data_dir, PREVIEW_SUBJECT_KEY);
         }
+        bump_preview_consent_generation();
         Ok(())
     }
 }
@@ -3328,13 +3529,19 @@ pub(crate) fn persist_embedded_preview_opt_in_for_test(
     data_dir: &Path,
     enabled: bool,
     machine: Option<&str>,
+    subject: Option<&str>,
 ) -> Result<(), IpcError> {
-    persist_embedded_preview_opt_in(data_dir, enabled, machine)
+    persist_embedded_preview_opt_in(data_dir, enabled, machine, subject)
 }
 
 #[cfg(test)]
 pub(crate) async fn lock_runtime_gate_for_test() -> tokio::sync::MutexGuard<'static, ()> {
     RUNTIME.gate.lock().await
+}
+
+#[cfg(test)]
+pub(crate) fn bump_account_generation_for_test() -> u64 {
+    RUNTIME.account_gen.fetch_add(1, Ordering::SeqCst) + 1
 }
 
 /// Clears `keeperd`'s authoritative Story S2 preview state (`"unset"`
@@ -3368,9 +3575,11 @@ async fn clear_embedded_preview_state_holding_gates(data_dir: &Path) -> Result<(
                 PREVIEW_OPT_IN_KEY,
                 PREVIEW_BOUND_DEVICE_KEY,
                 PREVIEW_MACHINE_KEY,
+                PREVIEW_SUBJECT_KEY,
             ] {
                 registry::delete_setting(&dir, key).map_err(to_ipc_error)?;
             }
+            bump_preview_consent_generation();
             if let Some(hq) = crate::hq_ipc::service() {
                 embedded_unsubscribe_settings_owner(&hq)?;
             }
@@ -3542,9 +3751,13 @@ fn try_embedded_opt_in_bind(
     if !crate::ipc::state::may_work_now(data_dir) {
         return Err(refusal(crate::ipc::state::locked_sentence()));
     }
-    let opted_in = crate::account_move::preview_opt_in_decision(data_dir)
-        .map_err(refusal)?
-        .as_deref()
+    let current_subject = current_preview_subject();
+    let opted_in = crate::account_move::preview_opt_in_decision_for_subject(
+        data_dir,
+        current_subject.as_deref(),
+    )
+    .map_err(refusal)?
+    .as_deref()
         == Some("1");
     if !opted_in {
         return Ok(keeper_settings::live_preview::OptInBindStatus::NotOptedIn);
@@ -3600,8 +3813,11 @@ fn try_embedded_opt_in_bind(
     } else {
         name
     };
-    let cached_machine =
-        crate::account_move::preview_machine_decision(data_dir).map_err(refusal)?;
+    let cached_machine = crate::account_move::preview_machine_decision_for_subject(
+        data_dir,
+        current_subject.as_deref(),
+    )
+    .map_err(refusal)?;
     let live_machine = explicit_machine.map(str::to_owned).or(cached_machine);
     let this = keeper_settings::device::ThisDevice {
         device_id: install_id,
@@ -3718,9 +3934,13 @@ fn ensure_embedded_opt_in_follower(data_dir: PathBuf) {
                     if !crate::ipc::state::may_work_now(&dir_step) {
                         return Ok(None);
                     }
-                    let opted_in = crate::account_move::preview_opt_in_decision(&dir_step)
-                        .map_err(refusal)?
-                        .as_deref()
+                    let current_subject = current_preview_subject();
+                    let opted_in = crate::account_move::preview_opt_in_decision_for_subject(
+                        &dir_step,
+                        current_subject.as_deref(),
+                    )
+                    .map_err(refusal)?
+                    .as_deref()
                         == Some("1");
                     if !opted_in {
                         return Ok(Some(
@@ -3807,15 +4027,97 @@ fn ensure_embedded_opt_in_follower(data_dir: PathBuf) {
     });
 }
 
+/// Captures the current account generation and identity key `(iss, sub)` at
+/// command entry so `acquire_checked_opt_in_context` can detect any concurrent
+/// sign-out, forget, account replacement, or sign-in while waiting for
+/// `RUNTIME.gate` (P0 #3).
+pub(crate) fn capture_account_opt_in_epoch() -> (u64, Option<(String, String)>) {
+    let gen = RUNTIME.account_gen.load(Ordering::SeqCst);
+    let identity = lock(&RUNTIME.inner)
+        .identity
+        .as_ref()
+        .map(|id| (id.iss.clone(), id.sub.clone()));
+    (gen, identity)
+}
+
+/// Validated `RUNTIME.gate` lease and identity-derived Story S2 inputs held
+/// across BOTH daemon RPC and embedded persistence paths.
+struct CheckedOptInContext {
+    _sync_gate: tokio::sync::MutexGuard<'static, ()>,
+    machine: Option<String>,
+    subject: Option<String>,
+}
+
+/// Acquires `RUNTIME.gate`, verifies that no account transition occurred since
+/// `(gen_at_entry, identity_at_entry)` were captured, and derives `machine`
+/// and `subject` strictly from the locked `RUNTIME.inner.identity` (P0 #3).
+async fn acquire_checked_opt_in_context(
+    enabled: bool,
+    gen_at_entry: u64,
+    identity_at_entry: Option<(String, String)>,
+) -> Result<CheckedOptInContext, IpcError> {
+    let sync_gate = RUNTIME.gate.lock().await;
+    if RUNTIME.account_gen.load(Ordering::SeqCst) != gen_at_entry {
+        return Err(refusal(
+            "The signed-in account changed while updating settings preview. Try again.",
+        ));
+    }
+    let (has_descriptor, current_identity) = {
+        let inner = lock(&RUNTIME.inner);
+        (inner.descriptor.is_some(), inner.identity.clone())
+    };
+    let current_key = current_identity
+        .as_ref()
+        .map(|id| (id.iss.clone(), id.sub.clone()));
+    if current_key != identity_at_entry {
+        return Err(refusal(
+            "The signed-in account changed while updating settings preview. Try again.",
+        ));
+    }
+    if enabled && has_descriptor && current_identity.is_none() {
+        return Err(refusal(
+            "Sign in to your account before enabling account settings preview.",
+        ));
+    }
+    let machine = if enabled {
+        current_identity
+            .as_ref()
+            .and_then(|id| machine_fingerprint(&id.sub))
+    } else {
+        None
+    };
+    let subject = if enabled {
+        current_identity
+            .as_ref()
+            .map(|id| preview_subject_hash(&id.iss, &id.sub))
+    } else {
+        None
+    };
+    Ok(CheckedOptInContext {
+        _sync_gate: sync_gate,
+        machine,
+        subject,
+    })
+}
+
+#[cfg(test)]
+pub(crate) async fn check_opt_in_context_for_test(
+    enabled: bool,
+    gen_at_entry: u64,
+    identity_at_entry: Option<(String, String)>,
+) -> Result<(Option<String>, Option<String>), IpcError> {
+    let ctx = acquire_checked_opt_in_context(enabled, gen_at_entry, identity_at_entry).await?;
+    Ok((ctx.machine, ctx.subject))
+}
+
 /// Explicit per-device opt-in for Story S2 (`settings_owner` pull and
 /// `settings_devices` binding without applying `settings_values`).
 ///
-/// In daemon mode this calls `keeperd`'s window-only
-/// `window.call("account_settings_preview_opt_in")` (never exposed on
-/// `wire.sock`). In embedded/mobile mode it persists opt-in/opt-out in
-/// `keeper.db`, unsubscribes `settings_owner` on opt-out, and runs/spawns an
-/// S2-only binder over the shell's own already-open personal domain replica
-/// writing zero `settings_values`.
+/// Both daemon mode (`window.call("account_settings_preview_opt_in")`) and
+/// embedded/mobile mode are serialized under `RUNTIME.gate`, reject requests
+/// whose `account_gen` or identity changed while waiting for the gate, and
+/// derive `machine` and `subject` strictly after validating current identity
+/// under `RUNTIME.gate` (P0 #3).
 #[tauri::command]
 pub async fn account_settings_preview_opt_in(
     state: State<'_, AppState>,
@@ -3825,10 +4127,8 @@ pub async fn account_settings_preview_opt_in(
     if !crate::ipc::state::may_work_now(&data_dir) {
         return Err(refusal(crate::ipc::state::locked_sentence()));
     }
-    let machine = lock(&RUNTIME.inner)
-        .identity
-        .as_ref()
-        .and_then(|id| machine_fingerprint(&id.sub));
+    let (gen_at_entry, identity_at_entry) = capture_account_opt_in_epoch();
+    let ctx = acquire_checked_opt_in_context(enabled, gen_at_entry, identity_at_entry).await?;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
@@ -3836,7 +4136,8 @@ pub async fn account_settings_preview_opt_in(
             "account_settings_preview_opt_in",
             serde_json::json!({
                 "enabled": enabled,
-                "machine": machine,
+                "machine": ctx.machine,
+                "subject": ctx.subject,
             }),
         )
         .await;
@@ -3848,22 +4149,49 @@ pub async fn account_settings_preview_opt_in(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let _ = crate::wire::state_opened(Duration::from_secs(2)).await;
 
-    run_embedded_preview_opt_in(data_dir, enabled, machine).await
+    run_embedded_preview_opt_in_holding_runtime_gate(data_dir, enabled, ctx.machine, ctx.subject)
+        .await
+}
+
+/// Production embedded/mobile Story S2 preview opt-in/opt-out transition
+/// serialized under `RUNTIME.gate` with `account_gen` + identity validation.
+#[cfg(test)]
+pub(crate) async fn run_embedded_preview_opt_in_checked(
+    data_dir: PathBuf,
+    enabled: bool,
+    gen_at_entry: u64,
+    identity_at_entry: Option<(String, String)>,
+) -> Result<keeper_settings::live_preview::OptInAnswer, IpcError> {
+    let ctx = acquire_checked_opt_in_context(enabled, gen_at_entry, identity_at_entry).await?;
+    run_embedded_preview_opt_in_holding_runtime_gate(data_dir, enabled, ctx.machine, ctx.subject)
+        .await
 }
 
 /// Production embedded/mobile Story S2 preview opt-in/opt-out transition
 /// serialized under `RUNTIME.gate` -> `EMBEDDED_OPT_IN_GATE` (fixed lock
 /// order) and `EMBEDDED_SUBSCRIBE_LOCK`. Factored so concurrency regressions
 /// exercise the real production lock path directly.
+#[cfg(test)]
 pub(crate) async fn run_embedded_preview_opt_in(
     data_dir: PathBuf,
     enabled: bool,
     machine: Option<String>,
 ) -> Result<keeper_settings::live_preview::OptInAnswer, IpcError> {
-    // B1: serialize embedded preview transitions against legacy `sync()` /
-    // `converge()` / `account_move::{records, step, seed_work_ready}` via
-    // `RUNTIME.gate`, then acquire `EMBEDDED_OPT_IN_GATE` (fixed lock order).
     let _sync_gate = RUNTIME.gate.lock().await;
+    let subject = if enabled {
+        current_preview_subject()
+    } else {
+        None
+    };
+    run_embedded_preview_opt_in_holding_runtime_gate(data_dir, enabled, machine, subject).await
+}
+
+async fn run_embedded_preview_opt_in_holding_runtime_gate(
+    data_dir: PathBuf,
+    enabled: bool,
+    machine: Option<String>,
+    subject: Option<String>,
+) -> Result<keeper_settings::live_preview::OptInAnswer, IpcError> {
     let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
     if !enabled {
         let dir_off = data_dir.clone();
@@ -3874,16 +4202,20 @@ pub(crate) async fn run_embedded_preview_opt_in(
             with_embedded_subscribe_lock(|| {
                 // Persist explicit opt-out FIRST; only stop the follower and
                 // unsubscribe after durable persistence succeeds.
-                persist_embedded_preview_opt_in(&dir_off, false, None)?;
+                persist_embedded_preview_opt_in(&dir_off, false, None, None)?;
                 stop_embedded_opt_in_follower();
                 if let Some(hq) = crate::hq_ipc::service() {
                     embedded_unsubscribe_settings_owner(&hq)?;
                 }
                 Ok::<(), IpcError>(())
             })?;
-            let bound_device_id = crate::account_move::preview_bound_device_decision(&dir_off)
-                .ok()
-                .flatten();
+            let current_subject = current_preview_subject();
+            let bound_device_id = crate::account_move::preview_bound_device_decision_for_subject(
+                &dir_off,
+                current_subject.as_deref(),
+            )
+            .ok()
+            .flatten();
             Ok(keeper_settings::live_preview::OptInAnswer {
                 opted_in: false,
                 bound_device_id,
@@ -3896,6 +4228,7 @@ pub(crate) async fn run_embedded_preview_opt_in(
 
     let dir_persist = data_dir.clone();
     let machine_persist = machine.clone();
+    let subject_persist = subject.clone();
     tokio::task::spawn_blocking(move || {
         if !crate::ipc::state::may_work_now(&dir_persist) {
             return Err(refusal(crate::ipc::state::locked_sentence()));
@@ -3904,7 +4237,12 @@ pub(crate) async fn run_embedded_preview_opt_in(
         let _ = keeper_settings::identity::read_device_id_nofollow(&dir_persist)
             .map_err(|error| refusal(error.to_string()))?;
         with_embedded_subscribe_lock(|| {
-            persist_embedded_preview_opt_in(&dir_persist, true, machine_persist.as_deref())
+            persist_embedded_preview_opt_in(
+                &dir_persist,
+                true,
+                machine_persist.as_deref(),
+                subject_persist.as_deref(),
+            )
         })
     })
     .await
@@ -3919,13 +4257,17 @@ pub(crate) async fn run_embedded_preview_opt_in(
     let machine_bind = machine.clone();
     tokio::task::spawn_blocking(move || {
         let status = try_embedded_opt_in_bind(&dir_bind, machine_bind.as_deref(), true)?;
+        let current_subject = current_preview_subject();
         let bound_device_id = match &status {
             keeper_settings::live_preview::OptInBindStatus::Bound { device_id, .. } => {
                 Some(device_id.clone())
             }
-            _ => crate::account_move::preview_bound_device_decision(&dir_bind)
-                .ok()
-                .flatten(),
+            _ => crate::account_move::preview_bound_device_decision_for_subject(
+                &dir_bind,
+                current_subject.as_deref(),
+            )
+            .ok()
+            .flatten(),
         };
         Ok(keeper_settings::live_preview::OptInAnswer {
             opted_in: true,
@@ -4011,14 +4353,25 @@ pub async fn account_settings_preview(
             let _ = keeper_settings.remove(PREVIEW_OPT_IN_KEY);
             let _ = keeper_settings.remove(PREVIEW_BOUND_DEVICE_KEY);
             // Canonical cross-mode opt-in & cached bound ID (reads
-            // `wire/state.db` first on desktop so `daemon -> embedded` reports
-            // the durable decision truthfully).
-            let embedded_opted_in = crate::account_move::preview_opt_in_decision(&data_dir)
-                .map_err(refusal)?
-                .as_deref()
+            // `wire/state.db` first on desktop and verifies the consenting OIDC
+            // subject hash so a crashed account switch never leaks stale state).
+            let current_subject = current_preview_subject();
+            let embedded_opted_in = crate::account_move::preview_opt_in_decision_for_subject(
+                &data_dir,
+                current_subject.as_deref(),
+            )
+            .map_err(refusal)?
+            .as_deref()
                 == Some("1");
-            let embedded_cached_bound_id =
-                crate::account_move::preview_bound_device_decision(&data_dir).map_err(refusal)?;
+            let embedded_cached_bound_id = if embedded_opted_in {
+                crate::account_move::preview_bound_device_decision_for_subject(
+                    &data_dir,
+                    current_subject.as_deref(),
+                )
+                .map_err(refusal)?
+            } else {
+                None
+            };
 
             let moved = moved_key
                 .as_deref()
@@ -4228,15 +4581,15 @@ pub async fn account_settings_preview(
             keeper_settings::policy::diff_snapshot(&local, &replica_snapshot, policy, redaction);
         let table = report.render_table(false);
         let opted_in = embedded_opted_in;
-        let bound_device_id = if matches!(
+        let bound_device_id = if !opted_in {
+            None
+        } else if matches!(
             replica_snapshot.account_state,
             keeper_settings::policy::AccountState::Synced
         ) {
             bound_for_client
-        } else if opted_in {
-            embedded_cached_bound_id
         } else {
-            None
+            embedded_cached_bound_id
         };
         Ok(
             keeper_settings::live_preview::AccountSettingsPreviewAnswer {

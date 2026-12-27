@@ -1374,6 +1374,7 @@ async fn s2_preview_live_never_creates_device_id_and_refuses_symlinked_identity(
         &store,
         dir.path(),
         crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        None,
     )
     .expect("read-only preview succeeds without identity file");
     assert!(!ans.opted_in);
@@ -1397,6 +1398,7 @@ async fn s2_preview_live_never_creates_device_id_and_refuses_symlinked_identity(
             &store,
             dir.path(),
             crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+            None,
         )
         .expect_err("symlinked settings-device-id must be refused fail-closed");
         assert!(
@@ -1411,8 +1413,10 @@ async fn s2_preview_live_never_creates_device_id_and_refuses_symlinked_identity(
             crate::window::settings_preview::OptInAsk {
                 enabled: true,
                 machine: None,
+                subject: None,
             },
             100,
+            None,
         )
         .expect_err("symlinked settings-device-id must fail opt-in");
         assert!(
@@ -1565,8 +1569,10 @@ async fn s2_forget_preview_state_clears_authoritative_opt_in_binding_and_fingerp
         crate::window::settings_preview::OptInAsk {
             enabled: true,
             machine: Some(fp),
+            subject: None,
         },
         100,
+        None,
     )
     .expect("opt-in");
     for rep in opened
@@ -1577,7 +1583,7 @@ async fn s2_forget_preview_state_clears_authoritative_opt_in_binding_and_fingerp
         rep.sync_now();
     }
     let bound =
-        crate::window::settings_preview::try_opt_in_bind(&hq, &store, dir.path(), 101, true)
+        crate::window::settings_preview::try_opt_in_bind(&hq, &store, dir.path(), 101, true, None)
             .expect("bind");
     assert!(matches!(
         bound,
@@ -1623,6 +1629,156 @@ async fn s2_forget_preview_state_clears_authoritative_opt_in_binding_and_fingerp
             .expect("granted")
             .is_empty(),
         "forget_preview_state must release settings_owner subscription"
+    );
+
+    hq.shutdown().await;
+}
+
+/// Round 6 (P1 #4): consenting principal hash (`ACCOUNT_SETTINGS_PREVIEW_SUBJECT`)
+/// durably binds Story S2 consent to the signed-in person. Even if a hard crash
+/// leaves Person A's `opt_in = "1"`, `bound_device_id`, and `machine` in
+/// `wire/state.db` while Person B's session is now in the secret store,
+/// `keeperd`'s `try_opt_in_bind`, `bound_device_id`, `preview_live`, and
+/// `set_opt_in` ALL fail closed and refuse to subscribe, bind, or leak Person
+/// A's state under Person B.
+#[tokio::test]
+async fn s2_subject_mismatch_disqualifies_consent_binding_and_opt_in_in_daemon() {
+    let hub = Hub::new();
+    let dir = private_dir();
+    let (opener, opened) = FaithfulHubOpener::new(hub, "dev1");
+    let hq = holding_opened(
+        (TEST_SERVER, "keeper-test"),
+        dir.path(),
+        DOMAIN,
+        |_| (),
+        Discovers::opening(ACTOR, "dev1", DOMAIN),
+        Arc::new(opener),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while hq.domain_link(DOMAIN).is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Hq did not link personal domain {DOMAIN}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lock = DataLock::acquire(dir.path(), "subject mismatch test").expect("lock");
+    let store = StateStore::open(&lock).expect("state store");
+
+    let subject_a = crate::state::preview_subject_hash("https://id.example", "alice");
+    let subject_b = crate::state::preview_subject_hash("https://id.example", "bob");
+    let current = Arc::new(std::sync::Mutex::new(Some(subject_a.clone())));
+    let reader: crate::daemon_hq::SubjectReader = {
+        let current = Arc::clone(&current);
+        Arc::new(move || {
+            Ok(current
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone())
+        })
+    };
+
+    // Person A opts in and binds cleanly.
+    crate::window::settings_preview::set_opt_in(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: Some("a".repeat(64)),
+            subject: Some(subject_a.clone()),
+        },
+        100,
+        Some(&reader),
+    )
+    .expect("Person A opt-in");
+    for rep in opened
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        rep.sync_now();
+    }
+    let bound = crate::window::settings_preview::try_opt_in_bind(
+        &hq,
+        &store,
+        dir.path(),
+        101,
+        true,
+        Some(&reader),
+    )
+    .expect("Person A bind");
+    assert!(matches!(
+        bound,
+        keeper_settings::live_preview::OptInBindStatus::Bound { .. }
+    ));
+    assert_eq!(
+        store
+            .try_account_settings_preview_subject()
+            .expect("read subject"),
+        Some(subject_a.clone())
+    );
+
+    // Simulate a hard crash after Person B's session replaced Person A's in
+    // the keychain while `wire/state.db` still holds Person A's opt-in + bind.
+    *current.lock().unwrap_or_else(PoisonError::into_inner) = Some(subject_b);
+
+    assert_eq!(
+        crate::window::settings_preview::try_opt_in_bind(
+            &hq,
+            &store,
+            dir.path(),
+            102,
+            true,
+            Some(&reader),
+        )
+        .expect("try_opt_in_bind under Person B"),
+        keeper_settings::live_preview::OptInBindStatus::NotOptedIn,
+        "mismatched subject must disqualify consent in try_opt_in_bind"
+    );
+    assert_eq!(
+        crate::window::settings_preview::bound_device_id(&hq, &store, dir.path(), Some(&reader),)
+            .expect("bound_device_id under Person B"),
+        None,
+        "mismatched subject must never return Person A's bound device ID"
+    );
+    let preview = crate::window::settings_preview::preview_live(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::AccountSettingsPreviewAsk::default(),
+        Some(&reader),
+    )
+    .expect("preview_live under Person B");
+    assert!(
+        !preview.opted_in,
+        "mismatched subject must report opted_in = false in preview_live"
+    );
+    assert_eq!(
+        preview.bound_device_id, None,
+        "mismatched subject must report bound_device_id = None in preview_live"
+    );
+
+    // Defense in depth: a stale opt-in RPC carrying Person A's subject is
+    // rejected when the active keychain session belongs to Person B.
+    let err = crate::window::settings_preview::set_opt_in(
+        &hq,
+        &store,
+        dir.path(),
+        crate::window::settings_preview::OptInAsk {
+            enabled: true,
+            machine: Some("a".repeat(64)),
+            subject: Some(subject_a),
+        },
+        103,
+        Some(&reader),
+    )
+    .expect_err("stale opt-in RPC for Person A must be rejected under Person B");
+    assert!(
+        err.contains("signed-in account changed"),
+        "expected account-changed rejection, got: {err}"
     );
 
     hq.shutdown().await;

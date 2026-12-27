@@ -646,6 +646,10 @@ async fn run(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Answe
         // account: what the embedded app's `hq_ipc::reconcile` does (D-102).
         "hq_account_changed" => {
             read_args::<NoArgs>(args)?;
+            // Bump the live consent generation so every open replica
+            // re-evaluates `DaemonConsentPolicy` (including the consenting
+            // OIDC subject hash) before its next sync round.
+            crate::state::bump_preview_consent_generation();
             match host.hq() {
                 Ok(hq) => hq
                     .reconcile()
@@ -1300,11 +1304,12 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             read_args::<NoArgs>(args)?;
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
+            let subject_reader = host.subject_reader.clone();
             blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
-                settings_preview::bound_device_id(&hq, &store, &data_dir)
+                settings_preview::bound_device_id(&hq, &store, &data_dir, subject_reader.as_ref())
                     .map_err(|detail| refusal("settings_bound_device", detail, false))
             })
             .await
@@ -1313,11 +1318,12 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             let ask: settings_preview::AccountSettingsPreviewAsk = read_args(args)?;
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
+            let subject_reader = host.subject_reader.clone();
             blocking_with(host, move |hq| {
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
-                settings_preview::preview_live(&hq, &store, &data_dir, ask)
+                settings_preview::preview_live(&hq, &store, &data_dir, ask, subject_reader.as_ref())
                     .map_err(|detail| refusal("settings_preview", detail, false))
             })
             .await
@@ -1326,8 +1332,11 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
             let ask: settings_preview::OptInAsk = read_args(args)?;
             settings_preview::validate_machine_fingerprint(ask.machine.as_deref())
                 .map_err(|detail| OpError::invalid_argument("machine", detail))?;
+            settings_preview::validate_subject_hash(ask.subject.as_deref())
+                .map_err(|detail| OpError::invalid_argument("subject", detail))?;
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
+            let subject_reader = host.subject_reader.clone();
             let gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
             blocking_with(host, move |hq| {
                 let _held = gate;
@@ -1335,8 +1344,15 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }
                 let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
-                settings_preview::set_opt_in(&hq, &store, &data_dir, ask, now)
-                    .map_err(|detail| refusal("settings_preview_opt_in", detail, false))
+                settings_preview::set_opt_in(
+                    &hq,
+                    &store,
+                    &data_dir,
+                    ask,
+                    now,
+                    subject_reader.as_ref(),
+                )
+                .map_err(|detail| refusal("settings_preview_opt_in", detail, false))
             })
             .await
         }

@@ -72,6 +72,10 @@ pub struct WindowHost {
     /// Serializes Story S2 opt-in, opt-out, and background follower binding
     /// so `set_opt_in` and `follow_opt_in` never interleave or race opt-out.
     pub(crate) opt_in_gate: Arc<tokio::sync::Mutex<()>>,
+    /// Read-only OIDC subject hash reader bound to `keeperd`'s descriptor and
+    /// secret store so subject-scoped Story S2 consent is disqualified if
+    /// another person is signed in.
+    pub(crate) subject_reader: Option<crate::daemon_hq::SubjectReader>,
 }
 
 /// The window's uploads in keeperd (the security review): each runs on a
@@ -217,7 +221,16 @@ impl WindowHost {
             held_moved: tokio::sync::watch::channel(0).0,
             drive_settings: tokio::sync::watch::channel(keeper_core::config::drive_layers()).0,
             opt_in_gate: Arc::new(tokio::sync::Mutex::new(())),
+            subject_reader: None,
         }
+    }
+
+    /// Attach a read-only OIDC subject reader so Story S2 window calls verify
+    /// subject-scoped consent against the signed-in principal.
+    #[must_use]
+    pub fn with_subject_reader(mut self, reader: crate::daemon_hq::SubjectReader) -> Self {
+        self.subject_reader = Some(reader);
+        self
     }
 
     /// Publish the latest resolved `settings/keeper.toml` layer to any

@@ -5616,6 +5616,85 @@ impl SyncClient {
         Ok(())
     }
 
+    /// Release EVERY reference (both explicit and window-held) to any
+    /// persisted unit matching `predicate` through Syncular's supported
+    /// window-eviction and unsubscribe lifecycle, then verify zero matching
+    /// registrations remain in `_syncular_units` or `_syncular_windows`
+    /// (failing closed if reconciliation is incomplete).
+    fn release_units_matching<F>(&mut self, mut predicate: F) -> Result<bool, String>
+    where
+        F: FnMut(&UnitRecord) -> bool,
+    {
+        let matching: Vec<UnitRecord> = self
+            .units()?
+            .into_iter()
+            .filter(|record| predicate(record))
+            .collect();
+        if matching.is_empty() {
+            return Ok(false);
+        }
+        for record in matching {
+            let refs = self.stored(window_refs(&self.conn, &record.id))?;
+            for (base_key, value) in refs {
+                self.rebuild_overlay_if_dirty()?;
+                let rollback = self.capture();
+                self.begin_observation("syncular_window")?;
+                let remaining = self.release_window_unit(&base_key, &value, &record.id);
+                let remaining = match remaining {
+                    Ok(remaining) => remaining,
+                    Err(error) => {
+                        self.rollback_observation("syncular_window");
+                        self.restore(rollback);
+                        return Err(error);
+                    }
+                };
+                self.registration_epoch = self.registration_epoch.wrapping_add(1);
+                if remaining {
+                    self.drain_pending_evictions()?;
+                }
+            }
+            if record.explicit {
+                self.unsubscribe(&record.id)?;
+            } else if self.stored(get_unit(&self.conn, &record.id))?.is_some()
+                && self.stored(window_refs(&self.conn, &record.id))?.is_empty()
+            {
+                self.conn
+                    .execute("DELETE FROM _syncular_units WHERE id = ?1", [&record.id])
+                    .map_err(|error| Self::sqlite_failure(&self.storage_failure, error))?;
+                self.registration_epoch = self.registration_epoch.wrapping_add(1);
+            }
+        }
+        // Fail closed: verify ZERO matching units remain registered.
+        let leftover = self.units()?.into_iter().any(|record| predicate(&record));
+        if leftover {
+            return Err(
+                "sync.reconcile_incomplete: excluded unit registration survived release".to_owned(),
+            );
+        }
+        Ok(true)
+    }
+
+    /// Release every explicit and window-held registration whose scope keys
+    /// overlap `scope_keys`, failing closed if any matching registration
+    /// survives.
+    pub fn release_units_matching_scope_keys(&mut self, scope_keys: &[String]) -> Result<bool, String> {
+        if scope_keys.is_empty() {
+            return Ok(false);
+        }
+        self.release_units_matching(|record| {
+            record
+                .scopes
+                .keys()
+                .any(|key| scope_keys.iter().any(|excluded| excluded == key))
+        })
+    }
+
+    /// Release every explicit and window-held registration whose scope map
+    /// equals `scopes`, failing closed if any matching registration survives.
+    pub fn release_units_matching_scopes(&mut self, scopes: &UnitScopes) -> Result<bool, String> {
+        self.release_units_matching(|record| &record.scopes == scopes)
+    }
+
     /// Take one reference on a unit (§4.1): validate the scope map, register a
     /// new unit catching up with cursor `-1`, re-arm a revoked one (§3.3).
     /// Returns the id and whether the registration list changed.

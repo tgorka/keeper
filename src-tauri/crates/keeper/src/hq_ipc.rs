@@ -281,25 +281,48 @@ pub fn ensure(app: &tauri::AppHandle) -> Arc<Hq> {
     let host_platform = Arc::clone(&platform);
     let models_platform = Arc::clone(&platform);
     let opt_in_platform = Arc::clone(&platform);
-    // Story S2: reconcile any persisted `settings_owner` registration
-    // (completed or pending) out of `_syncular_units` BEFORE the replica
-    // owner thread starts any network pull whenever this device is locked
-    // or not explicitly opted in (`"1"`).
-    let opener = SyncularOpener::excluding_scope_keys(move || {
-        let opted_in = opt_in_platform.data_dir().ok().is_some_and(|dir| {
-            crate::ipc::state::may_work_now(&dir)
-                && crate::account_move::preview_opt_in_decision(&dir)
-                    .ok()
-                    .flatten()
-                    .as_deref()
-                    == Some("1")
-        });
-        if opted_in {
-            Vec::new()
-        } else {
-            vec!["settings_owner".to_owned()]
+    // Story S2: generation-checked live consent policy reconciling any
+    // persisted `settings_owner` registration (explicit or window-held,
+    // completed or pending) BEFORE the replica owner thread starts or sends
+    // any pull round whenever this device is locked, not explicitly opted in,
+    // or signed in as a different OIDC principal than the consenting one.
+    struct EmbeddedConsentPolicy {
+        platform: Arc<dyn keeper_core::platform::Platform>,
+    }
+    impl keeper_replica::UnitExclusionPolicy for EmbeddedConsentPolicy {
+        fn generation(&self) -> u64 {
+            crate::account_ipc::preview_consent_generation()
         }
-    });
+        fn excluded_scope_keys(&self) -> Vec<String> {
+            let allowed = self.platform.data_dir().ok().is_some_and(|dir| {
+                if !crate::ipc::state::may_work_now(&dir) {
+                    return false;
+                }
+                let Ok(current_subject) = crate::account_ipc::current_preview_subject_for_policy(
+                    self.platform.as_ref(),
+                    &dir,
+                ) else {
+                    return false;
+                };
+                crate::account_move::preview_opt_in_decision_for_subject(
+                    &dir,
+                    current_subject.as_deref(),
+                )
+                .ok()
+                .flatten()
+                .as_deref()
+                    == Some("1")
+            });
+            if allowed {
+                Vec::new()
+            } else {
+                vec!["settings_owner".to_owned()]
+            }
+        }
+    }
+    let opener = SyncularOpener::with_exclusion_policy(Arc::new(EmbeddedConsentPolicy {
+        platform: opt_in_platform,
+    }));
     let hq = Hq::new(
         platform,
         Arc::new(opener),

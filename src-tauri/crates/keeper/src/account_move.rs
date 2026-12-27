@@ -171,6 +171,77 @@ pub(crate) fn preview_bound_device_decision(data_dir: &Path) -> Result<Option<St
     .map_err(|error| error.to_string())
 }
 
+/// Canonical read-only lookup of this installation's Story S2 consenting OIDC
+/// principal hash (`account.settings_preview_subject`). On desktop, once
+/// `wire/state.db` holds ANY authoritative opt-in row (`"1"`, `"0"`, or
+/// `"unset"`), `wire/state.db` is the sole authority.
+pub(crate) fn preview_subject_decision(data_dir: &Path) -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let wire_has_decision = crate::wire::preview_opt_in_raw(data_dir)?.is_some();
+        let wire_subject = crate::wire::preview_subject_raw(data_dir)?;
+        if wire_subject.is_some() || wire_has_decision {
+            return Ok(wire_subject);
+        }
+    }
+    keeper_core::org_account::settings_sync::read_setting_readonly(
+        data_dir,
+        "account.settings_preview_subject",
+    )
+    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map_err(|error| error.to_string())
+}
+
+/// Returns `Ok(true)` if there is no recorded consenting principal hash OR
+/// `current_subject` matches the recorded consenting principal hash.
+pub(crate) fn preview_subject_matches(
+    data_dir: &Path,
+    current_subject: Option<&str>,
+) -> Result<bool, String> {
+    match preview_subject_decision(data_dir)? {
+        None => Ok(true),
+        Some(expected) => Ok(current_subject == Some(expected.as_str())),
+    }
+}
+
+/// Subject-verified Story S2 preview opt-in lookup: if `opt_in` is `"1"` but a
+/// stored consenting principal hash disagrees with `current_subject` (for
+/// example after a hard crash mid-account-switch), returns `Ok(None)` fail-closed.
+pub(crate) fn preview_opt_in_decision_for_subject(
+    data_dir: &Path,
+    current_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    let raw = preview_opt_in_decision(data_dir)?;
+    if raw.as_deref() == Some("1") && !preview_subject_matches(data_dir, current_subject)? {
+        return Ok(None);
+    }
+    Ok(raw)
+}
+
+/// Subject-verified Story S2 machine fingerprint lookup: returns `Ok(None)`
+/// whenever a stored consenting principal hash disagrees with `current_subject`.
+pub(crate) fn preview_machine_decision_for_subject(
+    data_dir: &Path,
+    current_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    if !preview_subject_matches(data_dir, current_subject)? {
+        return Ok(None);
+    }
+    preview_machine_decision(data_dir)
+}
+
+/// Subject-verified Story S2 bound device ID lookup: returns `Ok(None)`
+/// whenever a stored consenting principal hash disagrees with `current_subject`.
+pub(crate) fn preview_bound_device_decision_for_subject(
+    data_dir: &Path,
+    current_subject: Option<&str>,
+) -> Result<Option<String>, String> {
+    if !preview_subject_matches(data_dir, current_subject)? {
+        return Ok(None);
+    }
+    preview_bound_device_decision(data_dir)
+}
+
 /// Story S2 zero-application & strict opt-in gate: while Story S2 is active
 /// (before S3–S6 owner approval), legacy embedded `account_move` paths MUST
 /// NEVER subscribe `settings_owner`, bind `settings_devices`, or apply
@@ -735,11 +806,13 @@ pub(crate) fn forget(data_dir: &Path, account_id: &str) {
         "account.settings_preview_opt_in".to_owned(),
         "account.settings_bound_device_id".to_owned(),
         "account.settings_preview_machine".to_owned(),
+        "account.settings_preview_subject".to_owned(),
     ] {
         if let Err(error) = registry::delete_setting(data_dir, &key) {
             tracing::warn!(%error, %key, "account: the previous person's move state stayed");
         }
     }
+    crate::account_ipc::bump_preview_consent_generation();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if !crate::hq_ipc::in_daemon_mode() {
         if let Err(error) = crate::wire::clear_preview_state(data_dir) {
@@ -1150,7 +1223,7 @@ mod tests {
         );
 
         // 2. Embedded overrides to opt-out ("0") -> daemon sees "0" (not opted in).
-        crate::account_ipc::persist_embedded_preview_opt_in_for_test(dir.path(), false, None)
+        crate::account_ipc::persist_embedded_preview_opt_in_for_test(dir.path(), false, None, None)
             .expect("embedded opt-out");
         assert_eq!(
             preview_opt_in_decision(dir.path())
@@ -1181,6 +1254,7 @@ mod tests {
             dir.path(),
             true,
             Some(&"b".repeat(64)),
+            None,
         )
         .expect("embedded opt-in");
         {
@@ -1362,5 +1436,234 @@ mod tests {
                 "clear_embedded_preview_state must fail loudly when authoritative wire/state.db cannot be cleared"
             );
         }
+    }
+
+    /// Round 6 (P0 #3): a concurrent opt-in request that entered before (or
+    /// while) a sign-out / account transition held `RUNTIME.gate` MUST be
+    /// rejected once the gate releases, and MUST NOT persist consent, machine
+    /// fingerprint, or subject — covering BOTH the shared daemon/embedded
+    /// gate validator (`acquire_checked_opt_in_context`) AND the full embedded
+    /// opt-in path (`run_embedded_preview_opt_in_checked`).
+    #[tokio::test]
+    async fn concurrent_opt_in_with_obsolete_account_generation_is_rejected_and_persists_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir_path = dir.path().to_path_buf();
+
+        // Simulate sign-out holding `RUNTIME.gate` while an opt-in entered
+        // with the previous account generation.
+        let sign_out_gate = crate::account_ipc::lock_runtime_gate_for_test().await;
+        let (gen_at_entry, identity_at_entry) = crate::account_ipc::capture_account_opt_in_epoch();
+
+        // Embedded opt-in enters while sign-out holds RUNTIME.gate.
+        let dir_emb = dir_path.clone();
+        let id_emb = identity_at_entry.clone();
+        let emb_task = tokio::spawn(async move {
+            crate::account_ipc::run_embedded_preview_opt_in_checked(
+                dir_emb,
+                true,
+                gen_at_entry,
+                id_emb,
+            )
+            .await
+        });
+
+        // Shared daemon+embedded context validator also enters while sign-out
+        // holds RUNTIME.gate (proving the daemon branch is serialized too).
+        let id_daemon = identity_at_entry.clone();
+        let daemon_check_task = tokio::spawn(async move {
+            crate::account_ipc::check_opt_in_context_for_test(true, gen_at_entry, id_daemon).await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !emb_task.is_finished() && !daemon_check_task.is_finished(),
+            "both embedded and daemon opt-in paths must wait behind RUNTIME.gate"
+        );
+
+        // Sign-out finishes: bumps account generation and releases RUNTIME.gate.
+        crate::account_ipc::bump_account_generation_for_test();
+        drop(sign_out_gate);
+
+        let emb_err = emb_task
+            .await
+            .expect("join embedded opt-in")
+            .expect_err("stale embedded opt-in must be rejected after sign-out");
+        assert!(
+            emb_err.message.contains("signed-in account changed"),
+            "unexpected embedded rejection: {}",
+            emb_err.message
+        );
+        let daemon_err = daemon_check_task
+            .await
+            .expect("join daemon check")
+            .expect_err("stale daemon opt-in must be rejected after sign-out");
+        assert!(
+            daemon_err.message.contains("signed-in account changed"),
+            "unexpected daemon rejection: {}",
+            daemon_err.message
+        );
+
+        assert_eq!(
+            preview_opt_in_decision(&dir_path).expect("still unset"),
+            None,
+            "rejected stale opt-in must persist zero consent"
+        );
+        assert_eq!(
+            preview_machine_decision(&dir_path).expect("no machine"),
+            None,
+            "rejected stale opt-in must persist zero machine fingerprint"
+        );
+        assert_eq!(
+            preview_subject_decision(&dir_path).expect("no subject"),
+            None,
+            "rejected stale opt-in must persist zero subject"
+        );
+    }
+
+    /// Round 6 (P1 #4): consenting principal hash durably binds Story S2
+    /// consent, bound device ID, and machine fingerprint to Person A so even a
+    /// hard crash mid-account-switch disqualifies them under Person B or
+    /// signed-out state; AND `rollback_new_session_on_failed_switch` deletes a
+    /// newly stored OIDC session from the keychain when preview cleanup fails.
+    #[tokio::test]
+    async fn subject_binding_disqualifies_stale_consent_across_crash_and_rollback_deletes_new_session(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let subject_a = crate::account_ipc::preview_subject_hash("https://id.example", "alice");
+        let subject_b = crate::account_ipc::preview_subject_hash("https://id.example", "bob");
+        let fp_a = "a".repeat(64);
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            crate::account_ipc::persist_embedded_preview_opt_in_for_test(
+                dir.path(),
+                true,
+                Some(&fp_a),
+                Some(&subject_a),
+            )
+            .expect("persist Person A consent");
+            crate::wire::persist_preview_bound_device(dir.path(), "01JPERSONADEV0000000000000")
+                .expect("persist Person A bound device");
+        }
+        registry::set_setting(
+            dir.path(),
+            "account.settings_bound_device_id",
+            "01JPERSONADEV0000000000000",
+        )
+        .expect("mirror bound id");
+
+        // Person A matches -> all three read back cleanly.
+        assert_eq!(
+            preview_opt_in_decision_for_subject(dir.path(), Some(&subject_a))
+                .expect("Person A opt-in")
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            preview_machine_decision_for_subject(dir.path(), Some(&subject_a))
+                .expect("Person A machine")
+                .as_deref(),
+            Some(fp_a.as_str())
+        );
+        assert_eq!(
+            preview_bound_device_decision_for_subject(dir.path(), Some(&subject_a))
+                .expect("Person A bound")
+                .as_deref(),
+            Some("01JPERSONADEV0000000000000")
+        );
+
+        // Simulated hard crash: Person B is now signed in (or nobody), while
+        // Person A's rows still sit on disk. Every helper MUST fail closed!
+        assert_eq!(
+            preview_opt_in_decision_for_subject(dir.path(), Some(&subject_b))
+                .expect("Person B opt-in"),
+            None
+        );
+        assert_eq!(
+            preview_machine_decision_for_subject(dir.path(), Some(&subject_b))
+                .expect("Person B machine"),
+            None
+        );
+        assert_eq!(
+            preview_bound_device_decision_for_subject(dir.path(), Some(&subject_b))
+                .expect("Person B bound"),
+            None
+        );
+        assert_eq!(
+            preview_opt_in_decision_for_subject(dir.path(), None).expect("signed-out opt-in"),
+            None
+        );
+
+        // Rollback proof: if `converge` fails to clear Person A's preview state
+        // after `oidc::sign_in` persisted Person B's session into Keychain,
+        // `rollback_new_session_on_failed_switch` deletes Person B's session.
+        struct MemPlatform {
+            dir: std::path::PathBuf,
+            items: std::sync::Mutex<std::collections::HashMap<String, String>>,
+        }
+        impl Platform for MemPlatform {
+            fn data_dir(&self) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn keychain_set(
+                &self,
+                key: &str,
+                value: &str,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                self.items
+                    .lock()
+                    .expect("lock")
+                    .insert(key.to_owned(), value.to_owned());
+                Ok(())
+            }
+            fn keychain_get(
+                &self,
+                key: &str,
+            ) -> Result<Option<String>, keeper_core::error::CoreError> {
+                Ok(self.items.lock().expect("lock").get(key).cloned())
+            }
+            fn keychain_delete(&self, key: &str) -> Result<(), keeper_core::error::CoreError> {
+                self.items.lock().expect("lock").remove(key);
+                Ok(())
+            }
+            fn open_url(&self, _: &str) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn notify(
+                &self,
+                _: &str,
+                _: &str,
+                _: &keeper_core::vm::NotifyTarget,
+            ) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn sidecar_path(
+                &self,
+                _: &str,
+            ) -> Result<std::path::PathBuf, keeper_core::error::CoreError> {
+                Ok(self.dir.clone())
+            }
+            fn exclude_from_backup(&self, _: &Path) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+            fn set_badge_count(&self, _: Option<u32>) -> Result<(), keeper_core::error::CoreError> {
+                Ok(())
+            }
+        }
+        let platform = MemPlatform {
+            dir: dir.path().to_path_buf(),
+            items: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        let key = keeper_core::org_account::session::session_key("acme");
+        platform
+            .keychain_set(&key, "{\"iss\":\"https://id.example\",\"sub\":\"bob\"}")
+            .expect("seed new session");
+        assert!(platform.keychain_get(&key).expect("read").is_some());
+        crate::account_ipc::rollback_new_session_on_failed_switch(&platform, "acme").await;
+        assert_eq!(
+            platform.keychain_get(&key).expect("read after rollback"),
+            None,
+            "failed account-switch cleanup must delete the newly stored session"
+        );
     }
 }

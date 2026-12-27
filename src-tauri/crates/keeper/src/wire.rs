@@ -173,6 +173,22 @@ pub(crate) fn preview_bound_device_raw(data_dir: &Path) -> Result<Option<String>
     .map_err(|error| error.to_string())
 }
 
+/// Strictly read-only, fallible lookup of the Story S2 consenting OIDC
+/// principal hash (`ACCOUNT_SETTINGS_PREVIEW_SUBJECT`) from `wire/state.db`.
+pub(crate) fn preview_subject_raw(data_dir: &Path) -> Result<Option<String>, String> {
+    if let Some(store) = state_for(data_dir) {
+        return store
+            .try_account_settings_preview_subject()
+            .map_err(|error| error.to_string());
+    }
+    keeper_daemon::state::read_setting_readonly(
+        data_dir,
+        keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
+    )
+    .map(|opt| opt.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
+    .map_err(|error| error.to_string())
+}
+
 /// Clears per-account Story S2 preview state (`opt_in`, `machine`, and
 /// `bound_device_id`) from `wire/state.db` in embedded desktop mode when an
 /// account is forgotten or replaced by another person.
@@ -229,17 +245,18 @@ pub(crate) fn persist_preview_opt_in(
     data_dir: &Path,
     enabled: bool,
     machine: Option<&str>,
+    subject: Option<&str>,
 ) -> Result<(), String> {
     if let Some(store) = state_for(data_dir) {
         return store
-            .set_account_settings_preview_opt_in(enabled, machine)
+            .set_account_settings_preview_opt_in_for_subject(enabled, machine, subject)
             .map_err(|error| error.to_string());
     }
     let lock = DataLock::acquire(data_dir, "keeper (settings preview)")
         .map_err(|error| format!("could not lock wire/state.db: {error}"))?;
     let store = keeper_daemon::state::StateStore::open(&lock).map_err(|error| error.to_string())?;
     store
-        .set_account_settings_preview_opt_in(enabled, machine)
+        .set_account_settings_preview_opt_in_for_subject(enabled, machine, subject)
         .map_err(|error| error.to_string())
 }
 
@@ -300,9 +317,17 @@ pub(crate) async fn open_state(lock: Arc<DataLock>) {
                             )
                             .ok()
                             .flatten();
-                        let _ = store.seed_account_settings_preview_opt_in_if_absent(
+                        let subject =
+                            keeper_core::org_account::settings_sync::read_setting_readonly(
+                                lock.data_dir(),
+                                keeper_daemon::state::ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
+                            )
+                            .ok()
+                            .flatten();
+                        let _ = store.seed_account_settings_preview_opt_in_if_absent_with_subject(
                             true,
                             machine.as_deref(),
+                            subject.as_deref(),
                         );
                     }
                     "0" => {

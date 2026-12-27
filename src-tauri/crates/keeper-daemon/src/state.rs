@@ -84,6 +84,48 @@ pub const ACCOUNT_SETTINGS_PREVIEW_MACHINE: &str = "account.settings_preview_mac
 /// The bound `settings_devices.device_id` recorded by Story S2's opt-in bind
 /// (never mutated by read-only previews).
 pub const ACCOUNT_SETTINGS_BOUND_DEVICE_ID: &str = "account.settings_bound_device_id";
+/// Non-secret SHA-256 hash of `(iss, sub)` for the OIDC principal that granted
+/// Story S2 opt-in consent. Verified on startup/reopen so even a crash mid-sign-in
+/// or failed cleanup can never carry one person's consent, binding, or
+/// subject-derived fingerprint over to another person.
+pub const ACCOUNT_SETTINGS_PREVIEW_SUBJECT: &str = "account.settings_preview_subject";
+
+/// Process-local monotonic consent generation bumped on every Story S2 opt-in,
+/// opt-out, or forget commit in `wire/state.db`. Checked by `keeper-replica`'s
+/// `UnitExclusionPolicy` and `GatedTransport` to abort any in-flight or racing
+/// replica open/pull round that began under an obsolete consent decision.
+static PREVIEW_CONSENT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Current Story S2 consent generation in this process.
+#[must_use]
+pub fn preview_consent_generation() -> u64 {
+    PREVIEW_CONSENT_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Bump the Story S2 consent generation so any in-flight replica open or pull
+/// round re-reconciles against the new persisted consent state.
+pub fn bump_preview_consent_generation() -> u64 {
+    PREVIEW_CONSENT_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+}
+
+/// Non-secret 64-hex SHA-256 hash identifying an OIDC principal `(iss, sub)`.
+#[must_use]
+pub fn preview_subject_hash(iss: &str, sub: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"keeper-settings-preview-subject-v1\0");
+    hasher.update(iss.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(sub.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
 /// `meta`'s key that says the migration ran.
 pub const MIGRATED: &str = "migrated";
 /// `meta`'s key that says [`AGENT_KEYS`] were copied (story E05 S2).
@@ -828,6 +870,15 @@ impl StateStore {
             .filter(|value| !value.is_empty())
     }
 
+    /// Fallible lookup of the non-secret SHA-256 subject hash of the OIDC
+    /// principal that granted Story S2 opt-in consent, if any.
+    pub fn try_account_settings_preview_subject(&self) -> Result<Option<String>, StateError> {
+        Ok(self
+            .get(ACCOUNT_SETTINGS_PREVIEW_SUBJECT)?
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty()))
+    }
+
     /// One-time non-destructive startup seed from `keeper.db` into
     /// `wire/state.db` using `INSERT OR IGNORE` inside one transaction so an
     /// existing authoritative `'0'` or `'1'` row in `wire/state.db` can NEVER
@@ -836,6 +887,17 @@ impl StateStore {
         &self,
         enabled: bool,
         machine: Option<&str>,
+    ) -> Result<(), StateError> {
+        self.seed_account_settings_preview_opt_in_if_absent_with_subject(enabled, machine, None)
+    }
+
+    /// Like [`Self::seed_account_settings_preview_opt_in_if_absent`], also
+    /// preserving any consenting principal subject hash from `keeper.db`.
+    pub fn seed_account_settings_preview_opt_in_if_absent_with_subject(
+        &self,
+        enabled: bool,
+        machine: Option<&str>,
+        subject: Option<&str>,
     ) -> Result<(), StateError> {
         let flag = if enabled { "1" } else { "0" };
         let mut conn = self.lock();
@@ -854,19 +916,27 @@ impl StateStore {
                 )
                 .map_err(|error| self.sqlite(error))?;
             }
+            if let Some(sub) = subject.map(str::trim).filter(|sub| !sub.is_empty()) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES (?1, ?2)",
+                    [ACCOUNT_SETTINGS_PREVIEW_SUBJECT, sub],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
         }
         tx.commit().map_err(|error| self.sqlite(error))?;
         drop(conn);
         if inserted > 0 {
+            bump_preview_consent_generation();
             self.changed();
         }
         Ok(())
     }
 
-    /// Clear all per-account Story S2 preview state (`opt_in`, `machine`, and
-    /// `bound_device_id`) atomically in one transaction when an account or
-    /// server is forgotten/switched so the next person starts unopted with no
-    /// stale binding or subject-derived fingerprint.
+    /// Clear all per-account Story S2 preview state (`opt_in`, `machine`,
+    /// `bound_device_id`, and `subject`) atomically in one transaction when an
+    /// account or server is forgotten/switched so the next person starts
+    /// unopted with no stale binding or subject-derived fingerprint.
     ///
     /// Writes an explicit `"unset"` tombstone into `ACCOUNT_SETTINGS_PREVIEW_OPT_IN`
     /// rather than deleting the row so desktop embedded mode (`wire::open_state`
@@ -883,15 +953,17 @@ impl StateStore {
         )
         .map_err(|error| self.sqlite(error))?;
         tx.execute(
-            "DELETE FROM settings WHERE key IN (?1, ?2)",
+            "DELETE FROM settings WHERE key IN (?1, ?2, ?3)",
             [
                 ACCOUNT_SETTINGS_PREVIEW_MACHINE,
                 ACCOUNT_SETTINGS_BOUND_DEVICE_ID,
+                ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
             ],
         )
         .map_err(|error| self.sqlite(error))?;
         tx.commit().map_err(|error| self.sqlite(error))?;
         drop(conn);
+        bump_preview_consent_generation();
         self.changed();
         Ok(())
     }
@@ -902,6 +974,18 @@ impl StateStore {
         &self,
         enabled: bool,
         machine: Option<&str>,
+    ) -> Result<(), StateError> {
+        self.set_account_settings_preview_opt_in_for_subject(enabled, machine, None)
+    }
+
+    /// Like [`Self::set_account_settings_preview_opt_in`], atomically
+    /// recording (or clearing on opt-out) the consenting principal's non-secret
+    /// SHA-256 subject hash alongside the opt-in decision.
+    pub fn set_account_settings_preview_opt_in_for_subject(
+        &self,
+        enabled: bool,
+        machine: Option<&str>,
+        subject: Option<&str>,
     ) -> Result<(), StateError> {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(|error| self.sqlite(error))?;
@@ -920,6 +1004,20 @@ impl StateStore {
                 )
                 .map_err(|error| self.sqlite(error))?;
             }
+            if let Some(sub) = subject.map(str::trim).filter(|sub| !sub.is_empty()) {
+                tx.execute(
+                    "INSERT INTO settings(key, value) VALUES (?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [ACCOUNT_SETTINGS_PREVIEW_SUBJECT, sub],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            } else {
+                tx.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    [ACCOUNT_SETTINGS_PREVIEW_SUBJECT],
+                )
+                .map_err(|error| self.sqlite(error))?;
+            }
         } else {
             tx.execute(
                 "INSERT INTO settings(key, value) VALUES (?1, '0') \
@@ -928,13 +1026,17 @@ impl StateStore {
             )
             .map_err(|error| self.sqlite(error))?;
             tx.execute(
-                "DELETE FROM settings WHERE key = ?1",
-                [ACCOUNT_SETTINGS_PREVIEW_MACHINE],
+                "DELETE FROM settings WHERE key IN (?1, ?2)",
+                [
+                    ACCOUNT_SETTINGS_PREVIEW_MACHINE,
+                    ACCOUNT_SETTINGS_PREVIEW_SUBJECT,
+                ],
             )
             .map_err(|error| self.sqlite(error))?;
         }
         tx.commit().map_err(|error| self.sqlite(error))?;
         drop(conn);
+        bump_preview_consent_generation();
         self.changed();
         Ok(())
     }

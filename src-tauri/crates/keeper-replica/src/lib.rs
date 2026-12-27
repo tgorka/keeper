@@ -97,10 +97,29 @@ fn now_ms() -> i64 {
 /// The code a request refused by a closed gate fails with.
 const CLOSED: &str = "transport.closed";
 
+/// The code a request aborted because the consent policy generation changed
+/// between unit reconciliation and network transmission/application fails with.
+const CONSENT_CHANGED: &str = "transport.consent_changed";
+
+/// Live, generation-checked policy controlling which unit scope keys a replica
+/// must exclude before admitting or sending any pull round.
+pub trait UnitExclusionPolicy: Send + Sync {
+    /// Monotonic generation bumped whenever consent/exclusion policy changes
+    /// (opt-out, forget, lock).
+    fn generation(&self) -> u64;
+    /// Scope keys that must not be registered or pulled under the current
+    /// decision (e.g. `["settings_owner"]` when unopted/opted-out/locked).
+    fn excluded_scope_keys(&self) -> Vec<String>;
+}
+
 /// The client's transport behind a gate and an origin check.
 pub(crate) struct GatedTransport {
     inner: HostTransport,
     open: Arc<AtomicBool>,
+    /// Optional live consent guard `(policy, admitted_generation)` checked
+    /// before sending network pull requests AND before returning pull
+    /// responses to `SyncClient`.
+    consent_guard: Option<(Arc<dyn UnitExclusionPolicy>, u64)>,
     /// The replica's server; `None` for a replica that never links.
     origin: Option<url::Origin>,
     /// The object store the server last announced for this database.
@@ -122,14 +141,21 @@ pub(crate) struct GatedTransport {
 
 impl GatedTransport {
     fn check(&self) -> Result<(), TransportError> {
-        if self.open.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
-            Err(TransportError::new(
+        if !self.open.load(Ordering::SeqCst) {
+            return Err(TransportError::new(
                 CLOSED,
                 "this replica's network is closed",
-            ))
+            ));
         }
+        if let Some((policy, expected_gen)) = &self.consent_guard {
+            if policy.generation() != *expected_gen {
+                return Err(TransportError::new(
+                    CONSENT_CHANGED,
+                    "consent decision changed during sync round",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// An upload leaves only a replica that is not pull-only (119.6). The
@@ -247,7 +273,12 @@ fn reach(error: &TransportError) -> Option<Reach> {
 impl Transport for GatedTransport {
     fn sync(&mut self, request: &[u8]) -> Result<Vec<u8>, TransportError> {
         self.check()?;
-        self.inner.sync(request)
+        let response = self.inner.sync(request)?;
+        // Re-verify consent generation BEFORE handing the pull response to
+        // `SyncClient`, so an opt-out committed while the request was in flight
+        // cannot apply pulled rows into SQLite.
+        self.check()?;
+        Ok(response)
     }
     fn remote_operation(&mut self, request: &[u8]) -> Result<Vec<u8>, TransportError> {
         self.check()?;
@@ -260,7 +291,9 @@ impl Transport for GatedTransport {
     }
     fn realtime_sync(&mut self, request: &[u8]) -> Result<Vec<u8>, TransportError> {
         self.check()?;
-        self.inner.realtime_sync(request)
+        let response = self.inner.realtime_sync(request)?;
+        self.check()?;
+        Ok(response)
     }
     fn download_segment(
         &mut self,
@@ -268,7 +301,9 @@ impl Transport for GatedTransport {
         on_progress: &mut dyn FnMut(u64),
     ) -> Result<Vec<u8>, TransportError> {
         self.check()?;
-        self.inner.download_segment(request, on_progress)
+        let bytes = self.inner.download_segment(request, on_progress)?;
+        self.check()?;
+        Ok(bytes)
     }
     fn supports_url_fetch(&self) -> bool {
         self.inner.supports_url_fetch()
@@ -280,7 +315,9 @@ impl Transport for GatedTransport {
         on_progress: &mut dyn FnMut(u64),
     ) -> Result<Vec<u8>, TransportError> {
         self.check_segment_url(url)?;
-        self.inner.fetch_url(url, byte_length, on_progress)
+        let bytes = self.inner.fetch_url(url, byte_length, on_progress)?;
+        self.check()?;
+        Ok(bytes)
     }
     fn segment_fetch_started_at(&self, url: &str) -> Option<i64> {
         self.inner.segment_fetch_started_at(url)
@@ -1182,6 +1219,9 @@ struct Owner {
     /// Opened to pull only ([`SyncularReplica::open_pull_only`]): every
     /// local write is refused, and no round runs with a commit waiting.
     pull_only: bool,
+    /// Optional live consent/exclusion policy checked on open, before every
+    /// sync round/socket open, and on subscribe/set_window commands.
+    exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
 }
 
 impl Owner {
@@ -1191,14 +1231,14 @@ impl Owner {
         gate: Arc<AtomicBool>,
         wake: Sender<Command>,
     ) -> Result<Owner, ReplicaError> {
-        Self::open_with_exclusions(spec, gate, wake, &[])
+        Self::open_with_policy(spec, gate, wake, None)
     }
 
-    fn open_with_exclusions(
+    fn open_with_policy(
         spec: &ReplicaSpec,
         gate: Arc<AtomicBool>,
         wake: Sender<Command>,
-        exclude_scope_keys: &[String],
+        exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
     ) -> Result<Owner, ReplicaError> {
         let path = spec
             .path
@@ -1241,6 +1281,7 @@ impl Owner {
         let mut transport = GatedTransport {
             inner,
             open: gate,
+            consent_guard: None,
             origin,
             store,
             reached: None,
@@ -1250,6 +1291,33 @@ impl Owner {
         if !linked {
             client.set_transport_enabled(&mut transport, false);
         }
+        // Evaluate consent policy and reconcile persisted registrations (both
+        // explicit AND window-held, completed AND pending) BEFORE `open`
+        // returns and BEFORE any network pull runs.
+        let mut admitted_guard: Option<(Arc<dyn UnitExclusionPolicy>, u64)> = None;
+        let excluded_at_open = if let Some(policy) = &exclusion_policy {
+            let mut settled = None;
+            for _ in 0..4 {
+                let gen_before = policy.generation();
+                let excluded = policy.excluded_scope_keys();
+                let _ = client
+                    .release_units_matching_scope_keys(&excluded)
+                    .map_err(ReplicaError::Client)?;
+                if policy.generation() == gen_before {
+                    admitted_guard = Some((Arc::clone(policy), gen_before));
+                    settled = Some(excluded);
+                    break;
+                }
+            }
+            settled.ok_or_else(|| {
+                ReplicaError::Client(
+                    "consent decision kept changing while opening replica".to_owned(),
+                )
+            })?
+        } else {
+            Vec::new()
+        };
+        transport.consent_guard = admitted_guard;
         let units_to_subscribe: Vec<_> = spec
             .units
             .iter()
@@ -1257,29 +1325,13 @@ impl Owner {
                 !unit
                     .scopes
                     .keys()
-                    .any(|key| exclude_scope_keys.iter().any(|excluded| excluded == key))
+                    .any(|key| excluded_at_open.iter().any(|excluded| excluded == key))
             })
             .map(|unit| unit.scopes.clone())
             .collect();
         client
             .subscribe_many(units_to_subscribe)
             .map_err(ReplicaError::Client)?;
-        // Reconcile persisted unit registrations (both completed and pending)
-        // BEFORE the owner thread begins any network pull round.
-        if !exclude_scope_keys.is_empty() {
-            let existing = client.units().map_err(ReplicaError::Client)?;
-            for record in existing {
-                if record
-                    .scopes
-                    .keys()
-                    .any(|key| exclude_scope_keys.iter().any(|excluded| excluded == key))
-                {
-                    client
-                        .unsubscribe(&record.id)
-                        .map_err(ReplicaError::Client)?;
-                }
-            }
-        }
         let outbox = client.status_snapshot().outbox;
         let link = if linked {
             LinkState::Connecting
@@ -1315,10 +1367,44 @@ impl Owner {
             superseded_waiting: Arc::new(Mutex::new(superseded_waiting)),
             settle: None,
             pull_only: false,
+            exclusion_policy,
         };
+        // Re-verify consent generation after `subscribe_many` so any opt-out
+        // racing initial unit subscription is reconciled before returning.
+        if let Some((policy, expected_gen)) = &owner.transport.consent_guard {
+            if policy.generation() != *expected_gen {
+                owner.reconcile_excluded_units()?;
+            }
+        }
         // An outcome may have arrived before the last process ended.
         owner.settle_superseded();
         Ok(owner)
+    }
+
+    /// Reconcile persisted registrations (explicit and window-held) against
+    /// `self.exclusion_policy` and bind `self.transport.consent_guard` to the
+    /// verified generation BEFORE any network pull or WebSocket open runs.
+    /// Returns `Err` (aborting network activity fail-closed) if reconciliation
+    /// fails or consent keeps mutating.
+    fn reconcile_excluded_units(&mut self) -> Result<(), ReplicaError> {
+        let Some(policy) = self.exclusion_policy.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        for _ in 0..4 {
+            let gen_before = policy.generation();
+            let excluded = policy.excluded_scope_keys();
+            let _ = self
+                .client
+                .release_units_matching_scope_keys(&excluded)
+                .map_err(ReplicaError::Client)?;
+            if policy.generation() == gen_before {
+                self.transport.consent_guard = Some((policy, gen_before));
+                return Ok(());
+            }
+        }
+        Err(ReplicaError::Client(
+            "consent decision kept changing before sync round".to_owned(),
+        ))
     }
 
     /// Make this owner pull only, refused when its outbox — what its next
@@ -1435,25 +1521,32 @@ impl Owner {
                 let _ = reply.send(outcome);
             }
             Command::Subscribe(unit, reply) => {
-                let outcome = self
-                    .client
-                    .subscribe(unit.scopes)
-                    .map(|_| ())
-                    .map_err(ReplicaError::Client);
+                let outcome = (|| -> Result<(), ReplicaError> {
+                    if let Some(policy) = &self.exclusion_policy {
+                        let excluded = policy.excluded_scope_keys();
+                        if unit
+                            .scopes
+                            .keys()
+                            .any(|key| excluded.iter().any(|ex| ex == key))
+                        {
+                            return Err(ReplicaError::Client(
+                                "unit is excluded by the current consent policy".to_owned(),
+                            ));
+                        }
+                    }
+                    self.client
+                        .subscribe(unit.scopes)
+                        .map(|_| ())
+                        .map_err(ReplicaError::Client)
+                })();
                 let _ = reply.send(outcome);
             }
             Command::Unsubscribe(unit, reply) => {
                 let outcome = (|| -> Result<(), ReplicaError> {
-                    let units = self.client.units().map_err(ReplicaError::Client)?;
-                    let mut removed = false;
-                    for record in units {
-                        if record.scopes == unit.scopes && record.explicit {
-                            self.client
-                                .unsubscribe(&record.id)
-                                .map_err(ReplicaError::Client)?;
-                            removed = true;
-                        }
-                    }
+                    let removed = self
+                        .client
+                        .release_units_matching_scopes(&unit.scopes)
+                        .map_err(ReplicaError::Client)?;
                     if removed {
                         self.dirty = true;
                     }
@@ -1462,14 +1555,27 @@ impl Owner {
                 let _ = reply.send(outcome);
             }
             Command::SetWindow(base, units, reply) => {
-                let outcome = self
-                    .client
-                    .set_window(&window_base(&base), &units)
-                    .map_err(ReplicaError::Client);
-                if let Ok(effects) = &outcome {
+                let outcome = (|| -> Result<(), ReplicaError> {
+                    if let Some(policy) = &self.exclusion_policy {
+                        let excluded = policy.excluded_scope_keys();
+                        if !units.is_empty()
+                            && excluded.iter().any(|ex| {
+                                ex == &base.variable || base.fixed_scopes.contains_key(ex)
+                            })
+                        {
+                            return Err(ReplicaError::Client(
+                                "window is excluded by the current consent policy".to_owned(),
+                            ));
+                        }
+                    }
+                    let effects = self
+                        .client
+                        .set_window(&window_base(&base), &units)
+                        .map_err(ReplicaError::Client)?;
                     self.dirty |= !matches!(effects.sync, SyncIntent::None);
-                }
-                let _ = reply.send(outcome.map(|_| ()));
+                    Ok(())
+                })();
+                let _ = reply.send(outcome);
             }
             Command::WindowState(base, reply) => {
                 let state = self
@@ -1803,6 +1909,8 @@ impl Owner {
     /// nothing of it is known of this one yet.
     fn new_socket(&mut self) -> Result<(), String> {
         self.release_socket();
+        self.reconcile_excluded_units()
+            .map_err(|error| error.to_string())?;
         self.gate.reset();
         self.rounds_on_socket = 0;
         self.client.connect_realtime(&mut self.transport)
@@ -1902,6 +2010,17 @@ impl Owner {
             self.schedule.refused = true;
             return;
         }
+        // Reconcile persisted (explicit + window-held) units against the live
+        // consent policy BEFORE any network pull runs; fail closed on error.
+        if let Err(error) = self.reconcile_excluded_units() {
+            tracing::warn!(
+                database = %self.database,
+                %error,
+                "consent reconciliation failed before sync round; skipping network pull"
+            );
+            self.dirty = true;
+            return;
+        }
         self.dirty = false;
         self.transport.refused_uploads.clear();
         let mark = self
@@ -1912,6 +2031,24 @@ impl Owner {
             })
             .ok();
         let outcome = self.client.sync_until_idle(&mut self.transport, None);
+        // If consent changed mid-round, immediately reconcile excluded units
+        // and mark dirty so the next round pulls only allowed units without
+        // triggering network backoff.
+        let consent_aborted = self
+            .transport
+            .consent_guard
+            .as_ref()
+            .is_some_and(|(policy, admitted_gen)| policy.generation() != *admitted_gen);
+        if consent_aborted {
+            let _ = self.reconcile_excluded_units();
+            self.dirty = true;
+            if matches!(
+                &outcome,
+                SyncOutcome::Failed { error_code, .. } if error_code == CONSENT_CHANGED
+            ) {
+                return;
+            }
+        }
         if self.connected() {
             self.rounds_on_socket = self.rounds_on_socket.saturating_add(1);
         }
@@ -2381,31 +2518,32 @@ impl SyncularReplica {
         )
     }
 
-    /// Open a replica while stripping any persisted (completed or pending)
-    /// unit registrations whose scope keys appear in `exclude_scope_keys`
-    /// inside [`Owner::open_with_exclusions`] BEFORE any network pull runs.
+    /// Open a replica guarded by a live, generation-checked
+    /// [`UnitExclusionPolicy`] that reconciles persisted (explicit and
+    /// window-held, completed and pending) unit registrations BEFORE any
+    /// network pull runs and aborts any round whose consent generation changes.
     ///
     /// # Errors
     ///
     /// As [`SyncularReplica::open`].
-    pub fn open_excluding_scope_keys(
+    pub fn open_with_exclusion_policy(
         spec: ReplicaSpec,
-        exclude_scope_keys: Vec<String>,
+        policy: Arc<dyn UnitExclusionPolicy>,
     ) -> Result<SyncularReplica, ReplicaError> {
-        Self::open_with_exclusions(spec, None, exclude_scope_keys)
+        Self::open_with_policy(spec, None, Some(policy))
     }
 
     fn open_with(
         spec: ReplicaSpec,
         pull_only: Option<PullOnly>,
     ) -> Result<SyncularReplica, ReplicaError> {
-        Self::open_with_exclusions(spec, pull_only, Vec::new())
+        Self::open_with_policy(spec, pull_only, None)
     }
 
-    fn open_with_exclusions(
+    fn open_with_policy(
         spec: ReplicaSpec,
         pull_only: Option<PullOnly>,
-        exclude_scope_keys: Vec<String>,
+        exclusion_policy: Option<Arc<dyn UnitExclusionPolicy>>,
     ) -> Result<SyncularReplica, ReplicaError> {
         let only_pull = pull_only.is_some();
         let path = spec
@@ -2435,14 +2573,13 @@ impl SyncularReplica {
         let thread = std::thread::Builder::new()
             .name(format!("hq-{}", spec.database))
             .spawn(move || {
-                let opened =
-                    Owner::open_with_exclusions(&spec, owner_gate, wake, &exclude_scope_keys)
-                        .and_then(|mut owner| {
-                            if only_pull {
-                                owner.admit_pull_only()?;
-                            }
-                            Ok(owner)
-                        });
+                let opened = Owner::open_with_policy(&spec, owner_gate, wake, exclusion_policy)
+                    .and_then(|mut owner| {
+                        if only_pull {
+                            owner.admit_pull_only()?;
+                        }
+                        Ok(owner)
+                    });
                 match opened {
                     Ok(owner) => {
                         let _ = ready.send(Ok((
@@ -2925,6 +3062,7 @@ impl Replica for SyncularReplica {
         let mut transport = GatedTransport {
             inner: HostTransport::from_config(&remote.config).map_err(ReplicaError::Client)?,
             open: Arc::clone(&self.gate),
+            consent_guard: None,
             origin: Some(remote.origin.clone()),
             store: remote.store.clone(),
             reached: None,
@@ -2966,6 +3104,7 @@ impl Replica for SyncularReplica {
         let mut transport = GatedTransport {
             inner: HostTransport::from_config(&remote.config).map_err(ReplicaError::Client)?,
             open: Arc::clone(&self.gate),
+            consent_guard: None,
             origin: Some(remote.origin.clone()),
             store: remote.store.clone(),
             reached: None,
@@ -3041,30 +3180,27 @@ impl Drop for SyncularReplica {
 pub struct SyncularOpener;
 
 impl SyncularOpener {
-    /// Returns an [`Opener`] that queries `excluded_scope_keys` on every open
-    /// and reconciles persisted (completed or pending) unit registrations out
-    /// of `_syncular_units` BEFORE the owner thread starts any network pull.
-    pub fn excluding_scope_keys<F>(excluded_scope_keys: F) -> FilteringSyncularOpener
-    where
-        F: Fn() -> Vec<String> + Send + Sync + 'static,
-    {
-        FilteringSyncularOpener {
-            excluded_scope_keys: Arc::new(excluded_scope_keys),
-        }
+    /// Returns an [`Opener`] guarded by a live, generation-checked
+    /// [`UnitExclusionPolicy`] that reconciles persisted (explicit and
+    /// window-held, completed and pending) unit registrations out of
+    /// `_syncular_units` BEFORE the owner thread starts any network pull and
+    /// aborts any pull round if consent changes concurrently.
+    pub fn with_exclusion_policy(policy: Arc<dyn UnitExclusionPolicy>) -> FilteringSyncularOpener {
+        FilteringSyncularOpener { policy }
     }
 }
 
-/// [`Opener`] backed by [`SyncularOpener`] that strips excluded persisted unit
-/// scope keys before network activity begins.
+/// [`Opener`] backed by [`SyncularOpener`] that enforces a live
+/// [`UnitExclusionPolicy`] across open and every network round.
 pub struct FilteringSyncularOpener {
-    excluded_scope_keys: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    policy: Arc<dyn UnitExclusionPolicy>,
 }
 
 impl Opener for FilteringSyncularOpener {
     fn open(&self, spec: ReplicaSpec) -> Result<Arc<dyn Replica>, ReplicaError> {
-        let excluded = (self.excluded_scope_keys)();
-        Ok(Arc::new(SyncularReplica::open_excluding_scope_keys(
-            spec, excluded,
+        Ok(Arc::new(SyncularReplica::open_with_exclusion_policy(
+            spec,
+            Arc::clone(&self.policy),
         )?))
     }
 
@@ -3187,6 +3323,7 @@ pub(crate) mod tests {
             )
             .expect("transport"),
             open: Arc::new(AtomicBool::new(true)),
+            consent_guard: None,
             origin: Some(url::Url::parse(&base).expect("url").origin()),
             store: keeper_ports::StoreSlot::default(),
             reached: None,
@@ -3495,6 +3632,7 @@ pub(crate) mod tests {
         GatedTransport {
             inner: HostTransport::from_config(&json!({})).expect("null transport"),
             open: Arc::new(AtomicBool::new(open)),
+            consent_guard: None,
             origin: Some(
                 url::Url::parse("https://hq.example.org:8443/alpha")
                     .expect("url")
@@ -5264,17 +5402,30 @@ pub(crate) mod tests {
         reopened.stop();
     }
 
-    /// Reopening a replica that holds BOTH a completed/granted `settings_owner`
-    /// registration AND a pending unpulled `settings_owner` registration with
-    /// `open_with_exclusions(..., &["settings_owner"])` MUST strip BOTH from
-    /// `_syncular_units` BEFORE the owner thread starts any network pull round.
+    /// Reopening a replica that holds ALL FOUR registration variants of
+    /// `settings_owner` — (1) completed explicit, (2) pending explicit,
+    /// (3) window-only (`explicit = false`), and (4) mixed explicit + window —
+    /// with `open_with_policy` MUST strip ALL FOUR from both `_syncular_units`
+    /// and `_syncular_windows` BEFORE the owner thread starts any network pull.
     #[test]
     fn open_with_exclusions_strips_persisted_completed_and_pending_settings_owner_before_pull() {
+        struct StaticExclude(Vec<String>);
+        impl UnitExclusionPolicy for StaticExclude {
+            fn generation(&self) -> u64 {
+                1
+            }
+            fn excluded_scope_keys(&self) -> Vec<String> {
+                self.0.clone()
+            }
+        }
+
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = linked(dir.path(), 9);
         let completed_unit = Unit::of("settings_owner", "ana");
         let pending_unit = Unit::of("settings_owner", "bob");
+        let mixed_unit = Unit::of("settings_owner", "cara");
         let keep_unit = Unit::of("actor", "ana");
+        let settings_window = WindowBase::along("settings_owner");
 
         {
             let (wake, _woken) = mpsc::channel();
@@ -5286,14 +5437,25 @@ pub(crate) mod tests {
             ask(&mut owner, |reply| {
                 Command::Subscribe(pending_unit.clone(), reply)
             });
+            // Mixed: explicit + window-held (`cara`), plus window-only (`dana`).
+            ask(&mut owner, |reply| {
+                Command::Subscribe(mixed_unit.clone(), reply)
+            });
+            ask(&mut owner, |reply| {
+                Command::SetWindow(
+                    settings_window.clone(),
+                    vec!["cara".to_owned(), "dana".to_owned()],
+                    reply,
+                )
+            });
             ask(&mut owner, |reply| {
                 Command::Subscribe(keep_unit.clone(), reply)
             });
             owner.stop();
         }
 
-        // Simulate one unit already completed/granted (cursor >= 0, echo set)
-        // and the second unit still pending (cursor = -1, never pulled).
+        // Simulate `ana` already completed/granted (cursor >= 0, echo set) and
+        // verify all four variants exist in `_syncular_units` / `_syncular_windows`.
         {
             let conn = rusqlite::Connection::open(&spec.path).expect("open sqlite");
             let updated = conn
@@ -5306,26 +5468,36 @@ pub(crate) mod tests {
                 )
                 .expect("mark completed unit");
             assert_eq!(updated, 1, "expected completed settings_owner row");
-            let pending_rows: i64 = conn
+            let total_settings_units: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM _syncular_units \
-                     WHERE scopes LIKE '%\"bob\"%' AND scopes LIKE '%settings_owner%'",
+                    "SELECT COUNT(*) FROM _syncular_units WHERE scopes LIKE '%settings_owner%'",
                     [],
                     |row| row.get(0),
                 )
-                .expect("count pending");
-            assert_eq!(pending_rows, 1, "expected pending settings_owner row");
+                .expect("count settings units");
+            assert_eq!(
+                total_settings_units, 4,
+                "expected completed explicit, pending explicit, mixed, and window-only units"
+            );
+            let window_rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM _syncular_windows", [], |row| {
+                    row.get(0)
+                })
+                .expect("count windows");
+            assert_eq!(window_rows, 2, "expected mixed + window-only window refs");
         }
 
-        // Reopen with `settings_owner` excluded (unopted S2 device): BOTH rows
-        // must be removed BEFORE `Owner::open_with_exclusions` returns (i.e.
-        // before `owner.run` can issue any network pull).
+        // Reopen with `settings_owner` excluded (unopted S2 device): ALL FOUR
+        // units AND BOTH window refs must be removed BEFORE `open_with_policy`
+        // returns (i.e. before `owner.run` can issue any network pull).
+        let policy: Arc<dyn UnitExclusionPolicy> =
+            Arc::new(StaticExclude(vec!["settings_owner".to_owned()]));
         let (wake2, _woken2) = mpsc::channel();
-        let mut reopened = Owner::open_with_exclusions(
+        let mut reopened = Owner::open_with_policy(
             &spec,
             Arc::new(AtomicBool::new(true)),
             wake2,
-            &["settings_owner".to_owned()],
+            Some(Arc::clone(&policy)),
         )
         .expect("reopen excluding settings_owner");
         let remaining = reopened.client.units().expect("remaining units");
@@ -5333,16 +5505,29 @@ pub(crate) mod tests {
             !remaining
                 .iter()
                 .any(|u| u.scopes.contains_key("settings_owner")),
-            "both completed and pending settings_owner units must be stripped before pull: {remaining:?}"
+            "all explicit and window-held settings_owner units must be stripped before pull: {remaining:?}"
         );
         assert!(
             remaining.iter().any(|u| u.scopes == keep_unit.scopes),
             "unrelated persisted units must remain intact"
         );
         reopened.stop();
+        {
+            let conn = rusqlite::Connection::open(&spec.path).expect("recheck sqlite");
+            let window_rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM _syncular_windows", [], |row| {
+                    row.get(0)
+                })
+                .expect("count windows after");
+            assert_eq!(
+                window_rows, 0,
+                "all window references to excluded units must be released"
+            );
+        }
 
-        // Verify via SyncularOpener::excluding_scope_keys too (no pull ran).
-        let opener = SyncularOpener::excluding_scope_keys(|| vec!["settings_owner".to_owned()]);
+        // Verify via SyncularOpener::with_exclusion_policy too, and confirm
+        // live Subscribe/SetWindow on excluded keys are refused fail-closed.
+        let opener = SyncularOpener::with_exclusion_policy(policy);
         let replica = opener.open(spec.clone()).expect("opener opens");
         assert!(
             replica
@@ -5351,7 +5536,122 @@ pub(crate) mod tests {
                 .is_empty(),
             "reopened unopted replica must report zero settings_owner grants"
         );
+        assert!(
+            replica
+                .subscribe(Unit::of("settings_owner", "ana"))
+                .is_err(),
+            "subscribing an excluded unit must be refused"
+        );
+        assert!(
+            replica
+                .set_window(&settings_window, &["ana".to_owned()])
+                .is_err(),
+            "windowing an excluded unit must be refused"
+        );
         replica.close();
         replica.join();
+    }
+
+    /// Deterministic interleaving regression (Round 5 #2): a linked replica
+    /// evaluates opt-in `"1"` during `Owner::open_with_policy`, then opt-out
+    /// flips consent to `"0"` and bumps the policy generation BEFORE the
+    /// replacement replica runs its first pull round (and before HQ publishes
+    /// the replacement link). The replacement replica MUST NOT send any pull
+    /// naming `settings_owner` to the server and MUST strip `settings_owner`
+    /// from `_syncular_units`.
+    #[test]
+    fn opt_out_during_linked_reopen_never_pulls_settings_owner() {
+        use std::sync::atomic::AtomicBool;
+
+        struct DynamicConsentPolicy {
+            gen: std::sync::atomic::AtomicU64,
+            opted_in: AtomicBool,
+        }
+        impl UnitExclusionPolicy for DynamicConsentPolicy {
+            fn generation(&self) -> u64 {
+                self.gen.load(Ordering::SeqCst)
+            }
+            fn excluded_scope_keys(&self) -> Vec<String> {
+                if self.opted_in.load(Ordering::SeqCst) {
+                    Vec::new()
+                } else {
+                    vec!["settings_owner".to_owned()]
+                }
+            }
+        }
+
+        let (port, seen) = blob_server(Vec::new());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = linked(dir.path(), port);
+        let unit = Unit::of("settings_owner", "ana");
+
+        // Persist a `settings_owner` subscription (simulating a previously opted-in replica).
+        {
+            let (wake, _woken) = mpsc::channel();
+            let mut owner =
+                Owner::open(&spec, Arc::new(AtomicBool::new(false)), wake).expect("seed open");
+            ask(&mut owner, |reply| Command::Subscribe(unit.clone(), reply));
+            owner.stop();
+        }
+
+        // Step 1: Replacement replica opens while consent is STILL `"1"` (`gen = 1`).
+        let policy = Arc::new(DynamicConsentPolicy {
+            gen: std::sync::atomic::AtomicU64::new(1),
+            opted_in: AtomicBool::new(true),
+        });
+        let (wake, _woken) = mpsc::channel();
+        let mut owner = Owner::open_with_policy(
+            &spec,
+            Arc::new(AtomicBool::new(true)),
+            wake,
+            Some(Arc::clone(&policy) as Arc<dyn UnitExclusionPolicy>),
+        )
+        .expect("reopen while opted in");
+        // Verify `open_with_policy` kept `settings_owner` because consent was `"1"` at open.
+        assert!(
+            owner
+                .client
+                .units()
+                .expect("units after open")
+                .iter()
+                .any(|u| u.scopes == unit.scopes),
+            "unit should still be registered immediately after opted-in open"
+        );
+
+        // Step 2: Opt-out commits `"0"` and bumps generation BEFORE the
+        // replacement replica is published or runs its first pull round!
+        policy.opted_in.store(false, Ordering::SeqCst);
+        policy.gen.fetch_add(1, Ordering::SeqCst);
+
+        // Prove GatedTransport's in-round consent guard IMMEDIATELY refuses
+        // network activity under the obsolete generation (gen 1 != gen 2) even
+        // before Owner::round() re-reconciles.
+        let aborted = owner
+            .transport
+            .check()
+            .expect_err("GatedTransport must abort when consent generation changed");
+        assert_eq!(aborted.code, CONSENT_CHANGED);
+
+        // Step 3: Replacement replica runs its first round. `Owner::round()`
+        // MUST re-reconcile against the bumped generation BEFORE contacting
+        // the server, stripping `settings_owner` so ZERO requests mention it.
+        owner.round();
+        assert!(
+            !owner
+                .client
+                .units()
+                .expect("units after round")
+                .iter()
+                .any(|u| u.scopes.contains_key("settings_owner")),
+            "opt-out before first round must strip settings_owner before any pull"
+        );
+        let requests = seen.lock().expect("seen requests");
+        assert!(
+            requests
+                .iter()
+                .all(|(_, _, _, body)| !body.contains("settings_owner")),
+            "server must NEVER receive a pull request containing settings_owner after opt-out: {requests:?}"
+        );
+        owner.stop();
     }
 }
