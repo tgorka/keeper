@@ -114,15 +114,20 @@ export async function resolveInboxDestination(
  * Add a web or program address to the drive's inbox (`inbox/new`), optionally tied to
  * `targetNodeId` via `keeper:target` (C4-REQ-01, C4-REQ-03). Routes through
  * {@link classifyAddress} (Story 4.2 seam). Falls back to adding directly on `targetNodeId` when
- * the drive has no inbox (E04-REQ-04).
+ * the drive has no inbox (E04-REQ-04). `null` once `takenBack` says so before it was sent.
  */
 export async function addAddressToInbox(
   client: CoreClient,
   domain: DomainVm,
   rawAddress: string,
   rawTitle = "",
-  options: { drive?: string | null; targetNodeId?: string | null } = {},
-): Promise<AddedPage & { title: string; inInbox: boolean; notice?: string }> {
+  options: {
+    drive?: string | null;
+    targetNodeId?: string | null;
+    takenBack?: () => boolean;
+  } = {},
+): Promise<(AddedPage & { title: string; inInbox: boolean; notice?: string }) | null> {
+  const takenBack = options.takenBack ?? (() => false);
   const classified = classifyAddress(rawAddress);
   const address = classified?.address ?? rawAddress.trim();
   const title = rawTitle.trim() || classified?.defaultTitle || address;
@@ -134,6 +139,7 @@ export async function addAddressToInbox(
   });
   if (inbox === null) {
     if (targetNodeId === null) throw new Error("This drive has no inbox.");
+    if (takenBack()) return null;
     const page = await addWebPage(client, domain, targetNodeId, address, title);
     return { ...page, title, inInbox: false };
   }
@@ -145,6 +151,7 @@ export async function addAddressToInbox(
   if (intoNodeId === null) {
     throw new Error("keeper could not locate this drive's inbox on the map.");
   }
+  if (takenBack()) return null;
   const page = await addWebPage(client, domain, intoNodeId, address, title);
   let notice: string | undefined;
   if (targetNodeId !== null && targetNodeId !== intoNodeId && page.nodeId !== null) {

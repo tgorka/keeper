@@ -530,18 +530,24 @@ function useFiling(at: readonly NodeAt[], readAgain: (at: NodeAt) => void): Fili
       takenBack: () => boolean = () => false,
     ) =>
       doing(item, "This item could not be filed.", async () => {
-        const came = await fileItem(coreClient(), inbox, item, place, name);
+        // Filed with one press while something else is asked: that question stays.
+        const alone = asked.current === null;
+        const came = await fileItem(coreClient(), inbox, item, place, name, takenBack);
+        if (came.kind === "left") return null;
         if (came.kind === "taken") {
           if (takenBack()) return null;
+          if (alone && asked.current !== null) {
+            return `“${came.name}” is in ${place.title} already. File “${item.title}” again to give it another name.`;
+          }
           put({ kind: "name", inbox, item, place, taken: came.name, name: name ?? item.name });
           return null;
         }
-        if (!takenBack()) put(null);
+        if (!takenBack() && !alone) put(null);
         if (came.kind === "filed") {
           forget([came.item]);
           filedStore.setState(({ items }) => ({ items: [came.item, ...items] }));
           if (takenBack()) {
-            const went = `“${item.title}” was filed in ${place.title} before you cancelled. Undo takes it back.`;
+            const went = `“${item.title}” had already gone to ${place.title} when you cancelled. Undo takes it back.`;
             return came.said === null ? went : `${went} ${came.said}`;
           }
         }

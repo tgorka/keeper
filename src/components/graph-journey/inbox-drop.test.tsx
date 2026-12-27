@@ -938,8 +938,10 @@ describe("useInboxDrop", () => {
     const capture: {
       fireOsDrop: ((event: WindowFileDropEvent) => void) | null;
       latestRequest: InboxDropRequest | null;
-    } = { fireOsDrop: null, latestRequest: null };
+      clear: () => void;
+    } = { fireOsDrop: null, latestRequest: null, clear: () => {} };
     const onPasteStoneAddress = vi.fn();
+    const onRefuse = vi.fn();
     const stones = [makeStone("n-proj", "Projects")];
     const inboxPlace: PlaceVm = {
       id: "inbox",
@@ -978,10 +980,11 @@ describe("useInboxDrop", () => {
             return () => {};
           },
         },
-        onRefuse: vi.fn(),
+        onRefuse,
         onPasteStoneAddress,
       });
       capture.latestRequest = drop.request;
+      capture.clear = drop.clear;
       return (
         <section ref={viewRef} {...drop.dragProps}>
           <div data-place-stone="inbox">Inbox</div>
@@ -1013,6 +1016,11 @@ describe("useInboxDrop", () => {
         getData: (t: string) => (t === "text/plain" ? "https://example.org/a" : ""),
       },
     });
+    // What came first keeps its place until it is done: its answer is for its own files.
+    inboxEl.dispatchEvent(pasteEvent);
+    await waitFor(() => expect(onRefuse).toHaveBeenCalledTimes(1));
+    expect(capture.latestRequest?.kind).toBe("paths");
+    act(() => capture.clear());
     inboxEl.dispatchEvent(pasteEvent);
     await waitFor(() => expect(capture.latestRequest?.kind).toBe("address"));
     expect(capture.latestRequest).toMatchObject({
@@ -1022,6 +1030,7 @@ describe("useInboxDrop", () => {
     });
 
     // 3. DOM drop of a URL on Projects stone -> opens address request with Projects as target.
+    act(() => capture.clear());
     rerender(<Harness placeHere={null} />);
     const projEl = screen.getByText("Projects");
     fireEvent.drop(projEl, {

@@ -465,7 +465,7 @@ export function JourneyActionDialog({
           ),
         ];
         if (stopRef.current) {
-          said.unshift(`${items.length} of ${files.length} added before it was stopped.`);
+          said.unshift(`${items.length} of ${files.length} went before it was stopped.`);
         }
         finish(said.length === 0 ? undefined : said.join(" "));
         return;
@@ -845,9 +845,12 @@ export function JourneyActionDialog({
                   stopRef.current = true;
                   setStopping(true);
                   if (runIdRef.current !== null) {
-                    void filesShell
-                      ?.uploadCancel?.(runIdRef.current)
-                      .catch(logFailure("river.uploadCancel"));
+                    filesShell?.uploadCancel?.(runIdRef.current).catch((raw: unknown) => {
+                      logFailure("river.uploadCancel")(raw);
+                      // It goes on: it can be asked again.
+                      stopRef.current = false;
+                      setStopping((was) => (was === null ? null : false));
+                    });
                   }
                 }}
               >

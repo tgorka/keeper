@@ -594,10 +594,14 @@ export function useInboxIntake(
   const activeRunId = useRef<string | null>(null);
   // Which answer is at work. A Cancel ends it: what it still waits for changes nothing any more.
   const turn = useRef(0);
+  const end = useRef<() => void>(() => {});
   const begin = useCallback(() => {
     turn.current += 1;
     const mine = turn.current;
-    return () => turn.current !== mine;
+    const ended = new Promise<null>((done) => {
+      end.current = () => done(null);
+    });
+    return { takenBack: () => turn.current !== mine, ended };
   }, []);
 
   const [connections, setConnections] = useState<IntakeConnections>({ vm: null, error: null });
@@ -679,7 +683,6 @@ export function useInboxIntake(
             }
           },
         );
-        const stopped = run.cancelled || stopping();
         const { items, refused } = await finalizeUploadedPaths(
           coreClient(),
           target.at,
@@ -687,6 +690,8 @@ export function useInboxIntake(
           run,
         );
         readAgain(target.at);
+        // Asked last: it can be pressed until the files are on the map too.
+        const stopped = run.cancelled || stopping();
         const notices = items.flatMap((item) =>
           item.notice === undefined ? [] : [{ name: item.name, why: item.notice }],
         );
@@ -711,12 +716,16 @@ export function useInboxIntake(
 
   const planForDrive = useCallback(
     async (target: ReadyInbox, sources: string[]): Promise<string | null> => {
-      const takenBack = begin();
+      const { takenBack, ended } = begin();
       put({ kind: "planning" });
       try {
         const into = target.inbox.lists.new;
-        const plan = await filesUploadPlan(target.at.domain, into.drive, into.path, sources);
-        if (takenBack()) return null;
+        // A Cancel ends the wait too, so that something else can be picked at once.
+        const plan = await Promise.race([
+          filesUploadPlan(target.at.domain, into.drive, into.path, sources),
+          ended,
+        ]);
+        if (plan === null || takenBack()) return null;
         if (plan.refusal !== null) {
           put(null);
           return plan.refusal;
@@ -810,15 +819,17 @@ export function useInboxIntake(
               ? available[0]
               : available.find(({ at }) => at.domain === domain);
           if (target === undefined) return "Choose a drive.";
-          const takenBack = begin();
+          const { takenBack } = begin();
           try {
             const added = await addAddressToInbox(coreClient(), target.at, cur.address, cur.title, {
               drive: target.inbox.drive,
+              takenBack,
             });
+            if (added === null) return null;
             readAgain(target.at);
             if (takenBack()) {
-              const went = `“${added.title}” was in the inbox before you cancelled.`;
-              return added.notice === undefined ? went : `${went} ${added.notice}`;
+              const went = `“${added.title}” had already been sent when you cancelled.`;
+              return [went, added.sentence, added.notice].filter(Boolean).join(" ");
             }
             put(null);
             return added.notice ?? null;
@@ -865,7 +876,10 @@ export function useInboxIntake(
         try {
           const refused = await connectionChange(domain, change);
           const now = askRef.current;
-          if (now?.kind !== "google-follow" || now.connectionName !== conn.name) return null;
+          if (now?.kind !== "google-follow" || now.connectionName !== conn.name) {
+            // The question was closed: only that it did not happen is still to be said.
+            return refused === null ? null : `${conn.name}: ${refused.sentence}`;
+          }
           if (refused !== null) {
             put({ ...now, phase: "refused", refusedSentence: refused.sentence });
           } else {
@@ -878,8 +892,9 @@ export function useInboxIntake(
           const now = askRef.current;
           if (now?.kind === "google-follow" && now.connectionName === conn.name) {
             put({ ...now, phase: "refused", refusedSentence: sentence });
+            return null;
           }
-          return null;
+          return `${conn.name}: ${sentence}`;
         }
       },
       connectGoogle() {
@@ -908,11 +923,17 @@ export function useInboxIntake(
         const cur = askRef.current;
         if (cur?.kind === "running") put({ ...cur, stopping: true });
         if (id !== null) {
-          void filesUploadCancel(id).catch(logFailure("places.inbox.uploadCancel"));
+          filesUploadCancel(id).catch((raw: unknown) => {
+            logFailure("places.inbox.uploadCancel")(raw);
+            // It goes on: it can be asked again.
+            const now = askRef.current;
+            if (now?.kind === "running" && now.runId === id) put({ ...now, stopping: false });
+          });
         }
       },
       cancel() {
         turn.current += 1;
+        end.current();
         put(null);
       },
     }),

@@ -965,6 +965,30 @@ describe("the Recordings feed", () => {
     expect(place()?.face.choices).toBeUndefined();
   });
 
+  it("says that a recording runs which had started when it was cancelled", async () => {
+    render(<Fills />);
+    await pass(0);
+    await press("new");
+    let go: (started: unknown) => void = () => {};
+    device.recordingAudioStart.mockImplementation(
+      () =>
+        new Promise((done) => {
+          go = done;
+        }),
+    );
+    const start = place()?.face.acts.find(({ id }) => id === "start");
+    let said: unknown;
+    await act(async () => {
+      const starting = Promise.resolve(start?.run());
+      place()?.face.cancel?.();
+      session = status({ ...LIVE, startedAtEpochMs: NOW });
+      go(session);
+      said = await starting;
+    });
+    expect(said).toMatch(/had already started when you cancelled/);
+    expect(place()?.reading.tone).toBe("live");
+  });
+
   it("asks only while a person can see it: once for whether it is there, at once when they look", async () => {
     let hidden = false;
     vi.spyOn(document, "visibilityState", "get").mockImplementation(() =>

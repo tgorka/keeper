@@ -496,7 +496,20 @@ describe("the feed", () => {
     expect(inNotes).toEqual([]);
   });
 
-  it("says that an item was filed before the cancel, and offers its undo", async () => {
+  it.each([
+    ["before", "files.get"],
+    ["while", "files.move"],
+  ])("moves nothing when it is cancelled %s the move goes out, or says that it went", async (when, held) => {
+    const answer = core.call.getMockImplementation();
+    let go: () => void = () => {};
+    const wait = new Promise<void>((done) => {
+      go = done;
+    });
+    core.call.mockImplementation(async (op, input) => {
+      if (op === held) await wait;
+      return answer?.(op, input);
+    });
+    core.call.mockClear();
     render(<InboxPlace at={[MINE]} />);
     await pass();
     await press(rowOf("Idea"), "elsewhere");
@@ -506,11 +519,20 @@ describe("the feed", () => {
     let said: unknown;
     await act(async () => {
       const filing = Promise.resolve(place()?.face.acts[0].run());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(core.call.mock.calls.some(([op]) => op === held)).toBe(true);
       place()?.face.cancel?.();
+      go();
       said = await filing;
     });
     await pass();
-    expect(said).toBe("“Idea” was filed in n-notes before you cancelled. Undo takes it back.");
+    if (when === "before") {
+      expect(said).toBeNull();
+      expect(core.call.mock.calls.some(([op]) => op === "files.move")).toBe(false);
+      expect(inNotes).toEqual([]);
+      return;
+    }
+    expect(said).toBe("“Idea” had already gone to n-notes when you cancelled. Undo takes it back.");
     expect(rowOf("Idea").acts?.[0].label).toBe("Undo");
   });
 

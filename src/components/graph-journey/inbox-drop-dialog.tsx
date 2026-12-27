@@ -11,10 +11,12 @@
 import { Globe, Loader2, Upload, X } from "lucide-react";
 import { type FormEvent, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { CoreClient } from "@/lib/core";
+import { logFailure } from "@/lib/failure";
 import type { Collide } from "@/lib/ipc/gen/Collide";
 import type { UploadPlanVm } from "@/lib/ipc/gen/UploadPlanVm";
 import type { UploadProgressVm } from "@/lib/ipc/gen/UploadProgressVm";
 import { classifyAddress } from "@/lib/sources/classify-address";
+import type { CreatedItem } from "./drive-actions";
 import { actionErrorSentence } from "./drive-actions";
 import { DriveMark } from "./drive-marks";
 import {
@@ -53,6 +55,19 @@ function makeRunId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
     byte.toString(16).padStart(2, "0"),
   ).join("");
+}
+
+/** What came of files sent as bytes: added, waiting for review, and not sent or refused. */
+function addedSummary(items: readonly CreatedItem[], refused: number): string {
+  if (items.length === 0) return "Nothing was added to the inbox.";
+  const files = (n: number) => `${n} ${n === 1 ? "file" : "files"}`;
+  const reviewed = items.filter(({ proposed }) => proposed === true).length;
+  const parts = [
+    ...(items.length > reviewed ? [`${files(items.length - reviewed)} added`] : []),
+    ...(reviewed > 0 ? [`${files(reviewed)} sent for review`] : []),
+    ...(refused > 0 ? [`${refused} not added`] : []),
+  ];
+  return `${parts.join(", ")}.`;
 }
 
 export function InboxDropDialog({
@@ -189,15 +204,7 @@ export function InboxDropDialog({
           if (failed.length === 0 && !stopRef.current) {
             onClose();
           } else {
-            const sentCount = items.length;
-            const added = `${sentCount} ${sentCount === 1 ? "file" : "files"} added`;
-            const summary =
-              sentCount === 0
-                ? "Nothing was added to the inbox."
-                : failed.length === 0
-                  ? `${added}, all of them.`
-                  : `${added}, ${failed.length} not added.`;
-            setState({ phase: "done", summary, failed });
+            setState({ phase: "done", summary: addedSummary(items, refused.length), failed });
           }
         } catch (err: unknown) {
           if (!aliveRef.current) return;
@@ -277,7 +284,7 @@ export function InboxDropDialog({
       const added = await addAddressToInbox(client, chosen.drive, classified.address, pageTitle, {
         targetNodeId: chosen.id,
       });
-      if (!aliveRef.current) return;
+      if (!aliveRef.current || added === null) return;
       onDone();
       if (added.notice !== undefined) {
         setState({
@@ -547,6 +554,7 @@ export function InboxDropDialog({
                   )}
                   <p className="journey-action-hint" role="status">
                     <Loader2 className="size-3.5 journey-spin" aria-hidden />
+                    {stopping && "Stopping after this file. "}
                     {state.progress === null
                       ? "Uploading…"
                       : pct === null
@@ -563,7 +571,12 @@ export function InboxDropDialog({
                       stopRef.current = true;
                       setStopping(true);
                       if (runIdRef.current !== null) {
-                        void filesShell?.uploadCancel?.(runIdRef.current);
+                        filesShell?.uploadCancel?.(runIdRef.current).catch((raw: unknown) => {
+                          logFailure("river.uploadCancel")(raw);
+                          // It goes on: it can be asked again.
+                          stopRef.current = false;
+                          if (aliveRef.current) setStopping(false);
+                        });
                       }
                     }}
                   >

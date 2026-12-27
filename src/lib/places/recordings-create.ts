@@ -301,6 +301,8 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
     asked.current = next;
     setAsk(next);
   }, []);
+  // A Cancel while the recording starts: it runs all the same, which is said then.
+  const turn = useRef(0);
   const stone = useRef({ at, setup, folders, drives });
   stone.current = { at, setup, folders, drives };
 
@@ -324,8 +326,13 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
         return null;
       },
       change: (part) => put(asked.current === null ? null : { ...asked.current, ...part }),
-      cancel: () => put(null),
+      cancel() {
+        turn.current += 1;
+        put(null);
+      },
       async start() {
+        turn.current += 1;
+        const mine = turn.current;
         const [choice, { setup }] = [asked.current, stone.current];
         if (choice === null || setup === null) return null;
         const into = chosenOffer(offersOf(stone.current), choice, setup.lastProfileId);
@@ -340,6 +347,9 @@ export function RecordingsCreate({ at }: Pick<NodeSlotProps, "at">) {
           // The session before this one may have been renamed: that has nothing to say of this one.
           clearRecordingSessionMove();
           recordingsHere.setState({ started });
+          if (turn.current !== mine) {
+            return "The recording had already started when you cancelled, and it runs. Stop it here.";
+          }
           put(null);
           return null;
         } catch (raw) {
