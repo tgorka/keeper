@@ -650,7 +650,7 @@ describe("pull request confirmation", () => {
     const alert = await within(dialog).findByRole("alert");
     expect(alert).toHaveTextContent("keeper could not open this link in your browser.");
     expect(alert.textContent).not.toContain(canary);
-    expect(shown()).toBe(false);
+    await waitFor(() => expect(shown()).toBe(false));
 
     expect(reportSpy).toHaveBeenCalledWith(
       "companion.pullOpen",

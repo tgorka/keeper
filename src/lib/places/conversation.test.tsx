@@ -1542,7 +1542,7 @@ describe("the feed", () => {
 
     // Stream end clears displayed links & pending pulls immediately, refreshes, and re-enumerates app.domains after backoff.
     act(() => {
-      watchStarts[0].onFrame({ type: "end", error: null });
+      watchStarts[0].onFrame({ type: "end" });
     });
     expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-after")).toBe(false);
     expect(lookupPendingPull("pr:tgorka/keeper#91")).toBeNull();
@@ -1566,7 +1566,7 @@ describe("the feed", () => {
       ],
     });
     act(() => {
-      watchStarts[1].onFrame({ type: "end", error: null });
+      watchStarts[1].onFrame({ type: "end" });
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(NEIGHBOURS_WATCH_REENUM_MS * 2);
