@@ -24,6 +24,7 @@ static HERE: OnceLock<(Picked, PathBuf)> = OnceLock::new();
 static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
 
 /// One [`settle`] at a time: it asks servers, and nobody waits for it, nor for [`LEFT`] meanwhile.
+#[cfg(not(desktop))]
 static SETTLING: Mutex<()> = Mutex::new(());
 
 /// The copies read into an agent's message that is not sent yet, by the handles of [`handed`].
@@ -111,6 +112,7 @@ fn states(data_dir: &Path) -> Option<Vec<PathBuf>> {
 
 /// Every domain this device holds: with its transfer, which asks the server, or, before that was
 /// reached, for its queue alone.
+#[cfg(not(desktop))]
 fn domains() -> Vec<Files> {
     let Some(hq) = crate::hq_ipc::service() else {
         return Vec::new();
@@ -132,6 +134,7 @@ fn domains() -> Vec<Files> {
 
 /// Let what is left go where a drive is sure to have it. It may wait for a server, so nobody waits
 /// for it: it runs on a thread of its own, unless one does already.
+#[cfg(not(desktop))]
 pub(crate) fn settle() {
     if HERE.get().is_none() || locked(&LEFT).is_empty() {
         return;
@@ -153,6 +156,7 @@ pub(crate) fn settle() {
 }
 
 /// Of `asked`, `stay` is what stays in `left`; what came to it meanwhile was not asked about.
+#[cfg(any(test, not(desktop)))]
 fn settled(left: &mut Vec<Left>, asked: &[Left], stay: Vec<Left>) {
     left.retain(|copy| asked.iter().all(|one| one.path != copy.path));
     left.extend(stay);
@@ -174,6 +178,7 @@ pub async fn picked_take(paths: Vec<String>) -> Result<Vec<String>, IpcError> {
 /// they are asked about again behind the answer.
 #[tauri::command]
 pub async fn picked_left() -> Result<PickedLeftVm, IpcError> {
+    #[cfg(not(desktop))]
     settle();
     Ok(left_vm(&locked(&LEFT)))
 }
