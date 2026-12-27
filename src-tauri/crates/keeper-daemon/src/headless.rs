@@ -1794,7 +1794,28 @@ impl Headless {
     /// process. The whole stop runs under one deadline, [`STOP_WITHIN`]:
     /// each stage waits for its own bound or what is left of it.
     pub async fn stop_reporting(self) -> Stopped {
-        let deadline = tokio::time::Instant::now() + STOP_WITHIN;
+        self.stop_reporting_with(
+            STOP_WITHIN,
+            UPLOAD_STOP_WAIT,
+            |inner| tokio::task::spawn_blocking(move || inner.stop_search()),
+            |deadline, hq| async move { close_replicas(deadline, &hq).await },
+        )
+        .await
+    }
+
+    async fn stop_reporting_with<S, C, CFut>(
+        self,
+        stop_within: Duration,
+        driver_wait: Duration,
+        stop_search: S,
+        close_hq: C,
+    ) -> Stopped
+    where
+        S: FnOnce(Arc<Core>) -> tokio::task::JoinHandle<()>,
+        C: FnOnce(tokio::time::Instant, DaemonHq) -> CFut,
+        CFut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + stop_within;
         let within = |bound| until(deadline, bound);
         let Self {
             server,
@@ -1850,13 +1871,30 @@ impl Headless {
             // exits (INV-1), and keeperd lets its runtime go at once.
             inner_quit.send_replace(true);
             let panels = stop_panels(deadline, inner_tasks, &a2ui);
-            let drivers = stop_drivers(deadline, inner, drives, &window_host, &subscriptions);
-            let (panels_run, drivers_run) = tokio::join!(panels, drivers);
+            let drivers = stop_drivers_with(
+                deadline,
+                driver_wait,
+                drives,
+                &window_host,
+                &subscriptions,
+                || stop_search(inner),
+            );
+            let (panels_run, drivers_stop) = tokio::join!(panels, drivers);
             let replicas_run = match hq {
-                Some(hq) => close_replicas(deadline, &hq).await,
+                Some(hq) if drivers_stop.search_joined => close_hq(deadline, hq).await,
+                Some(_hq) => {
+                    // Do not race replica teardown against a still-running
+                    // search / private warmer worker thread: leave replicas
+                    // unclosed and keep the data lock until process exit.
+                    tracing::warn!(
+                        target: "keeper::daemon",
+                        "skipping replica close because search and private warmer stop did not confirm join; keeperd keeps the data directory's lock until it exits"
+                    );
+                    true
+                }
                 None => false,
             };
-            panels_run || drivers_run || replicas_run
+            panels_run || drivers_stop.still_running || replicas_run
         };
         let (stores_run, ()) = tokio::join!(stores, windows_exit(deadline, &windows));
         // Explicitly release every store-bearing handle before handing the lock
@@ -1964,39 +2002,82 @@ async fn stop_panels(
     }
 }
 
+/// Outcome of stopping uploads, drive drivers, and search / private warmer
+/// before closing HQ replicas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DriversStop {
+    /// Whether any upload, drive pass, or search/warmer stop failed to confirm
+    /// completion within the bound (so the data lock must stay held until exit).
+    still_running: bool,
+    /// Whether `Core::stop_search` (which stops both search and the private
+    /// warmer worker) confirmed completion (`Ok(Ok(()))`). When `false`,
+    /// replica closure is skipped so it cannot race a still-running worker.
+    search_joined: bool,
+}
+
 /// Story E05 S2 (the security review): the window's subscriptions end, every upload is
 /// asked to stop before its next file, and keeperd waits for them before the replicas
 /// close. One still running past the bound keeps the data directory's lock until keeperd
-/// exits. The drives' drivers and the search index end alongside, within the same bound.
-/// What the index has not written it reads again at the next start, so it never keeps the
-/// lock.
-async fn stop_drivers(
+/// exits. The drives' drivers and `Core::stop_search` (search index + private warmer)
+/// end alongside within the same bound; if `stop_search` does not confirm join, replica
+/// teardown is skipped and the lock stays held until keeperd exits.
+async fn stop_drivers_with<S>(
     deadline: tokio::time::Instant,
-    inner: Arc<Core>,
+    bound: Duration,
     drives: Arc<Drives>,
     window_host: &WindowHost,
     subscriptions: &Subscriptions,
-) -> bool {
+    stop_search: S,
+) -> DriversStop
+where
+    S: FnOnce() -> tokio::task::JoinHandle<()>,
+{
     subscriptions.end_all();
     window_host.uploads().cancel_all();
-    let search = tokio::task::spawn_blocking(move || inner.stop_search());
-    let (uploads_stopped, drives_stopped, _) =
-        tokio::time::timeout_at(until(deadline, UPLOAD_STOP_WAIT), async {
-            tokio::join!(
-                window_host.uploads().wait(UPLOAD_STOP_WAIT),
-                drives.stop(),
-                search
-            )
-        })
-        .await
-        .unwrap_or((false, false, Ok(())));
+    let by = until(deadline, bound);
+    let search = stop_search();
+    let (uploads_stopped, drives_stopped, search_result) = tokio::join!(
+        async {
+            tokio::time::timeout_at(by, window_host.uploads().wait(bound))
+                .await
+                .unwrap_or(false)
+        },
+        async {
+            tokio::time::timeout_at(by, drives.stop())
+                .await
+                .unwrap_or(false)
+        },
+        tokio::time::timeout_at(by, search),
+    );
+    let search_joined = match search_result {
+        Ok(Ok(())) => true,
+        Ok(Err(error)) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                %error,
+                "search and private warmer stop did not join cleanly; keeperd keeps the data directory's lock until it exits"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                target: "keeper::daemon",
+                within_s = bound.as_secs(),
+                "search and private warmer stop did not join within the stop's bound; keeperd keeps the data directory's lock until it exits"
+            );
+            false
+        }
+    };
     if !uploads_stopped {
-        tracing::warn!(target: "keeper::daemon", within_s = UPLOAD_STOP_WAIT.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
+        tracing::warn!(target: "keeper::daemon", within_s = bound.as_secs(), running = window_host.uploads().running(), "an upload did not stop within the stop's bound; keeperd keeps the data directory's lock until it exits");
     }
     if !drives_stopped {
         tracing::warn!(target: "keeper::daemon", "a drives pass was still running at the stop; keeperd keeps the data directory's lock until it exits");
     }
-    !uploads_stopped || !drives_stopped
+    DriversStop {
+        still_running: !uploads_stopped || !drives_stopped || !search_joined,
+        search_joined,
+    }
 }
 
 /// Close every replica, then wait for what was sent to sign this device in. Whether a
@@ -2363,6 +2444,174 @@ mod stop_tests {
         drop(stopped);
         DataLock::acquire(dir.path(), "the next keeperd").expect_err("still held");
         drop(over);
+    }
+
+    struct EmptySecrets;
+
+    impl crate::secrets::Secrets for EmptySecrets {
+        fn get(&self, _: &str) -> Result<Option<String>, crate::secrets::SecretError> {
+            Ok(None)
+        }
+
+        fn set(&self, _: &str, _: &str) -> Result<(), crate::secrets::SecretError> {
+            Ok(())
+        }
+
+        fn delete(&self, _: &str) -> Result<(), crate::secrets::SecretError> {
+            Ok(())
+        }
+    }
+
+    /// Regression test: when `stop_search` (which joins both the search index
+    /// and the private warmer worker) times out or fails to join,
+    /// `stop_reporting` skips `close_replicas` (never racing replica teardown
+    /// against an unjoined warmer/search thread) and returns `lock_kept == true`
+    /// (unconfirmed stop; lock kept until process exit). When `stop_search`
+    /// joins cleanly, `close_replicas` runs and `lock_kept == false`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unconfirmed_stop_search_skips_close_replicas_and_keeps_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::daemon_hq::DaemonHq;
+
+        // 1. Timeout path: stop_search blocks past the short driver bound.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock = Arc::new(DataLock::acquire(dir.path(), "keeperd test").unwrap());
+        let hq = DaemonHq::open_with(
+            dir.path(),
+            Arc::new(EmptySecrets),
+            dir.path().join("no-account.toml"),
+        );
+        let headless =
+            Headless::start_service_with(lock, "test".into(), Limits::default(), None, Some(hq))
+                .unwrap();
+
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let close_called = Arc::new(AtomicBool::new(false));
+        let close_flag = Arc::clone(&close_called);
+        let began = Instant::now();
+        let stopped = headless
+            .stop_reporting_with(
+                Duration::from_secs(2),
+                Duration::from_millis(50),
+                move |inner| {
+                    tokio::task::spawn_blocking(move || {
+                        let _ = release_rx.blocking_recv();
+                        inner.stop_search();
+                    })
+                },
+                move |_deadline, _hq| async move {
+                    close_flag.store(true, Ordering::SeqCst);
+                    false
+                },
+            )
+            .await;
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "timeout seam should return in milliseconds: {:?}",
+            began.elapsed()
+        );
+        assert!(
+            !close_called.load(Ordering::SeqCst),
+            "close_replicas must be skipped when stop_search times out"
+        );
+        assert!(
+            stopped.lock_kept,
+            "unconfirmed stop_search must mark lock_kept = true (unconfirmed stop)"
+        );
+        drop(stopped);
+        DataLock::acquire(dir.path(), "next keeperd")
+            .expect_err("lock must stay held until exit when stop_search did not join");
+        let _ = release_tx.send(());
+
+        // 2. JoinError (panic) path: stop_search fails to join cleanly.
+        let dir_panic = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir_panic.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock_panic = Arc::new(DataLock::acquire(dir_panic.path(), "keeperd test").unwrap());
+        let hq_panic = DaemonHq::open_with(
+            dir_panic.path(),
+            Arc::new(EmptySecrets),
+            dir_panic.path().join("no-account.toml"),
+        );
+        let headless_panic = Headless::start_service_with(
+            lock_panic,
+            "test".into(),
+            Limits::default(),
+            None,
+            Some(hq_panic),
+        )
+        .unwrap();
+        let panic_close_called = Arc::new(AtomicBool::new(false));
+        let panic_close_flag = Arc::clone(&panic_close_called);
+        let stopped_panic = headless_panic
+            .stop_reporting_with(
+                Duration::from_secs(2),
+                Duration::from_millis(200),
+                |_inner| {
+                    tokio::task::spawn_blocking(|| {
+                        panic!("simulated stop_search join failure");
+                    })
+                },
+                move |_deadline, _hq| async move {
+                    panic_close_flag.store(true, Ordering::SeqCst);
+                    false
+                },
+            )
+            .await;
+        assert!(
+            !panic_close_called.load(Ordering::SeqCst),
+            "close_replicas must be skipped when stop_search fails with JoinError"
+        );
+        assert!(
+            stopped_panic.lock_kept,
+            "JoinError in stop_search must mark lock_kept = true (unconfirmed stop)"
+        );
+        drop(stopped_panic);
+        DataLock::acquire(dir_panic.path(), "next keeperd")
+            .expect_err("lock must stay held until exit on stop_search JoinError");
+
+        // 3. Confirmed join path: stop_search completes -> close_replicas runs and lock is released.
+        let dir_clean = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir_clean.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let lock_clean = Arc::new(DataLock::acquire(dir_clean.path(), "keeperd test").unwrap());
+        let hq_clean = DaemonHq::open_with(
+            dir_clean.path(),
+            Arc::new(EmptySecrets),
+            dir_clean.path().join("no-account.toml"),
+        );
+        let headless_clean = Headless::start_service_with(
+            lock_clean,
+            "test".into(),
+            Limits::default(),
+            None,
+            Some(hq_clean),
+        )
+        .unwrap();
+        let clean_close_called = Arc::new(AtomicBool::new(false));
+        let clean_close_flag = Arc::clone(&clean_close_called);
+        let stopped_clean = headless_clean
+            .stop_reporting_with(
+                Duration::from_secs(2),
+                Duration::from_millis(500),
+                |inner| tokio::task::spawn_blocking(move || inner.stop_search()),
+                move |_deadline, _hq| async move {
+                    clean_close_flag.store(true, Ordering::SeqCst);
+                    false
+                },
+            )
+            .await;
+        assert!(
+            clean_close_called.load(Ordering::SeqCst),
+            "close_replicas must run when stop_search confirms join"
+        );
+        assert!(
+            !stopped_clean.lock_kept,
+            "confirmed stop_search + replica close must mark lock_kept = false"
+        );
+        drop(stopped_clean);
+        DataLock::acquire(dir_clean.path(), "next keeperd")
+            .expect("lock must be cleanly released after confirmed stop");
     }
 }
 

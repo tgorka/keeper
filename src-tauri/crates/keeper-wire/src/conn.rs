@@ -600,6 +600,29 @@ pub(crate) async fn serve_halves(
             conn.end(Some(WireError::fixed(Code::Unavailable, "stopping")));
         })
     };
+    // If `serve_halves` is aborted externally (for example by `attach_pair`'s
+    // `JoinSet::abort_all` when a spawned window disconnects before attaching),
+    // ensure `drainer` and `writer` are aborted so neither retains `Arc<Conn>`
+    // (and any dispatcher/store handles behind it) across relock.
+    struct ServeCleanup {
+        conn: Arc<Conn>,
+        drainer: AbortHandle,
+        writer: AbortHandle,
+    }
+    impl Drop for ServeCleanup {
+        fn drop(&mut self) {
+            self.drainer.abort();
+            if !self.conn.lock().closed {
+                self.conn.end(None);
+            }
+            self.writer.abort();
+        }
+    }
+    let _cleanup = ServeCleanup {
+        conn: Arc::clone(&conn),
+        drainer: drainer.abort_handle(),
+        writer: writer.abort_handle(),
+    };
     tokio::select! {
         () = reader.run() => {}
         () = conn.closed(false) => {}

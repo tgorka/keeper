@@ -1210,33 +1210,84 @@ mod desktop {
                     let stopped = headless.stop_reporting().await;
                     let _ = sealed.lock(std::time::Duration::from_secs(5));
                     keyed.lock();
-                    unlock_host.close_all().await;
-                    if matches!(end, OpenEnd::Shutting) {
-                        let _ = opened_line.closed().await;
-                        let _ = tokio::time::timeout(
-                            std::time::Duration::from_secs(10),
-                            seen.wait_for(|state| {
-                                matches!(state, Seen::State(State::Locked) | Seen::Ended(_))
-                            }),
-                        )
-                        .await;
-                    }
+                    let unlock_host_ref = &unlock_host;
+                    let line_ref = &opened_line;
+                    let transition = finish_open_lock_transition(
+                        matches!(end, OpenEnd::Shutting),
+                        stopped.lock_kept,
+                        move || async move {
+                            unlock_host_ref.close_all().await;
+                            let _ = line_ref.closed().await;
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(10),
+                                seen.wait_for(|state| {
+                                    matches!(state, Seen::State(State::Locked) | Seen::Ended(_))
+                                }),
+                            )
+                            .await;
+                        },
+                    )
+                    .await;
                     drop(opened_line);
-                    if stopped.lock_kept {
-                        tracing::error!(
-                            target: "keeper::daemon",
-                            "open keeperd could not release its lock cleanly during lock transition"
-                        );
-                        unlock_host.shutdown().await;
-                        return (EXIT_FAILURE, Some(stopped));
+                    match transition {
+                        LockTransition::ExitFailure => {
+                            unlock_host.shutdown().await;
+                            return (EXIT_FAILURE, Some(stopped));
+                        }
+                        LockTransition::ReturnToLocked => {
+                            unlock_host.close_all().await;
+                            held_lock = Some(stopped.lock);
+                            locked_state = inspect(&data_dir).0;
+                            line = None;
+                            reconnect_once = true;
+                        }
                     }
-                    held_lock = Some(stopped.lock);
-                    locked_state = inspect(&data_dir).0;
-                    line = None;
-                    reconnect_once = true;
                 }
             }
         }
+    }
+
+    /// Outcome of finishing an open protected session on `OpenEnd::Shutting`
+    /// or `OpenEnd::Gone`.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LockTransition {
+        /// All stores, drivers, search/private warmer, and replicas confirmed
+        /// shutdown (`!stopped.lock_kept`), `closed()` was sent when shutting,
+        /// and `keeperd` may return to `LockedHeadless`.
+        ReturnToLocked,
+        /// Stop was unconfirmed (`stopped.lock_kept`): `closed()` was NOT sent,
+        /// and `keeperd` must shut down its unlock host and exit `EXIT_FAILURE`
+        /// while keeping `keeper.lock` until process exit.
+        ExitFailure,
+    }
+
+    /// Check `stopped.lock_kept` (confirmed drain + driver/search/warmer join +
+    /// replica closure) BEFORE sending `closed()` to `keeper-key`. When the
+    /// stop is unconfirmed (`lock_kept == true`), exit without sending
+    /// `closed()` so `keeper-key` never tears down the mount while a worker or
+    /// replica handle may still be alive in this process.
+    #[cfg(target_os = "linux")]
+    async fn finish_open_lock_transition<F, Fut>(
+        shutting: bool,
+        lock_kept: bool,
+        acknowledge_closed: F,
+    ) -> LockTransition
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if lock_kept {
+            tracing::error!(
+                target: "keeper::daemon",
+                "open keeperd could not confirm clean store/replica shutdown during lock transition; exiting without sending closed()"
+            );
+            return LockTransition::ExitFailure;
+        }
+        if shutting {
+            acknowledge_closed().await;
+        }
+        LockTransition::ReturnToLocked
     }
 
     /// Serve the small locked service until a signal: holds `keeper.lock`,
@@ -1419,6 +1470,67 @@ mod desktop {
                 keeper_daemon::STOP_WITHIN,
                 RUNTIME_LET_GO
             );
+        }
+
+        /// Regression test: during `OpenEnd::Shutting`, `keeperd` must check
+        /// `stopped.lock_kept` BEFORE sending `closed()` to `keeper-key`. When
+        /// `stopped.lock_kept == true` (unconfirmed stop — e.g. `stop_search` /
+        /// private warmer timed out and `close_replicas` was skipped), `closed()`
+        /// is NOT sent and `keeperd` exits `EXIT_FAILURE`. When `lock_kept == false`
+        /// (confirmed clean stop), `closed()` IS sent and `keeperd` returns to
+        /// `LockedHeadless`.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn open_lock_transition_skips_closed_when_stop_is_unconfirmed() {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::Arc;
+
+            use super::{finish_open_lock_transition, LockTransition};
+
+            // Unconfirmed stop during Shutting -> MUST NOT send closed(), MUST ExitFailure.
+            let sent_unconfirmed = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&sent_unconfirmed);
+            let outcome = finish_open_lock_transition(true, true, move || async move {
+                flag.store(true, Ordering::SeqCst);
+            })
+            .await;
+            assert_eq!(outcome, LockTransition::ExitFailure);
+            assert!(
+                !sent_unconfirmed.load(Ordering::SeqCst),
+                "keeperd must not send closed() when stop was unconfirmed (lock_kept = true)"
+            );
+
+            // Confirmed clean stop during Shutting -> MUST send closed(), MUST ReturnToLocked.
+            let sent_confirmed = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&sent_confirmed);
+            let outcome = finish_open_lock_transition(true, false, move || async move {
+                flag.store(true, Ordering::SeqCst);
+            })
+            .await;
+            assert_eq!(outcome, LockTransition::ReturnToLocked);
+            assert!(
+                sent_confirmed.load(Ordering::SeqCst),
+                "keeperd must send closed() when stop confirmed clean (lock_kept = false)"
+            );
+
+            // Gone (line already disconnected): never calls closed(), still honors lock_kept.
+            let sent_gone = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&sent_gone);
+            let outcome = finish_open_lock_transition(false, true, move || async move {
+                flag.store(true, Ordering::SeqCst);
+            })
+            .await;
+            assert_eq!(outcome, LockTransition::ExitFailure);
+            assert!(!sent_gone.load(Ordering::SeqCst));
+
+            let sent_gone_clean = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&sent_gone_clean);
+            let outcome = finish_open_lock_transition(false, false, move || async move {
+                flag.store(true, Ordering::SeqCst);
+            })
+            .await;
+            assert_eq!(outcome, LockTransition::ReturnToLocked);
+            assert!(!sent_gone_clean.load(Ordering::SeqCst));
         }
     }
 }
