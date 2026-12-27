@@ -108,7 +108,7 @@ export interface SavedRecordings {
   only?: RecordingsOf;
   all?: number;
   /** The folders left out of `rows` by that, as the drives name them. */
-  leftOut?: readonly string[];
+  leftOut?: readonly { domain: string; folder: string }[];
   /** Something has said of a recording here what kind it is. */
   sorted?: boolean;
   /** Whose could not be read, as one sentence; nothing when all were. */
@@ -210,8 +210,11 @@ interface Destination {
   link: string | null;
 }
 
+/** What says where a session goes. */
+type Where = Pick<RecordingsState, "status" | "profiles" | "folders" | "drives" | "setup">;
+
 /** The drive keeper keys as `id`, as either list that names both says. */
-function driveAt({ folders, setup }: RecordingsState, id: string | null): DriveHere | null {
+function driveAt({ folders, setup }: Where, id: string | null): DriveHere | null {
   if (id === null) return null;
   return (
     [...folders, ...(setup?.destinations ?? [])].find(({ profileId }) => profileId === id) ?? null
@@ -219,11 +222,11 @@ function driveAt({ folders, setup }: RecordingsState, id: string | null): DriveH
 }
 
 /** What a drive is called here: the device's drives, and those a recording can go to. */
-const called = ({ drives, setup }: RecordingsState, at: DriveHere): string =>
+const called = ({ drives, setup }: Where, at: DriveHere): string =>
   driveName(at, [...drives, ...(setup?.destinations ?? [])]);
 
 /** Where the session on this device goes, by the root that holds it; `null` for a plain folder. */
-function destinationOf(state: RecordingsState): Destination | null {
+function destinationOf(state: Where): Destination | null {
   const { outputPath } = state.status;
   if (outputPath === null || state.profiles === null || state.profiles === "failed") return null;
   const profile = state.profiles
@@ -338,9 +341,15 @@ function savedRow(state: RecordingsState, hit: SavedRecording): PlaceRow {
 /** Whether only what is said to be of a kind is listed. Where silence is hidden, what nobody sorted stands. */
 const isOfOneKind = ({ only }: SavedRecordings) => only !== undefined && only !== "spoken";
 
-/** Whether the session in folder `path` is not listed because of its kind, and not because it is new. */
-const isLeftOut = ({ leftOut = [] }: SavedRecordings, path: string) =>
-  leftOut.some((folder) => `/${spelled(path)}`.endsWith(`/${spelled(folder)}`));
+/**
+ * Whether the session in folder `path` is not listed because of its kind, and not because it is new. Another
+ * drive's folder of the same name is not this one; `into` is where the session went, as far as that is known.
+ */
+const isLeftOut = ({ leftOut = [] }: SavedRecordings, path: string, into?: string | null) =>
+  leftOut.some(
+    ({ domain, folder }) =>
+      (into == null || domain === into) && `/${spelled(path)}`.endsWith(`/${spelled(folder)}`),
+  );
 
 /** The archive as rows, the session that just ended first and marked, one that runs left out. */
 function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
@@ -377,7 +386,7 @@ function rowsOf(state: RecordingsState): { rows: PlaceRow[]; total: number } {
     return { rows: [row, ...(own.under ?? []), ...others], total };
   }
   if (failed) return { rows: others, total };
-  if (saved !== null && saved !== "failed" && isLeftOut(saved, status.outputPath))
+  if (saved !== null && saved !== "failed" && isLeftOut(saved, status.outputPath, into))
     return { rows: others, total };
   // Saved a moment ago: the archive does not hold it yet, the disk does.
   const just: PlaceRow = {
@@ -786,8 +795,10 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
   }, [drawn]);
   useEffect(() => list?.look(seen), [list, seen]);
 
+  const { folders, drives } = useDriveFolders(findRecordingsFolders);
   // A session that ended is in the archive a moment later.
   const { outputPath } = status;
+  const into = destinationOf({ status, profiles, folders, drives, setup })?.domain;
   const missing =
     !live &&
     status.state !== "idle" &&
@@ -796,7 +807,7 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     saved !== "failed" &&
     // Of one kind it is not listed, saved or not.
     !isOfOneKind(saved) &&
-    !isLeftOut(saved, outputPath) &&
+    !isLeftOut(saved, outputPath, into) &&
     // Its drive's rows may know it first: what plays it is the archive's to say.
     !saved.rows.some((hit) => hit.absolutePath !== "" && isSession(hit, status));
   useEffect(() => list?.expect(missing ? outputPath : null), [list, missing, outputPath]);
@@ -824,7 +835,6 @@ function RecordingsHere({ at }: Pick<NodeSlotProps, "at">) {
     settings?.face?.cancel?.();
   }, [live, create, settings]);
 
-  const { folders, drives } = useDriveFolders(findRecordingsFolders);
   useEffect(() => recordingsHere.setState({ folders, drives }), [folders, drives]);
   useEffect(() => {
     if (saved !== null && saved !== "failed") recordingsHere.setState({ listed: saved.rows });

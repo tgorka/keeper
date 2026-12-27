@@ -769,10 +769,15 @@ describe("what Recordings says", () => {
     expect(just.face.rows[0]?.detail).toBe("Just saved");
     expect(just.reading.text).toBe("3 saved");
     // Said to be silent since: it is left out like any other, however long ago nothing new was recorded.
-    const silent = { ...spoken, leftOut: [`40-Media/recordings/${FOLDER.slice(ROOT.length + 1)}`] };
+    const folder = `40-Media/recordings/${FOLDER.slice(ROOT.length + 1)}`;
+    const silent = { ...spoken, leftOut: [{ domain: "tgdrive", folder }] };
     const hidden = here({ status: ended, only: "spoken", saved: silent });
     expect(hidden.face.rows).toHaveLength(1);
     expect(hidden.reading.text).toBe("2 saved");
+    // Another drive's folder of the same name is another recording.
+    const elsewhere = { ...spoken, leftOut: [{ domain: "neuradrive", folder }] };
+    const beside = here({ status: ended, only: "spoken", saved: elsewhere });
+    expect(beside.face.rows[0]?.detail).toBe("Just saved");
     const talk = { ...spoken, only: "conversation" as const };
     expect(here({ status: ended, only: "conversation", saved: talk }).face.rows).toHaveLength(1);
     expect(none.face.choices?.[0]?.options[0]?.id).toBe("all");

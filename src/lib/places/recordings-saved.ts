@@ -59,23 +59,30 @@ const EVERY = {
 };
 
 /**
- * The index's newest and which drive each is in: it answers that a drive at a time. `folders` narrows it: of
- * hundreds that are silent it would answer nothing else.
+ * The index's newest and which drive each is in: it answers that a drive at a time. `folders` narrows what is
+ * listed: of hundreds that are silent it would answer nothing else. How many there are is said of all.
  */
 export async function readIndex(
   profiles: readonly RecordingProfileVm[],
   folders?: RecordingFoldersVm,
 ): Promise<Indexed> {
-  const every = folders === undefined ? EVERY : { ...EVERY, folders };
-  const { rows, total } = await searchRecordings(every);
+  const search = async (profileId: string | null) => {
+    if (folders === undefined) return await searchRecordings({ ...EVERY, profileId });
+    const [{ rows }, { total }] = await Promise.all([
+      searchRecordings({ ...EVERY, profileId, folders }),
+      searchRecordings({ ...EVERY, profileId, limit: 1 }),
+    ]);
+    return { rows, total };
+  };
+  const { rows, total } = await search(null);
   const keptIn = new Map<string, string>();
   const inDrive = new Map<string, number>();
   const byDrive = new Map<string, SavedRecording[]>();
-  if (rows.length > 0) {
+  if (total > 0) {
     await Promise.all(
       profiles.map(async ({ id }) => {
         try {
-          const found = await searchRecordings({ ...every, profileId: id });
+          const found = await search(id);
           inDrive.set(id, found.total);
           byDrive.set(
             id,
@@ -301,7 +308,9 @@ export function joined(
         ? {}
         : {
             all: Math.max(total, least),
-            leftOut: drives.flatMap((at) => (at.leftOut ?? []).map(({ folder }) => folder)),
+            leftOut: drives.flatMap(({ domain, leftOut = [] }) =>
+              leftOut.map(({ folder }) => ({ domain, folder })),
+            ),
           }),
       unread: unreadSaid(drives),
       sorted: drives.some(({ sorted }) => sorted === true),
@@ -375,8 +384,8 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
   let held: {
     index: Indexed;
     profiles: readonly RecordingProfileVm[];
-    /** The index left out what the drives call silent. */
-    isSpoken: boolean;
+    /** What the drives called silent when the index was asked for the others; `null` where all were asked for. */
+    silent: string | null;
   } | null = null;
   let kind: RecordingsOf | undefined;
   let turn = 0;
@@ -458,12 +467,16 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
     }
   };
   const readHeld = async (current: () => boolean, isSpoken: boolean) => {
-    const profiles = await readProfiles(current);
+    const kept = held;
+    const profiles = kept?.profiles ?? (await readProfiles(current));
     const silent = isSpoken ? await readSilent(profiles ?? []) : undefined;
+    const said = isSpoken ? JSON.stringify(silent ?? "unread") : null;
+    // What is silent changes without a word from the index, and so does which of its newest are listed.
+    if (kept !== null && kept.silent === said) return kept;
     const read = {
       index: await readIndex(profiles ?? [], silent),
       profiles: profiles ?? [],
-      isSpoken,
+      silent: said,
     };
     if (current() && profiles !== null) held = read;
     return read;
@@ -478,7 +491,7 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
     let whole = false;
     try {
       const [{ index, profiles }, drives] = await Promise.all([
-        held ?? readHeld(current, only === "spoken"),
+        readHeld(current, only === "spoken"),
         recordingsInDrives(only).catch((raw: unknown) => {
           logFailure("places.recordings.drives")(raw);
           return null;
@@ -535,7 +548,6 @@ export function followSaved(sayProfiles: Say<"profiles">, saySaved: Say<"saved">
     only(next) {
       if (next === kind) return;
       kind = next;
-      if (held !== null && held.isSpoken !== (next === "spoken")) held = null;
       void again();
     },
     expect(folder) {
