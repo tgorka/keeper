@@ -88,13 +88,21 @@ fn run() -> u8 {
         == Some(std::ffi::OsStr::new("--check-context-pairing"))
     {
         // Run as the installed, signed executable. Only the result leaves the
-        // credential store. Never open or lock any data store in this mode.
+        // credential store. Never open or lock any data store in this mode,
+        // and never prompt for credentials when local protection stands (I7).
         let Some(url) = std::env::args_os()
             .nth(2)
             .and_then(|v| v.into_string().ok())
         else {
             return EXIT_USAGE;
         };
+        let app_dir = dirs::data_dir().map(|base| base.join(desktop::APP_DATA_DIR));
+        if desktop::is_protected_for_pairing_check(app_dir.as_deref()) {
+            tracing::warn!(
+                "keeper's data on this device is closed; refusing context pairing credential check"
+            );
+            return EXIT_PREREQUISITE;
+        }
         let secrets = keeper_daemon::secrets::this_install();
         return match secrets.get_prompting(&format!("agents-server/{url}")) {
             Ok(Some(value)) if !value.is_empty() => EXIT_OK,
@@ -164,10 +172,32 @@ mod desktop {
 
     /// A data directory that does not exist yet is made private (0700), as
     /// the app makes it; one that exists is left to the lock's check.
+    ///
+    /// E02-REQ-14, INV-6, B3, I3: before creating a missing directory (for
+    /// both `keeperd` and `keeperd --keep-key`), check whether protection
+    /// stands (for example a surviving sibling `<dir>.latch`) and refuse
+    /// without creating anything.
     pub(super) fn ensure(dir: &std::path::Path) -> Result<(), u8> {
         use std::os::unix::fs::DirBuilderExt as _;
-        if dir.exists() {
-            return Ok(());
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::error!(
+                    dir = %dir.display(),
+                    %error,
+                    "the data directory cannot be inspected"
+                );
+                return Err(EXIT_FAILURE);
+            }
+        }
+        let precheck = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE).with_store_scan();
+        if keeper_keyed::inspect(&precheck) != keeper_keyed::ProtectionStanding::Never {
+            tracing::error!(
+                dir = %dir.display(),
+                "keeper's data directory is missing while protection stands; recovery is needed and nothing was created"
+            );
+            return Err(EXIT_FAILURE);
         }
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -177,6 +207,15 @@ mod desktop {
                 tracing::error!(dir = %dir.display(), %error, "the data directory could not be made");
                 EXIT_FAILURE
             })
+    }
+
+    #[cfg(feature = "native-kce")]
+    pub(super) fn is_protected_for_pairing_check(dir: Option<&Path>) -> bool {
+        let Some(dir) = dir else {
+            return false;
+        };
+        let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE).with_store_scan();
+        keeper_keyed::inspect(&device) != keeper_keyed::ProtectionStanding::Never
     }
 
     /// The lock first (E02-REQ-03), before any store is opened.
@@ -296,21 +335,33 @@ mod desktop {
         let envelopes = match ReadOnlyFolder::open(&env_path) {
             Ok(folder) => folder,
             Err(error) => {
-                tracing::warn!(%error, "protection envelope folder cannot be read; recovery needed");
+                tracing::warn!(
+                    file = "envelope",
+                    %error,
+                    "protection envelope folder cannot be read; recovery needed"
+                );
                 return LockedState::Recovery;
             }
         };
         let latch_path = match keeper_paths::protection::latch_folder(dir) {
             Ok(path) => path,
             Err(error) => {
-                tracing::warn!(%error, "protection latch location cannot be resolved; recovery needed");
+                tracing::warn!(
+                    file = "latch",
+                    %error,
+                    "protection latch location cannot be resolved; recovery needed"
+                );
                 return LockedState::Recovery;
             }
         };
         let latches = match ReadOnlyFolder::open(&latch_path) {
             Ok(folder) => folder,
             Err(error) => {
-                tracing::warn!(%error, "protection latch folder cannot be read; recovery needed");
+                tracing::warn!(
+                    file = "latch",
+                    %error,
+                    "protection latch folder cannot be read; recovery needed"
+                );
                 return LockedState::Recovery;
             }
         };
@@ -322,10 +373,26 @@ mod desktop {
         match protection.check_unopened(true) {
             Ok(keeper_vault::Standing::Protected) => LockedState::Locked,
             Ok(keeper_vault::Standing::Recovery | keeper_vault::Standing::Never) => {
+                tracing::warn!(
+                    file = "envelope",
+                    "protection envelope is absent while protection stands; recovery needed"
+                );
                 LockedState::Recovery
             }
             Err(error) => {
-                tracing::warn!(%error, "protection check requires recovery");
+                let file = match &error {
+                    keeper_vault::VaultError::OtherVersion { file } => *file,
+                    keeper_vault::VaultError::Recovery(
+                        keeper_vault::Recovery::EnvelopeMissing
+                        | keeper_vault::Recovery::EnvelopeDamaged
+                        | keeper_vault::Recovery::EnvelopeOlder,
+                    ) => "envelope",
+                    keeper_vault::VaultError::Recovery(keeper_vault::Recovery::LatchDiffers) => {
+                        "latch"
+                    }
+                    _ => "unknown",
+                };
+                tracing::warn!(file, %error, "protection check requires recovery");
                 LockedState::Recovery
             }
         }
@@ -335,7 +402,7 @@ mod desktop {
     /// database opens. Returns `None` when unprotected (`INV-2`), else the
     /// closed state (`Locked` or `Recovery`) for the small locked service.
     fn tell(untold: keeper_keyed::Untold, dir: &Path) -> Result<Option<LockedState>, u8> {
-        let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE);
+        let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE).with_store_scan();
         let standing = match untold.without_a_key(std::slice::from_ref(&device)) {
             Ok(standing) => standing,
             Err(error) => {
@@ -375,19 +442,6 @@ mod desktop {
             Ok(args) => args,
             Err(code) => return code,
         };
-        // E02-REQ-14, INV-6: look for protection before creating a missing
-        // data directory (a deleted data directory with a surviving `.latch`
-        // sibling must refuse without creating anything).
-        let precheck = keeper_keyed::Device::new(&dir, keeper_daemon::state::CORE);
-        if !dir.exists()
-            && keeper_keyed::inspect(&precheck) != keeper_keyed::ProtectionStanding::Never
-        {
-            tracing::error!(
-                dir = %dir.display(),
-                "keeper's data directory is missing while protection stands; recovery is needed and nothing was created"
-            );
-            return EXIT_FAILURE;
-        }
         if let Err(code) = ensure(&dir) {
             return code;
         }

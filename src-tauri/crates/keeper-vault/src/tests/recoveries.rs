@@ -632,8 +632,10 @@ fn check_unopened_covers_every_row_of_paragraph_48_without_writing() {
         Standing::Recovery
     );
 
-    // Build a real protected installation advanced to seq = 2.
+    // Build a real protected installation: `written()` advances to seq = 3
+    // (envelopes 1, 2, 3), and one more `set_limits` advances to seq = 4.
     let mut on = written();
+    assert_eq!(on.vault.seq(), 3);
     let older_envelope = on.envelopes[0].clone(); // seq = 1
     let limits = Limits {
         idle_s: 600,
@@ -641,7 +643,9 @@ fn check_unopened_covers_every_row_of_paragraph_48_without_writing() {
     };
     on.protection
         .set_limits(&mut on.vault, limits, None)
-        .unwrap(); // envelope seq = 2, latch seq = 2
+        .unwrap();
+    assert_eq!(on.vault.seq(), 4);
+    assert_eq!(on.protection.envelope().unwrap().seq, 4);
     let healthy = on.world.snapshot();
 
     // 3. Healthy (envelope seq == latch seq) -> Protected.

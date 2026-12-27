@@ -1,5 +1,6 @@
-//! What a program without a vault asks first: does anything of protection stand
-//! in this data directory?
+//! Looking at a data directory without a key (D-118): vault files by name,
+//! and the first bytes of a database when neither envelope nor latch settles
+//! protection already.
 
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
@@ -7,74 +8,89 @@ use std::path::Path;
 use keeper_paths::protection::envelope_folder;
 
 use crate::device::Device;
-use crate::shim::PLAIN;
 
-/// The vault's files: the envelope and the latch, each with the one before it.
+/// The files of the vault and the latch (vault format 64, 75, 82). None of
+/// them is opened here; their names alone say that protection stands.
 pub const PROTECTION_FILES: [&str; 4] =
     ["envelope", "envelope.previous", "latch", "latch.previous"];
 
-/// The answer.
+/// The first 16 bytes of a plain SQLite 3 database.
+const PLAIN: &[u8; 16] = b"SQLite format 3\0";
+
+/// What a program without a key finds in a data directory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
-    /// A clear no.
+    /// No vault file, no latch, and no closed database.
     Nothing,
-    /// A file of the vault's, or a core database that is not plain.
+    /// Something of protection stands here.
     Something,
-    /// The disk did not say.
+    /// A folder or file could not be inspected; never taken for nothing.
     Unknown,
 }
 
-/// How protection stands on a device before any key is known (vault format 48,
-/// 75, 82; AD-9, AD-13), without linking `keeper-vault` or modifying disk.
+/// Pre-unlock protection standing for a data directory (D-118, E02-REQ-14,
+/// INV-6, vault format §48 & §75).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtectionStanding {
-    /// Neither envelope, latch, previous file, nor non-plain core database.
+    /// Neither envelope, latch, previous file, nor closed store stands here (`INV-2`).
     Never,
-    /// The envelope stands as a regular file and no protection directory or
-    /// latch entry is unreadable or malformed on disk. (Programs that link
-    /// `keeper-vault` additionally validate envelope and latch structure.)
+    /// Protection stands with a present envelope; needs unlock before opening.
     Locked,
-    /// Protection stands without a usable present envelope (envelope missing
-    /// while latch, previous file, or non-plain core DB exists), or a
-    /// protection/latch path cannot be resolved or read (fail closed, INV-6).
+    /// Protection stands without a usable envelope, or an encrypted store/latch
+    /// survived alone, or inspection failed; needs recovery and never falls back to plain.
     Recovery,
 }
 
 impl Standing {
-    /// Looks before anything is open: to close a file here lets go of the
-    /// locks this process has on it.
+    /// Looks at `device` without writing a byte and without disturbing any
+    /// locks this process has on it. When envelope or latch already settles
+    /// protection (or fails closed), no database file is opened.
     pub(crate) fn of(device: &Device) -> Self {
-        let mut answer = vault(&envelope_folder(&device.dir));
+        let env = vault(&envelope_folder(&device.dir));
+        if env == Self::Something {
+            return Self::Something;
+        }
         // Nobody can say where the latch is: nobody can say that there is none.
         let latch = device
             .latch()
             .map_or(Self::Unknown, |folder| vault(&folder));
-        if answer != Self::Something && latch != Self::Nothing {
-            answer = latch;
+        if latch == Self::Something {
+            return Self::Something;
         }
+        if env == Self::Unknown || latch == Self::Unknown {
+            return Self::Unknown;
+        }
+        let mut answer = Self::Nothing;
         for name in device.core {
-            if answer == Self::Something {
-                break;
-            }
             match database(&device.dir.join(name)) {
                 Self::Nothing => {}
-                other => answer = other,
+                Self::Something => return Self::Something,
+                Self::Unknown => answer = Self::Unknown,
+            }
+        }
+        if device.scan_stores {
+            match scan_stores(&device.dir) {
+                Self::Nothing => {}
+                Self::Something => return Self::Something,
+                Self::Unknown => answer = Self::Unknown,
             }
         }
         answer
     }
 }
 
-/// Inspects `device` read-only without opening any database that `device.core`
-/// does not name, returning [`ProtectionStanding::Never`],
+/// Inspects `device` read-only without opening any database that `device`
+/// does not ask for, returning [`ProtectionStanding::Never`],
 /// [`ProtectionStanding::Locked`], or [`ProtectionStanding::Recovery`].
 ///
 /// Mirrors vault format §48 & §75/§82:
-/// - `envelope=no, latch=no, previous=no, encrypted_db=no` -> `Never`
-/// - `envelope=no` with latch, previous file, or encrypted DB -> `Recovery`
+/// - `envelope=no, latch=no, previous=no, encrypted_store=no` -> `Never`
+/// - `envelope=no` with latch, previous file, or any encrypted store -> `Recovery`
 /// - `envelope=yes, latch=no` -> `Locked` (unlock rewrites latch per §48)
 /// - any unreadable/symlinked protection or latch folder/file, or unresolvable
 ///   latch path -> `Recovery` (never `Never`).
+///
+/// When envelope or latch already settles protection, no database file is probed.
 #[must_use]
 pub fn inspect(device: &Device) -> ProtectionStanding {
     let env_dir = envelope_folder(&device.dir);
@@ -91,15 +107,6 @@ pub fn inspect(device: &Device) -> ProtectionStanding {
         ),
         Err(_) => FolderSeen::Error,
     };
-    let mut encrypted_db = false;
-    let mut db_error = false;
-    for name in device.core {
-        match database(&device.dir.join(name)) {
-            Standing::Nothing => {}
-            Standing::Something => encrypted_db = true,
-            Standing::Unknown => db_error = true,
-        }
-    }
     let (env_primary, env_other) = match env {
         FolderSeen::Error => return ProtectionStanding::Recovery,
         FolderSeen::Clear { primary, other } => (primary, other),
@@ -108,16 +115,23 @@ pub fn inspect(device: &Device) -> ProtectionStanding {
         FolderSeen::Error => return ProtectionStanding::Recovery,
         FolderSeen::Clear { primary, other } => (primary, other),
     };
-    if db_error {
+    if env_primary {
+        return ProtectionStanding::Locked;
+    }
+    if latch_primary || env_other || latch_other {
         return ProtectionStanding::Recovery;
     }
-    if env_primary {
-        ProtectionStanding::Locked
-    } else if latch_primary || env_other || latch_other || encrypted_db {
-        ProtectionStanding::Recovery
-    } else {
-        ProtectionStanding::Never
+    // Neither envelope, latch, nor previous files stand: probe core stores and
+    // (when requested) the full encrypted-store inventory.
+    for name in device.core {
+        if database(&device.dir.join(name)) != Standing::Nothing {
+            return ProtectionStanding::Recovery;
+        }
     }
+    if device.scan_stores && scan_stores(&device.dir) != Standing::Nothing {
+        return ProtectionStanding::Recovery;
+    }
+    ProtectionStanding::Never
 }
 
 enum FolderSeen {
@@ -160,13 +174,6 @@ fn inspect_folder(folder: &Path, primary: &str, others: &[&str]) -> FolderSeen {
     }
 }
 
-fn missing(error: &std::io::Error) -> Standing {
-    match error.kind() {
-        ErrorKind::NotFound => Standing::Nothing,
-        _ => Standing::Unknown,
-    }
-}
-
 fn vault(folder: &Path) -> Standing {
     match std::fs::symlink_metadata(folder) {
         Ok(meta) if meta.file_type().is_dir() => {}
@@ -184,10 +191,244 @@ fn vault(folder: &Path) -> Standing {
     Standing::Nothing
 }
 
-/// A file too short for the first bytes of a database is no sign of anything: a
-/// plain SQLite makes an empty one and fills it later, and says itself what is
-/// wrong with any other.
+/// Root-level encrypted SQLite databases declared in `keeper-daemon::manifest::STORES`
+/// (`Close::Database`). Keeping root scanning to these exact names avoids treating
+/// unrelated standalone CLI files (such as an unreadable `--home` `<org>.sqlite` in
+/// `keeper-cli serve`) as a protected installation while catching every app root DB
+/// and every `*.kseal` file.
+const ROOT_DATABASES: &[&str] = &["keeper.db", "archive.db", "sync.db"];
+
+fn is_db_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && matches!(
+            ext,
+            "db" | "sqlite" | "sqlite3" | "search" | "graph-queue" | "prev-context"
+        )
+}
+
+fn is_sealed_name(name: &str) -> bool {
+    name.len() > ".kseal".len() && name.ends_with(".kseal")
+}
+
+/// Inspects known store roots under `dir` for any surviving encrypted SQLite
+/// database or `.kseal` sealed file (AD-9, vault format §48 row 2, INV-6),
+/// without following symlinks and without walking WebView/user-body folders.
+fn scan_stores(dir: &Path) -> Standing {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Standing::Unknown,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Standing::Nothing,
+        Err(_) => return Standing::Unknown,
+    }
+    let mut unknown = false;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Standing::Unknown;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unknown = true;
+            continue;
+        };
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if is_sealed_name(name) {
+            match sealed_file(&path) {
+                Standing::Nothing => {}
+                Standing::Something => return Standing::Something,
+                Standing::Unknown => unknown = true,
+            }
+        } else if ROOT_DATABASES.contains(&name) {
+            match database(&path) {
+                Standing::Nothing => {}
+                Standing::Something => return Standing::Something,
+                Standing::Unknown => unknown = true,
+            }
+        }
+    }
+    // Known subtrees holding Close::Database and Close::Sealed stores.
+    let subtrees: &[(&str, usize, bool)] = &[
+        ("wire", 1, true),
+        ("a2ui", 1, true),
+        ("hq", 5, true),
+        ("accounts", 4, true),
+        ("agents", 4, true),
+        ("companion", 3, false),
+        ("unsaved-files", 3, false),
+        ("unfinished-recordings", 3, false),
+        ("device-source", 3, false),
+    ];
+    for &(sub, max_depth, check_dbs) in subtrees {
+        match scan_subtree(&dir.join(sub), max_depth, check_dbs) {
+            Standing::Nothing => {}
+            Standing::Something => return Standing::Something,
+            Standing::Unknown => unknown = true,
+        }
+    }
+    if unknown {
+        Standing::Unknown
+    } else {
+        Standing::Nothing
+    }
+}
+
+fn scan_subtree(dir: &Path, depth_left: usize, check_dbs: bool) -> Standing {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Standing::Unknown,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Standing::Nothing,
+        Err(_) => return Standing::Unknown,
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Standing::Unknown;
+    };
+    let mut unknown = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unknown = true;
+            continue;
+        };
+        let path = entry.path();
+        let name_os = entry.file_name();
+        let name = name_os.to_str().unwrap_or("");
+        if is_sealed_name(name) {
+            match sealed_file(&path) {
+                Standing::Nothing => {}
+                Standing::Something => return Standing::Something,
+                Standing::Unknown => unknown = true,
+            }
+            continue;
+        }
+        if check_dbs && is_db_name(name) {
+            match database(&path) {
+                Standing::Nothing => {}
+                Standing::Something => return Standing::Something,
+                Standing::Unknown => unknown = true,
+            }
+            continue;
+        }
+        if depth_left > 1 {
+            // Skip body caches, browser webviews, and rebuildable projections.
+            if name == "cache"
+                || name == "window"
+                || name == "program"
+                || name.ends_with(".projection")
+                || name.ends_with(".days")
+            {
+                continue;
+            }
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => {
+                    match scan_subtree(&path, depth_left - 1, check_dbs) {
+                        Standing::Nothing => {}
+                        Standing::Something => return Standing::Something,
+                        Standing::Unknown => unknown = true,
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(_) => unknown = true,
+            }
+        }
+    }
+    if unknown {
+        Standing::Unknown
+    } else {
+        Standing::Nothing
+    }
+}
+
+/// Safe non-blocking probe of a `.kseal` file: never follows symlinks and
+/// never blocks on a FIFO.
+#[cfg(unix)]
+fn sealed_file(path: &Path) -> Standing {
+    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    match open(path, flags, Mode::empty()) {
+        Ok(fd) => match fstat(&fd) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {
+                Standing::Something
+            }
+            _ => Standing::Unknown,
+        },
+        Err(Errno::NOENT) => match std::fs::symlink_metadata(path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Standing::Nothing,
+            _ => Standing::Unknown,
+        },
+        Err(_) => Standing::Unknown,
+    }
+}
+
+#[cfg(not(unix))]
+fn sealed_file(path: &Path) -> Standing {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Standing::Something,
+        Ok(_) => Standing::Unknown,
+        Err(error) if error.kind() == ErrorKind::NotFound => Standing::Nothing,
+        Err(_) => Standing::Unknown,
+    }
+}
+
+/// Safe non-blocking database header probe (`O_NOFOLLOW | O_NONBLOCK` on Unix):
+/// never follows symlinks, never blocks on a FIFO, and treats dangling
+/// symlinks, directories, FIFOs, and unreadable entries as `Standing::Unknown`.
+///
+/// A regular file shorter than 16 bytes is no sign of encryption: plain SQLite
+/// creates an empty file and populates it later.
+#[cfg(unix)]
 fn database(path: &Path) -> Standing {
+    use rustix::fs::{fstat, open, FileType, Mode, OFlags};
+    use rustix::io::Errno;
+
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let fd = match open(path, flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => {
+            return match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Standing::Nothing,
+                _ => Standing::Unknown,
+            };
+        }
+        Err(_) => return Standing::Unknown,
+    };
+    let Ok(st) = fstat(&fd) else {
+        return Standing::Unknown;
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Standing::Unknown;
+    }
+    if st.st_size < 16 {
+        return Standing::Nothing;
+    }
+    let mut file = std::fs::File::from(fd);
+    let mut head = [0_u8; 16];
+    match file.read_exact(&mut head) {
+        Ok(()) if &head == PLAIN => Standing::Nothing,
+        // Closed, or damaged: nothing is made anew over either.
+        Ok(()) => Standing::Something,
+        Err(_) => Standing::Unknown,
+    }
+}
+
+#[cfg(not(unix))]
+fn database(path: &Path) -> Standing {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            if meta.len() < 16 {
+                return Standing::Nothing;
+            }
+        }
+        Ok(_) => return Standing::Unknown,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Standing::Nothing,
+        Err(_) => return Standing::Unknown,
+    }
     let mut head = [0_u8; 16];
     let read = std::fs::File::open(path).and_then(|mut file| {
         if file.metadata()?.len() < 16 {
@@ -198,9 +439,9 @@ fn database(path: &Path) -> Standing {
     match read {
         Ok(false) => Standing::Nothing,
         Ok(true) if &head == PLAIN => Standing::Nothing,
-        // Closed, or damaged: nothing is made anew over either.
         Ok(true) => Standing::Something,
-        Err(error) => missing(&error),
+        Err(error) if error.kind() == ErrorKind::NotFound => Standing::Nothing,
+        Err(_) => Standing::Unknown,
     }
 }
 
@@ -249,6 +490,50 @@ mod tests {
         assert_eq!(inspect(&device), ProtectionStanding::Recovery);
     }
 
+    #[test]
+    fn store_scan_detects_non_core_encrypted_stores_and_kseal() {
+        let mut plain = Vec::from(PLAIN);
+        plain.extend_from_slice(&[0_u8; 32]);
+
+        let cases: &[(&str, &[u8], ProtectionStanding)] = &[
+            ("a2ui/a2ui.db", &[0x5a; 64], ProtectionStanding::Recovery),
+            ("archive.db", &[0x5a; 64], ProtectionStanding::Recovery),
+            (
+                "hq/servers/s/d/ana.sqlite",
+                &[0x5a; 64],
+                ProtectionStanding::Recovery,
+            ),
+            (
+                "accounts/one/sdk/matrix-sdk-crypto.sqlite3",
+                &[0x5a; 64],
+                ProtectionStanding::Recovery,
+            ),
+            ("wire/state.db", &[0x5a; 64], ProtectionStanding::Recovery),
+            (
+                "companion/told.kseal",
+                b"KSEA\x01payload",
+                ProtectionStanding::Recovery,
+            ),
+            // Plain SQLite and WebView HSTS DB stay Never.
+            ("a2ui/a2ui.db", &plain, ProtectionStanding::Never),
+            (
+                "hsts-storage.sqlite",
+                &[0x5a; 64],
+                ProtectionStanding::Never,
+            ),
+        ];
+
+        for (rel, bytes, expected) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            let target = data.join(rel);
+            std::fs::create_dir_all(target.parent().expect("parent")).expect("mkdir");
+            std::fs::write(&target, bytes).expect("write");
+            let device = Device::new(&data, &[]).with_store_scan();
+            assert_eq!(inspect(&device), *expected, "case {rel}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn inspect_fails_closed_on_symlinked_or_non_regular_entries() {
@@ -271,5 +556,98 @@ mod tests {
         std::fs::create_dir(&elsewhere).expect("elsewhere");
         symlink(&elsewhere, &latch_dir).expect("symlink latch dir");
         assert_eq!(inspect(&device), ProtectionStanding::Recovery);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_probe_never_follows_symlinks_or_blocks_on_fifo_and_short_circuits_on_envelope() {
+        use std::os::unix::fs::symlink;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let run_bounded = |f: Box<dyn FnOnce() -> ProtectionStanding + Send>| {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("probe must not block")
+        };
+
+        // 1. Dangling symlink at core DB path -> Recovery (never treated as missing).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).expect("data");
+            symlink(dir.path().join("missing.db"), data.join("keeper.db")).expect("symlink");
+            let d = Device::new(&data, &["keeper.db"]);
+            assert_eq!(
+                run_bounded(Box::new(move || inspect(&d))),
+                ProtectionStanding::Recovery
+            );
+        }
+
+        // 2. Symlink to a plain SQLite DB -> Recovery (never followed).
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).expect("data");
+            let outside = dir.path().join("outside.db");
+            let mut plain = Vec::from(PLAIN);
+            plain.extend_from_slice(&[0_u8; 32]);
+            std::fs::write(&outside, &plain).expect("plain");
+            symlink(&outside, data.join("keeper.db")).expect("symlink");
+            let d = Device::new(&data, &["keeper.db"]);
+            assert_eq!(
+                run_bounded(Box::new(move || inspect(&d))),
+                ProtectionStanding::Recovery
+            );
+        }
+
+        // 3. Directory at core DB path -> Recovery.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            std::fs::create_dir_all(data.join("keeper.db")).expect("dir as db");
+            let d = Device::new(&data, &["keeper.db"]);
+            assert_eq!(
+                run_bounded(Box::new(move || inspect(&d))),
+                ProtectionStanding::Recovery
+            );
+        }
+
+        // 4. FIFO at core DB path -> Recovery without blocking; and when an
+        // envelope is present, short-circuits to Locked without probing the FIFO.
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).expect("data");
+            let fifo = data.join("keeper.db");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo runs");
+            assert!(made.success(), "mkfifo failed");
+
+            let d = Device::new(&data, &["keeper.db"]);
+            assert_eq!(
+                run_bounded(Box::new(move || inspect(&d))),
+                ProtectionStanding::Recovery
+            );
+            assert_eq!(
+                Standing::of(&Device::new(&data, &["keeper.db"])),
+                Standing::Unknown
+            );
+
+            // With envelope present, short-circuits to Locked before probing DBs.
+            let env_dir = envelope_folder(&data);
+            std::fs::create_dir(&env_dir).expect("protection");
+            std::fs::write(env_dir.join("envelope"), b"KENV").expect("envelope");
+            let d2 = Device::new(&data, &["keeper.db"]);
+            assert_eq!(
+                run_bounded(Box::new(move || inspect(&d2))),
+                ProtectionStanding::Locked
+            );
+        }
     }
 }

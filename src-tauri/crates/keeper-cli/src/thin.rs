@@ -61,6 +61,9 @@ pub fn exit_for(error: &WireError) -> u8 {
 }
 
 /// The `--json` error document of a wire error, `detail` its sentence.
+///
+/// To preserve `INV-2` JSON parity when protection is off, `"reason"` is
+/// emitted only for protection reasons (`"locked"`, `"recovery"`).
 #[must_use]
 pub fn error_document(error: &WireError, detail: &str) -> Value {
     let mut document = json!({
@@ -69,7 +72,12 @@ pub fn error_document(error: &WireError, detail: &str) -> Value {
         "detail": detail,
         "retryable": error.retryable,
     });
-    if let Some(reason) = &error.reason {
+    if let Some(reason) = error.reason.as_deref().filter(|reason| {
+        matches!(
+            *reason,
+            keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY
+        )
+    }) {
         document["reason"] = json!(reason);
     }
     if let Some(field) = &error.field {
@@ -431,5 +439,11 @@ mod tests {
         let doc = error_document(&recovery, &recovery.message);
         assert_eq!(doc["reason"], "recovery");
         assert_eq!(doc["retryable"], false);
+
+        // INV-2 parity (M1): non-protection errors must not gain a `reason` field.
+        let wire_off = WireError::fixed(Code::Refused, "wire_off");
+        assert_eq!(exit_for(&wire_off), EXIT_PREREQUISITE);
+        let doc = error_document(&wire_off, &wire_off.message);
+        assert!(doc.get("reason").is_none(), "{doc}");
     }
 }

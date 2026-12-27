@@ -59,6 +59,8 @@ struct Session<'a> {
 /// What became of a request.
 enum Outcome {
     Answered(Value),
+    /// keeper's data is locked or needs recovery; carries keeper's fixed sentence.
+    Closed(String),
     /// It was not sent, or keeper refused it.
     Failed,
     /// The connection ended while it was under way.
@@ -116,12 +118,30 @@ impl Session<'_> {
         let Some(client) = self.client.as_ref() else {
             return Outcome::Failed;
         };
+        if let Some(state) = client.server_hello().state.as_deref().filter(|state| {
+            matches!(
+                *state,
+                keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY
+            )
+        }) {
+            return Outcome::Closed(
+                keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, state).to_owned(),
+            );
+        }
         let options = CallOptions {
             door: Some(Door::Mcp),
             ..CallOptions::default()
         };
         match client.call(operation, input, options).await {
             Ok(value) => Outcome::Answered(value),
+            Err(error)
+                if matches!(
+                    error.reason.as_deref(),
+                    Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+                ) =>
+            {
+                Outcome::Closed(error.message)
+            }
             Err(_) if client.is_closed() => Outcome::Lost,
             Err(_) => Outcome::Failed,
         }
@@ -138,6 +158,7 @@ impl Session<'_> {
                 }
                 return value;
             }
+            Outcome::Closed(sentence) => return failed(&sentence),
             Outcome::Lost if operation == "kce.propose" => UNCERTAIN,
             _ if self.anew => ANEW,
             _ => UNAVAILABLE,
@@ -501,5 +522,76 @@ mod tests {
             json!({"isError":true,"content":[{"type":"text","text":"Context unavailable"}]})
         );
         assert_eq!(replies[5], json!({"jsonrpc":"2.0","id":5,"result":{}}));
+    }
+
+    /// I1: when a connected listener stands locked or in recovery, `mcp --context`
+    /// reports keeper's fixed locked/recovery sentence instead of swallowing it
+    /// into generic `"Context unavailable"`.
+    #[tokio::test]
+    async fn reports_locked_and_recovery_instead_of_swallowing_to_unavailable() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::UnixListener;
+
+        for state_name in [
+            keeper_wire_api::STATE_LOCKED,
+            keeper_wire_api::STATE_RECOVERY,
+        ] {
+            let dir = tempfile::Builder::new()
+                .prefix("kce-lock")
+                .tempdir_in("/tmp")
+                .expect("dir");
+            let wire = dir.path().join("wire");
+            std::fs::create_dir_all(&wire).expect("wire");
+            let sock = wire.join("wire.sock");
+            let listener = UnixListener::bind(&sock).expect("bind");
+            let expected =
+                keeper_wire_api::sentence(keeper_wire_api::Code::Unavailable, state_name);
+
+            let server = async move {
+                let (stream, _) = listener.accept().await.expect("accept");
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut buf = String::new();
+                let _ = reader.read_line(&mut buf).await.expect("hello");
+                let hello = json!({
+                    "type": "hello",
+                    "wire": keeper_wire_api::WIRE_V1,
+                    "app_version": "0.14.4",
+                    "catalogue_digest": "",
+                    "max_line_bytes": keeper_wire_api::MAX_LINE_BYTES,
+                    "max_in_flight": 64,
+                    "state": state_name,
+                });
+                write
+                    .write_all(format!("{hello}\n").as_bytes())
+                    .await
+                    .expect("write hello");
+            };
+            let client = async {
+                let mut session = Session {
+                    data_dir: dir.path(),
+                    client: None,
+                    anew: false,
+                };
+                let request = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "context_map", "arguments": {}}
+                });
+                let reply = session.respond(&line(&request)).await.expect("response");
+                assert_eq!(reply["result"]["isError"], json!(true), "{reply}");
+                assert_eq!(
+                    reply["result"]["content"][0]["text"],
+                    json!(expected),
+                    "{reply}"
+                );
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(server, client);
+            })
+            .await
+            .expect("finished");
+        }
     }
 }

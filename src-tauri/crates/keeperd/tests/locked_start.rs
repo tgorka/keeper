@@ -251,6 +251,10 @@ impl NetworkTrap {
     fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
     }
+
+    fn reset(&self) {
+        self.hits.store(0, Ordering::SeqCst);
+    }
 }
 
 impl Drop for NetworkTrap {
@@ -316,6 +320,15 @@ struct Keeperd {
 
 impl Keeperd {
     fn spawn(home: &Home, extra_args: &[&str], notify: Option<&Path>) -> Self {
+        Self::spawn_vars(home, extra_args, notify, &[])
+    }
+
+    fn spawn_vars(
+        home: &Home,
+        extra_args: &[&str],
+        notify: Option<&Path>,
+        extra_env: &[(&str, &Path)],
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_keeperd"));
         command
             .arg("--data-dir")
@@ -332,6 +345,9 @@ impl Keeperd {
             .env("KEEPER_SHELL_BIN", home.root.path().join("no-keeper-here"));
         if let Some(sock) = notify {
             command.env("NOTIFY_SOCKET", sock);
+        }
+        for (name, val) in extra_env {
+            command.env(name, val);
         }
         let mut child = command
             .stdin(Stdio::null())
@@ -352,7 +368,16 @@ impl Keeperd {
     }
 
     fn wait_ready(home: &Home, extra_args: &[&str], notify: Option<&Path>) -> Self {
-        let daemon = Self::spawn(home, extra_args, notify);
+        Self::wait_ready_vars(home, extra_args, notify, &[])
+    }
+
+    fn wait_ready_vars(
+        home: &Home,
+        extra_args: &[&str],
+        notify: Option<&Path>,
+        extra_env: &[(&str, &Path)],
+    ) -> Self {
+        let daemon = Self::spawn_vars(home, extra_args, notify, extra_env);
         assert!(
             until(Duration::from_secs(15), || daemon.said("daemon.ready")),
             "keeperd not ready: {:?}",
@@ -386,8 +411,16 @@ impl Keeperd {
     }
 
     fn terminate(&mut self) -> ExitStatus {
+        self.signal("-TERM")
+    }
+
+    fn interrupt(&mut self) -> ExitStatus {
+        self.signal("-INT")
+    }
+
+    fn signal(&mut self, sig: &str) -> ExitStatus {
         let ok = Command::new("kill")
-            .arg("-TERM")
+            .arg(sig)
             .arg(self.child.id().to_string())
             .status()
             .expect("kill")
@@ -416,15 +449,37 @@ fn until(within: Duration, mut pred: impl FnMut() -> bool) -> bool {
 }
 
 /// Assert a running closed `keeperd` answers the exact locked or recovery
-/// contract on the wire and via `keeper-cli`, opens zero stores, and leaves
-/// pre-existing files bit-identical after SIGTERM.
+/// contract on the wire (`describe`, `call`, `watch`, `open_window`) and via
+/// `keeper-cli`, opens zero stores, and leaves pre-existing files bit-identical
+/// after signal stop. Returns the daemon stderr log lines for diagnostic assertions.
 async fn assert_closed_daemon(
     home: &Home,
     extra_args: &[&str],
     expected_state: &str,
     expected_exit: i32,
     expected_retryable: bool,
-) {
+) -> Vec<String> {
+    assert_closed_daemon_full(
+        home,
+        extra_args,
+        &[],
+        expected_state,
+        expected_exit,
+        expected_retryable,
+        false,
+    )
+    .await
+}
+
+async fn assert_closed_daemon_full(
+    home: &Home,
+    extra_args: &[&str],
+    extra_env: &[(&str, &Path)],
+    expected_state: &str,
+    expected_exit: i32,
+    expected_retryable: bool,
+    use_sigint: bool,
+) -> Vec<String> {
     let latch_dir = keeper_paths::protection::latch_folder(&home.data()).unwrap();
     let before = file_digests(&[&home.data(), &latch_dir]);
 
@@ -435,7 +490,7 @@ async fn assert_closed_daemon(
     #[cfg(not(target_os = "linux"))]
     let notify_path: Option<&Path> = None;
 
-    let mut daemon = Keeperd::wait_ready(home, extra_args, notify_path);
+    let mut daemon = Keeperd::wait_ready_vars(home, extra_args, notify_path, extra_env);
 
     // Zero stores opened, zero store fds open.
     assert!(
@@ -514,6 +569,27 @@ async fn assert_closed_daemon(
         assert_eq!(err.retryable, expected_retryable, "{op}");
     }
 
+    // M3: real `watch` stream is refused cleanly with the exact state/reason.
+    let mut watching = client
+        .watch(
+            "a2ui.state_watch",
+            json!({}),
+            CallOptions {
+                door: Some(Door::Cli),
+                ..CallOptions::default()
+            },
+        )
+        .await;
+    let watch_err = watching
+        .next()
+        .await
+        .expect("watch ends with refusal")
+        .unwrap_err();
+    assert_eq!(watch_err.code, Code::Unavailable);
+    assert_eq!(watch_err.reason.as_deref(), Some(expected_state));
+    assert_eq!(watch_err.retryable, expected_retryable);
+    assert!(watching.next().await.is_none());
+
     let err = client
         .open_window(Some("keeper://view/journey".into()))
         .await
@@ -548,9 +624,14 @@ async fn assert_closed_daemon(
     assert_eq!(code, Some(0), "stdout={stdout}\nstderr={stderr}");
     assert!(stdout.contains("keeper-cli"), "{stdout}");
 
-    // SIGTERM stops cleanly, sends STOPPING=1, unlinks socket, releases lock.
-    let status = daemon.terminate();
-    assert_eq!(status.code(), Some(0), "{:?}", daemon.lines());
+    // SIGTERM or SIGINT stops cleanly, sends STOPPING=1, unlinks socket, releases lock.
+    let status = if use_sigint {
+        daemon.interrupt()
+    } else {
+        daemon.terminate()
+    };
+    let lines = daemon.lines();
+    assert_eq!(status.code(), Some(0), "{lines:?}");
     #[cfg(target_os = "linux")]
     assert!(
         until(Duration::from_secs(5), || notify
@@ -582,36 +663,159 @@ async fn assert_closed_daemon(
             );
         }
     }
+    lines
 }
 
-/// E02-REQ-14, E02-REQ-15, E02-REQ-16, E02-REQ-17: healthy protected data
-/// directory starts locked (`--service` and plain), opens zero stores, makes
-/// zero network calls, and `keeper-cli` exits `5` (`locked`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn protected_start_is_locked_with_zero_stores_zero_network_and_cli_exit_5() {
-    let home = Home::new();
-    let trap = NetworkTrap::start();
-    // Point settings layer at the local TCP trap to prove zero egress.
+/// Build a real paired fixture pointing at `server_url` so an unprotected
+/// `keeperd` connects to the local TCP trap (positive control for I6).
+fn plant_paired_fixture(home: &Home, server_url: &str) -> PathBuf {
+    use keeper_ports::Replica as _;
+    let server = keeper_ports::server::ServerUrl::parse(server_url)
+        .unwrap()
+        .unwrap();
     let keeper_cfg = home.root.path().join(".keeper");
     std::fs::create_dir_all(&keeper_cfg).unwrap();
     std::fs::write(
         keeper_cfg.join("keeper.toml"),
-        format!(
-            "[agents]\nserver_url = \"http://127.0.0.1:{}\"\n",
-            trap.port
-        ),
+        format!("[settings]\n\"agents.server_url\" = \"{server_url}\"\n"),
     )
     .unwrap();
+    let listed = json!([{"server": server.as_str(), "domain": "tgdrive"}]).to_string();
+    let conn = rusqlite::Connection::open(home.data().join("keeper.db")).unwrap();
+    conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+        .unwrap();
+    for (k, v) in [
+        ("daemon.mode", "daemon"),
+        ("wire.enabled", "1"),
+        ("agents.server_url", server.as_str()),
+        ("wire.domains", listed.as_str()),
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)",
+            [k, v],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let replica = keeper_hq_client::databases::replica(&home.data(), &server, "tgdrive", "ana");
+    std::fs::create_dir_all(replica.parent().unwrap()).unwrap();
+    let opened = keeper_replica::SyncularReplica::open(keeper_ports::ReplicaSpec {
+        database: "tgdrive".to_owned(),
+        path: replica.clone(),
+        client_id: Some("dev1".to_owned()),
+        link: None,
+        units: Vec::new(),
+        watch_presence: None,
+    })
+    .unwrap();
+    opened.close();
+    opened.join();
+    let kept = keeper_hq_client::databases::domains_file(&home.data(), &server);
+    std::fs::write(
+        &kept,
+        json!({"state": "current", "readAtMs": 1, "left": [],
+               "domains": [{"name": "tgdrive", "displayName": "tgdrive", "kind": "personal",
+                            "members": null}]})
+        .to_string(),
+    )
+    .unwrap();
+    let secrets = home.root.path().join("secrets.json");
+    std::fs::write(
+        &secrets,
+        json!({
+            format!("agents-server/{}", server.as_str()):
+                json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1",
+                       "name": "x"}).to_string()
+        })
+        .to_string(),
+    )
+    .unwrap();
+    secrets
+}
 
+/// E02-REQ-14..17, I6, M3: real `[settings]` config + positive control proving
+/// the unprotected fixture genuinely connects to the local TCP trap, whereas
+/// locked (both SIGTERM and SIGINT) and recovery starts open zero stores and
+/// make zero network connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protected_start_is_locked_with_zero_stores_zero_network_and_cli_exit_5() {
+    let home = Home::new();
+    let trap = NetworkTrap::start();
+    let server_url = format!("http://127.0.0.1:{}", trap.port);
+    let secrets = plant_paired_fixture(&home, &server_url);
+
+    // 1. Positive control (unprotected): prove this exact fixture dials the trap.
+    {
+        let mut plain = Keeperd::wait_ready_vars(
+            &home,
+            &["--service"],
+            None,
+            &[("KEEPER_TEST_SECRETS", secrets.as_path())],
+        );
+        assert!(
+            until(Duration::from_secs(10), || trap.hits() > 0),
+            "unprotected control fixture must hit the local TCP trap: {:?}",
+            plain.lines()
+        );
+        assert_eq!(plain.terminate().code(), Some(0));
+    }
+
+    // 2. Locked (plain + --service, SIGTERM + SIGINT): zero stores, zero network.
+    let _ = std::fs::remove_file(home.store_log());
+    trap.reset();
     create_real_vault(&home.data(), false);
     plant_encrypted_core_stores(&home.data());
 
-    assert_closed_daemon(&home, &[], STATE_LOCKED, 5, true).await;
-    assert_closed_daemon(&home, &["--service"], STATE_LOCKED, 5, true).await;
+    assert_closed_daemon_full(
+        &home,
+        &[],
+        &[("KEEPER_TEST_SECRETS", secrets.as_path())],
+        STATE_LOCKED,
+        5,
+        true,
+        false,
+    )
+    .await;
+    assert_closed_daemon_full(
+        &home,
+        &["--service"],
+        &[("KEEPER_TEST_SECRETS", secrets.as_path())],
+        STATE_LOCKED,
+        5,
+        true,
+        true,
+    )
+    .await;
     assert_eq!(
         trap.hits(),
         0,
         "locked keeperd must make zero network connections"
+    );
+
+    // 3. Recovery (corrupt envelope): zero stores, zero network, diagnostic names envelope (M2).
+    trap.reset();
+    let env_file = keeper_paths::protection::envelope_folder(&home.data()).join("envelope");
+    std::fs::write(&env_file, b"KENV\x01truncated").unwrap();
+    let lines = assert_closed_daemon_full(
+        &home,
+        &["--service"],
+        &[("KEEPER_TEST_SECRETS", secrets.as_path())],
+        STATE_RECOVERY,
+        6,
+        false,
+        false,
+    )
+    .await;
+    assert_eq!(
+        trap.hits(),
+        0,
+        "recovery keeperd must make zero network connections"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("file=\"envelope\"") || l.contains("file=envelope")),
+        "recovery diagnostics should name envelope (M2): {lines:?}"
     );
 }
 
@@ -697,7 +901,13 @@ async fn corrupt_unknown_version_or_foreign_latch_starts_in_recovery() {
             .unwrap()
             .join("latch");
         std::fs::write(&latch_file, b"KLAT\x01truncated").unwrap();
-        assert_closed_daemon(&home, &["--service"], STATE_RECOVERY, 6, false).await;
+        let lines = assert_closed_daemon(&home, &["--service"], STATE_RECOVERY, 6, false).await;
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("file=\"latch\"") || l.contains("file=latch")),
+            "corrupt latch diagnostics should name latch (M2): {lines:?}"
+        );
     }
 
     // 2. Unknown format version in latch (§73).
@@ -956,4 +1166,552 @@ async fn unprotected_start_is_unchanged_inv_2() {
     assert!(!keeper_paths::protection::latch_folder(&home.data())
         .unwrap()
         .exists());
+}
+
+/// B1: a standalone `--state` directory holding ONLY an encrypted `wire/state.db`
+/// (no envelope, no latch, no `keeper.db`, no `hq/`) enters `recovery` (exit 6),
+/// leaves bytes untouched, and never writes `.keeper-cli` or `keeper.lock`.
+#[test]
+fn cli_standalone_state_with_only_encrypted_wire_state_db_refuses_recovery_6() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = Home::new();
+    let state = home.root.path().join("only-wire-state");
+    let wire = state.join("wire");
+    std::fs::create_dir_all(&wire).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&wire, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state_db = wire.join("state.db");
+    std::fs::write(&state_db, [0x5a_u8; 8192]).unwrap();
+    let before = file_digests(&[&state]);
+    let state_str = state.to_str().unwrap();
+
+    for argv in [
+        vec!["--state", state_str, "app", "version"],
+        vec![
+            "serve",
+            "--state",
+            state_str,
+            "--url",
+            "https://hq.example.org",
+            "--database",
+            "own",
+            "--actor",
+            "ana",
+            "--client",
+            "dev1",
+        ],
+    ] {
+        let (code, doc, raw) = home.cli_json(&argv);
+        assert_eq!(code, Some(6), "{argv:?}: {raw}");
+        assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{argv:?}: {raw}");
+        assert_eq!(doc["retryable"], json!(false), "{argv:?}: {raw}");
+        assert!(!state.join(".keeper-cli").exists(), "{argv:?}");
+        assert!(!state.join("keeper.lock").exists(), "{argv:?}");
+    }
+    assert_eq!(file_digests(&[&state]), before);
+}
+
+/// B2: partial restore where envelope, latch, and `CORE` (`keeper.db`,
+/// `wire/state.db`) are all missing, but a non-core encrypted store survives
+/// (`a2ui/a2ui.db`, `archive.db`, Syncular replica, or `.kseal`) -> `Recovery`
+/// (exit `6`), zero DB opens, zero new DB files (`wire/state.db` not created).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_restore_with_non_core_encrypted_stores_starts_in_recovery() {
+    let cases: &[(&str, &[u8])] = &[
+        ("a2ui/a2ui.db", &[0x5a; 8192]),
+        ("archive.db", &[0x5a; 8192]),
+        ("hq/servers/s/d/ana.sqlite", &[0x5a; 8192]),
+        ("companion/told.kseal", b"KSEA\x01encrypted-payload"),
+    ];
+    for (rel, bytes) in cases {
+        let home = Home::new();
+        let target = home.data().join(rel);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, bytes).unwrap();
+
+        assert_closed_daemon(&home, &["--service"], STATE_RECOVERY, 6, false).await;
+        assert!(
+            !home.data().join("wire/state.db").exists(),
+            "case {rel}: wire/state.db must not be created"
+        );
+        assert!(
+            !home.data().join("keeper.db").exists(),
+            "case {rel}: keeper.db must not be created"
+        );
+    }
+}
+
+/// B3: `keeperd --keep-key`, `keeper-cli workflows run`, and `keeper-cli rooms
+/// bridge` all refuse a missing state/data directory with a surviving `.latch`
+/// without recreating the directory, preserving exit `6` + `"reason": "recovery"`.
+#[test]
+fn keep_key_workflows_and_rooms_bridge_refuse_missing_dir_with_surviving_latch() {
+    let home = Home::new();
+    let missing = home.root.path().join("deleted-root");
+    std::fs::create_dir_all(&missing).unwrap();
+    create_real_vault(&missing, false);
+    std::fs::remove_dir_all(&missing).unwrap();
+    assert!(!missing.exists());
+
+    // 1. `keeperd --keep-key` (Linux only).
+    #[cfg(target_os = "linux")]
+    {
+        let out = Command::new(env!("CARGO_BIN_EXE_keeperd"))
+            .args(["--keep-key", "--data-dir"])
+            .arg(&missing)
+            .env_clear()
+            .env("HOME", home.root.path())
+            .env("XDG_DATA_HOME", home.root.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .output()
+            .expect("keeperd --keep-key runs");
+        assert!(
+            !out.status.success(),
+            "--keep-key must refuse missing dir with latch: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !missing.exists(),
+            "--keep-key must not recreate missing dir"
+        );
+    }
+
+    let missing_str = missing.to_str().unwrap();
+    let dummy_cfg = home.root.path().join("dummy.toml");
+    std::fs::write(&dummy_cfg, "version = 1\n").unwrap();
+    let cfg_str = dummy_cfg.to_str().unwrap();
+
+    // 2. `keeper-cli workflows run`
+    let (code, doc, raw) = home.cli_json(&[
+        "workflows",
+        "run",
+        "--config",
+        cfg_str,
+        "--state",
+        missing_str,
+    ]);
+    assert_eq!(code, Some(6), "{raw}");
+    assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{raw}");
+    assert!(
+        !missing.exists(),
+        "workflows run must not recreate missing dir"
+    );
+
+    // 3. `keeper-cli rooms bridge`
+    let (code, doc, raw) = home.cli_json(&[
+        "rooms",
+        "bridge",
+        "--config",
+        cfg_str,
+        "--state",
+        missing_str,
+    ]);
+    assert_eq!(code, Some(6), "{raw}");
+    assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{raw}");
+    assert!(
+        !missing.exists(),
+        "rooms bridge must not recreate missing dir"
+    );
+}
+
+/// I1: every CLI adapter family (`debug app-start`, `files mirror`, `connections`,
+/// `transcripts`, `workflows`, `rooms bridge`, `context-review`, `mcp`, `mcp --context`)
+/// preserves exit codes `5` (`locked`) and `6` (`recovery`) and `"reason"`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_cli_adapters_preserve_exit_5_and_6_and_reason() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = Home::new();
+    let tok = home.root.path().join("tok");
+    std::fs::write(&tok, "secret-token\n").unwrap();
+    std::fs::set_permissions(&tok, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let tok_str = tok.to_str().unwrap();
+
+    let cfg = home.root.path().join("runner.toml");
+    std::fs::write(&cfg, "version = 1\n").unwrap();
+    let cfg_str = cfg.to_str().unwrap();
+
+    let mirror_to = home.root.path().join("mirror-to");
+    std::fs::create_dir_all(&mirror_to).unwrap();
+    let mirror_list = home.root.path().join("changes.json");
+    std::fs::write(&mirror_list, "[]").unwrap();
+    let mirror_beside = home.root.path().join("beside");
+    std::fs::create_dir_all(&mirror_beside).unwrap();
+
+    let state = home.root.path().join("adapter-state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    create_real_vault(&state, false);
+    let state_str = state.to_str().unwrap();
+
+    for (phase, expected_exit, expected_reason) in [
+        ("locked", 5_i32, STATE_LOCKED),
+        ("recovery", 6_i32, STATE_RECOVERY),
+    ] {
+        if phase == "recovery" {
+            std::fs::remove_dir_all(keeper_paths::protection::envelope_folder(&state)).unwrap();
+        }
+
+        // 1. debug app-start
+        let (code, doc, raw) = home.cli_json(&[
+            "debug",
+            "app-start",
+            "--data",
+            state_str,
+            "--database",
+            "own",
+        ]);
+        assert_eq!(code, Some(expected_exit), "app-start {phase}: {raw}");
+        assert_eq!(
+            doc["reason"],
+            json!(expected_reason),
+            "app-start {phase}: {raw}"
+        );
+
+        // 2. files mirror
+        let (code, doc, raw) = home.cli_json(&[
+            "files",
+            "--state",
+            state_str,
+            "--url",
+            "https://hq.example.org",
+            "--database",
+            "own",
+            "--actor",
+            "ana",
+            "--client",
+            "dev1",
+            "--token-file",
+            tok_str,
+            "mirror",
+            "--drive",
+            "own",
+            "--to",
+            mirror_to.to_str().unwrap(),
+            "--list",
+            mirror_list.to_str().unwrap(),
+            "--beside",
+            mirror_beside.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(expected_exit), "files mirror {phase}: {raw}");
+        assert_eq!(
+            doc["reason"],
+            json!(expected_reason),
+            "files mirror {phase}: {raw}"
+        );
+
+        // 3. connections ls
+        let (code, doc, raw) = home.cli_json(&[
+            "connections",
+            "--state",
+            state_str,
+            "--token-file",
+            tok_str,
+            "--url",
+            "https://hq.example.org",
+            "--database",
+            "own",
+            "--actor",
+            "ana",
+            "--client",
+            "dev1",
+            "ls",
+        ]);
+        assert_eq!(code, Some(expected_exit), "connections {phase}: {raw}");
+        assert_eq!(
+            doc["reason"],
+            json!(expected_reason),
+            "connections {phase}: {raw}"
+        );
+
+        // 4. transcripts next
+        let (code, doc, raw) = home.cli_json(&[
+            "transcripts",
+            "--state",
+            state_str,
+            "--token-file",
+            tok_str,
+            "--url",
+            "https://hq.example.org",
+            "--database",
+            "own",
+            "--actor",
+            "ana",
+            "--client",
+            "dev1",
+            "next",
+            "--folder",
+            "inbox",
+            "--to",
+            mirror_to.to_str().unwrap(),
+        ]);
+        assert_eq!(code, Some(expected_exit), "transcripts {phase}: {raw}");
+        assert_eq!(
+            doc["reason"],
+            json!(expected_reason),
+            "transcripts {phase}: {raw}"
+        );
+
+        // 5. workflows run
+        let (code, doc, raw) = home.cli_json(&[
+            "workflows",
+            "run",
+            "--config",
+            cfg_str,
+            "--state",
+            state_str,
+        ]);
+        assert_eq!(code, Some(expected_exit), "workflows {phase}: {raw}");
+        assert_eq!(
+            doc["reason"],
+            json!(expected_reason),
+            "workflows {phase}: {raw}"
+        );
+
+        // 6. rooms bridge
+        let (code, doc, raw) =
+            home.cli_json(&["rooms", "bridge", "--config", cfg_str, "--state", state_str]);
+        assert_eq!(code, Some(expected_exit), "rooms bridge {phase}: {raw}");
+        assert_eq!(
+            doc["reason"],
+            json!(expected_reason),
+            "rooms bridge {phase}: {raw}"
+        );
+
+        // 7. mcp & mcp --context (never silently fall back to exit 0).
+        for mcp_args in [
+            vec!["mcp", "--state", state_str],
+            vec!["mcp", "--context", "--state", state_str],
+        ] {
+            let out = Command::new(keeper_cli())
+                .args(&mcp_args)
+                .env_clear()
+                .env("HOME", home.root.path())
+                .env("XDG_DATA_HOME", home.root.path())
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .stdin(Stdio::null())
+                .output()
+                .expect("keeper-cli mcp runs");
+            assert_eq!(
+                out.status.code(),
+                Some(expected_exit),
+                "{mcp_args:?} {phase}: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stdout.is_empty(),
+                "{mcp_args:?} must not pollute stdout stream"
+            );
+        }
+    }
+
+    // 8. context-review against running locked and recovery daemon (plus offline).
+    create_real_vault(&home.data(), false);
+    plant_encrypted_core_stores(&home.data());
+    for (phase, expected_exit, expected_reason) in [
+        ("locked-live", 5_i32, STATE_LOCKED),
+        ("recovery-live", 6_i32, STATE_RECOVERY),
+    ] {
+        if phase == "recovery-live" {
+            let env_file = keeper_paths::protection::envelope_folder(&home.data()).join("envelope");
+            std::fs::write(&env_file, b"KENV\x01truncated").unwrap();
+        }
+        let mut daemon = Keeperd::wait_ready(&home, &["--service"], None);
+        let mut child = Command::new(keeper_cli())
+            .args(["context-review", "pending"])
+            .env_clear()
+            .env("HOME", home.root.path())
+            .env("XDG_DATA_HOME", home.root.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("context-review spawns");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"execution_id":"exec-1"}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+        assert_eq!(
+            out.status.code(),
+            Some(expected_exit),
+            "context-review {phase}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(doc["reason"], json!(expected_reason), "{doc}");
+        assert_eq!(daemon.terminate().code(), Some(0));
+    }
+}
+
+/// I2: `accounts domains --data-dir` stays `vault-free` offline (exit `5` when
+/// an envelope file stands by name), and reports the authoritative daemon status
+/// (`6` `recovery`) when `keeperd` is listening on a corrupt or rolled-back vault.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accounts_domains_uses_authoritative_daemon_status_for_corrupt_or_rolled_back_envelope() {
+    let home = Home::new();
+    let (seq1_env, _seq1_latch) = create_real_vault(&home.data(), true);
+    plant_encrypted_core_stores(&home.data());
+    let env_file = keeper_paths::protection::envelope_folder(&home.data()).join("envelope");
+    std::fs::write(&env_file, &seq1_env).unwrap(); // envelope.seq = 1 < latch.seq = 2
+    let data_str = home.data().to_str().unwrap().to_owned();
+
+    // Offline (no daemon running): vault-free CLI sees envelope filename -> exit 5.
+    let (code, doc, raw) = home.cli_json(&[
+        "accounts",
+        "domains",
+        "--data-dir",
+        &data_str,
+        "--url",
+        "https://hq.example.org",
+    ]);
+    assert_eq!(code, Some(5), "offline accounts domains: {raw}");
+    assert_eq!(doc["reason"], json!(STATE_LOCKED), "{raw}");
+
+    // Online (`keeperd` running): daemon validates with `keeper-vault` -> exit 6 (`recovery`).
+    let mut daemon = Keeperd::wait_ready(&home, &["--service"], None);
+    let (code, doc, raw) = home.cli_json(&[
+        "accounts",
+        "domains",
+        "--data-dir",
+        &data_str,
+        "--url",
+        "https://hq.example.org",
+    ]);
+    assert_eq!(code, Some(6), "online accounts domains: {raw}");
+    assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{raw}");
+    assert_eq!(daemon.terminate().code(), Some(0));
+}
+
+/// M3: edge cases — `.new`-only stays `Never`, `.previous`-only is `Recovery`,
+/// unreadable (`000`) envelope/DB is `Recovery`, and missing `wire/` still
+/// serves locked without creating `wire/state.db`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edge_cases_new_only_previous_only_unreadable_and_missing_wire_dir() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // 1. `.new`-only in protection/ and .latch/ -> Never (starts plain launcher).
+    {
+        let home = Home::new();
+        let conn = rusqlite::Connection::open(home.data().join("keeper.db")).unwrap();
+        conn.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES ('daemon.mode', 'daemon')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let env_dir = keeper_paths::protection::envelope_folder(&home.data());
+        let latch_dir = keeper_paths::protection::latch_folder(&home.data()).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::create_dir_all(&latch_dir).unwrap();
+        std::fs::write(env_dir.join("envelope.new"), b"partial").unwrap();
+        std::fs::write(latch_dir.join("latch.new"), b"partial").unwrap();
+
+        let mut daemon = Keeperd::wait_ready(&home, &[], None);
+        let client = Client::connect(&home.data(), "new-only-test")
+            .await
+            .unwrap();
+        assert_eq!(client.server_hello().state.as_deref(), Some("launcher"));
+        drop(client);
+        assert_eq!(daemon.terminate().code(), Some(0));
+    }
+
+    // 2. `.previous`-only (envelope.previous alone, and latch.previous alone) -> Recovery.
+    for (in_latch, name) in [(false, "envelope.previous"), (true, "latch.previous")] {
+        let home = Home::new();
+        let dir = if in_latch {
+            keeper_paths::protection::latch_folder(&home.data()).unwrap()
+        } else {
+            keeper_paths::protection::envelope_folder(&home.data())
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), b"KENV").unwrap();
+        assert_closed_daemon(&home, &["--service"], STATE_RECOVERY, 6, false).await;
+    }
+
+    // 3. Unreadable (`000`) envelope file -> Recovery (restored on cleanup).
+    {
+        let home = Home::new();
+        create_real_vault(&home.data(), false);
+        plant_encrypted_core_stores(&home.data());
+        let env_file = keeper_paths::protection::envelope_folder(&home.data()).join("envelope");
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Only run when the test process cannot read 000 files (non-root).
+        if std::fs::read(&env_file).is_err() {
+            let mut daemon = Keeperd::wait_ready(&home, &["--service"], None);
+            let client = Client::connect(&home.data(), "unreadable-test")
+                .await
+                .unwrap();
+            assert_eq!(client.server_hello().state.as_deref(), Some(STATE_RECOVERY));
+            drop(client);
+            let (code, doc, raw) = home.cli_json(&["app", "version"]);
+            assert_eq!(code, Some(6), "{raw}");
+            assert_eq!(doc["reason"], json!(STATE_RECOVERY), "{raw}");
+            assert_eq!(daemon.terminate().code(), Some(0));
+        }
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 4. Missing `wire/` directory on a protected data dir -> locked, binds wire.sock,
+    //    creates zero databases (no wire/state.db).
+    {
+        let home = Home::new();
+        create_real_vault(&home.data(), false);
+        assert!(!home.data().join("wire").exists());
+        assert_closed_daemon(&home, &["--service"], STATE_LOCKED, 5, true).await;
+        assert!(!home.data().join("wire/state.db").exists());
+    }
+}
+
+/// I7: under `native-kce`, `keeperd --check-context-pairing` checks protection
+/// BEFORE calling `get_prompting`, refusing on a protected directory even when
+/// a credential exists in `KEEPER_TEST_SECRETS`.
+#[cfg(feature = "native-kce")]
+#[test]
+fn native_kce_check_context_pairing_refuses_when_protected() {
+    let home = Home::new();
+    let url = "https://hq.example.org";
+    let secrets = home.root.path().join("secrets.json");
+    std::fs::write(
+        &secrets,
+        json!({
+            format!("agents-server/{url}"):
+                json!({"token": "keeper-test", "actorId": "ana", "clientId": "dev1", "name": "x"})
+                    .to_string()
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Unprotected control: finds the credential and exits 0.
+    let plain = Command::new(env!("CARGO_BIN_EXE_keeperd"))
+        .args(["--check-context-pairing", url])
+        .env_clear()
+        .env("HOME", home.root.path())
+        .env("XDG_DATA_HOME", home.root.path())
+        .env("KEEPER_TEST_SECRETS", &secrets)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .expect("keeperd runs");
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+
+    // Protected directory: refuses BEFORE reading credentials (exit 3, never 0).
+    create_real_vault(&home.data(), false);
+    let closed = Command::new(env!("CARGO_BIN_EXE_keeperd"))
+        .args(["--check-context-pairing", url])
+        .env_clear()
+        .env("HOME", home.root.path())
+        .env("XDG_DATA_HOME", home.root.path())
+        .env("KEEPER_TEST_SECRETS", &secrets)
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .output()
+        .expect("keeperd runs");
+    assert_eq!(closed.status.code(), Some(3), "{closed:?}");
 }

@@ -197,11 +197,23 @@ pub fn main(args: Args) -> u8 {
     else {
         return EXIT_FAILURE;
     };
+    // I1: when the listener (or offline data dir) stands locked or in recovery,
+    // refuse explicitly with exit 5 / 6 and keeper's fixed sentence on stderr
+    // instead of silently falling back to an empty surface with exit 0.
+    // For `McpDoor` / `ContextDoor`, reuse the single `Door` connection (AC-9).
     if args.context {
+        if let Some(refusal) = runtime.block_on(closed_state(&data_dir)) {
+            eprintln!("keeper-cli mcp: {}", refusal.detail);
+            return refusal.exit;
+        }
         return kce::serve(&runtime, &data_dir);
     }
     runtime.block_on(async move {
         let door = Door::new(data_dir);
+        if let Some(refusal) = door.probe_closed().await {
+            eprintln!("keeper-cli mcp: {}", refusal.detail);
+            return refusal.exit;
+        }
         if let Some(path) = args.context_binding {
             let Some(server) = context::ContextDoor::load(door, &path) else {
                 return EXIT_CONFIG;
@@ -211,6 +223,27 @@ pub fn main(args: Args) -> u8 {
         let surface = decide(&door).await;
         serve(McpDoor { door, surface }).await
     })
+}
+
+async fn closed_state(data_dir: &std::path::Path) -> Option<crate::modes::Refusal> {
+    match keeper_wire_api::client::Client::connect(data_dir, "keeper-cli mcp").await {
+        Ok(client) => {
+            let refusal = crate::modes::Refusal::protection_from_hello(
+                client.server_hello().state.as_deref(),
+            );
+            client.close().await;
+            refusal
+        }
+        Err(keeper_wire_api::client::ClientError::Refused(error))
+            if matches!(
+                error.reason.as_deref(),
+                Some(keeper_wire_api::STATE_LOCKED | keeper_wire_api::STATE_RECOVERY)
+            ) =>
+        {
+            Some(crate::modes::Refusal::from_wire(error))
+        }
+        Err(_) => crate::modes::Refusal::protection(crate::state::closed(data_dir)),
+    }
 }
 
 async fn serve(server: impl ServerHandler) -> u8 {

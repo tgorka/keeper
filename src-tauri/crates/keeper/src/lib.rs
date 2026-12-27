@@ -470,7 +470,7 @@ pub(crate) fn tell_how_the_data_stands(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     const CORE: &[&str] = &["keeper.db"];
     // Without a data directory no store of keeper's opens at all.
-    let device = data_dir.map(|dir| keeper_keyed::Device::new(dir, CORE));
+    let device = data_dir.map(|dir| keeper_keyed::Device::new(dir, CORE).with_store_scan());
     match untold.and_then(|untold| untold.without_a_key(device.as_slice())) {
         Ok(keeper_keyed::Standing::Nothing) => keeper_keyed::ProtectionStanding::Never,
         Ok(_) => match device.as_ref().map(keeper_keyed::inspect) {

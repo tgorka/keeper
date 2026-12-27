@@ -71,12 +71,41 @@ impl Refusal {
                     .retryable(false)
             }
         };
-        Some(Self {
+        Some(Self::from_wire(error))
+    }
+
+    /// Refusal derived from a running listener's `ServerHello.state` when it
+    /// reports `"locked"` or `"recovery"` (authoritative daemon standing, I2).
+    #[must_use]
+    pub fn protection_from_hello(state: Option<&str>) -> Option<Self> {
+        match state {
+            Some(keeper_wire_api::STATE_LOCKED) => {
+                Self::protection(Some(crate::state::ClosedState::Locked))
+            }
+            Some(keeper_wire_api::STATE_RECOVERY) => {
+                Self::protection(Some(crate::state::ClosedState::Recovery))
+            }
+            _ => None,
+        }
+    }
+
+    /// Construct a refusal directly from a wire error, preserving its exit
+    /// code and JSON shape.
+    #[must_use]
+    pub fn from_wire(error: WireError) -> Self {
+        Self {
             error: error.code.as_str().to_owned(),
             detail: error.message.clone(),
             exit: crate::thin::exit_for(&error),
             wire: Some(Box::new(error)),
-        })
+        }
+    }
+
+    /// Whether this refusal is a closed-protection refusal (`EXIT_LOCKED` or
+    /// `EXIT_RECOVERY`).
+    #[must_use]
+    pub fn is_protection(&self) -> bool {
+        self.exit == crate::EXIT_LOCKED || self.exit == crate::EXIT_RECOVERY
     }
 
     /// The `--json` error document.

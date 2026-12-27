@@ -346,8 +346,26 @@ fn linked_verb(args: &[std::ffi::OsString]) -> Option<grammar::Verb> {
 async fn generated(args: &[std::ffi::OsString], scan: &Scan, printer: &output::Printer) -> u8 {
     if let Some(state) = scan.state.as_deref().filter(|_| !scan.help) {
         if linked_verb(args).is_some_and(|v| KEPT_READS.contains(&v.id.as_str())) {
-            if let Some(refusal) = modes::Refusal::protection(state::closed(state)) {
-                return refusal.print(printer);
+            // I2: if a daemon listens on `state`, its `ServerHello.state` is
+            // authoritative (`keeperd` links `keeper-vault` and catches corrupt
+            // or rolled-back envelopes); otherwise fall back to offline
+            // inspection while keeping `keeper-cli` strictly vault-free.
+            match modes::dial(state).await {
+                modes::Dialled::Connected(client) => {
+                    if let Some(refusal) = modes::Refusal::protection_from_hello(
+                        client.server_hello().state.as_deref(),
+                    ) {
+                        client.close().await;
+                        return refusal.print(printer);
+                    }
+                    client.close().await;
+                }
+                modes::Dialled::Refused(refusal) => return refusal.print(printer),
+                modes::Dialled::Absent => {
+                    if let Some(refusal) = modes::Refusal::protection(state::closed(state)) {
+                        return refusal.print(printer);
+                    }
+                }
             }
             return local(state, args, printer).await;
         }

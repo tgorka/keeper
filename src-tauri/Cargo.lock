@@ -5071,6 +5071,7 @@ dependencies = [
  "keeper-paths",
  "keeper-vault",
  "rusqlite",
+ "rustix",
  "tempfile",
  "thiserror 2.0.21",
  "zeroize",
