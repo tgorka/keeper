@@ -591,6 +591,11 @@ pub struct Hq {
     /// servers or another server's successful enrollment never strands a
     /// queued credential for a previous server (Round 14, P1 #3 & #6).
     pending_retry: Mutex<signin::PendingRetry>,
+    /// Monotonic per-server forget counter bumped under `lifecycle` whenever
+    /// [`Hq::forget`] deletes a server's pairing; checked under `lifecycle` in
+    /// `signin::keep_enrolled` so an already-dequeued or in-flight `Ask::New`
+    /// credential can never resurrect a forgotten server (Round 15, P1 #2).
+    forgot_epoch: Mutex<HashMap<String, u64>>,
     contacts: Arc<Contacts>,
     status: watch::Sender<HqStatusVm>,
     /// Ticks on every change a view of the Agents window reads again on.
@@ -814,6 +819,7 @@ impl Hq {
             pending_enrolled_count: std::sync::atomic::AtomicUsize::new(0),
             flushing_pending_enrolled: std::sync::atomic::AtomicBool::new(false),
             pending_retry: Mutex::default(),
+            forgot_epoch: Mutex::default(),
             contacts: Arc::default(),
             status,
             changes,
@@ -3727,6 +3733,7 @@ impl Hq {
             )));
         }
         self.platform.keychain_delete(&keychain_key(&server))?;
+        self.bump_server_forget_epoch(&server);
         let discarded_pending = self.take_pending_enrolled_for(&server);
         if let Err(error) = databases::forget_server(&data_dir, &server) {
             tracing::warn!(%error, "keeper could not forget which agents server it synced with");
@@ -3959,6 +3966,19 @@ impl Hq {
     /// keychain, exact `authorization.json` bytes, `domains.json`, and the
     /// previous actor's live `inner.domains` / `inner.generation` so the
     /// previous pairing stays operationally intact.
+    pub(crate) fn server_forget_epoch(&self, server: &ServerUrl) -> u64 {
+        lock(&self.forgot_epoch)
+            .get(server.as_str())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_server_forget_epoch(&self, server: &ServerUrl) {
+        let mut epochs = lock(&self.forgot_epoch);
+        let entry = epochs.entry(server.as_str().to_owned()).or_insert(0);
+        *entry = entry.wrapping_add(1);
+    }
+
     pub(crate) fn commit_pairing_and_auth(
         &self,
         data_dir: &std::path::Path,
@@ -3973,6 +3993,7 @@ impl Hq {
             record,
             authorization,
             persist_server_url,
+            None,
         )
         .map_err(CommitError::into_error)
     }
@@ -3984,12 +4005,19 @@ impl Hq {
         record: &Pairing,
         authorization: &mut Authorization,
         persist_server_url: bool,
+        known_prev_raw: Option<Option<String>>,
     ) -> Result<(), CommitError> {
         let key = keychain_key(server);
-        let prev_raw = self
-            .platform
-            .keychain_get(&key)
-            .map_err(|e| CommitError::Retryable(e.into()))?;
+        let prev_raw = match known_prev_raw {
+            Some(prev) => prev,
+            None => self
+                .platform
+                .keychain_get(&key)
+                .map_err(|e| CommitError::Retryable(e.into()))?,
+        };
+        if !self.may_work_now() {
+            return Err(CommitError::Locked);
+        }
         let prev_actor = match &prev_raw {
             Some(stored) => Some(
                 serde_json::from_str::<Pairing>(stored)
@@ -4013,6 +4041,12 @@ impl Hq {
         )?;
         let stored =
             serde_json::to_string(record).map_err(|e| CommitError::Permanent(sentence(e)))?;
+        if !self.may_work_now() {
+            if let Some(reset) = reset {
+                reset.rollback_memory_only(self, server);
+            }
+            return Err(CommitError::Locked);
+        }
         if let Err(error) = self.platform.keychain_set(&key, &stored) {
             if let Some(reset) = reset {
                 reset.rollback(self, data_dir, server);
@@ -4026,6 +4060,7 @@ impl Hq {
             ),
             other => other,
         };
+        let auth_saved = saved.is_ok();
         let committed: Result<(), HqError> = match saved {
             Err(error) => Err(error.into()),
             Ok(()) if persist_server_url => {
@@ -4039,15 +4074,23 @@ impl Hq {
                 Some(raw) => self.platform.keychain_set(&key, raw).is_ok(),
                 None => self.platform.keychain_delete(&key).is_ok(),
             };
-            let _ = Authorization::restore_raw(data_dir, server, prev_auth_raw.as_deref());
-            if let Some(reset) = reset {
-                // Only roll back the actor-switch `domains.json` reset when the
-                // previous actor's keychain credential was actually restored;
-                // otherwise keep `domains.json` aligned with the new credential
-                // remaining in the keychain (Round 14, P1 #5).
-                if keychain_restored {
+            if keychain_restored {
+                let _ = Authorization::restore_raw(data_dir, server, prev_auth_raw.as_deref());
+                if let Some(reset) = reset {
                     reset.rollback(self, data_dir, server);
-                } else {
+                }
+            } else {
+                // Keychain still holds the new credential: never restore the
+                // previous actor's `authorization.json` or `domains.json`
+                // alongside it. If `authorization.save` itself failed, forget
+                // `authorization.json` so a restart fails closed (`open: []`);
+                // if `authorization.save` succeeded (only server URL save
+                // failed), preserve the new actor's saved authorization
+                // (Round 15, P1 #6).
+                if !auth_saved {
+                    let _ = Authorization::forget(data_dir, server);
+                }
+                if let Some(reset) = reset {
                     reset.commit(self, server);
                 }
             }
@@ -4200,6 +4243,13 @@ impl Hq {
                     ))));
                 }
             }
+        }
+
+        // Re-check protected-store admission after all pure reads and BEFORE
+        // performing any filesystem mutations (`drop_waiting_under`,
+        // `waiting-stale.json`, `domains.json`) (Round 15, P1 #5).
+        if !self.may_work_now() {
+            return Err(CommitError::Locked);
         }
 
         let to_drain: Vec<String> = authorization
@@ -4413,10 +4463,11 @@ fn classify_state_io_error(error: std::io::Error, context: &str) -> CommitError 
 }
 
 /// Error classification from [`Hq::commit_pairing_and_auth_classified`] so
-/// deferred credential reconciliation retries transient failures while
-/// retiring non-recoverable state/ownership errors instead of blocking
-/// unrelated servers (Round 13, P1 #4; Round 14, P1 #4).
+/// deferred credential reconciliation retries transient failures, defers on
+/// mid-flight protected-store lock, and retires non-recoverable state/ownership
+/// errors instead of blocking unrelated servers (Round 13-15).
 pub(crate) enum CommitError {
+    Locked,
     Retryable(HqError),
     Permanent(HqError),
 }
@@ -4424,6 +4475,9 @@ pub(crate) enum CommitError {
 impl CommitError {
     fn into_error(self) -> HqError {
         match self {
+            CommitError::Locked => {
+                HqError::Sentence("this device's protected store is locked".to_owned())
+            }
             CommitError::Retryable(error) | CommitError::Permanent(error) => error,
         }
     }
@@ -4449,6 +4503,26 @@ impl ActorSwitchReset {
                     abort.abort();
                 }
             }
+        }
+    }
+
+    /// Release only the in-memory actor-switch fence without touching disk
+    /// when the protected store locks before `keychain_set` (Round 15, P1 #5).
+    fn rollback_memory_only(self, hq: &Hq, server: &ServerUrl) {
+        let mut kept_guard = lock(&hq.domains_kept);
+        if let Some(prev_gen) = self.prev_gen {
+            let mut inner = lock(&hq.inner);
+            if inner.server.as_ref() == Some(server) {
+                inner.actor_switch_fenced = false;
+                inner.generation = prev_gen;
+                if inner.discovery_wait.is_none() && inner.dbs.iter().any(|db| db.linked) {
+                    let wait = hq.rediscovery();
+                    hq.schedule_discovery(&mut inner, wait);
+                }
+            }
+        }
+        if self.same_server {
+            *kept_guard = None;
         }
     }
 

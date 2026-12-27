@@ -176,6 +176,10 @@ pub struct FakePlatform {
     /// Optional blocking sleep inside `keychain_get` (simulates a slow Linux
     /// Secret Service D-Bus call to verify `settle()` honors Tokio timeouts).
     pub keychain_get_delay: Mutex<Option<std::time::Duration>>,
+    /// Optional one-shot hook invoked inside `keychain_get` before returning
+    /// (used to deterministically simulate protected-store admission expiring
+    /// mid-keychain-read).
+    pub on_keychain_get: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub data_dir: PathBuf,
 }
 
@@ -196,6 +200,7 @@ impl Default for FakePlatform {
             fail_keychain_get: std::sync::atomic::AtomicBool::new(false),
             fail_keychain_get_after_set: std::sync::atomic::AtomicBool::new(false),
             keychain_get_delay: Mutex::new(None),
+            on_keychain_get: Mutex::new(None),
             data_dir,
         }
     }
@@ -245,6 +250,9 @@ impl Platform for FakePlatform {
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
         if let Some(delay) = *self.keychain_get_delay.lock().expect("delay") {
             std::thread::sleep(delay);
+        }
+        if let Some(hook) = self.on_keychain_get.lock().expect("hook").take() {
+            hook();
         }
         if self
             .fail_keychain_get

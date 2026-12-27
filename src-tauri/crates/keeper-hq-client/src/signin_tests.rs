@@ -47,6 +47,9 @@ struct FakeSignIn {
     locked: AtomicBool,
     /// No account is set up any more (*Forget this account*).
     gone: AtomicBool,
+    /// Optional blocking delay inside `account()` (simulates synchronous OS
+    /// keyring I/O in `OrgAccount::account()`).
+    account_delay: Mutex<Option<Duration>>,
 }
 
 impl FakeSignIn {
@@ -66,6 +69,7 @@ impl FakeSignIn {
             dropped: Arc::new(AtomicBool::new(false)),
             locked: AtomicBool::new(false),
             gone: AtomicBool::new(false),
+            account_delay: Mutex::new(None),
         })
     }
 
@@ -117,6 +121,9 @@ impl Drop for DropGuard {
 
 impl SignIn for FakeSignIn {
     fn account(&self) -> AccountState {
+        if let Some(delay) = *lock(&self.account_delay) {
+            std::thread::sleep(delay);
+        }
         self.account_reads.fetch_add(1, Ordering::SeqCst);
         let now = lock(&self.now).clone();
         if self.gone.load(Ordering::SeqCst) {
@@ -3134,6 +3141,532 @@ async fn round14_independent_retry_transient_io_failed_rollback_and_auto_restart
         .await;
         assert!(restored.databases.iter().any(|db| db.name == "alpha"));
         assert_eq!(world.asked("/devices/enroll").len(), 1);
+        hq.shutdown().await;
+    }
+}
+
+/// Round 15 (P1 #1, #2, #3, #4, #5, #6):
+/// 1. Automatic restart recovery (`inner.restart_needed`) for Server B MUST
+///    NOT starve behind Server A's continually failing transient queue item.
+/// 2. `Hq::forget` bumps a monotonic per-server `forget_epoch` so neither an
+///    already-popped nor an in-flight `Ask::New` credential can resurrect a
+///    forgotten server.
+/// 3. A running reconciler holding `sending` MUST drop `sending` and skip
+///    synchronous `sign_in.account()` once `stopped` is set so `settle()` never
+///    stalls a single-threaded Tokio worker.
+/// 4. Cancelling `settle()` on timeout preserves untried, retained, and
+///    in-flight queued credentials so a subsequent `settle()` recovers all of
+///    them.
+/// 5. Protected-store admission expiring DURING a blocking `keychain_get`
+///    aborts persistence with zero filesystem or keychain writes and retries
+///    cleanly upon unlock.
+/// 6. Actor-switch rollback where keychain restoration fails NEVER restores the
+///    previous actor's `authorization.json` alongside the new actor's pairing.
+#[tokio::test]
+async fn round15_starvation_forget_race_settle_cancel_admission_and_actor_rollback() {
+    // P1 #1: Server B's `restart_needed` recovers automatically even while
+    // Server A keeps failing transiently in `pending_enrolled`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let world_a = World::new(true);
+        let state_b = Arc::new(Mutex::new(Server {
+            issuer: ISSUER.to_owned(),
+            ..Server::default()
+        }));
+        let fake_b = hq_server(Arc::clone(&state_b));
+        let server_b = ServerUrl::parse(&fake_b.base).expect("parse").expect("url");
+        let a_data_dir = world_a.platform.data_dir().expect("dir");
+        let a_server = world_a.server();
+        let a_domains = databases::domains_file(&a_data_dir, &a_server);
+        databases::save_kept_domains(&a_data_dir, &a_server, &databases::KeptDomains::default())
+            .expect("write empty domains");
+        std::fs::set_permissions(&a_domains, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let denied = std::fs::read(&a_domains)
+            .err()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied);
+        if denied {
+            let release_a = world_a.hold("after", "/devices/enroll");
+            let (release_b, held_b) = mpsc::channel();
+            lock(&state_b)
+                .holds
+                .insert("after /devices/enroll".to_owned(), held_b);
+            let hq = world_a.hq();
+            let unlocked = Arc::new(AtomicBool::new(true));
+            hq.set_may_work_now({
+                let unlocked = Arc::clone(&unlocked);
+                Arc::new(move || unlocked.load(Ordering::SeqCst))
+            });
+            hq.start().await.expect("starts");
+            hq.set_server(&world_a.fake.base).await.expect("set A");
+            world_a.until_asked("/devices/enroll", 1).await;
+            hq.set_server(&fake_b.base).await.expect("set B");
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !fake_b
+                .requests()
+                .iter()
+                .any(|r| r.path == "/devices/enroll")
+            {
+                assert!(tokio::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            unlocked.store(false, Ordering::SeqCst);
+            drop(release_a);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(release_b);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            // Tick 1: A hits transient PermissionDenied (stays queued!), while
+            // B persists its credential and fails `restart()` (`restart_needed = true`).
+            world_a
+                .platform
+                .fail_keychain_get_after_set
+                .store(true, Ordering::SeqCst);
+            unlocked.store(true, Ordering::SeqCst);
+            pass(&hq, Duration::from_secs(31), Duration::from_secs(31)).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !world_a.platform.fail_keychain_get.load(Ordering::SeqCst)
+                || hq.is_flushing_pending_enrolled()
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected B persistence + restart failure while A stays queued"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                hq.status().borrow().databases.is_empty(),
+                "B's replicas were retired when restart() failed"
+            );
+            assert!(hq.has_pending_enrolled(), "A remains in pending_enrolled");
+
+            // Clear B's transient keychain read error while KEEPING A's
+            // `domains.json` unreadable (000): Tick 2 MUST restore B's live
+            // replication without starving behind A!
+            world_a
+                .platform
+                .fail_keychain_get
+                .store(false, Ordering::SeqCst);
+            pass(&hq, Duration::from_secs(61), Duration::from_secs(61)).await;
+            let restored = status_until(&hq, "B restored despite A failing", |s| {
+                s.phase == HqPhase::Paired && !s.databases.is_empty() && enrolled(s)
+            })
+            .await;
+            assert!(restored.databases.iter().any(|db| db.name == "alpha"));
+            assert!(world_a
+                .platform
+                .keychain_get(&keychain_key(&server_b))
+                .expect("keychain")
+                .is_some());
+            assert!(
+                hq.has_pending_enrolled(),
+                "A is still queued while B recovered"
+            );
+
+            // Restore A's permissions -> next tick (120s) persists A too.
+            std::fs::set_permissions(&a_domains, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 600");
+            pass(&hq, Duration::from_secs(121), Duration::from_secs(121)).await;
+            for _ in 0..100 {
+                if world_a.kept().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(world_a.kept().is_some(), "A also persists once readable");
+            hq.shutdown().await;
+        } else {
+            let _ = std::fs::set_permissions(&a_domains, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+
+    // P1 #2a: Already-popped `Ask::New` credential MUST NOT resurrect after
+    // `Hq::forget()` runs before `keep_enrolled` acquires `lifecycle`.
+    {
+        let world = World::new(true);
+        let release = world.hold("after", "/devices/enroll");
+        let hq = world.hq();
+        let unlocked = Arc::new(AtomicBool::new(true));
+        hq.set_may_work_now({
+            let unlocked = Arc::clone(&unlocked);
+            Arc::new(move || unlocked.load(Ordering::SeqCst))
+        });
+        hq.start().await.expect("starts");
+        hq.set_server(&world.fake.base).await.expect("sets");
+        world.until_asked("/devices/enroll", 1).await;
+        unlocked.store(false, Ordering::SeqCst);
+        drop(release);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let popped = hq
+            .pop_front_pending_enrolled()
+            .expect("queued Ask::New credential");
+        assert!(!hq.has_pending_enrolled());
+
+        // `forget()` finds an empty queue, clears the server, and bumps epoch.
+        hq.forget().await.expect("forget");
+        unlocked.store(true, Ordering::SeqCst);
+        // The already-popped `Ask::New` now reaches `keep_enrolled`: MUST see
+        // the forget epoch mismatch, refuse persistence, and revoke the device!
+        let outcome = hq.keep_enrolled(popped.pending, false).await;
+        assert!(
+            matches!(outcome, signin::KeepOutcome::RevokedOrphan),
+            "already-popped Ask::New after forget() must be revoked as orphan"
+        );
+        assert!(
+            world.kept().is_none(),
+            "already-popped Ask::New must NEVER resurrect a forgotten server"
+        );
+        assert_eq!(
+            lock(&world.state).revoked.len(),
+            1,
+            "forgotten Ask::New device must be revoked on the server"
+        );
+        hq.shutdown().await;
+    }
+
+    // P1 #2b: In-flight `Ask::New` returning after `Hq::forget()` is revoked
+    // instead of resurrecting the forgotten server.
+    {
+        let world = World::new(true);
+        let release = world.hold("after", "/devices/enroll");
+        let hq = world.hq();
+        hq.start().await.expect("starts");
+        hq.set_server(&world.fake.base).await.expect("sets");
+        world.until_asked("/devices/enroll", 1).await;
+        // Sign out before `forget()` so `forget()`'s `restart()` does not
+        // immediately begin a second fresh post-forget enrollment.
+        world.sign_in.set(|a| a.signed_in = false);
+        hq.forget().await.expect("forget while Ask::New in flight");
+        drop(release);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while lock(&world.state).revoked.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "in-flight Ask::New after forget() must be revoked"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            world.kept().is_none(),
+            "in-flight Ask::New must not resurrect forgotten server"
+        );
+        hq.shutdown().await;
+    }
+
+    // P1 #3: Running reconciler holding `sending` MUST NOT call `sign_in.account()`
+    // synchronously after `stopped` is set (never stalling a single-threaded
+    // Tokio runtime during `settle()`).
+    {
+        let world = World::new(true);
+        world.holds(PAIRED_TOKEN, "ana.1", None, false);
+        let release = world.hold("after", "/devices/enroll");
+        let hq = world.hq();
+        let unlocked = Arc::new(AtomicBool::new(true));
+        hq.set_may_work_now({
+            let unlocked = Arc::clone(&unlocked);
+            Arc::new(move || unlocked.load(Ordering::SeqCst))
+        });
+        hq.start().await.expect("starts");
+        world.until_asked("/devices/enroll", 1).await;
+        unlocked.store(false, Ordering::SeqCst);
+        drop(release);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(hq.has_pending_enrolled());
+
+        unlocked.store(true, Ordering::SeqCst);
+        let hold_lifecycle = hq.lifecycle.lock().await;
+        hq.consider_sign_in();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Inject a 2-second synchronous sleep into `sign_in.account()` on this
+        // single-threaded Tokio runtime: if the reconciler called it after
+        // `stopped` became true, `settle()` would exceed the 500ms timeout!
+        *lock(&world.sign_in.account_delay) = Some(Duration::from_secs(2));
+        let reads_before = world.sign_in.account_reads.load(Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let ((), settled) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                drop(hold_lifecycle);
+            },
+            tokio::time::timeout(Duration::from_millis(500), hq.settle()),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            settled.is_ok(),
+            "settle() must complete promptly without stalling on reconciler sign_in.account() (elapsed: {elapsed:?})"
+        );
+        assert_eq!(
+            world.sign_in.account_reads.load(Ordering::SeqCst),
+            reads_before,
+            "reconciler must not call sign_in.account() after stopped is set"
+        );
+        let kept = world.kept().expect("persisted rotated credential");
+        assert_ne!(kept.token, PAIRED_TOKEN);
+        *lock(&world.sign_in.account_delay) = None;
+        hq.shutdown().await;
+    }
+
+    // P1 #4: Cancelling `settle()` on timeout preserves untried AND in-flight
+    // queued credentials so a subsequent `settle()` recovers BOTH servers.
+    {
+        let world_a = World::new(true);
+        let state_b = Arc::new(Mutex::new(Server {
+            issuer: ISSUER.to_owned(),
+            ..Server::default()
+        }));
+        let fake_b = hq_server(Arc::clone(&state_b));
+        let server_b = ServerUrl::parse(&fake_b.base).expect("parse").expect("url");
+        let release_a = world_a.hold("after", "/devices/enroll");
+        let (release_b, held_b) = mpsc::channel();
+        lock(&state_b)
+            .holds
+            .insert("after /devices/enroll".to_owned(), held_b);
+        let hq = world_a.hq();
+        let unlocked = Arc::new(AtomicBool::new(true));
+        hq.set_may_work_now({
+            let unlocked = Arc::clone(&unlocked);
+            Arc::new(move || unlocked.load(Ordering::SeqCst))
+        });
+        hq.start().await.expect("starts");
+        hq.set_server(&world_a.fake.base).await.expect("set A");
+        world_a.until_asked("/devices/enroll", 1).await;
+        hq.set_server(&fake_b.base).await.expect("set B");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !fake_b
+            .requests()
+            .iter()
+            .any(|r| r.path == "/devices/enroll")
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        unlocked.store(false, Ordering::SeqCst);
+        drop(release_a);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(release_b);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // First settle() blocks 1s in Server A's `keychain_get` AND fails it
+        // transiently while timing out at 250ms: Server B stays in the queue,
+        // and Server A is re-queued by `spawn_blocking` before releasing
+        // `lifecycle`.
+        *lock(&world_a.platform.keychain_get_delay) = Some(Duration::from_secs(1));
+        world_a
+            .platform
+            .fail_keychain_get
+            .store(true, Ordering::SeqCst);
+        unlocked.store(true, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let first = tokio::time::timeout(Duration::from_millis(250), hq.settle()).await;
+        assert!(first.is_err(), "first settle() must time out promptly");
+        assert!(started.elapsed() < Duration::from_millis(800));
+
+        // Clear faults and run a second settle(): BOTH Server A (re-queued from
+        // the cancelled blocking task) AND Server B (never dropped from queue)
+        // MUST persist!
+        *lock(&world_a.platform.keychain_get_delay) = None;
+        world_a
+            .platform
+            .fail_keychain_get
+            .store(false, Ordering::SeqCst);
+        hq.settle().await;
+        assert!(
+            world_a.kept().is_some(),
+            "in-flight Server A credential must survive cancelled settle() and persist on retry"
+        );
+        assert!(
+            world_a
+                .platform
+                .keychain_get(&keychain_key(&server_b))
+                .expect("keychain")
+                .is_some(),
+            "untried Server B credential must survive cancelled settle() and persist on retry"
+        );
+        assert!(!hq.has_pending_enrolled());
+        hq.shutdown().await;
+    }
+
+    // P1 #5: Protected-store admission expiring DURING a blocking
+    // `keychain_get` aborts persistence with ZERO keychain/filesystem writes
+    // and recovers cleanly upon unlock.
+    {
+        let world = World::new(true);
+        world.holds(PAIRED_TOKEN, "ana.1", None, false);
+        let data_dir = world.platform.data_dir().expect("dir");
+        let server = world.server();
+        databases::Authorization {
+            removed: true,
+            ..Default::default()
+        }
+        .save(&data_dir, &server)
+        .expect("save pre-commit auth");
+        let release = world.hold("after", "/devices/enroll");
+        let hq = world.hq();
+        let unlocked = Arc::new(AtomicBool::new(true));
+        hq.set_may_work_now({
+            let unlocked = Arc::clone(&unlocked);
+            Arc::new(move || unlocked.load(Ordering::SeqCst))
+        });
+        hq.start().await.expect("starts");
+        world.until_asked("/devices/enroll", 1).await;
+        unlocked.store(false, Ordering::SeqCst);
+        drop(release);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(hq.has_pending_enrolled());
+
+        // Lock the store INSIDE `keychain_get` during reconciliation: persistence
+        // MUST abort immediately with ZERO keychain or authorization writes!
+        *lock(&world.platform.on_keychain_get) = Some(Box::new({
+            let unlocked = Arc::clone(&unlocked);
+            move || unlocked.store(false, Ordering::SeqCst)
+        }));
+        unlocked.store(true, Ordering::SeqCst);
+        pass(&hq, Duration::from_secs(31), Duration::from_secs(31)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            world.kept().map(|k| k.token),
+            Some(PAIRED_TOKEN.to_owned()),
+            "locking during keychain_get must prevent keychain_set"
+        );
+        assert!(
+            databases::Authorization::load(&data_dir, &server).removed,
+            "locking during keychain_get must prevent authorization.save"
+        );
+        assert!(
+            hq.has_pending_enrolled(),
+            "credential must remain queued after admission expires mid-read"
+        );
+
+        // Unlock and advance next backoff tick (60s): rotated credential persists!
+        unlocked.store(true, Ordering::SeqCst);
+        pass(&hq, Duration::from_secs(61), Duration::from_secs(61)).await;
+        let restored = status_until(&hq, "persisted after unlock", |s| {
+            s.phase == HqPhase::Paired && !s.databases.is_empty() && enrolled(s)
+        })
+        .await;
+        assert!(restored.databases.iter().any(|db| db.name == "alpha"));
+        assert_ne!(world.kept().expect("kept").token, PAIRED_TOKEN);
+        assert_eq!(world.asked("/devices/enroll").len(), 1);
+        hq.shutdown().await;
+    }
+
+    // P1 #6: Actor-switch rollback where keychain restoration fails MUST NOT
+    // restore the previous actor's `authorization.json` alongside the new
+    // actor's pairing.
+    {
+        let world = World::new(true);
+        let data_dir = world.platform.data_dir().expect("dir");
+        let server = world.server();
+        let ana = Pairing {
+            token: "ana-token".to_owned(),
+            actor_id: "ana".to_owned(),
+            client_id: "ana.1".to_owned(),
+            name: "keeper".to_owned(),
+            bound: None,
+            host: Some("studio".to_owned()),
+            enrolled_host: Some("studio".to_owned()),
+            subject_hash: None,
+        };
+        world
+            .platform
+            .keychain_set(
+                &keychain_key(&server),
+                &serde_json::to_string(&ana).expect("json"),
+            )
+            .expect("set ana");
+        databases::Authorization {
+            removed: false,
+            open: vec!["ana_drive".to_owned()],
+            ..Default::default()
+        }
+        .save(&data_dir, &server)
+        .expect("save ana auth");
+        let mut ana_domains = databases::KeptDomains::default();
+        ana_domains.view.left.push(keeper_accounts::LeftDomainVm {
+            name: "ana_drive".to_owned(),
+            display_name: "Ana".to_owned(),
+            kind: keeper_accounts_api::DomainKind::Personal,
+            unsent: 0,
+            graph_intents: 0,
+            kept: true,
+            left_at_ms: 1,
+        });
+        databases::save_kept_domains(&data_dir, &server, &ana_domains).expect("save ana domains");
+        keeper_core::registry::set_agents_server_url(&data_dir, Some(&server)).expect("set server");
+
+        let hq = world.hq();
+        hq.fail_auth_save_after_write.store(true, Ordering::SeqCst);
+        world
+            .platform
+            .fail_keychain_set_after_write
+            .store(true, Ordering::SeqCst);
+        let bob = Pairing {
+            token: "bob-token".to_owned(),
+            actor_id: "bob".to_owned(),
+            client_id: "bob.1".to_owned(),
+            name: "keeper".to_owned(),
+            bound: None,
+            host: Some("studio".to_owned()),
+            enrolled_host: Some("studio".to_owned()),
+            subject_hash: None,
+        };
+        let mut bob_auth = databases::Authorization {
+            removed: false,
+            open: vec!["bob_drive".to_owned()],
+            ..Default::default()
+        };
+        let err = hq.commit_pairing_and_auth(&data_dir, &server, &bob, &mut bob_auth, false);
+        assert!(
+            err.is_err(),
+            "injected authorization.save failure must fail"
+        );
+
+        // Keychain holds Bob (rollback failed!), `domains.json` stays reset,
+        // Ana's kept marker was migrated to `waiting-stale.json`, and
+        // `authorization.json` was forgotten (fails closed: open = []) so
+        // Ana's `ana_drive` is NEVER mixed with Bob's pairing!
+        assert_eq!(
+            world.kept().map(|k| k.actor_id),
+            Some("bob".to_owned()),
+            "Bob's credential remained in keychain when rollback failed"
+        );
+        assert!(
+            databases::Authorization::load(&data_dir, &server)
+                .open
+                .is_empty(),
+            "failed rollback MUST NOT restore Ana's authorization.json alongside Bob's pairing"
+        );
+        assert!(
+            databases::load_domains(&data_dir, &server).left.is_empty(),
+            "failed rollback must keep domains.json reset for Bob"
+        );
+        assert!(
+            databases::WaitingStale::load(&data_dir, &server)
+                .expect("stale")
+                .is_stale("ana_drive", "ana"),
+            "Ana's kept marker must remain migrated in waiting-stale.json"
+        );
+
+        // Even an offline restart with a replica on disk for `ana_drive` must
+        // refuse offline `domain_here("ana_drive")` under Bob's pairing!
+        world
+            .platform
+            .fail_keychain_set
+            .store(false, Ordering::SeqCst);
+        let rep = databases::replica(&data_dir, &server, "ana_drive", "bob");
+        std::fs::create_dir_all(rep.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&rep, b"").expect("touch replica");
+        let _hold_discovery = world.hold("before", "/databases");
+        let offline_hq = world.hq();
+        offline_hq.start().await.expect("offline starts");
+        assert!(
+            offline_hq.domain_here("ana_drive").is_none(),
+            "offline restart after failed rollback MUST NOT authorize Ana's drive under Bob"
+        );
+        offline_hq.shutdown().await;
         hq.shutdown().await;
     }
 }
