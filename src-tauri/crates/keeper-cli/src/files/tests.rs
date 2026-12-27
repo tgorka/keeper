@@ -4640,3 +4640,223 @@ fn cli_check_and_release_mode_sanitize_restricted_flush_and_round_errors() {
         );
     }
 }
+
+#[tokio::test]
+async fn shut_call_public_mkdir_sanitizes_unrelated_hidden_flush_and_round_errors() {
+    use keeper_runtime::Relayed;
+    use keeper_runtime_api::Door as WireDoor;
+    use sha2::{Digest as _, Sha256};
+
+    let state = TempDir::new().expect("state");
+    let folder = TempDir::new().expect("folder");
+    let server = FilesServer::new(DOMAIN);
+    server.set_objects(|_| true);
+    let root = server.create_drive("owner", "main");
+
+    let sec_v1 = b"---\ntags: [private]\n---\nshut mkdir diary v1\n";
+    let sec_v2 = b"---\ntags: [private]\n---\nshut mkdir diary v2\n";
+    let sec_v1_cid = format!("sha256:{:x}", Sha256::digest(sec_v1));
+    let sec_v2_cid = format!("sha256:{:x}", Sha256::digest(sec_v2));
+    let sec_id = server.create_file(
+        "owner",
+        &root,
+        "secret-diary.md",
+        &sec_v1_cid,
+        sec_v1.len() as u64,
+    );
+
+    let replica = FilesReplica::new(Arc::clone(&server), "a", "a.c", Role::Editor);
+    for unit in keeper_files::units(DOMAIN, "a", "a.c") {
+        replica.subscribe(unit).expect("subscribe");
+    }
+    replica.pull();
+
+    let layout = Layout::under(state.path());
+    let source = replica.source(DOMAIN);
+    {
+        let files = Files::new(SERVER_URL, source.clone(), None, &layout)
+            .expect("files")
+            .without_passes();
+        files.subscribe_drives().expect("drives");
+        replica.pull();
+        files.stage_bytes(sec_v1).expect("stage v1");
+        files.stage_bytes(sec_v2).expect("stage v2");
+        files.set_folder("main", folder.path()).expect("set_folder");
+    }
+
+    // Advance `secret-diary.md` on the server to revision 2 so a queued Replace expecting
+    // revision 1 produces a real `Outcome::Conflict` receipt and hits `put.rs:2103`
+    // `FilesError::Storage("no free conflict name for secret-diary\0.md")`.
+    server.replace_file("owner", &sec_id, &sec_v2_cid, sec_v2.len() as u64);
+    replica.pull();
+
+    let flush_req_id = "01J00000000000000000000CF3";
+    let round_secret = "secret-round-01J00000000000000000BROK03";
+    let queue_json = json!([
+        {
+            "request_id": flush_req_id,
+            "drive": "main",
+            "op": {
+                "op": "replace",
+                "entry_id": sec_id,
+                "expected_revision": "1",
+                "parent_id": root,
+                "name": "secret-diary\u{0000}.md"
+            },
+            "content_id": sec_v1_cid,
+            "size": sec_v1.len(),
+            "mtime_ms": 1000,
+            "body": null,
+            "written": true,
+            "domain": DOMAIN,
+            "membership": 0
+        }
+    ]);
+    fs::write(&layout.queue_file, queue_json.to_string()).expect("write queue");
+
+    // Install a SQLite trigger on `drives` updates so `on_round_after_flush()` fails with a
+    // `FilesError::Storage` message embedding `round_secret` while `files.mkdir` still succeeds.
+    {
+        let conn = rusqlite::Connection::open(&layout.local_db).expect("open files.sqlite");
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER test_fail_round BEFORE UPDATE ON drives \
+             BEGIN SELECT RAISE(ABORT, '{round_secret}'); END;"
+        ))
+        .expect("install round_error trigger");
+    }
+
+    let make_binding = || {
+        let s = source.clone();
+        let l = layout.clone();
+        keeper_files::module::FilesBinding {
+            server: SERVER_URL.to_owned(),
+            domain: DOMAIN.to_owned(),
+            open: Arc::new(move || {
+                Files::new(SERVER_URL, s.clone(), None, &l)
+                    .map(Files::without_passes)
+                    .map_err(|e| e.to_string())
+            }),
+        }
+    };
+
+    // 1. Standalone CLI path (`compose::build_files_cli` + `Shut::call` on public `files.mkdir`).
+    let door = crate::shut::door(state.path(), vec![make_binding()]);
+    let (_, cli_dispatcher) = crate::compose::build_files_cli(
+        crate::graph::serve_config(state.path()),
+        Some(SERVER_URL),
+        Vec::new(),
+        Vec::new(),
+        vec![make_binding()],
+        &door,
+    )
+    .expect("build_files_cli");
+    let shut = Arc::new(crate::shut::Shut {
+        door: door.clone(),
+        server: SERVER_URL.to_owned(),
+        sources: vec![source.clone()],
+    });
+    let reply = Arc::clone(&shut)
+        .call(
+            &cli_dispatcher,
+            "files.mkdir",
+            json!({
+                "target": {"server": SERVER_URL, "domain": DOMAIN},
+                "drive": "main",
+                "path": "public-folder-cli",
+            }),
+        )
+        .await
+        .expect("Shut::call files.mkdir");
+    assert_eq!(reply["outcome"], json!("created"), "{reply}");
+    assert_eq!(
+        reply["flush_error"]["code"],
+        json!("storage"),
+        "expected sanitized flush_error: {reply}"
+    );
+    assert_eq!(
+        reply["round_error"]["code"],
+        json!("storage"),
+        "expected sanitized round_error: {reply}"
+    );
+    let reply_text = reply.to_string();
+    for forbidden in ["secret-diary", sec_id.as_str(), flush_req_id, round_secret] {
+        assert!(
+            !reply_text.contains(forbidden),
+            "Shut::call (build_files_cli) files.mkdir leaked {forbidden}: {reply}"
+        );
+    }
+
+    // 2. Plain dispatcher (`compose::build_searching`, without `build_files_cli`) through
+    // `Shut::call` AND direct wire `relayed` call must both sanitize `flush_error`/`round_error`.
+    let (_, plain_dispatcher) = crate::compose::build_searching(
+        crate::graph::serve_config(state.path()),
+        Some(SERVER_URL),
+        Vec::new(),
+        Vec::new(),
+        vec![make_binding()],
+        None,
+        Some(&door),
+    )
+    .expect("build_searching");
+    let reply_plain = Arc::clone(&shut)
+        .call(
+            &plain_dispatcher,
+            "files.mkdir",
+            json!({
+                "target": {"server": SERVER_URL, "domain": DOMAIN},
+                "drive": "main",
+                "path": "public-folder-plain",
+            }),
+        )
+        .await
+        .expect("Shut::call plain files.mkdir");
+    assert_eq!(reply_plain["outcome"], json!("created"), "{reply_plain}");
+    assert_eq!(
+        reply_plain["flush_error"]["code"],
+        json!("storage"),
+        "{reply_plain}"
+    );
+    assert_eq!(
+        reply_plain["round_error"]["code"],
+        json!("storage"),
+        "{reply_plain}"
+    );
+    let plain_text = reply_plain.to_string();
+    for forbidden in ["secret-diary", sec_id.as_str(), flush_req_id, round_secret] {
+        assert!(
+            !plain_text.contains(forbidden),
+            "Shut::call (build_searching) files.mkdir leaked {forbidden}: {reply_plain}"
+        );
+    }
+
+    let reply_wire = plain_dispatcher
+        .relayed(
+            Relayed::Wire(WireDoor::Cli),
+            "files.mkdir",
+            json!({
+                "target": {"server": SERVER_URL, "domain": DOMAIN},
+                "drive": "main",
+                "path": "public-folder-wire",
+            }),
+        )
+        .await
+        .expect("wire files.mkdir");
+    assert_eq!(reply_wire["outcome"], json!("created"), "{reply_wire}");
+    assert_eq!(
+        reply_wire["flush_error"]["code"],
+        json!("storage"),
+        "{reply_wire}"
+    );
+    assert_eq!(
+        reply_wire["round_error"]["code"],
+        json!("storage"),
+        "{reply_wire}"
+    );
+    let wire_text = reply_wire.to_string();
+    for forbidden in ["secret-diary", sec_id.as_str(), flush_req_id, round_secret] {
+        assert!(
+            !wire_text.contains(forbidden),
+            "wire files.mkdir leaked {forbidden}: {reply_wire}"
+        );
+    }
+}

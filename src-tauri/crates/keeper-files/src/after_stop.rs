@@ -2109,8 +2109,10 @@ impl Files {
                 }
                 self.local_disk_is_open(&hold.file.drive, &hold.file.path, hold.file.size)
             }
-            HeldWhy::Back => self.local_disk_if_present_is_open(&hold.file.drive, &hold.file.path),
-            HeldWhy::Missing | HeldWhy::Folder => Ok(true),
+            HeldWhy::Back | HeldWhy::Missing => {
+                self.local_disk_if_present_is_open(&hold.file.drive, &hold.file.path)
+            }
+            HeldWhy::Folder => Ok(true),
             HeldWhy::Unread => Ok(false),
         }
     }

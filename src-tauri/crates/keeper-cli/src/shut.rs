@@ -78,12 +78,14 @@ impl Shut {
         blocking(move || this.admit(spec, &of, &asked)).await?;
         let reads = spec.effect == Effect::Read;
         let relay = (reads && !WHOLE.contains(&id)) || id == "files.restore";
-        let answer = if relay {
+        let reply = if relay {
             let caller = Relayed::Wire(WireDoor::Cli);
-            dispatcher.relayed(caller, id, input).await?
+            dispatcher.relayed(caller, id, input).await
         } else {
-            dispatcher.call(id, input).await?
+            dispatcher.call(id, input).await
         };
+        let mut answer = reply.map_err(keeper_files::module::sanitize_restricted_op_error)?;
+        keeper_files::module::sanitize_restricted_maintenance_value(&mut answer);
         blocking(move || {
             let told = self.door.without(&self.server, &source, answer);
             match told.map_err(|error| unknown(&error))? {
@@ -192,5 +194,61 @@ mod tests {
             .expect_err("undeclared must fail closed");
         assert_eq!(err.code, ErrorCode::Refused);
         assert_eq!(err.reason, keeper_private::CODE);
+    }
+
+    #[test]
+    fn restricted_maintenance_sanitizer_strips_raw_errors_and_preserves_private() {
+        let mut value = json!({
+            "outcome": "created",
+            "flush_error": {
+                "ok": false,
+                "code": "storage",
+                "error": "storage: no free conflict name for secret-diary.md",
+                "detail": {"entry_id": "01J00000000000000000SECRET"}
+            },
+            "round_error": {
+                "ok": false,
+                "code": keeper_private::CODE,
+                "error": keeper_private::SENTENCE,
+                "detail": {"extra": "drop"}
+            },
+            "nested": {
+                "flushError": {
+                    "ok": false,
+                    "code": "row",
+                    "error": "entry 01J00000000000000000BROKEN missing"
+                },
+                "roundError": ["domain: secret-path.md failed"]
+            }
+        });
+        keeper_files::module::sanitize_restricted_maintenance_value(&mut value);
+        assert_eq!(
+            value["flush_error"],
+            json!({
+                "ok": false,
+                "code": "storage",
+                "error": "local storage operation failed"
+            })
+        );
+        assert_eq!(
+            value["round_error"],
+            json!({
+                "ok": false,
+                "code": keeper_private::CODE,
+                "error": keeper_private::SENTENCE
+            })
+        );
+        assert_eq!(
+            value["nested"]["flushError"],
+            json!({
+                "ok": false,
+                "code": "row",
+                "error": "replica row could not be read"
+            })
+        );
+        assert_eq!(
+            value["nested"]["roundError"],
+            json!(["maintenance operation failed"])
+        );
     }
 }

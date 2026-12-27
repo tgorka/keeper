@@ -4492,8 +4492,8 @@ fn non_taggable_symlink_fails_closed_in_card_stats_and_holds() {
         "DELETE FROM materialized WHERE entry_id = '{pin_only_id}'"
     ));
 
-    // Replace non-taggable `photo.png` and `pin-only.png` with symlinks on Unix (or remove on
-    // non-Unix).
+    // Replace non-taggable `photo.png` and `pin-only.png` with symlinks on Unix (or remove
+    // `photo.png` and replace `pin-only.png` with a present non-regular directory on non-Unix).
     #[cfg(unix)]
     {
         fs::remove_file(h.path("photo.png")).unwrap();
@@ -4505,6 +4505,7 @@ fn non_taggable_symlink_fails_closed_in_card_stats_and_holds() {
     {
         fs::remove_file(h.path("photo.png")).unwrap();
         fs::remove_file(h.path("pin-only.png")).unwrap();
+        fs::create_dir(h.path("pin-only.png")).unwrap();
     }
 
     let door = keeper_private::Door::new(None, Arc::new(MapTexts(HashMap::new())));
@@ -4538,4 +4539,104 @@ fn non_taggable_symlink_fails_closed_in_card_stats_and_holds() {
         matches!(res, Err(crate::FilesError::Private)),
         "named choose_held on symlinked non-taggable photo.png must refuse with Private, got {res:?}"
     );
+}
+
+#[test]
+fn missing_hold_reappearing_as_symlink_or_private_is_hidden_behind_door() {
+    use std::collections::HashMap;
+
+    struct MapTexts(HashMap<String, Vec<u8>>);
+    impl keeper_private::Texts for MapTexts {
+        fn here(&self, _: keeper_private::At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            self.0.get(content).cloned()
+        }
+        fn fetch(
+            &self,
+            _: keeper_private::At<'_>,
+            content: &str,
+            _: u64,
+            _: u64,
+        ) -> Option<Vec<u8>> {
+            self.0.get(content).cloned()
+        }
+    }
+
+    let mut h = Here::pinned(false);
+    let mut texts: HashMap<String, Vec<u8>> = HashMap::new();
+
+    let absent_bytes = b"open absent original\n".to_vec();
+    let priv_bytes = b"open before missing private\n".to_vec();
+    let sym_bytes = b"open before missing symlink\n".to_vec();
+    let target_bytes = b"ordinary target\n".to_vec();
+    for b in [&absent_bytes, &priv_bytes, &sym_bytes, &target_bytes] {
+        texts.insert(cid(b), b.clone());
+    }
+    h.world.file("z-missing-absent.md", &absent_bytes);
+    h.world.file("z-missing-priv.md", &priv_bytes);
+    h.world.file("z-missing-symlink.md", &sym_bytes);
+    h.world.file("target.md", &target_bytes);
+    h.passes(2);
+
+    // Remove all three before a simulated stop while offline so post-stop look records all three
+    // as `HeldWhy::Missing` (not fetched back yet).
+    fs::remove_file(h.path("z-missing-absent.md")).unwrap();
+    fs::remove_file(h.path("z-missing-priv.md")).unwrap();
+    fs::remove_file(h.path("z-missing-symlink.md")).unwrap();
+    h.stop();
+    h.offline(true);
+    h.passes(4);
+
+    // Confirm all three are indeed `HeldWhy::Missing` in the unrestricted view.
+    let raw_held = h.dev.files.held_files(DRIVE).unwrap().expect("raw held");
+    let raw_missing: Vec<&str> = raw_held
+        .lines
+        .iter()
+        .filter(|line| line.why == HeldWhy::Missing)
+        .map(|line| line.path.as_str())
+        .collect();
+    assert_eq!(
+        raw_missing,
+        vec![
+            "z-missing-absent.md",
+            "z-missing-priv.md",
+            "z-missing-symlink.md"
+        ],
+        "expected three Missing holds before reappearance: {raw_held:?}"
+    );
+
+    // Before the next walk, `z-missing-priv.md` reappears on disk as a `#private` file and
+    // `z-missing-symlink.md` reappears as a symlink (or directory on non-Unix); `z-missing-absent.md`
+    // stays truly absent.
+    fs::write(
+        h.path("z-missing-priv.md"),
+        b"---\ntags: [private]\n---\nreappeared private\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(h.path("target.md"), h.path("z-missing-symlink.md")).unwrap();
+    #[cfg(not(unix))]
+    fs::create_dir(h.path("z-missing-symlink.md")).unwrap();
+
+    let door = keeper_private::Door::new(None, Arc::new(MapTexts(texts)));
+    let limited = h.opened().without_passes().behind(&door);
+
+    let held = limited.held_files(DRIVE).unwrap().expect("limited held");
+    assert_eq!(
+        held.missing, 1,
+        "reappeared symlink/private Missing holds must be excluded: {held:?}"
+    );
+    let shown: Vec<&str> = held.lines.iter().map(|line| line.path.as_str()).collect();
+    assert_eq!(
+        shown,
+        vec!["z-missing-absent.md"],
+        "only truly absent Missing hold should remain visible: {held:?}"
+    );
+
+    for hidden in ["z-missing-priv.md", "z-missing-symlink.md"] {
+        let res = limited.choose_held(DRIVE, Some(hidden), HeldChoice::Theirs, None);
+        assert!(
+            matches!(res, Err(crate::FilesError::Private)),
+            "named choose_held on reappeared {hidden} must refuse with Private, got {res:?}"
+        );
+    }
 }

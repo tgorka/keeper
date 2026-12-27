@@ -319,6 +319,11 @@ pub struct FilesModule {
     /// block reads behind active uploads; enabled only for standalone one-shot
     /// `keeper-cli` invocations that close the replica immediately on return.
     flush_on_read: bool,
+    /// Whether write-verb maintenance (`flushed`, `flush_error`, `round`,
+    /// `round_error`) is filtered and sanitized through [`Self::door`] even for
+    /// local callers (standalone `keeper-cli`, where local dispatch stands in
+    /// for a restricted CLI invocation).
+    restrict_maintenance: bool,
     /// What stands between these drives and whoever is not the person.
     door: Door,
 }
@@ -334,6 +339,7 @@ impl FilesModule {
             editing: false,
             text_access: None,
             flush_on_read: false,
+            restrict_maintenance: false,
             door: Door::unread(),
         }
     }
@@ -368,6 +374,15 @@ impl FilesModule {
     #[must_use]
     pub fn flush_on_read(mut self) -> Self {
         self.flush_on_read = true;
+        self
+    }
+
+    /// Filter and sanitize write-verb maintenance output (`flushed`,
+    /// `flush_error`, `round`, `round_error`) through [`Self::door`] even for
+    /// local callers (used by standalone `keeper-cli`).
+    #[must_use]
+    pub fn restrict_maintenance(mut self) -> Self {
+        self.restrict_maintenance = true;
         self
     }
 
@@ -575,6 +590,106 @@ pub fn restricted_command_failure(error: &FilesError) -> Value {
         }
         _ => failure_answer(error),
     }
+}
+
+/// Generic non-identifying sentence for a maintenance error code when
+/// sanitizing a serialized maintenance error object at a restricted boundary.
+fn restricted_sentence_for_code(code: &str) -> &'static str {
+    match code {
+        "offline" => "offline",
+        "unanswered" => "sent; no receipt yet",
+        "storage" => "local storage operation failed",
+        "row" => "replica row could not be read",
+        "marked" => "file mark prevented update",
+        "local" => "local files operation refused",
+        "declined" => "release declined by drive mode",
+        _ => "files operation failed",
+    }
+}
+
+/// Sanitize a single maintenance error JSON value (`flush_error`,
+/// `round_error`, `flushError`, `roundError`) at a restricted boundary so
+/// unverified storage, conflict, or row strings cannot carry hidden filenames
+/// or entry identifiers, while preserving explicit `private` refusals
+/// verbatim.
+fn sanitize_maintenance_error_entry(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let code = map.get("code").and_then(Value::as_str).map(str::to_owned);
+            if code.as_deref() == Some(keeper_private::CODE) {
+                map.clear();
+                map.insert("ok".to_owned(), Value::Bool(false));
+                map.insert(
+                    "code".to_owned(),
+                    Value::String(keeper_private::CODE.to_owned()),
+                );
+                map.insert(
+                    "error".to_owned(),
+                    Value::String(keeper_private::SENTENCE.to_owned()),
+                );
+                return;
+            }
+            let code = code.unwrap_or_else(|| "storage".to_owned());
+            let sentence = restricted_sentence_for_code(&code);
+            map.clear();
+            map.insert("ok".to_owned(), Value::Bool(false));
+            map.insert("code".to_owned(), Value::String(code));
+            map.insert("error".to_owned(), Value::String(sentence.to_owned()));
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_maintenance_error_entry(item);
+            }
+        }
+        Value::String(_) => {
+            *value = Value::String("maintenance operation failed".to_owned());
+        }
+        _ => {}
+    }
+}
+
+/// Walk a restricted operation reply and sanitize any attached maintenance
+/// error fields (`flush_error`, `round_error`, `flushError`, `roundError`)
+/// so background flush or round failures never carry raw filenames or entry
+/// identifiers across a restricted boundary.
+pub fn sanitize_restricted_maintenance_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if matches!(
+                    key.as_str(),
+                    "flush_error" | "round_error" | "flushError" | "roundError"
+                ) {
+                    sanitize_maintenance_error_entry(val);
+                } else {
+                    sanitize_restricted_maintenance_value(val);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_restricted_maintenance_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sanitize a restricted [`OpError`] returned across a restricted boundary:
+/// preserves explicit `private` refusals verbatim and replaces raw `storage`,
+/// `row`, and `marked` messages with generic non-identifying sentences.
+#[must_use]
+pub fn sanitize_restricted_op_error(mut error: OpError) -> OpError {
+    if error.reason == keeper_private::CODE {
+        error.detail = keeper_private::SENTENCE.to_owned();
+        error.data = None;
+        return error;
+    }
+    if matches!(error.reason.as_str(), "storage" | "row" | "marked") {
+        error.detail = restricted_sentence_for_code(&error.reason).to_owned();
+        error.data = None;
+    }
+    error
 }
 
 /// `error` as an operation's error: its reason is the code 116.4's verbs
@@ -1143,6 +1258,57 @@ pub fn call(
     Ok(answer)
 }
 
+/// Restricted counterpart of [`call`] for wire callers and restricted CLI
+/// compositions: runs maintenance (`flush`, `on_round_after_flush`) and `verb`
+/// on the full `maintenance` handle while filtering `flushed` and `round`
+/// through `view` and sanitizing any `flush_error`, `round_error`, or
+/// unverified command error.
+fn call_restricted(
+    maintenance: &Files,
+    view: &Files,
+    verb: impl FnOnce(&Files) -> Result<Value, OpError>,
+) -> Result<Value, OpError> {
+    // A log that goes with them is told to nobody (D-94), and a restricted
+    // view sees only puts its replica lets out.
+    let visible_ids: HashSet<String> = view
+        .pending()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|put| !is_for_logs(&put.drive))
+        .map(|put| put.request_id)
+        .collect();
+    let (flushed, flush_error) = match maintenance.flush() {
+        Ok(reports) => {
+            let told: Vec<Value> = reports
+                .iter()
+                .filter(|report| visible_ids.contains(&report.request_id))
+                .map(put_answer)
+                .filter(|answer| view.source.replica.lets_out(answer))
+                .collect();
+            (told, None)
+        }
+        Err(e) => (Vec::new(), Some(restricted_maintenance_failure(&e))),
+    };
+    let at = json!(view.at());
+    let round = match maintenance.on_round_after_flush() {
+        Ok(report) => view
+            .filter_round_report(report)
+            .map_err(|error| restricted_maintenance_failure(&error)),
+        Err(error) => Err(restricted_maintenance_failure(&error)),
+    };
+    let mut answer = verb(maintenance).map_err(sanitize_restricted_op_error)?;
+    answer["at"] = at;
+    answer["flushed"] = json!(flushed);
+    if let Some(flush_error) = flush_error {
+        answer["flush_error"] = flush_error;
+    }
+    match round {
+        Ok(round) => answer["round"] = json!(round),
+        Err(error) => answer["round_error"] = error,
+    }
+    Ok(answer)
+}
+
 /// Fast read wrapper for read-only verbs: never flushes pending puts and never
 /// runs `files.on_round()` (both are owned by the background round/write-back
 /// loops, write verbs, and `blocking_read`'s non-blocking background flush),
@@ -1253,6 +1419,10 @@ struct For(Option<Door>);
 impl For {
     fn reading(door: &Door, caller: &Caller) -> Self {
         Self((!caller.is_local()).then(|| door.clone()))
+    }
+
+    fn maintenance(door: &Door, caller: &Caller, restrict_maintenance: bool) -> Self {
+        Self((restrict_maintenance || !caller.is_local()).then(|| door.clone()))
     }
 
     /// Prepare `asked` against the full `files`, returning a restricted view
@@ -1458,27 +1628,44 @@ where
     .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
 }
 
-/// [`opened`], `verb` run through [`call`].
+/// [`opened`], `verb` run through [`call`] (or [`call_restricted`] when
+/// `whom` carries a door).
 async fn blocking<F>(
     bindings: &Arc<Vec<FilesBinding>>,
     target: DomainTarget,
     run_round: bool,
+    whom: For,
     verb: F,
 ) -> Result<Value, OpError>
 where
     F: FnOnce(&Files) -> Result<Value, OpError> + Send + 'static,
 {
-    opened(bindings, target, For(None), move |files| {
+    let bindings = Arc::clone(bindings);
+    tokio::task::spawn_blocking(move || {
+        let binding = chosen(&bindings, &target)?;
+        let raw = (binding.open)()
+            .map_err(|sentence| OpError::new(ErrorCode::Unavailable, "not_open", sentence))?
+            .without_logs();
         if !run_round {
             // A read on a node must not flush puts left by a previous writer.
-            let mut answer = verb(files)?;
-            answer["at"] = json!(files.at());
+            let mut answer = match &whom.0 {
+                Some(_) => verb(&raw).map_err(sanitize_restricted_op_error)?,
+                None => verb(&raw)?,
+            };
+            answer["at"] = json!(raw.at());
             answer["flushed"] = json!([]);
             return Ok(answer);
         }
-        call(files, verb)
+        match &whom.0 {
+            Some(door) => {
+                let view = raw.view_behind(door);
+                call_restricted(&raw, &view, verb)
+            }
+            None => call(&raw, verb),
+        }
     })
     .await
+    .map_err(|e| OpError::new(ErrorCode::Internal, "client.error", e.to_string()))?
 }
 
 /// [`opened`], `verb` run through [`call_read`] (no synchronous flush, no
@@ -1634,16 +1821,23 @@ impl Module for FilesModule {
     fn bind(&self, bindings: &mut Bindings) {
         let run_round = !matches!(self.evidence, Evidence::Node(_));
         let flush_on_read = self.flush_on_read;
+        let restrict_maintenance = self.restrict_maintenance;
         /// Bind `$id` as `$method` (its class's facade): open the asked
-        /// domain and run `$verb` on the decoded input through [`call`].
+        /// domain and run `$verb` on the decoded input through [`call`] (or
+        /// [`call_restricted`] for wire callers / restricted CLI compositions).
         macro_rules! bind {
             ($method:ident, $witness:ty, $id:literal, $input:ty, $verb:path) => {{
                 let held = Arc::clone(&self.bindings);
-                bindings.$method($id, move |_: CallContext<$witness>, input: $input| {
+                let door = self.door.clone();
+                bindings.$method($id, move |ctx: CallContext<$witness>, input: $input| {
                     let held = Arc::clone(&held);
+                    let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                     async move {
                         let target = input.target.clone();
-                        blocking(&held, target, run_round, move |files| $verb(files, &input)).await
+                        blocking(&held, target, run_round, whom, move |files| {
+                            $verb(files, &input)
+                        })
+                        .await
                     }
                 });
             }};
@@ -1856,9 +2050,10 @@ impl Module for FilesModule {
             move |ctx: CallContext<Write>, input: RestoreInput| {
                 let (held, door) = (Arc::clone(&held), door.clone());
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 async move {
                     let dom = input.target.clone();
-                    blocking(&held, dom, run_round, move |files| {
+                    blocking(&held, dom, run_round, whom, move |files| {
                         if wire {
                             let at = target(
                                 input.drive.as_ref(),
@@ -1900,7 +2095,7 @@ impl Module for FilesModule {
                     let input: StartRemovalInput =
                         serde_json::from_value(raw).map_err(|e| usage(&e.to_string()))?;
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, For(None), move |files| {
                         versions::start_removal(files, &input)
                     })
                     .await
@@ -1916,17 +2111,18 @@ impl Module for FilesModule {
             review::preview_reversal
         );
         // Only keeper's own window says that its editor wrote the bytes.
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         let editing = self.editing;
         bindings.write(
             "files.put",
             move |ctx: CallContext<Write>, mut input: PutInput| {
                 let held = Arc::clone(&held);
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 input.written &= editing && !wire;
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         put_as(files, &input, wire)
                     })
                     .await
@@ -1937,15 +2133,16 @@ impl Module for FilesModule {
         // A wire caller never moves or deletes a drive's root: named by
         // path it is refused before the write mode (`wire_refuse`); named
         // by its entry id, here, where the replica is read.
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.move",
             move |ctx: CallContext<Write>, input: MoveInput| {
                 let held = Arc::clone(&held);
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         if wire {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;
@@ -1956,15 +2153,16 @@ impl Module for FilesModule {
                 }
             },
         );
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.delete",
             move |ctx: CallContext<Write>, input: DeleteInput| {
                 let held = Arc::clone(&held);
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 async move {
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         if wire {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;
@@ -1977,11 +2175,12 @@ impl Module for FilesModule {
         );
         // A result handed in is a program's: from the socket alone, where the
         // host keeps its place and its sources (D-80).
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.hand_in",
             move |ctx: CallContext<Write>, input: HandInInput| {
                 let held = Arc::clone(&held);
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 let refused = if ctx.caller().is_local() {
                     Err(hand_in::elsewhere())
                 } else {
@@ -1990,7 +2189,7 @@ impl Module for FilesModule {
                 async move {
                     refused?;
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         hand_in::hand_in(files, &input)
                     })
                     .await
@@ -2000,12 +2199,13 @@ impl Module for FilesModule {
         // A wire caller's proposal (`files.propose`, or `files.put`,
         // `files.move` or `files.delete` proposed through it) is bounded
         // before the domain is opened, and never moves or deletes a root.
-        let held = Arc::clone(&self.bindings);
+        let (held, door) = (Arc::clone(&self.bindings), self.door.clone());
         bindings.write(
             "files.propose",
             move |ctx: CallContext<Write>, input: ProposeInput| {
                 let held = Arc::clone(&held);
                 let wire = !ctx.caller().is_local();
+                let whom = For::maintenance(&door, ctx.caller(), restrict_maintenance);
                 let bound = if wire {
                     wire_proposal_bound(input.content.as_deref())
                 } else {
@@ -2015,7 +2215,7 @@ impl Module for FilesModule {
                 async move {
                     bound?;
                     let target = input.target.clone();
-                    blocking(&held, target, run_round, move |files| {
+                    blocking(&held, target, run_round, whom, move |files| {
                         if wire && places {
                             let (drive, entry) = (input.drive.as_ref(), input.entry.as_ref());
                             not_a_root(files, drive, entry, input.path.as_ref())?;
