@@ -15,6 +15,8 @@ import {
   useRef,
   useState,
 } from "react";
+import { useUnkeptFile } from "@/lib/close-edits";
+import { HeldWords } from "@/lib/kept-texts";
 import type {
   PassageComment,
   PassageSelection,
@@ -96,6 +98,30 @@ export function CommentsPanel({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   // Hold the selection that opened the composer so moving focus into the textarea never drops it.
   const [draftSelection, setDraftSelection] = useState<PassageSelection | null>(selection);
+  /** Owned recovery value for an unfinished passage-comment composer draft (survives stop/restart). */
+  const heldDraftRef = useRef<HeldWords | null>(null);
+  const draftVersionRef = useRef(0);
+  const noteRef = useRef(note);
+  noteRef.current = note;
+
+  useUnkeptFile(composing && note.trim() !== "", `comment-draft:${fileLink}`, "comments");
+
+  // Loosen any unfinished composer draft when switching files or unmounting the comments panel.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset holder when the commented file changes.
+  useEffect(() => {
+    return () => {
+      if (noteRef.current.trim() !== "") {
+        heldDraftRef.current?.loosen();
+      }
+      heldDraftRef.current = null;
+      draftVersionRef.current = 0;
+    };
+  }, [fileLink]);
+
+  const settleDraft = () => {
+    draftVersionRef.current += 1;
+    heldDraftRef.current?.saved(draftVersionRef.current);
+  };
 
   useEffect(() => {
     if (selection !== null) {
@@ -114,6 +140,26 @@ export function CommentsPanel({
 
   const formatted = useMemo(() => formatCommentsDraft(comments), [comments]);
 
+  const updateNote = (next: string) => {
+    noteRef.current = next;
+    setNote(next);
+    draftVersionRef.current += 1;
+    if (next.trim() === "") {
+      heldDraftRef.current?.saved(draftVersionRef.current);
+      return;
+    }
+    heldDraftRef.current ??= new HeldWords(
+      "comments:draft",
+      fileLink,
+      () => `Comment draft on ${fileName}`,
+    );
+    const rescued =
+      activeSelection !== null
+        ? `${formatAnchor(activeSelection.anchor)}: "${activeSelection.quote}"\n${next}`
+        : next;
+    heldDraftRef.current.rescue(rescued, draftVersionRef.current, true);
+  };
+
   const submitComment = () => {
     const trimmed = note.trim();
     if (activeSelection === null || trimmed === "") return;
@@ -126,6 +172,8 @@ export function CommentsPanel({
       note: trimmed,
     });
     const nextCount = comments.length + 1;
+    settleDraft();
+    noteRef.current = "";
     setNote("");
     onComposingChange(false);
     setErrorMessage(null);
@@ -149,6 +197,8 @@ export function CommentsPanel({
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
+      settleDraft();
+      noteRef.current = "";
       setNote("");
       onComposingChange(false);
     }
@@ -240,7 +290,7 @@ export function CommentsPanel({
                 className="journey-comments-input"
                 placeholder="Write a comment on this passage…"
                 value={note}
-                onChange={(e) => setNote(e.target.value)}
+                onChange={(e) => updateNote(e.target.value)}
                 onKeyDown={onInputKeyDown}
               />
               <div className="journey-comments-composer-actions">
@@ -255,6 +305,8 @@ export function CommentsPanel({
                   type="button"
                   className="journey-viewer-button"
                   onClick={() => {
+                    settleDraft();
+                    noteRef.current = "";
                     setNote("");
                     onComposingChange(false);
                   }}

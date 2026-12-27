@@ -14,7 +14,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_keeper-cli");
 /// server it names is nobody's.
 fn refused(args: &[&str]) -> String {
     let state = tempfile::tempdir().expect("a state");
-    let out = Command::new(BIN)
+    let out = crate::own_home::alone(Command::new(BIN))
         .args(["--json", "files", "--state"])
         .arg(state.path())
         .args(["--url", "http://127.0.0.1:9", "--database", "alpha"])
@@ -22,6 +22,7 @@ fn refused(args: &[&str]) -> String {
         .args(["undo-burst", "--drive", "main"])
         .args(args)
         .env_clear()
+        .envs(crate::own_home::vars())
         .env("TZ", "America/New_York")
         .env("KEEPER_FILES_TOKEN", "t0ken")
         .stdin(Stdio::null())

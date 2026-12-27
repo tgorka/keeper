@@ -9,12 +9,25 @@ import { foldFlagsCookie, persistFold, readFoldFlags } from "@/lib/stores/fold-c
 export interface RoomAsked {
   /** How wide the view is at least, in CSS px. A map without a stone for that opens it in full screen. */
   readonly width: number;
+  /** Preferred face width where the map has room for it, in CSS px; falls back to `width`. */
+  readonly prefer?: number;
+  /** How high the pane under the bar has to be, in CSS px (320 for one column, 420 for two). */
+  readonly height?: number;
 }
 
 /** What a view of one column asks: its rows with their buttons, as they are in a window of 800 px. */
 const ONE_COLUMN: RoomAsked = { width: 640 };
 
+/** What a two-column view asks: prefers 900 px where it fits, falls back to 768 px, with a 420 px pane floor under the bar. */
+const TWO_COLUMNS: RoomAsked = { width: 768, prefer: 900, height: 420 };
+
 export const ROOMS = {
+  inbox: TWO_COLUMNS,
+  archive: TWO_COLUMNS,
+  agents: { width: 720, height: 420 },
+  files: { width: 648, height: 320 },
+  notes: { width: 648, height: 320 },
+  graph: TWO_COLUMNS,
   sync: ONE_COLUMN,
   home: ONE_COLUMN,
   approval: ONE_COLUMN,

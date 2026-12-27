@@ -837,6 +837,30 @@ fn a_mark_set_as_the_bytes_go_comes_off() {
     );
 }
 
+/// The plain reversal of one event takes the mark off before the bytes go.
+#[test]
+#[ignore = "requires undo_burst_live/serve.ts"]
+fn files_reverse_takes_the_mark() {
+    let scene = Scene::new("reverse", &paths(1, "k"));
+    let old = scene.hand("old");
+    let entry = scene.rows(&old)["all/k/n000.txt"].id.clone();
+    old.mark(&entry);
+    scene.each(&old, "all/k/", |row| replace(row, EMPTY_CONTENT_ID, 0));
+    let relay = Relay::to(&scene.fixture.url);
+    let new = scene.new.through(&relay.url);
+    let (fixture, marked) = (scene.fixture.clone(), entry.clone());
+    let (tell, told) = std::sync::mpsc::channel();
+    relay.before(1, move || {
+        let marked = fixture.hand("ben").is_marked(&marked);
+        tell.send(marked).expect("told");
+    });
+    let run = new.files(&["reverse", &scene.last_event()]);
+    assert_eq!(run.code, 0, "{}", run.text);
+    assert_eq!(told.recv(), Ok(false), "off when the bytes go");
+    assert_eq!(scene.text("all/k/n000.txt"), "k 0");
+    assert!(!old.is_marked(&entry));
+}
+
 /// Something was changed before the rights went: that is no refused command.
 #[test]
 #[ignore = "requires undo_burst_live/serve.ts"]

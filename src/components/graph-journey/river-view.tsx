@@ -77,9 +77,9 @@ import {
 import { nodeLink } from "@/lib/links/keeper-link";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { useRequestedPlace } from "@/lib/places/requested-place";
-import type { RoomOnRiver } from "@/lib/room/ground";
+import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
 import { useOpenFilesInWindow } from "@/lib/stores/open-files-pref";
-import { primaryViewStore } from "@/lib/stores/primary-view";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
 import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
@@ -222,7 +222,7 @@ import { type Ambience, useAmbience } from "./use-ambience";
 import { type Finder, type FinderHit, useFinder } from "./use-finder";
 import type { Inspector } from "./use-inspector";
 import { domainOf, type RiverFocus, type RiverRequest, useRiver } from "./use-river";
-import { useBehindRoom, useRoomGivesWay, walkBehind } from "./use-room";
+import { leaveRoomForMap, useBehindRoom, useRoomGivesWay, walkBehind } from "./use-room";
 import { type SearchAnswer, type SearchState, useSearch } from "./use-search";
 import type { VariantActs } from "./variant-entries";
 import { LaterRiverRipples, LaterWaterLayer } from "./water-later";
@@ -472,13 +472,15 @@ function JourneyMap(
       onSetBankOffset(offset: number): void;
       onReveal(): void;
       /** The conversation, where somebody can be talked to; the map gives it its room. */
-      talk: Omit<TalkHostProps, "writing" | "size" | "inspector"> | null;
+      talk: Omit<TalkHostProps, "writing" | "size" | "inspector" | "hidden"> | null;
       talkOpen: boolean;
       /** A file is open on the stone: the map says where its face is. */
       filed: boolean;
       onFace(face: FileFace | null): void;
       /** A view of keeper's stands on the stone. */
       room: RoomOnRiver | null;
+      /** Reports whether free water beside the room's stone holds the map's Ask bar and conversation. */
+      onAskBeside(beside: boolean): void;
     },
 ) {
   const {
@@ -564,12 +566,33 @@ function JourneyMap(
   );
   // The same one for as long as that is.
   const own = place && feature ? feature.wide(layout, size, place) : layout;
-  const { room: over } = props;
-  const writing = over && feature ? feature.forRoom(own, size, over.width) : own;
+  const { room: over, onAskBeside } = props;
+  const writing =
+    over && feature ? feature.forRoom(own, size, over.width, over.height, over.prefer) : own;
+  const roomOnStone = over !== null && writing !== null && writing !== own;
+  const askBeside =
+    roomOnStone && !over.covered && props.talk !== null && writing.askBeside === true;
+  const talkHidden = over !== null && !askBeside;
+  const wasTalkHidden = useRef(talkHidden);
+  const rescueTalkFocus = useRef(false);
+  rescueTalkFocus.current =
+    !wasTalkHidden.current &&
+    talkHidden &&
+    document.activeElement?.closest(".journey-ask, .journey-talk") != null;
   useLayoutEffect(() => {
     if (measured)
-      feature?.standRoom(stage.current, over, writing === own ? null : (writing?.river ?? null));
+      feature?.standRoom(stage.current, over, roomOnStone ? writing.river : null, askBeside);
   });
+  useLayoutEffect(() => {
+    onAskBeside(askBeside);
+  }, [onAskBeside, askBeside]);
+  useLayoutEffect(() => () => onAskBeside(false), [onAskBeside]);
+  useLayoutEffect(() => {
+    const rescue = rescueTalkFocus.current;
+    rescueTalkFocus.current = false;
+    wasTalkHidden.current = talkHidden;
+    if (rescue && over !== null) over.door.focus();
+  }, [talkHidden, over]);
   const browsing = writing !== null && found === null && place === null;
   const { filed, onFace } = props;
   useLayoutEffect(() => {
@@ -1390,7 +1413,14 @@ function JourneyMap(
           }
           ask={
             props.talk !== null && (
-              <LaterTalk {...props.talk} writing={writing} size={size} inspector={bottomReserve} />
+              <LaterTalk
+                {...props.talk}
+                covered={props.talk.covered || talkHidden}
+                hidden={talkHidden}
+                writing={writing}
+                size={size}
+                inspector={bottomReserve}
+              />
             )
           }
           edges={
@@ -1734,6 +1764,8 @@ export interface RiverViewProps {
   shell?: JourneyShell;
   /** A view of keeper's that the shell lays over the map (D-123); the same object while nothing of it changed. */
   room?: RoomOnRiver | null;
+  /** The shell's room ground bridge, present whenever the map stands inside `Ground` (even when `room === null`). */
+  rooms?: RoomGround | null;
 }
 
 export default function RiverView({
@@ -1743,6 +1775,7 @@ export default function RiverView({
   onFocusTitle,
   shell,
   room = null,
+  rooms = null,
 }: RiverViewProps) {
   // The first frame's focus: the window's, else a journey link opened in keeper's window before the
   // view mounted (it switched to this view), once.
@@ -1760,7 +1793,9 @@ export default function RiverView({
   /** Which drive's part of a merged stone the inspector shows, by `driveKey`. */
   const [inspectIn, setInspectIn] = useState<string | null>(null);
   const [mapFilterOpen, setMapFilterOpen] = useState(false);
-  const file = useBehindRoom(useOpenFile(detached), room);
+  const leavingRoomForMap = useRef(0);
+  const rawFile = useOpenFile(detached);
+  const file = useBehindRoom(rawFile, room, leavingRoomForMap);
   const openLeaf = file.leaf;
   const OpenFile = usePressed(OPEN_FILE, openLeaf !== null, {
     close: () => file.open(null),
@@ -2218,10 +2253,16 @@ export default function RiverView({
   const endsAnswer = (to: string | GraphRiverNodeVm) =>
     standing && (typeof to === "string" ? to : to.id) === frame?.focus;
 
-  useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses);
+  const standingRef = useRef(standing);
+  standingRef.current = standing;
+  const roomRef = useRef(room);
+  roomRef.current = room;
+  useRoomGivesWay(room, search.unfolded, search.asking ?? answering, search.presses, () => {
+    askedHere.current = !standingRef.current;
+  });
   const walked = useWalk(
     {
-      ...walkFile(file, filed),
+      ...walkFile(rawFile, filed),
       frame,
       river,
       finder,
@@ -2292,10 +2333,73 @@ export default function RiverView({
       placeTitle: (id) => placesNow.current.get(id)?.title ?? "a place",
       placeIsHere: (id) => placesNow.current.has(id),
       drives: atlas?.drives.map(driveKey).join() ?? "",
+      room: room === null ? null : { view: room.view, title: room.title },
+      leavingRoomForMap,
+      isRoomHere: (view) => rooms?.isHere(view) ?? room?.door.open !== undefined,
+      leaveRoom: (commit, stays) => {
+        if (rooms !== null) rooms.mayLeave(commit, stays);
+        else if (room !== null) room.door.leave(commit, stays);
+        else commit();
+      },
+      makeRoomWay: (unfolded) => room?.door.makeWay(unfolded),
+      showRoom: (target) => {
+        if (rooms !== null) rooms.show(target ?? RIVER_VIEW);
+        else if (target !== null) room?.door.open?.(target);
+      },
+      roomPlace: (view) => rooms?.placeOf(view),
     },
     detached ? null : { at: keptWalk, client, resume: initial.focus === undefined },
   );
   const walk = walkBehind(walked, room);
+  const walkedRef = useRef(walked);
+  walkedRef.current = walked;
+  useEffect(() => {
+    if (rooms === null) return;
+    rooms.connect({
+      back: () => {
+        if (walkedRef.current.back === null) return false;
+        walkedRef.current.goBack();
+        return true;
+      },
+      forward: () => walkedRef.current.goForward(),
+      readTops: () => ({ entries: tops.current.entries.top, matches: tops.current.matches.top }),
+    });
+    return () => rooms.connect(null);
+  }, [rooms]);
+  const mapFocus = frame?.focus ?? null;
+  const mapStandId = walk.standing?.id ?? null;
+  const mapOnlyFresh = walk.standing?.onlyFresh ?? false;
+  const mapSavedId = found === null ? null : (keptHere?.id ?? null);
+  const mapHasAnswer = found !== null;
+  const openFileDomain = openLeaf?.place.drive.domain ?? null;
+  const openFileNode = openLeaf?.node.id ?? null;
+  const bankOffset = river.bankOffset;
+  useEffect(() => {
+    rooms?.reportMapPlace?.({
+      focus: mapFocus,
+      stand: mapHasAnswer
+        ? { at: "answer", savedId: mapSavedId }
+        : mapStandId !== null
+          ? { at: "place", id: mapStandId, ...(mapOnlyFresh ? { onlyFresh: true } : {}) }
+          : { at: "map" },
+      openFile:
+        openFileDomain !== null && openFileNode !== null
+          ? { domain: openFileDomain, node: openFileNode }
+          : null,
+      tops: { entries: tops.current.entries.top, matches: tops.current.matches.top },
+      bankOffset,
+    });
+  }, [
+    rooms,
+    mapFocus,
+    mapHasAnswer,
+    mapSavedId,
+    mapStandId,
+    mapOnlyFresh,
+    openFileDomain,
+    openFileNode,
+    bankOffset,
+  ]);
 
   const focusedId = frame?.focus ?? null;
   const onPlace = walk.standing?.id ?? null;
@@ -2507,7 +2611,7 @@ export default function RiverView({
       settleUnder();
       return;
     }
-    if (!askedHere.current) leaveUnder();
+    if (!askedHere.current && roomRef.current === null) leaveUnder();
     askedHere.current = false;
   }, [standing, leaveUnder, settleUnder]);
   /** Stand a question's answer up from where the person is now. */
@@ -2570,27 +2674,32 @@ export default function RiverView({
     mapRef.current?.querySelector<HTMLElement>(placeRowOf(through))?.focus({ preventScroll: true });
     openViewer(state.hit.node, state.hit.path, undefined, through);
   };
-  /** To a feature: the folder it lives in when that is one stone here, else its own stone. */
+  /** To a feature: the folder it lives in when that is one stone here, else its own stone. Whether it went. */
   const goPlace = async (
     id: string,
     { onlyFresh = false, own = false, through = null as string | null } = {},
-  ) => {
+  ): Promise<boolean> => {
     const place = places.byId.get(id);
-    if (place === undefined) return;
+    if (place === undefined) return false;
     const asked = walk.press();
     const folder = own || onlyFresh ? null : await places.folderOf(place);
-    if (asked !== walk.ticket()) return;
-    if (folder !== null) goNode(folder.hit, through);
-    else {
-      if (FEATURE_STONE.get() === null) {
-        const here = await came(FEATURE_STONE, setRefusal);
-        if (!here || asked !== walk.ticket()) return;
-      }
-      file.leave(() => {
+    if (asked !== walk.ticket()) return false;
+    if (folder !== null) {
+      goNode(folder.hit, through);
+      return true;
+    }
+    if (FEATURE_STONE.get() === null) {
+      const here = await came(FEATURE_STONE, setRefusal);
+      if (!here || asked !== walk.ticket()) return false;
+    }
+    return new Promise((went) => {
+      const go = () => {
         setInspectorOpen(false);
         walk.standAt(id, onlyFresh, through);
-      });
-    }
+        went(true);
+      };
+      file.leave(go, () => went(false));
+    });
   };
   useRequestedPlace(places.byId, goPlace, detached, frame && walk.landing);
   const goSearch = (id: string, through: string | null = null, onlyFresh = false) => {
@@ -2845,12 +2954,16 @@ export default function RiverView({
   const before =
     selection?.node ??
     (current !== null && atlas?.isRoot(current.node.id) === false ? current.node : null);
-  const about = filed
-    ? (openLeaf?.node ?? null)
-    : placeHere !== null || standing
-      ? (picked?.placed?.node ?? null)
-      : before;
+  const about =
+    room !== null
+      ? null
+      : filed
+        ? (openLeaf?.node ?? null)
+        : placeHere !== null || standing
+          ? (picked?.placed?.node ?? null)
+          : before;
   const [talk, setTalk] = useState<TalkState | null>(null);
+  const [askBeside, setAskBeside] = useState(false);
   if (talkPort === undefined && talk !== null) setTalk(null);
   /** Everything an edge may join, by its id on the map. */
   const ends = useMemo(() => {
@@ -3094,10 +3207,10 @@ export default function RiverView({
       followedAgentShow = active.seq;
       // A view that stands over the map may say no: until then the map stays where it is.
       const { room } = agentShowRef.current;
-      if (room === null) lead(active);
-      else room.door.leave(() => lead(active));
+      if (room === null) lead(active, false);
+      else leaveRoomForMap(room.door, leavingRoomForMap, () => lead(active, true));
     };
-    const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>) => {
+    const lead = (active: Exclude<WindowShowEvent, { kind: "path" }>, fromRoom: boolean) => {
       const cur = agentShowRef.current;
       putFile(null);
       if (active.kind === "node") {
@@ -3111,6 +3224,7 @@ export default function RiverView({
         goTo(next);
         return;
       }
+      if (fromRoom) askedHere.current = !standingRef.current;
       const matched = cur.atlas?.drives.find(
         (d) => d.domain === active.domain && (active.server === "" || d.server === active.server),
       );
@@ -3594,6 +3708,7 @@ export default function RiverView({
     if (frame === null || event.defaultPrevented || file.owns(event.nativeEvent)) return;
     if (
       event.key === "Escape" &&
+      room === null &&
       current &&
       !standing &&
       placeHere === null &&
@@ -4097,8 +4212,18 @@ export default function RiverView({
     setInspector,
     inspectorOpen,
     ambience,
-    // It would unfold under a view, where nobody sees it.
-    talk: room === null ? talk : null,
+    // Beside a room with free water it toggles in place; otherwise leaving the room opens it on the map.
+    talk:
+      talk === null
+        ? null
+        : room === null || askBeside
+          ? talk
+          : {
+              ...talk,
+              label: `Ask ${talk.name}`,
+              shortcut: undefined,
+              turn: () => room.door.leave(() => talk.ask()),
+            },
     goPlace,
     within,
     searchChord,
@@ -4673,8 +4798,8 @@ export default function RiverView({
                           port: talkPort,
                           about,
                           pinned: shell?.commands?.pinnedCompanion,
-                          // Its key would unfold it under a view, where nobody sees it.
-                          covered: modalOpen || room !== null,
+                          // Includes room?.covered === true via modalOpen.
+                          covered: modalOpen,
                           onState: setTalk,
                           refuse: setRefusal,
                         }
@@ -4683,6 +4808,7 @@ export default function RiverView({
                   filed={filed}
                   onFace={file.setFace}
                   room={room}
+                  onAskBeside={setAskBeside}
                   edgeTitle={edgeTitle}
                   onActivate={activate}
                   onSelectRow={(id, stone) =>

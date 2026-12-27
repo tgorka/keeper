@@ -18,6 +18,9 @@ pub enum Owner {
     CompanionWindow,
     GraphWorker,
     DeviceProgram,
+    /// `keeperd --keep-key`: the program that keeps the key on Linux. It holds
+    /// none of keeper's data.
+    KeyKeeper,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,6 +182,8 @@ pub static STORES: &[Store] = &[
         "LocalSqliteBackend",
     ]),
     daemon(WIRE, "wire/wire.sock", Socket, Rebuildable, Bind, Plain("serve requests while closed")),
+    shell("wire/key.sock", Socket, Rebuildable, Bind, Plain("hand over the key that opens the rest")).by(Owner::KeyKeeper),
+    shell("key.lock", Lock, Rebuildable, FileLock, Plain("one program keeps the key")).by(Owner::KeyKeeper),
     daemon(WIRE, "keeper.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
     shell("shell.lock", Lock, Rebuildable, FileLock, Plain("coordinate access before opening")),
     shell("keeper.db", Database, Unsent, SqliteWal, Close::Database),
@@ -199,8 +204,19 @@ pub static STORES: &[Store] = &[
     shell("sealed-files/", Bodies, Unsent, Replace, Folder),
     shell("bots/attachments/", Bodies, Unsent, Overwrite, Folder),
     // One unsaved text per file. Each recording entry holds its folder and retry state.
-    shell("unsaved-files/unknown-*.json", State, Unsent, Replace, Sealed),
-    shell("unsaved-files/unknown-*.tmp", State, Unsent, CreateNew, Sealed),
+    // Its author, as a hash, and its own id. Whatever is no text is set aside and kept.
+    shell("unsaved-files/*.json", State, Unsent, Replace, Sealed),
+    shell("unsaved-files/*.tmp", State, Unsent, CreateNew, Sealed),
+    shell("unsaved-files/*.unread", State, Unsent, Replace, Sealed),
+    // Who worked here last, as a hash.
+    shell("unsaved-files/last-here", State, Rebuildable, Overwrite, Sealed),
+    shell(
+        "unsaved-files/kept.lock",
+        Lock,
+        Rebuildable,
+        FileLock,
+        Plain("coordinate access to unsaved-files before reading or writing"),
+    ),
     shell("unfinished-recordings/*.json", State, Local, Replace, Sealed),
     shell("unfinished-recordings/*.tmp", State, Local, Overwrite, Sealed),
     shell("unfinished-recordings/*.lock", Lock, Rebuildable, FileLock, Plain("coordinate the window and recorder while finishing a session")),
@@ -258,8 +274,8 @@ pub static STORES: &[Store] = &[
     shell("companion/told.new", State, Local, CreateNew, Sealed),
     shell("companion/window.current", State, Local, Replace, Sealed),
     shell("companion/window.json", State, Local, Replace, Sealed),
-    shell("companion/window.current.new", State, Local, CreateNew, Sealed),
-    shell("companion/window.json.new", State, Local, CreateNew, Sealed),
+    shell("companion/window.current.*.*.new", State, Local, CreateNew, Sealed),
+    shell("companion/window.json.*.*.new", State, Local, CreateNew, Sealed),
 
     // Hq opens the replica family under keeper.lock. Its local replica
     // has no server. The server layout is server/domain/actor.

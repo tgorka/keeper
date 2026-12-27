@@ -110,8 +110,8 @@ use crate::databases::Authorization;
 use crate::pairing::PairingCode;
 use crate::routes::{RouteError, Routes};
 use crate::vm::{
-    database_vm, not_connected_sentence, phase_sentence, HqDeviceVm, HqPairCodeVm, HqPhase,
-    HqSharing, HqSignInState, HqSignInVm, HqStatusVm, HqThisDeviceVm,
+    database_vm, not_connected_sentence, phase_sentence, HqDeviceVm, HqHolderVm, HqPairCodeVm,
+    HqPhase, HqSharing, HqSignInState, HqSignInVm, HqStatusVm, HqThisDeviceVm,
 };
 use keeper_accounts::{Answer, DomainsState, DomainsVm, Fate, Unsent};
 use keeper_core::error::CoreError;
@@ -396,6 +396,8 @@ struct Inner {
     /// with ([`databases::remembered_server`]), whose replicas stay listed
     /// and written to and never link.
     pairing: Option<Pairing>,
+    /// Whose domains are held here; `None` until that was read ([`Hq::reopen`]).
+    holder: Option<HqHolderVm>,
     authorization: Authorization,
     /// Actor-scoped stale waiting-settings markers (`waiting-stale.json`),
     /// kept independent of `authorization.json` so `Authorization::forget`
@@ -577,6 +579,7 @@ fn no_server() -> HqStatusVm {
         phase: HqPhase::NoServer,
         sentence: phase_sentence(HqPhase::NoServer, None, 0),
         device: None,
+        holder: None,
         databases: Vec::new(),
         waiting_here: 0,
         devices: Vec::new(),
@@ -1249,6 +1252,14 @@ impl Hq {
             inner.server = server.clone();
             inner.address_refused = address_refused;
             inner.pairing = pairing.clone();
+            inner.holder = Some(match (&holding, &pairing) {
+                (Some(server), Some(pairing)) => HqHolderVm::Person {
+                    server: server.as_str().to_owned(),
+                    actor_id: pairing.actor_id.clone(),
+                    client_id: pairing.client_id.clone(),
+                },
+                _ => HqHolderVm::Nobody,
+            });
             inner.authorization = authorization.clone();
             inner.waiting_stale = waiting_stale;
             inner.domains = domains;
@@ -3078,6 +3089,7 @@ impl Hq {
                     client_id: pairing.client_id.clone(),
                     name: pairing.name.clone(),
                 }),
+                holder: inner.holder.clone(),
                 databases: inner
                     .dbs
                     .iter()

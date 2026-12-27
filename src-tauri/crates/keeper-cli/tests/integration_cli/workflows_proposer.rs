@@ -1695,7 +1695,7 @@ struct RunnerGuard {
 
 impl RunnerGuard {
     fn spawn(config: &Path, state: &Path, extra_env: &[(&str, &str)], once: bool) -> Self {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = crate::own_home::alone(Command::new(BIN));
         cmd.args(["--json", "workflows", "run", "--config"])
             .arg(config)
             .arg("--state")

@@ -17,9 +17,10 @@ pub(super) enum PinKey<'a> {
 }
 
 /// A row's place on its shelf, first to last: its group, its pin order key
-/// when pinned, the newest first, then its id. A row with no time comes last
-/// in its group.
-pub(super) type Place<'a> = (u8, PinKey<'a>, Reverse<Option<u64>>, &'a str);
+/// when pinned, the newest first, then the machine it is on and its id: two
+/// machines may hold the same one. This device's own has an empty name here. A row
+/// with no time comes last in its group.
+pub(super) type Place<'a> = (u8, PinKey<'a>, Reverse<Option<u64>>, &'a str, &'a str);
 
 /// The place a page ended at.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +28,7 @@ pub(super) struct Mark {
     group: u8,
     pin_key: Option<String>,
     at_ms: Option<u64>,
+    environment: String,
     id: String,
 }
 
@@ -73,7 +75,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 }
 
 impl Mark {
-    pub fn of((group, pin_key, Reverse(at_ms), id): Place<'_>) -> Self {
+    pub fn of((group, pin_key, Reverse(at_ms), environment, id): Place<'_>) -> Self {
         Self {
             group,
             pin_key: match pin_key {
@@ -81,6 +83,7 @@ impl Mark {
                 PinKey::None => None,
             },
             at_ms,
+            environment: environment.to_owned(),
             id: id.to_owned(),
         }
     }
@@ -90,22 +93,33 @@ impl Mark {
             Some(key) => PinKey::Key(key),
             None => PinKey::None,
         };
-        (self.group, pin_key, Reverse(self.at_ms), &self.id)
+        (
+            self.group,
+            pin_key,
+            Reverse(self.at_ms),
+            &self.environment,
+            &self.id,
+        )
     }
 
     /// The cursor a page of `shelf` answers.
     pub fn cursor(&self, shelf: Shelf) -> String {
         let at_ms = self.at_ms.map(|at| at.to_string()).unwrap_or_default();
         let pin_hex = self.pin_key.as_deref().map(encode_hex).unwrap_or_default();
+        let environment = encode_hex(&self.environment);
         let (letter, group) = (letter(shelf), self.group);
-        format!("{letter}.{group}.{at_ms}.{pin_hex}.{}", self.id)
+        format!(
+            "{letter}.{group}.{at_ms}.{pin_hex}.{environment}.{}",
+            self.id
+        )
     }
 
     /// What [`Mark::cursor`] wrote for the same shelf; `None` for anything
     /// else.
     pub fn read(shelf: Shelf, cursor: &str) -> Option<Self> {
-        let mut parts = cursor.splitn(5, '.');
-        let (of, group, at_ms, pin_hex, id) = (
+        let mut parts = cursor.splitn(6, '.');
+        let (of, group, at_ms, pin_hex, environment, id) = (
+            parts.next()?,
             parts.next()?,
             parts.next()?,
             parts.next()?,
@@ -126,6 +140,10 @@ impl Mark {
             at_ms: match at_ms {
                 "" => None,
                 at_ms => Some(digits(at_ms)?),
+            },
+            environment: match environment {
+                "" => String::new(),
+                environment => decode_hex(environment)?,
             },
             id: id.to_owned(),
         })

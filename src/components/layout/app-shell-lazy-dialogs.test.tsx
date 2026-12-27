@@ -111,6 +111,7 @@ import { keyBackupStore } from "@/lib/stores/key-backup";
 import { newChatStore } from "@/lib/stores/new-chat";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { searchStore } from "@/lib/stores/search";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 import { openTranscriptStore } from "@/lib/stores/transcription";
 import { verificationStore } from "@/lib/stores/verification";
 
@@ -143,8 +144,15 @@ function resetAllStores() {
   verificationCallbacks.clear();
 }
 
+// This suite tests AppShell's lazy dialog chunks without mounting the River ground (D-123).
 beforeEach(() => {
   resetAllStores();
+  const registry = shellRegistryStore.getState().registry;
+  if (registry !== null) {
+    shellRegistryStore.setState({
+      registry: { ...registry, views: registry.views.filter((view) => view.id !== "journey") },
+    });
+  }
 });
 
 afterEach(() => {
@@ -215,6 +223,8 @@ describe("AppShell lazy-loaded closed dialogs (E02-REQ-07, E02-REQ-09)", () => {
       expect(evaluated.cheatSheetOverlay).toBe(0);
 
       fireEvent.keyDown(paletteInput, { key: "Escape" });
+      // The focus goes back once the key is up.
+      fireEvent.keyUp(window, { key: "Escape" });
       await waitFor(() => {
         expect(commandPaletteStore.getState().isOpen).toBe(false);
         expect(screen.queryByRole("combobox")).not.toBeInTheDocument();

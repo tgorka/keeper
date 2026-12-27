@@ -14,6 +14,7 @@ import {
   companionWhere,
   detachCompanion,
   followCompanionInside,
+  followKeys,
   inClient,
   onceReleased,
   openCompanion,
@@ -32,6 +33,7 @@ import {
 } from "./companion-inside";
 import { homeStore } from "./hidden-views";
 import { openPinnedConversation, resetPinnedCompanionForTest } from "./pinned-companion";
+import { platformStore } from "./platform";
 import { primaryViewStore, RIVER_VIEW } from "./primary-view";
 
 const last = <T>(all: readonly T[]): T | undefined => all[all.length - 1];
@@ -583,11 +585,18 @@ it("gives the conversation a window of its own and takes it back", async () => {
 });
 
 describe("a key that is held", () => {
-  const key = (type: string, code: string, repeat = false) =>
-    window.dispatchEvent(new KeyboardEvent(type, { code, key: code, repeat }));
+  let offKeys = () => {};
+  beforeEach(() => {
+    offKeys = followKeys();
+  });
+  afterEach(() => {
+    offKeys();
+    platformStore.setState(platformStore.getInitialState(), true);
+  });
+  const key = (type: string, code: string, repeat = false, metaKey = false) =>
+    window.dispatchEvent(new KeyboardEvent(type, { code, key: code, repeat, metaKey }));
 
-  it("is let go before the client gets the keyboard", async () => {
-    await follow();
+  it("is let go before the client gets the keyboard", () => {
     const run = vi.fn();
     key("keydown", "Enter");
     onceReleased(run);
@@ -597,11 +606,61 @@ describe("a key that is held", () => {
     expect(run).toHaveBeenCalledTimes(1);
   });
 
-  it("went down in the client: its repeats here hold nothing back", async () => {
-    await follow();
+  it("went down in the client: its repeats here hold nothing back", () => {
     key("keydown", "F6", true);
     const run = vi.fn();
     onceReleased(run);
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("went down with Command: a Mac says it is up with Command alone, and Caps Lock never", () => {
+    const run = vi.fn();
+    key("keydown", "CapsLock");
+    key("keydown", "Enter");
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run, "Enter was down before it, and is").not.toHaveBeenCalled();
+    key("keyup", "Enter");
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps other modifiers and a second Command key held on a Mac until they go up", () => {
+    const run = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "ShiftLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run, "Shift is still down").not.toHaveBeenCalled();
+    key("keyup", "ShiftLeft");
+    expect(run).toHaveBeenCalledTimes(1);
+
+    const run2 = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "MetaRight", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run2);
+    key("keyup", "MetaLeft");
+    expect(run2, "the other Command key is still down").not.toHaveBeenCalled();
+    key("keyup", "MetaRight");
+    expect(run2).toHaveBeenCalledTimes(1);
+  });
+
+  it("went down with the logo key on Linux, which says when each is up", () => {
+    platformStore.setState({
+      desktop: { chord: "linux" } as NonNullable<
+        ReturnType<typeof platformStore.getState>["desktop"]
+      >,
+    });
+    const run = vi.fn();
+    key("keydown", "MetaLeft", false, true);
+    key("keydown", "KeyK", false, true);
+    onceReleased(run);
+    key("keyup", "MetaLeft");
+    expect(run).not.toHaveBeenCalled();
+    key("keyup", "KeyK");
     expect(run).toHaveBeenCalledTimes(1);
   });
 });

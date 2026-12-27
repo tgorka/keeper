@@ -8,6 +8,8 @@
 Description=keeper's background service
 PartOf=graphical-session.target
 After=graphical-session.target dbus.socket
+# Only an order, for the day that something starts both (D-118).
+After=keeper-key.service
 # Restart=on-failure every 2 s never reaches systemd's default limit (5 starts
 # in 10 s); 5 in a minute stops a keeperd that keeps failing.
 StartLimitIntervalSec=60s

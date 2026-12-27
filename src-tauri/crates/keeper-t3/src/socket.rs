@@ -207,7 +207,7 @@ impl Socket {
     /// Check whether a linked environment's thread can be reached through this
     /// local loopback T3 server (`peerLinks.subscribeThread`): succeeds on the
     /// first `Chunk`, or maps T3's `PeerLinkThreadReadError` to `LinkNotPaired`
-    /// / `PeerUnreachable` / `ThreadNotFound`.
+    /// / `LinkExpired` / `LinkRefused` / `PeerUnreachable` / `ThreadNotFound`.
     pub async fn probe_linked_thread(
         &mut self,
         environment_id: &str,
@@ -230,9 +230,10 @@ impl Socket {
                 if exits(&frame, &id) {
                     if let Some((reason, message)) = peer_link_error(&frame) {
                         return Err(match reason {
-                            "unknown_link" | "expired" | "disabled" | "rejected" => {
-                                CompanionError::LinkNotPaired
-                            }
+                            // Links are switched off on this device, or there is none.
+                            "unknown_link" | "disabled" => CompanionError::LinkNotPaired,
+                            "expired" => CompanionError::LinkExpired,
+                            "rejected" => CompanionError::LinkRefused,
                             "unreachable" => CompanionError::PeerUnreachable,
                             "thread_not_found" => CompanionError::ThreadNotFound,
                             "incompatible" => CompanionError::Refused(Refusal::new(message)),
@@ -260,8 +261,8 @@ impl Socket {
     /// Check whether a paired linked environment answers right now (awake and
     /// reachable) through this local loopback T3 server (`peerLinks.subscribeThread`
     /// with a probe thread id). `thread_not_found` proves the remote machine
-    /// answered; `unreachable` or timeout maps to `PeerUnreachable`; revoked/unpaired
-    /// links map to `LinkNotPaired` (C5-REQ-11, matching 2.3).
+    /// answered; `unreachable` or timeout maps to `PeerUnreachable`; an unpaired, an
+    /// expired and a revoked link each to its own (C5-REQ-11, matching 2.3).
     pub async fn probe_linked_peer(
         &mut self,
         environment_id: &str,

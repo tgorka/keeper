@@ -25,11 +25,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::OwnedMutexGuard;
 
-use crate::cli::{self, Cli};
+use crate::cli::{self, Cli, Issued};
 use crate::decode::ms;
 use crate::discover::Found;
 use crate::http::{self, Denied};
-use crate::{limits, refused, T3Server};
+use crate::{limits, list_credential, refused, T3Server};
 
 /// A credential: it prints as `<token>`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +99,20 @@ impl Record {
         !self.is_empty() && (self.token.is_none() || self.session_id.is_some())
     }
 
+    /// What a call at `now_ms` carries, or why it carries nothing.
+    pub fn credential(self, now_ms: u64) -> Result<Credential, CompanionError> {
+        if self.revoked {
+            return Err(CompanionError::Revoked);
+        }
+        if self.expires_at_ms <= now_ms {
+            return Err(CompanionError::NotConnected);
+        }
+        match (self.token, self.session_id) {
+            (Some(token), Some(session_id)) => Ok(Credential { token, session_id }),
+            _ => Err(CompanionError::NotConnected),
+        }
+    }
+
     /// The session this record is of, when T3 still has it to end.
     fn session(&self) -> Option<Owed> {
         let session_id = self.session_id.clone().filter(|_| !self.revoked)?;
@@ -114,6 +128,41 @@ impl Record {
 pub(crate) struct Credential {
     pub token: Token,
     pub session_id: String,
+}
+
+/// Which of keeper's two credentials: each has a record of its own, and the
+/// scopes it must be granted exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// keeper's own (CO/AD-5).
+    First,
+    /// The one that lists the linked machines (AA/AD-11).
+    List,
+}
+
+impl Asked {
+    /// What its record is kept under for the home `environment_id`.
+    pub fn home(self, environment_id: &str) -> String {
+        match self {
+            Self::First => environment_id.to_owned(),
+            Self::List => list_credential::home(environment_id),
+        }
+    }
+
+    fn scopes(self) -> &'static [&'static str] {
+        match self {
+            Self::First => &cli::SCOPES,
+            Self::List => &[cli::LIST_SCOPE],
+        }
+    }
+
+    /// Its session's label in T3.
+    fn label(self) -> &'static str {
+        match self {
+            Self::First => cli::LABEL,
+            Self::List => cli::LIST_LABEL,
+        }
+    }
 }
 
 /// The credentials' lock, held: every change of the record is made under it.
@@ -182,11 +231,11 @@ fn both(mut first: Vec<Owed>, then: Vec<Owed>) -> Vec<Owed> {
 }
 
 /// Whether `scopes` are exactly the ones keeper asked for.
-fn as_asked(scopes: &[String]) -> bool {
+fn as_asked(scopes: &[String], asked: Asked) -> bool {
     let mut granted: Vec<&str> = scopes.iter().map(String::as_str).collect();
     granted.sort_unstable();
     granted.dedup();
-    let mut asked = cli::SCOPES.to_vec();
+    let mut asked = asked.scopes().to_vec();
     asked.sort_unstable();
     granted == asked && scopes.len() == asked.len()
 }
@@ -207,15 +256,6 @@ impl T3Server {
             if cache.generation == generation && !cache.records.contains_key(environment_id) {
                 cache.records.insert(environment_id.to_owned(), record);
             }
-        });
-    }
-
-    fn update_cache(&self, environment_id: &str, record: Record) {
-        with_server_cache(&self.inner().credentials, |cache| {
-            cache.generation = cache.generation.wrapping_add(1);
-            cache
-                .records
-                .insert(environment_id.to_owned(), Some(record));
         });
     }
 
@@ -292,23 +332,38 @@ impl T3Server {
         } else {
             Some(serde_json::to_string(record).map_err(|_| CompanionError::Protocol)?)
         };
+        // Invalidate before writing so concurrent readers do not observe the
+        // pre-write record while the blocking store call runs.
+        self.invalidate_cache(environment_id);
         let held = held.clone();
-        let result = self
-            .secrets(move |secrets| {
-                let _held = held;
-                match text {
-                    Some(text) => secrets.set(&key, &text),
-                    None => secrets.delete(&key),
+        let credentials = Arc::clone(&self.inner().credentials);
+        let env = environment_id.to_owned();
+        let next = (!empty).then(|| record.clone());
+        let secrets = Arc::clone(&self.inner().config.secrets);
+        // Publish or invalidate the cache inside the blocking task before `_held`
+        // drops so caller cancellation cannot leave stale active credentials cached.
+        tokio::task::spawn_blocking(move || {
+            let _held = held;
+            let result = match text {
+                Some(text) => secrets.set(&key, &text),
+                None => secrets.delete(&key),
+            };
+            with_server_cache(&credentials, |cache| {
+                cache.generation = cache.generation.wrapping_add(1);
+                match (&result, next) {
+                    (Ok(()), Some(record)) => {
+                        cache.records.insert(env, Some(record));
+                    }
+                    _ => {
+                        cache.records.remove(&env);
+                    }
                 }
-            })
-            .await
-            .map_err(|_| store_refused());
-        match (&result, empty) {
-            (Ok(()), false) => self.update_cache(environment_id, record.clone()),
-            // Invalidate on delete or failed write so the next load reads the store cleanly.
-            (Ok(()), true) | (Err(_), _) => self.invalidate_cache(environment_id),
-        }
-        result
+            });
+            result
+        })
+        .await
+        .unwrap_or_else(|_| Err(SecretError("the store's call did not finish".to_owned())))
+        .map_err(|_| store_refused())
     }
 
     /// Forget the window's session kept for `environment_id`.
@@ -323,7 +378,12 @@ impl T3Server {
 
     /// The server said session `session_id` was revoked: when it is the one
     /// kept, drop its token and keep the tombstone. Whether it was.
-    async fn tombstone(&self, held: &Held, environment_id: &str, session_id: &str) -> bool {
+    pub(crate) async fn tombstone(
+        &self,
+        held: &Held,
+        environment_id: &str,
+        session_id: &str,
+    ) -> bool {
         self.invalidate_cache(environment_id);
         let record = match self.load(environment_id).await {
             Ok(Some(record)) if record.session_id.as_deref() == Some(session_id) => record,
@@ -353,25 +413,34 @@ impl T3Server {
         session_id: &str,
         result: Result<T, CompanionError>,
     ) -> Result<T, CompanionError> {
+        self.answered_for(&found.facts.environment_id, session_id, result)
+            .await
+    }
+
+    /// [`T3Server::answered`], of the credential whose record is kept under
+    /// `home`.
+    pub(crate) async fn answered_for<T>(
+        &self,
+        home: &str,
+        session_id: &str,
+        result: Result<T, CompanionError>,
+    ) -> Result<T, CompanionError> {
         if result.as_ref().err() == Some(&CompanionError::NotConnected) {
-            self.invalidate_cache(&found.facts.environment_id);
+            self.invalidate_cache(home);
             return result;
         }
         if result.as_ref().err() != Some(&CompanionError::Revoked) {
             return result;
         }
         let held = self.locked().await;
-        if self
-            .tombstone(&held, &found.facts.environment_id, session_id)
-            .await
-        {
+        if self.tombstone(&held, home, session_id).await {
             result
         } else {
             Err(CompanionError::Unreachable)
         }
     }
 
-    fn cli(&self, found: &Found) -> Result<Cli, CompanionError> {
+    pub(crate) fn cli(&self, found: &Found) -> Result<Cli, CompanionError> {
         let inner = self.inner();
         let program = cli::resolve(&inner.config.environment, &found.home, inner.uid)?;
         Ok(Cli::new(program, found.home.clone(), inner.timing.cli))
@@ -379,9 +448,10 @@ impl T3Server {
 
     /// End every session of `owed`: those T3 did not end, unless their own
     /// time is up.
-    async fn end(&self, cli: &Cli, owed: &[Owed]) -> Vec<Owed> {
+    async fn end(&self, asked: Asked, cli: &Cli, owed: &[Owed]) -> Vec<Owed> {
         let now = self.now_ms();
-        self.inner().owed_again(now.saturating_add(OWED_AGAIN_MS));
+        self.inner()
+            .owed_again(asked, now.saturating_add(OWED_AGAIN_MS));
         let mut left = Vec::new();
         for session in owed {
             if !cli.ended(&session.session_id).await && session.expires_at_ms > now {
@@ -412,9 +482,16 @@ impl T3Server {
 
     /// End what `record` owes, and what is remembered beside it, and keep what
     /// is left.
-    async fn settle(&self, held: &Held, cli: &Cli, environment_id: &str, mut record: Record) {
+    async fn settle(
+        &self,
+        held: &Held,
+        asked: Asked,
+        cli: &Cli,
+        environment_id: &str,
+        mut record: Record,
+    ) {
         let owed = both(record.owed.clone(), self.inner().remembered(environment_id));
-        let left = self.end(cli, &owed).await;
+        let left = self.end(asked, cli, &owed).await;
         if left == record.owed {
             self.inner().remember(environment_id, Vec::new());
             return;
@@ -425,13 +502,20 @@ impl T3Server {
 
     /// [`T3Server::settle`], when something is owed and it was not tried a
     /// moment ago; within `limit`, and nothing when it does not succeed.
-    async fn settle_again(&self, held: &Held, found: &Found, limit: Duration) {
+    pub(crate) async fn settle_again(
+        &self,
+        held: &Held,
+        found: &Found,
+        asked: Asked,
+        limit: Duration,
+    ) {
         let now = self.now_ms();
-        if !self.inner().owed_due(now) {
+        if !self.inner().owed_due(asked, now) {
             return;
         }
-        self.inner().owed_again(now.saturating_add(OWED_AGAIN_MS));
-        let environment_id = &found.facts.environment_id;
+        self.inner()
+            .owed_again(asked, now.saturating_add(OWED_AGAIN_MS));
+        let environment_id = &asked.home(&found.facts.environment_id);
         let record = self
             .load(environment_id)
             .await
@@ -449,10 +533,12 @@ impl T3Server {
         };
         let settling = async {
             match record {
-                Ok(record) => self.settle(held, &cli, environment_id, record).await,
+                Ok(record) => {
+                    self.settle(held, asked, &cli, environment_id, record).await;
+                }
                 // What does not read is not written over: the person is told.
                 Err(_) => {
-                    let left = self.end(&cli, &remembered).await;
+                    let left = self.end(asked, &cli, &remembered).await;
                     self.inner().remember(environment_id, left);
                 }
             }
@@ -466,35 +552,45 @@ impl T3Server {
         &self,
         held: &Held,
         found: &Found,
+        asked: Asked,
         previous: Option<Record>,
         window: Option<WindowRecord>,
     ) -> Result<Grant, CompanionError> {
         let cli = self.cli(found)?;
-        let environment_id = &found.facts.environment_id;
+        let environment_id = &asked.home(&found.facts.environment_id);
         let previous = previous.unwrap_or_default();
-        let issued = cli.issue().await?;
-        if !as_asked(&issued.scopes) {
+        let issued: Issued = match asked {
+            Asked::First => cli.issue().await?,
+            Asked::List => self.issue_for_list(found).await?,
+        };
+        let now = self.now_ms();
+        let conservative_expiry = || now.saturating_add(list_credential::HOLDS_MAX_MS);
+        let usable_expiry = issued.expires_at_ms.filter(|&at| at > now);
+        let Some(scopes) = issued.scopes.filter(|scopes| as_asked(scopes, asked)) else {
+            let expiry = usable_expiry.unwrap_or_else(conservative_expiry);
             if cli.ended(&issued.session_id).await {
                 return Err(refused(
                     "T3 granted keeper other permissions than it asked for, so keeper gave them back",
                 ));
             }
-            self.owe(
-                held,
-                environment_id,
-                previous,
-                issued.session_id,
-                issued.expires_at_ms,
-            )
-            .await;
+            self.owe(held, environment_id, previous, issued.session_id, expiry)
+                .await;
             return Err(refused(
                 "T3 granted keeper other permissions than it asked for, and could not be told to take them back",
             ));
-        }
+        };
+        let (Some(token), Some(expires_at_ms)) = (issued.token, usable_expiry) else {
+            let expiry = usable_expiry.unwrap_or_else(conservative_expiry);
+            if !cli.ended(&issued.session_id).await {
+                self.owe(held, environment_id, previous, issued.session_id, expiry)
+                    .await;
+            }
+            return Err(CompanionError::Protocol);
+        };
         let grant = Grant {
             session_id: issued.session_id.clone(),
-            scopes: issued.scopes.clone(),
-            expires_at_ms: issued.expires_at_ms,
+            scopes: scopes.clone(),
+            expires_at_ms,
         };
         // Owed before the new one is kept: whatever happens next, the former
         // session is not forgotten.
@@ -502,10 +598,10 @@ impl T3Server {
             .session()
             .filter(|former| former.session_id != grant.session_id);
         let record = Record {
-            token: Some(issued.token),
+            token: Some(token),
             session_id: Some(issued.session_id),
-            scopes: issued.scopes,
-            expires_at_ms: issued.expires_at_ms,
+            scopes,
+            expires_at_ms,
             window,
             revoked: false,
             owed: previous.owed.iter().cloned().chain(former).collect(),
@@ -528,7 +624,7 @@ impl T3Server {
                 "keeper's secret store did not keep the credential, and T3 could not be told to end it, so keeper will try again",
             ));
         }
-        self.settle(held, &cli, environment_id, record).await;
+        self.settle(held, asked, &cli, environment_id, record).await;
         Ok(grant)
     }
 
@@ -554,7 +650,7 @@ impl T3Server {
     /// The one lock every change of the credential holds, from what it
     /// loads to what it stores and ends: two at once would each issue, and
     /// one session would be left in T3, kept by nobody.
-    async fn locked(&self) -> Held {
+    pub(crate) async fn locked(&self) -> Held {
         let credentials = Arc::clone(&self.inner().credentials);
         Held {
             _lock: Arc::new(credentials.lock_owned().await),
@@ -565,16 +661,17 @@ impl T3Server {
     /// bounded `check`, a switch turned off): once a session is issued it is
     /// kept or ended, never left in T3. It is bounded by the command line's
     /// own limits, and holds the lock to its end.
-    async fn take_whole(
+    pub(crate) async fn take_whole(
         &self,
         held: &Held,
         found: &Found,
+        asked: Asked,
         previous: Option<Record>,
         window: Option<WindowRecord>,
     ) -> Result<Grant, CompanionError> {
         let server = self.clone();
         let (held, found) = (held.clone(), found.clone());
-        tokio::spawn(async move { server.take(&held, &found, previous, window).await })
+        tokio::spawn(async move { server.take(&held, &found, asked, previous, window).await })
             .await
             .unwrap_or(Err(CompanionError::Unreachable))
     }
@@ -587,7 +684,8 @@ impl T3Server {
         let found = self.speaking().await?;
         self.invalidate_cache(&found.facts.environment_id);
         let previous = self.load(&found.facts.environment_id).await?;
-        self.take_whole(&held, &found, previous, None).await
+        self.take_whole(&held, &found, Asked::First, previous, None)
+            .await
     }
 
     /// Renew keeper's credential, keeping the window's record.
@@ -598,7 +696,9 @@ impl T3Server {
         record: Record,
     ) -> Result<GrantState, CompanionError> {
         let window = record.window;
-        let grant = self.take_whole(held, found, Some(record), window).await?;
+        let grant = self
+            .take_whole(held, found, Asked::First, Some(record), window)
+            .await?;
         Ok(GrantState::Valid {
             expires_at_ms: grant.expires_at_ms,
         })
@@ -614,7 +714,16 @@ impl T3Server {
         let found = self.speaking().await?;
         let state = self.grant_state(&held, &found).await;
         let limit = self.inner().timing.check / 2;
-        self.settle_again(&held, &found, limit).await;
+        self.settle_again(&held, &found, Asked::First, limit).await;
+        // Nobody asks for the list's while keeper is disconnected, and what it owes
+        // is owed all the same. Known without a look into the store: after a start
+        // the list's own check looks there.
+        let list = Asked::List.home(&found.facts.environment_id);
+        if matches!(self.cached_record(&list), Ok(Some(_)))
+            || !self.inner().remembered(&list).is_empty()
+        {
+            self.settle_again(&held, &found, Asked::List, limit).await;
+        }
         state
     }
 
@@ -684,6 +793,16 @@ impl T3Server {
     /// when the store does not say which one it holds, the person is told
     /// where to end it.
     pub(crate) async fn revoke_grant(&self) -> Result<(), CompanionError> {
+        self.give_back(Asked::First).await
+    }
+
+    /// `revoke_list`: the same of the list's. One keeper does not hold is no
+    /// failure, whatever T3 does.
+    pub(crate) async fn revoke_list_grant(&self) -> Result<(), CompanionError> {
+        self.give_back(Asked::List).await
+    }
+
+    async fn give_back(&self, asked: Asked) -> Result<(), CompanionError> {
         let held = self.locked().await;
         let found = self.speaking().await;
         // Not found now: forgotten all the same, for the home last found.
@@ -691,9 +810,15 @@ impl T3Server {
             Ok(found) => Some(found.facts.environment_id.clone()),
             Err(_) => self.last_environment(),
         };
-        let Some(environment_id) = environment_id else {
-            return found.map(drop);
+        let nothing_held = |found: Result<Found, CompanionError>| match asked {
+            Asked::First => found.map(drop),
+            Asked::List => Ok(()),
         };
+        let Some(environment_id) = environment_id else {
+            return nothing_held(found);
+        };
+        let environment_id = asked.home(&environment_id);
+        let label = asked.label();
         self.invalidate_cache(&environment_id);
         let record = self.load(&environment_id).await;
         let read = record.is_ok();
@@ -704,14 +829,14 @@ impl T3Server {
         let remembered = self.inner().remembered(&environment_id);
         let owed = both(both(record.owed, remembered), session);
         if absent && owed.is_empty() {
-            return found.map(drop);
+            return nothing_held(found);
         }
         let ending = async {
             if owed.is_empty() {
                 return Some(Vec::new());
             }
             let cli = self.cli(found.as_ref().ok()?).ok()?;
-            Some(self.end(&cli, &owed).await)
+            Some(self.end(asked, &cli, &owed).await)
         };
         let left = Record {
             owed: owed.clone(),
@@ -729,12 +854,12 @@ impl T3Server {
             forgotten |= self.keep_owed(&held, &environment_id, &left).await;
         }
         match (read, forgotten, told) {
-            (false, true, _) => Err(refused(
-                "keeper forgot its credential but could not read which session it was of, so end the one named keeper in T3's settings, which list the sessions",
-            )),
-            (false, false, _) => Err(refused(
-                "keeper's secret store does not answer and still holds the credential, so end the session named keeper in T3's settings, which list the sessions",
-            )),
+            (false, true, _) => Err(refused(&format!(
+                "keeper forgot its credential but could not read which session it was of, so end the one named {label} in T3's settings, which list the sessions",
+            ))),
+            (false, false, _) => Err(refused(&format!(
+                "keeper's secret store does not answer and still holds the credential, so end the session named {label} in T3's settings, which list the sessions",
+            ))),
             (true, true, true) => Ok(()),
             (true, true, false) => {
                 found?;

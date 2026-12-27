@@ -26,11 +26,42 @@ import { DesktopJourneyView } from "@/lib/contributions/journey-shell";
 import { logFailure } from "@/lib/failure";
 import { leaveKeepingDrafts } from "@/lib/kept-drafts";
 import { keepQuiet } from "@/lib/quiet";
-import { type RoomDoor, type RoomOnRiver, roomOnStoneStore } from "@/lib/room/ground";
+import {
+  type RoomDoor,
+  type RoomGround,
+  type RoomOnRiver,
+  type RoomWalkHandlers,
+  roomOnStoneStore,
+} from "@/lib/room/ground";
 import { findOpener, type Opener, openerNow } from "@/lib/room/opener";
+import {
+  type RoomPlaceIds,
+  registerWindowTopsReader,
+  sanitizeRoomPlace,
+  setWindowMapPlace,
+  setWindowRoom,
+  setWindowRoomPlace,
+} from "@/lib/room/place-of-window";
+import { riverFailureStore } from "@/lib/room/river-state";
 import type { Rect, RoomSize } from "@/lib/room/room";
-import { ROOMS, type RoomView, UNDER_FULL_SCREEN, type UnderFullScreen } from "@/lib/room/rooms";
-import { holdViewDoor, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import {
+  isRoomView,
+  ROOMS,
+  type RoomAsked,
+  type RoomView,
+  UNDER_FULL_SCREEN,
+  type UnderFullScreen,
+} from "@/lib/room/rooms";
+import { capabilitiesStore } from "@/lib/stores/capabilities";
+import { hasHeldKeys, refocusOnceReleased } from "@/lib/stores/companion-inside";
+import { hiddenViews } from "@/lib/stores/hidden-views";
+import {
+  holdViewDoor,
+  type PrimaryView,
+  primaryViewStore,
+  RIVER_VIEW,
+} from "@/lib/stores/primary-view";
+import { presentViews, shellRegistryStore } from "@/lib/stores/shell-registry";
 import { cn } from "@/lib/utils";
 
 type LazyRoom = LazyExoticComponent<ComponentType<RoomProps>>;
@@ -82,18 +113,54 @@ export interface GroundProps {
 }
 
 export function Ground({ view, pane, under = UNDER_FULL_SCREEN }: GroundProps) {
-  const [failed, setFailed] = useState(false);
+  const [roomFailed, setRoomFailed] = useState(false);
+  const [mapFailed, setMapFailed] = useState(false);
   const id = view?.id ?? null;
-  // On the map itself it says that it failed, with Retry; a view over it is not to wait for that.
+  const mounted = useRef(true);
+  const mapFailedRef = useRef(false);
   useEffect(() => {
-    if (id === null) setFailed(false);
-  }, [id]);
-  const onFailed = useCallback((now: boolean) => {
-    // Not while React draws what failed: the view goes to another place in the page, and what is typed in it is kept.
-    queueMicrotask(() => leaveKeepingDrafts(() => setFailed(now)));
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
   }, []);
-  if (failed && view !== null) return pane;
-  return <Standing view={view} pane={pane} under={under} onFailed={onFailed} />;
+  // Leaving a view for the River clears room-only failure so the next room asks for its chunk again.
+  useEffect(() => {
+    if (id === null) setRoomFailed(false);
+  }, [id]);
+  const onMapFailed = useCallback((now: boolean) => {
+    mapFailedRef.current = now;
+    if (!now) {
+      if (!mounted.current) return;
+      setMapFailed(false);
+      riverFailureStore.getState().setFailed(false);
+      return;
+    }
+    // Not while React draws what failed: the view goes to another place in the page, and what is typed in it is kept.
+    queueMicrotask(() => {
+      if (!mounted.current || !mapFailedRef.current) return;
+      leaveKeepingDrafts(() => {
+        setMapFailed(true);
+        riverFailureStore.getState().setFailed(true);
+      });
+    });
+  }, []);
+  const onRoomFailed = useCallback(() => {
+    queueMicrotask(() => {
+      if (!mounted.current) return;
+      leaveKeepingDrafts(() => setRoomFailed(true));
+    });
+  }, []);
+  if ((mapFailed || roomFailed) && view !== null) return pane;
+  return (
+    <Standing
+      view={view}
+      pane={pane}
+      under={under}
+      onMapFailed={onMapFailed}
+      onRoomFailed={onRoomFailed}
+    />
+  );
 }
 
 const same = (a: Rect | null | undefined, b: Rect | null): boolean =>
@@ -105,18 +172,37 @@ const same = (a: Rect | null | undefined, b: Rect | null): boolean =>
     a.width === b.width &&
     a.height === b.height);
 
+function isRoomHere(view: string): boolean {
+  if (!isRoomView(view)) return false;
+  return presentViews(
+    shellRegistryStore.getState().registry,
+    capabilitiesStore.getState(),
+    hiddenViews(),
+  ).some((entry) => entry.id === view);
+}
+
 function Standing({
   view,
   pane,
   under,
-  onFailed,
-}: Required<GroundProps> & { onFailed(failed: boolean): void }) {
+  onMapFailed,
+  onRoomFailed,
+}: Required<GroundProps> & { onMapFailed(failed: boolean): void; onRoomFailed(): void }) {
   const id = view?.id ?? null;
+  const roomIdRef = useRef<RoomView | null>(id);
+  roomIdRef.current = id;
   const Room = roomOverRiver;
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
+  const walkHandlers = useRef<RoomWalkHandlers | null>(null);
+  const roomPlaces = useRef(new Map<string, RoomPlaceIds>());
   const [face, setFace] = useState<Rect | null | undefined>(undefined);
-  const [makesWay, setMakesWay] = useState(false);
+  const [makeWayCount, setMakeWayCount] = useState(0);
+  const makesWay = makeWayCount > 0;
+  const makeWay = useCallback(
+    (unfolded: boolean) => setMakeWayCount((n) => (unfolded ? n + 1 : Math.max(0, n - 1))),
+    [],
+  );
   const [size, setSize] = useState<RoomSize | null>(null);
   const [need, setNeed] = useState<{ of: RoomView; px: number } | null>(null);
 
@@ -135,55 +221,106 @@ function Standing({
 
   // ── The ways out: each asks the view first, and nothing typed is lost ──
 
-  const focusOpener = useCallback(
-    () => findOpener(opener.current, ground.current)?.focus({ preventScroll: true }),
-    [],
-  );
-  const way = useRef<{ go(): void; toMap: boolean } | null>(null);
+  const focusOpener = useCallback((menuTrigger?: HTMLElement | null) => {
+    const target = findOpener(opener.current, ground.current);
+    if (target === null) return;
+    const { activeElement: now } = document;
+    const nowhere = now === null || now === document.body;
+    // Wait for key release before returning focus to the opener so a held Enter or
+    // Escape cannot repeat into the restored row or stone. For ordinary room exits
+    // restore only from nowhere; for a menu return override only if focus is still
+    // on that exact menu trigger.
+    if (nowhere) {
+      refocusOnceReleased(target);
+    } else if (menuTrigger != null && now === menuTrigger) {
+      if (hasHeldKeys()) {
+        menuTrigger.blur();
+        refocusOnceReleased(target);
+      } else {
+        target.focus({ preventScroll: true });
+      }
+    }
+  }, []);
+  const way = useRef<{ go(): void; stays?: () => void; toMap: boolean } | null>(null);
   /** Since when the view is asked; another object with each asking. */
   const asking = useRef<{ since: number } | null>(null);
-  /** `plain`: to the map and nothing more, which a way that is waiting and leads there already knows better. */
-  const pass = useCallback((out: () => void, { toMap = false, plain = false } = {}) => {
-    // Whatever was pressed meanwhile, the last of it is taken.
-    if (!(plain && way.current?.toMap)) way.current = { go: out, toMap };
-    const letGo = () => {
-      const go = way.current?.go;
-      way.current = null;
-      asking.current = null;
-      if (go !== undefined)
-        leaveKeepingDrafts(go, room.current?.box() ?? ground.current ?? undefined);
-    };
-    if (asking.current !== null) {
-      // It may have put a question to the person: that is answered, not passed by.
-      if (performance.now() - asking.current.since >= VIEW_THINKS_MS && !underDialog()) letGo();
+  /** Guards against nested `flushSync` inside `leaveKeepingDrafts` when `rooms.show` runs inside `pass`. */
+  const inFlush = useRef(false);
+  const runKeepingDrafts = useCallback((go: () => void) => {
+    if (inFlush.current) {
+      go();
       return;
     }
-    const mine = { since: performance.now() };
-    asking.current = mine;
-    const asked = room.current?.ask("leave") ?? null;
-    if (asked === null) letGo();
-    else
-      asked
-        .catch((error: unknown) => {
-          // A view that cannot say whether it may go stays, with what is in it.
-          logFailure("shell.roomLeave")(error);
-          return false;
-        })
-        .then((may) => {
-          // It was left without an answer, or another view stands there.
-          if (asking.current !== mine) return;
-          if (may) letGo();
-          else {
-            way.current = null;
-            asking.current = null;
-          }
-        });
+    inFlush.current = true;
+    try {
+      leaveKeepingDrafts(go, room.current?.box() ?? ground.current ?? undefined);
+    } finally {
+      inFlush.current = false;
+    }
   }, []);
+  /** `plain`: to the map and nothing more, which a way that is waiting and leads there already knows better. */
+  const pass = useCallback(
+    (
+      out: () => void,
+      {
+        toMap = false,
+        plain = false,
+        stays,
+      }: { toMap?: boolean; plain?: boolean; stays?: () => void } = {},
+    ) => {
+      // Whatever was pressed meanwhile, the last of it is taken; any displaced or
+      // ignored caller is told once that it did not go.
+      if (plain && way.current?.toMap) {
+        stays?.();
+      } else {
+        const displaced = way.current;
+        way.current = { go: out, stays, toMap };
+        displaced?.stays?.();
+      }
+      const letGo = () => {
+        const taken = way.current;
+        way.current = null;
+        asking.current = null;
+        if (taken !== null) runKeepingDrafts(taken.go);
+      };
+      if (asking.current !== null) {
+        // It may have put a question to the person: that is answered, not passed by.
+        if (performance.now() - asking.current.since >= VIEW_THINKS_MS && !underDialog()) letGo();
+        return;
+      }
+      const mine = { since: performance.now() };
+      asking.current = mine;
+      const asked = room.current?.ask("leave") ?? null;
+      if (asked === null) letGo();
+      else
+        asked
+          .catch((error: unknown) => {
+            // A view that cannot say whether it may go stays, with what is in it.
+            logFailure("shell.roomLeave")(error);
+            return false;
+          })
+          .then((may) => {
+            // It was left without an answer, or another view stands there.
+            if (asking.current !== mine) return;
+            if (may) letGo();
+            else {
+              const refused = way.current;
+              way.current = null;
+              asking.current = null;
+              refused?.stays?.();
+            }
+          });
+    },
+    [runKeepingDrafts],
+  );
   // biome-ignore lint/correctness/useExhaustiveDependencies: another view is asked anew, whatever became of the one before.
   useEffect(
     () => () => {
+      const abandoned = way.current;
       way.current = null;
       asking.current = null;
+      setNeed(null);
+      abandoned?.stays?.();
     },
     [id],
   );
@@ -192,9 +329,11 @@ function Standing({
     return holdViewDoor((go, view) => {
       // Whoever leads to something on the map asks for the map too: that is the same way, and the first of the two knows more.
       const toMap = view === RIVER_VIEW;
+      const trigger =
+        toMap && document.activeElement instanceof HTMLElement ? document.activeElement : null;
       const out = () => {
         go();
-        if (toMap) queueMicrotask(focusOpener);
+        if (toMap) queueMicrotask(() => focusOpener(trigger));
       };
       pass(out, { toMap, plain: toMap });
     });
@@ -202,7 +341,7 @@ function Standing({
 
   /** To the map, and `then` what the person asked of it; without that the focus goes back to where they came from. */
   const leave = useCallback(
-    (then?: () => void) =>
+    (then?: () => void, stays?: () => void) =>
       pass(
         () => {
           primaryViewStore.setState({ view: RIVER_VIEW });
@@ -212,7 +351,7 @@ function Standing({
             else focusOpener();
           });
         },
-        { toMap: true, plain: then === undefined },
+        { toMap: true, plain: then === undefined, stays },
       ),
     [pass, focusOpener],
   );
@@ -220,9 +359,21 @@ function Standing({
     (focus?: "elsewhere") => leave(focus === undefined ? undefined : () => {}),
     [leave],
   );
+  const open = useCallback(
+    (target: string, stays?: () => void) =>
+      pass(
+        () => {
+          primaryViewStore.setState({ view: target as PrimaryView });
+        },
+        { toMap: false, plain: false, stays },
+      ),
+    [pass],
+  );
   const door = useMemo<RoomDoor>(
     () => ({
       leave,
+      open,
+      within: () => room.current?.within() ?? false,
       back: () => {
         if (room.current === null) leave();
         else room.current.back();
@@ -230,19 +381,83 @@ function Standing({
       focus: () => room.current?.focus(),
       owns: (event) => room.current?.owns(event) ?? false,
       place: (next) => setFace((was) => (same(was, next) ? was : next)),
-      makeWay: setMakesWay,
+      makeWay,
     }),
-    [leave],
+    [leave, open, makeWay],
+  );
+  const rooms = useMemo<RoomGround>(
+    () => ({
+      isHere: isRoomHere,
+      mayLeave: (commit, stays) => {
+        if (roomIdRef.current === null) commit();
+        else pass(commit, { toMap: false, plain: false, stays });
+      },
+      show: (target) => {
+        const switchView = () => primaryViewStore.setState({ view: target as PrimaryView });
+        if (roomIdRef.current !== null) runKeepingDrafts(switchView);
+        else switchView();
+      },
+      placeOf: (target) => roomPlaces.current.get(target),
+      connect: (handlers) => {
+        walkHandlers.current = handlers;
+        registerWindowTopsReader(handlers?.readTops ?? null);
+      },
+      reportMapPlace: (snapshot) => setWindowMapPlace(snapshot),
+    }),
+    [pass, runKeepingDrafts],
+  );
+  const onBack = useCallback(() => {
+    if (!walkHandlers.current?.back()) onLeave();
+  }, [onLeave]);
+  const onForward = useCallback(() => {
+    walkHandlers.current?.forward();
+  }, []);
+  const onPlace = useCallback((callerView: RoomView, ids: unknown) => {
+    // Ignore stale or unmounting Room A after Room B has taken over.
+    if (roomIdRef.current !== callerView) return;
+    const clean = sanitizeRoomPlace(ids);
+    if (clean === undefined) roomPlaces.current.delete(callerView);
+    else roomPlaces.current.set(callerView, clean);
+    setWindowRoomPlace(callerView, clean);
+  }, []);
+  // Keep in-memory window place aligned with active room after RiverView captures any leaving room's place.
+  useEffect(() => {
+    for (const key of roomPlaces.current.keys()) {
+      if (key !== id) roomPlaces.current.delete(key);
+    }
+    setWindowRoom(id, id === null ? undefined : roomPlaces.current.get(id));
+  }, [id]);
+  useEffect(
+    () => () => {
+      roomPlaces.current.clear();
+      registerWindowTopsReader(null);
+      setWindowRoom(null);
+    },
+    [],
   );
 
   // ── The map under it ──
 
-  const width = view === null ? 0 : Math.max(ROOMS[view.id].width, need?.of === id ? need.px : 0);
+  const asked: RoomAsked | null = view === null ? null : ROOMS[view.id];
+  const width = asked === null ? 0 : Math.max(asked.width, need?.of === id ? need.px : 0);
+  const prefer = asked?.prefer;
+  const height = asked?.height;
   const covered = id !== null && size === "full";
   const title = view?.title ?? "";
   const onRiver = useMemo<RoomOnRiver | null>(
-    () => (id === null ? null : { view: id, title, width, covered, door }),
-    [id, title, width, covered, door],
+    () =>
+      id === null
+        ? null
+        : {
+            view: id,
+            title,
+            width,
+            ...(prefer === undefined ? {} : { prefer }),
+            ...(height === undefined ? {} : { height }),
+            covered,
+            door,
+          },
+    [id, title, width, prefer, height, covered, door],
   );
   useEffect(() => (covered ? keepQuiet() : undefined), [covered]);
   const onStone = id !== null && size === "stone";
@@ -267,11 +482,11 @@ function Standing({
           inert={covered}
           data-covered={covered ? "" : undefined}
         >
-          <DesktopJourneyView room={onRiver} onFailed={onFailed} />
+          <DesktopJourneyView room={onRiver} rooms={rooms} onFailed={onMapFailed} />
         </div>
       )}
       {view !== null && (
-        <RoomBoundary key={view.id} onFailed={() => onFailed(true)}>
+        <RoomBoundary key={view.id} onFailed={onRoomFailed}>
           <Suspense fallback={null}>
             <Room
               view={view.id}
@@ -280,8 +495,13 @@ function Standing({
               makesWay={makesWay}
               handle={room as RefObject<RoomHandle | null>}
               onLeave={onLeave}
+              onBack={onBack}
+              onForward={onForward}
+              onPlace={onPlace}
               onSize={setSize}
-              onNeed={(px) => setNeed({ of: view.id, px })}
+              onNeed={(px) =>
+                setNeed((was) => (was?.of === view.id && was.px === px ? was : { of: view.id, px }))
+              }
             >
               {pane}
             </Room>

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Enforce MA-G8: one Unix socket listener and one TCP loopback listener.
+"""Enforce MA-G8: two Unix socket listeners and one TCP loopback listener.
 
 In non-test Rust code under `src-tauri/crates/*/src/**/*.rs` (skipping
 `tests/`, `benches/`, `examples/` directories and `#[cfg(test)]` modules):
 
-- `UnixListener::bind` is allowed only under `src-tauri/crates/keeper-wire/src/`.
+- `UnixListener::bind` is allowed only in two files of `src-tauri/crates/keeper-wire/src/`:
+  `lib.rs`, keeper's one local socket (D-43), and `key_line.rs`, the private line of the
+  program that keeps the key, which carries no operation of the module API (D-118).
 - `TcpListener::bind` is allowed only in `src-tauri/crates/keeper-oidc/src/loopback.rs`
   (plus named legacy/testkit exceptions below).
 - `UdpSocket::bind`, `UnixDatagram::bind`/`bind_addr`, and abstract-namespace socket helpers
@@ -24,7 +26,10 @@ ROOT = Path(os.environ.get("KEEPER_LISTENER_ROOT", Path(__file__).resolve().pare
 CRATES_DIR = ROOT / "src-tauri" / "crates"
 
 SKIP_DIRS = {"tests", "benches", "examples"}
-ALLOWED_UNIX_PREFIX = "src-tauri/crates/keeper-wire/src/"
+ALLOWED_UNIX_FILES = {
+    "src-tauri/crates/keeper-wire/src/lib.rs",
+    "src-tauri/crates/keeper-wire/src/key_line.rs",
+}
 ALLOWED_TCP_FILES = {
     "src-tauri/crates/keeper-oidc/src/loopback.rs",
     # Named dev-only test-double crate (`keeper-testkit`, role `provider`, never
@@ -295,7 +300,7 @@ def main() -> int:
             for kind, pattern in CHECKS:
                 if not pattern.search(line):
                     continue
-                if kind == "UnixListener::bind" and rel.startswith(ALLOWED_UNIX_PREFIX):
+                if kind == "UnixListener::bind" and rel in ALLOWED_UNIX_FILES:
                     continue
                 if kind == "TcpListener::bind" and rel in ALLOWED_TCP_FILES:
                     continue

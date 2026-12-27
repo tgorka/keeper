@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { useStore } from "zustand";
 import { AddAccountOverlay } from "@/components/auth/add-account-overlay";
 import { LoginScreen } from "@/components/auth/login-screen";
+import { KeptText } from "@/components/kept-text";
 import { AppShell } from "@/components/layout/app-shell";
 import { AppToaster } from "@/components/layout/app-toaster";
 import { AtRestEncryptionChoice } from "@/components/settings/at-rest-encryption-choice";
@@ -12,12 +13,12 @@ import { useActiveChatReporter } from "@/hooks/use-active-chat-reporter";
 import { useAppLifecycle } from "@/hooks/use-app-lifecycle";
 import { useAutoUpdate } from "@/hooks/use-auto-update";
 import { useCapabilitiesHydrate } from "@/hooks/use-capabilities-hydrate";
+import { useCloseReport } from "@/hooks/use-close-report";
 import { useDefaultAgentFollowsSync } from "@/hooks/use-default-agent-follows-sync";
 import { useHomeSubscription } from "@/hooks/use-home";
 import { useHqPairOffer } from "@/hooks/use-hq-pair-offer";
 import { useKeeperLink } from "@/hooks/use-keeper-link";
 import { useKeeperbookWaiting } from "@/hooks/use-keeperbook-waiting";
-import { useLastWords } from "@/hooks/use-last-words";
 import { useLaunchIntoAgents } from "@/hooks/use-launch-into-agents";
 import { useMeetingsByTime } from "@/hooks/use-meetings-by-time";
 import { useNavStatePersistence } from "@/hooks/use-nav-state-persistence";
@@ -37,6 +38,7 @@ import { useAccountsStore } from "@/lib/stores/accounts";
 import { useIsReducedCapabilityPlatform } from "@/lib/stores/capabilities";
 import { useFailureNotices } from "@/lib/stores/failure-notices";
 import { useHomeStore } from "@/lib/stores/home";
+import { useHqPairOfferStore } from "@/lib/stores/hq-pair-offer";
 import { shellRegistryStore, useShellRegistry } from "@/lib/stores/shell-registry";
 import { followShellRegistry } from "@/lib/stores/shell-registry-follow";
 import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
@@ -44,6 +46,11 @@ import { useWizardStore, wizardStore } from "@/lib/stores/wizard";
 const LazyAccountSetupSheet = lazy(() =>
   import("@/components/account/account-setup-sheet").then((module) => ({
     default: module.AccountSetupSheet,
+  })),
+);
+const LazyHqPairOfferDialog = lazy(() =>
+  import("@/components/settings/hq-pair-offer-dialog").then((module) => ({
+    default: module.HqPairOfferDialog,
   })),
 );
 const LazyKeeperAccountDialog = lazy(() =>
@@ -79,8 +86,7 @@ export const SHELL_REGISTRY_FAILED_SENTENCE =
 const SETUP_ANSWER_DEADLINE_MS = 3_000;
 
 function App() {
-  // What was typed a moment ago is written before keeper ends.
-  useLastWords();
+  useCloseReport();
   useEffect(() => {
     // App is a different document: any former study recorder and its transport are gone.
     // Retry stale disclosure only here, never before the study's synchronous network fence.
@@ -169,7 +175,7 @@ function App() {
   // `keeper://setup` link, and ask for an unforced sync whenever keeper comes
   // back into focus — Rust runs no timer, so focus is the cadence.
   useAccountMirror();
-  // A scanned agents-server pairing QR: open Settings on its confirmation.
+  // A scanned agents-server pairing QR: open the confirmation dialog over whatever is on screen.
   const pairingAsked = useHqPairOffer();
   // A `keeper://d/…` or `keeper://view/…` link the shell resolved (KD/AD-8): navigate to it.
   useKeeperLink();
@@ -183,6 +189,7 @@ function App() {
   const reducedPlatform = useIsReducedCapabilityPlatform();
   const setupLinkOpen = useAccountStore((s) => s.setupLink !== null);
   const accountEntryOpen = useAccountStore((s) => s.entryOpen);
+  const pairOfferOpen = useHqPairOfferStore((s) => s.open);
   useEffect(hostReaders, []);
   const readersQuestionOpen = useStore(readersStore, (s) => s.question !== null);
   // First-run wizard (Story 6.8). `active` takes precedence over the `hasAccount`
@@ -367,6 +374,7 @@ function App() {
   return (
     <>
       <AppToaster />
+      <KeptText />
       {/* The one-time iOS lifecycle-honesty card (Story 14.2, FR-61). Mounted above
           the content gate, like the Toaster, only when reduced-tier gates open so
           closed-at-boot dialog chunks stay unmounted on desktop and before restore. */}
@@ -383,6 +391,13 @@ function App() {
       {setupLinkOpen && (
         <Suspense fallback={null}>
           <LazyAccountSetupSheet />
+        </Suspense>
+      )}
+      {/* A scanned agents-server pairing QR confirmation (E01-REQ-12), above the content gate so
+          pairing works over the River, a failed map, a room, Settings, login or first-run setup. */}
+      {pairOfferOpen && (
+        <Suspense fallback={null}>
+          <LazyHqPairOfferDialog />
         </Suspense>
       )}
       {accountEntryOpen && (

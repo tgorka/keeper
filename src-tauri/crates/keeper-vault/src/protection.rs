@@ -14,6 +14,7 @@ use crate::envelope::{
 };
 use crate::error::{Bounds, FormatError, Recovery, VaultError};
 use crate::folder::{settle, stands, write_beside, Folder, UNFINISHED};
+use crate::hand::RootInHand;
 use crate::latch::{self, Latch};
 use crate::policy::{EnrolmentId, Limits, Policy, Question, Verdict};
 use crate::random::{Random, SystemRandom};
@@ -216,6 +217,30 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
         if !envelope.mac_fits(&root) {
             return Err(Recovery::EnvelopeDamaged.into());
         }
+        let (vault, latch) = self.opened(envelope, root)?;
+        Ok(unlocked(vault, latch))
+    }
+
+    /// Opens the envelope as it stands with the root itself, handed over by a
+    /// program that a person opened it in ([`Vault::hand_over`]). It believes
+    /// nobody: MAC and latch have to hold here as at an unlock.
+    ///
+    /// It gives no [`Presence`], for nobody gave a key here.
+    pub fn take_over(&mut self, root: RootInHand) -> Result<(Vault, LatchFound), VaultError> {
+        let envelope = self.envelope()?;
+        // Another root's key, or a damaged envelope: nobody can tell which.
+        if !envelope.mac_fits(&root.0) {
+            return Err(VaultError::KeyRefused);
+        }
+        self.opened(envelope, root.0)
+    }
+
+    /// The vault of an envelope whose MAC held.
+    fn opened(
+        &mut self,
+        envelope: Envelope,
+        root: Secret,
+    ) -> Result<(Vault, LatchFound), VaultError> {
         let latch = match self.latch(&root, &envelope.header)? {
             LatchState::Missing => LatchFound::Missing,
             LatchState::Proven(seq) if seq == envelope.seq => LatchFound::Fitting,
@@ -237,7 +262,7 @@ impl<E: Folder, L: Folder, R: Random> Protection<E, L, R> {
             unwritten: None,
         };
         self.try_latch(&mut vault);
-        Ok(unlocked(vault, latch))
+        Ok((vault, latch))
     }
 
     /// Opens an envelope although the state calls for recovery, because a

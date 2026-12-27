@@ -1,0 +1,106 @@
+[
+  {
+    "claim": "keeper's first token may count the links",
+    "held": true
+  },
+  {
+    "claim": "keeper's first token is refused at /mcp",
+    "held": true
+  },
+  {
+    "claim": "the code for the list grants reading alone",
+    "held": true
+  },
+  {
+    "claim": "the decision answers a redirect with the state it was given",
+    "held": true
+  },
+  {
+    "claim": "the token is for reading alone",
+    "held": true
+  },
+  {
+    "claim": "the token lasts 30 days",
+    "held": true
+  },
+  {
+    "claim": "the token names its own session, which T3's command lists as keeper list",
+    "held": true
+  },
+  {
+    "claim": "/mcp answers a session id",
+    "held": true
+  },
+  {
+    "claim": "the list's token is refused at /ws",
+    "held": true
+  },
+  {
+    "claim": "the links name birch, reachable",
+    "held": true
+  },
+  {
+    "claim": "the list holds every conversation of birch's",
+    "held": true
+  },
+  {
+    "claim": "what goes on holds the three, two of them waiting for the person",
+    "held": true
+  },
+  {
+    "claim": "a long list ends a page before the rows asked for, and says where the next begins",
+    "held": true
+  },
+  {
+    "claim": "a page and its copy as text are less than 100 KB",
+    "held": true
+  },
+  {
+    "claim": "a machine that answers says a made-up id is no thread",
+    "held": true
+  },
+  {
+    "claim": "a conversation there streams",
+    "held": true
+  },
+  {
+    "claim": "a machine that stands still is unreachable",
+    "held": true
+  },
+  {
+    "claim": "its list is refused in words",
+    "held": true
+  },
+  {
+    "claim": "the socket says unreachable",
+    "held": true
+  },
+  {
+    "claim": "a link taken back there refuses the list",
+    "held": true
+  },
+  {
+    "claim": "and is reachable all the same",
+    "held": true
+  },
+  {
+    "claim": "the socket says rejected",
+    "held": true
+  },
+  {
+    "claim": "after a restart a session of /mcp is 404",
+    "held": true
+  },
+  {
+    "claim": "a link that ran out is expired",
+    "held": true
+  },
+  {
+    "claim": "the socket says expired",
+    "held": true
+  },
+  {
+    "claim": "the list's session is ended by T3's command, and is 401 then",
+    "held": true
+  }
+]
