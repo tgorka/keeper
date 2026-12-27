@@ -18,7 +18,12 @@ fn rust(dir: &Path, at: &Path, found: &mut Vec<(String, String)>) {
                 rust(&path, at, found);
             }
         } else if path.extension().is_some_and(|ending| ending == "rs") {
-            let name = path.strip_prefix(at).expect("below").display().to_string();
+            let name = path
+                .strip_prefix(at)
+                .expect("below")
+                .display()
+                .to_string()
+                .replace('\\', "/");
             found.push((name, std::fs::read_to_string(&path).expect("reads")));
         }
     }
@@ -73,11 +78,17 @@ fn naming(words: &[&str], allowed: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `code` runs `VACUUM INTO`, which attaches a second file inside SQLite.
+fn vacuums_into(code: &str) -> bool {
+    let words: Vec<_> = code.split_whitespace().collect();
+    words.join(" ").to_ascii_uppercase().contains("VACUUM INTO")
+}
+
 /// Whether `code` attaches a database, however it is laid out.
 fn attaches(code: &str) -> bool {
     let words: Vec<_> = code.split_whitespace().collect();
     let line = words.join(" ").to_ascii_uppercase();
-    if says(code, "ATTACH") || line.contains("ATTACH DATABASE") || line.contains("VACUUM INTO") {
+    if says(code, "ATTACH") || line.contains("ATTACH DATABASE") {
         return true;
     }
     // Any-case `attach <expr> as <name>` without the optional `DATABASE` keyword.
@@ -136,15 +147,31 @@ fn attaches(code: &str) -> bool {
 }
 
 /// `ATTACH` calls no hook: from a connection without a key it makes a plain
-/// file. `VACUUM INTO` attaches, and so does nobody here.
+/// file. The sole permitted site in shipped code is the migration exporter
+/// (`keeper-migrate/src/db_copy.rs`, AD-2, Story 3.2). `VACUUM INTO` attaches
+/// internally and remains forbidden everywhere, including there.
 #[test]
 fn nobody_attaches_a_database() {
-    let found: Vec<_> = shipped()
-        .into_iter()
-        .filter(|(_, code)| attaches(code))
-        .map(|(name, _)| name)
+    const ATTACH_ALLOWED: &[&str] = &["keeper-migrate/src/db_copy.rs"];
+    let files = shipped();
+    assert!(
+        files
+            .iter()
+            .any(|(name, _)| name == "keeper-migrate/src/db_copy.rs"),
+        "expected keeper-migrate/src/db_copy.rs in shipped sources"
+    );
+    let found_attach: Vec<_> = files
+        .iter()
+        .filter(|(name, code)| !ATTACH_ALLOWED.contains(&name.as_str()) && attaches(code))
+        .map(|(name, _)| name.clone())
         .collect();
-    assert_eq!(found, Vec::<String>::new());
+    assert_eq!(found_attach, Vec::<String>::new());
+    let found_vacuum_into: Vec<_> = files
+        .iter()
+        .filter(|(_, code)| vacuums_into(code))
+        .map(|(name, _)| name.clone())
+        .collect();
+    assert_eq!(found_vacuum_into, Vec::<String>::new());
     for code in [
         "ATTACH ?1 AS x",
         "attach ?1 as x",
@@ -156,10 +183,11 @@ fn nobody_attaches_a_database() {
         "attach\n  'a.db'\n  as other",
         "attach('a.db') as other",
         "attach  database 'x'",
-        "vacuum\n    into 'x'",
     ] {
         assert!(attaches(code), "{code}");
     }
+    assert!(vacuums_into("vacuum\n    into 'x'"));
+    assert!(!vacuums_into("VACUUM; into()"));
     for code in [
         "ATTACHMENTS_DIR; let attach = 1; VACUUM; into()",
         "let attach = value as u8;",

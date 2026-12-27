@@ -25,6 +25,15 @@ pub const PAIR_MARKER: &str = "pair";
 /// Logical file stem of the directory's pair half inside `protection/`
 /// (`pair.kseal`, purpose `pair`, AD-24).
 pub const PAIR_SEALED: &str = "pair";
+/// Authenticated migration journal inside `protection/` (AD-23).
+pub const MIGRATION_JOURNAL: &str = "migration.json";
+/// Staged replacement for [`MIGRATION_JOURNAL`] during atomic writes (AD-23).
+pub const MIGRATION_JOURNAL_NEW: &str = "migration.json.new";
+/// Pre-allocated disk headroom file inside `protection/` reserved for journal
+/// updates during switching and rollback (AD-23).
+pub const MIGRATION_RESERVE: &str = "migration.reserve";
+/// Exclusive run lock inside `protection/` preventing concurrent migrations.
+pub const MIGRATION_LOCK: &str = "migration.lock";
 
 /// `<data directory>/protection`.
 pub fn envelope_folder(data_dir: &Path) -> PathBuf {
@@ -34,6 +43,21 @@ pub fn envelope_folder(data_dir: &Path) -> PathBuf {
 /// `<data directory>/protection/folder.json`.
 pub fn folder_config(data_dir: &Path) -> PathBuf {
     envelope_folder(data_dir).join(FOLDER_CONFIG)
+}
+
+/// `<data directory>/protection/migration.json`.
+pub fn migration_journal(data_dir: &Path) -> PathBuf {
+    envelope_folder(data_dir).join(MIGRATION_JOURNAL)
+}
+
+/// `<data directory>/protection/migration.reserve`.
+pub fn migration_reserve(data_dir: &Path) -> PathBuf {
+    envelope_folder(data_dir).join(MIGRATION_RESERVE)
+}
+
+/// `<data directory>/protection/migration.lock`.
+pub fn migration_lock(data_dir: &Path) -> PathBuf {
+    envelope_folder(data_dir).join(MIGRATION_LOCK)
 }
 
 /// `<mount point>/.keeper-closed`.
