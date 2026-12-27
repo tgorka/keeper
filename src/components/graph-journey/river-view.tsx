@@ -2718,7 +2718,7 @@ export default function RiverView({
   useEffect(() => {
     const waiting = awaitingNodeArrival.current;
     if (waiting === null) return;
-    if (walk.ticket() !== waiting.ticket || river.error !== null) {
+    if (walk.ticket() !== waiting.ticket) {
       awaitingNodeArrival.current = null;
       waiting.resolve(null);
       return;
@@ -2731,6 +2731,8 @@ export default function RiverView({
       waiting.resolve(waiting.located);
       return;
     }
+    // The river stands still elsewhere: the journey failed. `river.error` does not tell that, since a
+    // frame that came says there which drives it could not read.
     if (river.going === null && river.settled() && (!here || !visible)) {
       awaitingNodeArrival.current = null;
       waiting.resolve(null);

@@ -378,9 +378,9 @@ describe("the Settings feed", () => {
     act(() => {
       settingsStoneStore.getState().openSection("recording", "recording");
     });
-    expect(place()?.face.crumb).toBe("Recordings");
+    expect(place()?.face.crumb).toBe("Recording & transcription");
 
-    // Disable recording and transcription capabilities so the Recordings category disappears.
+    // Without either capability the category has no section left, and goes.
     act(() => {
       capabilitiesStore.setState({
         capabilities: { ...ALL, recording: false, transcription: false },
