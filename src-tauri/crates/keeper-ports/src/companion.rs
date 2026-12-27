@@ -26,9 +26,11 @@ mod history;
 mod lent;
 
 pub use history::{
-    Consent, ConsentScope, DriveError, DriveFacts, Drives, History, NeighbourDriveQuery,
-    NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest, NeighbourNoteTarget, Reader,
-    ResolvedNeighbourKind, ResolvedNeighbourNode, SessionFile, StoreError, Written,
+    AboutDriveCandidate, AboutDriveError, AboutDriveRelation, AboutDriveReply, AboutDriveTarget,
+    AboutSavedSelf, Consent, ConsentScope, DriveError, DriveFacts, Drives, History,
+    NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
+    NeighbourNoteTarget, Reader, ResolvedNeighbourKind, ResolvedNeighbourNode, SessionFile,
+    StoreError, Written,
 };
 pub use lent::{Clock, Redacted, Redactor, SecretError, Secrets, Switch};
 
@@ -351,8 +353,206 @@ pub enum Role {
     Model,
 }
 
+/// Maximum UTF-8 bytes allowed for an explicit subject URI, decoded node id,
+/// or quoted subject title (Story 3.4).
+pub const ABOUT_SUBJECT_MAX_BYTES: usize = 1_024;
+
+/// One validated canonical `keeper://d/<domain>/node/<id>` subject link parsed
+/// from line 1 of a completed local direct-user message (Story 3.4).
+/// Redacted in [`std::fmt::Debug`] so raw URIs and IDs never enter debug logs.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AboutSubjectLink {
+    pub domain: String,
+    pub node_id: String,
+    /// Canonical `keeper://d/<domain>/node/<id>` URI (verified against
+    /// `keeper_link_api::node_link(&domain, &node_id)`).
+    pub uri: String,
+}
+
+impl std::fmt::Debug for AboutSubjectLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutSubjectLink").finish_non_exhaustive()
+    }
+}
+
+/// Borrowed result of the strict byte-0 first-line `About "<title>" (<uri>):`
+/// grammar ([`parse_about_subject_line`], Story 3.4). Redacted in
+/// [`std::fmt::Debug`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ParsedSubjectLine<'a> {
+    pub title: &'a str,
+    pub raw_uri: &'a str,
+}
+
+impl std::fmt::Debug for ParsedSubjectLine<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedSubjectLine").finish_non_exhaustive()
+    }
+}
+
+/// Invisible, bidi, or default-ignorable code points forbidden inside a subject
+/// title or decoded node id. Standalone joiners/variation selectors are checked
+/// with their preceding character in [`title_has_forbidden_char`].
+fn forbidden_invisible_always(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'
+            | '\u{200e}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{2800}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0d}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+fn is_conditional_joiner_or_vs(c: char) -> bool {
+    matches!(c, '\u{200c}'..='\u{200d}' | '\u{fe0e}'..='\u{fe0f}')
+}
+
+fn title_has_forbidden_char(title: &str) -> bool {
+    let mut prev: Option<char> = None;
+    for c in title.chars() {
+        if c.is_control() || forbidden_invisible_always(c) {
+            return true;
+        }
+        if is_conditional_joiner_or_vs(c) {
+            let allowed_prev =
+                prev.is_some_and(|p| !p.is_ascii() && !p.is_whitespace() && !p.is_control());
+            if !allowed_prev {
+                return true;
+            }
+        }
+        prev = Some(c);
+    }
+    false
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Strictly parse ONLY line 1 at byte 0 using the quoted `readSubject` grammar
+/// (Story 3.4):
+///
+/// - Starts at byte 0 with `About "`
+/// - Quoted title: single line (no `\n`, `\r`, `"`), bounded to
+///   [`ABOUT_SUBJECT_MAX_BYTES`] UTF-8 bytes, no control/bidi/invisible chars,
+///   no embedded `keeper://` or `dev.tgorka.keeper:` URI
+/// - Followed by `" (` + non-empty URI token with no whitespace/`(`/`)`/`"` + `):`
+/// - Followed by either `\n\n` or `\r\n\r\n` (blank separator line), or
+///   optional single trailing `\r`/`\n`/`\r\n` to end of text after `:`
+///
+/// Callers MUST additionally validate `raw_uri` with `keeper_link_api::parse`,
+/// `Resource::Node`, exact `keeper_link_api::node_link` re-encoding equality,
+/// [`is_forbidden_subject_escape`], [`is_valid_subject_node_id`], and redaction.
+#[must_use]
+pub fn parse_about_subject_line(text: &str) -> Option<ParsedSubjectLine<'_>> {
+    let rest = text.strip_prefix("About \"")?;
+    let eol = rest.find(['\r', '\n']);
+    let (line_rest, tail) = match eol {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let valid_tail = tail.is_empty()
+        || tail == "\n"
+        || tail == "\r"
+        || tail == "\r\n"
+        || tail.starts_with("\n\n")
+        || tail.starts_with("\r\n\r\n");
+    if !valid_tail {
+        return None;
+    }
+
+    let before_close = line_rest.strip_suffix("):")?;
+    let (title, after_quote) = before_close.split_once('"')?;
+    if title.len() > ABOUT_SUBJECT_MAX_BYTES
+        || title_has_forbidden_char(title)
+        || contains_ascii_case_insensitive(title, "keeper://")
+        || contains_ascii_case_insensitive(title, "dev.tgorka.keeper:")
+    {
+        return None;
+    }
+
+    let raw_uri = after_quote.strip_prefix(" (")?;
+    if raw_uri.is_empty()
+        || raw_uri.len() > ABOUT_SUBJECT_MAX_BYTES
+        || raw_uri.contains(|c: char| {
+            c.is_whitespace() || c.is_control() || matches!(c, '(' | ')' | '"' | '\\')
+        })
+        || raw_uri.chars().any(forbidden_invisible_always)
+    {
+        return None;
+    }
+
+    Some(ParsedSubjectLine { title, raw_uri })
+}
+
+/// Whether `raw_uri` contains a forbidden percent escape: encoded `/`, `\`,
+/// `.`, `%` (double encoding), or NUL (`%00`).
+#[must_use]
+pub fn is_forbidden_subject_escape(raw_uri: &str) -> bool {
+    let bytes = raw_uri.as_bytes();
+    for i in 0..bytes.len().saturating_sub(2) {
+        if bytes[i] == b'%' {
+            let hi = bytes[i + 1].to_ascii_lowercase();
+            let lo = bytes[i + 2].to_ascii_lowercase();
+            if matches!(
+                (hi, lo),
+                (b'2', b'f') | (b'5', b'c') | (b'2', b'e') | (b'2', b'5') | (b'0', b'0')
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a decoded graph node id passes operand hygiene for an explicit
+/// subject: non-empty, bounded to [`ABOUT_SUBJECT_MAX_BYTES`], not `.` or `..`,
+/// and free of path separators, control characters, and invisible/bidi marks.
+#[must_use]
+pub fn is_valid_subject_node_id(node_id: &str) -> bool {
+    !node_id.is_empty()
+        && node_id.len() <= ABOUT_SUBJECT_MAX_BYTES
+        && node_id != "."
+        && node_id != ".."
+        && !node_id.contains(['/', '\\'])
+        && !node_id.chars().any(|c| {
+            c.is_control() || forbidden_invisible_always(c) || is_conditional_joiner_or_vs(c)
+        })
+}
+
+/// Whether `subject`'s raw URI, domain, and decoded node id all pass `redactor`
+/// unchanged with zero redactions (Story 3.4).
+#[must_use]
+pub fn about_subject_is_unredacted(subject: &AboutSubjectLink, redactor: &dyn Redactor) -> bool {
+    let clean = |value: &str| {
+        let redacted = redactor.redact(value);
+        redacted.count == 0 && redacted.text == value
+    };
+    clean(&subject.uri) && clean(&subject.domain) && clean(&subject.node_id)
+}
+
 /// One message of a conversation, in order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Message {
     pub id: String,
     pub role: Role,
@@ -364,6 +564,23 @@ pub struct Message {
     pub tool_calls: u32,
     /// The names of its attachments.
     pub attachments: Vec<String>,
+    /// Canonical explicit subject link parsed from line 1 of a verified
+    /// direct-user message (Story 3.4); omitted from [`std::fmt::Debug`].
+    pub about_subject: Option<AboutSubjectLink>,
+}
+
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Message")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .field("at_ms", &self.at_ms)
+            .field("text", &self.text)
+            .field("inherited", &self.inherited)
+            .field("tool_calls", &self.tool_calls)
+            .field("attachments", &self.attachments)
+            .finish()
+    }
 }
 
 /// One page of a conversation's transcript.
@@ -863,6 +1080,10 @@ pub struct NeighbourFacts {
     pub pulls: Vec<NeighbourPull>,
     /// Candidate `keeper://d/…` tokens from completed local user messages, newest first.
     pub note_tokens: Vec<NeighbourNoteToken>,
+    /// Validated canonical explicit node subjects parsed from line 1 of
+    /// completed local direct-user messages, newest first and deduplicated by
+    /// canonical URI (Story 3.4); omitted from [`std::fmt::Debug`].
+    pub explicit_subjects: Vec<AboutSubjectLink>,
     /// `true` when any snapshot bound cut entries or the server reported omitted text/files.
     pub partial: bool,
 }
@@ -1228,11 +1449,106 @@ mod tests {
                 token: "keeper://d/work/node/SENTINEL".to_owned(),
                 at_ms: 30,
             }],
+            explicit_subjects: vec![AboutSubjectLink {
+                domain: "SENTINEL-DOMAIN".to_owned(),
+                node_id: "SENTINEL-NODE".to_owned(),
+                uri: "keeper://d/SENTINEL-DOMAIN/node/SENTINEL-NODE".to_owned(),
+            }],
             partial: true,
         };
         let printed = format!("{facts:?}");
         assert!(!printed.contains("SENTINEL"), "{printed}");
         assert!(printed.contains("checkpoint_files: 1"), "{printed}");
+        let subject_printed = format!("{:?}", facts.explicit_subjects[0]);
+        assert!(!subject_printed.contains("SENTINEL"), "{subject_printed}");
+
+        let msg = Message {
+            id: "m1".to_owned(),
+            role: Role::Person,
+            at_ms: 1,
+            text: "plain text".to_owned(),
+            inherited: false,
+            tool_calls: 0,
+            attachments: Vec::new(),
+            about_subject: Some(AboutSubjectLink {
+                domain: "SENTINEL-MSG-DOMAIN".to_owned(),
+                node_id: "SENTINEL-MSG-NODE".to_owned(),
+                uri: "keeper://d/SENTINEL-MSG-DOMAIN/node/SENTINEL-MSG-NODE".to_owned(),
+            }),
+        };
+        let msg_printed = format!("{msg:?}");
+        assert!(!msg_printed.contains("SENTINEL"), "{msg_printed}");
+        assert!(!msg_printed.contains("about_subject"), "{msg_printed}");
+
+        let target = AboutDriveTarget {
+            server: "https://SENTINEL-SERVER.example".to_owned(),
+            domain: "SENTINEL-DOMAIN".to_owned(),
+            node_id: "SENTINEL-NODE".to_owned(),
+        };
+        let cand = AboutDriveCandidate {
+            saved_node_id: "SENTINEL-SAVED".to_owned(),
+            drive_id: "SENTINEL-DRIVE".to_owned(),
+            environment_id: "SENTINEL-ENV".to_owned(),
+            project_id: "SENTINEL-PROJ".to_owned(),
+            thread_id: "SENTINEL-THREAD".to_owned(),
+            title: "SENTINEL-TITLE".to_owned(),
+            part: Some(1),
+            relation: AboutDriveRelation::About,
+        };
+        let saved_self = AboutSavedSelf {
+            environment_id: "SENTINEL-ENV".to_owned(),
+            project_id: "SENTINEL-PROJ".to_owned(),
+            thread_id: "SENTINEL-THREAD".to_owned(),
+        };
+        let reply = AboutDriveReply {
+            candidates: vec![cand.clone()],
+            target_saved: Some(saved_self.clone()),
+            stamp: "SENTINEL-STAMP".to_owned(),
+            partial: true,
+        };
+        for printed in [
+            format!("{target:?}"),
+            format!("{cand:?}"),
+            format!("{saved_self:?}"),
+            format!("{reply:?}"),
+        ] {
+            assert!(!printed.contains("SENTINEL"), "{printed}");
+        }
+        assert_eq!(format!("{:?}", AboutDriveError::Unavailable), "Unavailable");
+        assert_eq!(format!("{:?}", AboutDriveError::Stale), "Stale");
+        assert_eq!(format!("{:?}", AboutDriveError::Cancelled), "Cancelled");
+    }
+
+    /// Default `Drives::about_node` fails closed with `AboutDriveError::Unavailable`.
+    #[test]
+    fn drives_default_about_node_returns_unavailable() {
+        struct EmptyDrives;
+        impl Drives for EmptyDrives {
+            fn drives(&self) -> Vec<DriveFacts> {
+                Vec::new()
+            }
+            fn keeps_path(&self, _id: &str, _path: &str) -> Result<bool, DriveError> {
+                Ok(false)
+            }
+            fn session_template(
+                &self,
+                _title: &str,
+                _date: &str,
+                _stamp: &str,
+            ) -> Vec<SessionFile> {
+                Vec::new()
+            }
+        }
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let target = AboutDriveTarget {
+            server: "https://sync.example".to_owned(),
+            domain: "work".to_owned(),
+            node_id: "01JNODE0000000000000000001".to_owned(),
+        };
+        assert_eq!(
+            EmptyDrives.about_node(&target, &cancelled),
+            Err(AboutDriveError::Unavailable)
+        );
     }
 
     /// Only what the person alone can mend ends a watch.

@@ -1,0 +1,216 @@
+/* Conversations about this node — WaterInspector subsection (story 3.4, A3-REQ-06). */
+
+.node-conv {
+  font-family: var(--font-sans);
+  color: var(--journey-ink);
+}
+
+.node-conv-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.node-conv-heading {
+  outline: none;
+  border-radius: 4px;
+}
+
+.node-conv-heading:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ring);
+}
+
+.node-conv-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.node-conv-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.node-conv-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--water-rule);
+}
+
+.node-conv-item:last-child {
+  border-bottom: 0;
+}
+
+.node-conv-row {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--journey-ink);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  outline: none;
+}
+
+.node-conv-row:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--journey-ink) 10%, transparent);
+}
+
+.node-conv-row:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ring);
+}
+
+.node-conv-row:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.node-conv-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.node-conv-title {
+  display: block;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 540;
+  color: var(--journey-ink);
+}
+
+.node-conv-isolate {
+  unicode-bidi: isolate;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-conv-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--water-mist);
+  font-variant-numeric: tabular-nums;
+}
+
+.node-conv-tag {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+
+.node-conv-machine {
+  display: inline-block;
+  max-width: 14rem;
+}
+
+.node-conv-saved-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--water-rule);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--journey-ink);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 520;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+}
+
+.node-conv-saved-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--journey-ink) 10%, transparent);
+}
+
+.node-conv-saved-btn:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ring);
+}
+
+.node-conv-saved-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.node-conv-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--water-mist);
+}
+
+.node-conv-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 2px 0;
+}
+
+.node-conv-empty-title {
+  margin: 0;
+  font-size: 13px;
+  color: var(--journey-ink);
+}
+
+.node-conv-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.node-conv-retry {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--water-rule);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--journey-ink);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 540;
+  cursor: pointer;
+  outline: none;
+}
+
+.node-conv-retry:hover {
+  background: color-mix(in srgb, var(--journey-ink) 10%, transparent);
+}
+
+.node-conv-retry:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--ring);
+}
+
+.node-conv-refusal {
+  margin: 4px 0 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--destructive);
+}

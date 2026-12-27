@@ -6,13 +6,16 @@ import { requestedPlaceStore, resetRequestedPlaceForTest } from "@/lib/places/re
 import { homeVm } from "@/test/home-vm";
 import { type InsideFake, insideFake } from "../../../dev/companion-inside-fixture";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "./capabilities";
+import { companionStore, resetCompanionForTest } from "./companion";
 import {
+  afterKeysReleased,
   bringBack,
   COMPANION_VIEW,
   chooseWindow,
   companionInsideStore,
   companionWhere,
   detachCompanion,
+  discardPendingCompanionDraft,
   followCompanionInside,
   followKeys,
   inClient,
@@ -704,5 +707,116 @@ describe("a key that is held", () => {
     expect(run).not.toHaveBeenCalled();
     key("keyup", "KeyK");
     expect(run).toHaveBeenCalledTimes(1);
+  });
+
+  it("afterKeysReleased runs on keyup, cancels on blur without firing, and supports explicit cancel", () => {
+    const immediate = vi.fn();
+    afterKeysReleased(immediate);
+    expect(immediate).toHaveBeenCalledTimes(1);
+
+    const onUp = vi.fn();
+    key("keydown", "AltLeft");
+    key("keydown", "KeyA");
+    afterKeysReleased(onUp);
+    key("keyup", "KeyA");
+    expect(onUp).not.toHaveBeenCalled();
+    key("keyup", "AltLeft");
+    expect(onUp).toHaveBeenCalledTimes(1);
+
+    const onBlur = vi.fn();
+    key("keydown", "AltLeft");
+    afterKeysReleased(onBlur);
+    window.dispatchEvent(new Event("blur"));
+    key("keyup", "AltLeft");
+    expect(onBlur).not.toHaveBeenCalled();
+
+    const cancelled = vi.fn();
+    key("keydown", "Enter");
+    const cancel = afterKeysReleased(cancelled);
+    cancel();
+    key("keyup", "Enter");
+    expect(cancelled).not.toHaveBeenCalled();
+  });
+});
+
+describe("one-shot Ask draft fencing (story 3.4, A3-REQ-05)", () => {
+  afterEach(() => {
+    resetCompanionForTest();
+  });
+
+  it("excludes one-shot Ask prompt from last, bringBack, and detachCompanion while keeping enters=false", async () => {
+    await follow();
+    const prompt = 'About "Harbor walk" (keeper://d/tgdrive/node/n-1):\n\n';
+    await openCompanion({ prompt }, { enters: false, oneShotDraft: true });
+    expect(last(fake.calls)?.input).toEqual({ prompt });
+    expect(state().enters).toBe(false);
+    expect(state().last).toBeNull();
+
+    // Bring it back after failure never replays the one-shot prompt.
+    fake.say({ state: "failed", threadId: null });
+    await vi.waitFor(() => expect(state().vm.state).toBe("failed"));
+    await bringBack();
+    expect(last(fake.calls)?.input).toEqual({});
+
+    // Detaching when vm is none never carries the one-shot prompt.
+    fake.say({ state: "none", threadId: null });
+    await vi.waitFor(() => expect(state().vm.state).toBe("none"));
+    await detachCompanion();
+    expect(windows).toEqual([{ command: "companion_open", input: {} }]);
+  });
+
+  it("does not replay one-shot Ask prompt after refusal while preserving unrelated draft workflows", async () => {
+    shell({ scene: "refused" });
+    await follow();
+    const prompt = 'About "Harbor walk" (keeper://d/tgdrive/node/n-1):\n\n';
+    await expect(
+      openCompanion({ prompt }, { enters: false, oneShotDraft: true }),
+    ).rejects.toMatchObject({ reason: "asleep" });
+    expect(state().last).toBeNull();
+    await expect(bringBack()).rejects.toMatchObject({ reason: "asleep" });
+    expect(last(fake.calls)?.input).toEqual({});
+
+    // Unrelated workflow with threadId + prompt keeps its retry draft on refusal.
+    const unrelated = { threadId: "t-keep", prompt: "Unrelated draft" };
+    await expect(openCompanion(unrelated)).rejects.toMatchObject({ reason: "asleep" });
+    await expect(bringBack()).rejects.toMatchObject({ reason: "asleep" });
+    expect(last(fake.calls)?.input).toEqual(unrelated);
+  });
+
+  it("discardPendingCompanionDraft fences late resolve/reject and companion disconnect discards pending draft", async () => {
+    await follow();
+    let resolveOpen!: (ok: boolean) => void;
+    fake.handlers.companion_inside_open = () =>
+      new Promise<boolean>((resolve) => {
+        resolveOpen = resolve;
+      });
+    const prompt = 'About "Harbor walk" (keeper://d/tgdrive/node/n-1):\n\n';
+    const pending = openCompanion({ prompt }, { enters: false, oneShotDraft: true });
+    expect(state().opening).toEqual({ prompt });
+
+    discardPendingCompanionDraft();
+    expect(state().opening).toBeNull();
+    expect(state().enters).toBe(false);
+    expect(state().last).toBeNull();
+
+    // Late resolution after turn fence does not mutate store state or set refusal.
+    resolveOpen(false);
+    await pending;
+    expect(state().refusal).toBeNull();
+    expect(state().opening).toBeNull();
+
+    // Disconnect while another one-shot Ask is in flight discards the pending draft automatically.
+    let rejectOpen!: (err: unknown) => void;
+    fake.handlers.companion_inside_open = () =>
+      new Promise<boolean>((_resolve, reject) => {
+        rejectOpen = reject;
+      });
+    const pending2 = openCompanion({ prompt }, { enters: false, oneShotDraft: true });
+    expect(state().opening).toEqual({ prompt });
+    companionStore.setState({ on: false });
+    expect(state().opening).toBeNull();
+    rejectOpen({ code: "UNAVAILABLE", reason: "off", message: "Off.", retryable: false });
+    await expect(pending2).rejects.toMatchObject({ reason: "off" });
+    expect(state().refusal).toBeNull();
   });
 });

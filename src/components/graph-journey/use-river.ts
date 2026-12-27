@@ -445,6 +445,15 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       held.clear();
       for (const [drive, event] of all) onEvent(drive, event);
     });
+    const pushTick = (event: GraphWatchOutput) =>
+      setState((s) => ({
+        ...s,
+        tick: {
+          seq: s.tick.seq + 1,
+          event,
+          recent: [...s.tick.recent, event].slice(-TICKS_KEPT),
+        },
+      }));
     const onEvent = (drive: DomainVm, event: GraphWatchOutput) => {
       if (stopped) return;
       if (isQuiet()) {
@@ -456,14 +465,7 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       const read = now.frame?.revisions[driveKey(drive)];
       if (event.more || event.revision !== read) atlas.forget(drive);
       // The panels re-read on every tick, whatever the map does with it (journey E02 S3).
-      setState((s) => ({
-        ...s,
-        tick: {
-          seq: s.tick.seq + 1,
-          event,
-          recent: [...s.tick.recent, event].slice(-TICKS_KEPT),
-        },
-      }));
+      pushTick(event);
       if (now.status !== "ready") return;
       // The frame on screen was read at this revision already, unless the tick says more changed
       // than it names, or a step is in flight.
@@ -481,6 +483,9 @@ export function useRiver(start?: RiverFocus, queries = true): River {
       }
       void reread();
     };
+    const lost = (drive: DomainVm) => {
+      if (!stopped) pushTick({ domain: drive.domain, revision: "", changed: [], more: true });
+    };
     const open = (drive: DomainVm, again: boolean) => {
       const watch = client.watch(
         "graph.watch",
@@ -489,13 +494,17 @@ export function useRiver(start?: RiverFocus, queries = true): River {
           onEvent: (event) => onEvent(drive, event),
           onEnd: (error) => {
             if (error !== null) logFailure("journey.watch")(error);
+            lost(drive);
             if (!stopped && !again) open(drive, true);
           },
         },
       );
       watches.set(driveKey(drive), watch);
       watch.started.catch((error: unknown) => {
-        if (!stopped) logFailure("journey.watch")(error);
+        if (!stopped) {
+          logFailure("journey.watch")(error);
+          lost(drive);
+        }
       });
     };
     for (const drive of atlas.drives) open(drive, false);

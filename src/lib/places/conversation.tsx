@@ -34,11 +34,15 @@ import {
   type CompanionNeighboursVm,
   canonicalGitHubPullUrl,
   isNeighboursEligible,
+  matchConversationRow,
   pullLinkId,
   requestPullConfirm,
   useConversationNeighbours,
   useNeighboursEnvVersion,
 } from "./conversation-neighbours";
+
+export { matchConversationRow };
+
 import { publishPlace } from "./published";
 import { CONVERSATION_PLACE_ID } from "./requested-place";
 import { sessionLink } from "./session-link";
@@ -123,36 +127,6 @@ function remoteFreshnessNote(
     return `Last heard from this machine (${formatted}); links may be out of date.`;
   }
   return REMOTE_STALE_NOTE;
-}
-
-/**
- * Find the unambiguous conversation row matching `(threadId, environmentId)` across `active` and
- * `other`. When `environmentId` is `null`, accepts only a proven local row (`machine.here === true`),
- * never a remote row of the same id. Returns `null` when multiple distinct rows match.
- */
-export function matchConversationRow(
-  threadId: string | null,
-  environmentId: string | null,
-  activeRows: readonly ThreadRowVm[] | undefined,
-  otherRows: readonly ThreadRowVm[] | undefined,
-): ThreadRowVm | null {
-  if (threadId === null || threadId === "") return null;
-  if (environmentId !== null && environmentId === "") return null;
-  const matches = new Map<string, ThreadRowVm>();
-  for (const rows of [activeRows, otherRows]) {
-    if (rows === undefined) continue;
-    for (const one of rows) {
-      if (one.id !== threadId) continue;
-      const ok =
-        environmentId !== null
-          ? one.machine.environmentId === environmentId
-          : one.machine.here === true;
-      if (!ok) continue;
-      const key = `${one.machine.environmentId}\0${one.id}`;
-      if (!matches.has(key)) matches.set(key, one);
-    }
-  }
-  return matches.size === 1 ? (matches.values().next().value ?? null) : null;
 }
 
 /**
@@ -683,8 +657,18 @@ export function ConversationPlace() {
   const { found } = useSessionsRead(read, access);
   const session = project === null ? undefined : found?.of[project];
 
-  const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row });
-  const neighbours = useConversationNeighbours({ row, seen, vm, opening, on, status });
+  const listingLive =
+    active?.live === true && (row === null || active.rows.includes(row) || other?.live === true);
+  const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row, listingLive });
+  const neighbours = useConversationNeighbours({
+    row,
+    seen,
+    vm,
+    opening,
+    on,
+    status,
+    listingLive,
+  });
 
   const links = useMemo(
     () =>

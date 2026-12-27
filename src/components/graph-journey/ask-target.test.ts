@@ -1,0 +1,435 @@
+/**
+ * Shared synchronous graph-node target resolver tests (story 3.4, A3-REQ-05).
+ */
+import { afterEach, describe, expect, it } from "vitest";
+import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
+import {
+  DUPLICATE_DOMAIN_REFUSAL,
+  hasDuplicateDomain,
+  type RiverFocusContext,
+  resolveAtlasNode,
+  resolveInspectorTarget,
+  resolveOpenFileTarget,
+  resolvePlaceNode,
+  resolveRiverFocusTarget,
+  resolveSearchHit,
+  sameAskTarget,
+  validateAskTarget,
+} from "./ask-target";
+import { ALL_DRIVES, type Atlas, driveKey, type Place, type SearchHit } from "./atlas";
+import type { OpenLeaf } from "./open-file/use-open-file";
+import type { PlaceVm } from "./places/contract";
+import { SEARCH_STONE } from "./search-found";
+import type { Inspector } from "./use-inspector";
+
+const D_ALPHA: DomainVm = { server: "https://hq-a.example", domain: "alpha" };
+const D_BETA: DomainVm = { server: "https://hq-a.example", domain: "beta" };
+const D_ALPHA_DUP: DomainVm = { server: "https://hq-b.example", domain: "alpha" };
+
+function nodeVm(parts: Partial<GraphRiverNodeVm> = {}): GraphRiverNodeVm {
+  return {
+    id: "n-1",
+    link: "keeper://d/alpha/node/n-1",
+    kind: "Resource",
+    title: "Harbor walk",
+    priority: "normal",
+    priority_number: null,
+    importance: null,
+    module: null,
+    tag: null,
+    date: null,
+    source: undefined,
+    ...parts,
+  };
+}
+
+function fakeAtlas({
+  drives = [D_ALPHA, D_BETA],
+  places = {},
+  roots = new Set<string>(),
+}: {
+  drives?: readonly DomainVm[];
+  places?: Record<string, Place[]>;
+  roots?: Set<string>;
+} = {}): Atlas {
+  return {
+    drives,
+    several: drives.length > 1,
+    placesOf: (id: string) => places[id] ?? [],
+    foldersOf: (id: string) => places[id] ?? [],
+    isRoot: (id: string) => roots.has(id),
+  } as unknown as Atlas;
+}
+
+function baseCtx(parts: Partial<RiverFocusContext> = {}): RiverFocusContext {
+  return {
+    activeElement: null,
+    viewEl: null,
+    mapEl: null,
+    atlas: fakeAtlas({
+      places: {
+        root: [
+          { drive: D_ALPHA, id: "r-a" },
+          { drive: D_BETA, id: "r-b" },
+        ],
+        col: [{ drive: D_ALPHA, id: "c-1" }],
+        row1: [{ drive: D_ALPHA, id: "n-1" }],
+        row2: [{ drive: D_ALPHA, id: "n-2" }],
+        merged: [
+          { drive: D_ALPHA, id: "m-a" },
+          { drive: D_BETA, id: "m-b" },
+        ],
+      },
+      roots: new Set(["root"]),
+    }),
+    frame: {
+      focus: "col",
+      stones: [
+        {
+          node: nodeVm({ id: "col", title: "Journal", kind: "Collection" }),
+          rows: [
+            nodeVm({ id: "row1", title: "Harbor walk" }),
+            nodeVm({ id: "row2", title: "Winter light" }),
+          ],
+        } as unknown as GraphRiverStoneVm,
+      ],
+      path: [],
+      revision: "1",
+    } as unknown as RiverFocusContext["frame"],
+    hidden: [],
+    current: {
+      node: nodeVm({ id: "col", title: "Journal", kind: "Collection" }),
+      rows: [],
+    } as unknown as GraphRiverStoneVm,
+    finderHits: [
+      {
+        node: nodeVm({ id: "row1", title: "Harbor walk" }),
+        incoming: 0,
+        collection: null,
+        path: [],
+      },
+      {
+        node: nodeVm({ id: "row2", title: "Winter light" }),
+        incoming: 0,
+        collection: null,
+        path: [],
+      },
+    ],
+    selection: { id: "row1", node: nodeVm({ id: "row1", title: "Harbor walk" }) },
+    crumbs: [nodeVm({ id: "col", title: "Journal", kind: "Collection" })],
+    lastCrumb: nodeVm({ id: "row1", title: "Harbor walk" }),
+    found: null,
+    picked: null,
+    placeHere: null,
+    inFolder: null,
+    inspectorOpen: false,
+    inspected: null,
+    inspectedAt: null,
+    inspector: null,
+    ofNode: true,
+    filed: false,
+    openLeaf: null,
+    fileOwnsEvent: false,
+    ...parts,
+  };
+}
+
+afterEach(() => {
+  document.body.innerHTML = "";
+});
+
+describe("validateAskTarget & duplicate-domain refusal", () => {
+  it("validates canonical node links and rejects invalid identities", () => {
+    const ok = validateAskTarget(
+      { server: D_ALPHA.server, domain: "alpha", nodeId: "n-1", title: "Harbor walk" },
+      [D_ALPHA],
+    );
+    expect(ok).toEqual({
+      kind: "target",
+      target: {
+        server: D_ALPHA.server,
+        domain: "alpha",
+        nodeId: "n-1",
+        title: "Harbor walk",
+        link: "keeper://d/alpha/node/n-1",
+      },
+    });
+    expect(
+      sameAskTarget(
+        { server: D_ALPHA.server, domain: "alpha", nodeId: "n-1" },
+        { server: D_ALPHA.server, domain: "alpha", nodeId: "n-1" },
+      ),
+    ).toBe(true);
+    expect(
+      sameAskTarget(
+        { server: D_ALPHA.server, domain: "alpha", nodeId: "n-1" },
+        { server: D_ALPHA_DUP.server, domain: "alpha", nodeId: "n-1" },
+      ),
+    ).toBe(false);
+
+    for (const badId of ["", ".", "..", "a/b", "a\\b", "a\nb", "a\u202Eb", "x".repeat(1025)]) {
+      expect(
+        validateAskTarget(
+          { server: D_ALPHA.server, domain: "alpha", nodeId: badId, title: "Bad" },
+          [D_ALPHA],
+        ),
+      ).toEqual({ kind: "none" });
+    }
+  });
+
+  it("refuses when two held servers share a domain even if one is hidden from the map", () => {
+    const drives = [D_ALPHA, D_ALPHA_DUP];
+    expect(hasDuplicateDomain(drives, "alpha")).toBe(true);
+    expect(
+      validateAskTarget(
+        { server: D_ALPHA.server, domain: "alpha", nodeId: "n-1", title: "Harbor walk" },
+        drives,
+      ),
+    ).toEqual({ kind: "refuse", sentence: DUPLICATE_DOMAIN_REFUSAL });
+
+    const atlas = fakeAtlas({
+      drives,
+      places: {
+        n: [
+          { drive: D_ALPHA, id: "n-1" },
+          { drive: D_ALPHA_DUP, id: "n-2" },
+        ],
+      },
+    });
+    // Hide the second server's drive from the map — refusal STILL fires!
+    expect(
+      resolveAtlasNode("n", "Harbor walk", { atlas, hidden: [driveKey(D_ALPHA_DUP)] }),
+    ).toEqual({ kind: "refuse", sentence: DUPLICATE_DOMAIN_REFUSAL });
+  });
+});
+
+describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspectorTarget", () => {
+  it("resolves merged stones via explicit drive -> Inspector choice -> first visible in Atlas order", () => {
+    const atlas = fakeAtlas({
+      places: {
+        merged: [
+          { drive: D_ALPHA, id: "m-a" },
+          { drive: D_BETA, id: "m-b" },
+        ],
+      },
+    });
+
+    // Default: first visible drive in Atlas order, marked merged.
+    expect(resolveAtlasNode("merged", "Shared", { atlas, hidden: [] })).toEqual({
+      kind: "target",
+      target: {
+        server: D_ALPHA.server,
+        domain: "alpha",
+        nodeId: "m-a",
+        title: "Shared",
+        link: "keeper://d/alpha/node/m-a",
+        merged: true,
+      },
+    });
+
+    // Inspector choice selects beta.
+    expect(
+      resolveAtlasNode("merged", "Shared", {
+        atlas,
+        hidden: [],
+        inspectorChoice: { nodeId: "merged", at: { drive: D_BETA, id: "m-b" }, open: true },
+      }),
+    ).toMatchObject({ kind: "target", target: { domain: "beta", nodeId: "m-b", merged: true } });
+
+    // Explicit drive wins over Inspector choice and is not marked merged.
+    expect(
+      resolveAtlasNode("merged", "Shared", {
+        atlas,
+        hidden: [],
+        explicitDrive: D_ALPHA,
+        inspectorChoice: { nodeId: "merged", at: { drive: D_BETA, id: "m-b" }, open: true },
+      }),
+    ).toMatchObject({ kind: "target", target: { domain: "alpha", nodeId: "m-a" } });
+
+    // Hiding alpha falls back to beta.
+    expect(
+      resolveAtlasNode("merged", "Shared", { atlas, hidden: [driveKey(D_ALPHA)] }),
+    ).toMatchObject({ kind: "target", target: { domain: "beta", nodeId: "m-b" } });
+  });
+
+  it("excludes synthetic All drives root and synthetic place/search ids, allows single-drive root", () => {
+    const multi = fakeAtlas({
+      places: {
+        root: [
+          { drive: D_ALPHA, id: "r-a" },
+          { drive: D_BETA, id: "r-b" },
+        ],
+      },
+      roots: new Set(["root"]),
+    });
+    expect(resolveAtlasNode("root", ALL_DRIVES, { atlas: multi, hidden: [] })).toEqual({
+      kind: "none",
+    });
+    expect(resolveAtlasNode(SEARCH_STONE, "Search", { atlas: multi, hidden: [] })).toEqual({
+      kind: "none",
+    });
+
+    const single = fakeAtlas({
+      drives: [D_ALPHA],
+      places: { root: [{ drive: D_ALPHA, id: "r-a" }] },
+      roots: new Set(["root"]),
+    });
+    expect(resolveAtlasNode("root", "alpha", { atlas: single, hidden: [] })).toMatchObject({
+      kind: "target",
+      target: { domain: "alpha", nodeId: "r-a", title: "alpha" },
+    });
+  });
+
+  it("resolves placed search hits using hit.drive even when hidden, and rejects raw search files", () => {
+    const atlas = fakeAtlas({
+      places: { n1: [{ drive: D_BETA, id: "n-b" }] },
+    });
+    const placedHit = {
+      id: "h-1",
+      drive: D_BETA,
+      placed: {
+        node: nodeVm({ id: "n1", title: "Found note" }),
+        incoming: 0,
+        collection: null,
+        path: [],
+      },
+      file: null,
+    } as unknown as SearchHit;
+    expect(resolveSearchHit(placedHit, atlas, [driveKey(D_BETA)])).toMatchObject({
+      kind: "target",
+      target: { domain: "beta", nodeId: "n-b", title: "Found note" },
+    });
+
+    const rawHit = {
+      id: "h-2",
+      drive: D_ALPHA,
+      placed: null,
+      file: { link: "keeper://d/alpha/path/a.md" },
+    } as unknown as SearchHit;
+    expect(resolveSearchHit(rawHit, atlas, [])).toEqual({ kind: "none" });
+  });
+
+  it("resolves People rows via typed nodeRef carrying person name, never handle/room rows", () => {
+    expect(
+      resolvePlaceNode(
+        {
+          title: "Their note",
+          nodeRef: { server: D_ALPHA.server, domain: "alpha", nodeId: "n-ada", title: "Ada" },
+          target: { to: "node", link: "keeper://d/alpha/node/n-ada" },
+        },
+        [D_ALPHA],
+      ),
+    ).toMatchObject({
+      kind: "target",
+      target: { domain: "alpha", nodeId: "n-ada", title: "Ada" },
+    });
+    expect(
+      resolvePlaceNode({ title: "Room", target: { to: "elsewhere", run: () => {} } }, [D_ALPHA]),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("resolves only loaded, non-editing, matching Inspector models and open leaves", () => {
+    const at: Place = { drive: D_ALPHA, id: "n-1" };
+    const ready = {
+      status: "ready",
+      error: null,
+      editing: false,
+      driveKey: driveKey(D_ALPHA),
+      model: { node: nodeVm({ id: "n-1", title: "Harbor walk" }) },
+    } as unknown as Inspector;
+    expect(resolveInspectorTarget(ready, at, [D_ALPHA])).toMatchObject({
+      kind: "target",
+      target: { domain: "alpha", nodeId: "n-1", title: "Harbor walk" },
+    });
+    expect(resolveInspectorTarget({ ...ready, editing: true }, at, [D_ALPHA])).toEqual({
+      kind: "none",
+    });
+    expect(resolveInspectorTarget({ ...ready, error: "failed" }, at, [D_ALPHA])).toEqual({
+      kind: "none",
+    });
+    expect(resolveInspectorTarget({ ...ready, driveKey: driveKey(D_BETA) }, at, [D_ALPHA])).toEqual(
+      { kind: "none" },
+    );
+
+    const leaf = {
+      place: at,
+      node: nodeVm({ id: "n-1", title: "Harbor walk" }),
+    } as unknown as OpenLeaf;
+    expect(resolveOpenFileTarget(leaf, [D_ALPHA])).toMatchObject({
+      kind: "target",
+      target: { domain: "alpha", nodeId: "n-1", title: "Harbor walk" },
+    });
+  });
+});
+
+describe("resolveRiverFocusTarget", () => {
+  it("focused rendered target wins over a different selection, with no fallback from unresolved focus", () => {
+    document.body.innerHTML = `
+      <button data-row="row2">Winter light</button>
+      <button data-ask-none="true">No target</button>
+    `;
+    const row2Btn = document.querySelector<HTMLElement>('[data-row="row2"]') as HTMLElement;
+    const noneBtn = document.querySelector<HTMLElement>("[data-ask-none]") as HTMLElement;
+
+    // Focus on row2 wins over selection on row1.
+    expect(resolveRiverFocusTarget(baseCtx({ activeElement: row2Btn }))).toMatchObject({
+      kind: "target",
+      target: { nodeId: "n-2", title: "Winter light" },
+    });
+
+    // Unresolved focus does NOT fall back to selected row1 or current stone col!
+    expect(resolveRiverFocusTarget(baseCtx({ activeElement: noneBtn }))).toEqual({
+      kind: "none",
+    });
+  });
+
+  it("uses foremost surface defaults on unoccupied ground and never leaks map underneath", () => {
+    // Map ground: selected row wins, else current concrete collection.
+    expect(resolveRiverFocusTarget(baseCtx({ activeElement: document.body }))).toMatchObject({
+      kind: "target",
+      target: { nodeId: "n-1", title: "Harbor walk" },
+    });
+    expect(
+      resolveRiverFocusTarget(baseCtx({ activeElement: document.body, selection: null })),
+    ).toMatchObject({
+      kind: "target",
+      target: { nodeId: "c-1", title: "Journal" },
+    });
+
+    // Search standing with no picked result: NEVER falls back to underlying map selection!
+    expect(
+      resolveRiverFocusTarget(
+        baseCtx({ activeElement: document.body, found: { hits: [] }, picked: null }),
+      ),
+    ).toEqual({ kind: "none" });
+
+    // People list without chosen person: NEVER falls back to underlying map selection!
+    const peopleList = {
+      id: "people",
+      title: "People",
+      face: { acts: [], rows: [], links: [], empty: "" },
+    } as unknown as PlaceVm;
+    expect(
+      resolveRiverFocusTarget(baseCtx({ activeElement: document.body, placeHere: peopleList })),
+    ).toEqual({ kind: "none" });
+
+    // People chosen person face: resolves to face.nodeRef!
+    const peopleChosen = {
+      id: "people",
+      title: "People",
+      face: {
+        acts: [],
+        rows: [],
+        links: [],
+        empty: "",
+        nodeRef: { server: D_ALPHA.server, domain: "alpha", nodeId: "n-ada", title: "Ada" },
+      },
+    } as unknown as PlaceVm;
+    expect(
+      resolveRiverFocusTarget(baseCtx({ activeElement: document.body, placeHere: peopleChosen })),
+    ).toMatchObject({
+      kind: "target",
+      target: { domain: "alpha", nodeId: "n-ada", title: "Ada" },
+    });
+  });
+});

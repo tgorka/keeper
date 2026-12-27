@@ -23,6 +23,7 @@ import type {
 import type { StandaloneFileWindowProps } from "@/components/graph-journey/standalone-file-window";
 import * as riverParts from "@/components/keeperbook/river/river-parts";
 import { dictationCapture, provideDictationCapture } from "@/components/voice/dictation-sound";
+import { linuxChords } from "@/lib/chord";
 import { closeThisWindow } from "@/lib/close-report";
 import {
   type JourneyRecovery,
@@ -53,13 +54,22 @@ import {
   sourceOpen,
   uiOpenFilesInWindowGet,
 } from "@/lib/ipc/client";
+import type { CompanionReason } from "@/lib/ipc/gen/CompanionReason";
 import { openKeeperLink } from "@/lib/links/open-link";
 import { companionElsewhere } from "@/lib/places/companion-elsewhere";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
-import { companionLocalEnvironment, companionStore } from "@/lib/stores/companion";
-import { openCompanion } from "@/lib/stores/companion-inside";
+import {
+  type CompanionState,
+  companionLocalEnvironment,
+  companionStore,
+} from "@/lib/stores/companion";
+import {
+  afterKeysReleased,
+  discardPendingCompanionDraft,
+  openCompanion,
+} from "@/lib/stores/companion-inside";
 import { pageOverMap, useKeeperbook } from "@/lib/stores/keeperbook";
 import { openFilesPrefStore } from "@/lib/stores/open-files-pref";
 import { leadToNewGoogleConnection } from "@/lib/stores/pending-connection";
@@ -229,15 +239,54 @@ async function filesOfTopFolder(name: string): Promise<ListedFile[]> {
  */
 export const companionShell = { open: openCompanion };
 
+/** Companion status reasons that make starting or talking to T3 unavailable (history issues do not). */
+const UNUSABLE_COMPANION_REASONS = new Set<CompanionReason>([
+  "unavailable",
+  "off",
+  "no_cli",
+  "not_running",
+  "not_yours",
+  "wrong_version",
+  "not_connected",
+  "revoked",
+]);
+
+function isCompanionUsable({ on, status }: Pick<CompanionState, "on" | "status">): boolean {
+  if (on === false || status === null) return false;
+  if (!status.enabled || !status.connected || !status.available) return false;
+  return status.reason === null || !UNUSABLE_COMPANION_REASONS.has(status.reason);
+}
+
 /** A node and the conversations: those saved in it, and a new one about it. */
 const desktopConversation: JourneyConversationShell = {
   localEnvironment: companionLocalEnvironment,
-  canChat: () => companionStore.getState().status?.connected === true,
+  canChat: () => isCompanionUsable(companionStore.getState()),
+  subscribeAvailability: (listener) => {
+    let previous = isCompanionUsable(companionStore.getState());
+    return companionStore.subscribe((state) => {
+      const next = isCompanionUsable(state);
+      if (next !== previous) {
+        previous = next;
+        listener();
+      }
+    });
+  },
+  linuxShortcuts: () => linuxChords(),
+  afterKeysReleased,
+  discardPendingDraft: discardPendingCompanionDraft,
   ask: async (subject) => {
-    const { aboutSubject } = await import("@/components/companion-chat/subject");
-    return await openCompanion({ prompt: aboutSubject(subject) });
+    if (!isCompanionUsable(companionStore.getState())) return false;
+    const { formatAboutSubject } = await import("@/components/companion-chat/subject");
+    if (!isCompanionUsable(companionStore.getState())) return false;
+    const prompt = formatAboutSubject(subject);
+    if (prompt === null) return false;
+    return await openCompanion({ prompt }, { enters: false, oneShotDraft: true });
   },
   openInT3: ({ threadId, environmentId }) => openCompanion({ threadId, environmentId }),
+  openAboutRow: ({ environmentId, threadId }) =>
+    openCompanion({ threadId, environmentId }, { enters: false }),
+  aboutSection: async () =>
+    (await import("@/components/agents-inside/node-conversations")).NodeConversations,
   elsewhere: companionElsewhere,
   chat: async () => (await import("@/components/companion-chat/companion-chat")).CompanionChat,
 };
@@ -369,7 +418,16 @@ const detachedJourneyShell: JourneyShell = {
   promote: undefined,
   talk: undefined,
   // A conversation is begun beside the map it is about: in the app window.
-  conversation: { ...desktopConversation, ask: undefined },
+  conversation: {
+    ...desktopConversation,
+    ask: undefined,
+    subscribeAvailability: undefined,
+    linuxShortcuts: undefined,
+    afterKeysReleased: undefined,
+    discardPendingDraft: undefined,
+    aboutSection: undefined,
+    openAboutRow: undefined,
+  },
   commands: {
     openCompanion: (target) => openCompanion(target),
     pinnedCompanion: ensurePinnedCompanion,

@@ -31,6 +31,7 @@ use keeper_ports::companion::{
     Clock, CompanionServer, Drives, History, Redacted, Redactor, ServerFacts, Switch,
 };
 
+pub mod about_node;
 mod ask;
 pub mod connect;
 pub mod health;
@@ -99,6 +100,12 @@ pub enum Fault {
     /// A neighbour lookup missed cache during the cooldown window or while
     /// another lookup is already in flight (`REFUSED`).
     Busy,
+    /// `companion.about_node` could not verify or read the requested target
+    /// node (`NOT_FOUND`).
+    AboutNodeUnavailable,
+    /// `companion.about_node` exceeded its shared wall-clock deadline
+    /// (`UNAVAILABLE`).
+    AboutTimeout,
     /// Local speech dictation failed or was refused (CV/AD-14, C2-REQ-21).
     Speech {
         kind: speech::SpeechRefusal,
@@ -126,6 +133,8 @@ impl Fault {
             Self::LinkTooOld => keeper_companion_api::LINK_TOO_OLD,
             Self::OtherMachine => keeper_companion_api::OTHER_MACHINE,
             Self::Busy => keeper_companion_api::NEIGHBOURS_BUSY,
+            Self::AboutNodeUnavailable => keeper_companion_api::ABOUT_NODE_UNAVAILABLE,
+            Self::AboutTimeout => keeper_companion_api::ABOUT_TIMEOUT,
             Self::Speech { kind, .. } => kind.as_str(),
             Self::Invalid { field, .. } => field,
         }
@@ -149,6 +158,7 @@ pub struct Companion {
     transcripts: transcript::Slot,
     workflows: workflows::Slot,
     neighbours: Arc<neighbours::Slot>,
+    about_node: Arc<about_node::Slot>,
     connection_gen: Arc<AtomicU64>,
 }
 
@@ -171,6 +181,7 @@ impl Companion {
             transcripts: transcript::Slot::default(),
             workflows: workflows::Slot::default(),
             neighbours: Arc::new(neighbours::Slot::default()),
+            about_node: Arc::new(about_node::Slot::default()),
             connection_gen: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -243,10 +254,17 @@ impl Companion {
         self.neighbours.as_ref()
     }
 
+    /// Single-flight reverse lookup state and cooldown for `companion.about_node`.
+    #[must_use]
+    pub fn about_node(&self) -> &about_node::Slot {
+        self.about_node.as_ref()
+    }
+
     /// Invalidate cached and in-flight neighbour lookups when this device's
-    /// drive bindings or shell change (Story 3.3, B2).
+    /// drive bindings or shell change (Story 3.3, B2; Story 3.4).
     pub fn neighbours_rebound(&self) {
         self.neighbours.rebound();
+        self.about_node.cancel_busy();
     }
 
     /// Monotonic connection generation; bumped whenever the companion connects,
@@ -259,7 +277,9 @@ impl Companion {
     /// Bump the connection generation and discard any in-memory neighbour state.
     pub(crate) fn bump_connection_generation(&self) {
         self.connection_gen.fetch_add(1, Ordering::SeqCst);
+        let fenced = self.neighbours.fenced_reason();
         self.neighbours.clear();
+        self.about_node.cancel_connection_change(fenced);
     }
 
     /// History's memory across restarts. It reads this device's store on the

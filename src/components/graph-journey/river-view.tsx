@@ -85,6 +85,9 @@ import { readWireReach, wireReachStore } from "@/lib/stores/wire-reach";
 import { LIGHT_LABEL, type Light } from "./ambience.ts";
 import { Lanterns, LightOverlay } from "./ambience.tsx";
 import { artSources, preloadArt } from "./art";
+import { useCanAskAbout } from "./ask-gate";
+import type { AskLaunchOptions, AskLiveContext, AskSource } from "./ask-handoff";
+import type { AskNodeResolution } from "./ask-target";
 import {
   ALL_DRIVES,
   type Atlas,
@@ -173,6 +176,7 @@ import { type KeptWalk, useWalk } from "./places/use-walk";
 import { VisitControls } from "./places/visit-controls";
 import {
   ACTION_DIALOG,
+  ASK_HANDOFF,
   BUNDLE_DIALOG,
   CONNECTIONS,
   CONVERSATION_CHAT_DIALOG,
@@ -464,6 +468,9 @@ function JourneyMap(
       touch: boolean;
       onNewFile?(stone: GraphRiverStoneVm): void;
       onNewFolder?(stone: GraphRiverStoneVm): void;
+      askFor?(
+        node: Pick<GraphRiverNodeVm, "id" | "title">,
+      ): { title: string; shortcut?: string; onAsk(options?: { keyboard?: boolean }): void } | null;
       bankOffset: number;
       bankCache: ReadonlyMap<number, GraphRiverStoneVm>;
       revealed: boolean;
@@ -507,6 +514,7 @@ function JourneyMap(
     touch,
     onNewFile,
     onNewFolder,
+    askFor,
     bankOffset,
     bankCache,
     revealed,
@@ -1244,6 +1252,7 @@ function JourneyMap(
         touch={touch}
         onNewFile={onNewFile}
         onNewFolder={onNewFolder}
+        ask={askFor?.(stone.node) ?? null}
         onStoneContextMenu={(event, s) => onStoneContextMenu(event, s, "river")}
         onRowContextMenu={(event, hit) =>
           onRowContextMenu(event, hit.node, hit.collection?.id ?? stone.node.id, hit)
@@ -1290,6 +1299,7 @@ function JourneyMap(
         onStoneContextMenu={stone.node.id === CAME_FROM ? undefined : onStoneContextMenu}
         onRowContextMenu={onRowContextMenu}
         onAllEntries={onAllEntries}
+        ask={stone.role === "current" ? (askFor?.(stone.node) ?? null) : null}
         onPreview={at === "right" ? () => preloadArt(LANDSCAPES[next].art) : undefined}
       />
     );
@@ -1361,6 +1371,7 @@ function JourneyMap(
                         ? () => onOpenRow(subjectNode, subject.path, "inside")
                         : undefined
                     }
+                    ask={askFor?.(subjectNode) ?? null}
                   >
                     {draw}
                   </Connections>
@@ -1386,6 +1397,7 @@ function JourneyMap(
                       previewNode.source !== undefined ||
                       windowsOpen !== false
                     }
+                    ask={askFor?.(previewNode) ?? null}
                     onOpen={() => {
                       if (!previewHit) onActivate(previewNode.id, "right");
                       else if (previewNode.kind === "Collection") onPickHit(previewHit);
@@ -1721,6 +1733,11 @@ export function resetFollowedLinksForTest(): void {
 /** Where the app window's map was when another view of keeper took its place, to go on from there. */
 const keptWalk: { current: KeptWalk | null } = { current: null };
 
+/** Test-only: forget any pending Ask-from-Inspector return token. */
+export function resetInspectorReturnTokenForTest(): void {
+  ASK_HANDOFF.get()?.resetAskHandoffForTest();
+}
+
 const NO_SEARCHES: readonly SavedSearch[] = [];
 const NEVER = () => () => {};
 const LIGHTS: readonly Light[] = ["soft-shade", "original", "dusk"];
@@ -1807,6 +1824,17 @@ export default function RiverView({
   /** Which drive's part of a merged stone the inspector shows, by `driveKey`. */
   const [inspectIn, setInspectIn] = useState<string | null>(null);
   const [mapFilterOpen, setMapFilterOpen] = useState(false);
+  const cancelPendingAskRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelPendingAskRef.current?.();
+      cancelPendingAskRef.current = null;
+      ASK_HANDOFF.get()?.clearFileApproval();
+    };
+  }, []);
   const leavingRoomForMap = useRef(0);
   const rawFile = useOpenFile(detached);
   const file = useBehindRoom(rawFile, room, leavingRoomForMap);
@@ -2702,6 +2730,8 @@ export default function RiverView({
   ): Promise<boolean> => {
     const place = places.byId.get(id);
     if (place === undefined) return false;
+    const pendingApproval =
+      id === "conversation" ? (ASK_HANDOFF.get()?.peekFileApproval(walk.ticket()) ?? null) : null;
     const asked = walk.press();
     const folder = own || onlyFresh ? null : await places.folderOf(place);
     if (asked !== walk.ticket()) return false;
@@ -2715,10 +2745,21 @@ export default function RiverView({
     }
     return new Promise((went) => {
       const go = () => {
+        ASK_HANDOFF.get()?.onGoPlace(id);
         setInspectorOpen(false);
         walk.standAt(id, onlyFresh, through);
         went(true);
       };
+      if (
+        ASK_HANDOFF.get()?.consumeOrClearApproval(
+          pendingApproval,
+          rawFile.leaf,
+          rawFile.door.current,
+          go,
+        ) === true
+      ) {
+        return;
+      }
       file.leave(go, () => went(false));
     });
   };
@@ -4024,8 +4065,132 @@ export default function RiverView({
     }
   };
 
+  const askAvailable = useCanAskAbout(shell?.conversation);
+  const askHandoff = usePressed(ASK_HANDOFF, askAvailable, { refuse: NEVER });
+  const linuxAskShortcuts =
+    !detached && askAvailable && (shell?.conversation?.linuxShortcuts?.() ?? false);
+  const inspectorChoice = useMemo(
+    () => ({ nodeId: inspected, at: inspectedAt, open: inspectorOpen }),
+    [inspected, inspectedAt, inspectorOpen],
+  );
+  const crumbsRef = useRef<{
+    crumbs: readonly GraphRiverNodeVm[];
+    lastCrumb: GraphRiverNodeVm | null;
+  }>({ crumbs: [], lastCrumb: null });
+
+  const askLiveRef = useRef<AskLiveContext>(null as unknown as AskLiveContext);
+  askLiveRef.current = {
+    viewEl: viewRef.current,
+    mapEl: mapRef.current,
+    atlas,
+    frame,
+    hidden: shown.hidden,
+    current,
+    finderHits: finder.results.hits,
+    selection,
+    crumbs: crumbsRef.current.crumbs,
+    lastCrumb: crumbsRef.current.lastCrumb,
+    onPlace,
+    standing,
+    found,
+    picked,
+    placeHere,
+    inFolder: places.inFolder,
+    filed,
+    openLeaf,
+    rawFile,
+    fileOwns: file.owns,
+    ticket: walk.ticket,
+    press: walk.press,
+    readLink: places.links.read,
+    openViewer,
+    shell,
+    detached,
+    linuxAskShortcuts,
+    covered,
+    mapModal,
+    room,
+    hasRooms: rooms !== null,
+    searchUnfolded: search.unfolded,
+    contextMenuOpen: contextMenu !== null,
+    pinningReplacing: pinning.replacing !== null,
+    relatedOpen: related !== null,
+    inspectorOpen,
+    inspected,
+    inspectedAt,
+    inspector,
+    ofNode,
+    inspectorFull,
+  };
+  const askHost = useMemo(
+    () => ({ mounted: mountedRef, live: askLiveRef, refuse: setRefusal }),
+    [],
+  );
+  const restoreHost = useMemo(
+    () => ({
+      setInspectIn,
+      setInspectorFull,
+      setInspectorOpen,
+      setFocusAfter: (selector: string) => {
+        focusAfter.current = selector;
+      },
+      inspectorFoldSelector: INSPECTOR_FOLD,
+    }),
+    [],
+  );
+  const prevOnPlaceRef = useRef(onPlace);
+  useEffect(() => askHandoff?.watchReturn(askLiveRef, restoreHost), [askHandoff, restoreHost]);
+
+  const openLeafKey =
+    openLeaf === null ? null : `${openLeaf.place.drive.domain}:${openLeaf.place.id}`;
+  const currentTicket = walk.ticket();
+  // biome-ignore lint/correctness/useExhaustiveDependencies: cancel queued keyboard Ask on any state/target/access shift.
+  useEffect(() => {
+    const prev = prevOnPlaceRef.current;
+    prevOnPlaceRef.current = onPlace;
+    if (prev !== onPlace) askHandoff?.onPlaceLeft(prev, onPlace, askLiveRef.current, restoreHost);
+    cancelPendingAskRef.current?.();
+    cancelPendingAskRef.current = null;
+    askHandoff?.clearFileApproval();
+  }, [
+    askHandoff,
+    restoreHost,
+    currentTicket,
+    focusedId,
+    onPlace,
+    standing,
+    filed,
+    openLeafKey,
+    selectedRow,
+    pickedId,
+    inspectIn,
+    inspectorOpen,
+    askAvailable,
+    room,
+    covered,
+    modalOpen,
+  ]);
+
+  const queueAsk = (source: AskSource, options?: AskLaunchOptions) => {
+    const handoff = ASK_HANDOFF.get();
+    if (handoff !== null) {
+      handoff.launchAsk(source, askHost, cancelPendingAskRef, options);
+      return;
+    }
+    void ASK_HANDOFF.load().then(
+      () => ASK_HANDOFF.get()?.launchAsk(source, askHost, cancelPendingAskRef, options),
+      () => setRefusal("The conversation did not open."),
+    );
+  };
+
+  const askFor = (node: Pick<GraphRiverNodeVm, "id" | "title">) =>
+    askAvailable && askHandoff !== null
+      ? askHandoff.askForNode(node, askHost, cancelPendingAskRef)
+      : null;
+
   // With nothing focused a key goes to the page, not to the map: the places' keys are heard there too
   // while River is on screen, before keeper's own views hear them (Alt 1 to 5 are theirs on Linux).
+  // Linux `Alt+A` is also owned here (story 3.4, A3-REQ-05), before the body-only restriction.
   const fromNowhere = useRef<(event: globalThis.KeyboardEvent) => void>(() => {});
   fromNowhere.current = (event) => {
     if (shellCovered) return;
@@ -4033,6 +4198,9 @@ export default function RiverView({
       document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]') !== null
     )
       return;
+
+    if (ASK_HANDOFF.get()?.handleRiverAltA(event, askHost, cancelPendingAskRef)) return;
+
     const key = placeKey(event);
     if (key === null) return;
     const { target } = event;
@@ -4262,6 +4430,10 @@ export default function RiverView({
     pickFound,
     askAgain,
     variantsOf,
+    askNode: (resolution: AskNodeResolution, opts?: { keyboard?: boolean }) =>
+      queueAsk(resolution, { ...opts, fromMenu: true }),
+    inspectorChoice,
+    linuxAskShortcuts,
     openSearch: () => searchRef.current?.open(),
     inspectStone: () => {
       setSelection(null);
@@ -4451,6 +4623,9 @@ export default function RiverView({
       : named === null
         ? row
         : { ...PLACE_STONE_VM.node, title: named.title };
+  crumbsRef.current = { crumbs, lastCrumb };
+  askLiveRef.current.crumbs = crumbs;
+  askLiveRef.current.lastCrumb = lastCrumb;
 
   return (
     <DriveLookContext value={look}>
@@ -4890,6 +5065,7 @@ export default function RiverView({
                     onNewFolder: (stone: GraphRiverStoneVm) =>
                       createIn("create-folder", stone.node),
                   })}
+                  askFor={askFor}
                   bankOffset={river.bankOffset}
                   bankCache={river.bankCache}
                   revealed={shown.minPriority === "low"}
@@ -4934,6 +5110,7 @@ export default function RiverView({
                   isSelectedFile={chosen !== null}
                   root={depth === 1}
                   drives={inspectedPlaces.map(({ drive }) => drive)}
+                  allDrives={atlas?.drives}
                   drive={inspectedAt?.drive ?? null}
                   file={
                     standing
@@ -4941,6 +5118,11 @@ export default function RiverView({
                       : finder.results.hits.find((hit) => hit.node.id === inspected)
                   }
                   onPickDrive={(drive) => setInspectIn(driveKey(drive))}
+                  linuxAskShortcuts={linuxAskShortcuts}
+                  onAskAbout={(resolution, opts) =>
+                    queueAsk(resolution, { ...opts, fromInspector: true })
+                  }
+                  askHost={askHost}
                   expanded={inspectorFull}
                   onSetExpanded={setInspectorFull}
                   onClose={() => setInspector(false)}
@@ -5083,6 +5265,11 @@ export default function RiverView({
             onLink={(link) => places.links.read(link)}
             onOpen={openViewer}
             refuse={setRefusal}
+            onAskAboutFile={
+              askAvailable ? (opts) => queueAsk({ kind: "leaf", leaf: openLeaf }, opts) : undefined
+            }
+            askHint={askHandoff?.askFileHint(openLeaf.place.drive.domain, linuxAskShortcuts)}
+            linuxAskShortcuts={linuxAskShortcuts}
             onMutated={(outcome) => {
               if (outcome.kind !== "renamed" && outcome.kind !== "deleted") return;
               const nodeId = atlas.idOf(openLeaf.place.drive, outcome.nodeId);

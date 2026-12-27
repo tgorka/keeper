@@ -235,6 +235,7 @@ fn message(id: &str, role: Role, text: &str) -> Message {
         inherited: false,
         tool_calls: 0,
         attachments: Vec::new(),
+        about_subject: None,
     }
 }
 
@@ -2518,4 +2519,231 @@ async fn unkept_conversation_writes_nothing_and_keeping_and_ceasing_moves_at_onc
     assert!(!logged_after.contains("after-revoke-canary"));
 
     drive.companion().stop(running).await;
+}
+
+/// Story 3.4: `t3_about` is written ONLY on consented saves, strictly filtered
+/// by non-inherited direct-person authorship, saved drive domain, canonical
+/// URI, and surviving shaped/redacted line 1. Cross-domain, model, inherited,
+/// redacted, and unconsented/removed-consent/changed-reader conversations never
+/// emit or write `t3_about`.
+#[tokio::test(start_paused = true)]
+async fn t3_about_honours_consent_domain_authorship_and_redaction() {
+    use keeper_ports::companion::AboutSubjectLink;
+
+    let make_subject = |domain: &str, node_id: &str| AboutSubjectLink {
+        domain: domain.to_owned(),
+        node_id: node_id.to_owned(),
+        uri: keeper_link_api::node_link(domain, node_id),
+    };
+    let subject_msg = |id: &str, role: Role, domain: &str, node_id: &str, inherited: bool| {
+        let subj = make_subject(domain, node_id);
+        let text = format!("About \"Item {node_id}\" ({}):\n\nTell me more.", subj.uri);
+        Message {
+            inherited,
+            about_subject: Some(subj),
+            ..message(id, role, &text)
+        }
+    };
+
+    // 1. Consent absent -> refused, zero files written.
+    let drive = Drive::new();
+    let t1 = thread("t-about-1");
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    drive.say(
+        &t1.id,
+        &[subject_msg("m1", Role::Person, "work", "n1", false)],
+    );
+    assert_eq!(
+        drive.save(drive.companion(), &t1.id).await,
+        Err(Fault::Unavailable(CompanionReason::NoConsent))
+    );
+    assert!(drive.conversations().is_empty());
+
+    // 2. Changed readers -> refused, zero files written.
+    drive.choose(ConsentScope::All, SINCE);
+    let mut changed = facts(drive.root.path());
+    changed.readers = Some(vec![reader("ana"), reader("bob")]);
+    drive.bench.drives.set(vec![changed]);
+    assert_eq!(
+        drive.save(drive.companion(), &t1.id).await,
+        Err(Fault::Unavailable(CompanionReason::ReadersChanged))
+    );
+    assert!(drive.conversations().is_empty());
+
+    // Restore matching readers and test filtering:
+    // - m1: valid same-domain person subject (kept)
+    // - m2: model message carrying about_subject (excluded!)
+    // - m3: inherited person message carrying about_subject (excluded!)
+    // - m4: cross-domain subject ("other" != "work") (excluded!)
+    // - m5: secret inside node id -> redacted (excluded!)
+    // - m6: person message whose text was edited away (text does not match about_subject) (excluded!)
+    // - m7: second valid same-domain person subject (kept, chronological order)
+    // - m8: duplicate of m1 (deduped)
+    drive.bench.drives.set(vec![facts(drive.root.path())]);
+    let secret_node = "AKIAIOSFODNN7EXAMPLE";
+    let mut edited_away = subject_msg("m6", Role::Person, "work", "n-edited", false);
+    edited_away.text = "Actually never mind the link.".to_owned();
+    let msgs = vec![
+        subject_msg("m1", Role::Person, "work", "node-alpha", false),
+        subject_msg("m2", Role::Model, "work", "node-model", false),
+        subject_msg("m3", Role::Person, "work", "node-inherited", true),
+        subject_msg("m4", Role::Person, "other", "node-cross", false),
+        subject_msg("m5", Role::Person, "work", secret_node, false),
+        edited_away,
+        subject_msg("m7", Role::Person, "work", "node-beta", false),
+        subject_msg("m8", Role::Person, "work", "node-alpha", false),
+    ];
+    drive.say(&t1.id, &msgs);
+    drive.save(drive.companion(), &t1.id).await.expect("saved");
+
+    let files = drive.conversations();
+    assert_eq!(files.len(), 1);
+    let text = drive.read(&files[0]);
+    let raw_about = field(&text, "t3_about");
+    let parsed: Vec<String> = serde_json::from_str(raw_about).expect("valid JSON array");
+    assert_eq!(
+        parsed,
+        vec![
+            "keeper://d/work/node/node-alpha",
+            "keeper://d/work/node/node-beta",
+        ]
+    );
+    assert!(!text.contains(secret_node), "secret must never reach disk");
+
+    // 3. Consent removed -> subsequent save is refused and does not modify file.
+    drive
+        .bench
+        .history
+        .remove_consent(ENVIRONMENT, &ConsentScope::All)
+        .expect("removed");
+    let mut more = msgs.clone();
+    more.push(subject_msg("m9", Role::Person, "work", "node-gamma", false));
+    drive.say(&t1.id, &more);
+    assert_eq!(
+        drive.save(drive.companion(), &t1.id).await,
+        Err(Fault::Unavailable(CompanionReason::NoConsent))
+    );
+    assert_eq!(drive.read(&files[0]), text, "file untouched after revoke");
+}
+
+/// Story 3.4: an existing legacy file (written without `t3_about`, matching
+/// `written.sha256`) is compared in its original format in `place::continued`
+/// so a missing `t3_about` alone NEVER triggers a rewrite or creates another
+/// part (zero backfill). Only a genuine change adds `t3_about`, and an edited
+/// file still stands untouched while part 2 gets only part 2's subjects.
+#[tokio::test(start_paused = true)]
+async fn legacy_file_without_t3_about_is_not_rewritten_until_genuine_change() {
+    use keeper_ports::companion::AboutSubjectLink;
+
+    let drive = Drive::new();
+    drive.choose(ConsentScope::All, SINCE);
+    let mut t1 = thread("t-legacy-1");
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+
+    let subj1 = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-legacy".to_owned(),
+        uri: "keeper://d/work/node/node-legacy".to_owned(),
+    };
+    let text1 = format!("About \"Legacy\" ({}):\n\nFirst question.", subj1.uri);
+    // Simulate a legacy save written before Story 3.4 (no `about_subject` -> no `t3_about` in file).
+    let legacy_msgs = vec![
+        message("m1", Role::Person, &text1),
+        message("m2", Role::Model, "First answer."),
+    ];
+    drive.say(&t1.id, &legacy_msgs);
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("legacy save");
+    let files = drive.conversations();
+    assert_eq!(files.len(), 1);
+    let legacy_bytes = drive.read(&files[0]);
+    assert!(
+        !legacy_bytes.contains("t3_about:"),
+        "legacy file has no t3_about"
+    );
+
+    // Advance clock past PAUSE and re-save the exact same transcript, now WITH
+    // `about_subject: Some(subj1)` populated by the Story 3.4 decoder.
+    tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
+    drive.bench.clock.advance(60_000);
+    let upgraded_msgs = vec![
+        Message {
+            about_subject: Some(subj1.clone()),
+            ..message("m1", Role::Person, &text1)
+        },
+        message("m2", Role::Model, "First answer."),
+    ];
+    drive.say(&t1.id, &upgraded_msgs);
+    let mut notices = drive.companion().notices().subscribe();
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("unchanged save");
+    assert_eq!(drive.conversations(), files, "no extra part created");
+    assert_eq!(
+        drive.read(&files[0]),
+        legacy_bytes,
+        "legacy file must NOT be rewritten solely to backfill t3_about"
+    );
+    // Confirm no Notice::Saved fired.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), notices.next())
+            .await
+            .is_err(),
+        "unchanged legacy file must not emit Notice::Saved"
+    );
+
+    // Now a genuine change arrives (m3) -> replacement adds `t3_about` cleanly.
+    tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
+    drive.bench.clock.advance(60_000);
+    t1.updated_at_ms += 60_000;
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    let mut with_m3 = upgraded_msgs.clone();
+    with_m3.push(message("m3", Role::Person, "Follow-up."));
+    drive.say(&t1.id, &with_m3);
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("genuine replacement");
+    assert_eq!(drive.conversations(), files, "replaced in place");
+    let replaced = drive.read(&files[0]);
+    assert_eq!(
+        field(&replaced, "t3_about"),
+        r#"["keeper://d/work/node/node-legacy"]"#
+    );
+
+    // Edit part 1 by hand, add m4 with a new subject -> part 1 stands
+    // untouched, part 2 gets ONLY m4's subject (never m1's).
+    let edited = format!("{replaced}\nHand note.\n");
+    std::fs::write(drive.path(&files[0]), &edited).expect("edit");
+    tokio::time::advance(PAUSE + Duration::from_secs(1)).await;
+    let subj2 = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-part2".to_owned(),
+        uri: "keeper://d/work/node/node-part2".to_owned(),
+    };
+    let mut with_m4 = with_m3;
+    with_m4.push(Message {
+        about_subject: Some(subj2.clone()),
+        ..message(
+            "m4",
+            Role::Person,
+            &format!("About \"Part 2\" ({}):\n\nNext.", subj2.uri),
+        )
+    });
+    drive.say(&t1.id, &with_m4);
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("part 2 saved");
+    assert_eq!(drive.read(&files[0]), edited, "edited copy must stand");
+    let part2 = files[0].replace(".md", "-2.md");
+    assert_eq!(drive.conversations(), [part2.clone(), files[0].clone()]);
+    let p2_text = drive.read(&part2);
+    assert_eq!(
+        field(&p2_text, "t3_about"),
+        r#"["keeper://d/work/node/node-part2"]"#
+    );
 }

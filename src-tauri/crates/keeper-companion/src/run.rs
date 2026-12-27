@@ -74,6 +74,7 @@ impl Companion {
         let Running { stop, tasks } = running;
         stop.send_replace(true);
         let _hold = self.neighbours.hold_fence_and_clear(CompanionReason::Off);
+        self.about_node.cancel_off();
         neighbours::stopped(self);
         let until = tokio::time::Instant::now() + STOP_WITHIN;
         for mut task in tasks {
@@ -88,6 +89,7 @@ impl Companion {
         transcript::stopped(self);
         workflows::stopped(self);
         neighbours::stopped(self);
+        self.about_node.cancel_off();
         *lock(self.facts.as_ref()) = None;
         *lock(self.listing.as_ref()) = crate::Listing::default();
         self.health.forget();

@@ -30,12 +30,15 @@ import {
   X,
 } from "lucide-react";
 import {
+  type ComponentType,
   type ReactNode,
   type RefObject,
+  useCallback,
   useContext,
   useEffect,
   useId,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -53,6 +56,7 @@ import type {
   GraphStoneMode,
   GraphViewNodeOutput,
 } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import {
   conversationOriginNote,
   conversationRefOf,
@@ -63,25 +67,28 @@ import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
-import type { FinderHit } from "./atlas";
+import { ASK_ABOUT, askAbout, askAboutHint, useCanAskAbout } from "./ask-about";
+import type { AskDispatchHost } from "./ask-handoff";
+import { type AskNodeResolution, resolveInspectorTarget } from "./ask-target";
+import { driveKey, type FinderHit } from "./atlas";
 import { DriveLookContext, DriveMark } from "./drive-marks";
 import { countsLine, longDate, PRIORITY_LABEL } from "./layout";
-import {
-  ASK_ABOUT,
-  askAbout,
-  canAskAbout,
-  openSavedConversation,
-  resolveNodePromote,
-} from "./node-companion-entries";
+import { openSavedConversation, resolveNodePromote } from "./node-companion-entries";
 import { NodeTimes } from "./node-times";
 import { factsPart, pageAt } from "./page-at";
 import { CommandRow, type CommandRowProps } from "./places/command-row";
-import { usePressed } from "./pressed";
+import { ASK_HANDOFF, usePressed } from "./pressed";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceLine } from "./reference-line";
 import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
-import type { JourneyConversationShell, JourneyPromoteShell, PromoteTarget } from "./shell-port";
+import type {
+  AboutNodeTarget,
+  AboutSectionProps,
+  JourneyConversationShell,
+  JourneyPromoteShell,
+  PromoteTarget,
+} from "./shell-port";
 import {
   anyPending,
   type Draft,
@@ -489,8 +496,16 @@ export interface WaterInspectorProps extends PressedRowProps {
   root: boolean;
   /** The drives the inspected stone is in, and the one whose part of it is shown. */
   drives: readonly DomainVm[];
+  /** Every drive held on this device (including hidden ones), for duplicate-domain checks. */
+  allDrives?: readonly DomainVm[];
   drive: DomainVm | null;
   onPickDrive(drive: DomainVm): void;
+  linuxAskShortcuts?: boolean;
+  onAskAbout?(resolution: AskNodeResolution, options?: { keyboard?: boolean }): void;
+  /** Shared River handoff host for Ask and saved/live "Conversations about this" activation. */
+  askHost?: AskDispatchHost;
+  /** Optional direct saved-node opener when rendered outside RiverView (tests). */
+  onOpenSavedNode?(target: AboutNodeTarget): void | Promise<void>;
   expanded: boolean;
   onSetExpanded(open: boolean): void;
   onClose(): void;
@@ -534,6 +549,9 @@ export interface WaterInspectorProps extends PressedRowProps {
 /** What the graph knows stands there without it, and its failure is in the log. */
 const NOBODY = { refuse() {} };
 
+type AboutSectionLoader = NonNullable<JourneyConversationShell["aboutSection"]>;
+const loadedAboutSections = new WeakMap<AboutSectionLoader, ComponentType<AboutSectionProps>>();
+
 export function WaterInspector(props: WaterInspectorProps) {
   const { currentStone, isSelectedFile, root, expanded, incomingShown } = props;
   const { drive, openAddress = openInTab, sources } = props;
@@ -548,6 +566,15 @@ export function WaterInspector(props: WaterInspectorProps) {
   usePressedRow(props, props.onClose);
   useImperativeHandle(props.held, () => inspector);
   const { model, shown } = inspector;
+  const askAvailable = useCanAskAbout(props.conversation);
+  const askResolution: AskNodeResolution =
+    drive === null || props.node === null
+      ? { kind: "none" }
+      : resolveInspectorTarget(
+          inspector,
+          { drive, id: props.node },
+          props.allDrives ?? (props.drives.length > 0 ? props.drives : [drive]),
+        );
   const heading = useId();
   const viewLegend = useId();
   const incomingHeading = useId();
@@ -587,6 +614,115 @@ export function WaterInspector(props: WaterInspectorProps) {
   });
 
   const isExpanded = expanded || inspector.editing;
+  const aboutLoader = props.conversation?.aboutSection;
+  const aboutTarget: AboutNodeTarget | null = useMemo(
+    () =>
+      aboutLoader !== undefined &&
+      drive !== null &&
+      props.node !== null &&
+      inspector.status === "ready" &&
+      inspector.error === null &&
+      !inspector.editing &&
+      model !== null &&
+      model.node.id === props.node &&
+      inspector.driveKey === driveKey(drive)
+        ? { server: drive.server, domain: drive.domain, nodeId: model.node.id }
+        : null,
+    [
+      aboutLoader,
+      drive,
+      props.node,
+      inspector.status,
+      inspector.error,
+      inspector.editing,
+      model,
+      inspector.driveKey,
+    ],
+  );
+  const [aboutFocusToken, setAboutFocusToken] = useState(0);
+  const [aboutLoadRetry, setAboutLoadRetry] = useState(0);
+  const [aboutLoadState, setAboutLoadState] = useState<{
+    loader: AboutSectionLoader;
+    component: ComponentType<AboutSectionProps> | null;
+    failed: boolean;
+  } | null>(null);
+  const wantAboutSection =
+    isExpanded && !inspector.editing && aboutTarget !== null && aboutLoader !== undefined;
+  const cachedAboutComponent =
+    aboutLoader === undefined ? null : (loadedAboutSections.get(aboutLoader) ?? null);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `aboutLoadRetry` retries a failed lazy import.
+  useEffect(() => {
+    if (!wantAboutSection || aboutLoader === undefined || cachedAboutComponent !== null) return;
+    let live = true;
+    setAboutLoadState({ loader: aboutLoader, component: null, failed: false });
+    void aboutLoader().then(
+      (component) => {
+        loadedAboutSections.set(aboutLoader, component);
+        if (live) setAboutLoadState({ loader: aboutLoader, component, failed: false });
+      },
+      (raw: unknown) => {
+        logFailure("journey.aboutSection")(raw);
+        if (live) setAboutLoadState({ loader: aboutLoader, component: null, failed: true });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [wantAboutSection, aboutLoader, cachedAboutComponent, aboutLoadRetry]);
+
+  const matchedAboutLoad =
+    aboutLoadState !== null && aboutLoadState.loader === aboutLoader ? aboutLoadState : null;
+  const AboutSection = cachedAboutComponent ?? matchedAboutLoad?.component ?? null;
+  const aboutLoadFailed = cachedAboutComponent === null && matchedAboutLoad?.failed === true;
+
+  const { askHost, onOpenSavedNode: directOpenSaved, onRefuse } = props;
+  const openSavedAbout = useCallback(
+    async (savedTarget: AboutNodeTarget) => {
+      if (askHost === undefined) {
+        await directOpenSaved?.(savedTarget);
+        return;
+      }
+      if (ASK_HANDOFF.get() === null) {
+        try {
+          await ASK_HANDOFF.load();
+        } catch (raw: unknown) {
+          logFailure("journey.aboutNode.handoff")(raw);
+          onRefuse?.("keeper could not open this saved conversation right now.");
+          return;
+        }
+      }
+      await ASK_HANDOFF.get()?.openSavedAboutNode(savedTarget, askHost, (sentence) =>
+        onRefuse?.(sentence),
+      );
+    },
+    [askHost, directOpenSaved, onRefuse],
+  );
+  const beforeAboutLiveOpen = useCallback(
+    async (options?: { keyboard?: boolean }) => {
+      if (askHost === undefined || aboutTarget === null) return true;
+      if (ASK_HANDOFF.get() === null) {
+        try {
+          await ASK_HANDOFF.load();
+        } catch (raw: unknown) {
+          logFailure("journey.aboutNode.handoff")(raw);
+          return false;
+        }
+      }
+      return (
+        (await ASK_HANDOFF.get()?.prepareAboutLiveOpen(aboutTarget, askHost, options)) ?? false
+      );
+    },
+    [askHost, aboutTarget],
+  );
+  const handleAboutRefuse = useCallback(
+    (sentence: string) => {
+      ASK_HANDOFF.get()?.clearAboutOpenFailure();
+      onRefuse?.(sentence);
+    },
+    [onRefuse],
+  );
+
   const savedConversation =
     model === null || model.node.kind === "Collection" ? null : conversationRefOf(model);
   const localEnv = props.conversation?.localEnvironment() ?? null;
@@ -767,16 +903,35 @@ export function WaterInspector(props: WaterInspectorProps) {
                   : "Open conversation"}
               </button>
             )}
-            {!inspector.editing && model !== null && canAskAbout(props.conversation) && (
+            {!inspector.editing && askAvailable && askResolution.kind !== "none" && (
               <button
                 type="button"
                 className="journey-water-btn"
                 data-testid="inspector-ask-about"
-                title="Begins a new conversation with its name and link in the draft"
-                onClick={() =>
-                  // Of the drive the inspector shows.
-                  askAbout(model.node, props.conversation, (sentence) => props.onRefuse?.(sentence))
-                }
+                aria-keyshortcuts={props.linuxAskShortcuts ? "Alt+A" : undefined}
+                title={askAboutHint({
+                  domain: drive?.domain,
+                  merged: props.drives.length > 1,
+                  linux: props.linuxAskShortcuts,
+                })}
+                onClick={(event) => {
+                  const keyboard = event.detail === 0;
+                  if (props.onAskAbout !== undefined) {
+                    props.onAskAbout(askResolution, { keyboard });
+                    return;
+                  }
+                  if (askResolution.kind === "refuse") {
+                    props.onRefuse?.(askResolution.sentence);
+                    return;
+                  }
+                  if (askResolution.kind === "target") {
+                    askAbout(
+                      { title: askResolution.target.title, link: askResolution.target.link },
+                      props.conversation,
+                      (sentence) => props.onRefuse?.(sentence),
+                    );
+                  }
+                }}
               >
                 <MessageCirclePlus className="size-3.5" aria-hidden />
                 {ASK_ABOUT}
@@ -1027,6 +1182,26 @@ export function WaterInspector(props: WaterInspectorProps) {
                       )}
                     </span>
                   </div>
+
+                  {aboutTarget !== null && (
+                    <div className="journey-water-fact">
+                      <span className="journey-water-label">Conversations</span>
+                      <span className="journey-water-fact-val">
+                        <button
+                          type="button"
+                          className="journey-water-link-toggle"
+                          data-testid="inspector-conversations-fact"
+                          onClick={() => {
+                            setAboutFocusToken((n) => n + 1);
+                            props.onSetExpanded(true);
+                          }}
+                        >
+                          <MessageSquare className="size-3.5" aria-hidden />
+                          Conversations about this
+                        </button>
+                      </span>
+                    </div>
+                  )}
 
                   {isCollection && shown.view !== null ? (
                     <>
@@ -1353,6 +1528,47 @@ export function WaterInspector(props: WaterInspectorProps) {
                   )}
                 </section>
               )}
+
+              {wantAboutSection &&
+                aboutTarget !== null &&
+                (AboutSection !== null ? (
+                  <AboutSection
+                    target={aboutTarget}
+                    graphTick={props.tick.seq}
+                    onOpenSavedNode={openSavedAbout}
+                    onRefuse={handleAboutRefuse}
+                    onBeforeOpen={askHost !== undefined ? beforeAboutLiveOpen : undefined}
+                    openAboutRow={props.conversation?.openAboutRow}
+                    afterKeysReleased={props.conversation?.afterKeysReleased}
+                    focusHeadingToken={aboutFocusToken}
+                  />
+                ) : (
+                  <section
+                    className="journey-water-subsec"
+                    aria-label="Conversations about this"
+                    data-testid="node-conversations-loading"
+                  >
+                    <h4>Conversations about this</h4>
+                    {aboutLoadFailed ? (
+                      <div className="journey-water-subsec-head">
+                        <p className="journey-water-quiet" role="status" aria-live="polite">
+                          Some conversations could not be checked.
+                        </p>
+                        <button
+                          type="button"
+                          className="journey-water-btn"
+                          onClick={() => setAboutLoadRetry((n) => n + 1)}
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="journey-water-quiet" role="status" aria-live="polite">
+                        Checking linked conversations…
+                      </p>
+                    )}
+                  </section>
+                ))}
 
               <section className="journey-water-subsec" aria-labelledby={incomingHeading}>
                 <div className="journey-water-subsec-head">

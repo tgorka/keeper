@@ -1,13 +1,15 @@
 /**
- * Local neighbour reads and in-memory pull-request confirmation handoff for a conversation stone
- * (D-122). Lives behind the Companion feed so nothing here enters the river's initial chunk, and
- * keeps its runtime imports to modules already in keeper's main entry.
+ * Local neighbour reads, shared single-thread local observation across stone and full-screen
+ * `CompanionView`, and in-memory pull-request confirmation handoff for a conversation stone
+ * (D-122, story 3.3, story 3.4).
  *
- * Nothing is read for hidden stones, linked machines, or unready views; nothing is persisted, and
- * every pull request is validated into its exact canonical `https://github.com/OWNER/REPO/pull/N`
- * address before confirmation.
+ * Lives behind the Companion feed and lazy `CompanionView` so nothing here enters the river's
+ * initial chunk. Nothing is read for hidden views, draft routes, linked machines, stale listings,
+ * or unready views; nothing is persisted, PR confirmation stays stone-only, and every pull request
+ * is validated into its exact canonical `https://github.com/OWNER/REPO/pull/N` address before
+ * confirmation.
  */
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { type CoreClient, type CoreWatch, coreClient, isCoreError } from "@/lib/core";
 import type { CompanionNeighboursVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
@@ -17,7 +19,14 @@ import type { CompanionStatusVm } from "@/lib/ipc/gen/CompanionStatusVm";
 import type { ThreadRowVm } from "@/lib/ipc/gen/ThreadRowVm";
 import { sessionLinksStore } from "@/lib/people/sessions";
 import { accountsStore } from "@/lib/stores/accounts";
-import { type CompanionState, companionStore, useCompanion } from "@/lib/stores/companion";
+import {
+  type CompanionState,
+  companionLocalEnvironment,
+  companionStore,
+  useCompanion,
+} from "@/lib/stores/companion";
+import { useCompanionInside } from "@/lib/stores/companion-inside";
+import { COMPANION_VIEW, usePrimaryView } from "@/lib/stores/primary-view";
 import { shellRegistryStore } from "@/lib/stores/shell-registry";
 
 export type { CompanionNeighboursVm };
@@ -65,21 +74,55 @@ const INELIGIBLE_REASON_LIST: readonly CompanionReason[] = [
 ];
 const INELIGIBLE_REASONS: ReadonlySet<string> = new Set(INELIGIBLE_REASON_LIST);
 
+/**
+ * Find the unambiguous conversation row matching `(threadId, environmentId)` across `active` and
+ * `other`. When `environmentId` is `null`, accepts only a proven local row (`machine.here === true`),
+ * never a remote row of the same id. Returns `null` when multiple distinct rows match or on draft
+ * routes (`threadId === null`).
+ */
+export function matchConversationRow(
+  threadId: string | null,
+  environmentId: string | null,
+  activeRows: readonly ThreadRowVm[] | undefined,
+  otherRows: readonly ThreadRowVm[] | undefined,
+): ThreadRowVm | null {
+  if (threadId === null || threadId === "") return null;
+  if (environmentId !== null && environmentId === "") return null;
+  const matches = new Map<string, ThreadRowVm>();
+  for (const rows of [activeRows, otherRows]) {
+    if (rows === undefined) continue;
+    for (const one of rows) {
+      if (one.id !== threadId) continue;
+      const ok =
+        environmentId !== null
+          ? one.machine.environmentId === environmentId
+          : one.machine.here === true;
+      if (!ok) continue;
+      const key = `${one.machine.environmentId}\0${one.id}`;
+      if (!matches.has(key)) matches.set(key, one);
+    }
+  }
+  return matches.size === 1 ? (matches.values().next().value ?? null) : null;
+}
+
 /** Inputs shared by enrichment, pull-request confirmation, and browser dispatch eligibility checks. */
 export interface NeighboursEligibilityInput {
   seen: boolean;
-  vm: Pick<CompanionInsideVm, "place" | "state">;
+  vm: Pick<CompanionInsideVm, "place" | "state"> & { threadId?: string | null };
   opening: CompanionTarget | null;
   on: boolean | null;
-  status: Pick<CompanionStatusVm, "connected" | "reason"> | null;
-  /** When supplied (including `null`), additionally requires an unambiguous local row. */
+  status: (Pick<CompanionStatusVm, "connected" | "reason"> & { enabled?: boolean }) | null;
+  /** When supplied (including `null`), additionally requires an unambiguous fresh local row. */
   row?: Pick<ThreadRowVm, "machine"> | null;
+  /** When supplied, requires the active listing to be current/live (never stale). */
+  listingLive?: boolean;
 }
 
 /**
- * Shared strict eligibility check for local neighbour enrichment, pull-request confirmation, and
- * browser dispatch. Keeps the ordinary stone surface available for failure and recovery while
- * gating enrichment and PR confirmation on a ready, connected, stable view.
+ * Shared strict eligibility check for local neighbour enrichment, full-screen observation,
+ * pull-request confirmation, and browser dispatch. Keeps the ordinary stone surface available for
+ * failure and recovery while gating enrichment and PR confirmation on a ready, connected, stable
+ * view with a fresh local row.
  */
 export function isNeighboursEligible({
   seen,
@@ -88,15 +131,24 @@ export function isNeighboursEligible({
   on,
   status,
   row,
+  listingLive,
 }: NeighboursEligibilityInput): boolean {
   if (!seen) return false;
   if (vm.place !== "inside" || vm.state !== "ready") return false;
+  if (vm.threadId === null || vm.threadId === "") return false;
   if (opening !== null) return false;
   if (on !== true) return false;
   if (status?.connected !== true) return false;
+  if (status.enabled === false) return false;
   if (status.reason !== null && INELIGIBLE_REASONS.has(status.reason)) return false;
+  if (listingLive === false) return false;
   if (row !== undefined) {
-    if (row === null || row.machine.here !== true || row.machine.environmentId.trim() === "") {
+    if (
+      row === null ||
+      row.machine.here !== true ||
+      row.machine.oldMs !== null ||
+      row.machine.environmentId.trim() === ""
+    ) {
       return false;
     }
   }
@@ -241,6 +293,80 @@ export function clearPendingPulls(): void {
   notifyPullsChanged();
 }
 
+// ── Local observation completion signal (for Inspector `NodeConversations`, story 3.4) ──────
+
+let localObservationRevision = 0;
+const localObservationListeners = new Set<() => void>();
+
+function notifyLocalObservation(): void {
+  localObservationRevision += 1;
+  for (const listener of localObservationListeners) listener();
+}
+
+/** Subscribe to completed valid local `companion.neighbours` publications in this window. */
+export function subscribeLocalObservation(listener: () => void): () => void {
+  localObservationListeners.add(listener);
+  return () => localObservationListeners.delete(listener);
+}
+
+/** Current monotonic revision of completed local observations (does not touch shelf revision). */
+export const getLocalObservationRevision = (): number => localObservationRevision;
+
+/** Rises when a valid local `companion.neighbours` publication finishes for the same generation. */
+export function useLocalObservationRevision(): number {
+  return useSyncExternalStore(subscribeLocalObservation, getLocalObservationRevision);
+}
+
+// ── Companion connection epoch (disconnect / off / reconnect / environment changes) ─────────
+
+let connectionEpoch = 0;
+const connectionEpochListeners = new Set<() => void>();
+let lastConnectionSig = "";
+
+function connectionSignature(state: CompanionState): string {
+  const localEnv = companionLocalEnvironment() ?? "";
+  return JSON.stringify([
+    state.on,
+    state.status?.enabled ?? null,
+    state.status?.connected ?? null,
+    state.status?.reason ?? null,
+    state.told,
+    localEnv,
+  ]);
+}
+
+function observeCompanionConnection(state: CompanionState, fire: boolean): void {
+  const sig = connectionSignature(state);
+  if (lastConnectionSig === "") {
+    lastConnectionSig = sig;
+    return;
+  }
+  if (sig !== lastConnectionSig) {
+    lastConnectionSig = sig;
+    connectionEpoch += 1;
+    clearHandoff();
+    if (state.on !== true || state.status?.connected !== true) {
+      clearPendingPulls();
+    }
+    if (fire) {
+      for (const listener of connectionEpochListeners) listener();
+    }
+  }
+}
+
+const subscribeConnectionEpoch = (listener: () => void): (() => void) => {
+  connectionEpochListeners.add(listener);
+  return () => connectionEpochListeners.delete(listener);
+};
+
+/** Current monotonic companion connection generation. */
+export const getCompanionConnectionEpoch = (): number => connectionEpoch;
+
+/** Rises whenever companion enablement, connection state, reason, or local environment changes. */
+export function useCompanionConnectionEpoch(): number {
+  return useSyncExternalStore(subscribeConnectionEpoch, getCompanionConnectionEpoch);
+}
+
 // ── Account / shell / drive binding invalidation (matches `companion-saved.ts`) ──────────────
 
 let envVersion = 0;
@@ -248,6 +374,7 @@ const envListeners = new Set<() => void>();
 
 function notifyEnvChanged(): void {
   envVersion += 1;
+  clearHandoff();
   clearPendingPulls();
   for (const listener of envListeners) listener();
 }
@@ -304,8 +431,10 @@ function observeCompanionDrivesRevision(state: CompanionState, fire: boolean): v
 }
 
 observeCompanionDrivesRevision(companionStore.getState(), false);
+observeCompanionConnection(companionStore.getState(), false);
 companionStore.subscribe((state) => {
   observeCompanionDrivesRevision(state, true);
+  observeCompanionConnection(state, true);
 });
 
 const subscribeEnvVersion = (listener: () => void): (() => void) => {
@@ -319,7 +448,7 @@ export function useNeighboursEnvVersion(): number {
   return useSyncExternalStore(subscribeEnvVersion, getEnvVersion);
 }
 
-// ── Fetch, live drive/graph watch & coalesced refresh hook ───────────────────────────────────
+// ── Fetch, live drive/graph watch & shared single-thread observation coordinator ────────────
 
 const KNOWN_CORE_ERROR_CODES: ReadonlySet<string> = new Set([
   "REFUSED",
@@ -494,10 +623,11 @@ export async function fetchConversationNeighbours(
 export interface UseConversationNeighboursInput {
   row: ThreadRowVm | null;
   seen: boolean;
-  vm: Pick<CompanionInsideVm, "place" | "state">;
+  vm: Pick<CompanionInsideVm, "place" | "state"> & { threadId?: string | null };
   opening: CompanionTarget | null;
   on: boolean | null;
-  status: Pick<CompanionStatusVm, "connected" | "reason"> | null;
+  status: (Pick<CompanionStatusVm, "connected" | "reason"> & { enabled?: boolean }) | null;
+  listingLive?: boolean;
 }
 
 export interface ConversationNeighboursState {
@@ -507,35 +637,526 @@ export interface ConversationNeighboursState {
 
 const EMPTY: ConversationNeighboursState = { enriched: null, partial: false };
 
+type ObserverSurface = "stone" | "fullscreen";
+
+interface StoneStateSnapshot {
+  of: string;
+  env: number;
+  enriched: CompanionNeighboursVm | null;
+  partial: boolean;
+}
+
 interface RefreshOptions {
   invalidateDisplayed?: boolean;
 }
 
-interface ActiveRunner {
+interface RowFreshnessStamp {
+  updatedAtMs: number;
+  working: boolean;
+  companionRevision: string;
+}
+
+interface OwnerRecord {
+  surface: ObserverSurface;
   identity: string;
+  environmentId: string;
+  threadId: string;
+  env: number;
+  epoch: number;
+  freshness: RowFreshnessStamp;
+  setStoneState?: (next: StoneStateSnapshot | null) => void;
+}
+
+interface CoordinatorRunner {
+  readonly id: number;
+  readonly identity: string;
+  readonly environmentId: string;
+  readonly threadId: string;
+  readonly env: number;
+  readonly epoch: number;
+  live: boolean;
+  inFlight: boolean;
+  dirty: boolean;
+  fetchRev: number;
+  satisfiedRev: number;
+  partialNow: boolean;
+  lastFetchAtMs: number;
+  enriched: CompanionNeighboursVm | null;
+  lastFreshness: RowFreshnessStamp;
+  coalesceTimer: ReturnType<typeof setTimeout> | null;
+  busyTimer: ReturnType<typeof setTimeout> | null;
+  unsubSessions: (() => void) | null;
+  stopDrives: (() => void) | null;
+  onFocus: (() => void) | null;
   scheduleRefresh(options?: RefreshOptions): void;
 }
 
-/**
- * Read local neighbours for a seen, ready, connected, stable conversation stone on this device.
- * Never calls `companion.neighbours` for hidden stones, linked machines, unready views, pending
- * switches, or ambiguous rows.
- */
-export function useConversationNeighbours({
-  row,
-  seen,
-  vm,
-  opening,
-  on,
-  status,
-}: UseConversationNeighboursInput): ConversationNeighboursState {
+interface PresentationHandoff {
+  readonly fromSurface: ObserverSurface;
+  readonly runner: CoordinatorRunner;
+}
+
+let nextRunnerId = 1;
+const activeOwners = new Map<ObserverSurface, OwnerRecord>();
+let currentRunner: CoordinatorRunner | null = null;
+let handoff: PresentationHandoff | null = null;
+
+function clearHandoff(): void {
+  if (handoff !== null) {
+    handoff.runner.live = false;
+    handoff = null;
+  }
+}
+
+function clearRunnerTimers(runner: CoordinatorRunner): void {
+  if (runner.coalesceTimer !== null) {
+    clearTimeout(runner.coalesceTimer);
+    runner.coalesceTimer = null;
+  }
+  if (runner.busyTimer !== null) {
+    clearTimeout(runner.busyTimer);
+    runner.busyTimer = null;
+  }
+}
+
+function stopStoneSideEffects(runner: CoordinatorRunner): void {
+  if (runner.unsubSessions !== null) {
+    runner.unsubSessions();
+    runner.unsubSessions = null;
+  }
+  if (runner.stopDrives !== null) {
+    runner.stopDrives();
+    runner.stopDrives = null;
+  }
+}
+
+function stopFocusListener(runner: CoordinatorRunner): void {
+  if (runner.onFocus !== null && typeof window !== "undefined") {
+    window.removeEventListener("focus", runner.onFocus);
+    runner.onFocus = null;
+  }
+}
+
+function destroyRunner(runner: CoordinatorRunner): void {
+  runner.live = false;
+  clearRunnerTimers(runner);
+  stopStoneSideEffects(runner);
+  stopFocusListener(runner);
+}
+
+function activeStoneOwnerFor(runner: CoordinatorRunner): OwnerRecord | null {
+  const stone = activeOwners.get("stone");
+  if (
+    stone !== undefined &&
+    stone.identity === runner.identity &&
+    stone.env === runner.env &&
+    stone.epoch === runner.epoch
+  ) {
+    return stone;
+  }
+  return null;
+}
+
+function deliverToStone(runner: CoordinatorRunner, state: StoneStateSnapshot | null): void {
+  const stone = activeStoneOwnerFor(runner);
+  if (stone === null) return;
+  if (state === null || state.enriched === null) {
+    clearPendingPulls();
+  } else {
+    setPendingPulls(
+      { environmentId: runner.environmentId, threadId: runner.threadId },
+      state.enriched.pulls,
+    );
+  }
+  stone.setStoneState?.(state);
+}
+
+function ensureStoneSideEffects(runner: CoordinatorRunner): void {
+  if (activeStoneOwnerFor(runner) === null) {
+    stopStoneSideEffects(runner);
+    return;
+  }
+  if (runner.unsubSessions === null) {
+    runner.unsubSessions = sessionLinksStore.subscribe((now, before) => {
+      if (!runner.live || currentRunner !== runner || activeStoneOwnerFor(runner) === null) return;
+      if (now.gone !== before.gone || now.round !== before.round) {
+        runner.scheduleRefresh({ invalidateDisplayed: true });
+      }
+    });
+  }
+  if (runner.stopDrives === null) {
+    runner.stopDrives = watchConversationDrives(() => {
+      if (!runner.live || currentRunner !== runner || activeStoneOwnerFor(runner) === null) return;
+      runner.scheduleRefresh({ invalidateDisplayed: true });
+    });
+  }
+}
+
+function ensureFocusListener(runner: CoordinatorRunner): void {
+  if (runner.onFocus !== null || typeof window === "undefined") return;
+  const onFocus = () => {
+    if (!runner.live || currentRunner !== runner || document.visibilityState === "hidden") return;
+    if (runner.partialNow || Date.now() - runner.lastFetchAtMs >= NEIGHBOURS_RETURN_MS) {
+      runner.scheduleRefresh({ invalidateDisplayed: false });
+    }
+  };
+  runner.onFocus = onFocus;
+  window.addEventListener("focus", onFocus);
+}
+
+// Keep immediate first-fetch synchronous (matching existing 3.3 behavior and tests!).
+function createManagedRunner(owner: OwnerRecord): {
+  runner: CoordinatorRunner;
+  startNow: () => void;
+} {
+  const id = nextRunnerId++;
+  const runner: CoordinatorRunner = {
+    id,
+    identity: owner.identity,
+    environmentId: owner.environmentId,
+    threadId: owner.threadId,
+    env: owner.env,
+    epoch: owner.epoch,
+    live: true,
+    inFlight: false,
+    dirty: false,
+    fetchRev: 1,
+    satisfiedRev: 0,
+    partialNow: false,
+    lastFetchAtMs: 0,
+    enriched: null,
+    lastFreshness: owner.freshness,
+    coalesceTimer: null,
+    busyTimer: null,
+    unsubSessions: null,
+    stopDrives: null,
+    onFocus: null,
+    scheduleRefresh: () => {},
+  };
+
+  const scheduleBusyRetry = (nextStep: 1 | 2, delayMs: number) => {
+    if (!runner.live || currentRunner !== runner || runner.busyTimer !== null) return;
+    runner.busyTimer = setTimeout(() => {
+      runner.busyTimer = null;
+      runFetch(nextStep);
+    }, delayMs);
+  };
+
+  const armCoalesce = () => {
+    if (
+      !runner.live ||
+      currentRunner !== runner ||
+      runner.inFlight ||
+      runner.busyTimer !== null ||
+      runner.coalesceTimer !== null
+    ) {
+      return;
+    }
+    runner.coalesceTimer = setTimeout(() => {
+      runner.coalesceTimer = null;
+      runFetch(0);
+    }, NEIGHBOURS_COALESCE_MS);
+  };
+
+  const scheduleRefresh = ({ invalidateDisplayed = false }: RefreshOptions = {}) => {
+    if (!runner.live || currentRunner !== runner) return;
+    runner.fetchRev += 1;
+    if (invalidateDisplayed) {
+      runner.partialNow = false;
+      runner.enriched = null;
+      deliverToStone(runner, null);
+    }
+    if (runner.inFlight || runner.busyTimer !== null) {
+      runner.dirty = true;
+      return;
+    }
+    armCoalesce();
+  };
+
+  const runFetch = (retryStep: 0 | 1 | 2) => {
+    if (
+      !runner.live ||
+      currentRunner !== runner ||
+      runner.env !== envVersion ||
+      runner.epoch !== connectionEpoch
+    ) {
+      return;
+    }
+    if (runner.inFlight) {
+      runner.dirty = true;
+      return;
+    }
+    runner.inFlight = true;
+    runner.dirty = false;
+    const capturedRev = runner.fetchRev;
+    const capturedEnv = runner.env;
+    const capturedEpoch = runner.epoch;
+    runner.lastFetchAtMs = Date.now();
+    void fetchConversationNeighbours(runner.environmentId, runner.threadId).then(
+      (answer) => {
+        runner.inFlight = false;
+        const stillSameGeneration = capturedEnv === envVersion && capturedEpoch === connectionEpoch;
+        if (stillSameGeneration) {
+          notifyLocalObservation();
+        }
+        if (!stillSameGeneration) return;
+        if (!runner.live) {
+          if (handoff?.runner === runner) {
+            runner.satisfiedRev = capturedRev;
+            runner.partialNow = answer.partial;
+            runner.enriched = answer;
+          }
+          return;
+        }
+        if (currentRunner !== runner) return;
+        if (capturedRev !== runner.fetchRev) {
+          armCoalesce();
+          return;
+        }
+        runner.satisfiedRev = capturedRev;
+        runner.partialNow = answer.partial;
+        runner.enriched = answer;
+        deliverToStone(runner, {
+          of: runner.identity,
+          env: runner.env,
+          enriched: answer,
+          partial: answer.partial,
+        });
+      },
+      (raw: unknown) => {
+        runner.inFlight = false;
+        if (
+          !runner.live ||
+          currentRunner !== runner ||
+          capturedEnv !== envVersion ||
+          capturedEpoch !== connectionEpoch
+        ) {
+          if (isAuthorityLossError(raw) && handoff?.runner === runner) {
+            clearHandoff();
+          }
+          return;
+        }
+        if (isBusyRefusal(raw)) {
+          runner.partialNow = true;
+          const stone = activeStoneOwnerFor(runner);
+          stone?.setStoneState?.({
+            of: runner.identity,
+            env: runner.env,
+            enriched: runner.enriched,
+            partial: true,
+          });
+          if (retryStep === 0) {
+            scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
+          } else if (retryStep === 1) {
+            scheduleBusyRetry(2, NEIGHBOURS_IDENTITY_RETRY_MS);
+          } else if (runner.dirty || capturedRev !== runner.fetchRev) {
+            runner.dirty = false;
+            scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
+          } else if (runner.fetchRev > runner.satisfiedRev) {
+            scheduleBusyRetry(2, NEIGHBOURS_SUSTAINED_RETRY_MS);
+          }
+          return;
+        }
+        logCodeOnly("places.conversation.neighbours", raw);
+        if (isAuthorityLossError(raw)) {
+          clearRunnerTimers(runner);
+          clearHandoff();
+          runner.dirty = false;
+          runner.partialNow = false;
+          runner.enriched = null;
+          runner.satisfiedRev = runner.fetchRev;
+          deliverToStone(runner, null);
+          return;
+        }
+        if (capturedRev !== runner.fetchRev) {
+          armCoalesce();
+          return;
+        }
+        runner.satisfiedRev = capturedRev;
+        runner.partialNow = true;
+        const stone = activeStoneOwnerFor(runner);
+        stone?.setStoneState?.({
+          of: runner.identity,
+          env: runner.env,
+          enriched: runner.enriched,
+          partial: true,
+        });
+      },
+    );
+  };
+
+  runner.scheduleRefresh = scheduleRefresh;
+  return { runner, startNow: () => runFetch(0) };
+}
+
+function freshnessMoved(prev: RowFreshnessStamp, next: RowFreshnessStamp): boolean {
+  return (
+    prev.updatedAtMs !== next.updatedAtMs ||
+    (prev.working === true && next.working === false) ||
+    prev.companionRevision !== next.companionRevision
+  );
+}
+
+function primaryOwner(): OwnerRecord | null {
+  return activeOwners.get("stone") ?? activeOwners.get("fullscreen") ?? null;
+}
+
+function registerSurfaceOwner(owner: OwnerRecord): void {
+  activeOwners.set(owner.surface, owner);
+  reconcileCoordinator();
+}
+
+function unregisterSurfaceOwner(surface: ObserverSurface): void {
+  const existing = activeOwners.get(surface);
+  if (existing === undefined) return;
+  activeOwners.delete(surface);
+  if (surface === "stone") {
+    clearPendingPulls();
+    if (currentRunner !== null) stopStoneSideEffects(currentRunner);
+  }
+  reconcileCoordinator(surface);
+}
+
+function updateSurfaceFreshness(
+  surface: ObserverSurface,
+  identity: string,
+  env: number,
+  epoch: number,
+  freshness: RowFreshnessStamp,
+): void {
+  const owner = activeOwners.get(surface);
+  if (
+    owner === undefined ||
+    owner.identity !== identity ||
+    owner.env !== env ||
+    owner.epoch !== epoch
+  ) {
+    return;
+  }
+  owner.freshness = freshness;
+  if (
+    currentRunner !== null &&
+    currentRunner.identity === identity &&
+    currentRunner.env === env &&
+    currentRunner.epoch === epoch
+  ) {
+    if (freshnessMoved(currentRunner.lastFreshness, freshness)) {
+      currentRunner.lastFreshness = freshness;
+      currentRunner.scheduleRefresh({ invalidateDisplayed: false });
+    } else {
+      currentRunner.lastFreshness = freshness;
+    }
+  }
+}
+
+function reconcileCoordinator(departingSurface?: ObserverSurface): void {
+  const owner = primaryOwner();
+  if (owner === null) {
+    if (currentRunner !== null) {
+      const departing = currentRunner;
+      currentRunner = null;
+      clearRunnerTimers(departing);
+      stopStoneSideEffects(departing);
+      stopFocusListener(departing);
+      departing.live = false;
+      if (departingSurface !== undefined) {
+        handoff = { fromSurface: departingSurface, runner: departing };
+      } else {
+        clearHandoff();
+      }
+    }
+    return;
+  }
+
+  // Case 1: Current runner already owns this exact `(identity, env, epoch)`.
+  if (
+    currentRunner !== null &&
+    currentRunner.identity === owner.identity &&
+    currentRunner.env === owner.env &&
+    currentRunner.epoch === owner.epoch
+  ) {
+    ensureFocusListener(currentRunner);
+    ensureStoneSideEffects(currentRunner);
+    if (
+      owner.surface === "stone" &&
+      (currentRunner.enriched !== null || currentRunner.partialNow)
+    ) {
+      deliverToStone(currentRunner, {
+        of: currentRunner.identity,
+        env: currentRunner.env,
+        enriched: currentRunner.enriched,
+        partial: currentRunner.partialNow,
+      });
+    }
+    if (freshnessMoved(currentRunner.lastFreshness, owner.freshness)) {
+      currentRunner.lastFreshness = owner.freshness;
+      currentRunner.scheduleRefresh({ invalidateDisplayed: false });
+    } else {
+      currentRunner.lastFreshness = owner.freshness;
+    }
+    return;
+  }
+
+  if (currentRunner !== null) {
+    destroyRunner(currentRunner);
+    currentRunner = null;
+  }
+
+  // Case 2: Cross-surface presentation handoff (`stone <-> fullscreen`) for the exact same conversation.
+  if (
+    handoff !== null &&
+    handoff.fromSurface !== owner.surface &&
+    handoff.runner.identity === owner.identity &&
+    handoff.runner.env === owner.env &&
+    handoff.runner.epoch === owner.epoch
+  ) {
+    const adopted = handoff.runner;
+    handoff = null;
+    adopted.live = true;
+    currentRunner = adopted;
+    ensureFocusListener(adopted);
+    ensureStoneSideEffects(adopted);
+    if (owner.surface === "stone" && (adopted.enriched !== null || adopted.partialNow)) {
+      deliverToStone(adopted, {
+        of: adopted.identity,
+        env: adopted.env,
+        enriched: adopted.enriched,
+        partial: adopted.partialNow,
+      });
+    }
+    const changed = freshnessMoved(adopted.lastFreshness, owner.freshness);
+    adopted.lastFreshness = owner.freshness;
+    if (changed || (!adopted.inFlight && adopted.partialNow)) {
+      adopted.scheduleRefresh({ invalidateDisplayed: false });
+    }
+    return;
+  }
+
+  // Case 3: Fresh observation.
+  clearHandoff();
+  if (owner.surface === "stone") {
+    clearPendingPulls();
+    owner.setStoneState?.(null);
+  }
+  const { runner, startNow } = createManagedRunner(owner);
+  currentRunner = runner;
+  ensureFocusListener(runner);
+  ensureStoneSideEffects(runner);
+  startNow();
+}
+
+function useObservedLocalConversation(
+  surface: ObserverSurface,
+  { row, seen, vm, opening, on, status, listingLive }: UseConversationNeighboursInput,
+): ConversationNeighboursState {
   const env = useNeighboursEnvVersion();
+  const epoch = useCompanionConnectionEpoch();
   const activeRevision = useCompanion((s) => s.active?.revision ?? null);
   const otherShelf = useCompanion((s) => s.other?.shelf ?? null);
   const otherRevision = useCompanion((s) => s.other?.page?.revision ?? null);
   const companionRevision = `${activeRevision ?? ""}\0${otherShelf ?? ""}\0${otherRevision ?? ""}`;
 
-  const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row });
+  const eligible = isNeighboursEligible({ seen, vm, opening, on, status, row, listingLive });
   const environmentId = eligible && row !== null ? row.machine.environmentId : null;
   const threadId = eligible && row !== null ? row.id : null;
   const projectKey = eligible && row !== null ? row.project.key : null;
@@ -546,207 +1167,50 @@ export function useConversationNeighbours({
       ? `${environmentId}\0${projectKey}\0${threadId}`
       : null;
 
-  const [state, setState] = useState<{
-    of: string;
-    env: number;
-    enriched: CompanionNeighboursVm | null;
-    partial: boolean;
-  } | null>(null);
-  const runnerRef = useRef<ActiveRunner | null>(null);
-  const prevRowRef = useRef<{
-    identity: string;
-    env: number;
-    updatedAtMs: number;
-    working: boolean;
-    companionRevision: string;
-  } | null>(null);
+  const [state, setState] = useState<StoneStateSnapshot | null>(null);
+  const latestFreshnessRef = useRef<RowFreshnessStamp>({
+    updatedAtMs: updatedAtMs ?? 0,
+    working,
+    companionRevision,
+  });
+  latestFreshnessRef.current = {
+    updatedAtMs: updatedAtMs ?? 0,
+    working,
+    companionRevision,
+  };
 
   useEffect(() => {
     if (identity === null || environmentId === null || threadId === null) {
-      runnerRef.current = null;
-      setState(null);
-      clearPendingPulls();
+      if (surface === "stone") setState(null);
+      unregisterSurfaceOwner(surface);
       return;
     }
-
-    clearPendingPulls();
-    setState(null);
-    let live = true;
-    let inFlight = false;
-    let dirty = false;
-    let fetchRev = 1;
-    let satisfiedRev = 0;
-    let partialNow = false;
-    let lastFetchAtMs = 0;
-    let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
-    let busyTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const clearTimers = () => {
-      if (coalesceTimer !== null) {
-        clearTimeout(coalesceTimer);
-        coalesceTimer = null;
-      }
-      if (busyTimer !== null) {
-        clearTimeout(busyTimer);
-        busyTimer = null;
-      }
-    };
-
-    const scheduleBusyRetry = (nextStep: 1 | 2, delayMs: number) => {
-      if (!live || busyTimer !== null) return;
-      busyTimer = setTimeout(() => {
-        busyTimer = null;
-        runFetch(nextStep);
-      }, delayMs);
-    };
-
-    const armCoalesce = () => {
-      if (!live || inFlight || busyTimer !== null || coalesceTimer !== null) return;
-      coalesceTimer = setTimeout(() => {
-        coalesceTimer = null;
-        runFetch(0);
-      }, NEIGHBOURS_COALESCE_MS);
-    };
-
-    const scheduleRefresh = ({ invalidateDisplayed = false }: RefreshOptions = {}) => {
-      if (!live) return;
-      fetchRev += 1;
-      if (invalidateDisplayed) {
-        partialNow = false;
-        clearPendingPulls();
-        setState(null);
-      }
-      if (inFlight || busyTimer !== null) {
-        dirty = true;
-        return;
-      }
-      armCoalesce();
-    };
-
-    const runFetch = (retryStep: 0 | 1 | 2) => {
-      if (!live || env !== envVersion) return;
-      if (inFlight) {
-        dirty = true;
-        return;
-      }
-      inFlight = true;
-      dirty = false;
-      const capturedRev = fetchRev;
-      lastFetchAtMs = Date.now();
-      void fetchConversationNeighbours(environmentId, threadId).then(
-        (answer) => {
-          inFlight = false;
-          if (!live || env !== envVersion) return;
-          if (capturedRev !== fetchRev) {
-            armCoalesce();
-            return;
-          }
-          satisfiedRev = capturedRev;
-          partialNow = answer.partial;
-          setPendingPulls({ environmentId, threadId }, answer.pulls);
-          setState({ of: identity, env, enriched: answer, partial: answer.partial });
-        },
-        (raw: unknown) => {
-          inFlight = false;
-          if (!live || env !== envVersion) return;
-          if (isBusyRefusal(raw)) {
-            partialNow = true;
-            setState((prev) => ({
-              of: identity,
-              env,
-              enriched: prev?.of === identity && prev.env === env ? prev.enriched : null,
-              partial: true,
-            }));
-            if (retryStep === 0) {
-              scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
-            } else if (retryStep === 1) {
-              scheduleBusyRetry(2, NEIGHBOURS_IDENTITY_RETRY_MS);
-            } else if (dirty || capturedRev !== fetchRev) {
-              // Preserve updates that arrived during the 30 s cooldown retry without tight-looping.
-              dirty = false;
-              scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
-            } else if (fetchRev > satisfiedRev) {
-              // Retain one pending refresh across sustained contention until answered or left.
-              scheduleBusyRetry(2, NEIGHBOURS_SUSTAINED_RETRY_MS);
-            }
-            return;
-          }
-          logCodeOnly("places.conversation.neighbours", raw);
-          if (isAuthorityLossError(raw)) {
-            clearTimers();
-            dirty = false;
-            partialNow = false;
-            satisfiedRev = fetchRev;
-            clearPendingPulls();
-            setState(null);
-            return;
-          }
-          if (capturedRev !== fetchRev) {
-            armCoalesce();
-            return;
-          }
-          satisfiedRev = capturedRev;
-          partialNow = true;
-          setState((prev) => ({
-            of: identity,
-            env,
-            enriched: prev?.of === identity && prev.env === env ? prev.enriched : null,
-            partial: true,
-          }));
-        },
-      );
-    };
-
-    const unsubSessions = sessionLinksStore.subscribe((now, before) => {
-      if (!live) return;
-      if (now.gone !== before.gone || now.round !== before.round) {
-        scheduleRefresh({ invalidateDisplayed: true });
-      }
+    registerSurfaceOwner({
+      surface,
+      identity,
+      environmentId,
+      threadId,
+      env,
+      epoch,
+      freshness: latestFreshnessRef.current,
+      ...(surface === "stone" ? { setStoneState: setState } : {}),
     });
-
-    const onFocus = () => {
-      if (!live || document.visibilityState === "hidden") return;
-      if (partialNow || Date.now() - lastFetchAtMs >= NEIGHBOURS_RETURN_MS) {
-        scheduleRefresh({ invalidateDisplayed: false });
-      }
-    };
-    window.addEventListener("focus", onFocus);
-
-    const stopDrives = watchConversationDrives(() =>
-      scheduleRefresh({ invalidateDisplayed: true }),
-    );
-
-    runnerRef.current = { identity, scheduleRefresh };
-    runFetch(0);
-
     return () => {
-      live = false;
-      clearTimers();
-      unsubSessions();
-      window.removeEventListener("focus", onFocus);
-      stopDrives();
-      if (runnerRef.current?.identity === identity) runnerRef.current = null;
-      clearPendingPulls();
+      unregisterSurfaceOwner(surface);
     };
-  }, [identity, environmentId, threadId, env]);
+  }, [surface, identity, environmentId, threadId, env, epoch]);
 
   useEffect(() => {
-    if (identity === null || updatedAtMs === null) {
-      prevRowRef.current = null;
-      return;
-    }
-    const prev = prevRowRef.current;
-    prevRowRef.current = { identity, env, updatedAtMs, working, companionRevision };
-    if (prev === null || prev.identity !== identity || prev.env !== env) return;
-    const updatedChanged = prev.updatedAtMs !== updatedAtMs;
-    const runCompleted = prev.working === true && working === false;
-    const revisionChanged = prev.companionRevision !== companionRevision;
-    if (updatedChanged || runCompleted || revisionChanged) {
-      runnerRef.current?.scheduleRefresh({ invalidateDisplayed: false });
-    }
-  }, [identity, env, updatedAtMs, working, companionRevision]);
+    if (identity === null || updatedAtMs === null) return;
+    updateSurfaceFreshness(surface, identity, env, epoch, {
+      updatedAtMs,
+      working,
+      companionRevision,
+    });
+  }, [surface, identity, env, epoch, updatedAtMs, working, companionRevision]);
 
   if (
+    surface !== "stone" ||
     !eligible ||
     identity === null ||
     state === null ||
@@ -758,12 +1222,83 @@ export function useConversationNeighbours({
   return { enriched: state.enriched, partial: state.partial };
 }
 
-/** Test-only: reset module-level PR confirmation registry, pull map, and drives revision trackers. */
+/**
+ * Read local neighbours for a seen, ready, connected, stable conversation stone on this device.
+ * Never calls `companion.neighbours` for hidden stones, draft routes, linked machines, unready
+ * views, pending switches, stale listings, or ambiguous rows.
+ */
+export function useConversationNeighbours(
+  input: UseConversationNeighboursInput,
+): ConversationNeighboursState {
+  return useObservedLocalConversation("stone", input);
+}
+
+/**
+ * Shared single-thread local observation for full-screen `CompanionView` (story 3.4, A3-REQ-06).
+ * Observes a proven current local conversation only (never draft routes, linked machines, stale
+ * listings, or pending opens), registers NO pull requests, and shares one coordinator across
+ * stone <-> full-screen presentation switches.
+ */
+export function useFullScreenConversationObserver(): void {
+  const vm = useCompanionInside((s) => s.vm);
+  const opening = useCompanionInside((s) => s.opening);
+  const on = useCompanion((s) => s.on);
+  const status = useCompanion((s) => s.status);
+  const active = useCompanion((s) => s.active);
+  const other = useCompanion((s) => s.other?.page ?? null);
+  const primaryView = usePrimaryView();
+  const [docVisible, setDocVisible] = useState(
+    () => typeof document === "undefined" || document.visibilityState !== "hidden",
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisibility = () => setDocVisible(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  const seen = primaryView === COMPANION_VIEW && docVisible;
+  const activeLive = active?.live === true;
+  const otherLive = other?.live === true;
+  const row = useMemo(
+    () =>
+      activeLive
+        ? matchConversationRow(
+            vm.threadId,
+            vm.environmentId,
+            active?.rows,
+            otherLive ? other?.rows : undefined,
+          )
+        : null,
+    [activeLive, otherLive, vm.threadId, vm.environmentId, active, other],
+  );
+  const listingLive = activeLive && (row === null || active?.rows.includes(row) || otherLive);
+
+  useObservedLocalConversation("fullscreen", {
+    row,
+    seen,
+    vm,
+    opening,
+    on,
+    status,
+    listingLive,
+  });
+}
+
+/** Test-only: reset module-level PR confirmation registry, coordinator, and revision trackers. */
 export function resetConversationNeighboursForTest(): void {
+  if (currentRunner !== null) {
+    destroyRunner(currentRunner);
+    currentRunner = null;
+  }
+  clearHandoff();
+  activeOwners.clear();
   pullConfirmHandler = null;
   pendingPulls.clear();
   lastDrivesRevision = null;
   lastActiveDrivesRevision = null;
   lastOtherDrivesRevision = null;
+  lastConnectionSig = connectionSignature(companionStore.getState());
   notifyPullsChanged();
 }

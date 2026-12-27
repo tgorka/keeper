@@ -84,6 +84,7 @@ export const CONVERSATION_CHAT_DIALOG = pressedPart("the conversation", () =>
 export const NODE_COMPANION_ENTRIES = pressedPart("conversation actions", () =>
   import("./node-companion-entries").then((module) => module.nodeCompanionEntries),
 );
+export const ASK_HANDOFF = pressedPart("Ask about this", () => import("./ask-handoff"));
 /** The frame of an open file, in either of its rooms (D-115). */
 export const OPEN_FILE = pressedPart("this file", () =>
   import("./open-file/open-file").then((module) => module.OpenFile),

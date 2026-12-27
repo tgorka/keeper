@@ -14,6 +14,7 @@ import {
   ListFilter,
   MapPin,
   MessageCircle,
+  MessageCirclePlus,
   Package,
   Pencil,
   Pin as PinIcon,
@@ -30,6 +31,8 @@ import type { DomainVm, GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/g
 import { logFailure } from "@/lib/failure";
 import { nodeLink } from "@/lib/links/keeper-link";
 import { LIGHT_LABEL } from "./ambience.ts";
+import { ASK_ABOUT, askAboutHint, canAskAbout } from "./ask-gate";
+import { type AskNodeResolution, resolveAtlasNode, resolveSearchHit } from "./ask-target";
 import {
   type Atlas,
   type AtlasFrame,
@@ -114,6 +117,9 @@ interface MenuTools {
   pickFound(id: string): void;
   askAgain(part: Partial<SearchQuestion>): void;
   variantsOf(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): Promise<RiverMenuEntry[]>;
+  askNode(resolution: AskNodeResolution, options?: { keyboard?: boolean }): void;
+  inspectorChoice: { nodeId: string | null; at: Place | null; open: boolean };
+  linuxAskShortcuts: boolean;
 }
 
 function menuFor({
@@ -161,11 +167,36 @@ function menuFor({
   openSearch,
   inspectStone,
   filterStone,
+  askNode,
+  inspectorChoice,
+  linuxAskShortcuts,
 }: MenuTools) {
   const windows = places.byId.get("windows")?.ties;
   const { shown } = river;
   // Where the map is only read, no menu has a way to change it (`lib/viewers/may-change.ts`).
   const mayChange = shell?.changes !== false;
+  const askAvailable = canAskAbout(shell?.conversation);
+  const askEntry = (resolution: AskNodeResolution, id = "ask-about"): RiverMenuEntry[] => {
+    if (!askAvailable || resolution.kind === "none") return [];
+    const target = resolution.kind === "target" ? resolution.target : null;
+    return [
+      {
+        kind: "item",
+        id,
+        label: ASK_ABOUT,
+        icon: <MessageCirclePlus className="size-3.5" />,
+        hint: target?.merged ? target.domain : undefined,
+        title: askAboutHint({
+          domain: target?.domain,
+          merged: target?.merged,
+          linux: linuxAskShortcuts,
+        }),
+        shortcut: linuxAskShortcuts ? "Alt A" : undefined,
+        keyShortcuts: linuxAskShortcuts ? "Alt+A" : undefined,
+        onSelect: (meta) => askNode(resolution, meta),
+      },
+    ];
+  };
   const ofFlag = (flag: Flag): RiverMenuEntry[] => {
     const { slot } = flag;
     return [
@@ -361,6 +392,11 @@ function menuFor({
   const pathOfRow = (stoneId: string) => (frame === null ? undefined : pathTo(frame, stoneId));
   const stone = (stone: GraphRiverStoneVm, place: StonePlace): RiverMenuEntry[] => {
     const isCurrent = frame !== null && stone.node.id === frame.focus;
+    const askResolution = resolveAtlasNode(stone.node.id, stone.node.title, {
+      atlas,
+      hidden: shown.hidden,
+      inspectorChoice,
+    });
     const entries: RiverMenuEntry[] = [
       {
         kind: "item",
@@ -374,6 +410,7 @@ function menuFor({
           }
         },
       },
+      ...askEntry(askResolution),
     ];
     if (windowsOpen) {
       entries.push({
@@ -447,6 +484,13 @@ function menuFor({
           setInspector(true);
         },
       },
+      ...askEntry(
+        resolveAtlasNode(node.id, node.title, {
+          atlas,
+          hidden: shown.hidden,
+          inspectorChoice,
+        }),
+      ),
       {
         kind: "item",
         id: "incoming-links",
@@ -467,6 +511,11 @@ function menuFor({
     return entries;
   };
   const crumb = (node: GraphRiverNodeVm, crumbDepth: number): RiverMenuEntry[] => {
+    const askResolution = resolveAtlasNode(node.id, node.title, {
+      atlas,
+      hidden: shown.hidden,
+      inspectorChoice,
+    });
     const entries: RiverMenuEntry[] = [
       {
         kind: "item",
@@ -475,6 +524,7 @@ function menuFor({
         icon: <FolderOpen className="size-3.5" />,
         onSelect: () => jump(node, crumbDepth),
       },
+      ...askEntry(askResolution, "crumb-ask-about"),
     ];
     if (windowsOpen) {
       entries.push({
@@ -567,6 +617,7 @@ function menuFor({
         shortcut: "I",
         onSelect: () => inspectFound(hit),
       },
+      ...askEntry(resolveSearchHit(hit, atlas, shown.hidden), "found-ask-about"),
       ...(under !== null && atlas?.isRoot(under.id) !== true
         ? [
             {

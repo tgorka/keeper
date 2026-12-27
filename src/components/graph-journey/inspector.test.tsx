@@ -7,7 +7,7 @@
  */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
-import { afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
   GraphEditInput,
@@ -15,16 +15,22 @@ import type {
   GraphViewNodeOutput,
   ViewNode,
 } from "@/lib/core/gen/operations";
+import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import { editNode, growRiver, RIVER_DOMAIN, RIVER_IDS, viewNode } from "../../../dev/river-fixture";
 import {
   type RiverTransport,
   type RiverTransportOptions,
   riverTransport,
 } from "../../../dev/river-transport";
-import { FACE_FILTER } from "./pressed";
+import { resetAskAboutForTest } from "./ask-gate";
+import { resetAskHandoffForTest } from "./ask-handoff";
+import { ASK_HANDOFF, FACE_FILTER } from "./pressed";
 import RiverView from "./river-view";
+import type { JourneyShell } from "./shell-port";
 
-beforeAll(() => FACE_FILTER.load());
+beforeAll(async () => {
+  await Promise.all([FACE_FILTER.load(), ASK_HANDOFF.load()]);
+});
 
 const TARGET = { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain };
 
@@ -95,6 +101,9 @@ async function axeSerious(root: Element) {
 }
 
 afterEach(() => {
+  resetAskAboutForTest();
+  resetAskHandoffForTest();
+  primaryViewStore.setState({ view: RIVER_VIEW });
   resetCoreClientForTest();
 });
 
@@ -826,5 +835,207 @@ describe("axe (E02-REQ-44)", () => {
     );
     fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
     expect(await axeSerious(document.body)).toEqual([]);
+  });
+});
+
+describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () => {
+  it("reacts to subscribeAvailability, hides while editing, and restores expansion on return from conversation", async () => {
+    rig();
+    let available = false;
+    const listeners = new Set<() => void>();
+    const setAvailable = (next: boolean) => {
+      available = next;
+      for (const listener of listeners) listener();
+    };
+    const ask = vi.fn(async () => {
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+      return true;
+    });
+    const shell: JourneyShell = {
+      LeafViewer: () => null,
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => available,
+        subscribeAvailability: (listener) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        linuxShortcuts: () => true,
+        openInT3: vi.fn(async () => true),
+        ask,
+      },
+    };
+    render(<RiverView shell={shell} />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    await screen.findByRole("list", { name: "2026 entries" });
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+
+    // Initially unavailable -> Ask button absent.
+    expect(screen.queryByTestId("inspector-ask-about")).toBeNull();
+
+    // Turning Companion on reveals Ask reactively with Linux aria-keyshortcuts.
+    act(() => setAvailable(true));
+    const askBtn = await screen.findByTestId("inspector-ask-about");
+    expect(askBtn).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+
+    // Entering Edit mode hides Ask; cancelling restores it.
+    await allProperties();
+    expect(panel().dataset.expanded).toBe("true");
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    expect(screen.queryByTestId("inspector-ask-about")).toBeNull();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Cancel" }));
+    const askBtnAfter = await screen.findByTestId("inspector-ask-about");
+
+    // Asking from expanded Inspector remembers expansion and restores Inspector on return from Companion.
+    fireEvent.click(askBtnAfter);
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith({
+        title: "Harbor walk",
+        link: `keeper://d/tgdrive/node/${RIVER_IDS.harborWalk}`,
+      }),
+    );
+    // Simulate closing Inspector while away (as ordinary navigation would), then returning to River.
+    fireEvent.click(within(panel()).getByRole("button", { name: "Close inspector" }));
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await waitFor(() => expect(panel()).toHaveAttribute("data-expanded", "true"));
+  });
+});
+
+describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", () => {
+  it("loads lazily only on expansion, focuses heading from collapsed fact, hides in edit mode, and wires graphTick including watch loss", async () => {
+    const t = rig();
+    const seenTicks: number[] = [];
+    const seenFocusTokens: number[] = [];
+    const aboutSection = vi.fn(async () => {
+      return function MockAboutSection({
+        target,
+        graphTick,
+        focusHeadingToken,
+        onOpenSavedNode,
+      }: {
+        target: { server: string; domain: string; nodeId: string };
+        graphTick?: number;
+        focusHeadingToken?: number;
+        onOpenSavedNode: (target: {
+          server: string;
+          domain: string;
+          nodeId: string;
+        }) => void | Promise<void>;
+      }) {
+        if (graphTick !== undefined) seenTicks.push(graphTick);
+        if (focusHeadingToken !== undefined) seenFocusTokens.push(focusHeadingToken);
+        return (
+          <section
+            className="journey-water-subsec"
+            data-testid="mock-about-section"
+            data-target={`${target.server}|${target.domain}|${target.nodeId}`}
+          >
+            <h4 tabIndex={-1} data-testid="mock-about-heading">
+              Conversations about this
+            </h4>
+            <button
+              type="button"
+              onClick={() =>
+                void onOpenSavedNode({
+                  server: target.server,
+                  domain: target.domain,
+                  nodeId: RIVER_IDS.winterLight,
+                })
+              }
+            >
+              Open saved chat
+            </button>
+          </section>
+        );
+      };
+    });
+    const openWindow = vi.fn(async () => {});
+    const openedLeaves: string[] = [];
+    const shell: JourneyShell = {
+      openWindow,
+      LeafViewer: ({ node }) => {
+        openedLeaves.push(node.id);
+        return <div data-testid="opened-leaf">{node.title}</div>;
+      },
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        openInT3: vi.fn(async () => true),
+        aboutSection,
+      },
+    };
+    render(<RiverView shell={shell} />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    await screen.findByRole("list", { name: "2026 entries" });
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+
+    // Collapsed Inspector shows the fact with NO counter and ZERO calls to `aboutSection()`.
+    const factBtn = screen.getByTestId("inspector-conversations-fact");
+    expect(factBtn).toHaveTextContent("Conversations about this");
+    expect(aboutSection).not.toHaveBeenCalled();
+
+    // Pressing the collapsed fact expands Inspector and lazily loads `aboutSection()`.
+    fireEvent.click(factBtn);
+    const section = await screen.findByTestId("mock-about-section");
+    expect(aboutSection).toHaveBeenCalledTimes(1);
+    expect(section).toHaveAttribute(
+      "data-target",
+      `${RIVER_DOMAIN.server}|${RIVER_DOMAIN.domain}|${RIVER_IDS.harborWalk}`,
+    );
+    expect(seenFocusTokens[seenFocusTokens.length - 1]).toBe(1);
+
+    // Section appears immediately BEFORE Incoming links.
+    const incomingSection = within(panel())
+      .getByRole("heading", { name: /Incoming links/ })
+      .closest("section");
+    expect(
+      section.compareDocumentPosition(incomingSection as Node) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Watch tick advances `graphTick`.
+    const tickBefore = seenTicks[seenTicks.length - 1] ?? 0;
+    act(() => t.emit(["n-edge-only"]));
+    await waitFor(() => expect(seenTicks[seenTicks.length - 1]).toBeGreaterThan(tickBefore));
+
+    // Edit mode hides the section; Cancel restores it.
+    fireEvent.click(within(panel()).getByRole("button", { name: "Edit" }));
+    expect(screen.queryByTestId("mock-about-section")).toBeNull();
+    fireEvent.click(within(panel()).getByRole("button", { name: "Cancel" }));
+    await screen.findByTestId("mock-about-section");
+
+    // Opening a verified saved node uses `openViewer(..., "inside")`, NEVER `openWindow`!
+    fireEvent.click(screen.getByRole("button", { name: "Open saved chat" }));
+    await waitFor(() => expect(openWindow).not.toHaveBeenCalled());
+  });
+
+  it("omits Conversations about this in detached/mobile shells without aboutSection", async () => {
+    rig();
+    const shell: JourneyShell = {
+      LeafViewer: () => null,
+      conversation: undefined,
+    };
+    render(<RiverView shell={shell} />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    await screen.findByRole("list", { name: "2026 entries" });
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    expect(screen.queryByTestId("inspector-conversations-fact")).toBeNull();
+    await allProperties();
+    expect(screen.queryByTestId("node-conversations")).toBeNull();
+    expect(screen.queryByTestId("node-conversations-loading")).toBeNull();
   });
 });

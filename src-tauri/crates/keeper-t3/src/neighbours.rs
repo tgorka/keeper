@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use keeper_ports::companion::{
-    CompanionError, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken, NeighbourPull,
-    WorktreeBase,
+    AboutSubjectLink, CompanionError, NeighbourCheckpointFile, NeighbourFacts, NeighbourNoteToken,
+    NeighbourPull, WorktreeBase,
 };
 use serde_json::Value;
 
@@ -182,13 +182,15 @@ pub(crate) fn decode_projection(
             &mut partial,
         )
     };
-    let note_tokens = extract_note_tokens(expected_thread_id, &recent_visible, &mut partial);
+    let (note_tokens, explicit_subjects) =
+        extract_note_tokens_and_subjects(expected_thread_id, &recent_visible, &mut partial);
 
     Ok(NeighbourFacts {
         worktree,
         checkpoint_files,
         pulls,
         note_tokens,
+        explicit_subjects,
         partial,
     })
 }
@@ -710,12 +712,71 @@ fn extract_keeper_token(word: &str) -> Option<&str> {
     starts_with_keeper_d(inner).then_some(inner)
 }
 
-fn extract_note_tokens(
+/// Outcome of checking whether a turn-item envelope proves a completed, local,
+/// direct person-authored message on `thread_id` (Stories 3.3 & 3.4).
+pub(crate) enum DirectUserMessage<'a> {
+    /// Proven direct user message with present, non-omitted text.
+    Text { item: &'a Value, text: &'a str },
+    /// Proven direct user provenance, but text was omitted or missing (caller
+    /// fails closed and marks snapshot partial).
+    OmittedOrMissingText,
+    /// Not a proven direct user message on this thread (missing proof fails closed).
+    NotDirectUser,
+}
+
+/// Shared strict direct-user provenance predicate used by both the opening
+/// snapshot extractor (`neighbours.rs`) and the HTTP transcript decoder
+/// (`decode::transcript`).
+///
+/// Requires matching envelope/source/item thread IDs, `visibility == "local"`,
+/// completed `user_message`, `createdBy == "user"`, `creationSource` in
+/// `{"web", "mobile"}`, present non-omitted `text`, and none of the five
+/// disqualifying provenance markers on envelope or item.
+pub(crate) fn direct_user_message<'a>(thread_id: &str, entry: &'a Value) -> DirectUserMessage<'a> {
+    if thread_id.is_empty() || !entry.is_object() {
+        return DirectUserMessage::NotDirectUser;
+    }
+    if decode::text(entry, "visibility") != Some("local")
+        || decode::text(entry, "sourceThreadId") != Some(thread_id)
+        || !entry
+            .get("threadId")
+            .is_none_or(|value| value.is_null() || value.as_str() == Some(thread_id))
+    {
+        return DirectUserMessage::NotDirectUser;
+    }
+    let Some(item) = entry.get("item").filter(|value| value.is_object()) else {
+        return DirectUserMessage::NotDirectUser;
+    };
+    if decode::text(item, "threadId") != Some(thread_id)
+        || decode::text(item, "type") != Some("user_message")
+        || decode::text(item, "status") != Some("completed")
+        || decode::text(item, "createdBy") != Some("user")
+        || !matches!(decode::text(item, "creationSource"), Some("web" | "mobile"))
+        || has_disallowed_provenance(entry, item)
+    {
+        return DirectUserMessage::NotDirectUser;
+    }
+    match item.get("textOmitted") {
+        None | Some(Value::Null | Value::Bool(false)) => {}
+        Some(_) => return DirectUserMessage::OmittedOrMissingText,
+    }
+    match decode::text(item, "text") {
+        Some(msg_text) => DirectUserMessage::Text {
+            item,
+            text: msg_text,
+        },
+        None => DirectUserMessage::OmittedOrMissingText,
+    }
+}
+
+fn extract_note_tokens_and_subjects(
     thread_id: &str,
     recent_visible: &[&Value],
     partial: &mut bool,
-) -> Vec<NeighbourNoteToken> {
-    let mut out = Vec::new();
+) -> (Vec<NeighbourNoteToken>, Vec<AboutSubjectLink>) {
+    let mut note_tokens = Vec::new();
+    let mut explicit_subjects = Vec::new();
+    let mut seen_subjects = HashSet::new();
     let mut examined_candidates: usize = 0;
     let mut inspected_bytes: usize = 0;
 
@@ -723,29 +784,13 @@ fn extract_note_tokens(
         if examined_candidates >= limits::NEIGHBOUR_NOTE_TOKENS && *partial {
             break;
         }
-        if decode::text(entry, "visibility") != Some("local")
-            || decode::text(entry, "sourceThreadId") != Some(thread_id)
-        {
-            continue;
-        }
-        let Some(item) = entry.get("item").filter(|value| value.is_object()) else {
-            continue;
-        };
-        if decode::text(item, "threadId") != Some(thread_id)
-            || decode::text(item, "type") != Some("user_message")
-            || decode::text(item, "status") != Some("completed")
-            || decode::text(item, "createdBy") != Some("user")
-            || !matches!(decode::text(item, "creationSource"), Some("web" | "mobile"))
-            || has_disallowed_provenance(entry, item)
-        {
-            continue;
-        }
-        if parse_omitted_flag(item, "textOmitted", partial) {
-            continue;
-        }
-        let Some(msg_text) = decode::text(item, "text") else {
-            *partial = true;
-            continue;
+        let (item, msg_text) = match direct_user_message(thread_id, entry) {
+            DirectUserMessage::Text { item, text } => (item, text),
+            DirectUserMessage::OmittedOrMissingText => {
+                *partial = true;
+                continue;
+            }
+            DirectUserMessage::NotDirectUser => continue,
         };
         if msg_text.len() > limits::NEIGHBOUR_USER_MESSAGE_BYTES {
             *partial = true;
@@ -759,6 +804,8 @@ fn extract_note_tokens(
         inspected_bytes = next_bytes;
 
         let at_ms = decode::item_time(item);
+        let mut subject_for_message = crate::subject::parse_about_subject(msg_text);
+        let mut subject_recorded = false;
         for word in msg_text.split_whitespace() {
             if !is_keeper_candidate(word) {
                 continue;
@@ -775,12 +822,22 @@ fn extract_note_tokens(
                 *partial = true;
                 continue;
             }
-            out.push(NeighbourNoteToken {
+            if !subject_recorded {
+                if let Some(subject) = subject_for_message.take() {
+                    if subject.uri == token {
+                        if seen_subjects.insert(subject.uri.clone()) {
+                            explicit_subjects.push(subject);
+                        }
+                        subject_recorded = true;
+                    }
+                }
+            }
+            note_tokens.push(NeighbourNoteToken {
                 token: token.to_owned(),
                 at_ms,
             });
         }
     }
 
-    out
+    (note_tokens, explicit_subjects)
 }

@@ -711,7 +711,13 @@ describe("pull request confirmation", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
 
     // Pending switch (`opening !== null`) refuses and clears an open confirmation.
-    act(() => companionStore.setState({ status: companionStatus(null) }));
+    // Losing status above cleared stale pending pulls; re-seed after recovery.
+    act(() => {
+      companionStore.setState({ status: companionStatus(null) });
+      setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+        { repository: "tgorka/keeper", number: 42 },
+      ]);
+    });
     act(() => requestPullConfirm(PR_ID));
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => companionInsideStore.setState({ opening: { threadId: "t-b" } }));
@@ -735,7 +741,13 @@ describe("pull request confirmation", () => {
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 
     // Clearing pending pulls clears open confirmation.
-    act(() => companionStore.setState({ status: companionStatus(null) }));
+    // Revocation above cleared stale pending pulls; re-seed after recovery.
+    act(() => {
+      companionStore.setState({ status: companionStatus(null) });
+      setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
+        { repository: "tgorka/keeper", number: 42 },
+      ]);
+    });
     act(() => requestPullConfirm(PR_ID));
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => clearPendingPulls());

@@ -1,6 +1,14 @@
 /** Every key of EXPERIENCE.md › Keyboard, and nothing while a field is typed in. */
 import { afterEach, describe, expect, it } from "vitest";
-import { type PlaceKey, placeKey, pointerStep } from "./keys";
+import { platformStore } from "@/lib/stores/platform";
+import {
+  isAskAboutKey,
+  isAskAboutRepeat,
+  isEditableTarget,
+  type PlaceKey,
+  placeKey,
+  pointerStep,
+} from "./keys";
 
 const BACK: PlaceKey = { type: "back" };
 const FORWARD: PlaceKey = { type: "forward" };
@@ -147,5 +155,161 @@ describe("pointerStep", () => {
     const event = new MouseEvent("mouseup", { button: 3, cancelable: true });
     event.preventDefault();
     expect(pointerStep(event)).toBeNull();
+  });
+});
+
+describe("isAskAboutKey & isAskAboutRepeat (story 3.4, A3-REQ-05)", () => {
+  const savedDesktop = platformStore.getState().desktop;
+  const setChord = (chord: "linux" | "mac" | "windows") =>
+    platformStore.setState({
+      desktop: { ...savedDesktop, chord } as NonNullable<typeof savedDesktop>,
+    });
+
+  const dispatch = (
+    key: string,
+    init: KeyboardEventInit = {},
+    target: Element = document.body,
+    enabled = true,
+  ) => {
+    let matched = false;
+    let repeated = false;
+    const hear = (event: Event) => {
+      const k = event as KeyboardEvent;
+      matched = isAskAboutKey(k, enabled);
+      repeated = isAskAboutRepeat(k, enabled);
+    };
+    document.addEventListener("keydown", hear, { once: true });
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init }),
+    );
+    return { matched, repeated };
+  };
+
+  afterEach(() => {
+    platformStore.setState({ desktop: savedDesktop });
+    document.body.innerHTML = "";
+  });
+
+  it("matches plain Alt+a and Alt+A on Linux only when enabled", () => {
+    setChord("linux");
+    expect(dispatch("a", { altKey: true, code: "KeyA" })).toEqual({
+      matched: true,
+      repeated: false,
+    });
+    expect(dispatch("A", { altKey: true, code: "KeyA" })).toEqual({
+      matched: true,
+      repeated: false,
+    });
+    expect(dispatch("a", { altKey: true, code: "KeyA" }, document.body, false)).toEqual({
+      matched: false,
+      repeated: false,
+    });
+
+    setChord("mac");
+    expect(dispatch("a", { altKey: true, code: "KeyA" })).toEqual({
+      matched: false,
+      repeated: false,
+    });
+    setChord("windows");
+    expect(dispatch("a", { altKey: true, code: "KeyA" })).toEqual({
+      matched: false,
+      repeated: false,
+    });
+  });
+
+  it("passes Polish AltGr+A (ą), Ctrl+Alt+A, Shift+Alt+A, Meta+Alt+A, and code=KeyA+key=ą untouched", () => {
+    setChord("linux");
+    expect(dispatch("ą", { altKey: true, modifierAltGraph: true, code: "KeyA" }).matched).toBe(
+      false,
+    );
+    expect(dispatch("ą", { altKey: true, code: "KeyA" }).matched).toBe(false);
+    expect(dispatch("a", { altKey: true, modifierAltGraph: true, code: "KeyA" }).matched).toBe(
+      false,
+    );
+    expect(dispatch("a", { altKey: true, ctrlKey: true, code: "KeyA" }).matched).toBe(false);
+    expect(dispatch("a", { altKey: true, shiftKey: true, code: "KeyA" }).matched).toBe(false);
+    expect(dispatch("a", { altKey: true, metaKey: true, code: "KeyA" }).matched).toBe(false);
+    expect(dispatch("a", { code: "KeyA" }).matched).toBe(false);
+  });
+
+  it("flags repeats separately so a taken press suppresses auto-repeat without acting twice", () => {
+    setChord("linux");
+    expect(dispatch("a", { altKey: true, code: "KeyA", repeat: true })).toEqual({
+      matched: false,
+      repeated: true,
+    });
+    expect(dispatch("ą", { altKey: true, code: "KeyA", repeat: true })).toEqual({
+      matched: false,
+      repeated: false,
+    });
+  });
+
+  it("ignores IME composition, keyCode 229, Process/Dead, and defaultPrevented", () => {
+    setChord("linux");
+    expect(dispatch("a", { altKey: true, isComposing: true }).matched).toBe(false);
+    expect(dispatch("Process", { altKey: true, code: "KeyA" }).matched).toBe(false);
+    expect(dispatch("Dead", { altKey: true, code: "KeyA" }).matched).toBe(false);
+
+    const k229 = new KeyboardEvent("keydown", {
+      key: "a",
+      altKey: true,
+      code: "KeyA",
+      keyCode: 229,
+      bubbles: true,
+      cancelable: true,
+    });
+    expect(isAskAboutKey(k229, true)).toBe(false);
+
+    const btn = markup("<button id=here>Go</button>");
+    btn.addEventListener("keydown", (event) => event.preventDefault());
+    expect(dispatch("a", { altKey: true, code: "KeyA" }, btn).matched).toBe(false);
+  });
+
+  it("ignores editable, CodeMirror, terminal, and shadow-DOM input targets", () => {
+    setChord("linux");
+    const cases = [
+      "<input id=here>",
+      "<textarea id=here></textarea>",
+      "<select id=here></select>",
+      '<div role="textbox" id=here></div>',
+      '<div role="searchbox" id=here></div>',
+      '<div role="combobox" id=here></div>',
+      '<div class="cm-editor"><div class="cm-content" id=here></div></div>',
+      '<div class="xterm"><div id=here></div></div>',
+      '<div data-terminal="true"><span id=here></span></div>',
+    ];
+    for (const html of cases) {
+      const target = markup(html);
+      expect(isEditableTarget(target), html).toBe(true);
+      expect(dispatch("a", { altKey: true, code: "KeyA" }, target).matched, html).toBe(false);
+    }
+
+    const editable = markup("<div id=here></div>");
+    Object.defineProperty(editable, "isContentEditable", { value: true });
+    expect(dispatch("a", { altKey: true, code: "KeyA" }, editable).matched).toBe(false);
+
+    // Shadow DOM input via composedPath
+    const host = markup("<div id=here></div>");
+    const shadow = host.attachShadow({ mode: "open" });
+    const inner = document.createElement("input");
+    shadow.appendChild(inner);
+    let shadowMatched = true;
+    document.addEventListener(
+      "keydown",
+      (event) => {
+        shadowMatched = isAskAboutKey(event as KeyboardEvent, true);
+      },
+      { once: true },
+    );
+    inner.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "a",
+        altKey: true,
+        code: "KeyA",
+        bubbles: true,
+        composed: true,
+      }),
+    );
+    expect(shadowMatched).toBe(false);
   });
 });

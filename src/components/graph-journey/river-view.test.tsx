@@ -27,6 +27,7 @@ import type {
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { keepQuiet } from "@/lib/quiet";
+import { platformStore } from "@/lib/stores/platform";
 import {
   findNodes,
   RIVER_DOMAIN,
@@ -35,11 +36,15 @@ import {
   riverLeafText,
   riverViewNode,
 } from "../../../dev/river-fixture";
-import { FACE_FILTER } from "./pressed";
+import { resetAskAboutForTest } from "./ask-gate";
+import { resetAskHandoffForTest } from "./ask-handoff";
+import { ASK_HANDOFF, FACE_FILTER } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
 
-beforeAll(() => FACE_FILTER.load());
+beforeAll(async () => {
+  await Promise.all([FACE_FILTER.load(), ASK_HANDOFF.load()]);
+});
 
 vi.mock("@/lib/ipc/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/ipc/client")>()),
@@ -177,6 +182,8 @@ beforeEach(() => {
 
 afterEach(() => {
   window.__KEEPER_JOURNEY_MARKS__ = undefined;
+  resetAskAboutForTest();
+  resetAskHandoffForTest();
   resetCoreClientForTest();
   vi.restoreAllMocks();
   openedLinkStore.setState({ latest: null, count: 0, held: null });
@@ -1421,5 +1428,207 @@ describe("the writing stone", () => {
     const name = light.getAttribute("aria-label");
     fireEvent.click(light);
     expect(light.getAttribute("aria-label")).not.toBe(name);
+  });
+});
+
+describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (story 3.4, A3-REQ-05)", () => {
+  const savedDesktop = platformStore.getState().desktop;
+  beforeEach(() => {
+    platformStore.setState({
+      desktop: { ...savedDesktop, chord: "linux" } as NonNullable<typeof savedDesktop>,
+    });
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    for (const [name, size] of [
+      ["clientWidth", 1260],
+      ["clientHeight", 910],
+    ] as const) {
+      vi.spyOn(Element.prototype, name, "get").mockImplementation(function (this: Element) {
+        return this.classList.contains("journey-plane") ? size : 0;
+      });
+    }
+  });
+  afterEach(() => {
+    platformStore.setState({ desktop: savedDesktop });
+  });
+
+  function makeShell(overrides: Partial<NonNullable<JourneyShell["conversation"]>> = {}) {
+    const ask = vi.fn(async () => true);
+    const shell: JourneyShell = {
+      ...desktopJourneyShell,
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        linuxShortcuts: () => true,
+        openInT3: vi.fn(async () => true),
+        ask,
+        ...overrides,
+      },
+    };
+    return { ask, shell };
+  }
+
+  it("places Ask immediately after Open/Inspect in row, stone, and crumb menus without waiting on graph.view_node", async () => {
+    const { ask, shell } = makeShell();
+    const client = fakeClient();
+    const baseClient = {
+      call: async (op: string, input: unknown) => {
+        if (op === "graph.view_node") return new Promise(() => {}); // hangs forever!
+        if (op === "app.domains") return { domains: [RIVER_DOMAIN] };
+        if (op === "graph.find") return findNodes(input as GraphFindInput);
+        if (op === "graph.river") return client.frame(input as GraphRiverInput);
+        throw { code: "NOT_FOUND", reason: "unknown_operation", message: "no", retryable: false };
+      },
+      watch: () => ({ started: Promise.resolve(), stop() {} }),
+      describe: () => Promise.reject(new Error("unused")),
+    };
+    resetCoreClientForTest(baseClient as unknown as CoreClient);
+    await opened(client, shell);
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+
+    // Row context menu has Ask immediately right after Open/Inspect even while graph.view_node hangs.
+    const rowEl = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    fireEvent.contextMenu(rowEl, { clientX: 200, clientY: 200 });
+    const rowItems = (await screen.findAllByRole("menuitem")).map((el) => el.textContent ?? "");
+    const inspectIdx = rowItems.indexOf("Inspect");
+    const askIdx = rowItems.findIndex((text) => text.includes("Ask about this…"));
+    expect(inspectIdx).toBeGreaterThanOrEqual(0);
+    expect(askIdx).toBe(inspectIdx + 1);
+    fireEvent.click(screen.getByRole("menuitem", { name: /Ask about this…/ }));
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith({
+        title: "Harbor walk",
+        link: `keeper://d/tgdrive/node/${RIVER_IDS.harborWalk}`,
+      }),
+    );
+
+    // Stone context menu has immediate Ask right after Inspect.
+    ask.mockClear();
+    fireEvent.contextMenu(stoneOf(RIVER_IDS.y2026) as HTMLElement, { clientX: 200, clientY: 200 });
+    const stoneAsk = await screen.findByRole("menuitem", { name: /Ask about this…/ });
+    expect(stoneAsk).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    fireEvent.click(stoneAsk);
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith({
+        title: "2026",
+        link: `keeper://d/tgdrive/node/${RIVER_IDS.y2026}`,
+      }),
+    );
+
+    // Crumb context menu has immediate Ask.
+    ask.mockClear();
+    const journalCrumb = within(breadcrumb()).getByRole("button", { name: "Journal" });
+    fireEvent.contextMenu(journalCrumb, { clientX: 120, clientY: 40 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith({
+        title: "Journal",
+        link: `keeper://d/tgdrive/node/${RIVER_IDS.journal}`,
+      }),
+    );
+  });
+
+  it("renders stone and preview Ask icon actions and dispatches Linux Alt+A with focus-over-selection, AltGr pass-through, and held-key queueing", async () => {
+    let releaseQueued: (() => void) | null = null;
+    const afterKeysReleased = vi.fn((run: () => void) => {
+      releaseQueued = run;
+      return () => {
+        if (releaseQueued === run) releaseQueued = null;
+      };
+    });
+    const { ask, shell } = makeShell({ afterKeysReleased });
+    await opened(fakeClient(), shell);
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+
+    // Stone Ask button & Preview Ask button both exist with accessible name and Linux shortcut.
+    const stoneAsk = within(stoneOf(RIVER_IDS.y2026) as HTMLElement).getByRole("button", {
+      name: "Ask about this…",
+    });
+    expect(stoneAsk).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    await waitFor(() => expect(places("right")[0]).toHaveTextContent("Fog over the pier"));
+    const previewAsk = within(places("right")[0]).getByRole("button", {
+      name: "Ask about this…",
+    });
+    expect(previewAsk).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+
+    // Select Harbor walk, then focus Winter light row: Alt+A resolves focused Winter light (wins over selection!).
+    const walkRow = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.harborWalk}"]`,
+    ) as HTMLElement;
+    const lightRow = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.winterLight}"]`,
+    ) as HTMLElement;
+    fireEvent.click(walkRow);
+    act(() => lightRow.focus());
+
+    // Polish AltGr+A (ą) passes through untouched.
+    const altGr = new KeyboardEvent("keydown", {
+      key: "ą",
+      code: "KeyA",
+      altKey: true,
+      modifierAltGraph: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    lightRow.dispatchEvent(altGr);
+    expect(altGr.defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // Plain Alt+A queues via afterKeysReleased and does not call IPC until keys are released.
+    const altA = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    lightRow.dispatchEvent(altA);
+    expect(altA.defaultPrevented).toBe(true);
+    expect(afterKeysReleased).toHaveBeenCalledTimes(1);
+    expect(ask).not.toHaveBeenCalled();
+    act(() => releaseQueued?.());
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith({
+        title: "Winter light",
+        link: `keeper://d/tgdrive/node/${RIVER_IDS.winterLight}`,
+      }),
+    );
+
+    // Open DOM dialog blocks Alt+A.
+    ask.mockClear();
+    const dlg = document.createElement("div");
+    dlg.setAttribute("role", "dialog");
+    document.body.append(dlg);
+    const blocked = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    lightRow.dispatchEvent(blocked);
+    expect(blocked.defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+    dlg.remove();
+  });
+
+  it("refuses Ask when two held servers share a domain", async () => {
+    const { ask, shell } = makeShell();
+    const dup: DomainVm = { server: "https://other.example", domain: RIVER_DOMAIN.domain };
+    fakeClient([RIVER_DOMAIN, dup]);
+    render(<RiverView shell={shell} />);
+    await screen.findByRole("list", { name: "All drives entries" });
+    const notesRow = await screen.findByRole("link", { name: /^Notes/ });
+    fireEvent.contextMenu(notesRow, { clientX: 200, clientY: 200 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
+    expect(
+      await screen.findByText("This link could lead to more than one drive."),
+    ).toBeInTheDocument();
+    expect(ask).not.toHaveBeenCalled();
   });
 });

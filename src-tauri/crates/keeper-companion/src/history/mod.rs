@@ -19,8 +19,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, SecondsFormat};
 use keeper_companion_api::{CompanionReason, CompanionStatusVm, KeepInput, SaveInput, SavedVm};
+use keeper_link_api::{Link, Resource};
 use keeper_ports::companion::{
-    Consent, Cursor, DriveFacts, Message, ProjectRecord, Role, StoreError, ThreadRecord, Written,
+    about_subject_is_unredacted, is_forbidden_subject_escape, is_valid_subject_node_id,
+    parse_about_subject_line, Consent, Cursor, DriveFacts, Message, ProjectRecord, Role,
+    StoreError, ThreadRecord, Written, ABOUT_SUBJECT_MAX_BYTES,
 };
 use tokio::sync::OwnedMutexGuard;
 use tokio::time::Instant;
@@ -702,6 +705,49 @@ fn write(
     }
 }
 
+/// Verify that a non-inherited direct-person message's explicit subject URI
+/// belongs to `drive_domain`, passes canonical link and redaction invariants,
+/// and still matches line 1 of the shaped, redacted `shaped_text` (Story 3.4).
+fn verified_entry_subject(
+    companion: &Companion,
+    drive_domain: &str,
+    message: &Message,
+    shaped_text: &str,
+) -> Option<String> {
+    if message.inherited || message.role != Role::Person {
+        return None;
+    }
+    let subject = message.about_subject.as_ref()?;
+    if subject.domain != drive_domain {
+        return None;
+    }
+    if subject.uri.len() > ABOUT_SUBJECT_MAX_BYTES
+        || is_forbidden_subject_escape(&subject.uri)
+        || !is_valid_subject_node_id(&subject.node_id)
+    {
+        return None;
+    }
+    let Link::Resource(Resource::Node { domain, node }) =
+        keeper_link_api::parse(&subject.uri).ok()?
+    else {
+        return None;
+    };
+    if domain != subject.domain
+        || node != subject.node_id
+        || keeper_link_api::node_link(&domain, &node) != subject.uri
+    {
+        return None;
+    }
+    if !about_subject_is_unredacted(subject, companion.lent.redactor.as_ref()) {
+        return None;
+    }
+    let parsed = parse_about_subject_line(shaped_text)?;
+    if parsed.raw_uri != subject.uri {
+        return None;
+    }
+    Some(subject.uri.clone())
+}
+
 /// What one write of `thread` needs, every text through the redactor.
 fn job(
     companion: &Companion,
@@ -745,6 +791,7 @@ fn job(
         .filter(|message| !message.inherited)
         .map(|message| {
             let (text, mut redacted) = clean(companion, &message.text, render::body);
+            let about_subject = verified_entry_subject(companion, &drive.domain, message, &text);
             let attachments = message
                 .attachments
                 .iter()
@@ -765,6 +812,7 @@ fn job(
                 attachments,
                 tool_calls: message.tool_calls,
                 redacted,
+                about_subject,
             }
         })
         .collect();

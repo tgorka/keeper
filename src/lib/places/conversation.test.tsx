@@ -15,6 +15,7 @@ import * as sessions from "@/lib/people/sessions";
 import { accountsStore } from "@/lib/stores/accounts";
 import { companionStore, resetCompanionForTest } from "@/lib/stores/companion";
 import { companionInsideStore, resetCompanionInsideForTest } from "@/lib/stores/companion-inside";
+import { COMPANION_VIEW, primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
 import {
   companionMachine,
   companionPage,
@@ -36,6 +37,7 @@ import {
   type CompanionNeighboursVm,
   canonicalGitHubPullUrl,
   DRIVES_CHANGED_EVENT,
+  getLocalObservationRevision,
   isNeighboursEligible,
   lookupPendingPull,
   NEIGHBOURS_BUSY_RETRY_MS,
@@ -45,6 +47,7 @@ import {
   NEIGHBOURS_WATCH_REENUM_MS,
   notifyNeighboursBindingChanged,
   resetConversationNeighboursForTest,
+  useFullScreenConversationObserver,
 } from "./conversation-neighbours";
 import { publishedStore, showPlaces } from "./published";
 
@@ -2077,5 +2080,78 @@ describe("the feed", () => {
     unmount();
     held.remove();
     watch.mockRestore();
+  });
+
+  it("shares one observation coordinator across stone <-> full-screen switches without duplicate fetches or PR leaks (story 3.4)", async () => {
+    vi.useFakeTimers();
+    let resolveFirst!: (vm: CompanionNeighboursVm) => void;
+    neighboursCall.mockImplementationOnce(
+      () =>
+        new Promise<CompanionNeighboursVm>((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+
+    function FullScreenHost() {
+      useFullScreenConversationObserver();
+      return null;
+    }
+
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const stone = render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(1);
+
+    // Switch from stone -> full screen while the single flight is still in progress.
+    act(() => {
+      showPlaces([]);
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+    });
+    const fullScreen = render(<FullScreenHost />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // Still ONE single flight — no duplicate call!
+    expect(neighboursCall).toHaveBeenCalledTimes(1);
+
+    // Resolve the flight while only full screen is visible: bumps localObservationRevision,
+    // registers ZERO PRs, and does NOT raise shelf revision.
+    const revBefore = companionStore.getState().active?.revision;
+    const obsBefore = getLocalObservationRevision();
+    await act(async () => {
+      resolveFirst({
+        nodes: [],
+        pulls: [{ repository: "tgorka/keeper", number: 91 }],
+        partial: false,
+      });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(getLocalObservationRevision()).toBe(obsBefore + 1);
+    expect(companionStore.getState().active?.revision).toBe(revBefore);
+    expect(lookupPendingPull("pr:tgorka/keeper#91")).toBeNull();
+
+    // Switch back full screen -> stone for the exact same conversation: adopts settled state
+    // without another fetch, and NOW registers the stone's PRs!
+    fullScreen.unmount();
+    act(() => {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      showPlaces(["conversation"]);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(1);
+    expect(lookupPendingPull("pr:tgorka/keeper#91")?.url).toBe(
+      "https://github.com/tgorka/keeper/pull/91",
+    );
+
+    stone.unmount();
+    primaryViewStore.setState({ view: RIVER_VIEW });
   });
 });

@@ -17,8 +17,11 @@ import type { FileFrame, FileSaid } from "@/lib/viewers/file-frame";
 import { back, crumbs, forward, rig, settle, shellWith } from "@/test/river-map-rig";
 import { RIVER_IDS, riverLeafText } from "../../../../dev/river-fixture";
 import { docFixture, placesFixture, placesPort } from "../../../../dev/river-places-fixture";
+import { resetAskAboutForTest } from "../ask-gate";
+import { resetAskHandoffForTest } from "../ask-handoff";
 import { LeafViewer, type LeafViewerProps } from "../leaf-viewer";
 import type { PlaceVm } from "../places/contract";
+import { ASK_HANDOFF } from "../pressed";
 import RiverView from "../river-view";
 import type { JourneyShell } from "../shell-port";
 
@@ -64,6 +67,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   platformStore.setState({ desktop: linux });
+  resetAskAboutForTest();
+  resetAskHandoffForTest();
   resetLeafDraftsForTest();
   resetCoreClientForTest();
   vi.unstubAllGlobals();
@@ -905,5 +910,101 @@ describe("Alt+1..5 flags across sidebar, open files, dialogs, and covered shells
     act(() => setCovered(false));
     pressFlag(externalBtn, "2");
     expect(pressSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("Ask about an open file & dirty-file leave guard (story 3.4, A3-REQ-05)", () => {
+  it("runs dirty-file leave guard BEFORE native IPC, consumes approval once on conversation stone, and lets Alt+A work on non-editing open files", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const ask = vi.fn(async () => {
+      requestRiverPlace("conversation");
+      return true;
+    });
+    const conversationPlace: PlaceVm = {
+      id: "conversation",
+      title: "Conversation",
+      icon: "agent",
+      cloth: "jade",
+      folders: [],
+      reading: { tone: "quiet", text: "Ready" },
+      face: { acts: [], rows: [], links: [], empty: "Conversation stone" },
+      ties: [],
+    };
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION, conversationPlace], docFixture(0));
+    render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            openInT3: vi.fn(async () => true),
+            ask,
+          },
+        }}
+      />,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      const stone = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+        );
+        if (el === null) throw new Error(`no way to ${id}`);
+        return el;
+      });
+      if (stone.dataset.row === undefined) fireEvent.click(stone);
+      else fireEvent.doubleClick(stone);
+      if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+      await waitFor(() => expect(river()).toBe(id));
+    }
+    await screen.findByRole("list", { name: "2026 entries" });
+    await open();
+
+    // 1. Make file dirty -> click "Ask about this file" in FileBar -> Unsaved changes dialog opens BEFORE native IPC!
+    write("Unsaved draft text.");
+    const askFileBtn = inBar("Ask about this file");
+    expect(askFileBtn).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    fireEvent.click(askFileBtn);
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(ask).not.toHaveBeenCalled();
+
+    // Refusing (Escape / Stay) keeps viewer & draft untouched with zero IPC.
+    fireEvent.keyDown(question() as Element, { key: "Escape" });
+    await waitFor(() => expect(question()).toBeNull());
+    expect(ask).not.toHaveBeenCalled();
+    expect(box()?.querySelector(".cm-content")).toHaveTextContent("Unsaved draft text.");
+
+    // 2. Non-editing Alt+A on the FileBar button triggers Ask -> Discard approves -> IPC runs once ->
+    // goPlace("conversation") consumes that single-use approval with NO second dialog!
+    askFileBtn.focus();
+    const altA = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    askFileBtn.dispatchEvent(altA);
+    expect(altA.defaultPrevented).toBe(true);
+    await waitFor(() => expect(question()).not.toBeNull());
+    expect(ask).not.toHaveBeenCalled();
+
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith({
+        title: "Harbor walk",
+        link: `keeper://d/tgdrive/node/${WALK}`,
+      }),
+    );
+    await waitFor(() => expect(box()).toBeNull());
+    // No second Unsaved changes dialog!
+    expect(question()).toBeNull();
   });
 });

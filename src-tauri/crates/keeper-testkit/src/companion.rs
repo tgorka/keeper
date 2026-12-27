@@ -19,15 +19,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 
 use keeper_ports::companion::{
-    Archived, BoxFuture, BoxStream, Change, Clock, CompanionError, CompanionServer, Consent,
-    ConsentScope, Cursor, DriveError, DriveFacts, Drives, Grant, GrantState, History, LinkState,
-    LinkedThreads, ListAccess, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFacts,
-    NeighbourFileRequest, NeighbourNoteRequest, Organize, Page, ProjectRecord, Refusal,
-    ResolvedNeighbourNode, RunPhase, SecretError, Secrets, ServerFacts, ServerLink, SessionFile,
-    Snapshot, SpeechFault, SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta,
-    ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode,
-    WindowPlace, WindowSession, WindowTarget, WorkflowRunRecord, WorkflowsSnapshot,
-    WorkflowsWatchEvent, Written,
+    AboutDriveError, AboutDriveReply, AboutDriveTarget, Archived, BoxFuture, BoxStream, Change,
+    Clock, CompanionError, CompanionServer, Consent, ConsentScope, Cursor, DriveError, DriveFacts,
+    Drives, Grant, GrantState, History, LinkState, LinkedThreads, ListAccess, NeighbourDriveQuery,
+    NeighbourDriveReply, NeighbourFacts, NeighbourFileRequest, NeighbourNoteRequest, Organize,
+    Page, ProjectRecord, Refusal, ResolvedNeighbourNode, RunPhase, SecretError, Secrets,
+    ServerFacts, ServerLink, SessionFile, Snapshot, SpeechFault, SpeechRequest, SpeechStatus,
+    StoreError, Switch, ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent,
+    Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
+    WorkflowRunRecord, WorkflowsSnapshot, WorkflowsWatchEvent, Written,
 };
 use tokio::sync::{watch, Notify};
 
@@ -1802,6 +1802,10 @@ pub struct FixedDrives {
     resolve_entered: Mutex<Option<Arc<Notify>>>,
     stamp_gate: Mutex<Option<ResolveGate>>,
     stamp_entered: Mutex<Option<Arc<Notify>>>,
+    about_nodes: Mutex<HashMap<AboutDriveTarget, Result<AboutDriveReply, AboutDriveError>>>,
+    about_calls: Mutex<Vec<AboutDriveTarget>>,
+    about_gate: Mutex<Option<ResolveGate>>,
+    about_entered: Mutex<Option<Arc<Notify>>>,
 }
 
 impl FixedDrives {
@@ -1857,6 +1861,36 @@ impl FixedDrives {
         let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
         *lock(&self.stamp_entered) = Some(Arc::clone(&entered));
         *lock(&self.stamp_gate) = Some(Arc::clone(&gate));
+        let release = move || {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        };
+        (entered, release)
+    }
+
+    /// Script the reply for `Drives::about_node` on `target` (Story 3.4).
+    pub fn set_about_node(
+        &self,
+        target: AboutDriveTarget,
+        reply: Result<AboutDriveReply, AboutDriveError>,
+    ) {
+        lock(&self.about_nodes).insert(target, reply);
+    }
+
+    /// Every [`AboutDriveTarget`] passed to `Drives::about_node`, in order.
+    #[must_use]
+    pub fn about_calls(&self) -> Vec<AboutDriveTarget> {
+        lock(&self.about_calls).clone()
+    }
+
+    /// Block `about_node` until the returned closure is invoked (for testing
+    /// concurrent cancellation, busy refusal, or rebind during blocking reads).
+    pub fn hold_about_node(&self) -> (Arc<Notify>, impl FnOnce()) {
+        let entered = Arc::new(Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        *lock(&self.about_entered) = Some(Arc::clone(&entered));
+        *lock(&self.about_gate) = Some(Arc::clone(&gate));
         let release = move || {
             let (m, cv) = &*gate;
             *lock(m) = true;
@@ -2036,6 +2070,45 @@ impl Drives for FixedDrives {
 
     fn binding_revision(&self) -> u64 {
         self.binding_rev.load(Ordering::SeqCst)
+    }
+
+    fn about_node(
+        &self,
+        target: &AboutDriveTarget,
+        cancelled: &AtomicBool,
+    ) -> Result<AboutDriveReply, AboutDriveError> {
+        lock(&self.about_calls).push(target.clone());
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let entered = lock(&self.about_entered).take();
+        let gate = lock(&self.about_gate).take();
+        if let Some(entered) = entered {
+            entered.notify_waiters();
+        }
+        if let Some(gate) = gate {
+            let (m, cv) = &*gate;
+            let mut released = lock(m);
+            while !*released && !cancelled.load(Ordering::Acquire) {
+                let (next, _) = cv
+                    .wait_timeout(released, std::time::Duration::from_millis(10))
+                    .unwrap_or_else(PoisonError::into_inner);
+                released = next;
+            }
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let mut reply = lock(&self.about_nodes)
+            .get(target)
+            .cloned()
+            .unwrap_or(Err(AboutDriveError::Unavailable))?;
+        if reply.stamp.is_empty() {
+            reply.stamp = self
+                .neighbours_stamp(cancelled)
+                .ok_or(AboutDriveError::Cancelled)?;
+        }
+        Ok(reply)
     }
 }
 
@@ -2309,5 +2382,61 @@ mod tests {
         ));
         drop(fake.hold("probe"));
         fake.probe().await.expect("not held any more");
+    }
+
+    /// `FixedDrives::about_node` defaults to `Unavailable`, serves scripted
+    /// replies with stamp auto-fill, records calls, and honours cancellation.
+    #[test]
+    fn fixed_drives_about_node_supports_scripting_and_cancellation() {
+        use keeper_ports::companion::{AboutDriveCandidate, AboutDriveRelation, AboutSavedSelf};
+
+        let drives = FixedDrives::default();
+        drives.set_neighbours_stamp("stamp-1");
+        let target = AboutDriveTarget {
+            server: "https://sync.example".to_owned(),
+            domain: "work".to_owned(),
+            node_id: "01JNODE0000000000000000001".to_owned(),
+        };
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(
+            drives.about_node(&target, &cancelled),
+            Err(AboutDriveError::Unavailable)
+        );
+        assert_eq!(drives.about_calls(), vec![target.clone()]);
+
+        drives.set_about_node(
+            target.clone(),
+            Ok(AboutDriveReply {
+                candidates: vec![AboutDriveCandidate {
+                    saved_node_id: "01JSAVED000000000000000001".to_owned(),
+                    drive_id: "d1".to_owned(),
+                    environment_id: "env-1".to_owned(),
+                    project_id: "proj-1".to_owned(),
+                    thread_id: "thread-1".to_owned(),
+                    title: "Tide tables".to_owned(),
+                    part: Some(1),
+                    relation: AboutDriveRelation::About,
+                }],
+                target_saved: Some(AboutSavedSelf {
+                    environment_id: "env-self".to_owned(),
+                    project_id: "proj-self".to_owned(),
+                    thread_id: "thread-self".to_owned(),
+                }),
+                stamp: String::new(),
+                partial: false,
+            }),
+        );
+        let reply = drives
+            .about_node(&target, &cancelled)
+            .expect("scripted reply");
+        assert_eq!(reply.stamp, "stamp-1");
+        assert_eq!(reply.candidates.len(), 1);
+        assert!(reply.target_saved.is_some());
+
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            drives.about_node(&target, &cancelled),
+            Err(AboutDriveError::Cancelled)
+        );
     }
 }

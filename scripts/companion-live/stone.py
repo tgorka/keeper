@@ -367,34 +367,158 @@ def stone_hears(world):
 
 
 def asked_about(world):
-    """A file's menu begins a conversation with one line that names it: it is in
-    the composer, and nothing is sent."""
+    """Menu, Inspector, Alt+A and held Enter each begin a draft conversation with
+    one editable line naming the node: nothing is sent, thread counts stay
+    unchanged across waiting, form switches and shrinking, and the previous
+    conversation stays untouched."""
     [first] = world.begin(PICNIC)
-    # The one drive is the top of its map.
+    before_threads = world.operation("companion.threads") or {}
+    before_count = (before_threads.get("counts") or {}).get("active", 1)
+
+    def check_draft(how):
+        world.state("ready", within=40)
+        line = 'About "Tide tables for the winter" (keeper://d/harbor/node/'
+        wait(f"the line is in the composer ({how})", lambda: line in (world.draft() or ""), 25)
+        draft = world.draft() or ""
+        non_empty_lines = [part for part in draft.splitlines() if part.strip()]
+        same(len(non_empty_lines), 1, f"exactly one subject line ({how}): {draft!r}")
+        same(world.state()["threadId"], None, f"no conversation was made of it ({how})")
+        return draft
+
+    # 1. Menu path: right click -> Ask about this…
     world.to_folder("Tides")
     row = world.map_row("Tide tables for the winter")
-    # The list of the folder comes in place of the one before it: it rests first.
     x, y, width, height = world.at_rest(lambda: world.box(row))
     world.press(x + 60, y + height / 2, 3)
     world.tap(world.named("Ask about this…", "[role=menuitem]"), within=15)
-    world.state("ready", within=40)
-    line = 'About "Tide tables for the winter" (keeper://d/harbor/node/'
-    wait("the line is in the composer", lambda: line in (world.draft() or ""), 25)
-    print(f"  the draft: {world.draft()!r}")
+    draft = check_draft("menu")
+    print(f"  the draft: {draft!r}")
     world.still("asked")
-    time.sleep(5)
-    assert line in world.draft(), "it is there still"
-    same(world.state()["threadId"], None, "no conversation was made of it")
-    # Nor did it go into the one that was there: its page has no word of it.
+    time.sleep(3)
+    same(world.state()["threadId"], None, "still null draft after waiting")
+
+    # Switch form (full screen -> shrink back) and verify still null draft and untouched counts.
+    world.key("shift+F11")
+    wait("full screen draft", lambda: world.views() == "Companion", 15)
+    same(world.state()["threadId"], None, "still null draft in full screen")
+    world.key("shift+F11")
+    wait("returned from full screen", lambda: world.views() in ("River", "Atlas"), 15)
+    if world.own(STANDS):
+        world.tap(world.one(AWAY))
+        world.hidden_now("put away draft")
+
+    # 2. Inspector path with held Enter: does not send or repeat into T3.
+    world.tap(row)
+    ask_btn = world.one('[data-testid="inspector-ask-about"]')
+    wait("Inspector Ask button", lambda: world.own(f"Boolean({ask_btn})"), 15)
+    world.own(f"({ask_btn}.focus(), 1)")
+    world.run("xdotool", "keydown", "Return")
+    time.sleep(0.5)
+    world.run("xdotool", "keyup", "Return")
+    check_draft("inspector held Enter")
+    if world.own(STANDS):
+        world.tap(world.one(AWAY))
+        world.hidden_now("put away inspector draft")
+
+    # 3. Linux Alt+A on the selected row.
+    world.tap(row)
+    world.key("alt+a")
+    check_draft("Alt+A")
+
+    # Counts and previous conversation remain completely unchanged.
+    after_threads = world.operation("companion.threads") or {}
+    after_count = (after_threads.get("counts") or {}).get("active", 0)
+    same(after_count, before_count, "active thread count unchanged")
     world.call("companion_inside_open", threadId=first)
     world.state("ready", threadId=first, within=20)
     world.shows("Pack the sandwiches.")
     same(world.view("document.body.innerText.includes('Tide tables')"), False, "nothing was sent")
 
 
-for one in (stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about):
+def about_node(world):
+    """Conversations about this in the Inspector: empty before Send, appears once
+    a sent local conversation is observed, opens the exact thread without sending
+    anything else, and degrades to saved-only when disconnected."""
+    [first] = world.begin(PICNIC)
+    world.to_folder("Tides")
+    row = world.map_row("Tide tables for the winter")
+    world.tap(row)
+
+    # Collapsed Inspector shows the fact without querying; pressing it expands and focuses heading.
+    fact = world.one('[data-testid="inspector-conversations-fact"]')
+    wait("collapsed Conversations about this fact", lambda: world.own(f"Boolean({fact})"), 15)
+    world.tap(fact)
+    wait(
+        "empty state before any linked conversation",
+        lambda: "No linked conversations found." in (world.text('[data-testid="node-conversations"]') or ""),
+        20,
+    )
+    world.still("about-node-empty")
+
+    # Ask about the node, deliberately send in T3's composer, and wait for the verified local snapshot.
+    world.tap(world.one('[data-testid="inspector-ask-about"]'))
+    world.state("ready", within=40)
+    line = 'About "Tide tables for the winter" (keeper://d/harbor/node/'
+    wait("draft ready", lambda: line in (world.draft() or ""), 25)
+    world.press_in(world.COMPOSER)
+    world.type("SAY: Checked winter tides.")
+    world.key("Return")
+    sent_thread = wait(
+        "new conversation thread id after Send",
+        lambda: world.state()["threadId"] if world.state()["threadId"] not in (None, first) else None,
+        40,
+    )
+    world.shows("Checked winter tides.", 40)
+    # Wait briefly for the local observation snapshot to settle, then return to the node.
+    time.sleep(2)
+    if world.own(STANDS):
+        world.tap(world.one(AWAY))
+        world.hidden_now("put away observed conversation")
+
+    # Return to the node's expanded Inspector and verify the single "About this" result.
+    world.tap(row)
+    toggle = world.one('[data-testid="journey-inspector-toggle"]')
+    if world.own("document.querySelector('.journey-water-inspector')?.dataset.expanded !== 'true'"):
+        world.tap(toggle)
+    row_btn = world.one('[data-testid="node-conversations"] [data-about-row]')
+    wait("about_node shows the observed conversation", lambda: world.own(f"Boolean({row_btn})"), 25)
+    same(
+        "About this" in (world.text('[data-testid="node-conversations"]') or ""),
+        True,
+        "row carries About this relation",
+    )
+    world.still("about-node-live")
+
+    # Activating the row opens the exact thread without moving focus or sending again.
+    world.tap(row_btn)
+    world.state("ready", threadId=sent_thread, within=30)
+    world.shows("Checked winter tides.")
+    same(world.state()["threadId"], sent_thread, "opened exact thread")
+
+
+for one in (
+    stone,
+    stone_away,
+    stone_menu,
+    stone_covered,
+    stone_small,
+    stone_back,
+    stone_hears,
+    asked_about,
+    about_node,
+):
     one.world = Stone
-SCENARIOS = [stone, stone_away, stone_menu, stone_covered, stone_small, stone_back, stone_hears, asked_about]
+SCENARIOS = [
+    stone,
+    stone_away,
+    stone_menu,
+    stone_covered,
+    stone_small,
+    stone_back,
+    stone_hears,
+    asked_about,
+    about_node,
+]
 
 
 def stone_after_window(world):

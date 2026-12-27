@@ -513,3 +513,42 @@ describe("when there is no conversation to show", () => {
     expect(within(list()).queryAllByRole("treeitem")).toEqual([]);
   });
 });
+
+describe("shared single-thread local observation in full-screen CompanionView (story 3.4)", () => {
+  it("excludes draft routes, observes a proven local conversation without registering PRs or raising shelf revision, and ignores linked rows", async () => {
+    const { getLocalObservationRevision, lookupPendingPull } = await import(
+      "@/lib/places/conversation-neighbours"
+    );
+    const { companionStore } = await import("@/lib/stores/companion");
+    const { companionLinked } = await import("../../../dev/companion-fixture");
+
+    await draw({ linked: companionLinked(Date.now()), others: true });
+    await ready();
+
+    // Draft route (`threadId === null`): zero `companion.neighbours` calls!
+    expect(inside.vm().threadId).toBeNull();
+    expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(0);
+
+    const revBefore = companionStore.getState().active?.revision;
+    const obsBefore = getLocalObservationRevision();
+
+    // Opening a proven local thread observes it once without registering PRs or raising shelf revision.
+    press(row(/^Offline tiles, /));
+    await waitFor(() =>
+      expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1),
+    );
+    expect(asked.filter((c) => c.operation === "companion.neighbours")[0]?.input).toEqual({
+      environmentId: "env-fixture",
+      threadId: "t-tiles",
+    });
+    await waitFor(() => expect(getLocalObservationRevision()).toBeGreaterThan(obsBefore));
+    expect(companionStore.getState().active?.revision).toBe(revBefore);
+    expect(lookupPendingPull("pr:tgorka/keeper#1")).toBeNull();
+
+    // Opening a linked-machine thread makes ZERO additional `companion.neighbours` calls.
+    press(row(/^Graft the old pear trees, /));
+    await waitFor(() => expect(inside.vm().threadId).toBe("t-graft"));
+    await act(() => new Promise((done) => setTimeout(done, 40)));
+    expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1);
+  });
+});

@@ -31,6 +31,16 @@ export interface FileFace {
 export interface FileDoor {
   /** Goes once the viewer said that the file may be left; `stays` when it did not go. */
   leave(go: () => void, stays?: () => void): void;
+  /** Checks whether the file may be left while keeping it open; `stays` when refused or superseded. */
+  ask(go: () => void, stays?: () => void): void;
+  /** Closes the file without asking again after an already-approved leave check. */
+  closeApproved(go: () => void): void;
+  /** Monotonic edit/state version; increments on intervening edits to invalidate prior leave approvals. */
+  editVersion(): number;
+  /** Whether a pen/pointer stroke or busy viewer operation is currently active. */
+  penDown(): boolean;
+  /** Whether a leave confirmation prompt is currently awaiting an answer. */
+  asking(): boolean;
   /** What Escape does when the viewer had no use for it: out of the full room, else off the file. */
   back(): void;
   /** Whether a key or a paste is the viewer's: it has the focus, or the pointer. */
@@ -44,6 +54,8 @@ export interface OpenFileState {
   /** The room it has: the stone where that is asked for and the map has it, else all of the view. */
   room: FileRoom;
   face: FileFace | null;
+  /** A nested dialog or modal owned by the open file's viewer is currently open. */
+  modal: boolean;
   /** It stands over the map, which is inert under it. Not while it is hidden itself, under an answer. */
   covers: boolean;
   /** Whether it stands before the person, given the answer that stands, if any. */
@@ -102,6 +114,7 @@ export function useOpenFile(detached: boolean): OpenFileState {
       leaf,
       room,
       face,
+      modal,
       // Under an answer it has no face, and so no other room than the full one.
       covers: leaf !== null && !hidden && (room === "full" || modal),
       shown: (answer) =>

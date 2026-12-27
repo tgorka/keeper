@@ -180,6 +180,8 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
               {...(entry.hint === undefined
                 ? {}
                 : { "aria-label": entry.label, "aria-describedby": `${id}-${entry.id}-hint` })}
+              aria-keyshortcuts={entry.keyShortcuts}
+              title={entry.title}
               className="journey-context-item"
               onClick={(event) => {
                 event.stopPropagation();
@@ -188,7 +190,7 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
                   const on = turned[entry.id] ?? entry.checked === true;
                   setTurned((before) => ({ ...before, [entry.id]: !on }));
                 } else onClose();
-                entry.onSelect();
+                entry.onSelect({ keyboard: event.detail === 0 });
               }}
             >
               {entry.icon !== undefined && (
@@ -211,7 +213,12 @@ export function RiverContextMenu({ menu, onClose }: RiverContextMenuProps) {
               </span>
               {entry.end !== undefined && <span className="journey-context-end">{entry.end}</span>}
               {entry.shortcut !== undefined && (
-                <span className="journey-context-shortcut">{entry.shortcut}</span>
+                <span
+                  className="journey-context-shortcut"
+                  aria-hidden={entry.keyShortcuts !== undefined ? true : undefined}
+                >
+                  {entry.shortcut}
+                </span>
               )}
               {(turned[entry.id] ?? entry.checked) === true && (
                 <Check className="journey-context-check size-3.5" aria-hidden />

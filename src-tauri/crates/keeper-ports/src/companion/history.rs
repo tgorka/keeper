@@ -195,6 +195,18 @@ pub trait Drives: Send + Sync {
     fn binding_revision(&self) -> u64 {
         0
     }
+    /// Strictly read-only reverse lookup of saved conversations about or
+    /// linking to `target` on this device's currently held drives (Story 3.4).
+    /// Never opens read-write stores, adopts bindings, stats/reads supplied
+    /// paths, creates graph nodes, or mutates any replica or drive. Honors
+    /// `cancelled` cooperatively.
+    fn about_node(
+        &self,
+        _target: &AboutDriveTarget,
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<AboutDriveReply, AboutDriveError> {
+        Err(AboutDriveError::Unavailable)
+    }
 }
 
 /// One changed file to look up in held drives under its validated scope base.
@@ -298,4 +310,112 @@ pub struct SessionFile {
     pub name: String,
     /// The file's text; `None` is a directory.
     pub content: Option<String>,
+}
+
+/// The target graph node for a read-only reverse drive lookup
+/// ([`Drives::about_node`], Story 3.4). Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AboutDriveTarget {
+    pub server: String,
+    pub domain: String,
+    pub node_id: String,
+}
+
+impl std::fmt::Debug for AboutDriveTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutDriveTarget").finish_non_exhaustive()
+    }
+}
+
+/// How a saved conversation file relates to an inspected node (Story 3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AboutDriveRelation {
+    /// Explicit canonical subject listed in `t3_about` frontmatter.
+    About,
+    /// Active outgoing `okf:links_to` edge from the saved Chat Log to the node.
+    LinksHere,
+}
+
+/// One verified saved Chat Log candidate returned by [`Drives::about_node`]
+/// (Story 3.4). Carries the manifest drive id and optional 1-based part number
+/// so the companion module can coalesce sequential parts on one drive, check
+/// project consistency, and clean/redact titles. Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct AboutDriveCandidate {
+    pub saved_node_id: String,
+    pub drive_id: String,
+    pub environment_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub title: String,
+    pub part: Option<u32>,
+    pub relation: AboutDriveRelation,
+}
+
+impl std::fmt::Debug for AboutDriveCandidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutDriveCandidate")
+            .field("part", &self.part)
+            .field("relation", &self.relation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The target node's own saved conversation identity when the inspected node
+/// itself is a saved Chat Log file, so the companion module excludes its entire
+/// `(environment_id, thread_id)` pair including other parts (Story 3.4).
+/// Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct AboutSavedSelf {
+    pub environment_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+}
+
+impl std::fmt::Debug for AboutSavedSelf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutSavedSelf").finish_non_exhaustive()
+    }
+}
+
+/// Strictly read-only reply from [`Drives::about_node`] (Story 3.4).
+/// Redacted in [`std::fmt::Debug`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AboutDriveReply {
+    pub candidates: Vec<AboutDriveCandidate>,
+    pub target_saved: Option<AboutSavedSelf>,
+    pub stamp: String,
+    pub partial: bool,
+}
+
+impl std::fmt::Debug for AboutDriveReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AboutDriveReply")
+            .field("candidates", &self.candidates.len())
+            .field("has_target_saved", &self.target_saved.is_some())
+            .field("partial", &self.partial)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why [`Drives::about_node`] did not return a reply (Story 3.4).
+/// Carries fixed variant names only: zero paths, URIs, titles, or identifiers.
+#[derive(Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AboutDriveError {
+    #[error("about_node_unavailable")]
+    Unavailable,
+    #[error("about_node_stale")]
+    Stale,
+    #[error("about_node_cancelled")]
+    Cancelled,
+}
+
+impl std::fmt::Debug for AboutDriveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("Unavailable"),
+            Self::Stale => f.write_str("Stale"),
+            Self::Cancelled => f.write_str("Cancelled"),
+        }
+    }
 }

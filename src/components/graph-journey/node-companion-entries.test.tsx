@@ -1,9 +1,12 @@
 /**
- * Node → conversation & node → promotion doors (story 2.6, C2-REQ-17, CV/AD-2, CV/AD-3, CV/AD-5).
+ * Node → conversation & node → promotion doors (story 2.6, C2-REQ-17, CV/AD-2, CV/AD-3, CV/AD-5)
+ * and shared single-flight Ask runner (story 3.4, A3-REQ-05).
  */
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CoreClient } from "@/lib/core";
 import type { DomainVm, GraphRiverNodeVm, GraphViewNodeOutput } from "@/lib/core/gen/operations";
+import { frontendErrorReport } from "@/lib/ipc/client";
+import { ASK_NOT_OPENED, ASK_TIMED_OUT, ASK_UNAVAILABLE, resetAskAboutForTest } from "./ask-about";
 import type { RiverMenuEntry } from "./context-menu";
 import {
   ASKS_WITHIN_MS,
@@ -12,6 +15,11 @@ import {
   nodeCompanionEntries,
 } from "./node-companion-entries";
 import type { JourneyConversationShell, JourneyPromoteShell, TalkSubject } from "./shell-port";
+
+vi.mock("@/lib/ipc/client", async (original) => ({
+  ...(await original<typeof import("@/lib/ipc/client")>()),
+  frontendErrorReport: vi.fn(async () => undefined),
+}));
 
 const ALPHA: DomainVm = { server: "https://hq.example", domain: "alpha" };
 
@@ -117,7 +125,11 @@ function fakeClient(
   };
 }
 
-describe("nodeCompanionEntries (story 2.6)", () => {
+describe("nodeCompanionEntries (story 2.6) & askAbout (story 3.4)", () => {
+  afterEach(() => {
+    resetAskAboutForTest();
+    vi.mocked(frontendErrorReport).mockClear();
+  });
   it("opens keeper's own chat view for a local saved conversation when chat is reachable", async () => {
     const file = nodeVm({ id: "n-conv", title: "Fix the login" });
     const client = fakeClient(
@@ -285,58 +297,149 @@ describe("nodeCompanionEntries (story 2.6)", () => {
     }
   });
 
-  it("begins a conversation about any node, by title and link, in the first drive that has it", async () => {
+  it("omits deferred Ask from nodeCompanionEntries so slow/failing graph reads never delay it", async () => {
     const folder = nodeVm({ id: "n-both", title: "Winter tides", kind: "Collection" });
-    const ask = vi.fn(async (_: TalkSubject) => true);
-    let connected = true;
     const conversation: JourneyConversationShell = {
       localEnvironment: () => "env-local",
-      canChat: () => connected,
+      canChat: () => true,
       openInT3: vi.fn(async () => true),
-      ask,
+      ask: vi.fn(async () => true),
     };
-    const acts = fakeActs();
     const both = [
       { drive: ALPHA, id: "n-alpha" },
       { drive: { ...ALPHA, domain: "beta" }, id: "n-beta" },
     ];
-    const listed = async (client = fakeClient(viewOf(folder, [])), shell = conversation) =>
-      itemEntries(await nodeCompanionEntries(client, both, folder, shell, undefined, acts));
-    const [entry] = await listed();
-    expect(entry.label).toBe("Ask about this…");
-    entry.onSelect();
-    // Nothing else of the node goes along.
-    expect(ask.mock.calls).toEqual([
-      [{ title: "Winter tides", link: "keeper://d/alpha/node/n-alpha" }],
-    ]);
-    expect(acts.refuse).not.toHaveBeenCalled();
-
-    // Pressed twice in a hurry it is one conversation, and one again once that has opened.
-    let open = (_: boolean) => {};
-    ask.mockImplementationOnce(() => new Promise((done) => (open = done)));
-    const pressed = (times: number) =>
-      vi.waitFor(() => {
-        entry.onSelect();
-        expect(ask).toHaveBeenCalledTimes(times);
-      });
-    await pressed(2);
-    entry.onSelect();
-    expect(ask).toHaveBeenCalledTimes(2);
-    open(true);
-    await pressed(3);
-    await Promise.resolve();
-
-    // It needs nothing the graph says of the node; what refuses it says why.
+    // Ask is an immediate entry in map-menu.tsx, not deferred behind graph.view_node.
+    expect(
+      itemEntries(
+        await nodeCompanionEntries(
+          fakeClient(viewOf(folder, [])),
+          both,
+          folder,
+          conversation,
+          undefined,
+          fakeActs(),
+        ),
+      ),
+    ).toEqual([]);
     const deaf = { call: vi.fn(async () => Promise.reject(new Error("no graph"))) } as never;
-    ask.mockRejectedValue({ message: "The companion is asleep." });
-    (await listed(deaf))[0].onSelect();
-    await vi.waitFor(() => expect(acts.refuse).toHaveBeenCalledWith("The companion is asleep."));
+    expect(
+      itemEntries(
+        await nodeCompanionEntries(deaf, both, folder, conversation, undefined, fakeActs()),
+      ),
+    ).toEqual([]);
+  });
 
-    // Not while the companion is away, and not where no conversation can be begun.
-    connected = false;
-    expect(await listed()).toEqual([]);
-    connected = true;
-    expect(await listed(undefined, { ...conversation, ask: undefined })).toEqual([]);
+  it("enforces shared single-flight, watchdog discard, fixed refusal copy, and code-only logging", async () => {
+    vi.useFakeTimers();
+    try {
+      const discardPendingDraft = vi.fn();
+      const refuse = vi.fn();
+      let resolveAsk!: (ok: boolean) => void;
+      const ask = vi.fn(
+        (_: TalkSubject) =>
+          new Promise<boolean>((resolve) => {
+            resolveAsk = resolve;
+          }),
+      );
+      let chatReady = true;
+      const conversation: JourneyConversationShell = {
+        localEnvironment: () => "env-local",
+        canChat: () => chatReady,
+        openInT3: vi.fn(async () => true),
+        ask,
+        discardPendingDraft,
+      };
+      const about: TalkSubject = { title: "Winter tides", link: "keeper://d/alpha/node/n-alpha" };
+
+      // Single-flight blocks second concurrent call until first finishes.
+      expect(askAbout(about, conversation, refuse)).toBe(true);
+      expect(askAbout(about, conversation, refuse)).toBe(false);
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(ask).toHaveBeenCalledWith(about);
+
+      // Watchdog expires at 60s, discards pending draft, shows fixed timeout copy, and ignores late resolve.
+      vi.advanceTimersByTime(ASKS_WITHIN_MS);
+      expect(discardPendingDraft).toHaveBeenCalledTimes(1);
+      expect(refuse).toHaveBeenCalledExactlyOnceWith(ASK_TIMED_OUT);
+      resolveAsk(false);
+      await Promise.resolve();
+      expect(refuse).toHaveBeenCalledTimes(1);
+
+      // Returning false discards pending draft and shows fixed refusal copy.
+      refuse.mockClear();
+      discardPendingDraft.mockClear();
+      ask.mockResolvedValueOnce(false);
+      expect(askAbout(about, conversation, refuse)).toBe(true);
+      await Promise.resolve();
+      expect(discardPendingDraft).toHaveBeenCalledTimes(1);
+      expect(refuse).toHaveBeenCalledExactlyOnceWith(ASK_NOT_OPENED);
+
+      // Synchronous throw is caught, discards pending draft, and releases lock.
+      refuse.mockClear();
+      discardPendingDraft.mockClear();
+      ask.mockImplementationOnce(() => {
+        throw {
+          code: "INTERNAL",
+          reason: "disk",
+          message: "SECRET prompt keeper://d/alpha/node/n-alpha",
+        };
+      });
+      expect(askAbout(about, conversation, refuse)).toBe(true);
+      expect(discardPendingDraft).toHaveBeenCalledTimes(1);
+      expect(refuse).toHaveBeenCalledExactlyOnceWith(ASK_NOT_OPENED);
+      const loggedSync = JSON.stringify(vi.mocked(frontendErrorReport).mock.calls);
+      expect(loggedSync).not.toContain("SECRET");
+      expect(loggedSync).not.toContain("keeper://");
+
+      // Rejection with allowlisted reason maps to fixed copy and logs code/reason only.
+      refuse.mockClear();
+      discardPendingDraft.mockClear();
+      vi.mocked(frontendErrorReport).mockClear();
+      ask.mockRejectedValueOnce({
+        code: "UNAVAILABLE",
+        reason: "not_running",
+        message: "LEAKED_MESSAGE http://127.0.0.1:9999/?prompt=secret",
+      });
+      expect(askAbout(about, conversation, refuse)).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(discardPendingDraft).toHaveBeenCalledTimes(1);
+      expect(refuse).toHaveBeenCalledExactlyOnceWith("Companion is not running on this device.");
+      const loggedAsync = JSON.stringify(vi.mocked(frontendErrorReport).mock.calls);
+      expect(loggedAsync).toContain("UNAVAILABLE/not_running");
+      expect(loggedAsync).not.toContain("LEAKED_MESSAGE");
+      expect(loggedAsync).not.toContain("127.0.0.1");
+
+      // Rechecks canAskAbout inside askAbout.
+      refuse.mockClear();
+      chatReady = false;
+      expect(askAbout(about, conversation, refuse)).toBe(false);
+      expect(refuse).toHaveBeenCalledExactlyOnceWith(ASK_UNAVAILABLE);
+
+      // Watchdog starts AFTER async beforeAsk resolves, not while the user decides on unsaved changes.
+      chatReady = true;
+      refuse.mockClear();
+      let resolveGuard!: (ok: boolean) => void;
+      ask.mockResolvedValueOnce(true);
+      expect(
+        askAbout(about, conversation, refuse, {
+          beforeAsk: () =>
+            new Promise<boolean>((resolve) => {
+              resolveGuard = resolve;
+            }),
+        }),
+      ).toBe(true);
+      vi.advanceTimersByTime(ASKS_WITHIN_MS * 2);
+      expect(refuse).not.toHaveBeenCalled();
+      resolveGuard(true);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ask).toHaveBeenLastCalledWith(about);
+      expect(refuse).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("never links a file by title or Chat Log type alone without all three t3_* fields", async () => {

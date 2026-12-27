@@ -76,8 +76,16 @@ pictures you had not sent; a dictation or a download that is going on ends.
   **What an agent asks you is answered in the conversation alone**, never in the list.
 - **Put away** on the stone leads to the map under it, and the Companion flag brings the conversation back. While it stands there the map's
   own small conversation gives way; it is there again afterwards, as you left it.
-- **Ask about this…** in a stone's or a file's menu and in its Inspector begins a new conversation with one line in the draft: its name and
-  its link. Nothing of what is in it goes along, and nothing is sent until you send it.
+- **Ask about this…** in a stone's, row's, search result's or breadcrumb's menu, on stone and preview controls, in the Inspector, as
+  **Ask about this file** in an open file, and with **Alt+A** on Linux (where **AltGr** is ignored) begins a new conversation with one line
+  in the draft: its name and its `keeper://d/…` link. Nothing of the file's content goes along, nothing is copied to the clipboard, and
+  nothing is sent until you send it.
+- **Conversations about this** in a node's Inspector (under **All properties**, or via **Conversations about this** beside Incoming links in
+  the summary) lists conversations about or linking to that node: same-drive saved Chat Logs (recorded via optional `t3_about` frontmatter
+  when you already keep conversations, or an active outgoing link) joined with local conversations keeper has checked on this device during
+  this session. Opening the Inspector makes **zero T3 Code requests**. After a restart, unsaved associations are forgotten until you open
+  the conversation again; older saved copies without a recorded subject or backlink cannot establish one offline. When disconnected from
+  T3 Code, the section shows saved links only.
 - **Shrink** (Shift+F11) goes back to exactly where you came from: to the stone, or to the view you were in. The map stands at the same stone, row, file or search; an open
   Inspector is closed, and another view opens as it does from the menu. The agents work on, and the conversation, its scroll and its draft
   stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
@@ -93,6 +101,7 @@ pictures you had not sent; a dictation or a download that is going on ends.
 | Alt+B | Show or fold the list |
 | Alt+T, Alt+/, Alt+J | New conversation, search, who needs you |
 | Alt+O | Separate window |
+| Alt+A | On the River map (Linux): ask about the focused or selected node or open file (draft only; AltGr ignored) |
 | Arrows, Home, End, Enter | Through the list; Right and Left open and fold; Enter opens and leaves the keyboard in the list |
 | Shift+F10, Escape | All about a line; one step back in the list |
 | Ctrl+Z | Take the last Settle or Archive back, while it is offered |

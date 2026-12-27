@@ -193,3 +193,61 @@ describe("the bar under a pen", () => {
     expect(stands()).toBe(LEAST);
   });
 });
+
+describe("frame-supplied Ask control (story 3.4, A3-REQ-05)", () => {
+  it("fits Ask about this file through measurement and More overflow without wiring FileBar isPress", () => {
+    const onAsk = vi.fn();
+    const store = createFrameStore({ requestRoom: vi.fn(), openFile: vi.fn(), ask: vi.fn() });
+    store.host.say({ badge: "PAGE" });
+    act(() => store.host.viewer.say({ title: { text: "North ridge" }, controls: PAGE }));
+    const frameControls: FileControl[] = [
+      {
+        id: "ask-about-file",
+        label: "Ask about this file",
+        icon: "?",
+        hint: "Begins a new conversation about this. · Alt+A",
+        keys: "Alt+A",
+        spare: true,
+        group: "frame-ask",
+        run: onAsk,
+      },
+    ];
+    const renderBar = (w: number) => {
+      wide = w;
+      return (
+        <FileBar
+          store={store}
+          room="stone"
+          rooms={["stone", "full"]}
+          width={w}
+          title="North ridge"
+          back="Back to list"
+          isDown={() => false}
+          onBack={() => {}}
+          onRoom={() => {}}
+          onViews={() => {}}
+          frameControls={frameControls}
+        />
+      );
+    };
+
+    const { rerender } = render(renderBar(820));
+    const askBtn = screen.getByRole("button", { name: "Ask about this file" });
+    expect(askBtn).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    expect(askBtn).toHaveAttribute("title", expect.stringContaining("Alt+A"));
+    // FileBar's own isPress handler ignores frameControls so River/OpenFile stays the single Alt+A owner.
+    fireEvent.keyDown(askBtn, { key: "a", altKey: true });
+    expect(onAsk).not.toHaveBeenCalled();
+    fireEvent.click(askBtn);
+    expect(onAsk).toHaveBeenCalledTimes(1);
+
+    // Narrow bar moves spare Ask control into More overflow cleanly.
+    rerender(renderBar(560));
+    expect(screen.queryByRole("button", { name: "Ask about this file" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    const item = screen.getByRole("menuitem", { name: /Ask about this file/ });
+    expect(item).toHaveAttribute("aria-keyshortcuts", "Alt+A");
+    fireEvent.click(item);
+    expect(onAsk).toHaveBeenCalledTimes(2);
+  });
+});

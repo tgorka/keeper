@@ -10,11 +10,11 @@
 //! [`crate::Core::follow_companion`] starts and stops it with the switch.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, Weak};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
+use std::time::{Duration, Instant};
 
 use keeper_companion::module::CompanionModule;
 use keeper_companion::{Companion, Lent, Notice};
@@ -25,12 +25,16 @@ use keeper_files::readers::HeldDriveRow;
 use keeper_files::{FilesError, Layout};
 use keeper_files_api::roles::{FilesRef, SESSIONS};
 use keeper_files_api::rows::{Entry as FileEntry, Kind as EntryKind, Lifecycle as EntryLifecycle};
+use keeper_graph::protocol::{file_ref, is_ulid, locator};
 use keeper_hq_client::Hq;
+use keeper_link_api::{Link, Resource};
 use keeper_ports::companion::{
-    BoxFuture, Clock, CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives,
-    History, NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
-    NeighbourNoteTarget, Redacted, Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode,
-    SecretError, Secrets, SessionFile, StoreError, Switch, Written,
+    is_forbidden_subject_escape, AboutDriveCandidate, AboutDriveError, AboutDriveRelation,
+    AboutDriveReply, AboutDriveTarget, AboutSavedSelf, BoxFuture, Clock, CompanionServer, Consent,
+    ConsentScope, DriveError, DriveFacts, Drives, History, NeighbourDriveQuery,
+    NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest, NeighbourNoteTarget, Redacted,
+    Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode, SecretError, Secrets, SessionFile,
+    StoreError, Switch, Written, ABOUT_SUBJECT_MAX_BYTES,
 };
 use keeper_ports::{Replica, ReplicaError, Source};
 use keeper_runtime_api::Module;
@@ -129,6 +133,7 @@ impl CompanionHost {
     /// invalidate companion neighbour work, tell history, and raise the
     /// companion drives revision.
     pub(crate) fn drives_changed(&self) {
+        self.drives.discard_about_map_entry();
         self.companion.neighbours_rebound();
         self.companion.notices().say(Notice::DrivesChanged);
         let _ = self.companion.notices().drives_moved();
@@ -138,6 +143,7 @@ impl CompanionHost {
     /// neighbour work and raise the companion drives revision without waking
     /// the companion history sweep.
     pub(crate) fn visibility_changed(&self) {
+        self.drives.discard_about_map_entry();
         self.companion.neighbours_rebound();
         let _ = self.companion.notices().drives_moved();
     }
@@ -216,6 +222,7 @@ impl CompanionHost {
             // Subscribe before reading `switched_on()` so no toggle falls between.
             let switch_changed = self.companion.switch_changed();
             if !self.companion.switched_on() {
+                self.drives.clear_about_map_all();
                 last_fp = None;
                 tokio::select! {
                     biased;
@@ -824,6 +831,109 @@ type BoundHq = (Arc<dyn Shell>, Arc<Hq>);
 #[cfg(test)]
 type AfterMarkerHook = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(test)]
+type AboutClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+#[cfg(test)]
+type AboutBatchHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// Maximum saved candidates admitted per candidate source (`okf:links_to` and
+/// `t3_about`), queried with `+ 1` sentinel so cuts set `partial = true`.
+const ABOUT_CANDIDATE_CAP: usize = 64;
+/// Keyset page size when lazily scanning `kg_nodes` for `t3_about` arrays.
+const ABOUT_MAP_BATCH_SIZE: usize = 256;
+/// Maximum `kg_nodes` rows visited in one lazy `t3_about` map build pass.
+const ABOUT_MAP_MAX_ROWS: usize = 8_192;
+/// Maximum canonical `(uri -> saved_node_id)` associations kept in RAM.
+const ABOUT_MAP_MAX_ASSOCIATIONS: usize = 1_024;
+/// Maximum in-RAM footprint of the lazy per-source `t3_about` map (256 KiB).
+const ABOUT_MAP_MAX_RAM_BYTES: usize = 256 * 1024;
+/// Maximum total projected bytes read across one cold `t3_about` map pass (4 MiB).
+const ABOUT_MAP_MAX_PROJECTED_BYTES: usize = 4 * 1024 * 1024;
+/// Minimum cooldown between `t3_about` map rebuilds for the same source during
+/// churn (5 seconds): during cooldown return verified edges/live with `partial = true`,
+/// never stale metadata.
+const ABOUT_MAP_REBUILD_COOLDOWN_MS: u64 = 5_000;
+/// Batch size for `json_each` bound-parameter re-verification queries.
+const ABOUT_SQL_BATCH_SIZE: usize = 64;
+/// SQL sentinel returned when a node's `t3_about` array exceeds 8 KiB before
+/// crossing the replica port.
+const ABOUT_SENTINEL_CUT: &str = "__cut__";
+/// SQL sentinel returned when a node's `properties` or `t3_about` is malformed.
+const ABOUT_SENTINEL_MALFORMED: &str = "__malformed__";
+
+/// Identity of one bound domain source for per-source rebuild cooldown tracking.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AboutSourceId {
+    server: String,
+    domain: String,
+    actor: String,
+    client: String,
+}
+
+/// Exact stamp keying the one lazy in-RAM `t3_about` map on [`HqDrives`].
+struct AboutSourceStamp {
+    binding_gen: u64,
+    hq: Weak<Hq>,
+    keyed_gen: u64,
+    bindings_rev: u64,
+    server: String,
+    domain: String,
+    actor: String,
+    client: String,
+    replica: Weak<dyn Replica>,
+    rows: u64,
+    outbox: usize,
+}
+
+impl AboutSourceStamp {
+    fn matches(
+        &self,
+        snap: &NeighbourStateSnapshot,
+        source: &Source,
+        rows: u64,
+        outbox: usize,
+    ) -> bool {
+        self.binding_gen == snap.binding_gen
+            && self.keyed_gen == snap.keyed_gen
+            && self.bindings_rev == snap.bindings_rev
+            && self.server == snap.server
+            && self.domain == source.database
+            && self.actor == source.actor
+            && self.client == source.client
+            && self.rows == rows
+            && self.outbox == outbox
+            && self
+                .hq
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, &snap.hq))
+            && self
+                .replica
+                .upgrade()
+                .is_some_and(|prev| Arc::ptr_eq(&prev, &source.replica))
+    }
+}
+
+/// One bounded, lazy in-RAM map from canonical `keeper://d/<domain>/node/<id>`
+/// URIs to saved `node_id`s ONLY (zero titles, bodies, paths, or thread IDs).
+struct AboutMapEntry {
+    stamp: AboutSourceStamp,
+    by_uri: HashMap<String, Vec<String>>,
+    partial: bool,
+}
+
+#[derive(Default)]
+struct AboutMapCache {
+    entry: Option<AboutMapEntry>,
+    last_rebuild_ms: HashMap<AboutSourceId, u64>,
+}
+
+fn monotonic_now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    u64::try_from(elapsed).unwrap_or(u64::MAX)
+}
+
 /// Shared in-memory tracker of completed verified mount digests across the
 /// foreground neighbour snapshot and the background drive watcher, scoped to
 /// one `(binding_gen, Hq)` pair. Prevents ABA blind spots where a foreground
@@ -851,12 +961,23 @@ struct HqDrives {
     binding_gen: AtomicU64,
     last_keyed_gen: AtomicU64,
     mount_obs: std::sync::Mutex<MountObservationState>,
+    /// Strict leaf lock guarding the single bounded lazy `t3_about` map and
+    /// per-source rebuild cooldown; never held across replica or disk I/O.
+    about_map: std::sync::Mutex<AboutMapCache>,
     #[cfg(test)]
     after_marker_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
     #[cfg(test)]
     before_record_mount_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
     #[cfg(test)]
     mount_record_attempts: tokio::sync::watch::Sender<u64>,
+    #[cfg(test)]
+    about_clock: std::sync::Mutex<Option<AboutClockFn>>,
+    #[cfg(test)]
+    about_map_builds: AtomicU64,
+    #[cfg(test)]
+    about_after_scan_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
+    #[cfg(test)]
+    about_batch_hook: std::sync::Mutex<Option<AboutBatchHook>>,
 }
 
 impl Default for HqDrives {
@@ -866,12 +987,21 @@ impl Default for HqDrives {
             binding_gen: AtomicU64::new(0),
             last_keyed_gen: AtomicU64::new(keeper_keyed::generation()),
             mount_obs: std::sync::Mutex::new(MountObservationState::default()),
+            about_map: std::sync::Mutex::new(AboutMapCache::default()),
             #[cfg(test)]
             after_marker_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             before_record_mount_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             mount_record_attempts: tokio::sync::watch::Sender::new(0),
+            #[cfg(test)]
+            about_clock: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            about_map_builds: AtomicU64::new(0),
+            #[cfg(test)]
+            about_after_scan_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            about_batch_hook: std::sync::Mutex::new(None),
         }
     }
 }
@@ -881,6 +1011,75 @@ impl HqDrives {
         let mut guard = self.shell.write().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(shell);
         self.binding_gen.fetch_add(1, Ordering::SeqCst);
+        drop(guard);
+        self.clear_about_map_all();
+    }
+
+    fn about_now_ms(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = self
+            .about_clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            return clock();
+        }
+        monotonic_now_ms()
+    }
+
+    fn discard_about_map_entry(&self) {
+        self.about_map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry = None;
+    }
+
+    fn clear_about_map_all(&self) {
+        let mut cache = self
+            .about_map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.entry = None;
+        cache.last_rebuild_ms.clear();
+    }
+
+    #[cfg(test)]
+    fn set_about_clock(&self, clock: Option<AboutClockFn>) {
+        *self
+            .about_clock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = clock;
+    }
+
+    #[cfg(test)]
+    fn about_map_build_count(&self) -> u64 {
+        self.about_map_builds.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn has_cached_about_map(&self) -> bool {
+        self.about_map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry
+            .is_some()
+    }
+
+    #[cfg(test)]
+    fn set_about_after_scan_hook(&self, hook: Option<AfterMarkerHook>) {
+        *self
+            .about_after_scan_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    fn set_about_batch_hook(&self, hook: Option<AboutBatchHook>) {
+        *self
+            .about_batch_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = hook;
     }
 
     fn current_watcher_commit_seq(&self) -> u64 {
@@ -916,16 +1115,16 @@ impl HqDrives {
         self.mount_record_attempts.subscribe()
     }
 
-    fn record_foreground_mount(
+    fn record_foreground_mount_seq(
         &self,
         expected_gen: u64,
         hq: &Arc<Hq>,
         digest: [u8; 32],
         watcher_seq_before: u64,
         cancelled: &AtomicBool,
-    ) -> bool {
+    ) -> Option<u64> {
         if cancelled.load(Ordering::Acquire) {
-            return false;
+            return None;
         }
         let (current_gen, current_bound) = self.shell_state();
         if current_gen != expected_gen
@@ -933,7 +1132,7 @@ impl HqDrives {
                 .as_ref()
                 .is_some_and(|(_, cur_hq)| Arc::ptr_eq(cur_hq, hq))
         {
-            return false;
+            return None;
         }
         let mut state = self
             .mount_obs
@@ -943,7 +1142,7 @@ impl HqDrives {
             || self.binding_gen.load(Ordering::SeqCst) != expected_gen
             || state.watcher_commit_seq != watcher_seq_before
         {
-            return false;
+            return None;
         }
         let same_scope = state.binding_gen == expected_gen
             && state
@@ -969,7 +1168,20 @@ impl HqDrives {
             state.change_seq = state.change_seq.wrapping_add(1);
             state.pending_foreground_change = false;
         }
-        true
+        Some(state.change_seq)
+    }
+
+    #[cfg(test)]
+    fn record_foreground_mount(
+        &self,
+        expected_gen: u64,
+        hq: &Arc<Hq>,
+        digest: [u8; 32],
+        watcher_seq_before: u64,
+        cancelled: &AtomicBool,
+    ) -> bool {
+        self.record_foreground_mount_seq(expected_gen, hq, digest, watcher_seq_before, cancelled)
+            .is_some()
     }
 
     fn record_watcher_mount(
@@ -1027,6 +1239,7 @@ impl HqDrives {
         let now = keeper_keyed::generation();
         if self.last_keyed_gen.swap(now, Ordering::SeqCst) != now {
             keeper_files::read_only::clear_bindings_cache();
+            self.clear_about_map_all();
         }
         now
     }
@@ -1312,7 +1525,7 @@ impl HqDrives {
             }
         }
 
-        let recorded = self.record_foreground_mount(
+        let mount_change_seq = self.record_foreground_mount_seq(
             gen_before,
             &hq_before,
             mount_digest,
@@ -1322,18 +1535,321 @@ impl HqDrives {
         #[cfg(test)]
         self.mount_record_attempts
             .send_modify(|n| *n = n.wrapping_add(1));
-        if !recorded {
-            return None;
-        }
+        let mount_change_seq = mount_change_seq?;
 
         let stamp = format!("bound:{:x}", hasher.finalize());
         Some(SnapshotOutcome::Bound(NeighbourStateSnapshot {
             binding_gen: gen_before,
             hq: hq_before,
+            keyed_gen: keyed_gen_before,
+            bindings_rev: files_rev_before,
+            mount_change_seq,
             server,
             domains,
             stamp,
         }))
+    }
+
+    fn is_target_domain_shut(&self, domain: &str) -> bool {
+        let Some((_, hq)) = self.bound() else {
+            return false;
+        };
+        let Some((_, state_dir)) = hq.files_state(domain) else {
+            return false;
+        };
+        if keeper_keyed::is_dir_shut(&state_dir) {
+            keeper_files::read_only::invalidate_bindings(&Layout::under(&state_dir).local_db);
+            self.clear_about_map_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn lookup_about_metadata_candidates(
+        &self,
+        snap: &NeighbourStateSnapshot,
+        source: &Source,
+        target_node_id: &str,
+        target_uri: &str,
+        cancelled: &AtomicBool,
+    ) -> Result<(Vec<String>, bool), AboutDriveError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let state_before = source.replica.state();
+        let source_id = AboutSourceId {
+            server: snap.server.clone(),
+            domain: source.database.clone(),
+            actor: source.actor.clone(),
+            client: source.client.clone(),
+        };
+
+        {
+            let mut cache = self
+                .about_map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = cache.entry.as_ref() {
+                if entry
+                    .stamp
+                    .matches(snap, source, state_before.rows, state_before.outbox)
+                {
+                    let (ids, hit_cap) =
+                        collect_uri_candidates(entry.by_uri.get(target_uri), target_node_id);
+                    return Ok((ids, entry.partial || hit_cap));
+                }
+            }
+            // Stamp missed or changed: immediately discard any stale map in RAM.
+            cache.entry = None;
+            let now_ms = self.about_now_ms();
+            if cache.last_rebuild_ms.get(&source_id).is_some_and(|&prev| {
+                prev <= now_ms && now_ms - prev < ABOUT_MAP_REBUILD_COOLDOWN_MS
+            }) {
+                return Ok((Vec::new(), true));
+            }
+            if cache.last_rebuild_ms.len() >= 64 {
+                cache.last_rebuild_ms.clear();
+            }
+            cache.last_rebuild_ms.insert(source_id, now_ms);
+        }
+
+        // Build map strictly outside the leaf mutex.
+        #[cfg(test)]
+        self.about_map_builds.fetch_add(1, Ordering::SeqCst);
+
+        let (by_uri, map_partial) = self.build_about_metadata_map(source, cancelled)?;
+
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let state_after = source.replica.state();
+        if state_after.rows != state_before.rows
+            || state_after.outbox != state_before.outbox
+            || self.binding_gen.load(Ordering::SeqCst) != snap.binding_gen
+            || keeper_keyed::generation() != snap.keyed_gen
+            || keeper_files::read_only::bindings_revision() != snap.bindings_rev
+        {
+            self.discard_about_map_entry();
+            return Err(AboutDriveError::Stale);
+        }
+
+        let (ids, hit_cap) = collect_uri_candidates(by_uri.get(target_uri), target_node_id);
+        let stamp = AboutSourceStamp {
+            binding_gen: snap.binding_gen,
+            hq: Arc::downgrade(&snap.hq),
+            keyed_gen: snap.keyed_gen,
+            bindings_rev: snap.bindings_rev,
+            server: snap.server.clone(),
+            domain: source.database.clone(),
+            actor: source.actor.clone(),
+            client: source.client.clone(),
+            replica: Arc::downgrade(&source.replica),
+            rows: state_before.rows,
+            outbox: state_before.outbox,
+        };
+        {
+            let mut cache = self
+                .about_map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            cache.entry = Some(AboutMapEntry {
+                stamp,
+                by_uri,
+                partial: map_partial,
+            });
+        }
+        Ok((ids, map_partial || hit_cap))
+    }
+
+    fn build_about_metadata_map(
+        &self,
+        source: &Source,
+        cancelled: &AtomicBool,
+    ) -> Result<(HashMap<String, Vec<String>>, bool), AboutDriveError> {
+        const FIRST_SQL: &str = "SELECT id, \
+             CASE \
+               WHEN kind != 'Resource' OR lifecycle != 'active' \
+                    OR (merged_into_id IS NOT NULL AND merged_into_id != '') THEN NULL \
+               WHEN NOT json_valid(properties) THEN '__malformed__' \
+               WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') IS NULL THEN NULL \
+               WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') != 'array' THEN '__malformed__' \
+               WHEN length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_about\"') AS BLOB)) > 8192 THEN '__cut__' \
+               ELSE json_extract(properties, '$.\"okf:extra\".\"t3_about\"') \
+             END AS t3_about \
+             FROM kg_nodes \
+             WHERE graph = ?1 \
+             ORDER BY id ASC \
+             LIMIT ?2";
+        const NEXT_SQL: &str = "SELECT id, \
+             CASE \
+               WHEN kind != 'Resource' OR lifecycle != 'active' \
+                    OR (merged_into_id IS NOT NULL AND merged_into_id != '') THEN NULL \
+               WHEN NOT json_valid(properties) THEN '__malformed__' \
+               WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') IS NULL THEN NULL \
+               WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') != 'array' THEN '__malformed__' \
+               WHEN length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_about\"') AS BLOB)) > 8192 THEN '__cut__' \
+               ELSE json_extract(properties, '$.\"okf:extra\".\"t3_about\"') \
+             END AS t3_about \
+             FROM kg_nodes \
+             WHERE graph = ?1 AND id > ?2 \
+             ORDER BY id ASC \
+             LIMIT ?3";
+
+        let mut by_uri: HashMap<String, Vec<String>> = HashMap::new();
+        let mut cursor: Option<String> = None;
+        let mut visited_rows: usize = 0;
+        let mut projected_bytes: usize = 0;
+        let mut associations: usize = 0;
+        let mut ram_bytes: usize = 0;
+        let mut map_partial = false;
+        let mut batch_index: usize = 0;
+
+        'scan: loop {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(AboutDriveError::Cancelled);
+            }
+            let remaining_plus_one = ABOUT_MAP_MAX_ROWS
+                .saturating_sub(visited_rows)
+                .saturating_add(1);
+            let limit = ABOUT_MAP_BATCH_SIZE.min(remaining_plus_one);
+            let rows = match &cursor {
+                None => source
+                    .replica
+                    .query(FIRST_SQL, &[json!(&source.database), json!(limit)]),
+                Some(last_id) => source.replica.query(
+                    NEXT_SQL,
+                    &[json!(&source.database), json!(last_id), json!(limit)],
+                ),
+            };
+            #[cfg(test)]
+            {
+                let hook = self
+                    .about_batch_hook
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if let Some(hook) = hook {
+                    hook(batch_index);
+                }
+            }
+            batch_index = batch_index.saturating_add(1);
+
+            if cancelled.load(Ordering::Acquire) {
+                return Err(AboutDriveError::Cancelled);
+            }
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(error) if absent_graph_table(&error) => return Ok((by_uri, false)),
+                Err(_) => return Err(AboutDriveError::Unavailable),
+            };
+            if rows.is_empty() {
+                break;
+            }
+            let row_count = rows.len();
+            let mut next_cursor: Option<String> = None;
+
+            for row in rows {
+                if visited_rows >= ABOUT_MAP_MAX_ROWS {
+                    map_partial = true;
+                    break 'scan;
+                }
+                visited_rows += 1;
+
+                let row_id = row_text(&row, "id");
+                if row_id.is_empty() {
+                    map_partial = true;
+                    break 'scan;
+                }
+                let about_raw = match row.get("t3_about") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(text)) => Some(text.as_str()),
+                    Some(_) => Some(ABOUT_SENTINEL_MALFORMED),
+                };
+                let raw_bytes = about_raw.map_or(0, str::len);
+                projected_bytes = projected_bytes
+                    .saturating_add(row_id.len())
+                    .saturating_add(raw_bytes);
+                if projected_bytes > ABOUT_MAP_MAX_PROJECTED_BYTES {
+                    map_partial = true;
+                    break 'scan;
+                }
+                next_cursor = Some(row_id.clone());
+
+                let Some(raw) = about_raw else {
+                    continue;
+                };
+                if raw == ABOUT_SENTINEL_CUT || raw == ABOUT_SENTINEL_MALFORMED {
+                    map_partial = true;
+                    continue;
+                }
+                if !is_ulid(&row_id) {
+                    map_partial = true;
+                    continue;
+                }
+                let Ok(items) = serde_json::from_str::<Vec<Value>>(raw) else {
+                    map_partial = true;
+                    continue;
+                };
+                let mut seen_in_row: HashSet<String> = HashSet::with_capacity(items.len());
+                for item in items {
+                    let Some(uri) = item.as_str() else {
+                        map_partial = true;
+                        continue;
+                    };
+                    let Some(canonical_target_node) =
+                        validate_about_uri_for_domain(uri, &source.database)
+                    else {
+                        map_partial = true;
+                        continue;
+                    };
+                    if canonical_target_node == row_id || !seen_in_row.insert(uri.to_owned()) {
+                        continue;
+                    }
+                    if associations >= ABOUT_MAP_MAX_ASSOCIATIONS {
+                        map_partial = true;
+                        break 'scan;
+                    }
+                    let delta = if by_uri.contains_key(uri) {
+                        row_id.len().saturating_add(std::mem::size_of::<String>())
+                    } else {
+                        uri.len()
+                            .saturating_add(std::mem::size_of::<String>())
+                            .saturating_add(std::mem::size_of::<Vec<String>>())
+                            .saturating_add(row_id.len())
+                            .saturating_add(std::mem::size_of::<String>())
+                    };
+                    if ram_bytes.saturating_add(delta) > ABOUT_MAP_MAX_RAM_BYTES {
+                        map_partial = true;
+                        break 'scan;
+                    }
+                    ram_bytes = ram_bytes.saturating_add(delta);
+                    associations += 1;
+                    by_uri
+                        .entry(uri.to_owned())
+                        .or_default()
+                        .push(row_id.clone());
+                }
+            }
+
+            if row_count < limit {
+                break;
+            }
+            let Some(last_id) = next_cursor else {
+                map_partial = true;
+                break;
+            };
+            if cursor
+                .as_deref()
+                .is_some_and(|prev| last_id.as_str() <= prev)
+            {
+                map_partial = true;
+                break;
+            }
+            cursor = Some(last_id);
+        }
+
+        Ok((by_uri, map_partial))
     }
 }
 
@@ -1544,6 +2060,204 @@ impl Drives for HqDrives {
             .load(Ordering::SeqCst)
             .wrapping_add(keeper_files::read_only::bindings_revision())
             .wrapping_add(keeper_keyed::generation())
+    }
+
+    /// Strictly read-only reverse lookup of saved Chat Log candidates about
+    /// (`t3_about`) or linking to (`okf:links_to`) `target` on this device's
+    /// uniquely bound `(server, domain)` source (Story 3.4).
+    /// Never opens read-write stores, adopts bindings, creates directories or
+    /// WAL/SHM sidecars, repairs markers, runs temp tables, probes supplied
+    /// paths, or reads file bodies.
+    fn about_node(
+        &self,
+        target: &AboutDriveTarget,
+        cancelled: &AtomicBool,
+    ) -> Result<AboutDriveReply, AboutDriveError> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        if !is_valid_about_target_fields(target) {
+            return Err(AboutDriveError::Unavailable);
+        }
+        if self.is_target_domain_shut(&target.domain) {
+            return Err(AboutDriveError::Unavailable);
+        }
+
+        let snap_start = match self.snapshot_state(cancelled) {
+            Some(SnapshotOutcome::Bound(snap)) => snap,
+            Some(SnapshotOutcome::Unbound) => return Err(AboutDriveError::Unavailable),
+            None => {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(AboutDriveError::Cancelled);
+                }
+                if self.is_target_domain_shut(&target.domain) {
+                    return Err(AboutDriveError::Unavailable);
+                }
+                return Err(AboutDriveError::Stale);
+            }
+        };
+
+        if snap_start.server.is_empty() || snap_start.server != target.server {
+            return Err(AboutDriveError::Unavailable);
+        }
+
+        let matching: Vec<&DomainSnapshot> = snap_start
+            .domains
+            .iter()
+            .filter(|d| d.source.database == target.domain)
+            .collect();
+        if matching.len() != 1 {
+            return Err(AboutDriveError::Unavailable);
+        }
+        let domain_snap = matching[0];
+        let verified_drives = match &domain_snap.drives_state {
+            DomainDrivesState::Ready(ro) if !ro.incomplete => &ro.drives,
+            DomainDrivesState::Ready(_)
+            | DomainDrivesState::Left
+            | DomainDrivesState::MissingState
+            | DomainDrivesState::ReadError => return Err(AboutDriveError::Unavailable),
+        };
+        let Some((files_server, state_dir)) = snap_start.hq.files_state(&target.domain) else {
+            return Err(AboutDriveError::Unavailable);
+        };
+        if files_server != target.server || keeper_keyed::is_dir_shut(&state_dir) {
+            if keeper_keyed::is_dir_shut(&state_dir) {
+                keeper_files::read_only::invalidate_bindings(&Layout::under(&state_dir).local_db);
+                self.clear_about_map_all();
+            }
+            return Err(AboutDriveError::Unavailable);
+        }
+
+        let source = domain_snap.source.clone();
+        let manifest = ManifestView::new(source.clone()).without_logs();
+        let labelled = manifest
+            .labelled_entries()
+            .map_err(|_| AboutDriveError::Unavailable)?;
+        let drives: Vec<String> = manifest
+            .person_drives()
+            .map_err(|_| AboutDriveError::Unavailable)?
+            .into_iter()
+            .filter(|name| !is_reserved_drive(name))
+            .collect();
+        let held_mounts = verified_drives
+            .iter()
+            .filter(|row| {
+                !is_reserved_drive(&row.drive) && drives.iter().any(|drive| drive == &row.drive)
+            })
+            .map(|row| (row.drive.clone(), row.folder.clone()))
+            .collect();
+        let open_domain = OpenDomain {
+            domain: target.domain.clone(),
+            source: source.clone(),
+            manifest,
+            labelled,
+            drives,
+            held_mounts,
+        };
+
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+
+        // 1. Strict target verification (even for live-only results).
+        let verified_target = verify_about_target(&open_domain, &target.node_id)?;
+
+        // 2. Candidate Source A: incoming active `okf:links_to` edges (64 + 1 sentinel).
+        let (edge_ids, edges_partial) =
+            query_about_edge_candidates(&source, &target.node_id, cancelled)?;
+
+        // 3. Candidate Source B: lazy bounded per-source `t3_about` map (64 + 1 sentinel,
+        //    5 s rebuild cooldown during churn).
+        let target_uri = keeper_link_api::node_link(&target.domain, &target.node_id);
+        let (about_ids, about_partial) = self.lookup_about_metadata_candidates(
+            &snap_start,
+            &source,
+            &target.node_id,
+            &target_uri,
+            cancelled,
+        )?;
+
+        let mut partial = edges_partial || about_partial;
+
+        // 4. Batched re-verification & merge (prefer `About` when in both).
+        let candidates = verify_about_candidates(
+            &open_domain,
+            &target.node_id,
+            verified_target.drive_id.as_deref(),
+            &about_ids,
+            &edge_ids,
+            cancelled,
+            &mut partial,
+        )?;
+
+        #[cfg(test)]
+        {
+            let hook = self
+                .about_after_scan_hook
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+
+        // 5. Post-check shut, cancellation, and full snapshot stability before returning.
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        if keeper_keyed::is_dir_shut(&state_dir) {
+            keeper_files::read_only::invalidate_bindings(&Layout::under(&state_dir).local_db);
+            self.clear_about_map_all();
+            return Err(AboutDriveError::Unavailable);
+        }
+        let snap_after = match self.snapshot_state(cancelled) {
+            Some(SnapshotOutcome::Bound(snap)) => snap,
+            Some(SnapshotOutcome::Unbound) => {
+                self.discard_about_map_entry();
+                return Err(AboutDriveError::Stale);
+            }
+            None => {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(AboutDriveError::Cancelled);
+                }
+                if self.is_target_domain_shut(&target.domain) {
+                    return Err(AboutDriveError::Unavailable);
+                }
+                self.discard_about_map_entry();
+                return Err(AboutDriveError::Stale);
+            }
+        };
+        let state_still_open = snap_after.hq.files_state(&target.domain).is_some_and(
+            |(files_server_after, state_dir_after)| {
+                files_server_after == target.server && !keeper_keyed::is_dir_shut(&state_dir_after)
+            },
+        );
+        if !state_still_open {
+            self.clear_about_map_all();
+            return Err(AboutDriveError::Unavailable);
+        }
+        if snap_after.binding_gen != snap_start.binding_gen
+            || !Arc::ptr_eq(&snap_after.hq, &snap_start.hq)
+            || snap_after.keyed_gen != snap_start.keyed_gen
+            || snap_after.bindings_rev != snap_start.bindings_rev
+            || snap_after.mount_change_seq != snap_start.mount_change_seq
+            || snap_after.server != snap_start.server
+            || snap_after.stamp != snap_start.stamp
+        {
+            self.discard_about_map_entry();
+            return Err(AboutDriveError::Stale);
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+
+        Ok(AboutDriveReply {
+            candidates,
+            target_saved: verified_target.target_saved,
+            stamp: snap_after.stamp,
+            partial,
+        })
     }
 }
 
@@ -2303,6 +3017,9 @@ struct DomainSnapshot {
 struct NeighbourStateSnapshot {
     binding_gen: u64,
     hq: Arc<Hq>,
+    keyed_gen: u64,
+    bindings_rev: u64,
+    mount_change_seq: u64,
     server: String,
     domains: Vec<DomainSnapshot>,
     stamp: String,
@@ -2718,24 +3435,41 @@ fn unique_entry_for_resource_node(
     GraphLookup::Found((node, entry_id))
 }
 
-fn is_live_visible_file(domain: &OpenDomain, entry: &FileEntry) -> Result<bool, FilesError> {
+/// Verify that `entry` is a live, unlabelled, non-reserved entry of
+/// `expected_kind` in `domain` with valid, live, unlabelled, non-cyclic
+/// directory ancestry up to a live non-reserved drive root listed in
+/// `domain.drives`. Returns the verified physical manifest drive key
+/// (`<domain>/<drive>`).
+fn live_visible_entry_drive(
+    domain: &OpenDomain,
+    entry: &FileEntry,
+    expected_kind: EntryKind,
+) -> Result<Option<String>, FilesError> {
     if entry.domain != domain.domain
-        || entry.kind != EntryKind::File
+        || entry.kind != expected_kind
         || entry.lifecycle != EntryLifecycle::Live
         || keeper_files_api::rules::is_reserved_drive_key(&entry.drive_key)
         || domain.labelled.contains(&entry.id)
     {
-        return Ok(false);
+        return Ok(None);
+    }
+    if entry.is_root() {
+        let expected_key = keeper_files_api::ids::drive_key(&domain.domain, &entry.name);
+        let ok = expected_kind == EntryKind::Dir
+            && !is_reserved_drive(&entry.name)
+            && entry.drive_key == expected_key
+            && domain.drives.iter().any(|drive| drive == &entry.name);
+        return Ok(ok.then(|| entry.drive_key.clone()));
     }
     let mut visited = HashSet::new();
     visited.insert(entry.id.clone());
     let mut parent_id = entry.parent_id.clone();
     for _ in 0..=keeper_files_api::MAX_DEPTH {
         if !visited.insert(parent_id.clone()) {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(parent) = domain.manifest.entry(&parent_id)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if parent.domain != domain.domain
             || parent.kind != EntryKind::Dir
@@ -2744,17 +3478,615 @@ fn is_live_visible_file(domain: &OpenDomain, entry: &FileEntry) -> Result<bool, 
             || parent.drive_key != entry.drive_key
             || domain.labelled.contains(&parent.id)
         {
-            return Ok(false);
+            return Ok(None);
         }
         if parent.is_root() {
             let expected_key = keeper_files_api::ids::drive_key(&domain.domain, &parent.name);
-            return Ok(!is_reserved_drive(&parent.name)
+            let ok = !is_reserved_drive(&parent.name)
                 && parent.drive_key == expected_key
-                && domain.drives.iter().any(|drive| drive == &parent.name));
+                && domain.drives.iter().any(|drive| drive == &parent.name);
+            return Ok(ok.then(|| entry.drive_key.clone()));
         }
         parent_id = parent.parent_id;
     }
-    Ok(false)
+    Ok(None)
+}
+
+fn is_live_visible_file(domain: &OpenDomain, entry: &FileEntry) -> Result<bool, FilesError> {
+    live_visible_entry_drive(domain, entry, EntryKind::File).map(|drive| drive.is_some())
+}
+
+fn is_valid_about_target_fields(target: &AboutDriveTarget) -> bool {
+    if target.server.is_empty()
+        || target.server.len() > ABOUT_SUBJECT_MAX_BYTES
+        || target
+            .server
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    if !keeper_files_api::agent_write::is_domain_name(&target.domain) || !is_ulid(&target.node_id) {
+        return false;
+    }
+    let link = keeper_link_api::node_link(&target.domain, &target.node_id);
+    link.len() <= ABOUT_SUBJECT_MAX_BYTES
+        && !is_forbidden_subject_escape(&link)
+        && matches!(
+            keeper_link_api::parse(&link),
+            Ok(Link::Resource(Resource::Node { domain, node }))
+                if domain == target.domain && node == target.node_id
+        )
+}
+
+fn validate_about_uri_for_domain(raw_uri: &str, expected_domain: &str) -> Option<String> {
+    if raw_uri.is_empty()
+        || raw_uri.len() > ABOUT_SUBJECT_MAX_BYTES
+        || is_forbidden_subject_escape(raw_uri)
+    {
+        return None;
+    }
+    let Ok(Link::Resource(Resource::Node { domain, node })) = keeper_link_api::parse(raw_uri)
+    else {
+        return None;
+    };
+    if domain != expected_domain
+        || !is_ulid(&node)
+        || keeper_link_api::node_link(&domain, &node) != raw_uri
+    {
+        return None;
+    }
+    Some(node)
+}
+
+fn collect_uri_candidates(
+    entries: Option<&Vec<String>>,
+    target_node_id: &str,
+) -> (Vec<String>, bool) {
+    let Some(entries) = entries else {
+        return (Vec::new(), false);
+    };
+    let mut out = Vec::with_capacity(entries.len().min(ABOUT_CANDIDATE_CAP));
+    let mut hit_cap = false;
+    for id in entries {
+        if id == target_node_id {
+            continue;
+        }
+        if out.len() >= ABOUT_CANDIDATE_CAP {
+            hit_cap = true;
+            break;
+        }
+        out.push(id.clone());
+    }
+    (out, hit_cap)
+}
+
+fn parse_node_properties(raw: Option<&Value>) -> Option<Cow<'_, Map<String, Value>>> {
+    match raw {
+        Some(Value::Object(map)) => Some(Cow::Borrowed(map)),
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(map)) => Some(Cow::Owned(map)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+enum EntryLocatorBinding {
+    None,
+    Valid {
+        entry_id: String,
+        entry_kind: EntryKind,
+    },
+    Broken,
+}
+
+fn classify_entry_locator(
+    domain: &str,
+    kind: &str,
+    props: &Map<String, Value>,
+) -> EntryLocatorBinding {
+    let mut dir_entry: Option<String> = None;
+    if let Some(dir_val) = props.get(file_ref::DIRECTORY) {
+        if kind != "Collection" || props.contains_key(file_ref::PROFILE_VERSION) {
+            return EntryLocatorBinding::Broken;
+        }
+        let Some(target) = dir_val.as_str().and_then(file_ref::parse) else {
+            return EntryLocatorBinding::Broken;
+        };
+        if target.domain != domain {
+            return EntryLocatorBinding::Broken;
+        }
+        dir_entry = Some(target.entry_id);
+    }
+
+    let mut file_entry: Option<String> = None;
+    if let Some(loc_val) = props.get(locator::MEMBER) {
+        let Some(loc_obj) = loc_val.as_object() else {
+            return EntryLocatorBinding::Broken;
+        };
+        if loc_obj.get("kind").and_then(Value::as_str) == Some("internal") {
+            let Some(text) = loc_obj
+                .get("locator")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return EntryLocatorBinding::Broken;
+            };
+            if text.starts_with(file_ref::PREFIX) {
+                if kind != "Resource" {
+                    return EntryLocatorBinding::Broken;
+                }
+                let Some(target) = file_ref::parse(text) else {
+                    return EntryLocatorBinding::Broken;
+                };
+                if target.domain != domain {
+                    return EntryLocatorBinding::Broken;
+                }
+                file_entry = Some(target.entry_id);
+            }
+        }
+    }
+
+    match (file_entry, dir_entry) {
+        (Some(_), Some(_)) => EntryLocatorBinding::Broken,
+        (Some(entry_id), None) => EntryLocatorBinding::Valid {
+            entry_id,
+            entry_kind: EntryKind::File,
+        },
+        (None, Some(entry_id)) => EntryLocatorBinding::Valid {
+            entry_id,
+            entry_kind: EntryKind::Dir,
+        },
+        (None, None) => EntryLocatorBinding::None,
+    }
+}
+
+struct SavedExtraMeta {
+    environment_id: String,
+    project_id: String,
+    thread_id: String,
+    part: Option<u32>,
+    malformed_part: bool,
+}
+
+fn extract_saved_meta(props: &Map<String, Value>) -> Option<SavedExtraMeta> {
+    let extra = props.get("okf:extra")?.as_object()?;
+    let str_field = |key: &str| -> Option<String> {
+        let raw = extra.get(key)?.as_str()?;
+        (!raw.trim().is_empty()).then(|| raw.to_owned())
+    };
+    let environment_id = str_field("t3_environment")?;
+    let project_id = str_field("t3_project")?;
+    let thread_id = str_field("t3_thread")?;
+    let (part, malformed_part) = match extra.get("part") {
+        None | Some(Value::Null) => (None, false),
+        Some(Value::Number(n)) => match n
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|v| *v >= 1)
+        {
+            Some(p) => (Some(p), false),
+            None => (None, true),
+        },
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                match trimmed.parse::<u32>().ok().filter(|v| *v >= 1) {
+                    Some(p) => (Some(p), false),
+                    None => (None, true),
+                }
+            } else {
+                (None, true)
+            }
+        }
+        Some(_) => (None, true),
+    };
+    Some(SavedExtraMeta {
+        environment_id,
+        project_id,
+        thread_id,
+        part,
+        malformed_part,
+    })
+}
+
+struct VerifiedAboutTarget {
+    drive_id: Option<String>,
+    target_saved: Option<AboutSavedSelf>,
+}
+
+fn verify_about_target(
+    domain: &OpenDomain,
+    target_node_id: &str,
+) -> Result<VerifiedAboutTarget, AboutDriveError> {
+    let rows = domain
+        .source
+        .replica
+        .query(
+            "SELECT id, kind, title, lifecycle, merged_into_id, properties \
+             FROM kg_nodes WHERE graph = ?1 AND id = ?2",
+            &[json!(&domain.domain), json!(target_node_id)],
+        )
+        .map_err(|_| AboutDriveError::Unavailable)?;
+    if rows.len() != 1 {
+        return Err(AboutDriveError::Unavailable);
+    }
+    let row = &rows[0];
+    let id = row_text(row, "id");
+    let kind = row_text(row, "kind");
+    let lifecycle = row_text(row, "lifecycle");
+    let merged_into = row_text(row, "merged_into_id");
+    if id != target_node_id || lifecycle != "active" || !merged_into.is_empty() {
+        return Err(AboutDriveError::Unavailable);
+    }
+    let Some(props) = parse_node_properties(row.get("properties")) else {
+        return Err(AboutDriveError::Unavailable);
+    };
+
+    let locator_binding = classify_entry_locator(&domain.domain, &kind, &props);
+    if matches!(locator_binding, EntryLocatorBinding::Broken) {
+        return Err(AboutDriveError::Unavailable);
+    }
+
+    let by_node = match domain.source.replica.query(
+        "SELECT entry_id, node_kind FROM kg_file_refs WHERE graph = ?1 AND node_id = ?2",
+        &[json!(&domain.domain), json!(target_node_id)],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => Vec::new(),
+        Err(_) => return Err(AboutDriveError::Unavailable),
+    };
+    if by_node.len() > 1 {
+        return Err(AboutDriveError::Unavailable);
+    }
+
+    match (locator_binding, by_node.first()) {
+        (EntryLocatorBinding::None, None) => Ok(VerifiedAboutTarget {
+            drive_id: None,
+            target_saved: None,
+        }),
+        (
+            EntryLocatorBinding::Valid {
+                entry_id,
+                entry_kind,
+            },
+            Some(ref_row),
+        ) => {
+            if row_text(ref_row, "entry_id") != entry_id || row_text(ref_row, "node_kind") != kind {
+                return Err(AboutDriveError::Unavailable);
+            }
+            let by_entry = domain
+                .source
+                .replica
+                .query(
+                    "SELECT node_id, node_kind FROM kg_file_refs \
+                     WHERE graph = ?1 AND entry_id = ?2",
+                    &[json!(&domain.domain), json!(&entry_id)],
+                )
+                .map_err(|_| AboutDriveError::Unavailable)?;
+            if by_entry.len() != 1
+                || row_text(&by_entry[0], "node_id") != target_node_id
+                || row_text(&by_entry[0], "node_kind") != kind
+            {
+                return Err(AboutDriveError::Unavailable);
+            }
+            let entry = domain
+                .manifest
+                .entry(&entry_id)
+                .map_err(|_| AboutDriveError::Unavailable)?
+                .ok_or(AboutDriveError::Unavailable)?;
+            let drive_id = live_visible_entry_drive(domain, &entry, entry_kind)
+                .map_err(|_| AboutDriveError::Unavailable)?
+                .ok_or(AboutDriveError::Unavailable)?;
+            let target_saved = (entry_kind == EntryKind::File && is_markdown_name(&entry.name))
+                .then(|| extract_saved_meta(&props))
+                .flatten()
+                .map(|saved| AboutSavedSelf {
+                    environment_id: saved.environment_id,
+                    project_id: saved.project_id,
+                    thread_id: saved.thread_id,
+                });
+            Ok(VerifiedAboutTarget {
+                drive_id: Some(drive_id),
+                target_saved,
+            })
+        }
+        // Broken file/folder binding: NEVER downgrade to graph-only.
+        (EntryLocatorBinding::Valid { .. }, None)
+        | (EntryLocatorBinding::None, Some(_))
+        | (EntryLocatorBinding::Broken, _) => Err(AboutDriveError::Unavailable),
+    }
+}
+
+fn query_about_edge_candidates(
+    source: &Source,
+    target_node_id: &str,
+    cancelled: &AtomicBool,
+) -> Result<(Vec<String>, bool), AboutDriveError> {
+    const EDGE_SQL: &str = "SELECT DISTINCT n.id \
+         FROM kg_edges e \
+         JOIN kg_nodes n ON n.graph = e.graph AND n.id = e.from_id \
+         WHERE e.to_id = ?1 \
+           AND e.type = 'okf:links_to' \
+           AND e.graph = ?2 \
+           AND e.lifecycle = 'active' \
+           AND n.kind = 'Resource' \
+           AND n.lifecycle = 'active' \
+           AND (n.merged_into_id IS NULL OR n.merged_into_id = '') \
+           AND n.id != ?1 \
+           AND json_valid(n.properties) \
+           AND json_type(n.properties, '$.\"okf:extra\".\"t3_environment\"') = 'text' \
+           AND length(trim(json_extract(n.properties, '$.\"okf:extra\".\"t3_environment\"'))) > 0 \
+           AND json_type(n.properties, '$.\"okf:extra\".\"t3_project\"') = 'text' \
+           AND length(trim(json_extract(n.properties, '$.\"okf:extra\".\"t3_project\"'))) > 0 \
+           AND json_type(n.properties, '$.\"okf:extra\".\"t3_thread\"') = 'text' \
+           AND length(trim(json_extract(n.properties, '$.\"okf:extra\".\"t3_thread\"'))) > 0 \
+         ORDER BY n.id ASC \
+         LIMIT ?3";
+
+    if cancelled.load(Ordering::Acquire) {
+        return Err(AboutDriveError::Cancelled);
+    }
+    let sentinel_limit = ABOUT_CANDIDATE_CAP + 1;
+    let rows = match source.replica.query(
+        EDGE_SQL,
+        &[
+            json!(target_node_id),
+            json!(&source.database),
+            json!(sentinel_limit),
+        ],
+    ) {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return Ok((Vec::new(), false)),
+        Err(_) => return Err(AboutDriveError::Unavailable),
+    };
+    if cancelled.load(Ordering::Acquire) {
+        return Err(AboutDriveError::Cancelled);
+    }
+    let partial = rows.len() > ABOUT_CANDIDATE_CAP;
+    let mut ids = Vec::with_capacity(rows.len().min(ABOUT_CANDIDATE_CAP));
+    for row in rows.into_iter().take(ABOUT_CANDIDATE_CAP) {
+        let id = row_text(&row, "id");
+        if !id.is_empty() && id != target_node_id {
+            ids.push(id);
+        }
+    }
+    Ok((ids, partial))
+}
+
+fn verify_about_candidates(
+    domain: &OpenDomain,
+    target_node_id: &str,
+    target_drive_id: Option<&str>,
+    about_ids: &[String],
+    edge_ids: &[String],
+    cancelled: &AtomicBool,
+    partial: &mut bool,
+) -> Result<Vec<AboutDriveCandidate>, AboutDriveError> {
+    let mut relations: BTreeMap<&str, AboutDriveRelation> = BTreeMap::new();
+    for id in edge_ids {
+        if id != target_node_id {
+            relations.insert(id.as_str(), AboutDriveRelation::LinksHere);
+        }
+    }
+    // Prefer `About` when a saved node appears in both `t3_about` and `okf:links_to`.
+    for id in about_ids {
+        if id != target_node_id {
+            relations.insert(id.as_str(), AboutDriveRelation::About);
+        }
+    }
+    if relations.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let ordered_ids: Vec<&str> = relations.keys().copied().collect();
+
+    // Batch-fetch current `kg_nodes` rows.
+    let mut node_rows: HashMap<String, Map<String, Value>> =
+        HashMap::with_capacity(ordered_ids.len());
+    for chunk in ordered_ids.chunks(ABOUT_SQL_BATCH_SIZE) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let encoded = json!(chunk).to_string();
+        let rows = domain
+            .source
+            .replica
+            .query(
+                "SELECT id, kind, title, lifecycle, merged_into_id, properties \
+                 FROM kg_nodes \
+                 WHERE graph = ?1 AND id IN (SELECT value FROM json_each(?2))",
+                &[json!(&domain.domain), json!(encoded)],
+            )
+            .map_err(|_| AboutDriveError::Unavailable)?;
+        for row in rows {
+            let id = row_text(&row, "id");
+            if !id.is_empty() {
+                node_rows.insert(id, row);
+            }
+        }
+    }
+
+    // Batch-fetch forward `kg_file_refs` (`node_id -> entry_id`).
+    let mut refs_by_node: HashMap<String, Vec<(String, String)>> =
+        HashMap::with_capacity(ordered_ids.len());
+    for chunk in ordered_ids.chunks(ABOUT_SQL_BATCH_SIZE) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let encoded = json!(chunk).to_string();
+        let rows = match domain.source.replica.query(
+            "SELECT entry_id, node_id, node_kind \
+             FROM kg_file_refs \
+             WHERE graph = ?1 AND node_id IN (SELECT value FROM json_each(?2))",
+            &[json!(&domain.domain), json!(encoded)],
+        ) {
+            Ok(rows) => rows,
+            Err(error) if absent_graph_table(&error) => return Ok(Vec::new()),
+            Err(_) => return Err(AboutDriveError::Unavailable),
+        };
+        for row in rows {
+            let node_id = row_text(&row, "node_id");
+            let entry_id = row_text(&row, "entry_id");
+            let node_kind = row_text(&row, "node_kind");
+            if !node_id.is_empty() {
+                refs_by_node
+                    .entry(node_id)
+                    .or_default()
+                    .push((entry_id, node_kind));
+            }
+        }
+    }
+
+    struct PreliminaryCandidate {
+        node_id: String,
+        entry_id: String,
+        title: String,
+        saved: SavedExtraMeta,
+        relation: AboutDriveRelation,
+    }
+
+    let mut prelim: Vec<PreliminaryCandidate> = Vec::with_capacity(ordered_ids.len());
+    let mut unique_entries: Vec<String> = Vec::new();
+    let mut seen_entries: HashSet<String> = HashSet::new();
+
+    for id in &ordered_ids {
+        let Some(&relation) = relations.get(id) else {
+            continue;
+        };
+        if !is_ulid(id) {
+            *partial = true;
+            continue;
+        }
+        let Some(row) = node_rows.get(*id) else {
+            continue;
+        };
+        let kind = row_text(row, "kind");
+        let lifecycle = row_text(row, "lifecycle");
+        let merged_into = row_text(row, "merged_into_id");
+        if kind != "Resource" || lifecycle != "active" || !merged_into.is_empty() {
+            continue;
+        }
+        let Some(props) = parse_node_properties(row.get("properties")) else {
+            if relation == AboutDriveRelation::About {
+                *partial = true;
+            }
+            continue;
+        };
+        let EntryLocatorBinding::Valid {
+            entry_id,
+            entry_kind: EntryKind::File,
+        } = classify_entry_locator(&domain.domain, &kind, &props)
+        else {
+            continue;
+        };
+        let Some(fwd) = refs_by_node.get(*id) else {
+            continue;
+        };
+        if fwd.len() != 1 || fwd[0].0 != entry_id || fwd[0].1 != "Resource" {
+            continue;
+        }
+        let Some(saved) = extract_saved_meta(&props) else {
+            if relation == AboutDriveRelation::About {
+                *partial = true;
+            }
+            continue;
+        };
+        if seen_entries.insert(entry_id.clone()) {
+            unique_entries.push(entry_id.clone());
+        }
+        prelim.push(PreliminaryCandidate {
+            node_id: (*id).to_owned(),
+            entry_id,
+            title: row_text(row, "title"),
+            saved,
+            relation,
+        });
+    }
+
+    if prelim.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Batch-fetch reverse `kg_file_refs` (`entry_id -> node_id`).
+    let mut refs_by_entry: HashMap<String, Vec<(String, String)>> =
+        HashMap::with_capacity(unique_entries.len());
+    for chunk in unique_entries.chunks(ABOUT_SQL_BATCH_SIZE) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let encoded = json!(chunk).to_string();
+        let rows = domain
+            .source
+            .replica
+            .query(
+                "SELECT entry_id, node_id, node_kind \
+                 FROM kg_file_refs \
+                 WHERE graph = ?1 AND entry_id IN (SELECT value FROM json_each(?2))",
+                &[json!(&domain.domain), json!(encoded)],
+            )
+            .map_err(|_| AboutDriveError::Unavailable)?;
+        for row in rows {
+            let entry_id = row_text(&row, "entry_id");
+            let node_id = row_text(&row, "node_id");
+            let node_kind = row_text(&row, "node_kind");
+            if !entry_id.is_empty() {
+                refs_by_entry
+                    .entry(entry_id)
+                    .or_default()
+                    .push((node_id, node_kind));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(prelim.len());
+    for cand in prelim {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let Some(rev) = refs_by_entry.get(&cand.entry_id) else {
+            continue;
+        };
+        if rev.len() != 1 || rev[0].0 != cand.node_id || rev[0].1 != "Resource" {
+            continue;
+        }
+        let Some(entry) = domain
+            .manifest
+            .entry(&cand.entry_id)
+            .map_err(|_| AboutDriveError::Unavailable)?
+        else {
+            continue;
+        };
+        if !is_markdown_name(&entry.name) {
+            continue;
+        }
+        let Some(cand_drive_id) = live_visible_entry_drive(domain, &entry, EntryKind::File)
+            .map_err(|_| AboutDriveError::Unavailable)?
+        else {
+            continue;
+        };
+        if let Some(expected_drive) = target_drive_id {
+            if cand_drive_id != expected_drive {
+                continue;
+            }
+        }
+        if cand.saved.malformed_part {
+            *partial = true;
+        }
+        out.push(AboutDriveCandidate {
+            saved_node_id: cand.node_id,
+            drive_id: cand_drive_id,
+            environment_id: cand.saved.environment_id,
+            project_id: cand.saved.project_id,
+            thread_id: cand.saved.thread_id,
+            title: node_title_or_name(&cand.title, &entry.name),
+            part: cand.saved.part,
+            relation: cand.relation,
+        });
+    }
+
+    Ok(out)
 }
 
 fn resolve_file_request(

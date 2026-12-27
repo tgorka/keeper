@@ -360,6 +360,7 @@ async fn a_saved_conversation_is_clean_and_reads_as_keepers_own() {
             inherited: false,
             tool_calls: 0,
             attachments: Vec::new(),
+            about_subject: None,
         };
         let forged = "---\ntags: [about]\n---\n# Forged\n- ## Forged\nTitle\n===\nsee #about and \
                       #log\n[a [b]](javascript:x) \\<script>";
@@ -536,6 +537,7 @@ fn no_message_changes_what_keeper_reads() {
                 attachments: vec![render::name(&text(8)), render::name(&text(8))],
                 tool_calls: 2,
                 redacted: 0,
+                about_subject: None,
             })
             .collect();
         let meta = Meta {
@@ -2470,6 +2472,7 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
             token: "keeper://d/work/node/n_note".to_owned(),
             at_ms: 1_766_400_100_200,
         }],
+        explicit_subjects: Vec::new(),
         partial: false,
     };
     let fake_server = FakeCompanionServer::new(Script {
@@ -2940,6 +2943,7 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
                 at_ms: 1_766_400_100_400,
             },
         ],
+        explicit_subjects: Vec::new(),
         partial: false,
     };
     let fake_server = FakeCompanionServer::new(Script {
@@ -3960,9 +3964,11 @@ struct ScriptedT3State {
     worktree_root: String,
     pr_repo: String,
     pr_number: u64,
+    about_target_uri: Option<String>,
     inner: std::sync::Mutex<ScriptedThreadData>,
     events: tokio::sync::broadcast::Sender<Value>,
     subscribe_thread_calls: std::sync::atomic::AtomicUsize,
+    http_transcript_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl ScriptedT3State {
@@ -4059,7 +4065,12 @@ impl ScriptedT3State {
                             "creationSource": "web",
                             "createdAt": "2026-12-26T23:37:34.404Z",
                             "completedAt": "2026-12-26T23:37:34.404Z",
-                            "text": "Review keeper://d/work/node/n-note and keeper://d/work/path/notes/ada.md",
+                            "text": match &self.about_target_uri {
+                            Some(uri) => format!(
+                                "About \"CVAD2 Subject Target\" ({uri}):\n\nReview keeper://d/work/node/n-note and keeper://d/work/path/notes/ada.md"
+                            ),
+                            None => "Review keeper://d/work/node/n-note and keeper://d/work/path/notes/ada.md".to_owned(),
+                        },
                         },
                     },
                     {
@@ -4371,6 +4382,9 @@ async fn handle_scripted_t3_conn(mut stream: tokio::net::TcpStream, state: Arc<S
         .await;
     } else if path == "/api/orchestration/shell" {
         write_http_json(&mut stream, 200, &state.shell_snapshot()).await;
+    } else if path.contains("transcript") || path.contains("threads") {
+        state.http_transcript_calls.fetch_add(1, Ordering::SeqCst);
+        write_http_json(&mut stream, 404, &json!({})).await;
     } else {
         write_http_json(&mut stream, 404, &json!({})).await;
     }
@@ -4406,6 +4420,13 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
     const UNSAVED_THREAD_CANARY: &str = "cvad2-unsaved-thread-canary-7c1d";
     const UNSAVED_PR_REPO_CANARY: &str = "canaryorg/cvad2-unsaved-pr-repo";
     const UNSAVED_PR_NUMBER: u64 = 4242;
+    const ABOUT_TARGET_NODE: &str = "01JF0000000000000000000001";
+    const ABOUT_TARGET_ENTRY: &str = "01JF0000000000000000000101";
+    const SAVED_ABOUT_NODE: &str = "01JF0000000000000000000002";
+    const SAVED_ABOUT_ENTRY: &str = "01JF0000000000000000000102";
+    const SAVED_LINK_NODE: &str = "01JF0000000000000000000003";
+    const SAVED_LINK_ENTRY: &str = "01JF0000000000000000000103";
+    let about_target_uri = keeper_link_api::node_link("work", ABOUT_TARGET_NODE);
 
     // 1. Seed ALL domain data AND mount the drive cleanly BEFORE arming or starting follow.
     let dir = tempfile::tempdir().unwrap();
@@ -4458,6 +4479,36 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
             "file",
             "live",
         );
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            ABOUT_TARGET_ENTRY,
+            "dir_notes",
+            "subject-target.md",
+            "file",
+            "live",
+        );
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            SAVED_ABOUT_ENTRY,
+            "dir_notes",
+            "saved-about.md",
+            "file",
+            "live",
+        );
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            SAVED_LINK_ENTRY,
+            "dir_notes",
+            "saved-link.md",
+            "file",
+            "live",
+        );
 
         seed_kg_node(
             &conn,
@@ -4492,6 +4543,90 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
             None,
         );
         seed_kg_file_ref(&conn, "work", "f_person", "n-person", "Resource");
+
+        let target_props = json!({
+            "okf:type": "note",
+            "$locator": {"kind": "internal", "locator": format!("files:work/{ABOUT_TARGET_ENTRY}")},
+        })
+        .to_string();
+        seed_kg_node(
+            &conn,
+            "work",
+            ABOUT_TARGET_NODE,
+            "Resource",
+            "CVAD2 Subject Target",
+            &target_props,
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            ABOUT_TARGET_ENTRY,
+            ABOUT_TARGET_NODE,
+            "Resource",
+        );
+
+        let saved_about_props = json!({
+            "okf:type": "Chat Log",
+            "$locator": {"kind": "internal", "locator": format!("files:work/{SAVED_ABOUT_ENTRY}")},
+            "okf:extra": {
+                "t3_environment": "env-saved-ctrl",
+                "t3_project": "org/ctrl",
+                "t3_thread": "thread-saved-about-ctrl",
+                "part": 1,
+                "t3_about": [keeper_link_api::node_link("work", ABOUT_TARGET_NODE)],
+            },
+        })
+        .to_string();
+        seed_kg_node(
+            &conn,
+            "work",
+            SAVED_ABOUT_NODE,
+            "Resource",
+            "Saved About Control",
+            &saved_about_props,
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            SAVED_ABOUT_ENTRY,
+            SAVED_ABOUT_NODE,
+            "Resource",
+        );
+
+        let saved_link_props = json!({
+            "okf:type": "Chat Log",
+            "$locator": {"kind": "internal", "locator": format!("files:work/{SAVED_LINK_ENTRY}")},
+            "okf:extra": {
+                "t3_environment": "env-saved-ctrl",
+                "t3_project": "org/ctrl",
+                "t3_thread": "thread-saved-link-ctrl",
+                "part": 1,
+            },
+        })
+        .to_string();
+        seed_kg_node(
+            &conn,
+            "work",
+            SAVED_LINK_NODE,
+            "Resource",
+            "Saved Link Control",
+            &saved_link_props,
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", SAVED_LINK_ENTRY, SAVED_LINK_NODE, "Resource");
+        conn.execute(
+            "INSERT INTO kg_edges (id, graph, from_id, to_id, type, properties, lifecycle, \
+             revision, created_event_id, updated_event_id, author_actor, author_client, \
+             _syncular_version) VALUES ('01JF0000000000000000000201', 'work', ?1, ?2, \
+             'okf:links_to', '{}', 'active', '1', 'e1', 'e1', 'ana', 'dev1', 1)",
+            rusqlite::params![SAVED_LINK_NODE, ABOUT_TARGET_NODE],
+        )
+        .expect("seed okf:links_to edge");
     })
     .await;
 
@@ -4542,21 +4677,55 @@ async fn cv_ad2_neighbours_leaves_synced_tables_outbox_history_and_drive_untouch
     let before_graph_queue_bytes = read_optional_queue(&graph_queue_path);
     let servers_root = dir.path().join("hq").join("servers");
     let before_graph_queues = snapshot_queue_tree(&servers_root);
+    let collect_paths = |root: &Path| -> Vec<String> {
+        let mut paths = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            if let Ok(read) = std::fs::read_dir(&cur) {
+                for entry in read.flatten() {
+                    let p = entry.path();
+                    let rel = p
+                        .strip_prefix(root)
+                        .expect("under root")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    paths.push(rel);
+                    if p.is_dir() {
+                        stack.push(p);
+                    }
+                }
+            }
+        }
+        paths.sort();
+        paths
+    };
+    let before_hq_store_paths = collect_paths(&servers_root);
+    let marker_dir_before = snapshot_dir_tree(&canonical_drive.join(".keeper-sync"));
     cv_ad2_install_triggers(&audit_conn, &tables);
     assert!(cv_ad2_audit_rows(&audit_conn).is_empty());
 
     let (_, state_dir) = hq.files_state("work").expect("files_state");
     let local_db_path = keeper_files::Layout::under(&state_dir).local_db;
+    let before_state_dir_paths = collect_paths(&state_dir);
     let local_tables = vec!["drives".to_owned(), "meta".to_owned(), "seen".to_owned()];
     let snapshot_local_db = || {
+        let uri = format!(
+            "file:{}?mode=ro&immutable=1",
+            local_db_path.to_str().expect("utf8 local_db path")
+        );
         let conn = rusqlite::Connection::open_with_flags(
-            &local_db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            &uri,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
         )
-        .expect("open local_db ro");
+        .expect("open local_db ro immutable");
         cv_ad2_snapshot_tables(&conn, &local_tables)
     };
     let before_local_db = snapshot_local_db();
+    assert_eq!(
+        collect_paths(&state_dir),
+        before_state_dir_paths,
+        "immutable local_db snapshot itself must not create WAL/SHM sidecars"
+    );
 
     // 3. Start a real isolated loopback HTTP+WS scripted T3 server with a trusted
     //    `T3_HOME` + fake CLI script (outside world-writable `/tmp`), wired into
@@ -4608,6 +4777,7 @@ esac
         worktree_root: worktree_root_str,
         pr_repo: UNSAVED_PR_REPO_CANARY.to_owned(),
         pr_number: UNSAVED_PR_NUMBER,
+        about_target_uri: Some(about_target_uri),
         inner: std::sync::Mutex::new(ScriptedThreadData {
             sequence: 10,
             updated_at_ms: 1_766_400_100_000,
@@ -4616,6 +4786,7 @@ esac
         }),
         events: events_tx,
         subscribe_thread_calls: std::sync::atomic::AtomicUsize::new(0),
+        http_transcript_calls: std::sync::atomic::AtomicUsize::new(0),
     });
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -4695,8 +4866,26 @@ esac
     let slot = slot();
     let (store, _lock) = fill(slot, dir.path());
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    let snapshot_state_db_settings = || {
+        store
+            .sql(|conn| {
+                let mut stmt = conn.prepare("SELECT key, value FROM settings ORDER BY key")?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .expect("snapshot wire_settings")
+    };
+    let before_state_settings = snapshot_state_db_settings();
 
     let drives = Arc::new(HqDrives::default());
+    {
+        let c = clock.clone();
+        drives.set_about_clock(Some(Arc::new(move || c.now_ms())));
+    }
     let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
         ShellLink::new(),
@@ -4825,6 +5014,78 @@ esac
         }
     };
 
+    let about_input = || {
+        json!({
+            "server": crate::test_support::TEST_SERVER,
+            "domain": "work",
+            "nodeId": ABOUT_TARGET_NODE,
+        })
+    };
+    let last_about_rows =
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(work_replica.state().rows));
+    let call_about_node = |label: &'static str| {
+        let dispatcher = &dispatcher;
+        let clock = clock.clone();
+        let input = about_input();
+        let t3_state = Arc::clone(&t3_state);
+        let work_replica = Arc::clone(&work_replica);
+        let last_about_rows = Arc::clone(&last_about_rows);
+        async move {
+            for attempt in 0..4 {
+                let rows_before = work_replica.state().rows;
+                let prev_rows = last_about_rows.load(Ordering::SeqCst);
+                if rows_before > prev_rows {
+                    // `holding_linked`'s offline backoff ticked `rows`; advance
+                    // the deterministic clock past the 5 s `t3_about` rebuild
+                    // cooldown so saved controls are not transiently partial.
+                    clock.advance(5_100);
+                }
+                let sub_before = t3_state.subscribe_thread_calls.load(Ordering::SeqCst);
+                let http_before = t3_state.http_transcript_calls.load(Ordering::SeqCst);
+                match dispatcher
+                    .call(keeper_companion_api::ABOUT_NODE, input.clone())
+                    .await
+                {
+                    Ok(reply) => {
+                        assert_eq!(
+                            t3_state.subscribe_thread_calls.load(Ordering::SeqCst),
+                            sub_before,
+                            "{label}: companion.about_node must make ZERO subscribeThread calls"
+                        );
+                        assert_eq!(
+                            t3_state.http_transcript_calls.load(Ordering::SeqCst),
+                            http_before,
+                            "{label}: companion.about_node must make ZERO HTTP transcript calls"
+                        );
+                        let rows_after = work_replica.state().rows;
+                        last_about_rows.store(rows_after, Ordering::SeqCst);
+                        if reply["partial"] == true && rows_after > rows_before && attempt < 3 {
+                            clock.advance(5_100);
+                            continue;
+                        }
+                        return reply;
+                    }
+                    Err(err) if err.reason == "neighbours_busy" && attempt < 3 => {
+                        assert_eq!(
+                            t3_state.subscribe_thread_calls.load(Ordering::SeqCst),
+                            sub_before,
+                            "{label}: busy about_node must make ZERO subscribeThread calls"
+                        );
+                        let rows_after = work_replica.state().rows;
+                        assert!(
+                            rows_after > rows_before,
+                            "{label}: unexpected neighbours_busy without replica status tick (rows stayed {rows_before})"
+                        );
+                        last_about_rows.store(rows_after, Ordering::SeqCst);
+                        clock.advance(5_100);
+                    }
+                    Err(err) => panic!("{label}: {err:?}"),
+                }
+            }
+            unreachable!("bounded retry loop returns or panics");
+        }
+    };
+
     // 5a. Initial read through the real wire -> `keeper-t3` -> `Companion` -> `HqDrives`.
     let first = call_neighbours("initial companion.neighbours").await;
     assert_nonempty_neighbours(&first);
@@ -4833,6 +5094,45 @@ esac
         calls_after_initial >= 1,
         "opening wire subscribeThread snapshot must be read"
     );
+
+    // 5a-ii. Reverse `companion.about_node` on `ABOUT_TARGET_NODE` sees the
+    //        positive unsaved subject canary AND both saved control rows with ZERO T3 calls!
+    let about_connected = call_about_node("initial companion.about_node").await;
+    let about_rows = about_connected["rows"].as_array().expect("about rows");
+    assert!(
+        about_rows.iter().any(|r| {
+            r["environmentId"] == CV_AD2_ENV
+                && r["threadId"] == UNSAVED_THREAD_CANARY
+                && r["title"] == UNSAVED_TITLE_CANARY
+                && r["relation"] == "about"
+                && r["savedNodeId"].is_null()
+                && r["live"].is_object()
+        }),
+        "connected about_node must include positive unsaved live subject canary: {about_connected}"
+    );
+    assert!(
+        about_rows.iter().any(|r| {
+            r["threadId"] == "thread-saved-about-ctrl"
+                && r["relation"] == "about"
+                && r["savedNodeId"] == SAVED_ABOUT_NODE
+                && r["live"].is_null()
+        }),
+        "connected about_node must include saved t3_about control: {about_connected}"
+    );
+    assert!(
+        about_rows.iter().any(|r| {
+            r["threadId"] == "thread-saved-link-ctrl"
+                && r["relation"] == "links_here"
+                && r["savedNodeId"] == SAVED_LINK_NODE
+                && r["live"].is_null()
+        }),
+        "connected about_node must include saved okf:links_to control: {about_connected}"
+    );
+
+    // Repeat `companion.about_node` after 250 ms cooldown: still zero T3 calls!
+    clock.advance(500);
+    let about_repeat = call_about_node("repeat companion.about_node").await;
+    assert_eq!(about_repeat["rows"], about_connected["rows"]);
 
     // 5b. Refresh after live `thread.updated` over WS and cooldown advance.
     t3_state.bump_updated_at(1_766_400_200_000);
@@ -4846,6 +5146,18 @@ esac
     })
     .await
     .expect("updated row indexed over live WS");
+    // Invalidation: updated row evicted the unsaved subject until rechecked!
+    clock.advance(500);
+    let about_after_update = call_about_node("about_node after thread.updated invalidation").await;
+    assert!(
+        !about_after_update["rows"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .any(|r| r["threadId"] == UNSAVED_THREAD_CANARY),
+        "thread.updated must evict stale unsaved subject before recheck: {about_after_update}"
+    );
+
     clock.advance(35_000);
     let refreshed = call_neighbours("refreshed companion.neighbours").await;
     assert_nonempty_neighbours(&refreshed);
@@ -4873,7 +5185,8 @@ esac
     let settled = call_neighbours("neighbours after settle").await;
     assert_nonempty_neighbours(&settled);
 
-    // 5d. Disconnect (real CLI revoke) -> refused -> reconnect (real CLI issue) -> resolves.
+    // 5d. Disconnect (real CLI revoke) -> neighbours refused, while about_node
+    //     permits a fresh saved-only read with zero live unsaved canary -> reconnect -> resolves.
     dispatcher
         .call(keeper_companion_api::DISCONNECT, json!({}))
         .await
@@ -4892,6 +5205,20 @@ esac
             .is_err(),
         "neighbours refused while disconnected"
     );
+    clock.advance(500);
+    let about_disconnected = call_about_node("about_node saved-only while disconnected").await;
+    let disc_rows = about_disconnected["rows"].as_array().expect("disc rows");
+    assert_eq!(
+        disc_rows.len(),
+        2,
+        "only saved controls while disconnected: {about_disconnected}"
+    );
+    assert!(
+        disc_rows
+            .iter()
+            .all(|r| r["live"].is_null() && r["threadId"] != UNSAVED_THREAD_CANARY),
+        "disconnected about_node must omit live unsaved canary: {about_disconnected}"
+    );
 
     dispatcher
         .call(keeper_companion_api::CONNECT, json!({}))
@@ -4902,7 +5229,7 @@ esac
     let reconnected = call_neighbours("neighbours after reconnect").await;
     assert_nonempty_neighbours(&reconnected);
 
-    // 5e. Switch off -> refused -> reopen -> resolves.
+    // 5e. Switch off -> both neighbours and about_node refused -> reopen -> both resolve.
     store.set(crate::state::COMPANION_ENABLED, "0").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while companion.environment().is_some() {
@@ -4918,11 +5245,29 @@ esac
             .is_err(),
         "neighbours refused while switch is off"
     );
+    assert_eq!(
+        dispatcher
+            .call(keeper_companion_api::ABOUT_NODE, about_input())
+            .await
+            .expect_err("about_node refused while switch is off")
+            .reason,
+        "off"
+    );
     store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
     wait_until_live_indexed(&companion, UNSAVED_THREAD_CANARY).await;
     clock.advance(35_000);
     let reopened = call_neighbours("neighbours after switch reopen").await;
     assert_nonempty_neighbours(&reopened);
+    clock.advance(500);
+    let about_reopened = call_about_node("about_node after switch reopen").await;
+    assert!(
+        about_reopened["rows"]
+            .as_array()
+            .expect("reopened rows")
+            .iter()
+            .any(|r| r["threadId"] == UNSAVED_THREAD_CANARY && r["live"].is_object()),
+        "reopened about_node must include rechecked live subject: {about_reopened}"
+    );
 
     // 6. Shut down `follow_companion` COMPLETELY BEFORE running negative CV/AD-2 assertions!
     quit.send_replace(true);
@@ -4982,6 +5327,38 @@ esac
         snapshot_queue_tree(&servers_root),
         before_graph_queues,
         "all *.graph-queue files under hq/servers/ must remain byte-for-byte identical"
+    );
+    assert_eq!(
+        snapshot_state_db_settings(),
+        before_state_settings,
+        "wire/state.db settings must remain identical"
+    );
+    assert!(
+        StateHistory(Some(slot))
+            .consents(CV_AD2_ENV)
+            .expect("reads companion_consents")
+            .is_empty(),
+        "companion_consents must remain empty"
+    );
+    assert_eq!(
+        collect_paths(&servers_root),
+        before_hq_store_paths,
+        "hq/servers/ store paths and WAL/SHM inventory must remain identical"
+    );
+    assert_eq!(
+        collect_paths(&state_dir),
+        before_state_dir_paths,
+        "files state_dir store paths and WAL/SHM inventory must remain identical"
+    );
+    assert_eq!(
+        snapshot_dir_tree(&canonical_drive.join(".keeper-sync")),
+        marker_dir_before,
+        ".keeper-sync marker inventory must remain byte-for-byte identical"
+    );
+    assert_eq!(
+        t3_state.http_transcript_calls.load(Ordering::SeqCst),
+        0,
+        "zero HTTP transcript calls across the entire run"
     );
 
     // ── Isolated positive control (AFTER negative audit): real replica write
@@ -5099,6 +5476,7 @@ async fn explicit_companion_save_works_independently_over_real_hq_drives() {
                     inherited: false,
                     tool_calls: 0,
                     attachments: Vec::new(),
+                    about_subject: None,
                 }],
                 ..Transcript::default()
             }],
@@ -5382,6 +5760,7 @@ async fn watch_drives_bumps_drives_revision_on_parent_lifecycle_and_ignores_unre
         }],
         pulls: Vec::new(),
         note_tokens: Vec::new(),
+        explicit_subjects: Vec::new(),
         partial: false,
     };
     let server = FakeCompanionServer::new(Script {
@@ -5601,6 +5980,7 @@ async fn watch_drives_bumps_drives_revision_on_files_entry_sources_label_insert(
             token: "keeper://d/work/node/n_note".to_owned(),
             at_ms: 1_766_400_100_000,
         }],
+        explicit_subjects: Vec::new(),
         partial: false,
     };
     let server = FakeCompanionServer::new(Script {
@@ -6023,6 +6403,7 @@ async fn watch_drives_detects_same_length_position_3_rename_and_single_batch_lab
         }],
         pulls: Vec::new(),
         note_tokens: Vec::new(),
+        explicit_subjects: Vec::new(),
         partial: false,
     };
     let server = FakeCompanionServer::new(Script {
@@ -6660,6 +7041,7 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
         }],
         pulls: Vec::new(),
         note_tokens: Vec::new(),
+        explicit_subjects: Vec::new(),
         partial: false,
     };
     let fake_server = FakeCompanionServer::new(Script {
@@ -7077,6 +7459,7 @@ async fn watch_drives_invalidates_transient_foreground_mount_aba_and_pre_baselin
                     }],
                     pulls: Vec::new(),
                     note_tokens: Vec::new(),
+                    explicit_subjects: Vec::new(),
                     partial: false,
                 },
             );
@@ -7771,6 +8154,7 @@ async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_moun
         }],
         pulls: Vec::new(),
         note_tokens: Vec::new(),
+        explicit_subjects: Vec::new(),
         partial: false,
     };
     let fake_server = FakeCompanionServer::new(Script {
@@ -8029,4 +8413,2401 @@ async fn watch_drives_cancelled_foreground_stamp_does_not_overwrite_settled_moun
         .await
         .expect("follow_task timed out")
         .expect("follow_task join");
+}
+
+// ── Story 3.4 · `HqDrives::about_node` & end-to-end daemon proofs ──────────────
+
+/// Deterministic valid Crockford Base32 ULID ordered lexicographically by `n`.
+fn about_ulid(n: u64) -> String {
+    let id = format!("01JF00000000000000{n:08X}");
+    assert!(keeper_graph::protocol::is_ulid(&id), "{id}");
+    id
+}
+
+fn seed_kg_edge(
+    conn: &rusqlite::Connection,
+    domain: &str,
+    id: &str,
+    from_id: &str,
+    to_id: &str,
+    edge_type: &str,
+    lifecycle: &str,
+) {
+    conn.execute(
+        "INSERT INTO kg_edges (id, graph, from_id, to_id, type, properties, lifecycle, \
+         revision, created_event_id, updated_event_id, author_actor, author_client, \
+         _syncular_version) VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6, '1', 'e1', 'e1', 'ana', \
+         'dev1', 1)",
+        rusqlite::params![id, domain, from_id, to_id, edge_type, lifecycle],
+    )
+    .expect("seed kg_edge");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_saved_chat_node(
+    conn: &rusqlite::Connection,
+    domain: &str,
+    drive: &str,
+    parent_id: &str,
+    entry_id: &str,
+    file_name: &str,
+    node_id: &str,
+    title: &str,
+    env: &str,
+    project: &str,
+    thread: &str,
+    part: Option<u32>,
+    about_uris: &[String],
+) {
+    seed_file_entry(
+        conn, domain, drive, entry_id, parent_id, file_name, "file", "live",
+    );
+    let mut extra = serde_json::Map::new();
+    extra.insert("t3_environment".to_owned(), json!(env));
+    extra.insert("t3_project".to_owned(), json!(project));
+    extra.insert("t3_thread".to_owned(), json!(thread));
+    if let Some(p) = part {
+        extra.insert("part".to_owned(), json!(p));
+    }
+    if !about_uris.is_empty() {
+        extra.insert("t3_about".to_owned(), json!(about_uris));
+    }
+    let props = json!({
+        "okf:type": "Chat Log",
+        "$locator": {"kind": "internal", "locator": format!("files:{domain}/{entry_id}")},
+        "okf:extra": Value::Object(extra),
+    })
+    .to_string();
+    seed_kg_node(
+        conn, domain, node_id, "Resource", title, &props, "active", None,
+    );
+    seed_kg_file_ref(conn, domain, entry_id, node_id, "Resource");
+}
+
+/// Real SQLite Syncular replica opener with network transport disabled so
+/// background offline-backoff retries cannot tick `replica.state().rows`
+/// during deterministic stamp / cache-reuse / cooldown assertions.
+struct QuietAboutOpener;
+
+impl keeper_ports::Opener for QuietAboutOpener {
+    fn open(
+        &self,
+        spec: keeper_ports::ReplicaSpec,
+    ) -> Result<Arc<dyn keeper_ports::Replica>, keeper_ports::ReplicaError> {
+        let had_units = !spec.units.is_empty();
+        let replica = keeper_replica::SyncularOpener
+            .open(keeper_ports::ReplicaSpec { link: None, ..spec })?;
+        if had_units {
+            // Drain the initial `subscribe_many` change batch before returning
+            // so a later `set_window` from `Hq::follow_windows` cannot bump
+            // `replica.state().rows` from 0 -> 1 mid-lookup.
+            replica.sync_now();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while replica.state().rows == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(replica)
+    }
+
+    fn remove(&self, replica: &Path) -> std::io::Result<()> {
+        keeper_replica::SyncularOpener.remove(replica)
+    }
+}
+
+async fn holding_quiet_linked_at(
+    server: &str,
+    dir: &Path,
+    domain: &str,
+    seed: impl FnOnce(&Path),
+) -> Arc<Hq> {
+    let hq = crate::test_support::holding_opened(
+        (server, "keeper-test"),
+        dir,
+        domain,
+        seed,
+        crate::test_support::Discovers::of(domain),
+        Arc::new(QuietAboutOpener),
+        Arc::new(keeper_hq_client::signin::NoAccount),
+    )
+    .await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while hq.domain_link(domain).is_none()
+        || !hq
+            .status()
+            .borrow()
+            .databases
+            .iter()
+            .any(|db| db.name == domain)
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{domain} was not linked"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hq
+}
+
+async fn holding_quiet_linked(dir: &Path, domain: &str, seed: impl FnOnce(&Path)) -> Arc<Hq> {
+    holding_quiet_linked_at(crate::test_support::TEST_SERVER, dir, domain, seed).await
+}
+
+/// Story 3.4: `HqDrives::about_node` over a real SQLite replica verifies:
+/// - same-drive vs cross-drive saved Chat Logs (`t3_about` + `okf:links_to`,
+///   preferring `About` when both match, excluding self and extracting `target_saved`)
+/// - directory targets (`Collection` with `okf:directory` + `kg_file_refs`, both
+///   nested folder and drive root)
+/// - genuine graph-only targets (`Concept`, external `$locator` `Resource`, and
+///   unbound `Collection`) admitting same-graph saved Chat Logs across drives
+/// - strict rejection of broken file/folder bindings (NEVER downgraded to graph-only),
+///   non-ULID ids, deleted/labelled/reserved/cyclic entries, non-Markdown candidates,
+///   archived/non-`okf:links_to`/outgoing edges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn about_node_drives_physical_drives_directories_graph_only_and_broken_bindings() {
+    let server = crate::test_support::TEST_SERVER;
+
+    let root1_id = about_ulid(10);
+    let root2_id = about_ulid(11);
+    let root_logs_id = about_ulid(12);
+    let dir_notes_1 = about_ulid(20);
+    let dir_notes_2 = about_ulid(21);
+    let dir_del = about_ulid(22);
+    let dir_cyc_a = about_ulid(23);
+    let dir_cyc_b = about_ulid(24);
+
+    // Entry IDs
+    let e_target_file = about_ulid(100);
+    let e_target_saved_self = about_ulid(101);
+    let e_saved_about_d1 = about_ulid(102);
+    let e_saved_link_d1 = about_ulid(103);
+    let e_saved_both_d1 = about_ulid(104);
+    let e_saved_other_drive = about_ulid(105);
+    let e_saved_non_md = about_ulid(106);
+    let e_saved_deleted = about_ulid(107);
+    let e_saved_labelled = about_ulid(108);
+    let e_saved_reserved = about_ulid(109);
+    let e_target_deleted = about_ulid(110);
+    let e_target_labelled = about_ulid(111);
+    let e_target_reserved = about_ulid(112);
+    let e_target_under_del = about_ulid(113);
+    let e_target_cyclic = about_ulid(114);
+    let e_target_ambig_a = about_ulid(115);
+    let e_target_ambig_b = about_ulid(116);
+    let e_target_no_ref = about_ulid(117);
+    let e_target_no_loc = about_ulid(118);
+
+    // Node IDs
+    let n_target_file = about_ulid(200);
+    let n_target_dir = about_ulid(201);
+    let n_target_root_dir = about_ulid(202);
+    let n_target_graph_only = about_ulid(203);
+    let n_target_external = about_ulid(204);
+    let n_target_pure_coll = about_ulid(205);
+    let n_target_saved_self = about_ulid(206);
+
+    let n_saved_about_d1 = about_ulid(300);
+    let n_saved_link_d1 = about_ulid(301);
+    let n_saved_both_d1 = about_ulid(302);
+    let n_saved_other_drive = about_ulid(303);
+    let n_saved_non_md = about_ulid(304);
+    let n_saved_deleted = about_ulid(305);
+    let n_saved_labelled = about_ulid(306);
+    let n_saved_reserved = about_ulid(307);
+    let n_saved_archived_edge = about_ulid(308);
+    let n_saved_other_edge = about_ulid(309);
+    let e_saved_archived_edge = about_ulid(120);
+    let e_saved_other_edge = about_ulid(121);
+
+    // Broken target node IDs
+    let n_broken_missing_ref = about_ulid(400);
+    let n_broken_missing_loc = about_ulid(401);
+    let n_broken_res_to_dir = about_ulid(402);
+    let n_broken_coll_to_file = about_ulid(403);
+    let n_broken_root_profile_dir = about_ulid(404);
+    let n_broken_bad_files_prefix = about_ulid(405);
+    let n_broken_wrong_domain_loc = about_ulid(406);
+    let n_broken_deleted = about_ulid(407);
+    let n_broken_labelled = about_ulid(408);
+    let n_broken_reserved = about_ulid(409);
+    let n_broken_under_del = about_ulid(410);
+    let n_broken_cyclic = about_ulid(411);
+    let n_broken_ambig = about_ulid(412);
+    let n_archived_target = about_ulid(413);
+    let n_merged_target = about_ulid(414);
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("the replica");
+        let drives_json = json!([
+            {"name": "files", "root_id": &root1_id},
+            {"name": "second", "root_id": &root2_id},
+            {"name": keeper_files_api::RESERVED_DRIVE, "root_id": &root_logs_id},
+        ])
+        .to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .expect("files_head");
+
+        // Roots & directories
+        seed_file_entry(
+            &conn, "work", "files", &root1_id, &root1_id, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "second", &root2_id, &root2_id, "second", "dir", "live",
+        );
+        seed_file_entry(
+            &conn,
+            "work",
+            keeper_files_api::RESERVED_DRIVE,
+            &root_logs_id,
+            &root_logs_id,
+            keeper_files_api::RESERVED_DRIVE,
+            "dir",
+            "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &dir_notes_1, &root1_id, "notes", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "second", &dir_notes_2, &root2_id, "notes", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &dir_del, &root1_id, "deleted-dir", "dir", "deleted",
+        );
+        // Cyclic directory pair (`dir_cyc_a <-> dir_cyc_b`)
+        seed_file_entry(
+            &conn, "work", "files", &dir_cyc_a, &dir_cyc_b, "cyc-a", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &dir_cyc_b, &dir_cyc_a, "cyc-b", "dir", "live",
+        );
+
+        // Target file node on `files`
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_file,
+            &dir_notes_1,
+            "target.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target_file,
+            "Resource",
+            "Target Note",
+            &json!({
+                "okf:type": "note",
+                "$locator": {"kind": "internal", "locator": format!("files:work/{e_target_file}")},
+            })
+            .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_target_file, &n_target_file, "Resource");
+
+        // Directory target (`dir_notes_1`) + drive root target (`root1_id`)
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target_dir,
+            "Collection",
+            "Notes Folder",
+            &json!({"okf:directory": format!("files:work/{dir_notes_1}")}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &dir_notes_1, &n_target_dir, "Collection");
+
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target_root_dir,
+            "Collection",
+            "Files Root",
+            &json!({"okf:directory": format!("files:work/{root1_id}")}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &root1_id, &n_target_root_dir, "Collection");
+
+        // Genuine graph-only targets
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target_graph_only,
+            "Concept",
+            "Graph Concept",
+            "{}",
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target_external,
+            "Resource",
+            "External Web Spec",
+            &json!({"$locator": {"kind": "external", "locator": "https://example.org/spec"}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target_pure_coll,
+            "Collection",
+            "Topic Collection",
+            "{}",
+            "active",
+            None,
+        );
+
+        // Saved Chat Log target (to test self-exclusion + `target_saved`)
+        let uri_self = keeper_link_api::node_link("work", &n_target_saved_self);
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_target_saved_self,
+            "self-chat.md",
+            &n_target_saved_self,
+            "Self Chat Log",
+            "env-1",
+            "proj-self",
+            "thread-self",
+            Some(1),
+            std::slice::from_ref(&uri_self),
+        );
+        // Self-loop edge too — must never appear in candidates!
+        seed_kg_edge(
+            &conn,
+            "work",
+            &about_ulid(900),
+            &n_target_saved_self,
+            &n_target_saved_self,
+            "okf:links_to",
+            "active",
+        );
+
+        // Saved Chat Logs referencing our targets
+        let uri_file = keeper_link_api::node_link("work", &n_target_file);
+        let uri_dir = keeper_link_api::node_link("work", &n_target_dir);
+        let uri_root = keeper_link_api::node_link("work", &n_target_root_dir);
+        let uri_graph = keeper_link_api::node_link("work", &n_target_graph_only);
+        let uri_ext = keeper_link_api::node_link("work", &n_target_external);
+        let uri_coll = keeper_link_api::node_link("work", &n_target_pure_coll);
+
+        // 1. Saved Chat Log on `files` via `t3_about` -> references file, dir, root, graph-only, ext, coll
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_saved_about_d1,
+            "chat-about.md",
+            &n_saved_about_d1,
+            "About Chat D1",
+            "env-1",
+            "p1",
+            "t-about-d1",
+            Some(1),
+            &[
+                uri_file.clone(),
+                uri_dir.clone(),
+                uri_root.clone(),
+                uri_graph.clone(),
+                uri_ext.clone(),
+                uri_coll.clone(),
+            ],
+        );
+
+        // 2. Saved Chat Log on `files` via `okf:links_to` ONLY (no `t3_about`)
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_saved_link_d1,
+            "chat-link.md",
+            &n_saved_link_d1,
+            "Link Chat D1",
+            "env-1",
+            "p1",
+            "t-link-d1",
+            Some(2),
+            &[],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            &about_ulid(901),
+            &n_saved_link_d1,
+            &n_target_file,
+            "okf:links_to",
+            "active",
+        );
+
+        // 3. Saved Chat Log on `files` with BOTH `t3_about` AND `okf:links_to` -> prefers `About`!
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_saved_both_d1,
+            "chat-both.md",
+            &n_saved_both_d1,
+            "Both Chat D1",
+            "env-1",
+            "p1",
+            "t-both-d1",
+            Some(1),
+            std::slice::from_ref(&uri_file),
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            &about_ulid(902),
+            &n_saved_both_d1,
+            &n_target_file,
+            "okf:links_to",
+            "active",
+        );
+
+        // 4. Saved Chat Log on `second` physical drive -> excluded for `files` targets,
+        //    admitted for graph-only targets!
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "second",
+            &dir_notes_2,
+            &e_saved_other_drive,
+            "chat-second.md",
+            &n_saved_other_drive,
+            "Other Drive Chat",
+            "env-2",
+            "p2",
+            "t-other-drive",
+            Some(1),
+            &[
+                uri_file.clone(),
+                uri_dir.clone(),
+                uri_graph.clone(),
+            ],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            &about_ulid(903),
+            &n_saved_other_drive,
+            &n_target_file,
+            "okf:links_to",
+            "active",
+        );
+
+        // 5. Invalid candidate controls (non-Markdown, deleted, labelled, reserved, archived edge, non-links_to edge, inverse outgoing edge)
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_saved_non_md,
+            "chat.txt",
+            &n_saved_non_md,
+            "Non Markdown",
+            "env-1",
+            "p1",
+            "t-non-md",
+            Some(1),
+            std::slice::from_ref(&uri_file),
+        );
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_saved_deleted,
+            "deleted-chat.md",
+            &n_saved_deleted,
+            "Deleted Chat",
+            "env-1",
+            "p1",
+            "t-deleted",
+            Some(1),
+            std::slice::from_ref(&uri_file),
+        );
+        conn.execute(
+            "UPDATE files_entries SET lifecycle = 'deleted' WHERE id = ?1",
+            [&e_saved_deleted],
+        )
+        .unwrap();
+
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_saved_labelled,
+            "labelled-chat.md",
+            &n_saved_labelled,
+            "Labelled Chat",
+            "env-1",
+            "p1",
+            "t-labelled",
+            Some(1),
+            std::slice::from_ref(&uri_file),
+        );
+        conn.execute(
+            "INSERT INTO files_entry_sources (id, domain, revision, sources, author_actor, \
+             author_client, _syncular_version) VALUES (?1, 'work', 'r1', '[\"src\"]', 'ana', \
+             'dev1', 1)",
+            [&e_saved_labelled],
+        )
+        .unwrap();
+
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            keeper_files_api::RESERVED_DRIVE,
+            &root_logs_id,
+            &e_saved_reserved,
+            "reserved-chat.md",
+            &n_saved_reserved,
+            "Reserved Chat",
+            "env-1",
+            "p1",
+            "t-reserved",
+            Some(1),
+            std::slice::from_ref(&uri_file),
+        );
+
+        // Archived edge + non-`okf:links_to` edge + inverse outgoing edge
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_saved_archived_edge,
+            "archived-edge.md",
+            &n_saved_archived_edge,
+            "Archived Edge Chat",
+            "env-1",
+            "p1",
+            "t-arch-edge",
+            Some(1),
+            &[],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            &about_ulid(904),
+            &n_saved_archived_edge,
+            &n_target_file,
+            "okf:links_to",
+            "archived",
+        );
+
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &dir_notes_1,
+            &e_saved_other_edge,
+            "other-edge.md",
+            &n_saved_other_edge,
+            "Other Edge Chat",
+            "env-1",
+            "p1",
+            "t-other-edge",
+            Some(1),
+            &[],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            &about_ulid(905),
+            &n_saved_other_edge,
+            &n_target_file,
+            "contains",
+            "active",
+        );
+        // Inverse edge (target -> saved): must NOT qualify!
+        seed_kg_edge(
+            &conn,
+            "work",
+            &about_ulid(906),
+            &n_target_file,
+            &n_saved_other_edge,
+            "okf:links_to",
+            "active",
+        );
+
+        // ── Broken file/folder target controls (MUST NEVER downgrade to graph-only!) ──
+        // 1. `$locator` present, `kg_file_refs` missing
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_no_ref,
+            &dir_notes_1,
+            "no-ref.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_missing_ref,
+            "Resource",
+            "Missing Ref",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target_no_ref}")}}).to_string(),
+            "active",
+            None,
+        );
+
+        // 2. `kg_file_refs` present, `$locator` missing
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_no_loc,
+            &dir_notes_1,
+            "no-loc.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_missing_loc,
+            "Resource",
+            "Missing Loc",
+            "{}",
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &e_target_no_loc,
+            &n_broken_missing_loc,
+            "Resource",
+        );
+
+        // 3. `Resource` pointing at a `dir` entry
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_res_to_dir,
+            "Resource",
+            "Resource To Dir",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{dir_notes_2}")}}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &dir_notes_2,
+            &n_broken_res_to_dir,
+            "Resource",
+        );
+
+        // 4. `Collection` with `okf:directory` pointing at a `file` entry
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_coll_to_file,
+            "Collection",
+            "Coll To File",
+            &json!({"okf:directory": format!("files:work/{e_target_no_ref}")}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &e_target_no_ref,
+            &n_broken_coll_to_file,
+            "Collection",
+        );
+
+        // 5. Root Collection carrying BOTH `okf:profile_version` and `okf:directory`
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_root_profile_dir,
+            "Collection",
+            "Root With Dir",
+            &json!({
+                "okf:profile_version": 5,
+                "okf:directory": format!("files:work/{root2_id}"),
+            })
+            .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &root2_id,
+            &n_broken_root_profile_dir,
+            "Collection",
+        );
+
+        // 6. Malformed `files:` locator & wrong domain locator
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_bad_files_prefix,
+            "Resource",
+            "Bad Files Locator",
+            &json!({"$locator": {"kind": "internal", "locator": "files:work/not-a-ulid"}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_wrong_domain_loc,
+            "Resource",
+            "Wrong Domain Locator",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:other/{e_target_file}")}}).to_string(),
+            "active",
+            None,
+        );
+
+        // 7. Deleted, labelled, reserved, under-deleted-dir, cyclic, ambiguous file targets
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_deleted,
+            &dir_notes_1,
+            "del.md",
+            "file",
+            "deleted",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_deleted,
+            "Resource",
+            "Del Target",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target_deleted}")}}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &e_target_deleted,
+            &n_broken_deleted,
+            "Resource",
+        );
+
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_labelled,
+            &dir_notes_1,
+            "lab.md",
+            "file",
+            "live",
+        );
+        conn.execute(
+            "INSERT INTO files_entry_sources (id, domain, revision, sources, author_actor, \
+             author_client, _syncular_version) VALUES (?1, 'work', 'r1', '[\"src\"]', 'ana', \
+             'dev1', 1)",
+            [&e_target_labelled],
+        )
+        .unwrap();
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_labelled,
+            "Resource",
+            "Lab Target",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target_labelled}")}}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &e_target_labelled,
+            &n_broken_labelled,
+            "Resource",
+        );
+
+        seed_file_entry(
+            &conn,
+            "work",
+            keeper_files_api::RESERVED_DRIVE,
+            &e_target_reserved,
+            &root_logs_id,
+            "res.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_reserved,
+            "Resource",
+            "Res Target",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target_reserved}")}}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &e_target_reserved,
+            &n_broken_reserved,
+            "Resource",
+        );
+
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_under_del,
+            &dir_del,
+            "under.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_under_del,
+            "Resource",
+            "Under Del",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target_under_del}")}}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &e_target_under_del,
+            &n_broken_under_del,
+            "Resource",
+        );
+
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_cyclic,
+            &dir_cyc_a,
+            "cyclic.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_cyclic,
+            "Resource",
+            "Cyclic Target",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target_cyclic}")}}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(
+            &conn,
+            "work",
+            &e_target_cyclic,
+            &n_broken_cyclic,
+            "Resource",
+        );
+
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_ambig_a,
+            &dir_notes_1,
+            "amb-a.md",
+            "file",
+            "live",
+        );
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target_ambig_b,
+            &dir_notes_1,
+            "amb-b.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_broken_ambig,
+            "Resource",
+            "Ambig Target",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target_ambig_a}")}}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_target_ambig_a, &n_broken_ambig, "Resource");
+        seed_kg_file_ref(&conn, "work", &e_target_ambig_b, &n_broken_ambig, "Resource");
+
+        // 8. Archived & merged targets
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_archived_target,
+            "Concept",
+            "Archived",
+            "{}",
+            "archived",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_merged_target,
+            "Concept",
+            "Merged",
+            "{}",
+            "active",
+            Some(&n_target_graph_only),
+        );
+    })
+    .await;
+
+    let drives = HqDrives::default();
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell);
+
+    let not_cancelled = AtomicBool::new(false);
+    let ask = |node_id: &str| {
+        drives.about_node(
+            &AboutDriveTarget {
+                server: server.to_owned(),
+                domain: "work".to_owned(),
+                node_id: node_id.to_owned(),
+            },
+            &not_cancelled,
+        )
+    };
+
+    // 1. Target file on `files`: gets ONLY same-drive live Markdown saved Chat Logs,
+    //    prefers `About` when both `t3_about` and `okf:links_to` match.
+    let file_reply = ask(&n_target_file).expect("file target succeeds");
+    assert!(!file_reply.partial);
+    assert!(file_reply.target_saved.is_none());
+    let summary: Vec<(&str, &str, Option<u32>, AboutDriveRelation)> = file_reply
+        .candidates
+        .iter()
+        .map(|c| {
+            (
+                c.saved_node_id.as_str(),
+                c.thread_id.as_str(),
+                c.part,
+                c.relation,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (
+                n_saved_about_d1.as_str(),
+                "t-about-d1",
+                Some(1),
+                AboutDriveRelation::About
+            ),
+            (
+                n_saved_link_d1.as_str(),
+                "t-link-d1",
+                Some(2),
+                AboutDriveRelation::LinksHere
+            ),
+            (
+                n_saved_both_d1.as_str(),
+                "t-both-d1",
+                Some(1),
+                AboutDriveRelation::About
+            ),
+        ]
+    );
+    assert!(file_reply
+        .candidates
+        .iter()
+        .all(|c| c.drive_id == "work/files"));
+
+    // 2. Directory target (`dir_notes_1`) & root directory target (`root1_id`):
+    //    verified via `okf:directory` + `kg_file_refs`, scoped strictly to `work/files`.
+    let dir_reply = ask(&n_target_dir).expect("directory target succeeds");
+    assert!(!dir_reply.partial);
+    assert_eq!(dir_reply.candidates.len(), 1);
+    assert_eq!(dir_reply.candidates[0].saved_node_id, n_saved_about_d1);
+
+    let root_reply = ask(&n_target_root_dir).expect("drive root directory target succeeds");
+    assert!(!root_reply.partial);
+    assert_eq!(root_reply.candidates.len(), 1);
+    assert_eq!(root_reply.candidates[0].saved_node_id, n_saved_about_d1);
+
+    // 3. Genuine graph-only targets (`Concept`, external `$locator`, pure `Collection`):
+    //    admit verified saved Chat Logs across BOTH `work/files` and `work/second`!
+    let graph_reply = ask(&n_target_graph_only).expect("graph-only concept succeeds");
+    assert!(!graph_reply.partial);
+    let graph_threads: Vec<(&str, &str)> = graph_reply
+        .candidates
+        .iter()
+        .map(|c| (c.drive_id.as_str(), c.thread_id.as_str()))
+        .collect();
+    assert_eq!(
+        graph_threads,
+        vec![
+            ("work/files", "t-about-d1"),
+            ("work/second", "t-other-drive"),
+        ]
+    );
+    let ext_reply = ask(&n_target_external).expect("external resource target succeeds");
+    assert_eq!(ext_reply.candidates.len(), 1);
+    let coll_reply = ask(&n_target_pure_coll).expect("pure collection target succeeds");
+    assert_eq!(coll_reply.candidates.len(), 1);
+
+    // 4. Saved Chat Log target returns `target_saved` and excludes self!
+    let self_reply = ask(&n_target_saved_self).expect("saved chat target succeeds");
+    assert!(self_reply.candidates.is_empty());
+    assert_eq!(
+        self_reply.target_saved,
+        Some(AboutSavedSelf {
+            environment_id: "env-1".to_owned(),
+            project_id: "proj-self".to_owned(),
+            thread_id: "thread-self".to_owned(),
+        })
+    );
+
+    // 5. EVERY broken file/folder binding, archived/merged target, and non-ULID MUST
+    //    fail closed with `Unavailable` (NEVER downgraded to graph-only!).
+    for broken_id in [
+        n_broken_missing_ref.as_str(),
+        n_broken_missing_loc.as_str(),
+        n_broken_res_to_dir.as_str(),
+        n_broken_coll_to_file.as_str(),
+        n_broken_root_profile_dir.as_str(),
+        n_broken_bad_files_prefix.as_str(),
+        n_broken_wrong_domain_loc.as_str(),
+        n_broken_deleted.as_str(),
+        n_broken_labelled.as_str(),
+        n_broken_reserved.as_str(),
+        n_broken_under_del.as_str(),
+        n_broken_cyclic.as_str(),
+        n_broken_ambig.as_str(),
+        n_archived_target.as_str(),
+        n_merged_target.as_str(),
+        "not-a-ulid",
+        "01JNODE0000000000000000001", // invalid Crockford base32 ('O')
+        &about_ulid(99999),           // missing node
+    ] {
+        assert_eq!(
+            ask(broken_id),
+            Err(AboutDriveError::Unavailable),
+            "expected Unavailable for {broken_id}"
+        );
+    }
+}
+
+/// Story 3.4: Authority, server matching, unbound/incomplete/`Left`/active-unmounted,
+/// closed WAL without sidecars, edge-only deletion, and binding-free admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn about_node_authority_servers_left_unmounted_incomplete_wal_and_edge_deletion() {
+    use keeper_files::local::LocalStore;
+
+    // 0. `companion.about_node` is binding-free (skips binding wait, never grants unbound access).
+    assert!(crate::headless::companion_binding_free(
+        keeper_companion_api::ABOUT_NODE
+    ));
+
+    let server = crate::test_support::TEST_SERVER;
+    let not_cancelled = AtomicBool::new(false);
+    let root1 = about_ulid(10);
+    let e_target = about_ulid(100);
+    let n_target = about_ulid(200);
+    let e_saved_link = about_ulid(101);
+    let n_saved_link = about_ulid(201);
+    let edge_id = about_ulid(900);
+
+    // 1. Unbound `HqDrives` -> Unavailable.
+    let drives = HqDrives::default();
+    let target = AboutDriveTarget {
+        server: server.to_owned(),
+        domain: "work".to_owned(),
+        node_id: n_target.clone(),
+    };
+    assert_eq!(
+        drives.about_node(&target, &not_cancelled),
+        Err(AboutDriveError::Unavailable)
+    );
+
+    // 2. Active UNMOUNTED domain (no `local_db` at all) supplies visible metadata cleanly!
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("the replica");
+        let drives_json = json!([{"name": "files", "root_id": &root1}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "work", "files", &root1, &root1, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &e_target, &root1, "doc.md", "file", "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target,
+            "Resource",
+            "Doc",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target}")}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_target, &n_target, "Resource");
+
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_saved_link,
+            "chat.md",
+            &n_saved_link,
+            "Linked Chat",
+            "env-1",
+            "p1",
+            "t-edge",
+            Some(1),
+            &[],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            &edge_id,
+            &n_saved_link,
+            &n_target,
+            "okf:links_to",
+            "active",
+        );
+    })
+    .await;
+
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell);
+
+    let (files_server, state_dir) = hq.files_state("work").expect("files_state");
+    let layout = keeper_files::Layout::under(&state_dir);
+    assert!(
+        !layout.local_db.exists(),
+        "active unmounted domain starts without local_db"
+    );
+
+    let unmounted_ok = drives
+        .about_node(&target, &not_cancelled)
+        .expect("active unmounted domain succeeds");
+    assert!(!unmounted_ok.partial);
+    assert_eq!(unmounted_ok.candidates.len(), 1);
+    assert_eq!(unmounted_ok.candidates[0].thread_id, "t-edge");
+    assert!(
+        !layout.local_db.exists(),
+        "about_node must never create local_db or infer a disk mount"
+    );
+
+    // 3. Wrong server / empty server / unknown domain -> Unavailable (no fallback!).
+    for wrong in [
+        AboutDriveTarget {
+            server: "https://other-hq.example".to_owned(),
+            domain: "work".to_owned(),
+            node_id: n_target.clone(),
+        },
+        AboutDriveTarget {
+            server: String::new(),
+            domain: "work".to_owned(),
+            node_id: n_target.clone(),
+        },
+        AboutDriveTarget {
+            server: server.to_owned(),
+            domain: "unknown".to_owned(),
+            node_id: n_target.clone(),
+        },
+    ] {
+        assert_eq!(
+            drives.about_node(&wrong, &not_cancelled),
+            Err(AboutDriveError::Unavailable)
+        );
+    }
+
+    // 4. Edge-only deletion immediately invalidates the `LinksHere` result!
+    hq.sources()[0]
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Delete {
+            table: "kg_edges".to_owned(),
+            row_id: edge_id.clone(),
+            base_version: None,
+        }])
+        .expect("delete okf:links_to edge");
+    let after_edge_del = drives
+        .about_node(&target, &not_cancelled)
+        .expect("succeeds after edge delete");
+    assert!(
+        after_edge_del.candidates.is_empty(),
+        "deleted edge must disappear immediately"
+    );
+
+    // 5. Incomplete binding (drive bound in `local_db` with missing marker) -> Unavailable!
+    let incomplete_dir = dir.path().join("incomplete-drive");
+    std::fs::create_dir_all(&incomplete_dir).unwrap();
+    {
+        let local = LocalStore::open(&layout.local_db, &files_server, "work").unwrap();
+        local.set_folder("files", &incomplete_dir).unwrap();
+        assert_eq!(
+            drives.about_node(&target, &not_cancelled),
+            Err(AboutDriveError::Unavailable),
+            "incomplete drive binding must fail closed"
+        );
+    }
+
+    // 6. Closed WAL store without valid cached binding -> fails closed `Unavailable`
+    //    AND creates ZERO `-shm` / sidecar files!
+    let wal_path = sidecar_path(&layout.local_db, "-wal");
+    let shm_path = sidecar_path(&layout.local_db, "-shm");
+    std::fs::write(&wal_path, b"synthetic-wal-canary").unwrap();
+    let _ = std::fs::remove_file(&shm_path);
+    keeper_files::read_only::clear_bindings_cache();
+    let db_bytes_before = std::fs::read(&layout.local_db).unwrap();
+    let wal_bytes_before = std::fs::read(&wal_path).unwrap();
+    assert_eq!(
+        drives.about_node(&target, &not_cancelled),
+        Err(AboutDriveError::Unavailable),
+        "closed WAL store without cached binding must fail closed"
+    );
+    assert!(!shm_path.exists(), "must not create -shm sidecar");
+    assert_eq!(std::fs::read(&layout.local_db).unwrap(), db_bytes_before);
+    assert_eq!(std::fs::read(&wal_path).unwrap(), wal_bytes_before);
+    let _ = std::fs::remove_file(&wal_path);
+
+    // 7. `Left` domain -> Unavailable!
+    {
+        let local = LocalStore::open(&layout.local_db, &files_server, "work").unwrap();
+        local.mark_left().unwrap();
+        assert_eq!(
+            drives.about_node(&target, &not_cancelled),
+            Err(AboutDriveError::Unavailable),
+            "Left domain must fail closed"
+        );
+    }
+
+    // 8. Duplicate-domain servers: a second server (`http://127.0.0.1:10`) holding
+    //    the SAME domain `"work"` and SAME `node_id` stays strictly isolated; rebinding
+    //    clears the prior server's cached map and refuses the old server!
+    let server_b = "http://127.0.0.1:10";
+    let dir_b = tempfile::tempdir().unwrap();
+    let e_saved_b = about_ulid(102);
+    let n_saved_b = about_ulid(202);
+    let target_uri = keeper_link_api::node_link("work", &n_target);
+    let hq_b = holding_quiet_linked_at(server_b, dir_b.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("server b replica");
+        let drives_json = json!([{"name": "files", "root_id": &root1}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "work", "files", &root1, &root1, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &e_target, &root1, "doc.md", "file", "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target,
+            "Resource",
+            "Server B Doc",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target}")}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_target, &n_target, "Resource");
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_saved_b,
+            "server-b-chat.md",
+            &n_saved_b,
+            "Server B Chat",
+            "env-b",
+            "p-b",
+            "t-server-b",
+            Some(1),
+            std::slice::from_ref(&target_uri),
+        );
+    })
+    .await;
+    let shell_b: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq_b), dir_b.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell_b);
+    assert!(
+        !drives.has_cached_about_map(),
+        "switching servers must clear cached about_map immediately"
+    );
+    assert_eq!(
+        drives.about_node(&target, &not_cancelled),
+        Err(AboutDriveError::Unavailable),
+        "old server must be refused once bound to server B"
+    );
+    let server_b_reply = drives
+        .about_node(
+            &AboutDriveTarget {
+                server: server_b.to_owned(),
+                domain: "work".to_owned(),
+                node_id: n_target,
+            },
+            &not_cancelled,
+        )
+        .expect("server B resolves its own same-domain node");
+    assert!(!server_b_reply.partial);
+    assert_eq!(server_b_reply.candidates.len(), 1);
+    assert_eq!(server_b_reply.candidates[0].thread_id, "t-server-b");
+}
+
+/// Story 3.4: Shut/closing directory (`keeper_keyed::is_dir_shut`) refuses
+/// `HqDrives::about_node` and clears cached `t3_about` map (isolated nextest process).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn about_node_refuses_when_keyed_dir_is_shut_or_closing() {
+    let server = crate::test_support::TEST_SERVER;
+    let not_cancelled = AtomicBool::new(false);
+    let n_target = about_ulid(200);
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("the replica");
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target,
+            "Concept",
+            "Shut Test",
+            "{}",
+            "active",
+            None,
+        );
+    })
+    .await;
+    let drives = HqDrives::default();
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(shell);
+
+    let target = AboutDriveTarget {
+        server: server.to_owned(),
+        domain: "work".to_owned(),
+        node_id: n_target,
+    };
+    let ok = drives
+        .about_node(&target, &not_cancelled)
+        .expect("succeeds before keyed lock");
+    assert!(ok.candidates.is_empty());
+    assert!(drives.has_cached_about_map());
+
+    // Lock the data directory via `keeper_keyed::begin().locked(...)`.
+    let device = keeper_keyed::Device::new(dir.path(), &["keeper.db"]);
+    let _keyed = keeper_keyed::begin()
+        .expect("begin keyed")
+        .locked(&device)
+        .expect("lock dir");
+    let (_, state_dir) = hq.files_state("work").expect("files_state");
+    assert!(keeper_keyed::is_dir_shut(&state_dir));
+
+    assert_eq!(
+        drives.about_node(&target, &not_cancelled),
+        Err(AboutDriveError::Unavailable),
+        "shut directory must refuse about_node"
+    );
+    assert!(
+        !drives.has_cached_about_map(),
+        "shut transition must clear cached about_map"
+    );
+}
+
+/// Story 3.4: Lazy bounded per-source `t3_about` map reuse, cache clear on
+/// stamp/rebind, 5 s rebuild cooldown during churn (partial without stale
+/// metadata), 8 KiB per-array cut sentinel, malformed `t3_about`, 64-candidate
+/// caps on both sources, 8,192-row keyset scan cap, cancellation between
+/// batches, and stale rejection on movement before final post-check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn about_node_lazy_map_cache_reuse_clear_cooldown_caps_cuts_and_cancellation() {
+    let server = crate::test_support::TEST_SERVER;
+    let not_cancelled = AtomicBool::new(false);
+
+    // ── Part 1: Reuse, cache clear, 5 s cooldown, rebind/stamp movement, 8 KiB cut & malformed ──
+    let root1 = about_ulid(10);
+    let e_a = about_ulid(100);
+    let n_a = about_ulid(200);
+    let e_b = about_ulid(101);
+    let n_b = about_ulid(201);
+    let e_saved_about = about_ulid(102);
+    let n_saved_about = about_ulid(202);
+    let e_saved_link = about_ulid(103);
+    let n_saved_link = about_ulid(203);
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("the replica");
+        let drives_json = json!([{"name": "files", "root_id": &root1}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "work", "files", &root1, &root1, "files", "dir", "live",
+        );
+        for (eid, nid, name) in [(&e_a, &n_a, "a.md"), (&e_b, &n_b, "b.md")] {
+            seed_file_entry(&conn, "work", "files", eid, &root1, name, "file", "live");
+            seed_kg_node(
+                &conn,
+                "work",
+                nid,
+                "Resource",
+                name,
+                &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{eid}")}})
+                    .to_string(),
+                "active",
+                None,
+            );
+            seed_kg_file_ref(&conn, "work", eid, nid, "Resource");
+        }
+        let uri_a = keeper_link_api::node_link("work", &n_a);
+        let uri_b = keeper_link_api::node_link("work", &n_b);
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_saved_about,
+            "about.md",
+            &n_saved_about,
+            "About Both",
+            "env-1",
+            "p1",
+            "t-about",
+            Some(1),
+            &[uri_a, uri_b],
+        );
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_saved_link,
+            "link.md",
+            &n_saved_link,
+            "Link A",
+            "env-1",
+            "p1",
+            "t-link",
+            Some(1),
+            &[],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            &about_ulid(900),
+            &n_saved_link,
+            &n_a,
+            "okf:links_to",
+            "active",
+        );
+    })
+    .await;
+
+    let clock_ms = Arc::new(AtomicU64::new(10_000));
+    let drives = Arc::new(HqDrives::default());
+    {
+        let c = Arc::clone(&clock_ms);
+        drives.set_about_clock(Some(Arc::new(move || c.load(Ordering::SeqCst))));
+    }
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(Arc::clone(&shell));
+
+    let target_a = AboutDriveTarget {
+        server: server.to_owned(),
+        domain: "work".to_owned(),
+        node_id: n_a.clone(),
+    };
+    let target_b = AboutDriveTarget {
+        server: server.to_owned(),
+        domain: "work".to_owned(),
+        node_id: n_b.clone(),
+    };
+
+    // Cold read on target A builds once (`builds == 1`), returns both `About` + `LinksHere`.
+    let r1 = drives
+        .about_node(&target_a, &not_cancelled)
+        .expect("cold A");
+    assert!(!r1.partial);
+    assert_eq!(r1.candidates.len(), 2);
+    assert_eq!(drives.about_map_build_count(), 1);
+    assert!(drives.has_cached_about_map());
+
+    // Second target B on SAME stamp reuses cached map (`builds` stays 1)!
+    let r2 = drives
+        .about_node(&target_b, &not_cancelled)
+        .expect("warm B");
+    assert!(!r2.partial);
+    assert_eq!(r2.candidates.len(), 1);
+    assert_eq!(r2.candidates[0].saved_node_id, n_saved_about);
+    assert_eq!(drives.about_map_build_count(), 1);
+
+    // Source churn at t = 12_000 (2 s < 5 s cooldown): advance replica `rows`!
+    clock_ms.store(12_000, Ordering::SeqCst);
+    let mut churn_node = serde_json::Map::new();
+    churn_node.insert("id".to_owned(), json!(about_ulid(777)));
+    churn_node.insert("graph".to_owned(), json!("work"));
+    churn_node.insert("kind".to_owned(), json!("Concept"));
+    churn_node.insert("title".to_owned(), json!("Churn"));
+    churn_node.insert("description".to_owned(), Value::Null);
+    churn_node.insert("description_source_id".to_owned(), Value::Null);
+    churn_node.insert("properties".to_owned(), json!("{}"));
+    churn_node.insert("lifecycle".to_owned(), json!("active"));
+    churn_node.insert("merged_into_id".to_owned(), Value::Null);
+    churn_node.insert("revision".to_owned(), json!("1"));
+    churn_node.insert("lifecycle_revision".to_owned(), json!("1"));
+    churn_node.insert("created_event_id".to_owned(), json!("e2"));
+    churn_node.insert("updated_event_id".to_owned(), json!("e2"));
+    churn_node.insert("author_actor".to_owned(), json!("ana"));
+    churn_node.insert("author_client".to_owned(), json!("dev1"));
+    hq.sources()[0]
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "kg_nodes".to_owned(),
+            values: churn_node,
+            base_version: None,
+        }])
+        .expect("churn mutate");
+
+    // During 5 s cooldown: stale map is discarded, NO rebuild happens, returns ONLY
+    // verified `okf:links_to` edge with `partial = true`!
+    let cooling = drives
+        .about_node(&target_a, &not_cancelled)
+        .expect("cooldown returns verified edge as partial");
+    assert!(cooling.partial, "cooldown must set partial = true");
+    assert_eq!(
+        drives.about_map_build_count(),
+        1,
+        "no rebuild during 5 s cooldown"
+    );
+    assert!(!drives.has_cached_about_map(), "stale map discarded");
+    assert_eq!(cooling.candidates.len(), 1);
+    assert_eq!(cooling.candidates[0].saved_node_id, n_saved_link);
+    assert_eq!(
+        cooling.candidates[0].relation,
+        AboutDriveRelation::LinksHere
+    );
+
+    // Past 5 s cooldown (t = 15_001): rebuilds cleanly (`builds == 2`)!
+    clock_ms.store(15_001, Ordering::SeqCst);
+    let rebuilt = drives
+        .about_node(&target_a, &not_cancelled)
+        .expect("rebuilt after 5 s cooldown");
+    assert!(!rebuilt.partial);
+    assert_eq!(drives.about_map_build_count(), 2);
+    assert_eq!(rebuilt.candidates.len(), 2);
+
+    // Rebind (`set_shell`) clears cached map immediately!
+    drives.set_shell(Arc::clone(&shell));
+    assert!(!drives.has_cached_about_map());
+
+    // Movement during final post-check (`about_after_scan_hook`) returns `Stale`!
+    {
+        let drives_hook = Arc::clone(&drives);
+        let shell_hook = Arc::clone(&shell);
+        drives.set_about_after_scan_hook(Some(Arc::new(move || {
+            drives_hook.set_shell(Arc::clone(&shell_hook));
+        })));
+    }
+    assert_eq!(
+        drives.about_node(&target_a, &not_cancelled),
+        Err(AboutDriveError::Stale),
+        "rebind before post-check must return Stale"
+    );
+    drives.set_about_after_scan_hook(None);
+
+    // Oversized (> 8 KiB) `t3_about` array triggers SQL `__cut__` sentinel & `partial = true`;
+    // malformed `t3_about` also sets `partial = true` without crashing.
+    clock_ms.store(30_000, Ordering::SeqCst);
+    let huge_uris: Vec<String> = (10_000..10_220)
+        .map(|i| keeper_link_api::node_link("work", &about_ulid(i)))
+        .collect();
+    assert!(serde_json::to_string(&huge_uris).unwrap().len() > 8_192);
+    let mut oversized_row = serde_json::Map::new();
+    oversized_row.insert("id".to_owned(), json!(about_ulid(800)));
+    oversized_row.insert("graph".to_owned(), json!("work"));
+    oversized_row.insert("kind".to_owned(), json!("Resource"));
+    oversized_row.insert("title".to_owned(), json!("Huge t3_about"));
+    oversized_row.insert("description".to_owned(), Value::Null);
+    oversized_row.insert("description_source_id".to_owned(), Value::Null);
+    oversized_row.insert(
+        "properties".to_owned(),
+        json!(json!({"okf:extra": {"t3_about": huge_uris}}).to_string()),
+    );
+    oversized_row.insert("lifecycle".to_owned(), json!("active"));
+    oversized_row.insert("merged_into_id".to_owned(), Value::Null);
+    oversized_row.insert("revision".to_owned(), json!("1"));
+    oversized_row.insert("lifecycle_revision".to_owned(), json!("1"));
+    oversized_row.insert("created_event_id".to_owned(), json!("e3"));
+    oversized_row.insert("updated_event_id".to_owned(), json!("e3"));
+    oversized_row.insert("author_actor".to_owned(), json!("ana"));
+    oversized_row.insert("author_client".to_owned(), json!("dev1"));
+    hq.sources()[0]
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "kg_nodes".to_owned(),
+            values: oversized_row,
+            base_version: None,
+        }])
+        .expect("insert >8KiB t3_about node");
+
+    let cut_reply = drives
+        .about_node(&target_a, &not_cancelled)
+        .expect("cut array sets partial");
+    assert!(
+        cut_reply.partial,
+        ">8 KiB t3_about array must set partial = true"
+    );
+    assert_eq!(cut_reply.candidates.len(), 2);
+
+    // ── Part 2: 64-candidate caps on BOTH `okf:links_to` and `t3_about` ──
+    let cap_dir = tempfile::tempdir().unwrap();
+    let cap_root = about_ulid(10);
+    let cap_target_edge = about_ulid(50);
+    let cap_target_about = about_ulid(51);
+    let cap_hq = holding_quiet_linked(cap_dir.path(), "work", |path| {
+        let mut conn = rusqlite::Connection::open(path).expect("replica");
+        let tx = conn.transaction().unwrap();
+        let drives_json = json!([{"name": "files", "root_id": &cap_root}]).to_string();
+        tx.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &tx, "work", "files", &cap_root, &cap_root, "files", "dir", "live",
+        );
+        seed_kg_node(
+            &tx,
+            "work",
+            &cap_target_edge,
+            "Concept",
+            "Edge Cap",
+            "{}",
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &tx,
+            "work",
+            &cap_target_about,
+            "Concept",
+            "About Cap",
+            "{}",
+            "active",
+            None,
+        );
+        let uri_about = keeper_link_api::node_link("work", &cap_target_about);
+        for i in 0..65_u64 {
+            let eid_e = about_ulid(1_000 + i);
+            let nid_e = about_ulid(2_000 + i);
+            seed_saved_chat_node(
+                &tx,
+                "work",
+                "files",
+                &cap_root,
+                &eid_e,
+                &format!("edge-{i}.md"),
+                &nid_e,
+                &format!("Edge {i}"),
+                "env-1",
+                "p1",
+                &format!("t-edge-{i}"),
+                Some(1),
+                &[],
+            );
+            seed_kg_edge(
+                &tx,
+                "work",
+                &about_ulid(3_000 + i),
+                &nid_e,
+                &cap_target_edge,
+                "okf:links_to",
+                "active",
+            );
+
+            let eid_a = about_ulid(4_000 + i);
+            let nid_a = about_ulid(5_000 + i);
+            seed_saved_chat_node(
+                &tx,
+                "work",
+                "files",
+                &cap_root,
+                &eid_a,
+                &format!("about-{i}.md"),
+                &nid_a,
+                &format!("About {i}"),
+                "env-1",
+                "p1",
+                &format!("t-about-{i}"),
+                Some(1),
+                std::slice::from_ref(&uri_about),
+            );
+        }
+        tx.commit().unwrap();
+    })
+    .await;
+    let cap_drives = HqDrives::default();
+    let cap_shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&cap_hq), cap_dir.path())),
+        ShellLink::new(),
+    ));
+    cap_drives.set_shell(cap_shell);
+
+    let edge_cap_reply = cap_drives
+        .about_node(
+            &AboutDriveTarget {
+                server: server.to_owned(),
+                domain: "work".to_owned(),
+                node_id: cap_target_edge,
+            },
+            &not_cancelled,
+        )
+        .expect("edge cap reply");
+    assert_eq!(edge_cap_reply.candidates.len(), ABOUT_CANDIDATE_CAP);
+    assert!(
+        edge_cap_reply.partial,
+        "65 incoming edges must set partial = true"
+    );
+
+    let about_cap_reply = cap_drives
+        .about_node(
+            &AboutDriveTarget {
+                server: server.to_owned(),
+                domain: "work".to_owned(),
+                node_id: cap_target_about,
+            },
+            &not_cancelled,
+        )
+        .expect("about cap reply");
+    assert_eq!(about_cap_reply.candidates.len(), ABOUT_CANDIDATE_CAP);
+    assert!(
+        about_cap_reply.partial,
+        "65 t3_about hits must set partial = true"
+    );
+
+    // ── Part 3: 8,192-row keyset scan cap + cooperative cancellation between batches ──
+    let big_dir = tempfile::tempdir().unwrap();
+    let big_target = about_ulid(1);
+    let big_hq = holding_quiet_linked(big_dir.path(), "work", |path| {
+        let mut conn = rusqlite::Connection::open(path).expect("replica");
+        let tx = conn.transaction().unwrap();
+        let mut stmt = tx
+            .prepare(
+                "INSERT INTO kg_nodes (id, graph, kind, title, description, \
+                 description_source_id, properties, lifecycle, merged_into_id, revision, \
+                 lifecycle_revision, created_event_id, updated_event_id, author_actor, \
+                 author_client, _syncular_version) VALUES (?1, 'work', 'Concept', 'Row', \
+                 NULL, NULL, '{}', 'active', NULL, '1', '1', 'e1', 'e1', 'ana', 'dev1', 1)",
+            )
+            .unwrap();
+        for i in 1..=8_200_u64 {
+            stmt.execute([about_ulid(i)]).unwrap();
+        }
+        drop(stmt);
+        tx.commit().unwrap();
+    })
+    .await;
+    let big_drives = HqDrives::default();
+    let big_shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&big_hq), big_dir.path())),
+        ShellLink::new(),
+    ));
+    big_drives.set_shell(big_shell);
+
+    let big_target_req = AboutDriveTarget {
+        server: server.to_owned(),
+        domain: "work".to_owned(),
+        node_id: big_target,
+    };
+
+    // Cooperative cancellation after first batch (batch_idx == 0) stops scan early!
+    let cancel_mid = Arc::new(AtomicBool::new(false));
+    let batches_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let cancel = Arc::clone(&cancel_mid);
+        let seen = Arc::clone(&batches_seen);
+        big_drives.set_about_batch_hook(Some(Arc::new(move |idx| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                cancel.store(true, Ordering::Release);
+            }
+        })));
+    }
+    assert_eq!(
+        big_drives.about_node(&big_target_req, &cancel_mid),
+        Err(AboutDriveError::Cancelled),
+        "cancellation between keyset batches must return Cancelled"
+    );
+    assert_eq!(
+        batches_seen.load(Ordering::SeqCst),
+        1,
+        "must stop immediately after batch 0 without scanning remaining 31 batches"
+    );
+    assert!(
+        !big_drives.has_cached_about_map(),
+        "cancelled scan must never populate cache"
+    );
+    big_drives.set_about_batch_hook(None);
+
+    // Clear cooldown via fresh clock, run full bounded scan -> hits 8,192-row cap -> `partial = true`!
+    big_drives.set_about_clock(Some(Arc::new(|| 100_000)));
+    let capped_scan = big_drives
+        .about_node(&big_target_req, &not_cancelled)
+        .expect("8,192-row cap completes cleanly");
+    assert!(
+        capped_scan.partial,
+        "exceeding 8,192 visited rows must set partial = true"
+    );
+}
+
+/// Story 3.4: End-to-end `Companion` + `Runtime` + `LocalDispatcher` + `HqDrives`
+/// proofs:
+/// - Cold saved lookup succeeds when T3 is enabled & disconnected (zero T3 calls)
+/// - 100 node selections / reverse `companion.about_node` reads and retries add
+///   ZERO T3 subscriptions, HTTP transcripts, or linked calls
+/// - Thread removal, archive fence, and completion with unchanged `updatedAtMs`
+///   evict live subject evidence immediately
+/// - Rebind during final check and stale coalesced leader/waiter refuse cleanly
+/// - Shared 2 s deadline returns `UNAVAILABLE/about_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation() {
+    use keeper_ports::companion::{
+        AboutSubjectLink, CompanionError, FinishedRun, NeighbourFacts, WorktreeBase,
+    };
+    use keeper_runtime::Runtime;
+    use keeper_runtime_api::ErrorCode;
+    use keeper_testkit::companion::{FakeClock, ENVIRONMENT as FAKE_ENV};
+
+    let server = crate::test_support::TEST_SERVER;
+    let root1 = about_ulid(10);
+    let e_target = about_ulid(100);
+    let n_target = about_ulid(200);
+    let e_saved = about_ulid(101);
+    let n_saved = about_ulid(201);
+    let target_uri = keeper_link_api::node_link("work", &n_target);
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("replica");
+        let drives_json = json!([{"name": "files", "root_id": &root1}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "work", "files", &root1, &root1, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &e_target, &root1, "spec.md", "file", "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target,
+            "Resource",
+            "Spec Note",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target}")}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_target, &n_target, "Resource");
+
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_saved,
+            "saved-chat.md",
+            &n_saved,
+            "Offline Saved Chat",
+            "env-saved",
+            "org/repo",
+            "t-saved-1",
+            Some(1),
+            std::slice::from_ref(&target_uri),
+        );
+    })
+    .await;
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+
+    let clock = FakeClock::at(100_000);
+    let drives = Arc::new(HqDrives::default());
+    {
+        let c = clock.clone();
+        drives.set_about_clock(Some(Arc::new(move || c.now_ms())));
+    }
+    let shell: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    ));
+    drives.set_shell(Arc::clone(&shell));
+
+    // 1. Cold saved lookup succeeds while T3 is enabled & disconnected (NotRunning),
+    //    making ZERO T3 server calls!
+    let offline_server = FakeCompanionServer::new(Script {
+        facts: Err(CompanionError::NotRunning),
+        ..Script::default()
+    });
+    let offline_companion = Companion::new(Lent {
+        server: Some(Arc::new(offline_server.clone())),
+        switch: Arc::new(StateSwitch(Some(slot))),
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::new(clock.clone()),
+        history: Arc::new(StateHistory(Some(slot))),
+        drives: Arc::clone(&drives) as Arc<dyn Drives>,
+    });
+    let (_, offline_disp) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![
+            keeper_runtime::app_module(),
+            Arc::new(CompanionModule::new(Arc::clone(&offline_companion))),
+        ],
+    )
+    .expect("offline runtime");
+
+    let about_in = json!({
+        "server": server,
+        "domain": "work",
+        "nodeId": n_target,
+    });
+    let cold_offline = offline_disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+        .await
+        .expect("cold saved-only lookup succeeds when T3 disconnected");
+    assert_eq!(cold_offline["partial"], false);
+    assert_eq!(cold_offline["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(cold_offline["rows"][0]["threadId"], "t-saved-1");
+    assert_eq!(cold_offline["rows"][0]["savedNodeId"], n_saved);
+    assert!(cold_offline["rows"][0]["live"].is_null());
+    assert!(
+        offline_server.calls().is_empty(),
+        "cold offline about_node must make ZERO T3 calls: {:?}",
+        offline_server.calls()
+    );
+
+    // 2. Connected companion with live unsaved subject:
+    //    verify 100 reverse reads + retries add ZERO T3 calls, then verify
+    //    completion with unchanged `updatedAtMs`, archive fence, thread removal,
+    //    rebind during final check, stale coalesced leader/waiter, and timeout!
+    let live_tid = "t-live-race";
+    let make_live_row =
+        |active: bool, finished: Option<FinishedRun>, archived_at: Option<u64>| ThreadRecord {
+            id: live_tid.to_owned(),
+            project_id: "p1".to_owned(),
+            title: "Live Race Thread".to_owned(),
+            active,
+            finished,
+            archived_at_ms: archived_at,
+            updated_at_ms: 500_000,
+            created_at_ms: 400_000,
+            ..ThreadRecord::default()
+        };
+    let subject_link = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: n_target.clone(),
+        uri: target_uri.clone(),
+    };
+    let fake = FakeCompanionServer::new(Script {
+        projects: vec![ProjectRecord {
+            id: "p1".to_owned(),
+            title: "Proj 1".to_owned(),
+            workspace_root: None,
+            pinned_at_ms: None,
+            archived: false,
+        }],
+        threads: vec![make_live_row(true, None, None)],
+        neighbour_facts: std::collections::BTreeMap::from([(
+            live_tid.to_owned(),
+            NeighbourFacts {
+                worktree: WorktreeBase::Absent,
+                checkpoint_files: Vec::new(),
+                pulls: Vec::new(),
+                note_tokens: Vec::new(),
+                explicit_subjects: vec![subject_link],
+                partial: false,
+            },
+        )]),
+        ..Script::connected()
+    });
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(fake.clone())),
+        switch: Arc::new(StateSwitch(Some(slot))),
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::new(clock.clone()),
+        history: Arc::new(StateHistory(Some(slot))),
+        drives: Arc::clone(&drives) as Arc<dyn Drives>,
+    });
+    let (_, disp) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![
+            keeper_runtime::app_module(),
+            Arc::new(CompanionModule::new(Arc::clone(&companion))),
+        ],
+    )
+    .expect("connected runtime");
+
+    companion.probe().await.expect("probe");
+    companion.listing(|l| {
+        l.replace(
+            keeper_ports::companion::Snapshot {
+                environment_id: FAKE_ENV.to_owned(),
+                sequence: 1,
+                projects: vec![ProjectRecord {
+                    id: "p1".to_owned(),
+                    title: "Proj 1".to_owned(),
+                    workspace_root: None,
+                    pinned_at_ms: None,
+                    archived: false,
+                }],
+                threads: vec![make_live_row(true, None, None)],
+                older_settled: 0,
+            },
+            100_000,
+        );
+        l.set_live(true, 100_000);
+    });
+
+    // Populate live subject evidence via one `companion.neighbours` check.
+    disp.call(
+        keeper_companion_api::NEIGHBOURS,
+        json!({"environmentId": FAKE_ENV, "threadId": live_tid}),
+    )
+    .await
+    .expect("seed live subject via neighbours");
+
+    // 2a. ZERO T3 CALLS PROOF: 100 node selections / reverse reads + retries!
+    let calls_before_100 = fake.calls().len();
+    for i in 0..100 {
+        if i % 5 == 4 {
+            // Trigger cooldown busy refusal without advancing clock (still zero T3 calls!).
+            let busy = disp
+                .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+                .await
+                .expect_err("cooldown busy");
+            assert_eq!(busy.reason, "neighbours_busy");
+            continue;
+        }
+        clock.advance(500);
+        let vm = disp
+            .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+            .await
+            .expect("about_node ok");
+        assert_eq!(vm["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(vm["rows"][0]["threadId"], live_tid);
+        assert_eq!(vm["rows"][0]["live"]["state"], "working");
+        assert_eq!(vm["rows"][1]["threadId"], "t-saved-1");
+    }
+    assert_eq!(
+        fake.calls().len(),
+        calls_before_100,
+        "100 reverse about_node reads and retries must add ZERO T3 subscriptions/transcripts/linked calls"
+    );
+
+    // 2b. Completion with UNCHANGED `updatedAtMs` (`active: true -> false`,
+    //     `finished: Some(...)`) invalidates the live subject immediately
+    //     on freshness verification inside `companion.about_node`!
+    let finished_row = make_live_row(
+        false,
+        Some(FinishedRun {
+            id: "run-99".to_owned(),
+            ended_at_ms: 500_000,
+        }),
+        None,
+    );
+    companion.listing(|l| {
+        l.apply(
+            2,
+            keeper_ports::companion::Change::Row(Box::new(finished_row)),
+            100_500,
+        );
+    });
+    clock.advance(500);
+    let after_finish = disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+        .await
+        .expect("after completion with unchanged updatedAtMs");
+    assert_eq!(
+        after_finish["rows"].as_array().unwrap().len(),
+        1,
+        "completion with unchanged updatedAtMs must evict live subject: {after_finish}"
+    );
+    assert_eq!(after_finish["rows"][0]["threadId"], "t-saved-1");
+
+    // 2c. Re-seed live subject, then verify ARCHIVE FENCE evicts it!
+    clock.advance(35_000);
+    disp.call(
+        keeper_companion_api::NEIGHBOURS,
+        json!({"environmentId": FAKE_ENV, "threadId": live_tid}),
+    )
+    .await
+    .expect("re-seed live subject");
+    clock.advance(500);
+    let before_arch = disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+        .await
+        .expect("before archive");
+    assert_eq!(before_arch["rows"].as_array().unwrap().len(), 2);
+
+    // Move thread out of active listing into archived shelf via real `companion.threads`
+    // (`shelf: archived`), advancing the listing sequence and archive fence!
+    fake.script(|s| {
+        s.threads.clear();
+        s.archived = vec![make_live_row(false, None, Some(101_000))];
+    });
+    companion.listing(|l| {
+        l.apply(
+            3,
+            keeper_ports::companion::Change::RowGone(live_tid.to_owned()),
+            101_000,
+        );
+    });
+    let archived_page = disp
+        .call(keeper_companion_api::THREADS, json!({"shelf": "archived"}))
+        .await
+        .expect("load archived shelf");
+    assert_eq!(archived_page["rows"].as_array().unwrap().len(), 1);
+    clock.advance(500);
+    let after_arch = disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+        .await
+        .expect("after archive fence");
+    assert_eq!(
+        after_arch["rows"].as_array().unwrap().len(),
+        1,
+        "archive transition must evict active-sourced live subject: {after_arch}"
+    );
+
+    // 2d. Seed live subject while archived, then remove thread completely from archive
+    //     -> must disappear immediately!
+    clock.advance(35_000);
+    disp.call(
+        keeper_companion_api::NEIGHBOURS,
+        json!({"environmentId": FAKE_ENV, "threadId": live_tid}),
+    )
+    .await
+    .expect("seed archived subject");
+    clock.advance(500);
+    let archived_about = disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+        .await
+        .expect("archived subject visible");
+    assert_eq!(archived_about["rows"].as_array().unwrap().len(), 2);
+
+    fake.script(|s| {
+        s.archived.clear();
+    });
+    companion.listing(|l| {
+        l.apply(
+            4,
+            keeper_ports::companion::Change::RowGone("other-bump".to_owned()),
+            102_000,
+        );
+    });
+    let _ = disp
+        .call(keeper_companion_api::THREADS, json!({"shelf": "archived"}))
+        .await
+        .expect("refresh empty archived shelf");
+    clock.advance(500);
+    let after_remove = disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+        .await
+        .expect("after thread removal");
+    assert_eq!(after_remove["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(after_remove["rows"][0]["threadId"], "t-saved-1");
+
+    // 2e. Rebind during final check -> `REFUSED/neighbours_busy`!
+    clock.advance(500);
+    {
+        let drives_hook = Arc::clone(&drives);
+        let shell_hook = Arc::clone(&shell);
+        drives.set_about_after_scan_hook(Some(Arc::new(move || {
+            drives_hook.set_shell(Arc::clone(&shell_hook));
+        })));
+    }
+    let rebind_err = disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+        .await
+        .expect_err("rebind during final check must fail");
+    assert_eq!(rebind_err.code, ErrorCode::Refused);
+    assert_eq!(rebind_err.reason, "neighbours_busy");
+    drives.set_about_after_scan_hook(None);
+
+    // 2f. Stale coalesced leader + waiter: pause leader inside blocking scan,
+    //     join identical waiter, trigger `neighbours_rebound` -> BOTH fail cleanly!
+    struct ReleaseGateOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            cvar.notify_all();
+        }
+    }
+    clock.advance(500);
+    let entered_tx = Arc::new(std::sync::Mutex::new(
+        None::<tokio::sync::oneshot::Sender<()>>,
+    ));
+    let (tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    *entered_tx.lock().unwrap() = Some(tx);
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let _release_gate = ReleaseGateOnDrop(Arc::clone(&gate));
+    {
+        let entered_tx = Arc::clone(&entered_tx);
+        let gate = Arc::clone(&gate);
+        drives.set_about_after_scan_hook(Some(Arc::new(move || {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+                let (lock, cvar) = &*gate;
+                let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !*released {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next, _) = cvar
+                        .wait_timeout(released, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    released = next;
+                }
+            }
+        })));
+    }
+    let d1 = disp.clone();
+    let d2 = disp.clone();
+    let in1 = about_in.clone();
+    let in2 = about_in.clone();
+    let leader = tokio::spawn(async move { d1.call(keeper_companion_api::ABOUT_NODE, in1).await });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("leader paused in scan")
+        .expect("entered");
+    let waiter = tokio::spawn(async move { d2.call(keeper_companion_api::ABOUT_NODE, in2).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // Invalidate drives while BOTH leader and waiter are in flight!
+    companion.neighbours_rebound();
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+    let l_err = leader.await.unwrap().expect_err("stale leader fails");
+    let w_err = waiter.await.unwrap().expect_err("stale waiter fails");
+    assert_eq!(l_err.reason, "neighbours_busy");
+    assert_eq!(w_err.reason, "neighbours_busy");
+    drives.set_about_after_scan_hook(None);
+
+    // 2g. Deadline timeout -> `UNAVAILABLE/about_timeout`!
+    // Wait briefly for the previous blocking worker permit to be released.
+    clock.advance(500);
+    let timeout_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let _release_timeout = ReleaseGateOnDrop(Arc::clone(&timeout_gate));
+    {
+        let gate = Arc::clone(&timeout_gate);
+        drives.set_about_after_scan_hook(Some(Arc::new(move || {
+            let (lock, cvar) = &*gate;
+            let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            while !*released {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next, _) = cvar
+                    .wait_timeout(released, rem)
+                    .unwrap_or_else(PoisonError::into_inner);
+                released = next;
+            }
+        })));
+    }
+    let timeout_err = tokio::time::timeout(
+        Duration::from_secs(5),
+        disp.call(keeper_companion_api::ABOUT_NODE, about_in),
+    )
+    .await
+    .expect("about_node enforced 2s deadline")
+    .expect_err("timed out");
+    assert_eq!(timeout_err.code, ErrorCode::Unavailable);
+    assert_eq!(timeout_err.reason, keeper_companion_api::ABOUT_TIMEOUT);
+    {
+        let (lock, cvar) = &*timeout_gate;
+        *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        cvar.notify_all();
+    }
+    drives.set_about_after_scan_hook(None);
 }

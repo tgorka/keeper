@@ -26,6 +26,7 @@ import {
   FolderOpen,
   History,
   Loader2,
+  MessageCirclePlus,
   MessageSquarePlus,
   Minimize2,
   Pencil,
@@ -92,6 +93,7 @@ import { loadPdfCanvasViewer, type PdfCanvasViewerComponent } from "@/lib/viewer
 import { extensionOf, PLAIN_TEXT_ENTRY, resolveViewer } from "@/lib/viewers/registry";
 import type { ViewerComponent, ViewerEntry, ViewerFile, ViewerHolds } from "@/lib/viewers/types";
 import { UnknownViewer } from "@/lib/viewers/unknown-viewer";
+import { ASK_ABOUT_FILE } from "./ask-gate";
 import { Breadcrumb } from "./breadcrumb";
 import {
   menuPoint,
@@ -554,6 +556,10 @@ export interface LeafViewerProps {
   frame?: HostFrame;
   /** Whether a text's media blocks have their player here (`JourneyShell.playsMedia`). */
   playsMedia?: boolean;
+  /** Optional River frame action for unbarred, non-standalone leaves (shown once beside Back). */
+  onAskAboutFile?(options?: { keyboard?: boolean }): void;
+  askHint?: string;
+  linuxAskShortcuts?: boolean;
 }
 
 const NEVER = () => () => {};
@@ -783,6 +789,9 @@ export function LeafViewer({
   onFileAccessLost,
   frame,
   playsMedia = false,
+  onAskAboutFile,
+  askHint,
+  linuxAskShortcuts = false,
 }: LeafViewerProps) {
   const stand = useSyncExternalStore<HostStand | null>(
     frame?.subscribe ?? NEVER,
@@ -2489,6 +2498,19 @@ export function LeafViewer({
             <ArrowLeft className="size-3.5" aria-hidden />
             Back to river
           </button>
+          {onAskAboutFile !== undefined && (
+            <button
+              type="button"
+              className="journey-viewer-button"
+              data-testid="leaf-ask-about"
+              title={askHint}
+              aria-keyshortcuts={linuxAskShortcuts ? "Alt+A" : undefined}
+              onClick={(event) => onAskAboutFile({ keyboard: event.detail === 0 })}
+            >
+              <MessageCirclePlus className="size-3.5" aria-hidden />
+              {ASK_ABOUT_FILE}
+            </button>
+          )}
         </footer>
       )}
       {ContextMenu !== null && <ContextMenu menu={menu} onClose={() => setMenu(null)} />}

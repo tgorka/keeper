@@ -115,12 +115,59 @@ export interface ConversationChatProps {
   className?: string;
 }
 
-/** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17). */
+/** Canonical node identity scoped by server, domain, and local graph node ID (story 3.4). */
+export interface AboutNodeTarget {
+  server: string;
+  domain: string;
+  nodeId: string;
+}
+
+/**
+ * Props for the lazy desktop "Conversations about this" Inspector section (story 3.4, A3-REQ-06).
+ * Loaded through `JourneyConversationShell.aboutSection` on desktop main windows only; omitted in
+ * detached, phone, tablet, standalone, and browser shells.
+ */
+export interface AboutSectionProps {
+  /** Verified current node identity (server, domain, local nodeId). */
+  target: AboutNodeTarget;
+  /** Graph live-watch revision for the inspected drive (invalidates edge/collection changes). */
+  graphTick?: number;
+  /** Drives revision observed by the River view, if tracked. */
+  drivesRevision?: number;
+  /** Open a verified saved Chat Log node inside River (uses River's leave guard and visit ticket). */
+  onOpenSavedNode: (target: AboutNodeTarget) => void | Promise<void>;
+  /** Surface an inline/River refusal sentence without navigating. */
+  onRefuse: (sentence: string) => void;
+  /**
+   * Optional pre-open guard (e.g. River open-file leave check and Inspector return token) run
+   * immediately before opening a verified live conversation row. Returns `false` to abort.
+   */
+  onBeforeOpen?: (options?: { keyboard?: boolean }) => Promise<boolean>;
+  /** Open a verified live conversation row without moving keyboard focus into T3. */
+  openAboutRow?: (target: { environmentId: string; threadId: string }) => Promise<boolean>;
+  /** Queue a callback until held keys release via `keyup` (window blur cancels). */
+  afterKeysReleased?: (run: () => void) => () => void;
+  /** Increments when the collapsed Inspector facts bar directly activates this section. */
+  focusHeadingToken?: number;
+}
+
+/** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17; story 3.4). */
 export interface JourneyConversationShell {
   /** This device's connected T3 environment id; `null` while disconnected or unknown. */
   localEnvironment(): string | null;
   /** Whether keeper's own chat view can talk to local T3 right now. */
   canChat(): boolean;
+  /** Subscribe to changes in desktop companion Ask availability (returns unsubscribe). */
+  subscribeAvailability?(listener: () => void): () => void;
+  /** Whether Linux `Alt+A` shortcuts are active in this desktop main window. */
+  linuxShortcuts?(): boolean;
+  /**
+   * Queue `run` until held keys are released via `keyup` (or run immediately when none are held).
+   * Returns a cancel function; window blur cancels queued waiters rather than firing them.
+   */
+  afterKeysReleased?(run: () => void): () => void;
+  /** Fence off and discard any pending one-shot Ask draft (e.g. on watchdog expiry). */
+  discardPendingDraft?(): void;
   /**
    * Begin a new conversation with one line in its draft that names `subject`, by title and link and nothing
    * more; the person writes on and sends it. Absent where there is no new one to begin.
@@ -128,6 +175,10 @@ export interface JourneyConversationShell {
   ask?(subject: TalkSubject): Promise<boolean>;
   /** Open a local or linked conversation in T3's window (`companion_open`). */
   openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
+  /** Open a verified "Conversations about this" live row without moving keyboard focus into T3. */
+  openAboutRow?(target: { environmentId: string; threadId: string }): Promise<boolean>;
+  /** Lazily load the desktop "Conversations about this" Inspector section (A3-REQ-06). */
+  aboutSection?(): Promise<ComponentType<AboutSectionProps>>;
   elsewhere?: typeof import("@/lib/places/companion-elsewhere").companionElsewhere;
   /** Lazily load keeper's own chat view (`CompanionChat`), when reachable here. */
   chat?(): Promise<ComponentType<ConversationChatProps>>;

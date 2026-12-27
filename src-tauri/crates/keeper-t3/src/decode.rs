@@ -420,6 +420,17 @@ pub(crate) fn transcript(value: &Value) -> Result<Transcript, CompanionError> {
             _ => continue,
         };
         let inherited = text(entry, "sourceThreadId").is_some_and(|source| source != thread_id);
+        let about_subject = if !inherited {
+            match crate::neighbours::direct_user_message(&thread_id, entry) {
+                crate::neighbours::DirectUserMessage::Text { text: msg_text, .. } => {
+                    crate::subject::parse_about_subject(msg_text)
+                }
+                crate::neighbours::DirectUserMessage::OmittedOrMissingText
+                | crate::neighbours::DirectUserMessage::NotDirectUser => None,
+            }
+        } else {
+            None
+        };
         let at_ms = ["createdAt", "startedAt", "completedAt", "updatedAt"]
             .iter()
             .find_map(|field| time(item, field))
@@ -434,6 +445,7 @@ pub(crate) fn transcript(value: &Value) -> Result<Transcript, CompanionError> {
             inherited,
             tool_calls: std::mem::take(&mut tool_calls),
             attachments: attachment_names(item),
+            about_subject,
         });
     }
     Ok(Transcript {

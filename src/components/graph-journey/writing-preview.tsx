@@ -1,7 +1,8 @@
-import { ArrowRight, ArrowUpRight, Info } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Info, MessageCirclePlus } from "lucide-react";
 import { type MouseEvent, type ReactNode, useContext, useEffect, useState } from "react";
 import type { GraphRiverNodeVm, GraphRiverStoneVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
+import { ASK_ABOUT } from "./ask-gate";
 import type { Atlas, FinderHit } from "./atlas";
 import { DriveLookContext, NodeDrives } from "./drive-marks";
 import { type Rect, shortDate } from "./layout";
@@ -25,6 +26,11 @@ interface Props {
   stone?: GraphRiverStoneVm;
   bounds: Rect;
   canOpen: boolean;
+  ask?: {
+    title: string;
+    shortcut?: string;
+    onAsk(options?: { keyboard?: boolean }): void;
+  } | null;
   onOpen(): void;
   onInspect(): void;
   onMenu(event: MouseEvent<HTMLElement>): void;
@@ -38,6 +44,7 @@ export function WritingPreview({
   stone,
   bounds,
   canOpen,
+  ask = null,
   onOpen,
   onMenu,
   onInspect,
@@ -83,7 +90,9 @@ export function WritingPreview({
     <li
       className="journey-stone writing-preview"
       data-stone={folder ? node.id : undefined}
+      data-stone-title={folder ? node.title : undefined}
       data-preview={node.id}
+      data-preview-title={node.title}
       data-place="right"
       data-placed=""
       style={bounds}
@@ -134,6 +143,22 @@ export function WritingPreview({
               ) : (
                 <ArrowUpRight size={14} aria-hidden />
               )}
+            </button>
+          )}
+          {ask !== null && (
+            <button
+              type="button"
+              className="writing-action-icon"
+              data-testid="preview-ask-about"
+              aria-label={ASK_ABOUT}
+              title={ask.title}
+              aria-keyshortcuts={ask.shortcut}
+              onClick={(event) => {
+                event.stopPropagation();
+                ask.onAsk({ keyboard: event.detail === 0 });
+              }}
+            >
+              <MessageCirclePlus size={15} aria-hidden />
             </button>
           )}
           {links}

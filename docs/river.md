@@ -134,6 +134,12 @@ together on the right bank.
   waiting on this device moves neither date. An imported file is as old as the day its drive took it in.
   `Not known here` means that this device lacks the information for that date. A known path stays available to copy
   ([D-110](decisions/D-110-a-node-s-dates-come-from-the-events-on-this-device.md)). `Date` is what the page is about.
+- **Conversations about this** in the Inspector (expanded under **All properties**, or via the **Conversations about this** control beside
+  Incoming links in the summary) lists conversations about or linking to that node: same-drive saved Chat Logs (with an explicit `t3_about`
+  subject written on consented saves, or an active outgoing link) joined with local conversations keeper has checked on this device in this
+  session. Opening the Inspector makes no T3 Code requests. Unsaved associations are forgotten on restart until you view the conversation
+  again, and older saved copies without a recorded subject or backlink cannot establish one offline. When disconnected from T3 Code, it
+  shows saved links only ([companion.md](companion.md)).
 - **A press on a file shows what it is.** It selects the file and opens the Inspector, folded, in the river, on a small stone
   and in a search's answer; the row keeps the focus and stays in sight. A second quick press opens that file, wherever the
   Inspector moved its row. Closed, the Inspector stays closed until you press a file again; the arrow keys and Enter open
@@ -225,6 +231,10 @@ together on the right bank.
   reach is no such case: the change waits on this device and goes by itself.
 - **An agent may read a note you began in keeper** while it waits there (D-59), and nothing you uploaded. Once another
   program or an upload changes that note, it counts as uploaded. Filing and its undo change nothing of that.
+- **Ask about this…** in a stone's, row's, search result's or breadcrumb's menu, on stone and preview controls, in the Inspector, as
+  **Ask about this file** in an open file, and with **Alt+A** on Linux (where **AltGr** is ignored) starts a new T3 Code draft with one
+  line: the node's name and its `keeper://d/…` link. Nothing of the file's content goes along and nothing is sent until you press Send
+  ([companion.md](companion.md)).
 - **Ask** on the near bank opens your own conversation with your agent beside the stone, the pinned one first, or the one you
   chose there last. It is there while the companion is on and connected; `Alt \` (`⌘\` on a Mac) opens and folds it, `Escape`
   folds it, and `Options` has it too, also in a window too small for the line. What you wrote stays as a draft.

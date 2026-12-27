@@ -7,6 +7,7 @@
  * answers (`canLeave` in `src/lib/viewers/file-frame.ts`).
  */
 import "./open-file.css";
+import { MessageCirclePlus } from "lucide-react";
 import {
   type ComponentProps,
   lazy,
@@ -21,14 +22,17 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { underDialog } from "@/lib/chord";
 import { coreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
-import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
+import type { FileControl, FilePlace, FileRoom } from "@/lib/viewers/file-frame";
 import { MayChange } from "@/lib/viewers/may-change";
+import { ASK_ABOUT_FILE } from "../ask-gate";
 import type { JourneyActionOutcome } from "../journey-action-dialog";
 import { journeyFocusOf, openFileWindow } from "../new-window";
+import { isAskAboutKey, isAskAboutRepeat } from "../places/keys";
 import type { LinkState } from "../places/links";
 import type { JourneyShell } from "../shell-port";
 import type { TalkState } from "../talk/talk-host";
@@ -77,6 +81,10 @@ export interface OpenFileProps {
   onOpen(node: GraphRiverNodeVm, path: readonly GraphRiverNodeVm[], mode: "inside"): void;
   onMutated(outcome: JourneyActionOutcome): void;
   refuse(sentence: string | null): void;
+  /** Optional River frame action to start a new conversation about this open file. */
+  onAskAboutFile?(options?: { keyboard?: boolean }): void;
+  askHint?: string;
+  linuxAskShortcuts?: boolean;
 }
 
 /** Another file is another viewer: nothing of the one before goes into it. */
@@ -107,6 +115,10 @@ function Frame(props: OpenFileProps) {
   const way = useRef<{ go: () => void; stays: boolean; not?: () => void } | null>(null);
   const ask = useRef<(go: () => void) => void>((go) => go());
   const [asking, setAsking] = useState(false);
+  const askingRef = useRef(false);
+  askingRef.current = asking;
+  const editVersionRef = useRef(0);
+  const askTakenRef = useRef(false);
   /** The file goes, and nobody is asked any more. */
   const pass = useCallback((go: () => void) => {
     const { file } = latest.current;
@@ -229,11 +241,16 @@ function Frame(props: OpenFileProps) {
       target instanceof Node && box.current?.contains(target) === true;
     return {
       leave,
+      ask: (go, stays) => leave(go, stays, true),
+      closeApproved: pass,
+      editVersion: () => editVersionRef.current,
+      penDown: () => down.current || store.said().busy === true,
+      asking: () => way.current !== null || askingRef.current,
       back,
       holds,
       owns: (event) => through.current === event || holds(event.target) || pointing.current,
     };
-  }, [leave, back]);
+  }, [leave, pass, back, store]);
   useLayoutEffect(() => {
     const held = latest.current.file.door;
     held.current = door;
@@ -244,6 +261,32 @@ function Frame(props: OpenFileProps) {
   const passThrough = (event: { nativeEvent: Event }) => {
     through.current = event.nativeEvent;
   };
+  useEffect(() => {
+    let lastState = store.said().state?.words;
+    return store.subscribe(() => {
+      const nextState = store.said().state?.words;
+      if (nextState !== lastState) {
+        lastState = nextState;
+        editVersionRef.current += 1;
+      }
+    });
+  }, [store]);
+  useEffect(() => {
+    const release = (event: KeyboardEvent) => {
+      if (event.code === "KeyA" || event.code === "AltLeft" || event.code === "AltRight") {
+        askTakenRef.current = false;
+      }
+    };
+    const clear = () => {
+      askTakenRef.current = false;
+    };
+    window.addEventListener("keyup", release, true);
+    window.addEventListener("blur", clear);
+    return () => {
+      window.removeEventListener("keyup", release, true);
+      window.removeEventListener("blur", clear);
+    };
+  }, []);
 
   // ── The box ──
 
@@ -295,6 +338,22 @@ function Frame(props: OpenFileProps) {
     [file.face, onlyFull],
   );
   const bar = onStone || speaks;
+  const { onAskAboutFile, askHint, linuxAskShortcuts = false } = props;
+  const frameControls = useMemo<readonly FileControl[]>(() => {
+    if (onAskAboutFile === undefined) return [];
+    return [
+      {
+        id: "ask-about-file",
+        label: ASK_ABOUT_FILE,
+        icon: <MessageCirclePlus className="size-4" aria-hidden />,
+        hint: askHint,
+        keys: linuxAskShortcuts ? "Alt+A" : undefined,
+        spare: true,
+        group: "frame-ask",
+        run: () => onAskAboutFile(),
+      },
+    ];
+  }, [onAskAboutFile, askHint, linuxAskShortcuts]);
 
   // The map begins under whatever the view says above it.
   const [origin, setOrigin] = useState({ left: 0, top: 0 });
@@ -374,6 +433,9 @@ function Frame(props: OpenFileProps) {
           embedded
           frame={store.host}
           playsMedia={shell.playsMedia}
+          onAskAboutFile={onAskAboutFile}
+          askHint={askHint}
+          linuxAskShortcuts={linuxAskShortcuts}
           {...hooks}
           {...(onStone && talk?.open
             ? { onPutCommentsInChat: talk.put, commentDestinationLabel: "Put in the chat" }
@@ -436,6 +498,9 @@ function Frame(props: OpenFileProps) {
       onFocusCapture={(event) => {
         lastIn.current = event.target;
       }}
+      onInputCapture={() => {
+        editVersionRef.current += 1;
+      }}
       onKeyDownCapture={passThrough}
       onPasteCapture={passThrough}
       onPointerDownCapture={(event) => {
@@ -450,11 +515,41 @@ function Frame(props: OpenFileProps) {
         pointing.current = false;
       }}
       onKeyDown={(event) => {
-        if (event.defaultPrevented || event.key !== "Escape" || event.nativeEvent.isComposing)
+        if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          back();
           return;
-        event.preventDefault();
-        event.stopPropagation();
-        back();
+        }
+        if (
+          props.shown &&
+          !hidden &&
+          !modal &&
+          !asking &&
+          !down.current &&
+          !busy &&
+          onAskAboutFile !== undefined &&
+          door.owns(event.nativeEvent) &&
+          document.visibilityState === "visible" &&
+          document.hasFocus() &&
+          !underDialog() &&
+          document.querySelector("dialog[open]") === null &&
+          document.querySelector('[role="menu"]') === null &&
+          box.current?.closest('[inert], [data-covered], [aria-hidden="true"]') === null
+        ) {
+          if (askTakenRef.current && isAskAboutRepeat(event.nativeEvent, linuxAskShortcuts)) {
+            event.preventDefault();
+            event.stopPropagation();
+            return;
+          }
+          if (isAskAboutKey(event.nativeEvent, linuxAskShortcuts)) {
+            askTakenRef.current = true;
+            event.preventDefault();
+            event.stopPropagation();
+            onAskAboutFile({ keyboard: true });
+          }
+        }
       }}
     >
       {bar && (onStone || !bare) && (
@@ -479,6 +574,7 @@ function Frame(props: OpenFileProps) {
           onBack={back}
           onRoom={want}
           onViews={setViews}
+          frameControls={frameControls}
           className={onStone ? RIVER : undefined}
         />
       )}

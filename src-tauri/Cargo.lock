@@ -5603,6 +5603,7 @@ dependencies = [
  "hyper-util",
  "keeper-companion",
  "keeper-companion-api",
+ "keeper-link-api",
  "keeper-ports",
  "keeper-testkit",
  "rustix",
