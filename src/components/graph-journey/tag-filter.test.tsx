@@ -597,7 +597,7 @@ describe("stone tag filter autocomplete and negation UI", () => {
     expect(chips()).toBeNull();
     fireEvent.change(bar, { target: { value: "harbor" } });
     fireEvent.keyDown(bar, { key: "Enter" });
-    await waitFor(() => expect(searches(t).at(-1)?.text).toBe("harbor"));
+    await waitFor(() => expect(searches(t)[searches(t).length - 1]?.text).toBe("harbor"));
 
     // The next unfolding asks again; the field keeps the cursor when they come.
     let come = () => {};
