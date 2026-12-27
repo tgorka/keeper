@@ -23,7 +23,7 @@ static HERE: OnceLock<(Picked, PathBuf)> = OnceLock::new();
 /// What earlier runs left and what waits since this one began, less what a drive was seen to have.
 static LEFT: Mutex<Vec<Left>> = Mutex::new(Vec::new());
 
-/// One [`settle`] at a time: it asks servers, and nobody waits for [`LEFT`] meanwhile.
+/// One [`settle`] at a time: it asks servers, and nobody waits for it, nor for [`LEFT`] meanwhile.
 static SETTLING: Mutex<()> = Mutex::new(());
 
 /// The copies read into an agent's message that is not sent yet, by the handles of [`handed`].
@@ -107,7 +107,8 @@ fn states(data_dir: &Path) -> Option<Vec<PathBuf>> {
         .ok()
 }
 
-/// Every domain that can be opened now, with its transfer, which asks the server.
+/// Every domain this device holds: with its transfer, which asks the server, or, before that was
+/// reached, for its queue alone.
 fn domains() -> Vec<Files> {
     let Some(hq) = crate::hq_ipc::service() else {
         return Vec::new();
@@ -115,6 +116,7 @@ fn domains() -> Vec<Files> {
     let known = hq.domains().borrow().domains.clone();
     let open = |name: &str| {
         crate::files_readonly_ipc::open(&hq, name, true)
+            .or_else(|_| crate::files_readonly_ipc::open_here(&hq, name))
             .map_err(
                 |error| tracing::debug!(%error, "files: a domain was not asked for picked copies"),
             )
@@ -126,25 +128,33 @@ fn domains() -> Vec<Files> {
         .collect()
 }
 
-/// Let what is left go where a drive is sure to have it; what to tell the person of the rest. Reads
-/// files and asks servers: never on the async runtime.
-pub(crate) fn settle() -> PickedLeftVm {
-    let Some((picked, data_dir)) = HERE.get() else {
-        return PickedLeftVm::default();
-    };
-    let _one = locked(&SETTLING);
-    let asked = locked(&LEFT).clone();
-    if asked.is_empty() {
-        return PickedLeftVm::default();
+/// Let what is left go where a drive is sure to have it. It may wait for a server, so nobody waits
+/// for it: it runs on a thread of its own, unless one does already.
+#[cfg_attr(desktop, allow(dead_code))]
+pub(crate) fn settle() {
+    if HERE.get().is_none() || locked(&LEFT).is_empty() {
+        return;
     }
-    if let Some(states) = states(data_dir) {
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        let Some((picked, data_dir)) = HERE.get() else {
+            return;
+        };
+        let Ok(_one) = SETTLING.try_lock() else {
+            return;
+        };
+        let Some(states) = states(data_dir) else {
+            return;
+        };
+        let asked = locked(&LEFT).clone();
         let stay = picked.settle(asked.clone(), &domains(), &states);
-        // What came to wait meanwhile was not asked about.
-        let mut left = locked(&LEFT);
-        left.retain(|copy| asked.iter().all(|one| one.path != copy.path));
-        left.extend(stay);
-    }
-    left_vm(&locked(&LEFT))
+        settled(&mut locked(&LEFT), &asked, stay);
+    });
+}
+
+/// Of `asked`, `stay` is what stays in `left`; what came to it meanwhile was not asked about.
+fn settled(left: &mut Vec<Left>, asked: &[Left], stay: Vec<Left>) {
+    left.retain(|copy| asked.iter().all(|one| one.path != copy.path));
+    left.extend(stay);
 }
 
 /// Take what the web's file chooser answered into keeper's own folder: each path where it is now, in
@@ -162,7 +172,7 @@ pub async fn picked_take(paths: Vec<String>) -> Result<Vec<String>, IpcError> {
 /// The copies of picked files that are left here and that no drive is sure to have.
 #[tauri::command]
 pub async fn picked_left() -> Result<PickedLeftVm, IpcError> {
-    blocking(settle).await
+    Ok(left_vm(&locked(&LEFT)))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -195,6 +205,20 @@ mod tests {
         );
         assert!(of_handles(&mut handed, &of(&["h2"])).is_empty());
         assert_eq!(handed.len(), 1);
+    }
+
+    #[test]
+    fn what_came_while_the_others_were_asked_about_stays_in_the_list() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let [own, tmp, caches] = ["own", "tmp", "caches"].map(|name| dir.path().join(name));
+        std::fs::create_dir_all(&caches).expect("folder");
+        for name in ["a", "b", "c"] {
+            std::fs::write(caches.join(name), name).expect("write");
+        }
+        let there = Picked::new(own, tmp, caches).left();
+        let mut left = there.clone();
+        settled(&mut left, &there[..2], vec![there[1].clone()]);
+        assert_eq!(left, [there[2].clone(), there[1].clone()]);
     }
 
     /// Where the system makes no copies, a path stays what it was.

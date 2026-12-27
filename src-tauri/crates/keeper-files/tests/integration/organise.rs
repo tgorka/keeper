@@ -490,6 +490,49 @@ fn a_copy_stays_while_the_server_does_not_say_it_has_it() {
 }
 
 #[test]
+fn a_server_that_does_not_answer_is_asked_once_for_all_copies() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    write(dev.picks.path(), "kept.txt", b"1234");
+    upload(&dev, &picked, &[source(&dev, "kept.txt")]);
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        write(dev.picks.path(), &format!("Caches/{name}"), b"1234");
+    }
+    let asked = |settle: &dyn Fn() -> usize| {
+        let before = world.store.grant_requests().len();
+        (settle(), world.store.grant_requests().len() - before)
+    };
+    let settle = || settled(&dev, &picked, &[]).len();
+    world.store.set_reachable(false);
+    assert_eq!(asked(&settle), (3, 1));
+    // A refusal is an answer, of this copy alone.
+    world.store.set_reachable(true);
+    world.store.refuse_grant("*", 403, "files.download_refused");
+    assert_eq!(asked(&settle), (3, 3));
+    dev.replica.set_online(false);
+    assert_eq!(asked(&settle), (3, 0));
+}
+
+#[test]
+fn a_waiting_put_that_spells_the_name_another_way_keeps_its_copy() {
+    let world = World::new();
+    let dev = device(&world);
+    let picked = phone_picks(&dev);
+    write(dev.picks.path(), "kept.txt", b"same");
+    upload(&dev, &picked, &[source(&dev, "kept.txt")]);
+    // An older keeper sent it from where the system put it, by the name the chooser said.
+    let inbox = dev.picks.path().join("tmp/dev.example-Inbox");
+    write(&inbox, "Z\u{f3}\u{142}.txt", b"same");
+    let said = inbox.join("Z\u{f3}\u{142}.txt").display().to_string();
+    world.store.set_reachable(false);
+    assert_eq!(upload(&dev, &picked, &[said.clone()]).waiting, 1);
+    world.store.set_reachable(true);
+    fs::rename(said, inbox.join("Zo\u{301}\u{142}.txt")).expect("rename");
+    assert_eq!(settled(&dev, &picked, &[]), ["Zo\u{301}\u{142}.txt"]);
+}
+
+#[test]
 fn a_copy_stays_while_a_queue_of_another_domain_names_it_or_cannot_be_read() {
     let world = World::new();
     let dev = device(&world);
@@ -518,7 +561,7 @@ fn a_copy_stays_while_a_queue_of_another_domain_names_it_or_cannot_be_read() {
     for bytes in [&waits[..], b"not a queue"] {
         fs::write(&queue, bytes).expect("write");
         let told = dev.files.let_go_sent(&picked, sources, &sent, &states);
-        assert!(told.is_empty(), "no put of this domain waits");
+        assert!(told.iter().all(|copy| !copy.waits), "no put of this domain");
         assert_eq!(settled(&dev, &picked, &states), ["a.txt"]);
     }
     fs::write(&queue, b"[]").expect("write");

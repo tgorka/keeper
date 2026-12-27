@@ -18,19 +18,23 @@
 //! On a computer the chooser answers the person's own file. Nothing here touches one: only what
 //! lies in the folders [`Picked`] was given is ever moved or deleted.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use keeper_files_api::rows::Lifecycle;
+use keeper_paths::names::name_fold;
 use keeper_ports::transfer::DownloadReference;
-use keeper_ports::LinkState;
+use keeper_ports::{LinkState, ReplicaError};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use ts_rs::TS;
 
 use crate::cache::digest_file;
-use crate::organise::{count_text, size_text, source_path, UploadRunVm};
+use crate::organise::{
+    count_text, size_text, source_path, UploadOutcomeKind, UploadOutcomeVm, UploadRunVm,
+};
 use crate::queue::{PendingBody, Queue};
 use crate::{Files, FilesError, Layout};
 
@@ -222,17 +226,28 @@ impl Picked {
     }
 
     /// Delete each copy of `left` one of `domains` is sure to have, and answer what stays: `domains`
-    /// are those this device could open, with their transfer, and `states` the files state folder of
-    /// every domain, account and server it ever held one for. One queue of theirs that cannot be read
-    /// keeps every copy, as a put in it may wait for any.
+    /// are those this device has open, and `states` the files state folder of every domain, account
+    /// and server it ever held one for. One queue of theirs that cannot be read keeps every copy, as
+    /// a put in it may wait for any. No put that begins meanwhile may read a copy of `left`.
     #[must_use]
     pub fn settle(&self, left: Vec<Left>, domains: &[Files], states: &[PathBuf]) -> Vec<Left> {
+        if left.is_empty() {
+            return left;
+        }
+        let wanted = match Wanted::read(domains, states) {
+            Ok(wanted) => wanted,
+            Err(error) => {
+                tracing::warn!(%error, "files: which picked copies are still needed is not known");
+                return left;
+            }
+        };
+        let mut asked: Vec<&Files> = domains.iter().filter(|files| files.linked()).collect();
         left.into_iter()
-            .filter_map(|copy| self.settled(copy, domains, states))
+            .filter_map(|copy| self.settled(copy, &wanted, &mut asked))
             .collect()
     }
 
-    fn settled(&self, mut copy: Left, domains: &[Files], states: &[PathBuf]) -> Option<Left> {
+    fn settled(&self, mut copy: Left, wanted: &Wanted, asked: &mut Vec<&Files>) -> Option<Left> {
         let Some(stamp) = copy.stamp.clone() else {
             return is_folder(&copy.path).then_some(copy);
         };
@@ -240,28 +255,22 @@ impl Picked {
         if Stamp::of(&copy.path).as_ref() != Some(&stamp) {
             return None;
         }
-        let mut had = || -> Result<bool, FilesError> {
-            for files in domains {
-                if reads(&files.queue, &copy.path)? {
-                    copy.waits = true;
-                    return Ok(false);
-                }
-            }
-            copy.waits = false;
-            Ok(!waits_in(states, &copy.path)? && held(domains, &copy.path, stamp.size)?)
-        };
-        match had() {
-            Ok(false) => return Some(copy),
-            Ok(true) => {}
-            Err(error) => {
-                tracing::warn!(%error, "files: whether a picked copy is still needed is not known");
-                return Some(copy);
-            }
+        copy.waits = wanted.here.contains(&tail(&copy.path));
+        if copy.waits || wanted.anywhere.contains(&tail(&copy.path)) {
+            return Some(copy);
         }
-        match self.remove(&copy.path, &stamp) {
-            Ok(()) => None,
+        let gone = held(asked, &copy.path, stamp.size).and_then(|had| {
+            if had {
+                self.remove(&copy.path, &stamp)
+                    .map_err(|error| FilesError::storage("picked copy", &error))?;
+            }
+            Ok(had)
+        });
+        match gone {
+            Ok(true) => None,
+            Ok(false) => Some(copy),
             Err(error) => {
-                tracing::warn!(%error, "files: a picked copy a drive has is still here");
+                tracing::warn!(%error, "files: a picked copy stays, whether or not a drive has it");
                 Some(copy)
             }
         }
@@ -354,45 +363,78 @@ fn make_private(folder: &Path) -> std::io::Result<()> {
     builder.create(folder)
 }
 
-/// A file's own name and its folder's: what is left of a path when an update renames the app's
-/// container.
-fn tail(path: &Path) -> (Option<&OsStr>, Option<&OsStr>) {
-    (path.parent().and_then(Path::file_name), path.file_name())
+/// A file's folder and its own name: what is left of a path when an update renames the app's
+/// container. Folded, as a phone's disk takes two spellings of one name for one file.
+type Tail = (String, String);
+
+fn tail(path: &Path) -> Tail {
+    let fold = |name: Option<&OsStr>| name_fold(&name.unwrap_or_default().to_string_lossy());
+    (
+        fold(path.parent().and_then(Path::file_name)),
+        fold(path.file_name()),
+    )
 }
 
-/// Whether a put in `queue` still reads the copy at `path`, whosever it is.
-fn reads(queue: &Queue, path: &Path) -> Result<bool, FilesError> {
-    Ok(queue.load_raw()?.iter().any(|pending| {
-        matches!(&pending.body, Some(PendingBody::Source(source)) if tail(source) == tail(path))
-    }))
+/// The files the puts of this device still read.
+struct Wanted {
+    /// Of the domains it has open, whose drives say what waits.
+    here: HashSet<Tail>,
+    /// Of every one it ever held: another server's or account's sends when the person is back there.
+    anywhere: HashSet<Tail>,
 }
 
-/// Whether a put waits for the copy at `path` in the queue of any of `states`: a domain of another
-/// server or account sends it when the person is back there.
-fn waits_in(states: &[PathBuf], path: &Path) -> Result<bool, FilesError> {
-    for state in states {
-        if reads(&Queue::new(Layout::under(state).queue_file), path)? {
-            return Ok(true);
+impl Wanted {
+    fn read(domains: &[Files], states: &[PathBuf]) -> Result<Self, FilesError> {
+        let mut wanted = Self {
+            here: HashSet::new(),
+            anywhere: HashSet::new(),
+        };
+        for files in domains {
+            read_by(&files.queue, &mut wanted.here)?;
+        }
+        for state in states {
+            let queue = Queue::new(Layout::under(state).queue_file);
+            read_by(&queue, &mut wanted.anywhere)?;
+        }
+        Ok(wanted)
+    }
+}
+
+/// Add what the puts in `queue` read, whosever they are.
+fn read_by(queue: &Queue, wanted: &mut HashSet<Tail>) -> Result<(), FilesError> {
+    for pending in queue.load_raw()? {
+        if let Some(PendingBody::Source(source)) = &pending.body {
+            wanted.insert(tail(source));
         }
     }
-    Ok(false)
+    Ok(())
 }
 
-/// Whether one of `domains` is sure to have the content of the `size` bytes at `path`.
-fn held(domains: &[Files], path: &Path, size: u64) -> Result<bool, FilesError> {
-    let mut of_size = Vec::new();
-    for files in domains {
+/// Whether one of the `asked` domains is sure to have the content of the `size` bytes at `path`. One
+/// whose server does not answer is asked no more.
+fn held(asked: &mut Vec<&Files>, path: &Path, size: u64) -> Result<bool, FilesError> {
+    let mut content = None;
+    let mut at = 0;
+    while let Some(files) = asked.get(at) {
         let rows = files.live_of_size(size)?;
-        of_size.extend(rows.into_iter().map(|row| (files, row)));
+        // A long file is read only when there is something to hold it against.
+        if !rows.is_empty() {
+            let content = match &content {
+                Some(content) => content,
+                None => content.insert(content_of(path)?),
+            };
+            match files.server_has(&rows, content)? {
+                Some(true) => return Ok(true),
+                Some(false) => {}
+                None => {
+                    asked.remove(at);
+                    continue;
+                }
+            }
+        }
+        at += 1;
     }
-    // A long file is read only when there is something to hold it against.
-    if of_size.is_empty() {
-        return Ok(false);
-    }
-    let content = content_of(path)?;
-    Ok(of_size
-        .iter()
-        .any(|(files, (entry, theirs))| *theirs == content && files.server_has(entry, theirs)))
+    Ok(false)
 }
 
 fn content_of(path: &Path) -> Result<String, FilesError> {
@@ -401,6 +443,11 @@ fn content_of(path: &Path) -> Result<String, FilesError> {
 }
 
 impl Files {
+    /// Whether this domain's server can be asked now.
+    fn linked(&self) -> bool {
+        self.transfer.is_some() && self.source.replica.state().link == LinkState::Connected
+    }
+
     /// The domain's live files of `size` bytes, as this device knows them: each one's entry and
     /// content.
     fn live_of_size(&self, size: u64) -> Result<Vec<(String, String)>, FilesError> {
@@ -418,22 +465,45 @@ impl Files {
             .collect())
     }
 
-    /// Whether the server says now that `entry` names `content` and its store holds it, as before a
-    /// file kept here is let go. What this device knows may be old: without a link it is not asked.
-    fn server_has(&self, entry: &str, content: &str) -> bool {
-        let Some(transfer) = &self.transfer else {
-            return false;
-        };
-        self.source.replica.state().link == LinkState::Connected
-            && transfer
-                .prove_held(content, DownloadReference::Entry { entry_id: entry })
-                .is_ok()
+    /// Whether the server says now that one of `rows` names `content` and its store holds it, as
+    /// before a file kept here is let go: what this device knows may be old. `None` when it does not
+    /// answer.
+    fn server_has(
+        &self,
+        rows: &[(String, String)],
+        content: &str,
+    ) -> Result<Option<bool>, FilesError> {
+        for (entry, _) in rows.iter().filter(|(_, theirs)| theirs == content) {
+            let Some(transfer) = self.transfer.as_ref().filter(|_| self.linked()) else {
+                return Ok(None);
+            };
+            match transfer.prove_held(content, DownloadReference::Entry { entry_id: entry }) {
+                // An older version is granted too: the row again, which may be newer by now.
+                Ok(()) if self.is_live_with(entry, content)? => return Ok(Some(true)),
+                Ok(())
+                | Err(
+                    ReplicaError::Rejected { .. }
+                    | ReplicaError::Remote {
+                        retryable: false, ..
+                    },
+                ) => {}
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(Some(false))
+    }
+
+    fn is_live_with(&self, entry: &str, content: &str) -> Result<bool, FilesError> {
+        Ok(self.entry(entry)?.is_some_and(|entry| {
+            entry.lifecycle == Lifecycle::Live && entry.content_id.as_deref() == Some(content)
+        }))
     }
 
     /// After an upload of `sources` that answered `run`: let each of keeper's own copies among them
-    /// go whose very bytes are in an entry the upload made, and answer those a put still waits to
-    /// send, for [`Picked::settle`]. One that was refused or not confirmed keeps its copy too.
-    /// `states` as there.
+    /// go whose very bytes are in an entry the upload made. Those a put took and that stay are
+    /// answered, for [`Picked::settle`]: they wait, or the server's word has not come. After a
+    /// refusal or a skip only those that wait are, as the person may send the others again. `states`
+    /// as there.
     #[must_use]
     pub fn let_go_sent(
         &self,
@@ -442,35 +512,44 @@ impl Files {
         run: &UploadRunVm,
         states: &[PathBuf],
     ) -> Vec<Left> {
+        let wanted = match Wanted::read(std::slice::from_ref(self), states) {
+            Ok(wanted) => wanted,
+            Err(error) => {
+                tracing::warn!(%error, "files: which picked copies are still needed is not known");
+                return Vec::new();
+            }
+        };
+        let taken = |outcome: &UploadOutcomeVm| {
+            !matches!(
+                outcome.kind,
+                UploadOutcomeKind::Refused | UploadOutcomeKind::Skipped
+            )
+        };
+        let all_taken = run.outcomes.iter().all(taken);
         let made: Vec<&str> = run
             .outcomes
             .iter()
             .filter_map(|outcome| outcome.entry_id.as_deref())
             .collect();
-        let mut waiting = Vec::new();
+        let mut stay = Vec::new();
         for path in sources.iter().filter_map(|raw| source_path(raw)) {
             if !picked.owns(&path) || is_folder(&path) {
                 continue;
             }
-            let mut arrived = || -> Result<bool, FilesError> {
-                if reads(&self.queue, &path)? {
-                    waiting.extend(Left::at(path.clone()).map(|copy| Left {
-                        waits: true,
-                        ..copy
-                    }));
-                    return Ok(false);
-                }
-                Ok(!waits_in(states, &path)? && self.holds_in(&path, &made)?)
-            };
-            match arrived() {
-                Ok(true) => picked.let_go(&path),
-                Ok(false) => {}
-                Err(error) => {
+            let waits = wanted.here.contains(&tail(&path));
+            let arrived = !waits
+                && !wanted.anywhere.contains(&tail(&path))
+                && self.holds_in(&path, &made).unwrap_or_else(|error| {
                     tracing::warn!(%error, "files: whether an uploaded copy arrived is not known");
-                }
+                    false
+                });
+            if arrived {
+                picked.let_go(&path);
+            } else if waits || all_taken {
+                stay.extend(Left::at(path).map(|copy| Left { waits, ..copy }));
             }
         }
-        waiting
+        stay
     }
 
     fn holds_in(&self, path: &Path, entries: &[&str]) -> Result<bool, FilesError> {
@@ -478,12 +557,8 @@ impl Files {
             return Ok(false);
         }
         let content = content_of(path)?;
-        for id in entries {
-            let entry = self.entry(id)?;
-            if entry.is_some_and(|entry| {
-                entry.lifecycle == Lifecycle::Live
-                    && entry.content_id.as_deref() == Some(content.as_str())
-            }) {
+        for entry in entries {
+            if self.is_live_with(entry, &content)? {
                 return Ok(true);
             }
         }
