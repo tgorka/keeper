@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 
 use keeper_graph_api::{
     Find, GraphFindGroupVm, GraphFindHitVm, GraphFindVm, GraphPlacedNodeVm, GraphRiverNodeVm,
-    RIVER_LIMITS,
+    Until, RIVER_LIMITS,
 };
 use keeper_ports::Source;
 use keeper_runtime_api::OpError;
@@ -548,16 +548,21 @@ fn shown_in(
 /// How many ids one statement is given.
 const AMONG: usize = 500;
 
-/// Those of `ids` that are nodes `parsed` lets through under `scope`.
+/// Those of `ids` that are nodes `parsed` lets through under `scope`, stopping
+/// early with `Ok(None)` when `until` has passed.
 pub(crate) fn among(
     reader: &Reader<'_>,
     parsed: &Parsed,
     scope: Option<&Scope>,
     ids: &[String],
-) -> Result<HashSet<String>, RiverError> {
+    until: Option<&Until>,
+) -> Result<Option<HashSet<String>>, RiverError> {
     let from = body(reader, parsed, scope);
     let mut through = HashSet::with_capacity(ids.len());
     for part in ids.chunks(AMONG) {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
         let mut sql = Sql::default();
         sql.push("SELECT DISTINCT n.id AS id", []);
         sql.push(&from.text, from.params.iter().cloned());
@@ -568,7 +573,7 @@ pub(crate) fn among(
         let rows = reader.query(&sql.text, &sql.params)?;
         through.extend(rows.iter().filter_map(|row| river::text(row, "id")));
     }
-    Ok(through)
+    Ok(Some(through))
 }
 
 /// The nodes `ids`, hits of `parsed` under `scope`, with where each sits.

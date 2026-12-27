@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use keeper_files_api::rules::is_reserved_drive_key;
 use keeper_files_api::MAX_DEPTH;
+use keeper_graph_api::Until;
 use serde_json::{json, Map, Value};
 
 use crate::river::{self, Reader, RiverError};
@@ -31,6 +32,28 @@ pub(crate) fn rows_of(
         }
     }
     Ok(rows)
+}
+
+/// [`rows_of`], stopping early and returning `Ok(None)` when `until` has passed.
+pub(crate) fn rows_of_until(
+    reader: &Reader<'_>,
+    sql: &str,
+    ids: &[String],
+    until: Option<&Until>,
+) -> Result<Option<Vec<Map<String, Value>>>, RiverError> {
+    let mut rows = Vec::new();
+    for part in ids.chunks(BATCH) {
+        if until.is_some_and(Until::over) {
+            return Ok(None);
+        }
+        let ids = json!(part).to_string();
+        match reader.query(sql, &[json!(reader.domain), json!(ids)]) {
+            Ok(found) => rows.extend(found),
+            Err(ReadError::NotHere) => break,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(rows))
 }
 
 /// The folders above each of `entries`, from its drive's root (which has no

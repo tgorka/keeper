@@ -1,10 +1,13 @@
 //! What of a domain's rows says who is private, read in one statement and so
 //! from one snapshot of the replica.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use keeper_ports::{Replica, ReplicaError};
 use serde_json::{Map, Value};
+
+use crate::hidden::{can_hold_a_tag, EntryMeta};
 
 /// The tables this crate knows how to do without a part of, and those it reads
 /// for that.
@@ -69,11 +72,26 @@ pub(crate) struct Text {
     pub(crate) text: Option<String>,
 }
 
+/// Precomputed, judgement-independent metadata of one replica snapshot, shared
+/// via `Arc` across `Hidden` rebuilds so judging additional local files never
+/// re-clones every entry and node id of a large drive.
+#[derive(Default)]
+pub(crate) struct RowsMeta {
+    /// Every node and entry id present in the snapshot.
+    pub(crate) known: HashSet<String>,
+    /// File entry ids whose names can hold a tag.
+    pub(crate) readable: HashSet<String>,
+    /// Current name, kind, content and size of every known entry.
+    pub(crate) entry_meta: HashMap<String, EntryMeta>,
+    /// The columns of each table present in the replica.
+    pub(crate) columns: HashMap<String, Vec<String>>,
+}
+
 /// One reading of them all.
 #[derive(Default)]
 pub(crate) struct Rows {
-    /// The columns of each table there is.
-    pub(crate) columns: HashMap<String, Vec<String>>,
+    /// Precomputed judgement-independent metadata shared with `Hidden`.
+    pub(crate) meta: Arc<RowsMeta>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) nodes: Vec<Node>,
     /// A collection and what it contains.
@@ -118,7 +136,10 @@ impl Rows {
                 replica.query_at("SELECT 1 AS one FROM sqlite_master LIMIT 0", &[])?;
             return Ok((
                 Self {
-                    columns,
+                    meta: Arc::new(RowsMeta {
+                        columns,
+                        ..RowsMeta::default()
+                    }),
                     ..Self::default()
                 },
                 revision,
@@ -126,10 +147,7 @@ impl Rows {
         }
         let (rows, revision) = replica.query_at(&format!("SELECT {}", parts.join(", ")), &[])?;
         let row = rows.into_iter().next().unwrap_or_default();
-        let mut read = Self {
-            columns,
-            ..Self::default()
-        };
+        let mut read = Self::default();
         for cells in list(&row, "entries")? {
             read.entries.extend(entry(&cells));
         }
@@ -147,7 +165,59 @@ impl Rows {
         read.tagged = two(&row, "tagged")?;
         read.bound = two(&row, "bound")?;
         read.rooms = two(&row, "rooms")?;
+        read.meta = Arc::new(build_meta(columns, &read.entries, &read.nodes));
         Ok((read, revision))
+    }
+
+    /// Live file rows of `files_entries` alone, for quiet background warming
+    /// without scanning graph or room tables. Returns empty when `files_entries`
+    /// is absent.
+    pub(crate) fn live_files(replica: &dyn Replica) -> Result<Vec<Entry>, ReplicaError> {
+        let columns = columns(replica)?;
+        let Some(sql) = live_files_sql(&columns) else {
+            return Ok(Vec::new());
+        };
+        let (rows, _) = replica.query_at(&format!("SELECT ({sql}) AS entries"), &[])?;
+        let row = rows.into_iter().next().unwrap_or_default();
+        let mut out = Vec::new();
+        for cells in list(&row, "entries")? {
+            out.extend(entry(&cells));
+        }
+        Ok(out)
+    }
+}
+
+fn build_meta(
+    columns: HashMap<String, Vec<String>>,
+    entries: &[Entry],
+    nodes: &[Node],
+) -> RowsMeta {
+    let mut known = HashSet::with_capacity(nodes.len() + entries.len());
+    for node in nodes {
+        known.insert(node.id.clone());
+    }
+    let mut readable = HashSet::new();
+    let mut entry_meta = HashMap::with_capacity(entries.len());
+    for entry in entries {
+        known.insert(entry.id.clone());
+        if entry.file && can_hold_a_tag(&entry.name) {
+            readable.insert(entry.id.clone());
+        }
+        entry_meta.insert(
+            entry.id.clone(),
+            EntryMeta {
+                name: entry.name.clone(),
+                file: entry.file,
+                content: entry.content.clone(),
+                size: entry.size,
+            },
+        );
+    }
+    RowsMeta {
+        known,
+        readable,
+        entry_meta,
+        columns,
     }
 }
 
@@ -199,6 +269,42 @@ fn entries(columns: &Columns) -> Option<String> {
     .map(|column| cell(columns, table, column));
     Some(format!(
         "SELECT json_group_array(json_array({})) FROM files_entries",
+        cells.join(", ")
+    ))
+}
+
+fn live_files_sql(columns: &Columns) -> Option<String> {
+    let table = "files_entries";
+    let cols = columns.get(table)?;
+    let cells = [
+        "id",
+        "parent_id",
+        "name",
+        "kind",
+        "content_id",
+        "size",
+        "lifecycle",
+        "media_type",
+        "drive_key",
+    ]
+    .map(|column| cell(columns, table, column));
+    let mut filters = Vec::new();
+    if cols.iter().any(|c| c == "kind") {
+        filters.push("kind != 'dir'");
+    }
+    if cols.iter().any(|c| c == "lifecycle") {
+        filters.push("lifecycle = 'live'");
+    }
+    if cols.iter().any(|c| c == "content_id") {
+        filters.push("content_id IS NOT NULL");
+    }
+    let where_clause = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", filters.join(" AND "))
+    };
+    Some(format!(
+        "SELECT json_group_array(json_array({})) FROM files_entries{where_clause}",
         cells.join(", ")
     ))
 }

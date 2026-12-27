@@ -1120,6 +1120,208 @@ async fn a_search_has_so_long_and_no_longer() {
     assert!(search(&hour).is_ok());
 }
 
+/// When `until` expires while validating ranked candidates in chunks (e.g. over
+/// a slow or cold filtered replica), `graph.search` aborts with
+/// `search_too_long` before scanning the remaining candidate chunks.
+#[test]
+fn chunked_candidate_validation_stops_promptly_when_until_expires() {
+    use keeper_ports::{ReplicaError, ReplicaState};
+
+    /// Wraps a replica and flips `until.off` after the first `files_entries`
+    /// chunk query so chunk 2 must never execute.
+    struct CancellingReplica {
+        inner: Arc<dyn Replica>,
+        off: Arc<AtomicBool>,
+        file_queries: Arc<AtomicUsize>,
+    }
+
+    impl Replica for CancellingReplica {
+        fn mutate(&self, ops: Vec<keeper_ports::RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            if sql.contains("files_entries") {
+                self.file_queries.fetch_add(1, Ordering::SeqCst);
+                self.off.store(true, Ordering::SeqCst);
+            }
+            self.inner.query(sql, params)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn commit_with_blobs_superseding(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner
+                .commit_with_blobs_superseding(blobs, ops, earlier)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn row_unheard(&self, table: &str, row_id: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.row_unheard(table, row_id)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let w = World::new();
+    // Return 1,001 ranked file entries (requiring 3 chunks of 500 in `files()`).
+    let ranked: Vec<SearchRanked> = (0..1_001usize)
+        .map(|i| SearchRanked {
+            node: None,
+            entry: Some(format!("01F0000000000000000000{i:04}")),
+            title: vec![],
+            score: 1_000_000,
+            reasons: vec![GraphSearchReason::Words],
+            passage: Vec::new(),
+            near: None,
+        })
+        .collect();
+    let index = Told {
+        ranked: Mutex::new(Some(ranked)),
+        asked: Mutex::default(),
+    };
+    let off = Arc::new(AtomicBool::new(false));
+    let file_queries = Arc::new(AtomicUsize::new(0));
+    let source = Source {
+        database: DB.to_owned(),
+        replica: Arc::new(CancellingReplica {
+            inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+            off: Arc::clone(&off),
+            file_queries: Arc::clone(&file_queries),
+        }),
+        actor: "ana".to_owned(),
+        client: "dev1".to_owned(),
+    };
+    let until = Until {
+        at: Instant::now() + Duration::from_secs(60),
+        off,
+    };
+    let input: Search =
+        serde_json::from_value(json!({"target": target(), "text": "tide"})).expect("input");
+    let err = search(&source, &input, Some(&index), Some(&until)).expect_err("must time out");
+    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(err.reason, "search_too_long");
+    assert_eq!(
+        file_queries.load(Ordering::SeqCst),
+        1,
+        "must abort before chunk 2 once until expires"
+    );
+}
+
 /// An index that is there and cannot be read.
 struct Unread;
 

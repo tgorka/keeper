@@ -2,7 +2,7 @@
 //! own state. A content never changes, so it is judged once; the number of the
 //! rule stands beside the answer, and an answer of another rule is none.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -184,6 +184,11 @@ impl Judgements {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether `content` is already judged (or is the empty content).
+    pub(crate) fn has(&self, content: &str) -> bool {
+        content == EMPTY || self.known().contains_key(content)
+    }
+
     /// Whether `content` is open as plain text; `None` while no text of it was judged.
     pub(crate) fn open(&self, content: &str) -> Option<bool> {
         if content == EMPTY {
@@ -331,6 +336,83 @@ impl Judgements {
         }
         Some(verdict.text)
     }
+
+    /// Judge a batch of `(content, bytes)` pairs, verifying each SHA-256 content
+    /// id and parsing its verdict outside the locks, then persisting all new
+    /// verdicts in one SQLite transaction. Returns how many new content ids were
+    /// judged. Never opens or creates the backing SQLite file when nothing new
+    /// is judged.
+    pub(crate) fn judge_batch(&self, items: &[(String, Vec<u8>)]) -> usize {
+        let mut evaluated: Vec<(String, Verdict)> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (content, bytes) in items {
+            if content == EMPTY || !seen.insert(content.as_str()) {
+                continue;
+            }
+            if content.as_str() != content_id(bytes) {
+                continue;
+            }
+            evaluated.push((content.clone(), read_bytes(bytes)));
+        }
+        if evaluated.is_empty() {
+            return 0;
+        }
+        let mut fresh: Vec<(String, Verdict)> = Vec::new();
+        {
+            let mut known = self.known();
+            for (content, verdict) in evaluated {
+                if let std::collections::hash_map::Entry::Vacant(slot) = known.entry(content) {
+                    let key = slot.key().clone();
+                    slot.insert(verdict);
+                    fresh.push((key, verdict));
+                }
+            }
+        }
+        if fresh.is_empty() {
+            return 0;
+        }
+        self.moved.fetch_add(
+            u64::try_from(fresh.len()).unwrap_or(u64::MAX),
+            Ordering::AcqRel,
+        );
+        if let Some(path) = &self.path {
+            let mut slot = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none() {
+                match open(path) {
+                    Ok((conn, _)) => *slot = Some(conn),
+                    Err(error) => {
+                        tracing::warn!(%error, "which texts are private is not kept on this device");
+                    }
+                }
+            }
+            if let Some(file) = slot.as_mut() {
+                if let Err(error) = persist_batch(file, &fresh) {
+                    tracing::warn!(%error, "answers about texts are not kept on this device");
+                }
+            }
+        }
+        fresh.len()
+    }
+}
+
+fn persist_batch(file: &mut Connection, rows: &[(String, Verdict)]) -> rusqlite::Result<()> {
+    let tx = file.transaction()?;
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO judged (content, rule, open, recording, panel) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (content, verdict) in rows {
+            stmt.execute(params![
+                content,
+                RULE,
+                verdict.text,
+                verdict.recording,
+                verdict.panel
+            ])?;
+        }
+    }
+    tx.commit()
 }
 
 /// `sha256:<hex>` of `bytes`.
@@ -345,6 +427,7 @@ fn open(path: &Path) -> Result<(Connection, HashMap<String, Verdict>), Box<dyn s
     let file = Connection::open(path)?;
     file.busy_timeout(std::time::Duration::from_secs(2))?;
     file.pragma_update(None, "journal_mode", "WAL")?;
+    file.pragma_update(None, "synchronous", "NORMAL")?;
     file.execute_batch(SCHEMA)?;
     // Upgrade v1/v2 tables created before per-role columns existed.
     let _ = file.execute(
@@ -608,6 +691,62 @@ mod tests {
         assert_eq!(judged.judge(&cid, b"hello"), Some(true));
         assert!(path.exists(), "first judgement creates private.db");
         assert_eq!(Judgements::at(Some(&path)).open(&cid), Some(true));
+    }
+
+    #[test]
+    fn judge_batch_persists_valid_items_skips_bad_and_stays_lazy_when_empty() {
+        let home = tempfile::tempdir().expect("home");
+        let path = home.path().join("private.db");
+        let judged = Judgements::at(Some(&path));
+
+        // Empty or all-invalid/empty-content batches must not create private.db.
+        assert_eq!(judged.judge_batch(&[]), 0);
+        assert_eq!(
+            judged.judge_batch(&[
+                (content_id(b""), Vec::new()),
+                (content_id(b"a"), b"wrong".to_vec()),
+            ]),
+            0
+        );
+        assert!(!path.exists(), "no-op batch must not create private.db");
+        assert_eq!(judged.moved(), 0);
+
+        let open = b"Open words.\n".to_vec();
+        let secret = b"Secret #private\n".to_vec();
+        let panel =
+            br##"{"format":1,"panel_id":"p1","tags":["work"],"state":{"body":"#private"}}"##
+                .to_vec();
+        let (open_cid, secret_cid, panel_cid) =
+            (content_id(&open), content_id(&secret), content_id(&panel));
+        let added = judged.judge_batch(&[
+            (open_cid.clone(), open.clone()),
+            (open_cid.clone(), open),
+            (secret_cid.clone(), secret),
+            (panel_cid.clone(), panel.clone()),
+            (content_id(b"tampered"), b"other".to_vec()),
+        ]);
+        assert_eq!(added, 3, "duplicates and mismatched hashes are skipped");
+        assert_eq!(judged.moved(), 3);
+        assert!(path.exists());
+        assert!(judged.has(&open_cid));
+        assert!(judged.has(&secret_cid));
+        assert!(judged.has(&panel_cid));
+        // Second batch with already-known contents adds nothing and does not bump moved.
+        assert_eq!(judged.judge_batch(&[(panel_cid.clone(), panel.clone())]), 0);
+        assert_eq!(judged.moved(), 3);
+        drop(judged);
+
+        let reopened = Judgements::at(Some(&path));
+        assert_eq!(reopened.open(&open_cid), Some(true));
+        assert_eq!(reopened.open(&secret_cid), Some(false));
+        assert_eq!(
+            reopened.open_for("note.md", &panel_cid, Some(panel.len() as u64)),
+            Some(false)
+        );
+        assert_eq!(
+            reopened.open_for("board.panel.json", &panel_cid, Some(panel.len() as u64)),
+            Some(true)
+        );
     }
 
     #[test]

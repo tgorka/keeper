@@ -1723,6 +1723,22 @@ impl LocalStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(db_err)
     }
 
+    /// Whether any drive of this `(server, domain)` has a local folder bound on
+    /// disk. Used to short-circuit local folder lookups when no drive has a
+    /// folder configured.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilesError::Storage`] on SQLite query failure.
+    pub fn has_any_folder(&self) -> Result<bool, FilesError> {
+        let conn = self.conn();
+        conn.prepare_cached(
+            "SELECT 1 FROM drives WHERE server = ?1 AND domain = ?2 AND folder IS NOT NULL LIMIT 1",
+        )
+        .and_then(|mut stmt| stmt.exists(params![&self.server, &self.domain]))
+        .map_err(db_err)
+    }
+
     /// Upsert the `folder` column of the `drives` row for `drive`.
     ///
     /// # Errors

@@ -38,7 +38,7 @@ use serde_json::{Map, Value};
 
 use crate::find::{self, Parsed, Scope};
 use crate::module::river_error;
-use crate::paths::{folders, rows_of, under};
+use crate::paths::{folders, rows_of_until, under};
 use crate::river::{self, Reader, RiverError, ACTIVE};
 use crate::ui::Graph;
 
@@ -129,22 +129,35 @@ pub fn search(
         };
         if scope.is_none() {
             scope = find::scope(&reader, &filters).map_err(river_error)?;
+            if until.is_some_and(Until::over) {
+                return Err(asked::too_long());
+            }
         }
         let all = ranking.ranked.len() < question.most;
-        let there = There::of(
+        let Some(there) = There::of(
             &reader,
             &filters,
             scope.as_ref(),
             input.mode,
             ranking.ranked,
+            until,
         )
-        .map_err(river_error)?;
+        .map_err(river_error)?
+        else {
+            return Err(asked::too_long());
+        };
         if all || there.hits.len() > MOST {
             answer.index = ranking.index;
             break there;
         }
+        if until.is_some_and(Until::over) {
+            return Err(asked::too_long());
+        }
         question.most = question.most.saturating_mul(FURTHER);
     };
+    if until.is_some_and(Until::over) {
+        return Err(asked::too_long());
+    }
     let page = Page::of(&reader, &filters, scope.as_ref(), there).map_err(river_error)?;
     answer.hits = page.hits;
     answer.count = page.count;
@@ -200,11 +213,17 @@ impl There {
         scope: Option<&Scope>,
         mode: GraphSearchMode,
         ranked: Vec<SearchRanked>,
-    ) -> Result<Self, RiverError> {
+        until: Option<&Until>,
+    ) -> Result<Option<Self>, RiverError> {
         let entries: Vec<String> = ranked.iter().filter_map(|r| r.entry.clone()).collect();
-        let files = files(reader, &entries)?;
-        let hits = nearest(there(reader, filters, scope, ranked, &files)?, mode);
-        Ok(Self { hits, files })
+        let Some(files) = files(reader, &entries, until)? else {
+            return Ok(None);
+        };
+        let Some(hits) = there(reader, filters, scope, ranked, &files, until)? else {
+            return Ok(None);
+        };
+        let hits = nearest(hits, mode);
+        Ok(Some(Self { hits, files }))
     }
 }
 
@@ -264,14 +283,15 @@ impl Page {
 }
 
 /// What of `ranked` the rows still show and the filters let through, once
-/// each, in its order.
+/// each, in its order. Returns `Ok(None)` when `until` has passed.
 fn there(
     reader: &Reader<'_>,
     filters: &Parsed,
     scope: Option<&Scope>,
     ranked: Vec<SearchRanked>,
     files: &HashMap<String, File>,
-) -> Result<Vec<(Now, SearchRanked)>, RiverError> {
+    until: Option<&Until>,
+) -> Result<Option<Vec<(Now, SearchRanked)>>, RiverError> {
     // The index may be a moment behind: a file it knows alone may have got a
     // node since.
     let nodes: HashSet<&String> = ranked
@@ -280,7 +300,9 @@ fn there(
         .chain(files.values().filter_map(|file| file.node.as_ref()))
         .collect();
     let nodes: Vec<String> = nodes.into_iter().cloned().collect();
-    let through = find::among(reader, filters, scope, &nodes)?;
+    let Some(through) = find::among(reader, filters, scope, &nodes, until)? else {
+        return Ok(None);
+    };
     let mut seen: HashSet<String> = HashSet::with_capacity(ranked.len());
     let mut there = Vec::with_capacity(ranked.len());
     for mut ranked in ranked {
@@ -312,7 +334,7 @@ fn there(
             there.push((now, ranked));
         }
     }
-    Ok(there)
+    Ok(Some(there))
 }
 
 /// `there` without what was ranked for its meaning alone and is not among the
@@ -328,8 +350,13 @@ fn nearest(mut there: Vec<(Now, SearchRanked)>, mode: GraphSearchMode) -> Vec<(N
     there
 }
 
-/// Those of `entries` that are live files.
-fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File>, RiverError> {
+/// Those of `entries` that are live files. Returns `Ok(None)` when `until` has
+/// passed.
+fn files(
+    reader: &Reader<'_>,
+    entries: &[String],
+    until: Option<&Until>,
+) -> Result<Option<HashMap<String, File>>, RiverError> {
     let sql = format!(
         "SELECT f.id AS id, f.name AS name, f.drive_key AS drive, \
            (SELECT n.id FROM kg_file_refs r JOIN kg_nodes n ON n.graph = r.graph \
@@ -338,7 +365,9 @@ fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File
          FROM files_entries f WHERE f.domain = ?1 AND f.kind = 'file' \
          AND f.lifecycle = 'live' AND f.id IN (SELECT value FROM json_each(?2))"
     );
-    let rows = rows_of(reader, &sql, entries)?;
+    let Some(rows) = rows_of_until(reader, &sql, entries, until)? else {
+        return Ok(None);
+    };
     let file = |row: &Map<String, Value>| {
         if is_reserved_drive_key(row.get("drive")?.as_str()?) {
             return None;
@@ -347,7 +376,7 @@ fn files(reader: &Reader<'_>, entries: &[String]) -> Result<HashMap<String, File
         let node = river::text(row, "node");
         Some((river::text(row, "id")?, File { name, node }))
     };
-    Ok(rows.iter().filter_map(file).collect())
+    Ok(Some(rows.iter().filter_map(file).collect()))
 }
 
 // ── Hits ──────────────────────────────────────────────────────────────────

@@ -702,8 +702,31 @@ impl Files {
     /// does.
     #[cfg(feature = "module")]
     pub(crate) fn stands_at(&self, entry: &str) -> Option<PathBuf> {
+        if !self.local.has_any_folder().ok()? {
+            return None;
+        }
         let entry = self.entry(entry).ok()??;
         self.in_folder(&entry).ok()?
+    }
+
+    /// Read the raw bytes of `entry` (expected content id `content`, at most
+    /// `most` bytes) strictly from this device's local cache or bound drive
+    /// folder — never contacts the server.
+    #[cfg(feature = "module")]
+    #[must_use]
+    pub fn read_here(&self, entry: &str, content: &str, most: u64) -> Option<Vec<u8>> {
+        use sha2::{Digest as _, Sha256};
+
+        let small = |at: &std::path::Path| -> Option<Vec<u8>> {
+            let size = std::fs::metadata(at).ok()?.len();
+            (size <= most).then(|| std::fs::read(at).ok())?
+        };
+        let cached = self.cache().path(content).ok()?;
+        small(&cached).or_else(|| {
+            let bytes = small(&self.stands_at(entry)?)?;
+            let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
+            (digest == content).then_some(bytes)
+        })
     }
 
     /// What waits in this device's own state, read once for many entries.
@@ -757,6 +780,9 @@ impl Files {
     /// Where `entry` lies in its drive's folder on this device; `None` for a
     /// drive with no folder here.
     fn in_folder(&self, entry: &Entry) -> Result<Option<PathBuf>, FilesError> {
+        if !self.local.has_any_folder()? {
+            return Ok(None);
+        }
         let (drive, path) = self.path_of(entry)?;
         Ok(self.local_path(&drive, &path).ok())
     }

@@ -162,15 +162,8 @@ fn small(at: &std::path::Path, most: u64) -> Option<Vec<u8>> {
 
 impl keeper_private::Texts for ToJudge {
     fn here(&self, at: At<'_>, content: &str, most: u64) -> Option<Vec<u8>> {
-        use sha2::{Digest as _, Sha256};
-
         let files = self.open(at)?;
-        let cached = files.cache().path(content).ok()?;
-        small(&cached, most).or_else(|| {
-            let bytes = small(&files.stands_at(at.entry)?, most)?;
-            let digest = format!("sha256:{:x}", Sha256::digest(&bytes));
-            (digest == content).then_some(bytes)
-        })
+        files.read_here(at.entry, content, most)
     }
 
     fn fetch(&self, at: At<'_>, content: &str, size: u64, most: u64) -> Option<Vec<u8>> {

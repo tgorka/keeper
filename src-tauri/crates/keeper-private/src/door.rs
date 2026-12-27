@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use keeper_ports::{
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
-use crate::hidden::{Hidden, Roles, Unread};
+use crate::hidden::{unread_entries, Hidden, Roles, Unread};
 use crate::judged::{Judgements, MOST};
 use crate::rows::{Rows, TABLES};
 use crate::sql::{self, Told};
@@ -63,6 +64,15 @@ impl Texts for NoTexts {
 
 /// How long one call judges what is on this device.
 const LOOKS: Duration = Duration::from_millis(250);
+/// After a foreground call hits [`LOOKS`] on an unchanged replica revision,
+/// wait this long before running another foreground local scan on the same
+/// revision so multi-query calls (such as chunked `graph.search`) do not burn
+/// their deadline re-scanning on every SQL chunk while background warming runs.
+const RELOOK: Duration = Duration::from_secs(2);
+/// Maximum local files accumulated before flushing one SQLite transaction.
+const JUDGE_BATCH: usize = 128;
+/// Maximum raw file bytes buffered in memory before flushing one batch.
+const JUDGE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// How many files one call has brought, how large they may be and how long it
 /// goes on starting another one.
 const FETCHES: usize = 4;
@@ -74,6 +84,25 @@ const RESTS: Duration = Duration::from_secs(1);
 const AWAY: Duration = Duration::from_millis(200);
 /// How often a statement is read again when the rows moved under it.
 const AGAIN: usize = 5;
+
+/// Outcome of one quiet local background warming pass over a domain.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Warmed {
+    /// Number of previously unjudged local contents persisted in this pass.
+    pub judged: usize,
+    /// Number of unread taggable entries still unjudged after this pass.
+    pub remaining: usize,
+    /// Whether the pass stopped early because `stop` became true or the caller
+    /// asked to stop between batches.
+    pub stopped: bool,
+}
+
+/// Outcome of one bounded foreground `read_here` pass.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReadHere {
+    judged: bool,
+    capped: bool,
+}
 
 /// Maximum pages walked when reconstructing one entry's full history.
 const HISTORY_PAGES: usize = 64;
@@ -88,6 +117,9 @@ struct Kept {
     rows: Arc<Rows>,
     judged: u64,
     hidden: Arc<Hidden>,
+    /// When the last foreground `read_here` pass on this revision stopped early
+    /// at [`LOOKS`].
+    capped_at: Option<Instant>,
 }
 
 /// Cached chronological replay for one entry together with the continuity anchor
@@ -498,7 +530,7 @@ impl Door {
             ("kg_events", "id"),
             ("files_events", "id"),
         ] {
-            if !hidden.columns.contains_key(table) {
+            if !hidden.meta.columns.contains_key(table) {
                 continue;
             }
             let sql = format!(
@@ -657,6 +689,110 @@ impl Door {
             .bring(server, domain, &waits, FETCH_MOST.min(max_bytes), FETCHES);
     }
 
+    /// Quietly judge unread taggable files of `source` that are already present
+    /// on this device using this door's configured [`Texts`] (`Texts::here`
+    /// only — never contacts the server).
+    ///
+    /// # Errors
+    /// The replica's `files_entries` rows could not be read.
+    pub fn warm_here(
+        &self,
+        server: &str,
+        source: &Source,
+        stop: &AtomicBool,
+        between_batches: impl FnMut() -> bool,
+    ) -> Result<Warmed, ReplicaError> {
+        self.warm_here_with(
+            server,
+            source,
+            self.inner.texts.as_ref(),
+            stop,
+            between_batches,
+        )
+    }
+
+    /// Quietly judge unread taggable files of `source` that are already present
+    /// on this device using `texts` (`Texts::here` only — never contacts the
+    /// server).
+    ///
+    /// Reads live file rows without blocking foreground queries, processes
+    /// local files in bounded batches (`JUDGE_BATCH` / `JUDGE_BATCH_BYTES`),
+    /// persists each batch in a single SQLite transaction, and invokes
+    /// `between_batches` after each persisted batch. Stops early (flushing any
+    /// bytes already read) whenever `stop` becomes `true` or `between_batches`
+    /// returns `false`.
+    ///
+    /// # Errors
+    /// The replica's `files_entries` rows could not be read.
+    pub fn warm_here_with(
+        &self,
+        server: &str,
+        source: &Source,
+        texts: &dyn Texts,
+        stop: &AtomicBool,
+        mut between_batches: impl FnMut() -> bool,
+    ) -> Result<Warmed, ReplicaError> {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(Warmed {
+                stopped: true,
+                ..Warmed::default()
+            });
+        }
+        let domain = &source.database;
+        let replica = source.replica.as_ref();
+        let unread = self.inner.unread_for_warm(server, domain, replica)?;
+        if unread.is_empty() {
+            return Ok(Warmed::default());
+        }
+        let mut batch: Vec<(String, Vec<u8>)> = Vec::with_capacity(JUDGE_BATCH);
+        let mut batch_seen: HashSet<String> = HashSet::with_capacity(JUDGE_BATCH);
+        let mut batch_bytes: usize = 0;
+        let mut judged: usize = 0;
+        let mut stopped = false;
+
+        for item in &unread {
+            if stop.load(Ordering::Relaxed) {
+                stopped = true;
+                break;
+            }
+            if self.inner.judged.has(&item.content) || batch_seen.contains(item.content.as_str()) {
+                continue;
+            }
+            let at = At {
+                server,
+                domain,
+                entry: &item.entry,
+            };
+            if let Some(bytes) = texts.here(at, &item.content, item.max_bytes) {
+                batch_bytes = batch_bytes.saturating_add(bytes.len());
+                batch_seen.insert(item.content.clone());
+                batch.push((item.content.clone(), bytes));
+                if batch.len() >= JUDGE_BATCH || batch_bytes >= JUDGE_BATCH_BYTES {
+                    judged += self.inner.judged.judge_batch(&batch);
+                    batch.clear();
+                    batch_seen.clear();
+                    batch_bytes = 0;
+                    if stop.load(Ordering::Relaxed) || !between_batches() {
+                        stopped = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !batch.is_empty() {
+            judged += self.inner.judged.judge_batch(&batch);
+        }
+        let remaining = unread
+            .iter()
+            .filter(|item| !self.inner.judged.has(&item.content))
+            .count();
+        Ok(Warmed {
+            judged,
+            remaining,
+            stopped,
+        })
+    }
+
     /// See with what is left out of `source` now.
     fn look<T>(
         &self,
@@ -700,6 +836,32 @@ impl Inner {
         Arc::clone(lock(&self.held).entry(key).or_default())
     }
 
+    /// Unread live taggable entries for quiet background warming. Reuses cached
+    /// `Rows` when the replica revision matches (dropping the per-domain lock
+    /// immediately), otherwise queries only `files_entries` live file rows.
+    fn unread_for_warm(
+        &self,
+        server: &str,
+        domain: &str,
+        replica: &dyn Replica,
+    ) -> Result<Vec<Unread>, ReplicaError> {
+        let (_, now) = replica.query_at("SELECT 1 AS one FROM sqlite_master LIMIT 0", &[])?;
+        let cached_rows = if now.is_some() {
+            let held = self.held(server, domain);
+            let kept = lock(&held);
+            kept.as_ref()
+                .filter(|kept| kept.revision == now)
+                .map(|kept| Arc::clone(&kept.rows))
+        } else {
+            None
+        };
+        if let Some(rows) = cached_rows {
+            return Ok(unread_entries(&rows.entries, &self.judged));
+        }
+        let live_files = Rows::live_files(replica)?;
+        Ok(unread_entries(&live_files, &self.judged))
+    }
+
     /// What is left out of the domain and the replica revision it was built at,
     /// captured together as one atomic snapshot.
     fn hidden(
@@ -717,23 +879,63 @@ impl Inner {
             .as_ref()
             .filter(|kept| kept.revision.is_some() && !moved);
         if let Some(stands) = stands {
-            if stands.judged == judged
-                && (stands.hidden.unread.is_empty()
-                    || !self.read_here(server, domain, &stands.hidden.unread))
-            {
-                return Ok((Arc::clone(&stands.hidden), stands.revision.clone()));
+            let cooling = stands.capped_at.is_some_and(|at| at.elapsed() < RELOOK);
+            if stands.judged == judged {
+                if stands.hidden.unread.is_empty() || cooling {
+                    return Ok((Arc::clone(&stands.hidden), stands.revision.clone()));
+                }
+                let looked = self.read_here(server, domain, &stands.hidden.unread);
+                let capped_at = looked.capped.then(Instant::now);
+                if !looked.judged {
+                    let result = (Arc::clone(&stands.hidden), stands.revision.clone());
+                    if let Some(entry) = kept.as_mut() {
+                        entry.capped_at = capped_at;
+                    }
+                    return Ok(result);
+                }
+                let rows = Arc::clone(&stands.rows);
+                let revision = stands.revision.clone();
+                let hidden = Arc::new(Hidden::of(&rows, &self.judged));
+                *kept = Some(Kept {
+                    revision: revision.clone(),
+                    rows,
+                    judged: self.judged.moved(),
+                    hidden: Arc::clone(&hidden),
+                    capped_at,
+                });
+                return Ok((hidden, revision));
             }
+            let rows = Arc::clone(&stands.rows);
+            let revision = stands.revision.clone();
+            let mut capped_at = stands.capped_at.filter(|at| at.elapsed() < RELOOK);
+            let mut hidden = Hidden::of(&rows, &self.judged);
+            if !hidden.unread.is_empty() && capped_at.is_none() {
+                let looked = self.read_here(server, domain, &hidden.unread);
+                capped_at = looked.capped.then(Instant::now);
+                if looked.judged {
+                    hidden = Hidden::of(&rows, &self.judged);
+                }
+            }
+            let hidden = Arc::new(hidden);
+            *kept = Some(Kept {
+                revision: revision.clone(),
+                rows,
+                judged: self.judged.moved(),
+                hidden: Arc::clone(&hidden),
+                capped_at,
+            });
+            return Ok((hidden, revision));
         }
-        let (rows, revision) = match stands {
-            Some(stands) => (Arc::clone(&stands.rows), stands.revision.clone()),
-            None => {
-                let (rows, revision) = Rows::read(replica)?;
-                (Arc::new(rows), revision)
-            }
-        };
+        let (rows, revision) = Rows::read(replica)?;
+        let rows = Arc::new(rows);
         let mut hidden = Hidden::of(&rows, &self.judged);
-        if self.read_here(server, domain, &hidden.unread) {
-            hidden = Hidden::of(&rows, &self.judged);
+        let mut capped_at = None;
+        if !hidden.unread.is_empty() {
+            let looked = self.read_here(server, domain, &hidden.unread);
+            capped_at = looked.capped.then(Instant::now);
+            if looked.judged {
+                hidden = Hidden::of(&rows, &self.judged);
+            }
         }
         let hidden = Arc::new(hidden);
         *kept = Some(Kept {
@@ -741,18 +943,29 @@ impl Inner {
             rows,
             judged: self.judged.moved(),
             hidden: Arc::clone(&hidden),
+            capped_at,
         });
         Ok((hidden, revision))
     }
 
-    /// Judge what of `unread` is on this device, for a moment. Whether anything
-    /// was judged.
-    fn read_here(&self, server: &str, domain: &str, unread: &[Unread]) -> bool {
+    /// Judge what of `unread` is on this device, for a moment, persisting in
+    /// batches. Reports whether anything was judged and whether the scan stopped
+    /// early at [`LOOKS`].
+    fn read_here(&self, server: &str, domain: &str, unread: &[Unread]) -> ReadHere {
         let started = Instant::now();
         let mut judged = false;
+        let mut capped = false;
+        let mut batch: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut batch_seen: HashSet<String> = HashSet::new();
+        let mut batch_bytes: usize = 0;
+
         for unread in unread {
             if started.elapsed() > LOOKS {
+                capped = true;
                 break;
+            }
+            if self.judged.has(&unread.content) || batch_seen.contains(unread.content.as_str()) {
+                continue;
             }
             let looked = lock(&self.away).get(&unread.content).copied();
             if looked.is_some_and(|at| at.elapsed() < AWAY) {
@@ -764,13 +977,26 @@ impl Inner {
                 entry: &unread.entry,
             };
             match self.texts.here(at, &unread.content, unread.max_bytes) {
-                Some(bytes) => judged |= self.judged.judge(&unread.content, &bytes).is_some(),
+                Some(bytes) => {
+                    batch_bytes = batch_bytes.saturating_add(bytes.len());
+                    batch_seen.insert(unread.content.clone());
+                    batch.push((unread.content.clone(), bytes));
+                    if batch.len() >= JUDGE_BATCH || batch_bytes >= JUDGE_BATCH_BYTES {
+                        judged |= self.judged.judge_batch(&batch) > 0;
+                        batch.clear();
+                        batch_seen.clear();
+                        batch_bytes = 0;
+                    }
+                }
                 None => {
                     lock(&self.away).insert(unread.content.clone(), Instant::now());
                 }
             }
         }
-        judged
+        if !batch.is_empty() {
+            judged |= self.judged.judge_batch(&batch) > 0;
+        }
+        ReadHere { judged, capped }
     }
 
     /// Judge up to `count` of `unread`, each brought from the server where it is
@@ -952,7 +1178,7 @@ fn hidden_among(
     ids: &HashSet<String>,
 ) -> Result<HashSet<String>, ReplicaError> {
     let (known, other): (Vec<&String>, Vec<&String>) =
-        ids.iter().partition(|id| hidden.known.contains(*id));
+        ids.iter().partition(|id| hidden.meta.known.contains(*id));
     let mut out: HashSet<String> = known
         .into_iter()
         .filter(|id| hidden.nodes.contains(*id) || hidden.entries.contains(*id))
@@ -965,7 +1191,7 @@ fn hidden_among(
         ("kg_edges", &["from_id", "to_id"][..]),
         ("kg_contents", &["owner_node_id"][..]),
     ] {
-        if !hidden.columns.contains_key(table) {
+        if !hidden.meta.columns.contains_key(table) {
             continue;
         }
         let rows = replica.query(
@@ -1381,7 +1607,7 @@ impl Lesser {
                 }
             }
             for (eid, replay) in replays {
-                let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(&eid)));
+                let snap = Arc::new(replay.snapshot(hidden.meta.entry_meta.get(&eid)));
                 if let (Some(last_event), false) = (anchors.remove(&eid), replay.is_incomplete()) {
                     self.cache_history(&eid, CachedHistory { replay, last_event });
                 } else {
@@ -1418,7 +1644,7 @@ impl Lesser {
                             last_event = Some(item_anchor);
                         }
                     }
-                    let snap = Arc::new(replay.snapshot(hidden.entry_meta.get(eid)));
+                    let snap = Arc::new(replay.snapshot(hidden.meta.entry_meta.get(eid)));
                     if let (Some(last_event), false) = (last_event, replay.is_incomplete()) {
                         self.cache_history(eid, CachedHistory { replay, last_event });
                     } else {
@@ -1475,7 +1701,7 @@ impl Lesser {
                         }
                     }
                 }
-                let mut snap = replay.snapshot(hidden.entry_meta.get(eid));
+                let mut snap = replay.snapshot(hidden.meta.entry_meta.get(eid));
                 if !rows_consistent {
                     snap.incomplete = true;
                 }
@@ -1526,7 +1752,8 @@ impl Lesser {
             let local_batch: Vec<Unread> = to_warm.iter().map(|(u, _)| u.clone()).collect();
             let mut warmed = self
                 .door
-                .read_here(&self.server, &self.domain, &local_batch);
+                .read_here(&self.server, &self.domain, &local_batch)
+                .judged;
             let still_unread: Vec<Unread> = to_warm
                 .into_iter()
                 .filter(|(u, roles)| {

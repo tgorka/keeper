@@ -2934,3 +2934,213 @@ fn history_filtering_withholds_stale_response_on_restore_and_rejects_empty_ops()
         );
     }
 }
+
+#[test]
+fn warm_here_judges_local_files_in_batches_without_fetching_and_honors_stop() {
+    use std::sync::atomic::AtomicBool;
+
+    let home = tempfile::tempdir().expect("home");
+    let db = home.path().join("private.db");
+    let tables = Arc::new(Tables::new());
+    let shelf = Arc::new(Shelf::default());
+    let door = Door::new(Some(&db), shelf.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables.clone(),
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+
+    // Populate >128 local open/private files (spanning >1 batch) plus 2 remote-only files.
+    let mut open_ids = Vec::new();
+    let mut private_ids = Vec::new();
+    for i in 0..140usize {
+        let entry_id = format!("01W0000000000000000000{i:04}");
+        let is_priv = i % 10 == 0;
+        let text = if is_priv {
+            format!("note {i} #private\n")
+        } else {
+            format!("note {i} open\n")
+        };
+        let cid = content_id(text.as_bytes());
+        tables.put(
+            "files_entries",
+            json!({"id": entry_id, "parent_id": id("root"), "name": format!("n{i}.md"),
+                "kind": "file", "domain": DOMAIN, "drive_key": "mine/notes",
+                "lifecycle": "live", "content_id": cid, "size": text.len()}),
+        );
+        shelf
+            .here
+            .lock()
+            .expect("here")
+            .insert(cid, text.into_bytes());
+        if is_priv {
+            private_ids.push(entry_id);
+        } else {
+            open_ids.push(entry_id);
+        }
+    }
+    for i in 0..2usize {
+        let entry_id = format!("01R0000000000000000000{i:04}");
+        let text = format!("remote only {i}\n");
+        let cid = content_id(text.as_bytes());
+        tables.put(
+            "files_entries",
+            json!({"id": entry_id, "parent_id": id("root"), "name": format!("r{i}.md"),
+                "kind": "file", "domain": DOMAIN, "drive_key": "mine/notes",
+                "lifecycle": "live", "content_id": cid, "size": text.len()}),
+        );
+        shelf
+            .there
+            .lock()
+            .expect("there")
+            .insert(cid, text.into_bytes());
+    }
+
+    // Stop after the first persisted batch via `between_batches`.
+    let stop = AtomicBool::new(false);
+    let mut batches = 0usize;
+    let first = door
+        .warm_here(SERVER, &source, &stop, || {
+            batches += 1;
+            false
+        })
+        .expect("first warm pass");
+    assert!(first.stopped, "between_batches returning false stops early");
+    assert_eq!(batches, 1);
+    assert_eq!(first.judged, 128, "first batch persisted 128 files");
+    assert_eq!(first.remaining, 14, "12 local + 2 remote remain");
+    assert_eq!(
+        shelf.fetched.load(Ordering::SeqCst),
+        0,
+        "warm_here never fetches from the server"
+    );
+
+    // Second pass finishes the remaining 12 local files and leaves only the 2 remote ones.
+    let second = door
+        .warm_here(SERVER, &source, &stop, || true)
+        .expect("second warm pass");
+    assert!(!second.stopped);
+    assert_eq!(second.judged, 12);
+    assert_eq!(second.remaining, 2);
+    assert_eq!(shelf.fetched.load(Ordering::SeqCst), 0);
+
+    // Pre-stopped pass returns immediately without touching the replica.
+    stop.store(true, Ordering::SeqCst);
+    let aborted = door
+        .warm_here(SERVER, &source, &stop, || true)
+        .expect("stopped pass");
+    assert!(aborted.stopped);
+    assert_eq!(aborted.judged, 0);
+
+    // Reopening private.db on a fresh Door with NoTexts still knows every warmed verdict.
+    let cold_door = Door::new(Some(&db), Arc::new(Shelf::default()));
+    let lesser = cold_door.source(SERVER, &source);
+    let shown: Vec<String> = lesser
+        .replica
+        .query("SELECT id FROM files_entries WHERE kind = 'file'", &[])
+        .expect("query")
+        .into_iter()
+        .filter_map(|row| row["id"].as_str().map(str::to_owned))
+        .collect();
+    for open_id in &open_ids {
+        assert!(
+            shown.contains(open_id),
+            "warmed open file {open_id} visible"
+        );
+    }
+    for priv_id in &private_ids {
+        assert!(
+            !shown.contains(priv_id),
+            "warmed private file {priv_id} hidden"
+        );
+    }
+    assert!(
+        !shown.contains(&"01R00000000000000000000000".to_owned()),
+        "uncached remote file stays fail-closed hidden"
+    );
+}
+
+#[test]
+fn foreground_hidden_does_not_double_scan_or_thrash_after_hitting_looks_budget() {
+    use std::time::Duration;
+
+    /// `Texts` whose `here()` takes 30ms per call and counts calls, simulating
+    /// a slow cold drive that hits `LOOKS` (250ms) during the first query.
+    struct SlowShelf {
+        files: HashMap<String, Vec<u8>>,
+        here_calls: AtomicUsize,
+    }
+    impl Texts for SlowShelf {
+        fn here(&self, _: At<'_>, content: &str, _: u64) -> Option<Vec<u8>> {
+            self.here_calls.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(30));
+            self.files.get(content).cloned()
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    let tables = Arc::new(Tables::new());
+    tables.put(
+        "files_entries",
+        json!({"id": id("root"), "parent_id": id("root"), "name": "notes", "kind": "dir",
+            "domain": DOMAIN, "drive_key": "mine/notes", "lifecycle": "live"}),
+    );
+    let mut files = HashMap::new();
+    for i in 0..30usize {
+        let text = format!("open note {i}\n");
+        let cid = content_id(text.as_bytes());
+        tables.put(
+            "files_entries",
+            json!({"id": format!("01S0000000000000000000{i:04}"), "parent_id": id("root"),
+                "name": format!("s{i}.md"), "kind": "file", "domain": DOMAIN,
+                "drive_key": "mine/notes", "lifecycle": "live", "content_id": cid,
+                "size": text.len()}),
+        );
+        files.insert(cid, text.into_bytes());
+    }
+    let shelf = Arc::new(SlowShelf {
+        files,
+        here_calls: AtomicUsize::new(0),
+    });
+    let door = Door::new(None, shelf.clone());
+    let source = Source {
+        database: DOMAIN.to_owned(),
+        replica: tables,
+        actor: "ana".to_owned(),
+        client: "device".to_owned(),
+    };
+    let lesser = door.source(SERVER, &source);
+
+    // First query hits LOOKS (250ms) once (~9 calls) and caches capped_at.
+    let _ = lesser
+        .replica
+        .query("SELECT id FROM files_entries", &[])
+        .expect("q1");
+    let after_q1 = shelf.here_calls.load(Ordering::SeqCst);
+    assert!(
+        after_q1 > 0 && after_q1 < 30,
+        "first query should stop at LOOKS once, got {after_q1}"
+    );
+
+    // Immediate follow-up queries on the same unchanged revision (as in chunked
+    // graph.search) must NOT run additional 250ms read_here scans.
+    for _ in 0..5 {
+        let _ = lesser
+            .replica
+            .query("SELECT id FROM files_entries", &[])
+            .expect("chunk");
+    }
+    assert_eq!(
+        shelf.here_calls.load(Ordering::SeqCst),
+        after_q1,
+        "chunked queries on unchanged revision must not thrash read_here during RELOOK"
+    );
+}
