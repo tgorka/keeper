@@ -1829,7 +1829,7 @@ fn write_config(dir: &Path, toml_text: &str) -> PathBuf {
 }
 
 fn run_bridge_once(config: &Path, state: &Path, env: &[(&str, &str)]) -> std::process::Output {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args([
         "--json",
         "rooms",
@@ -1847,7 +1847,7 @@ fn run_bridge_once(config: &Path, state: &Path, env: &[(&str, &str)]) -> std::pr
 }
 
 fn spawn_bridge(config: &Path, state: &Path, env: &[(&str, &str)]) -> Child {
-    let mut cmd = Command::new(BIN);
+    let mut cmd = crate::own_home::alone(Command::new(BIN));
     cmd.args([
         "--json",
         "rooms",
@@ -2109,7 +2109,7 @@ rooms = ["*"]
     assert!(!cli_log.contains("OP_SERVICE_ACCOUNT_TOKEN"));
 
     // `keeper-cli rooms health` reports healthy (exit 0).
-    let health_out = Command::new(BIN)
+    let health_out = crate::own_home::alone(Command::new(BIN))
         .args([
             "--json",
             "rooms",
@@ -3264,7 +3264,7 @@ rooms = ["dev-a.1"]
     .unwrap();
     assert_eq!(health_json["ok"], false, "health={health_json}");
     assert_eq!(health_json["t3_status"], "laptop_links_present");
-    let h_cmd = Command::new(BIN)
+    let h_cmd = crate::own_home::alone(Command::new(BIN))
         .args([
             "--json",
             "rooms",
@@ -3299,7 +3299,7 @@ rooms = ["dev-a.1"]
             .iter()
             .any(|f| f.to_string().contains("\"bridge\":true"))
     }));
-    let h_ok = Command::new(BIN)
+    let h_ok = crate::own_home::alone(Command::new(BIN))
         .args([
             "--json",
             "rooms",
@@ -3323,7 +3323,7 @@ rooms = ["dev-a.1"]
                         .is_some_and(|a| a.iter().any(|x| x["status"] == "refused"))
             })
     }));
-    let h_revoked = Command::new(BIN)
+    let h_revoked = crate::own_home::alone(Command::new(BIN))
         .args([
             "--json",
             "rooms",

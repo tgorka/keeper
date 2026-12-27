@@ -321,7 +321,13 @@ pub(super) fn stage(root: &Path, reuse: bool) -> Result<Connection> {
         let mut source = read_private(&root.join(ACTIVE))?;
         io::copy(&mut source, &mut file)?;
     }
+    let new = file.metadata()?.len() == 0;
     drop(file);
+    if new {
+        // Where keeper's data is protected any other empty file is damage.
+        let address = keeper_paths::sqlite::address(&path, keeper_paths::sqlite::JUST_MADE);
+        return writable(Path::new(&address));
+    }
     writable(&path)
 }
 
@@ -398,7 +404,9 @@ pub(super) fn undenied(root: &Path) -> bool {
 fn writable(path: &Path) -> Result<Connection> {
     let db = Connection::open_with_flags(
         path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_URI,
     )?;
     // projection::apply checks every foreign key in bulk before commit.
     db.execute_batch(

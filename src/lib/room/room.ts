@@ -68,7 +68,7 @@ export interface Room {
   hold(): () => void;
   /** Not drawn yet: until it is, a view keeps its own controls. */
   bar(said: RoomBar | null): void;
-  /** Where the view stands inside, as ids alone: for Back and for the lock. Not read yet. */
+  /** Where the view stands inside, as ids alone: kept in memory for Back and for the lock (`place-of-window.ts`). */
   place(ids: unknown): void;
   /** `true`: the file is open under the room, and the room leads there. It is not to be opened a second time. */
   leadToOpen(entry: EntryRef): boolean;

@@ -217,7 +217,12 @@ together on the right bank.
 - **A flag and a pin are two things.** `Take the flag down`, on the stone or by a right click on the flag, keeps the pin;
   `Unpin` ends both. A slot keeps its place when another empties, and the same menu moves a flag.
 - **Back and Forward** are the arrows before the path, `Alt ←` and `Alt →`, `[` and `]`, or the mouse's own buttons. They
-  bring back the filter, the row and the place in the list. Opening Connections is a step, as is following a link.
+  bring back the filter, the row and the place in the list. Opening a view in a room over the River is one step too: walking
+  from the map to Files and then Chats, **Back** returns to Files and **Back** again returns to the map as you left it (with
+  any open file and draft untouched), while **Forward** walks back to Files and Chats. **Back to river** and unused **Escape**
+  on the stone still lead straight to the map; switching between the stone and full screen is never a step; cancelling a view's
+  leave guard changes neither history nor view; and a view that is no longer available on this device is skipped with a notice.
+  Opening Connections is a step, as is following a link.
   Choosing a kind or moving within it stays on the same step. From a related file, go back once to the same
   group, row and scroll position in Connections and again to the original list. **Files** on the connections
   stone also goes back to the list.
@@ -225,7 +230,8 @@ together on the right bank.
 - **The narrow part beside an arrow lists the places that way**, the nearest fifteen, in this window. A long press, a right
   press or `↓` on the arrow does the same. Choosing one leads straight there; the places between lie the other way then.
 - **`Whole history`** at the end of that list is the stone History: the last 500 places you came to and files you opened, also
-  after keeper was closed. A step back or forward is not written there, nor is a search while you still write it. What is gone
+  after keeper was closed. A step back or forward is not written there, nor is a search while you still write it, nor are
+  rooms opened over the River. What is gone
   or not here now says so when you press it.
 - `Alt 1` … `Alt 5` go to a flag, `Home` to All drives.
 - **Marking a notice seen** is about you: what caused it stays until it is settled.

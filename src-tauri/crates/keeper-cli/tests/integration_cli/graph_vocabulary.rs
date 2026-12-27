@@ -130,7 +130,7 @@ fn seeded_state() -> PathBuf {
 /// `keeper-cli --json graph … vocabulary` over `state`: its answer and exit
 /// code.
 fn vocabulary(state: &Path) -> (Value, Option<i32>) {
-    let out = Command::new(env!("CARGO_BIN_EXE_keeper-cli"))
+    let out = crate::own_home::alone(Command::new(env!("CARGO_BIN_EXE_keeper-cli")))
         .args(["--json", "graph", "--state"])
         .arg(state)
         .args(["--url", URL, "--database", DB])

@@ -57,7 +57,7 @@ use keeper_notes::index::{
 };
 use keeper_notes::node_facts::{FileFacts, Filed};
 use keeper_notes::order;
-use keeper_notes::search_index::{NoteDoc, SearchIndex, SEARCH_DB_FILE};
+use keeper_notes::search_index::{NoteDoc, SearchIndex, Unreadable, SEARCH_DB_FILE};
 use keeper_notes::vm::NoteSearchStateVm;
 use keeper_notes::vm::{
     NoteAttachmentVm, NoteDiffVm, NoteHunkVm, NoteIndexProgressVm, NoteRevisionVm, NoteVaultVm,
@@ -1105,7 +1105,16 @@ async fn sync_search(
     tokio::task::spawn_blocking(move || {
         let mut guard = writer.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            match SearchIndex::open(&vault.keeper_dir().join(SEARCH_DB_FILE), &vault.id) {
+            // Where the data is protected a refusal may mean another key.
+            let unreadable = match keeper_keyed::is_protected() {
+                true => Unreadable::Stays,
+                false => Unreadable::default(),
+            };
+            match SearchIndex::open_as(
+                &vault.keeper_dir().join(SEARCH_DB_FILE),
+                &vault.id,
+                unreadable,
+            ) {
                 Ok(index) => *guard = Some(index),
                 Err(_) => {
                     tracing::warn!(vault = %vault.id, "notes: search index open failed");

@@ -191,7 +191,30 @@ mod desktop {
         })
     }
 
+    /// Whether anything of protection stands in `dir` (D-118), asked before a
+    /// database opens. keeperd has no key yet: what is closed stays closed.
+    fn tell(untold: keeper_keyed::Untold, dir: &std::path::Path) -> Result<(), u8> {
+        let device = keeper_keyed::Device::new(dir, keeper_daemon::state::CORE);
+        match untold.without_a_key(&[device]) {
+            Ok(keeper_keyed::Standing::Nothing) => {}
+            Ok(standing) => tracing::warn!(?standing, "keeper's data on this device is locked"),
+            Err(error) => {
+                tracing::error!("{error}");
+                return Err(EXIT_FAILURE);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn run() -> u8 {
+        // No database file opens until `tell`.
+        let untold = match keeper_keyed::begin() {
+            Ok(untold) => untold,
+            Err(error) => {
+                tracing::error!("{error}");
+                return EXIT_FAILURE;
+            }
+        };
         // Before any thread exists: `$NOTIFY_SOCKET` is taken out of the
         // environment, so nothing keeperd starts inherits it.
         let notifier = crate::notify::take();
@@ -206,6 +229,9 @@ mod desktop {
             Ok(lock) => Arc::new(lock),
             Err(code) => return code,
         };
+        if let Err(code) = tell(untold, &dir) {
+            return code;
+        }
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
