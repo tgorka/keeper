@@ -1877,10 +1877,57 @@ pub(crate) fn combine_mount_and_cleanup(
 ) -> FolderError {
     match cleanup {
         Ok(()) => primary,
+        Err(FolderError::RelockFailed(msg)) => {
+            tracing::error!(
+                %primary,
+                %msg,
+                "partial-mount cleanup failed to relock bare folder"
+            );
+            FolderError::RelockFailed(format!("{primary}; {msg}"))
+        }
         Err(clean_err) => {
             tracing::error!(%primary, %clean_err, "partial-mount cleanup failed");
             FolderError::UnmountFailed(format!("{primary}; cleanup failed: {clean_err}"))
         }
+    }
+}
+
+/// Outcome of verifying a path's `(st_dev, st_ino)` off `current_thread` while
+/// racing cancellation (`wait_cancelled`), joining the blocking worker on
+/// cancel and re-checking `*cancel.borrow()` before returning `Matched`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreSpawnCheck {
+    Matched,
+    Changed,
+    Cancelled,
+}
+
+pub(crate) async fn verify_dev_ino_cancellable<F>(
+    expected: (u64, u64),
+    cancel: &mut watch::Receiver<bool>,
+    stat_probe: F,
+) -> PreSpawnCheck
+where
+    F: FnOnce() -> Option<(u64, u64)> + Send + 'static,
+{
+    if *cancel.borrow() {
+        return PreSpawnCheck::Cancelled;
+    }
+    let mut task = tokio::task::spawn_blocking(stat_probe);
+    let observed = tokio::select! {
+        res = &mut task => res.ok().flatten(),
+        () = wait_cancelled(cancel) => {
+            let _ = task.await;
+            return PreSpawnCheck::Cancelled;
+        }
+    };
+    if *cancel.borrow() {
+        return PreSpawnCheck::Cancelled;
+    }
+    if observed == Some(expected) {
+        PreSpawnCheck::Matched
+    } else {
+        PreSpawnCheck::Changed
     }
 }
 
@@ -1997,17 +2044,26 @@ impl MountedFolder {
         // into `confirm_bare_relocked_async(&bare_fd).await?` BEFORE cleanup!
         let fuse_outcome: Result<OwnedFd, FolderError> = async {
             // Confirm `mount_point` was not swapped before opening `0300`
-            // (off-thread so no path stat ever blocks `current_thread`).
+            // (off-thread and raced with cancel, joining the worker on cancel).
             let mp_check = config.mount_point.clone();
-            let cur_mount = tokio::task::spawn_blocking(move || {
+            match verify_dev_ino_cancellable(bare_dev_ino, cancel, move || {
                 rfs::statat(rfs::CWD, &mp_check, AtFlags::SYMLINK_NOFOLLOW)
+                    .ok()
+                    .map(|st| (st.st_dev, st.st_ino))
             })
             .await
-            .map_err(|err| FolderError::BareFolderDamaged(err.to_string()))??;
-            if (cur_mount.st_dev, cur_mount.st_ino) != bare_dev_ino {
-                return Err(FolderError::BareFolderDamaged(
-                    "mount point changed before mount".into(),
-                ));
+            {
+                PreSpawnCheck::Matched => {}
+                PreSpawnCheck::Cancelled => {
+                    return Err(FolderError::MountFailed(
+                        "mount cancelled before fusermount3".into(),
+                    ));
+                }
+                PreSpawnCheck::Changed => {
+                    return Err(FolderError::BareFolderDamaged(
+                        "mount point changed before mount".into(),
+                    ));
+                }
             }
             let (parent_comm, child_comm) = socketpair(
                 AddressFamily::UNIX,
@@ -2197,15 +2253,57 @@ impl MountedFolder {
             ));
         }
 
-        // Re-verify `cipher_dir` identity off-thread right before starting `gocryptfs`.
+        // Re-verify `cipher_dir` identity off-thread right before starting
+        // `gocryptfs`, racing with `cancel` (joining the worker on cancel) and
+        // re-checking `*cancel.borrow()` immediately before spawn so
+        // cancellation never spawns `gocryptfs` or delivers the password.
         let cipher_check = config.cipher_dir.clone();
-        let cur_cipher = tokio::task::spawn_blocking(move || {
+        match verify_dev_ino_cancellable(cipher_dev_ino, cancel, move || {
             rfs::statat(rfs::CWD, &cipher_check, AtFlags::SYMLINK_NOFOLLOW)
+                .ok()
+                .map(|st| (st.st_dev, st.st_ino))
         })
         .await
-        .ok()
-        .and_then(Result::ok);
-        if !cur_cipher.is_some_and(|st| (st.st_dev, st.st_ino) == cipher_dev_ino) {
+        {
+            PreSpawnCheck::Matched => {}
+            PreSpawnCheck::Cancelled => {
+                drop(fuse_fd);
+                let clean = cleanup_partial_mount(
+                    None,
+                    None,
+                    &fusermount3,
+                    &config.mount_point,
+                    Some(partial_mount_id),
+                    &ctl_path,
+                    &bare_fd,
+                    bare_dev_ino,
+                )
+                .await;
+                return Err(combine_mount_and_cleanup(
+                    FolderError::MountFailed("mount cancelled before starting gocryptfs".into()),
+                    clean,
+                ));
+            }
+            PreSpawnCheck::Changed => {
+                drop(fuse_fd);
+                let clean = cleanup_partial_mount(
+                    None,
+                    None,
+                    &fusermount3,
+                    &config.mount_point,
+                    Some(partial_mount_id),
+                    &ctl_path,
+                    &bare_fd,
+                    bare_dev_ino,
+                )
+                .await;
+                return Err(combine_mount_and_cleanup(
+                    FolderError::MountFailed("cipher_dir changed before starting gocryptfs".into()),
+                    clean,
+                ));
+            }
+        }
+        if *cancel.borrow() {
             drop(fuse_fd);
             let clean = cleanup_partial_mount(
                 None,
@@ -2219,7 +2317,7 @@ impl MountedFolder {
             )
             .await;
             return Err(combine_mount_and_cleanup(
-                FolderError::MountFailed("cipher_dir changed before starting gocryptfs".into()),
+                FolderError::MountFailed("mount cancelled right before starting gocryptfs".into()),
                 clean,
             ));
         }

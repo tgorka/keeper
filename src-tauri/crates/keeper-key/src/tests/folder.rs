@@ -46,8 +46,9 @@ use crate::folder::{
     poll_unmount_status_bounded, prepare_bare_folder, race_alive_with_cancel, recv_fuse_fd,
     recv_fuse_fd_async, scan_proc_root, sentinel_path, spawn_stderr_drain,
     stage_non_dumpable_gocryptfs, validate_runtime_dir, verify_and_lock_bare,
-    verify_and_lock_bare_sync, verify_bare_sentinel_if_searchable, BusyScan, FolderConfig,
-    FolderError, HolderKind, MountStatus, MountedFolder, PartialCleanupAction, UnmountTarget,
+    verify_and_lock_bare_sync, verify_bare_sentinel_if_searchable, verify_dev_ino_cancellable,
+    BusyScan, FolderConfig, FolderError, HolderKind, MountStatus, MountedFolder,
+    PartialCleanupAction, PreSpawnCheck, UnmountTarget,
 };
 
 #[test]
@@ -2260,4 +2261,118 @@ async fn unmount_clean_death_and_partial_cleanup_refuse_foreign_mount_and_kill_c
     }
 
     fs::set_permissions(&bare_dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// Round-6: cancelling while the pre-spawn `statat` blocking task is running
+/// (or right before spawn) MUST join the worker, return `Cancelled` (never
+/// proceeding to spawn `gocryptfs`), and exit through confirmed `0000` relock
+/// (`RelockFailed` taking priority via `combine_mount_and_cleanup`).
+#[tokio::test(flavor = "current_thread")]
+async fn pre_spawn_statat_cancels_joins_worker_skips_spawn_and_relocks_bare_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    // 1. Cancel arrives WHILE the blocking `statat` probe is in flight:
+    //    `verify_dev_ino_cancellable` MUST join the worker AND return `Cancelled`
+    //    (never `Matched`), and `cleanup_partial_mount` restores `0000`.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let worker_done = Arc::new(AtomicBool::new(false));
+    let worker_done_h = worker_done.clone();
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let expected = (42_u64, 99_u64);
+
+    let driver = tokio::spawn(async move {
+        // Wait briefly for the blocking worker to start, flip cancel, then
+        // release the worker 50 ms later so a detached worker would NOT be done
+        // yet when `verify_dev_ino_cancellable` returned early.
+        let _ = tokio::task::spawn_blocking(move || entered_rx.recv()).await;
+        cancel_tx.send_replace(true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = release_tx.send(());
+    });
+
+    let outcome = verify_dev_ino_cancellable(expected, &mut cancel_rx, move || {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+        worker_done_h.store(true, Ordering::SeqCst);
+        Some(expected)
+    })
+    .await;
+    // Assert `worker_done` IMMEDIATELY on return (BEFORE awaiting `driver`), so
+    // a detached blocking worker still blocked on `release_rx` fails loudly.
+    assert!(
+        worker_done.load(Ordering::SeqCst),
+        "pre-spawn statat blocking worker must be joined before returning on cancel"
+    );
+    let _ = driver.await;
+    assert_eq!(
+        outcome,
+        PreSpawnCheck::Cancelled,
+        "cancel during pre-spawn statat must return Cancelled and never spawn gocryptfs"
+    );
+
+    // Confirm partial-mount cleanup on cancel relocks `bare_fd` to `0000`.
+    let bare = root.join("bare-prespawn");
+    prepare_bare_folder(&bare).unwrap();
+    fs::set_permissions(&bare, fs::Permissions::from_mode(0o700)).unwrap();
+    let open_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let bare_fd = rfs::open(&bare, open_flags, Mode::empty()).unwrap();
+    let bare_stat = rfs::fstat(&bare_fd).unwrap();
+    cleanup_partial_mount(
+        None,
+        None,
+        Path::new("/bin/false"),
+        &bare,
+        Some(1234),
+        &root.join("ctl-prespawn"),
+        &bare_fd,
+        (bare_stat.st_dev, bare_stat.st_ino),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fs::symlink_metadata(&bare).unwrap().mode() & 0o777, 0);
+    fs::set_permissions(&bare, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // If relock fails during cancel cleanup (isolated dangling symlink in TempDir),
+    // `combine_mount_and_cleanup` preserves `RelockFailed` -> `is_teardown_failure()`.
+    let dangling = root.join("dangling-prespawn");
+    symlink(root.join("missing-prespawn-target"), &dangling).unwrap();
+    let bad_fd = rfs::open(
+        &dangling,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap();
+    let bad_stat = rfs::fstat(&bad_fd).unwrap();
+    let clean_err = cleanup_partial_mount(
+        None,
+        None,
+        Path::new("/bin/false"),
+        &bare,
+        Some(1234),
+        &root.join("ctl-prespawn-bad"),
+        &bad_fd,
+        (bad_stat.st_dev, bad_stat.st_ino),
+    )
+    .await;
+    let combined = combine_mount_and_cleanup(
+        FolderError::MountFailed("mount cancelled before starting gocryptfs".into()),
+        clean_err,
+    );
+    assert!(
+        matches!(combined, FolderError::RelockFailed(_)) && combined.is_teardown_failure(),
+        "relock failure on cancel must surface RelockFailed (CloseFailed): {combined}"
+    );
+
+    // 2. Uncancelled cases return `Matched` / `Changed` accurately.
+    let (_tx2, mut rx2) = watch::channel(false);
+    assert_eq!(
+        verify_dev_ino_cancellable(expected, &mut rx2, move || Some(expected)).await,
+        PreSpawnCheck::Matched
+    );
+    assert_eq!(
+        verify_dev_ino_cancellable(expected, &mut rx2, || Some((42, 100))).await,
+        PreSpawnCheck::Changed
+    );
 }
