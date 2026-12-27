@@ -408,6 +408,7 @@ fn the_companion_window_is_no_webviews_and_the_atlas_is_admitted_by_name() {
         "companion.settings",
         "companion.other_machines",
         "companion.neighbours",
+        "companion.about_node",
         "companion.nope",
     ] {
         assert!(
@@ -419,24 +420,33 @@ fn the_companion_window_is_no_webviews_and_the_atlas_is_admitted_by_name() {
             "{id}"
         );
     }
-    // Story 3.3: `companion.neighbours` is `Effect::Secret`, main-window-only,
-    // and refused to detached Atlas and every non-main window class.
-    assert!(admit_effect("main", "companion.neighbours", Some(Effect::Secret)).is_ok());
-    assert!(admit_person_call("companion.neighbours").is_ok());
-    assert!(admit_native_call("companion.neighbours").is_err());
-    for label in [
-        journey,
-        "messages",
-        "quick-capture",
-        "voice",
-        "print-a1",
-        "companion",
-        "nobody",
+    // Story 3.3 & 3.4: `companion.neighbours` and `companion.about_node` are
+    // `Effect::Secret`, main-window-only, and refused to detached Atlas and
+    // every non-main window class.
+    for id in [
+        keeper_companion_api::NEIGHBOURS,
+        keeper_companion_api::ABOUT_NODE,
     ] {
         assert!(
-            admit_effect(label, "companion.neighbours", Some(Effect::Secret)).is_err(),
-            "{label} companion.neighbours"
+            admit_effect("main", id, Some(Effect::Secret)).is_ok(),
+            "{id}"
         );
+        assert!(admit_person_call(id).is_ok(), "{id}");
+        assert!(admit_native_call(id).is_err(), "{id}");
+        for label in [
+            journey,
+            "messages",
+            "quick-capture",
+            "voice",
+            "print-a1",
+            "companion",
+            "nobody",
+        ] {
+            assert!(
+                admit_effect(label, id, Some(Effect::Secret)).is_err(),
+                "{label} {id}"
+            );
+        }
     }
 }
 
