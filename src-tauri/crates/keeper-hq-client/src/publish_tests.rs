@@ -2073,20 +2073,40 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             vec!["own".into(), "crew".into(), "makidrive".into()],
             &hers(),
         );
-        hq.drain_rejoining_before_auth_save(
-            &world.data_dir(),
-            &address,
-            "bob",
-            Some("ana"),
-            &mut bob_auth,
-        )
-        .expect("actor switch reset succeeds");
+        let reset = hq
+            .drain_rejoining_before_auth_save(
+                &world.data_dir(),
+                &address,
+                "bob",
+                Some("ana"),
+                &mut bob_auth,
+            )
+            .expect("actor switch reset succeeds")
+            .expect("actor switch returned reset handle");
         hq.no_answer(old_gen);
+        // Round-18 P2: even a concurrent `publish()` while the actor-switch
+        // reset is active must NEVER overwrite the reset `domains.json` on
+        // disk AND must NEVER broadcast a temporary empty domains view on the
+        // public `hq.domains()` watch channel!
+        hq.publish();
         assert!(
             databases::load_domains(&world.data_dir(), &address)
                 .left
                 .is_empty(),
-            "fenced previous-generation no_answer must NOT rewrite Ana's domains.left after actor-switch reset"
+            "fenced previous-generation no_answer/publish must NOT rewrite Ana's domains.left after actor-switch reset"
+        );
+        assert!(
+            hq.domains().borrow().is_kept("crew"),
+            "concurrent publish() during uncommitted actor-switch reset must NOT expose an empty temporary view on the watch channel"
+        );
+        reset.rollback(&hq, &world.data_dir(), &address);
+        assert!(
+            hq.domains().borrow().is_kept("crew"),
+            "after rollback, public watch channel still carries Ana's kept crew"
+        );
+        assert!(
+            databases::load_domains(&world.data_dir(), &address).is_kept("crew"),
+            "after rollback, domains.json on disk restores Ana's kept crew"
         );
         std::fs::set_permissions(&ana_card, std::fs::Permissions::from_mode(0o600))
             .expect("restore 0600");
@@ -2548,5 +2568,87 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
             "stale waiting card must NEVER publish after corrupt-domains departure + restart (INV-2)"
         );
         hq3.shutdown().await;
+
+        // 30. Round-18 P1 (departure on the FIRST discovery after repairing
+        //     corrupt `domains.json`, after an earlier unreadable discovery
+        //     listed `crew` and emptied `authorization.open`):
+        //     1. Ana saves waiting `crew` card; shut down; corrupt `domains.json`.
+        //     2. Restart offline -> `Unreadable { domains_unreadable: true }`, 0 replicas.
+        //     3. Discovery #1 lists `crew` -> unreadable branch empties `authorization.open`.
+        //     4. Repair `domains.json` WITHOUT a `kept` marker for `crew`.
+        //     5. First recovery discovery (#2) OMITS `crew` -> transition
+        //        `Unreadable -> Loaded` MUST scan disk-held replicas so `crew`
+        //        is recognized as departing and its stale waiting card is drained!
+        //     6. Subsequent discovery (#3) lists `crew` -> ZERO publish (INV-2)!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        lock(&server.open)["crew"].set_online(false);
+        assert_eq!(
+            save(&hq, "settings/crew-card.toml", CARD)
+                .expect("ana waiting save")
+                .state,
+            State::Waiting
+        );
+        let ana_waiting = databases::settings_waiting(&world.data_dir(), &address, "crew", "ana");
+        let ana_card = ana_waiting.join("drive-card.toml.json");
+        assert!(ana_card.exists(), "precondition: Ana waiting card exists");
+        hq.shutdown().await;
+        let domains_path = databases::domains_file(&world.data_dir(), &address);
+        let pre_departure_domains =
+            std::fs::read(&domains_path).expect("read pre-departure domains.json");
+        assert!(
+            !databases::load_domains_strict(&world.data_dir(), &address)
+                .expect("valid pre-departure domains.json")
+                .is_kept("crew"),
+            "precondition: pre-departure domains.json has no kept marker for crew"
+        );
+        std::fs::write(&domains_path, b"{corrupt domains").expect("corrupt domains.json");
+        server.online.store(false, Ordering::SeqCst);
+        let hq2 = device(&world, &server, None).await;
+        assert!(
+            hq2.status().borrow().databases.is_empty(),
+            "reopen fails closed on corrupt domains.json"
+        );
+        // Discovery #1 while `domains.json` is corrupt lists `crew` -> empties `authorization.open`!
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("unreadable discovery empties authorization.open");
+        assert!(
+            databases::Authorization::load(&world.data_dir(), &address)
+                .open
+                .is_empty(),
+            "precondition: unreadable discovery cleared authorization.open"
+        );
+        assert!(
+            hq2.status().borrow().databases.is_empty(),
+            "precondition: zero replicas open while unreadable"
+        );
+        // Repair `domains.json` WITHOUT a kept marker for `crew`, then run
+        // the FIRST recovery discovery omitting `crew`!
+        std::fs::write(&domains_path, &pre_departure_domains)
+            .expect("repair pre-departure domains.json");
+        hq2.apply_discovery(generation(&hq2), Ok(described(&without_crew)))
+            .await
+            .expect("first recovery discovery omits crew");
+        assert!(
+            !ana_card.exists(),
+            "first recovery discovery omitting disk-held crew must drain Ana's stale waiting card"
+        );
+        // Subsequent discovery re-lists `crew`: stale card must NEVER publish!
+        lock(&server.open)["crew"].set_online(true);
+        server.online.store(true, Ordering::SeqCst);
+        hq2.apply_discovery(generation(&hq2), Ok(described(&hers())))
+            .await
+            .expect("rejoin crew after recovery departure");
+        until("crew links cleanly", || linked(&hq2, "crew")).await;
+        assert_eq!(
+            server.card("crew"),
+            None,
+            "stale waiting card must NEVER publish after first-recovery-discovery departure (INV-2)"
+        );
+        hq2.shutdown().await;
     }
 }

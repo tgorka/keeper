@@ -415,6 +415,12 @@ struct Inner {
     /// The person's domains as this device knows them (114.5), kept beside
     /// the replicas ([`databases::load_domains`]).
     domains: DomainsVm,
+    /// Set during an actor-switch `domains.json` reset until `reopen()` loads
+    /// the new actor's state (or `ActorSwitchReset::rollback` restores the
+    /// previous actor): keeps `inner.domains` intact so concurrent `publish()`
+    /// never flashes an empty view, while fencing `persist_domains()` from
+    /// overwriting the reset `domains.json` on disk.
+    actor_switch_fenced: bool,
     /// This configuration's discovery answered.
     answered: bool,
     /// The last discovery attempt got no answer.
@@ -1209,6 +1215,7 @@ impl Hq {
             inner.authorization = authorization.clone();
             inner.waiting_stale = waiting_stale;
             inner.domains = domains;
+            inner.actor_switch_fenced = false;
             inner.answered = false;
             inner.offline = false;
             inner.sign_in = signin::SignInMemo::default();
@@ -1530,6 +1537,7 @@ impl Hq {
             let mut found_set: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let mut recovered_pending_stale = false;
+            let mut recovered_from_unreadable = false;
             // If `waiting-stale.json` or `domains.json` was previously
             // unreadable, re-check BOTH on a successful discovery answer so
             // recovery merges any departures observed while unreadable and
@@ -1570,6 +1578,7 @@ impl Hq {
                             }
                         }
                         inner.waiting_stale = WaitingStaleState::Loaded(ws);
+                        recovered_from_unreadable = true;
                     }
                 }
             }
@@ -1682,6 +1691,7 @@ impl Hq {
                     found_set,
                     stale_state,
                     recovered_pending_stale,
+                    recovered_from_unreadable,
                 )
             })
         };
@@ -1691,15 +1701,29 @@ impl Hq {
             mut authorization,
             prev_open,
             must_drain,
-            departing_names,
+            mut departing_names,
             found_set,
             stale_state,
             recovered_pending_stale,
+            recovered_from_unreadable,
         )) = decided
         else {
             self.publish();
             return Ok(());
         };
+        // On the transition from `Unreadable` to `Loaded`, `reopen()` had
+        // opened zero replicas and an earlier unreadable discovery may have
+        // cleared `authorization.open`. Include every omitted disk-held
+        // replica for this actor in `departing_names` so Step B1 persists its
+        // stale marker and Step C drains its waiting files instead of missing
+        // the departure on the first recovery discovery (INV-2).
+        if recovered_from_unreadable && !authorization.removed {
+            for name in databases::held(&data_dir, &server, &pairing.actor_id) {
+                if !found_set.contains(&name) {
+                    departing_names.insert(name);
+                }
+            }
+        }
         // INV-2: drain stale `settings_waiting` files and persist
         // `waiting-stale.json` (plus `domains.json` when clearing `left` or
         // falling back on a failed `waiting-stale.json` write) BEFORE
@@ -2683,7 +2707,10 @@ impl Hq {
             if expected_generation.is_some_and(|gen| inner.generation != gen) {
                 return Ok(false);
             }
-            if inner.server.as_ref() != Some(server) || inner.pairing.is_none() {
+            if inner.server.as_ref() != Some(server)
+                || inner.pairing.is_none()
+                || inner.actor_switch_fenced
+            {
                 return Ok(false);
             }
             (
@@ -2724,7 +2751,10 @@ impl Hq {
             if inner.generation != generation {
                 return Ok(false);
             }
-            if inner.server.as_ref() != Some(server) || inner.pairing.is_none() {
+            if inner.server.as_ref() != Some(server)
+                || inner.pairing.is_none()
+                || inner.actor_switch_fenced
+            {
                 return Ok(false);
             }
             let prev_left = inner.domains.left.clone();
@@ -3434,13 +3464,13 @@ impl Hq {
             }
             let mut kept_guard = lock(&self.domains_kept);
             let reset = DomainsVm::default();
-            let prev_mem_and_gen = if same_server {
+            let prev_gen = if same_server {
                 let mut inner = lock(&self.inner);
                 if inner.server.as_ref() == Some(server) {
-                    let prev_mem = std::mem::replace(&mut inner.domains, reset.clone());
                     let prev_gen = inner.generation;
                     inner.generation += 1;
-                    Some((prev_mem, prev_gen))
+                    inner.actor_switch_fenced = true;
+                    Some(prev_gen)
                 } else {
                     None
                 }
@@ -3448,10 +3478,10 @@ impl Hq {
                 None
             };
             if let Err(error) = databases::save_domains(data_dir, server, &reset) {
-                if let Some((prev_mem, prev_gen)) = prev_mem_and_gen {
+                if let Some(prev_gen) = prev_gen {
                     let mut inner = lock(&self.inner);
                     if inner.server.as_ref() == Some(server) {
-                        inner.domains = prev_mem;
+                        inner.actor_switch_fenced = false;
                         inner.generation = prev_gen;
                     }
                 }
@@ -3464,7 +3494,7 @@ impl Hq {
             }
             reset_guard = Some(ActorSwitchReset {
                 prev_disk_domains: prev_domains,
-                prev_mem_and_gen,
+                prev_gen,
                 same_server,
             });
         } else if same_actor && !cleared.is_empty() {
@@ -3501,11 +3531,13 @@ impl Hq {
 }
 
 /// Rollback/commit handle for a fenced actor-switch `domains.json` reset so
-/// failures in subsequent `keychain_set` or `authorization.save` leave the
-/// previous actor's live state, generation, and `domains.json` intact.
+/// failures in subsequent `keychain_set`, `authorization.save`, or
+/// `set_agents_server_url` leave the previous actor's live state, watch
+/// channels, generation, and `domains.json` intact without ever exposing a
+/// temporary empty domains view.
 pub(crate) struct ActorSwitchReset {
     prev_disk_domains: DomainsVm,
-    prev_mem_and_gen: Option<(DomainsVm, u64)>,
+    prev_gen: Option<u64>,
     same_server: bool,
 }
 
@@ -3525,10 +3557,10 @@ impl ActorSwitchReset {
         let mut kept_guard = lock(&hq.domains_kept);
         let restored_disk =
             databases::save_domains(data_dir, server, &self.prev_disk_domains).is_ok();
-        if let Some((prev_mem, prev_gen)) = self.prev_mem_and_gen {
+        if let Some(prev_gen) = self.prev_gen {
             let mut inner = lock(&hq.inner);
             if inner.server.as_ref() == Some(server) {
-                inner.domains = prev_mem;
+                inner.actor_switch_fenced = false;
                 inner.generation = prev_gen;
                 if inner.discovery_wait.is_none() && inner.dbs.iter().any(|db| db.linked) {
                     let wait = hq.rediscovery();
