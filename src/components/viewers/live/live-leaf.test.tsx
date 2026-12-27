@@ -375,8 +375,9 @@ describe("LeafViewer live co-editing integration", () => {
     const baseText = riverLeafText(entryId) ?? "# Base";
     const unsaved = `${baseText}\n[unsaved before live]`;
     const kept = () => leafDraftsStore.getState().getDraft(RIVER_DOMAIN.domain, entryId)?.draft;
-    const entry = { domain: RIVER_DOMAIN.domain, entryId, nodeId: "f-2026-0", name: "roadmap.md" };
-    leafDraftsStore.getState().setDraft({ ...entry, draft: unsaved, baseText });
+    const held = holdFile(RIVER_DOMAIN.domain, entryId, "f-2026-0", "roadmap.md");
+    held.wrote = true;
+    held.write(unsaved, baseText);
     let joined = false;
     const client = {
       async call(op: string, input: unknown) {
