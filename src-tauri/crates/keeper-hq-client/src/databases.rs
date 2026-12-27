@@ -306,12 +306,7 @@ pub fn held_strict(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error),
             };
-        if !is_safe_replica_path(data_dir, server, &name, actor) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "database files state or sidecar path is symlinked or unreadable",
-            ));
-        }
+        check_safe_replica_path(data_dir, server, &name, actor)?;
         if has_replica || has_waiting {
             names.push(name);
         }
@@ -353,6 +348,70 @@ pub fn is_real_database_dir(data_dir: &Path, server: &ServerUrl, database: &str)
     !dmeta.file_type().is_symlink() && dmeta.is_dir()
 }
 
+/// Validate that opening/clearing a listed domain's replica, files state, and
+/// sidecars under `data_dir` does not traverse any symbolic link or wrong file
+/// type (`InvalidData`), preserving transient OS metadata errors (`Err(other)`)
+/// so callers can distinguish permanent corruption/symlinks from transient I/O
+/// failures (Round 14, P1 #4).
+pub fn check_safe_replica_path(
+    data_dir: &Path,
+    server: &ServerUrl,
+    database: &str,
+    actor: &str,
+) -> std::io::Result<()> {
+    reject_linked_server_dir(data_dir, server)?;
+    let db_dir = server_dir(data_dir, server).join(database);
+    match std::fs::symlink_metadata(&db_dir) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "database directory is a symbolic link or non-directory",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let rep = replica(data_dir, server, database, actor);
+    match std::fs::symlink_metadata(&rep) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "replica path is a symbolic link or non-file",
+            ));
+        }
+        Ok(_) => {}
+    }
+    let fstate = files_state(data_dir, server, database, actor);
+    match std::fs::symlink_metadata(&fstate) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "database files state path is a symbolic link or non-directory",
+            ));
+        }
+        Ok(_) => {}
+    }
+    for sidecar in beside_replica(data_dir, server, database, actor) {
+        match std::fs::symlink_metadata(&sidecar) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "replica sidecar path is a symbolic link",
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Whether opening/clearing a listed domain's replica and files state under
 /// `data_dir` is free of symlinks (`NotFound` is safe because a freshly joined
 /// domain creates its directory and replica file; any symlink or non-`NotFound`
@@ -365,39 +424,7 @@ pub fn is_safe_replica_path(
     database: &str,
     actor: &str,
 ) -> bool {
-    if reject_linked_server_dir(data_dir, server).is_err() {
-        return false;
-    }
-    let db_dir = server_dir(data_dir, server).join(database);
-    match std::fs::symlink_metadata(&db_dir) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return false,
-        Ok(_) => {}
-    }
-    let rep = replica(data_dir, server, database, actor);
-    match std::fs::symlink_metadata(&rep) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => return false,
-        Ok(_) => {}
-    }
-    let fstate = files_state(data_dir, server, database, actor);
-    match std::fs::symlink_metadata(&fstate) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return false,
-        Ok(_) => {}
-    }
-    for sidecar in beside_replica(data_dir, server, database, actor) {
-        match std::fs::symlink_metadata(&sidecar) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return false,
-            Ok(meta) if meta.file_type().is_symlink() => return false,
-            Ok(_) => {}
-        }
-    }
-    true
+    check_safe_replica_path(data_dir, server, database, actor).is_ok()
 }
 
 /// Best-effort conservative inventory while metadata or a database directory is

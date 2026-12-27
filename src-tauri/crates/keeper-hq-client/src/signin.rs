@@ -457,6 +457,18 @@ pub(crate) struct QueuedEnrolled {
     awaiting_retry: bool,
 }
 
+/// Independent wall-clock retry timer owned by [`Hq`] (outside
+/// `Inner::sign_in`) for [`Hq::pending_enrolled`] and deferred
+/// `restart_needed` recovery so switching servers or another server's
+/// successful enrollment never cancels or strands a waiting credential
+/// (Round 14, P1 #3 & #6).
+#[derive(Default)]
+pub(crate) struct PendingRetry {
+    handle: Option<tokio::task::AbortHandle>,
+    seq: u64,
+    wait: Option<Duration>,
+}
+
 enum KeepOutcome {
     /// Persisted and restarted (if still the active server and not stopped).
     Kept,
@@ -646,6 +658,186 @@ impl Hq {
         self.flushing_pending_enrolled.load(Ordering::SeqCst)
     }
 
+    /// Remove and return any queued credentials belonging to `server` when the
+    /// person explicitly forgets that server (`Hq::forget`), so a forgotten
+    /// server's deferred `Ask::New` credential cannot resurrect on retry.
+    pub(super) fn take_pending_enrolled_for(&self, server: &ServerUrl) -> Vec<PendingEnrolled> {
+        let mut queue = lock(&self.pending_enrolled);
+        let mut kept = std::collections::VecDeque::with_capacity(queue.len());
+        let mut discarded = Vec::new();
+        while let Some(item) = queue.pop_front() {
+            if &item.pending.server == server {
+                discarded.push(item.pending);
+            } else {
+                kept.push_back(item);
+            }
+        }
+        *queue = kept;
+        self.pending_enrolled_count
+            .store(queue.len(), Ordering::SeqCst);
+        discarded
+    }
+
+    /// Best-effort revocation of deferred credentials discarded by `Hq::forget`.
+    pub(super) async fn revoke_discarded_pending(&self, discarded: Vec<PendingEnrolled>) {
+        for pending in discarded {
+            let revoked = {
+                let _contact = self.contacts.hold(&pending.server);
+                self.routes
+                    .revoke(
+                        &pending.server,
+                        &pending.enrolled.token,
+                        &pending.enrolled.discovery.client_id,
+                    )
+                    .await
+            };
+            if let Err(error) = revoked {
+                tracing::warn!(%error, "a discarded deferred device could not be revoked");
+            }
+        }
+    }
+
+    /// Cancel the independent deferred-credential / restart retry timer
+    /// (called on `Hq::shutdown` and `Hq::settle`).
+    pub(super) fn cancel_pending_enrolled_retry(&self) {
+        let mut retry = lock(&self.pending_retry);
+        if let Some(waiting) = retry.handle.take() {
+            waiting.abort();
+        }
+        retry.seq = retry.seq.wrapping_add(1);
+        retry.wait = None;
+    }
+
+    /// Reset deferred retry backoff once the queue is empty and no restart is
+    /// pending.
+    fn reset_pending_enrolled_retry(&self) {
+        let mut retry = lock(&self.pending_retry);
+        if let Some(waiting) = retry.handle.take() {
+            waiting.abort();
+        }
+        retry.seq = retry.seq.wrapping_add(1);
+        retry.wait = None;
+    }
+
+    /// Arm the independent wall-clock retry timer for `pending_enrolled` and
+    /// `inner.restart_needed` if no timer is currently active (Round 14, P1 #3
+    /// & #6). Never cancelled by `Inner::sign_in` resets or server switches.
+    pub(super) fn schedule_pending_enrolled_retry(&self) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut retry = lock(&self.pending_retry);
+        if retry
+            .handle
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return;
+        }
+        let wait = *retry.wait.get_or_insert(SIGN_IN_RETRY);
+        let wait_ms = i64::try_from(wait.as_millis()).unwrap_or(i64::MAX);
+        let at = self.wall_ms().saturating_add(wait_ms);
+        retry.seq = retry.seq.wrapping_add(1);
+        let (me, seq) = (self.me.clone(), retry.seq);
+        let waiting = tokio::spawn(async move {
+            if !sleep_until_wall(&me, at).await {
+                return;
+            }
+            let Some(hq) = me.upgrade() else { return };
+            {
+                let mut retry = lock(&hq.pending_retry);
+                if hq.stopped.load(Ordering::SeqCst) || retry.seq != seq {
+                    return;
+                }
+                retry.handle = None;
+                retry.wait = Some((wait * 2).min(ATTEST_RETRY_MAX));
+            }
+            if !hq.may_work_now() {
+                let needs_restart = lock(&hq.inner).restart_needed;
+                if hq.has_pending_enrolled() || needs_restart {
+                    hq.schedule_pending_enrolled_retry();
+                } else {
+                    hq.reset_pending_enrolled_retry();
+                }
+                return;
+            }
+            hq.mark_all_pending_enrolled_ready();
+            if hq.has_ready_pending_enrolled() {
+                let _ = hq.trigger_pending_enrolled_reconcile();
+            } else if lock(&hq.inner).restart_needed {
+                let hq = Arc::clone(&hq);
+                tokio::spawn(async move {
+                    hq.retry_pending_restart().await;
+                });
+            } else {
+                hq.reset_pending_enrolled_retry();
+            }
+        });
+        retry.handle = Some(waiting.abort_handle());
+    }
+
+    /// Spawn [`Hq::reconcile_pending_enrolled`] if unlocked, ready items exist,
+    /// and no flush task is already running. Returns `true` when spawned.
+    fn trigger_pending_enrolled_reconcile(&self) -> bool {
+        if self.stopped.load(Ordering::SeqCst) || !self.may_work_now() {
+            return false;
+        }
+        if self.is_flushing_pending_enrolled() || !self.has_ready_pending_enrolled() {
+            return false;
+        }
+        if self
+            .flushing_pending_enrolled
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        if !self.has_ready_pending_enrolled() {
+            self.flushing_pending_enrolled
+                .store(false, Ordering::SeqCst);
+            return false;
+        }
+        {
+            let mut retry = lock(&self.pending_retry);
+            if let Some(waiting) = retry.handle.take() {
+                waiting.abort();
+            }
+            retry.seq = retry.seq.wrapping_add(1);
+        }
+        let me = self.me.clone();
+        self.publish();
+        tokio::spawn(async move {
+            let Some(hq) = me.upgrade() else { return };
+            hq.reconcile_pending_enrolled().await;
+        });
+        true
+    }
+
+    /// Retry `Hq::restart()` after a post-persistence restart failure left
+    /// `inner.restart_needed = true` and live replication retired (Round 14,
+    /// P1 #6).
+    async fn retry_pending_restart(&self) {
+        let lifecycle = self.lifecycle.lock().await;
+        if self.stopped.load(Ordering::SeqCst) || !lock(&self.inner).restart_needed {
+            return;
+        }
+        if !self.may_work_now() {
+            drop(lifecycle);
+            self.schedule_pending_enrolled_retry();
+            return;
+        }
+        if let Err(error) = self.restart().await {
+            tracing::warn!(%error, "deferred agents server restart failed; retrying later");
+            drop(lifecycle);
+            self.schedule_pending_enrolled_retry();
+        } else {
+            drop(lifecycle);
+            if !self.has_pending_enrolled() {
+                self.reset_pending_enrolled_retry();
+            }
+        }
+    }
+
     /// Sign-in enrolment's view of this configuration (Settings).
     #[cfg(test)]
     pub(super) fn sign_in_vm(inner: &Inner) -> HqSignInVm {
@@ -773,42 +965,48 @@ impl Hq {
             return;
         }
         if !self.may_work_now() {
-            let mut inner = lock(&self.inner);
-            if let Some(running) = &inner.sign_in.running {
-                if !running.committed.load(Ordering::SeqCst) {
-                    inner.sign_in.cancel();
-                }
-            }
-            let retry_inactive = inner
-                .sign_in
-                .retry
-                .as_ref()
-                .is_none_or(tokio::task::AbortHandle::is_finished);
-            let explicit_reconcile_only = matches!(
-                inner.sign_in.outcome,
-                Some(
-                    Outcome::NotOffered
-                        | Outcome::SignedOut
-                        | Outcome::Refused(_)
-                        | Outcome::Unsure(_)
-                )
-            );
-            let needs_sign_in = !explicit_reconcile_only
-                && inner.server.is_some()
-                && match &inner.pairing {
-                    None => true,
-                    Some(pairing) => {
-                        pairing.bound.is_none()
-                            || inner.authorization.removed
-                            || renamed(pairing, inner.host.as_deref())
+            let (needs_pending_retry, needs_restart) = {
+                let mut inner = lock(&self.inner);
+                if let Some(running) = &inner.sign_in.running {
+                    if !running.committed.load(Ordering::SeqCst) {
+                        inner.sign_in.cancel();
                     }
-                };
-            if inner.sign_in.running.is_none()
-                && !self.is_flushing_pending_enrolled()
-                && retry_inactive
-                && (self.has_pending_enrolled() || needs_sign_in)
-            {
-                self.retry_sign_in(&mut inner);
+                }
+                let retry_inactive = inner
+                    .sign_in
+                    .retry
+                    .as_ref()
+                    .is_none_or(tokio::task::AbortHandle::is_finished);
+                let explicit_reconcile_only = matches!(
+                    inner.sign_in.outcome,
+                    Some(
+                        Outcome::NotOffered
+                            | Outcome::SignedOut
+                            | Outcome::Refused(_)
+                            | Outcome::Unsure(_)
+                    )
+                );
+                let needs_sign_in = !explicit_reconcile_only
+                    && inner.server.is_some()
+                    && match &inner.pairing {
+                        None => true,
+                        Some(pairing) => {
+                            pairing.bound.is_none()
+                                || inner.authorization.removed
+                                || renamed(pairing, inner.host.as_deref())
+                        }
+                    };
+                if inner.sign_in.running.is_none()
+                    && !self.is_flushing_pending_enrolled()
+                    && retry_inactive
+                    && needs_sign_in
+                {
+                    self.retry_sign_in(&mut inner);
+                }
+                (self.has_pending_enrolled(), inner.restart_needed)
+            };
+            if needs_pending_retry || needs_restart {
+                self.schedule_pending_enrolled_retry();
             }
             return;
         }
@@ -818,32 +1016,8 @@ impl Hq {
         if self.is_flushing_pending_enrolled() {
             return;
         }
-        if self.has_ready_pending_enrolled() {
-            if self
-                .flushing_pending_enrolled
-                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-            {
-                return;
-            }
-            if !self.has_ready_pending_enrolled() {
-                self.flushing_pending_enrolled
-                    .store(false, Ordering::SeqCst);
-            } else {
-                {
-                    let mut inner = lock(&self.inner);
-                    if let Some(waiting) = inner.sign_in.retry.take() {
-                        waiting.abort();
-                    }
-                }
-                let me = self.me.clone();
-                self.publish();
-                tokio::spawn(async move {
-                    let Some(hq) = me.upgrade() else { return };
-                    hq.reconcile_pending_enrolled().await;
-                });
-                return;
-            }
+        if self.trigger_pending_enrolled_reconcile() {
+            return;
         }
         let account = self.sign_in.account();
         let mut inner = lock(&self.inner);
@@ -854,14 +1028,8 @@ impl Hq {
         // reconciliation retry, do not start a duplicate `/devices/enroll` for
         // it; unrelated servers are unaffected (Round 13, P1 #4).
         if self.has_pending_enrolled_for(&server) {
-            let retry_inactive = inner
-                .sign_in
-                .retry
-                .as_ref()
-                .is_none_or(tokio::task::AbortHandle::is_finished);
-            if retry_inactive {
-                self.retry_sign_in(&mut inner);
-            }
+            drop(inner);
+            self.schedule_pending_enrolled_retry();
             return;
         }
         let mut cancelled = false;
@@ -952,34 +1120,32 @@ impl Hq {
                     .as_ref()
                     .is_some_and(|running| Arc::ptr_eq(&running.committed, &mine));
             if !current {
+                drop(inner);
                 // Even if the configuration moved on while this committed
                 // attempt was in flight (R1096-02), a queued credential MUST
-                // still be reconciled once unlocked or on backoff retry.
-                let kick_pending = matches!(
+                // still be reconciled via the independent `pending_retry` timer
+                // (never `Inner::sign_in.retry`) so server switches or another
+                // server's enrollment cannot strand it (Round 14, P1 #3).
+                let deferred = matches!(
                     attempted,
                     Attempted::DeferredLocked | Attempted::DeferredRetry(_)
-                ) && hq.has_pending_enrolled()
-                    && !hq.is_flushing_pending_enrolled()
-                    && !hq.stopped.load(Ordering::SeqCst);
-                let flush_now =
-                    kick_pending && matches!(attempted, Attempted::DeferredLocked) && unlocked;
-                if kick_pending && !flush_now {
-                    let retry_inactive = inner
-                        .sign_in
-                        .retry
-                        .as_ref()
-                        .is_none_or(tokio::task::AbortHandle::is_finished);
-                    if retry_inactive {
-                        hq.retry_sign_in(&mut inner);
+                );
+                if deferred && !hq.stopped.load(Ordering::SeqCst) {
+                    if matches!(attempted, Attempted::DeferredLocked)
+                        && unlocked
+                        && hq.trigger_pending_enrolled_reconcile()
+                    {
+                        return;
                     }
-                }
-                drop(inner);
-                if flush_now {
-                    hq.consider_sign_in();
+                    if hq.has_pending_enrolled() {
+                        hq.schedule_pending_enrolled_retry();
+                    }
                 }
                 return;
             }
             inner.sign_in.running = None;
+            let mut schedule_pending_retry = false;
+            let mut flush_pending_now = false;
             let again = match attempted {
                 Attempted::Done(outcome) => {
                     say_ended(&outcome);
@@ -1011,12 +1177,12 @@ impl Hq {
                 Attempted::DeferredLocked => {
                     inner.sign_in.superseded = 0;
                     inner.sign_in.tried = None;
-                    if unlocked && hq.has_pending_enrolled() && !hq.is_flushing_pending_enrolled() {
-                        true
+                    if unlocked && hq.has_ready_pending_enrolled() {
+                        flush_pending_now = true;
                     } else {
-                        hq.retry_sign_in(&mut inner);
-                        false
+                        schedule_pending_retry = true;
                     }
+                    false
                 }
                 Attempted::DeferredRetry(why) => {
                     inner.sign_in.superseded = 0;
@@ -1024,7 +1190,7 @@ impl Hq {
                     let outcome = Outcome::Failed(why);
                     say_ended(&outcome);
                     inner.sign_in.outcome = Some(outcome);
-                    hq.retry_sign_in(&mut inner);
+                    schedule_pending_retry = true;
                     false
                 }
                 Attempted::Superseded => {
@@ -1053,7 +1219,13 @@ impl Hq {
             };
             drop(inner);
             hq.publish();
-            if again {
+            if flush_pending_now {
+                if !hq.trigger_pending_enrolled_reconcile() && hq.has_pending_enrolled() {
+                    hq.schedule_pending_enrolled_retry();
+                }
+            } else if schedule_pending_retry && hq.has_pending_enrolled() {
+                hq.schedule_pending_enrolled_retry();
+            } else if again {
                 hq.consider_sign_in();
             }
         });
@@ -1097,9 +1269,6 @@ impl Hq {
                 inner.sign_in.retry = None;
                 inner.sign_in.retry_wait = Some((wait * 2).min(ATTEST_RETRY_MAX));
             }
-            // Mark backoff-waiting deferred credentials ready for this retry
-            // pass (Round 13, P1 #4).
-            hq.mark_all_pending_enrolled_ready();
             hq.consider_sign_in();
         });
         inner.sign_in.retry = Some(waiting.abort_handle());
@@ -1109,7 +1278,7 @@ impl Hq {
     /// `may_work_now()` returns `true`. Per-server errors never head-of-line
     /// block unrelated servers: transient failures stay queued for backoff
     /// retry, while non-recoverable state/ownership failures are retired with
-    /// an explicit log/outcome (Round 13, #1, #3, #4, #5).
+    /// an explicit log/outcome (Round 13, #1, #3, #4, #5; Round 14, #3, #6).
     async fn reconcile_pending_enrolled(&self) {
         let _sending = Arc::clone(&self.sending).read_owned().await;
         if self.stopped.load(Ordering::SeqCst) {
@@ -1122,7 +1291,6 @@ impl Hq {
         let mut failed_servers: std::collections::HashSet<String> =
             std::collections::HashSet::new();
         let mut reconciled_any = false;
-        let mut needs_retry = false;
         let mut restart_failed_server: Option<ServerUrl> = None;
         let mut retry_errors: Vec<(ServerUrl, String)> = Vec::new();
         let mut permanent_errors: Vec<(ServerUrl, Ask, String)> = Vec::new();
@@ -1134,10 +1302,9 @@ impl Hq {
                     pending: item.pending,
                     awaiting_retry: true,
                 });
-                needs_retry = true;
                 continue;
             }
-            match self.keep_enrolled(item.pending, false).await {
+            match self.keep_enrolled(item.pending).await {
                 KeepOutcome::Kept | KeepOutcome::RevokedOrphan => {
                     reconciled_any = true;
                 }
@@ -1151,7 +1318,6 @@ impl Hq {
                         awaiting_retry: false,
                     });
                     keep_for_later.extend(iter);
-                    needs_retry = true;
                     break;
                 }
                 KeepOutcome::RetryableError { pending, error } => {
@@ -1167,7 +1333,6 @@ impl Hq {
                         pending,
                         awaiting_retry: true,
                     });
-                    needs_retry = true;
                 }
                 KeepOutcome::PermanentError { server, ask, error } => {
                     tracing::error!(
@@ -1187,7 +1352,7 @@ impl Hq {
         let stopped = self.stopped.load(Ordering::SeqCst);
         let unlocked = self.may_work_now();
         let account_now = unlocked.then(|| self.sign_in.account());
-        let consider_again = {
+        let (consider_again, still_restart_needed, current_restart_failed) = {
             let mut inner = lock(&self.inner);
             self.flushing_pending_enrolled
                 .store(false, Ordering::SeqCst);
@@ -1219,32 +1384,51 @@ impl Hq {
             let current_has_pending = current_server
                 .as_ref()
                 .is_some_and(|s| self.has_pending_enrolled_for(s));
-            if needs_retry {
-                if !stopped {
-                    self.retry_sign_in(&mut inner);
-                }
-                // Only re-enter `consider_sign_in` if unlocked AND the current
-                // server is neither blocked by a pending item of its own nor
-                // had a post-persist restart failure (Round 13, #4, #5).
-                !stopped && unlocked && !current_has_pending && !current_restart_failed
-            } else {
-                if reconciled_any {
-                    inner.sign_in.retry_wait = None;
-                }
-                !stopped && !current_restart_failed
+            let still_restart_needed = inner.restart_needed;
+            if reconciled_any && !self.has_pending_enrolled() && !still_restart_needed {
+                inner.sign_in.retry_wait = None;
             }
+            (
+                !stopped && unlocked && !current_has_pending && !current_restart_failed,
+                still_restart_needed,
+                current_restart_failed,
+            )
         };
+        let still_has_ready = self.has_ready_pending_enrolled();
+        let still_has_any = self.has_pending_enrolled();
         self.publish();
-        if consider_again {
-            self.consider_sign_in();
+        if !stopped {
+            if still_has_ready && unlocked {
+                if !self.trigger_pending_enrolled_reconcile() && self.has_pending_enrolled() {
+                    self.schedule_pending_enrolled_retry();
+                }
+                return;
+            }
+            if still_has_any || still_restart_needed {
+                if still_restart_needed && !still_has_any && !current_restart_failed && unlocked {
+                    let me = self.me.clone();
+                    tokio::spawn(async move {
+                        if let Some(hq) = me.upgrade() {
+                            hq.retry_pending_restart().await;
+                        }
+                    });
+                } else {
+                    self.schedule_pending_enrolled_retry();
+                }
+            } else {
+                self.reset_pending_enrolled_retry();
+            }
+            if consider_again {
+                self.consider_sign_in();
+            }
         }
     }
 
     /// Called by [`Hq::settle`] while holding the exclusive `sending` write
     /// guard after `stopped` is set: reconciles every queued [`PendingEnrolled`]
-    /// inline when unlocked without blocking on `self.inner` or restarting
-    /// replicas, isolating per-server errors so one broken server never blocks
-    /// another (Round 13, #1, #2, #4).
+    /// inline when unlocked, offloading blocking keychain/disk I/O off the
+    /// Tokio async workers and isolating per-server errors so one broken server
+    /// never blocks another (Round 13 #2/#4, Round 14 #1/#2).
     pub(super) async fn flush_pending_enrolled_for_settle(&self) {
         let pending = self.pending_enrolled_count.load(Ordering::SeqCst);
         if pending == 0 {
@@ -1269,7 +1453,7 @@ impl Hq {
                 keep_for_later.push(item);
                 continue;
             }
-            match self.keep_enrolled(item.pending, true).await {
+            match self.keep_enrolled(item.pending).await {
                 KeepOutcome::Kept | KeepOutcome::RestartFailed(_) | KeepOutcome::RevokedOrphan => {}
                 KeepOutcome::DeferredLocked(pending) => {
                     keep_for_later.push(QueuedEnrolled {
@@ -1497,18 +1681,15 @@ impl Hq {
             _ => None,
         };
         match self
-            .keep_enrolled(
-                PendingEnrolled {
-                    server: server.clone(),
-                    enrolled,
-                    started_from,
-                    sent_host,
-                    enrolled_host,
-                    subject_hash,
-                    ask,
-                },
-                false,
-            )
+            .keep_enrolled(PendingEnrolled {
+                server: server.clone(),
+                enrolled,
+                started_from,
+                sent_host,
+                enrolled_host,
+                subject_hash,
+                ask,
+            })
             .await
         {
             KeepOutcome::Kept | KeepOutcome::RestartFailed(_) | KeepOutcome::RevokedOrphan => {
@@ -1557,113 +1738,212 @@ impl Hq {
     /// (a Forget, or a newer attempt that kept its own), the answer is
     /// discarded and its device is revoked with its own token, so the person
     /// is left with no credential nothing holds (R1096-07).
-    async fn keep_enrolled(&self, pending: PendingEnrolled, settling: bool) -> KeepOutcome {
-        let lifecycle = self.lifecycle.lock().await;
+    async fn keep_enrolled(&self, pending: PendingEnrolled) -> KeepOutcome {
+        let lifecycle = Arc::clone(&self.lifecycle).lock_owned().await;
         if !self.may_work_now() {
             return KeepOutcome::DeferredLocked(pending);
         }
-        let key = keychain_key(&pending.server);
-        let now: Option<String> = match self.platform.keychain_get(&key) {
-            Ok(Some(stored)) => serde_json::from_str::<Pairing>(&stored)
-                .ok()
-                .map(|pairing| pairing.token),
-            Ok(None) => None,
+        let Some(hq) = self.me.upgrade() else {
+            return KeepOutcome::DeferredLocked(pending);
+        };
+        let server_for_panic = pending.server.clone();
+        let ask_for_panic = pending.ask;
+        struct CommittedKeep {
+            server: ServerUrl,
+            adopted: bool,
+            databases: usize,
+            record: Pairing,
+            authorization: Authorization,
+        }
+        enum SyncKeep {
+            Committed(Box<CommittedKeep>),
+            Orphan(Box<PendingEnrolled>),
+            DeferredLocked(Box<PendingEnrolled>),
+            RetryableError {
+                pending: Box<PendingEnrolled>,
+                error: HqError,
+            },
+            PermanentError {
+                server: ServerUrl,
+                ask: Ask,
+                error: HqError,
+            },
+        }
+        // Offload all synchronous keychain and filesystem persistence off the
+        // Tokio async workers so shutdown settlement (`Hq::settle`) honors
+        // caller timeouts even if the OS secret service blocks, while still
+        // waiting briefly on `Hq::inner` instead of dropping rotated
+        // credentials on lock contention (Round 14, P1 #1 & #2).
+        let joined = tokio::task::spawn_blocking(move || {
+            if !hq.may_work_now() {
+                return (lifecycle, SyncKeep::DeferredLocked(Box::new(pending)));
+            }
+            let key = keychain_key(&pending.server);
+            let now: Option<String> = match hq.platform.keychain_get(&key) {
+                Ok(Some(stored)) => serde_json::from_str::<Pairing>(&stored)
+                    .ok()
+                    .map(|pairing| pairing.token),
+                Ok(None) => None,
+                Err(error) => {
+                    return (
+                        lifecycle,
+                        SyncKeep::RetryableError {
+                            pending: Box::new(pending),
+                            error: error.into(),
+                        },
+                    );
+                }
+            };
+            // If an earlier attempt persisted our newly issued token before a
+            // later step (`authorization.save`) and keychain rollback both
+            // failed, recognize our own token so retry completes persistence
+            // instead of revoking it as an orphan (Round 14, P1 #5).
+            let already_ours = now.as_deref() == Some(pending.enrolled.token.as_str());
+            if now != pending.started_from && !already_ours {
+                return (lifecycle, SyncKeep::Orphan(Box::new(pending)));
+            }
+            let data_dir = match hq.data_dir() {
+                Ok(dir) => dir,
+                Err(error) => {
+                    return (
+                        lifecycle,
+                        SyncKeep::RetryableError {
+                            pending: Box::new(pending),
+                            error,
+                        },
+                    );
+                }
+            };
+            let record = Pairing {
+                token: pending.enrolled.token.clone(),
+                actor_id: pending.enrolled.discovery.actor_id.clone(),
+                client_id: pending.enrolled.discovery.client_id.clone(),
+                name: hq.device_name.clone(),
+                bound: Some(Bound {
+                    attested_at_ms: hq.wall_ms(),
+                    window_ms: ATTEST_WINDOW_MS,
+                }),
+                host: known_host(&pending.sent_host),
+                enrolled_host: pending.enrolled_host.clone(),
+                subject_hash: pending.subject_hash.clone(),
+            };
+            let mut authorization = Authorization::listed(
+                pending.enrolled.discovery.databases.clone(),
+                &pending.enrolled.discovery.entries,
+            );
+            match hq.commit_pairing_and_auth_classified(
+                &data_dir,
+                &pending.server,
+                &record,
+                &mut authorization,
+                false,
+            ) {
+                Ok(()) => (
+                    lifecycle,
+                    SyncKeep::Committed(Box::new(CommittedKeep {
+                        server: pending.server,
+                        adopted: pending.enrolled.adopted,
+                        databases: pending.enrolled.discovery.databases.len(),
+                        record,
+                        authorization,
+                    })),
+                ),
+                Err(crate::CommitError::Retryable(error)) => (
+                    lifecycle,
+                    SyncKeep::RetryableError {
+                        pending: Box::new(pending),
+                        error,
+                    },
+                ),
+                Err(crate::CommitError::Permanent(error)) => (
+                    lifecycle,
+                    SyncKeep::PermanentError {
+                        server: pending.server,
+                        ask: pending.ask,
+                        error,
+                    },
+                ),
+            }
+        })
+        .await;
+        let (lifecycle, outcome) = match joined {
+            Ok(pair) => pair,
             Err(error) => {
-                return KeepOutcome::RetryableError {
-                    pending,
-                    error: error.into(),
+                return KeepOutcome::PermanentError {
+                    server: server_for_panic,
+                    ask: ask_for_panic,
+                    error: HqError::Sentence(error.to_string()),
                 };
             }
         };
-        if now != pending.started_from {
-            drop(lifecycle);
-            tracing::warn!(
-                adopted = pending.enrolled.adopted,
-                "the agents server answered a sign-in this device has moved on from; revoking its device"
-            );
-            let revoked = {
-                let _contact = self.contacts.hold(&pending.server);
-                self.routes
-                    .revoke(
-                        &pending.server,
-                        &pending.enrolled.token,
-                        &pending.enrolled.discovery.client_id,
-                    )
-                    .await
-            };
-            if let Err(error) = revoked {
-                tracing::warn!(%error, "the discarded device could not be revoked");
+        let committed = match outcome {
+            SyncKeep::Committed(committed) => *committed,
+            SyncKeep::DeferredLocked(pending) => return KeepOutcome::DeferredLocked(*pending),
+            SyncKeep::Orphan(pending) => {
+                drop(lifecycle);
+                tracing::warn!(
+                    adopted = pending.enrolled.adopted,
+                    "the agents server answered a sign-in this device has moved on from; revoking its device"
+                );
+                let revoked = {
+                    let _contact = self.contacts.hold(&pending.server);
+                    self.routes
+                        .revoke(
+                            &pending.server,
+                            &pending.enrolled.token,
+                            &pending.enrolled.discovery.client_id,
+                        )
+                        .await
+                };
+                if let Err(error) = revoked {
+                    tracing::warn!(%error, "the discarded device could not be revoked");
+                }
+                return KeepOutcome::RevokedOrphan;
             }
-            return KeepOutcome::RevokedOrphan;
-        }
-        let data_dir = match self.data_dir() {
-            Ok(dir) => dir,
-            Err(error) => return KeepOutcome::RetryableError { pending, error },
-        };
-        let record = Pairing {
-            token: pending.enrolled.token.clone(),
-            actor_id: pending.enrolled.discovery.actor_id.clone(),
-            client_id: pending.enrolled.discovery.client_id.clone(),
-            name: self.device_name.clone(),
-            bound: Some(Bound {
-                attested_at_ms: self.wall_ms(),
-                window_ms: ATTEST_WINDOW_MS,
-            }),
-            host: known_host(&pending.sent_host),
-            enrolled_host: pending.enrolled_host.clone(),
-            subject_hash: pending.subject_hash.clone(),
-        };
-        let mut authorization = Authorization::listed(
-            pending.enrolled.discovery.databases.clone(),
-            &pending.enrolled.discovery.entries,
-        );
-        match self.commit_pairing_and_auth_classified(
-            &data_dir,
-            &pending.server,
-            &record,
-            &mut authorization,
-            false,
-            settling,
-        ) {
-            Ok(()) => {}
-            Err(crate::CommitError::Retryable(error)) => {
-                return KeepOutcome::RetryableError { pending, error };
-            }
-            Err(crate::CommitError::Permanent(error)) => {
-                return KeepOutcome::PermanentError {
-                    server: pending.server,
-                    ask: pending.ask,
+            SyncKeep::RetryableError { pending, error } => {
+                return KeepOutcome::RetryableError {
+                    pending: *pending,
                     error,
                 };
             }
-        }
+            SyncKeep::PermanentError { server, ask, error } => {
+                return KeepOutcome::PermanentError { server, ask, error };
+            }
+        };
+        let CommittedKeep {
+            server,
+            adopted,
+            databases,
+            record,
+            authorization,
+        } = committed;
         tracing::info!(
-            adopted = pending.enrolled.adopted,
-            databases = pending.enrolled.discovery.databases.len(),
+            adopted,
+            databases,
             "this device signed in to its agents server"
         );
-        let (set, retired) = if settling || self.stopped.load(Ordering::SeqCst) {
+        let (set, retired) = if self.stopped.load(Ordering::SeqCst) {
             // Kept for the next start when this service has stopped
-            // meanwhile: nothing opens after a stop and `settle()` never
-            // waits on `self.inner`.
+            // meanwhile: nothing opens after a stop.
             (false, None)
         } else {
             let mut inner = lock(&self.inner);
-            let set = inner.server.as_ref() == Some(&pending.server);
+            let set = inner.server.as_ref() == Some(&server);
             if set {
                 inner.refusals.clear();
-                // Immediately retire old-token tasks and mirror the persisted
-                // bound credential into `inner` BEFORE `restart()` so even if
-                // `restart()` fails (e.g. transient keychain read error), no
-                // stale task using the spent token can mark the device removed
-                // and `inner.pairing` can never trigger duplicate enrollment
-                // (Round 13, P1 #5).
+                // Immediately retire old-token tasks, mirror the persisted
+                // bound credential into `inner`, and set `restart_needed`
+                // BEFORE `restart()` so if `restart()` fails transiently, no
+                // stale task using the spent token can mark the device removed,
+                // `inner.pairing` never triggers duplicate enrollment, and
+                // either `reconcile()` or `pending_retry` restores live
+                // replication (Round 13 P1 #5, Round 14 P1 #6).
                 inner.generation += 1;
                 let retired = Self::retire_all(&mut inner);
-                let ownership =
-                    crate::pairing_ownership_of(Some(&pending.server), Some(&record), false);
+                let ownership = crate::pairing_ownership_of(Some(&server), Some(&record), false);
                 inner.pairing = Some(record);
                 inner.authorization = authorization;
+                inner.restart_needed = true;
                 inner.sign_in.outcome = None;
                 inner.sign_in.tried = None;
                 self.set_pairing_ownership_state(ownership);
@@ -1675,10 +1955,17 @@ impl Hq {
         if let Some(retired) = retired {
             crate::retire(retired).await;
         }
-        if set {
+        if set && !self.stopped.load(Ordering::SeqCst) {
+            if !self.may_work_now() {
+                drop(lifecycle);
+                self.schedule_pending_enrolled_retry();
+                return KeepOutcome::RestartFailed(server);
+            }
             if let Err(error) = self.restart().await {
                 tracing::warn!(%error, "the agents server kept the credential but restart failed");
-                return KeepOutcome::RestartFailed(pending.server);
+                drop(lifecycle);
+                self.schedule_pending_enrolled_retry();
+                return KeepOutcome::RestartFailed(server);
             }
         }
         KeepOutcome::Kept

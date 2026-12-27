@@ -164,11 +164,18 @@ pub fn http() -> reqwest::Client {
 pub struct FakePlatform {
     pub keychain: Mutex<HashMap<String, String>>,
     pub fail_keychain_set: std::sync::atomic::AtomicBool,
+    /// When true, the next successful `keychain_set` flips `fail_keychain_set`
+    /// to `true` (used to deterministically simulate rollback `keychain_set`
+    /// failure after initial credential persistence).
+    pub fail_keychain_set_after_write: std::sync::atomic::AtomicBool,
     pub fail_keychain_get: std::sync::atomic::AtomicBool,
     /// When true, the next successful `keychain_set` flips `fail_keychain_get`
     /// to `true` (used to deterministically inject post-persist `restart()`
     /// keychain read failures).
     pub fail_keychain_get_after_set: std::sync::atomic::AtomicBool,
+    /// Optional blocking sleep inside `keychain_get` (simulates a slow Linux
+    /// Secret Service D-Bus call to verify `settle()` honors Tokio timeouts).
+    pub keychain_get_delay: Mutex<Option<std::time::Duration>>,
     pub data_dir: PathBuf,
 }
 
@@ -185,8 +192,10 @@ impl Default for FakePlatform {
         FakePlatform {
             keychain: Mutex::new(HashMap::new()),
             fail_keychain_set: std::sync::atomic::AtomicBool::new(false),
+            fail_keychain_set_after_write: std::sync::atomic::AtomicBool::new(false),
             fail_keychain_get: std::sync::atomic::AtomicBool::new(false),
             fail_keychain_get_after_set: std::sync::atomic::AtomicBool::new(false),
+            keychain_get_delay: Mutex::new(None),
             data_dir,
         }
     }
@@ -218,6 +227,13 @@ impl Platform for FakePlatform {
             .expect("keychain")
             .insert(key.to_owned(), value.to_owned());
         if self
+            .fail_keychain_set_after_write
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.fail_keychain_set
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if self
             .fail_keychain_get_after_set
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
@@ -227,6 +243,9 @@ impl Platform for FakePlatform {
         Ok(())
     }
     fn keychain_get(&self, key: &str) -> Result<Option<String>, CoreError> {
+        if let Some(delay) = *self.keychain_get_delay.lock().expect("delay") {
+            std::thread::sleep(delay);
+        }
         if self
             .fail_keychain_get
             .load(std::sync::atomic::Ordering::SeqCst)
