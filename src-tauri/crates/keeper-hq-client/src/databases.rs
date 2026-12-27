@@ -110,6 +110,38 @@ pub fn projection(data_dir: &Path, server: &ServerUrl, database: &str, actor: &s
         .join(format!("{actor}.projection"))
 }
 
+/// The actors that have a held replica or waiting settings directory for
+/// `database` under `server`, by actor id. Fails closed (`Err`) on I/O errors
+/// other than `NotFound`.
+pub fn held_actors(
+    data_dir: &Path,
+    server: &ServerUrl,
+    database: &str,
+) -> std::io::Result<Vec<String>> {
+    let dir = server_dir(data_dir, server).join(database);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut actors = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let ext = path.extension().and_then(|ext| ext.to_str());
+        if matches!(ext, Some("sqlite" | "settings")) {
+            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                if !stem.is_empty() {
+                    actors.push(stem.to_owned());
+                }
+            }
+        }
+    }
+    actors.sort();
+    actors.dedup();
+    Ok(actors)
+}
+
 /// The databases of `server` this device already holds a replica of for
 /// `actor`, by name.
 pub fn held(data_dir: &Path, server: &ServerUrl, actor: &str) -> Vec<String> {

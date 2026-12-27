@@ -2722,14 +2722,7 @@ impl Hq {
             host: known_host(&host),
             enrolled_host: known_host(&host),
         };
-        let prev_actor = self
-            .read_pairing(&server)
-            .ok()
-            .flatten()
-            .map(|p| p.actor_id);
-        let stored = serde_json::to_string(&record).map_err(sentence)?;
-        self.platform
-            .keychain_set(&keychain_key(&server), &stored)?;
+        let prev_actor = self.read_pairing(&server)?.map(|p| p.actor_id);
         let mut authorization = Authorization::listed(
             redeemed.discovery.databases.clone(),
             &redeemed.discovery.entries,
@@ -2740,7 +2733,10 @@ impl Hq {
             &record.actor_id,
             prev_actor.as_deref(),
             &mut authorization,
-        );
+        )?;
+        let stored = serde_json::to_string(&record).map_err(sentence)?;
+        self.platform
+            .keychain_set(&keychain_key(&server), &stored)?;
         authorization.save(&data_dir, &server)?;
         keeper_core::registry::set_agents_server_url(&data_dir, Some(&server))?;
         {
@@ -3101,14 +3097,16 @@ impl Hq {
     }
 
     /// INV-2 guard shared by re-pairing (`pair_with_code`) and re-enrollment
-    /// (`signin::enroll`): before overwriting `authorization.json` and calling
-    /// `restart()`, drain stale `settings_waiting` files for `(database, actor_id)`
-    /// entries in `waiting-stale.json` (plus `domains.left` when `prev_actor`
-    /// matches `actor_id`, migrating another actor's `domains.left` into
-    /// `waiting-stale.json` so switching actors never drops their fallback
-    /// markers or touches the incoming actor's legitimate saves). Fails closed
-    /// when `waiting-stale.json` is unreadable/corrupt or when cleared markers
-    /// cannot be persisted.
+    /// (`signin::enroll`): runs BEFORE installing the new credential or
+    /// overwriting `authorization.json`, so any migration or reset failure
+    /// leaves the previous actor's pairing intact and recoverable. Drains stale
+    /// `settings_waiting` files for `(database, actor_id)` in `waiting-stale.json`
+    /// (plus `domains.left` when `prev_actor == Some(actor_id)`). On actor
+    /// switch (or unknown `prev_actor == None` with kept fallback markers),
+    /// migrates kept `domains.left` markers into `waiting-stale.json`, fences
+    /// previous-generation publishers (`no_answer`/`publish`) by bumping
+    /// `inner.generation` and resetting `inner.domains` under `domains_kept`,
+    /// and resets `domains.json` atomically before returning `Ok(())`.
     pub(crate) fn drain_rejoining_before_auth_save(
         &self,
         data_dir: &std::path::Path,
@@ -3116,7 +3114,7 @@ impl Hq {
         actor_id: &str,
         prev_actor: Option<&str>,
         authorization: &mut Authorization,
-    ) {
+    ) -> Result<(), HqError> {
         let disk_stale = match databases::WaitingStale::load(data_dir, server) {
             Ok(ws) => ws,
             Err(error) => {
@@ -3124,8 +3122,13 @@ impl Hq {
                     %error,
                     "waiting-stale.json could not be read before re-authorization; deferring all domains"
                 );
+                if prev_actor != Some(actor_id) {
+                    return Err(HqError::Sentence(format!(
+                        "keeper could not read departure cleanup state before switching accounts: {error}"
+                    )));
+                }
                 authorization.open.clear();
-                return;
+                return Ok(());
             }
         };
         let (same_server, mem_state) = {
@@ -3139,8 +3142,14 @@ impl Hq {
         let mut merged = disk_stale.clone();
         match mem_state {
             Some(WaitingStaleState::Unreadable(_)) => {
+                if prev_actor != Some(actor_id) {
+                    return Err(HqError::Sentence(
+                        "keeper could not read departure cleanup state before switching accounts."
+                            .to_owned(),
+                    ));
+                }
                 authorization.open.clear();
-                return;
+                return Ok(());
             }
             Some(WaitingStaleState::Loaded(mem_ws)) => {
                 for entry in mem_ws.entries {
@@ -3151,13 +3160,29 @@ impl Hq {
         }
         let mut prev_domains = databases::load_domains(data_dir, server);
         let same_actor = prev_actor == Some(actor_id);
-        if let Some(other_actor) = prev_actor.filter(|prev| *prev != actor_id) {
-            // Preserve the departing actor's fallback `domains.left` markers
-            // in `waiting-stale.json` before another actor overwrites
-            // `domains.json`.
+        if !same_actor {
             for left in &prev_domains.left {
-                if left.kept {
+                if !left.kept {
+                    continue;
+                }
+                if let Some(other_actor) = prev_actor {
+                    // Known previous actor: migrate their fallback `domains.left`
+                    // markers into `waiting-stale.json` before resetting `domains.json`.
                     merged.mark(&left.name, other_actor);
+                } else {
+                    // Unknown previous actor (e.g., keychain cleared externally):
+                    // preserve fallback markers for every actor holding a replica
+                    // or waiting directory for this domain on disk, failing closed
+                    // on read errors rather than erasing `domains.json`.
+                    let actors = databases::held_actors(data_dir, server, &left.name)
+                        .map_err(|error| {
+                            HqError::Sentence(format!(
+                                "keeper could not inspect held copies before switching accounts: {error}"
+                            ))
+                        })?;
+                    for held_actor in actors {
+                        merged.mark(&left.name, &held_actor);
+                    }
                 }
             }
         }
@@ -3217,24 +3242,51 @@ impl Hq {
             }
         }
         if !same_actor && (!prev_domains.left.is_empty() || !prev_domains.domains.is_empty()) {
-            // Switching actors on the same server: once the previous actor's
-            // kept `domains.left` markers are safely migrated into
-            // `waiting-stale.json`, reset shared `domains.json` so the incoming
-            // actor's restart/discovery never inherits the previous actor's
-            // `domains.left` and drains the incoming actor's waiting settings!
+            // Switching actors on the same server: require both migrated
+            // `waiting-stale.json` AND fenced `domains.json` reset to succeed
+            // BEFORE installing the new credential, rolling back on failure so
+            // the previous actor stays intact and retryable.
             if !stale_persisted {
-                authorization.open.clear();
-                return;
+                return Err(HqError::Sentence(
+                    "keeper could not save departure cleanup state before switching accounts."
+                        .to_owned(),
+                ));
             }
-            let _kept_guard = lock(&self.domains_kept);
+            let mut kept_guard = lock(&self.domains_kept);
             let reset = DomainsVm::default();
+            let rollback = if same_server {
+                let mut inner = lock(&self.inner);
+                if inner.server.as_ref() == Some(server) {
+                    let prev_mem = std::mem::replace(&mut inner.domains, reset.clone());
+                    let prev_gen = inner.generation;
+                    inner.generation += 1;
+                    Some((prev_mem, prev_gen))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if let Err(error) = databases::save_domains(data_dir, server, &reset) {
-                tracing::warn!(
-                    %error,
-                    "domains.json could not be reset on actor switch; deferring all domains"
-                );
-                authorization.open.clear();
-                return;
+                if let Some((prev_mem, prev_gen)) = rollback {
+                    let mut inner = lock(&self.inner);
+                    if inner.server.as_ref() == Some(server) {
+                        inner.domains = prev_mem;
+                        inner.generation = prev_gen;
+                    }
+                }
+                return Err(HqError::Sentence(format!(
+                    "keeper could not reset server domains before switching accounts: {error}"
+                )));
+            }
+            if same_server {
+                *kept_guard = Some(reset);
+                let mut inner = lock(&self.inner);
+                if inner.server.as_ref() == Some(server) {
+                    if let Some((_, abort)) = inner.discovery_wait.take() {
+                        abort.abort();
+                    }
+                }
             }
         } else if same_actor && !cleared.is_empty() {
             let had_left = prev_domains
@@ -3265,6 +3317,7 @@ impl Hq {
         if !deferred.is_empty() {
             authorization.open.retain(|open| !deferred.contains(open));
         }
+        Ok(())
     }
 }
 
