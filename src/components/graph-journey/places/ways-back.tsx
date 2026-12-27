@@ -91,6 +91,7 @@ function Keeping(ways: WaysBackProps) {
     // What is on its way does not stand yet, and an open file is written as it opens.
     if (here === null || here.file != null || atlas === null || search.waiting) return null;
     const { stand, title } = here;
+    if (stand.at === "room") return null;
     if (stand.at === "answer") return { at: "answer", question: stand.question, title };
     if (stand.at === "place") {
       const place = byId.get(stand.id);
