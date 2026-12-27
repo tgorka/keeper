@@ -7,6 +7,7 @@ use std::sync::Arc;
 use keeper_ports::{Replica, ReplicaError};
 use serde_json::{Map, Value};
 
+use crate::cancel;
 use crate::hidden::{can_hold_a_tag, EntryMeta};
 
 /// The tables this crate knows how to do without a part of, and those it reads
@@ -110,7 +111,9 @@ impl Rows {
     /// The rows of `replica` as they are now, and the revision they are of
     /// where the replica tells.
     pub(crate) fn read(replica: &dyn Replica) -> Result<(Self, Option<String>), ReplicaError> {
+        cancel::check()?;
         let columns = columns(replica)?;
+        cancel::check()?;
         let lists = [
             ("entries", entries(&columns)),
             ("nodes", nodes(&columns)),
@@ -132,8 +135,10 @@ impl Rows {
             .filter_map(|(name, sql)| Some(format!("({}) AS {name}", sql.as_ref()?)))
             .collect();
         if parts.is_empty() {
+            cancel::check()?;
             let (_, revision) =
                 replica.query_at("SELECT 1 AS one FROM sqlite_master LIMIT 0", &[])?;
+            cancel::check()?;
             return Ok((
                 Self {
                     meta: Arc::new(RowsMeta {
@@ -145,7 +150,9 @@ impl Rows {
                 revision,
             ));
         }
+        cancel::check()?;
         let (rows, revision) = replica.query_at(&format!("SELECT {}", parts.join(", ")), &[])?;
+        cancel::check()?;
         let row = rows.into_iter().next().unwrap_or_default();
         let mut read = Self::default();
         for cells in list(&row, "entries")? {
@@ -173,11 +180,15 @@ impl Rows {
     /// without scanning graph or room tables. Returns empty when `files_entries`
     /// is absent.
     pub(crate) fn live_files(replica: &dyn Replica) -> Result<Vec<Entry>, ReplicaError> {
+        cancel::check()?;
         let columns = columns(replica)?;
+        cancel::check()?;
         let Some(sql) = live_files_sql(&columns) else {
             return Ok(Vec::new());
         };
+        cancel::check()?;
         let (rows, _) = replica.query_at(&format!("SELECT ({sql}) AS entries"), &[])?;
+        cancel::check()?;
         let row = rows.into_iter().next().unwrap_or_default();
         let mut out = Vec::new();
         for cells in list(&row, "entries")? {

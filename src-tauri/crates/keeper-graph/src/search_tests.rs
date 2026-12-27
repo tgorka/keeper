@@ -1782,3 +1782,253 @@ async fn an_index_that_cannot_be_read_is_told_with_the_answer() {
     let before: GraphSearchIndexVm = serde_json::from_value(index).expect("read");
     assert_eq!(before.problem, None);
 }
+
+/// Cancelling a search through `Door::source()` during cold-cache schema
+/// discovery or inside `Lesser`'s snapshot retry loop must execute ZERO
+/// additional SQL statements in both ranked and name-only modes, return
+/// `DeadlineExceeded / search_too_long`, and leave the door usable for a
+/// subsequent non-cancelled search.
+#[test]
+fn search_cancels_inside_door_source_with_zero_extra_sql() {
+    use keeper_private::{At, Door, Texts};
+
+    struct OpenTexts;
+    impl Texts for OpenTexts {
+        fn here(&self, _: At<'_>, _: &str, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+        fn fetch(&self, _: At<'_>, _: &str, _: u64, _: u64) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Trigger {
+        ColdSchema,
+        RetryLoop,
+    }
+
+    struct InnerDoorReplica {
+        inner: Arc<dyn Replica>,
+        off: Arc<AtomicBool>,
+        trigger: Trigger,
+        triggered: Arc<AtomicUsize>,
+        after_cancel: Arc<AtomicUsize>,
+    }
+
+    impl InnerDoorReplica {
+        fn observe(&self, sql: &str, is_query_at: bool) -> bool {
+            if self.off.load(Ordering::SeqCst) {
+                self.after_cancel.fetch_add(1, Ordering::SeqCst);
+            }
+            let hit = match self.trigger {
+                Trigger::ColdSchema => sql.contains("pragma_table_info"),
+                Trigger::RetryLoop => is_query_at && sql.contains("FROM kg_nodes"),
+            };
+            if hit && self.triggered.fetch_add(1, Ordering::SeqCst) == 0 {
+                self.off.store(true, Ordering::SeqCst);
+                return true;
+            }
+            false
+        }
+    }
+
+    impl Replica for InnerDoorReplica {
+        fn mutate(&self, ops: Vec<RowOp>) -> Result<String, ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.observe(sql, false);
+            self.inner.query(sql, params)
+        }
+        fn query_at(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<keeper_ports::RowsAt, ReplicaError> {
+            let hit = self.observe(sql, true);
+            let (rows, rev) = self.inner.query_at(sql, params)?;
+            if hit && self.trigger == Trigger::RetryLoop {
+                // Force revision mismatch so `Lesser::steady` would retry if not cancelled.
+                return Ok((rows, Some("999999999".to_owned())));
+            }
+            Ok((rows, rev))
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(&self, scope_key: &str, doc: Option<Value>) -> Result<(), ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(&self, scope_key: &str) -> Result<Vec<keeper_ports::Peer>, ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<RowOp>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(&self, commit_id: &str) -> Result<keeper_ports::Delivery, ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(&self, table: &str, variable: &str) -> Result<Vec<String>, ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: Value,
+        ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: Value,
+        ) -> Result<keeper_ports::CommandResult, ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now()
+        }
+        fn state(&self) -> ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close()
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let w = World::new();
+    w.rank(vec![hit(Some(PILOT), None, 1_000_000, "Pilot station")]);
+    let input: Search = serde_json::from_value(json!({
+        "target": target(),
+        "text": "pilot",
+        "mode": "words"
+    }))
+    .expect("search input");
+
+    for trigger in [Trigger::ColdSchema, Trigger::RetryLoop] {
+        for (mode_label, idx) in [
+            ("ranked", Some(&*w.told as &dyn SearchIndex)),
+            ("name-only", None),
+        ] {
+            let off = Arc::new(AtomicBool::new(false));
+            let triggered = Arc::new(AtomicUsize::new(0));
+            let after_cancel = Arc::new(AtomicUsize::new(0));
+            let raw_source = Source {
+                database: DB.to_owned(),
+                replica: Arc::new(InnerDoorReplica {
+                    inner: Arc::clone(&w.replica) as Arc<dyn Replica>,
+                    off: Arc::clone(&off),
+                    trigger,
+                    triggered: Arc::clone(&triggered),
+                    after_cancel: Arc::clone(&after_cancel),
+                }),
+                actor: "ana".to_owned(),
+                client: "dev1".to_owned(),
+            };
+            let door = Door::new(None, Arc::new(OpenTexts));
+            let lesser = door.source(SERVER, &raw_source);
+            let until = Until {
+                at: Instant::now() + Duration::from_secs(60),
+                off: Arc::clone(&off),
+            };
+            let err = search(&lesser, &input, idx, Some(&until))
+                .expect_err("cancelled Door::source search must fail");
+            assert_eq!(err.code, ErrorCode::DeadlineExceeded, "{mode_label}");
+            assert_eq!(err.reason, "search_too_long", "{mode_label}");
+            assert_eq!(
+                triggered.load(Ordering::SeqCst),
+                1,
+                "{mode_label}: expected trigger to fire once"
+            );
+            assert_eq!(
+                after_cancel.load(Ordering::SeqCst),
+                0,
+                "{mode_label}: must execute ZERO SQL statements after cancellation inside Door::source()"
+            );
+
+            // Reset `off` and confirm the same `Door::source()` still serves a
+            // subsequent non-cancelled search cleanly (no poisoned cache).
+            off.store(false, Ordering::SeqCst);
+            let ok = search(&lesser, &input, idx, None)
+                .expect("follow-up non-cancelled search on same Door::source must succeed");
+            assert_eq!(shown(&ok), ["Pilot station"], "{mode_label}");
+        }
+    }
+}

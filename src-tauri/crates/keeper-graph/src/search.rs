@@ -275,6 +275,20 @@ pub fn search(
     index: Option<&dyn SearchIndex>,
     until: Option<&Until>,
 ) -> Result<GraphSearchVm, OpError> {
+    match until {
+        Some(until) => keeper_private::with_deadline(until.at, Arc::clone(&until.off), || {
+            search_inner(source, input, index, Some(until))
+        }),
+        None => search_inner(source, input, index, None),
+    }
+}
+
+fn search_inner(
+    source: &Source,
+    input: &Search,
+    index: Option<&dyn SearchIndex>,
+    until: Option<&Until>,
+) -> Result<GraphSearchVm, OpError> {
     let text = input.text.trim();
     if !(1..=MAX_TEXT).contains(&text.chars().count()) {
         return Err(OpError::invalid_argument(
@@ -300,6 +314,9 @@ pub fn search(
         LinkState::Refused | LinkState::Closed
     ) {
         return Ok(answer);
+    }
+    if until.is_some_and(Until::over) {
+        return Err(asked::too_long());
     }
     let mut question = SearchQuestion {
         text: text.to_owned(),

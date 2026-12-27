@@ -13,6 +13,7 @@ use keeper_ports::{
 use serde_json::{json, Map, Value};
 use tokio::sync::watch;
 
+use crate::cancel;
 use crate::hidden::{unread_entries, Hidden, Roles, Unread};
 use crate::judged::{Judgements, MOST};
 use crate::rows::{Rows, TABLES};
@@ -106,6 +107,7 @@ pub struct Warmed {
 struct ReadHere {
     judged: bool,
     capped: bool,
+    cancelled: bool,
 }
 
 /// Maximum pages walked when reconstructing one entry's full history.
@@ -839,7 +841,9 @@ impl Inner {
         domain: &str,
         replica: &dyn Replica,
     ) -> Result<Arc<Hidden>, ReplicaError> {
+        cancel::check()?;
         let (_, now) = replica.query_at("SELECT 1 AS one FROM sqlite_master LIMIT 0", &[])?;
+        cancel::check()?;
         let moved = {
             let held = self.held(server, domain);
             let kept = lock(&held);
@@ -889,6 +893,7 @@ impl Inner {
         replica: &dyn Replica,
         moved: bool,
     ) -> Result<(Arc<Hidden>, Option<String>), ReplicaError> {
+        cancel::check()?;
         let held = self.held(server, domain);
         let mut kept = lock(&held);
         let judged = self.judged.moved();
@@ -902,7 +907,11 @@ impl Inner {
                 if stands.hidden.unread.is_empty() || cooling {
                     return Ok((Arc::clone(&stands.hidden), stands.revision.clone()));
                 }
+                cancel::check()?;
                 let looked = self.read_here(server, domain, &stands.hidden.unread);
+                if looked.cancelled {
+                    return Err(cancel::too_long());
+                }
                 let capped_at = looked.capped.then(Instant::now);
                 // Re-read the counter after `read_here`: a concurrent warmer may
                 // have published verdicts while `read_here` ran so `looked.judged`
@@ -914,6 +923,7 @@ impl Inner {
                     }
                     return Ok(result);
                 }
+                cancel::check()?;
                 let rows = Arc::clone(&stands.rows);
                 let revision = stands.revision.clone();
                 // Stamp `Kept.judged` with the generation captured *before*
@@ -930,15 +940,21 @@ impl Inner {
                 });
                 return Ok((hidden, revision));
             }
+            cancel::check()?;
             let rows = Arc::clone(&stands.rows);
             let revision = stands.revision.clone();
             let mut capped_at = stands.capped_at.filter(|at| at.elapsed() < RELOOK);
             let mut built_at = self.judged.moved();
             let mut hidden = Hidden::of(&rows, &self.judged);
             if !hidden.unread.is_empty() && capped_at.is_none() {
+                cancel::check()?;
                 let looked = self.read_here(server, domain, &hidden.unread);
+                if looked.cancelled {
+                    return Err(cancel::too_long());
+                }
                 capped_at = looked.capped.then(Instant::now);
                 if looked.judged || self.judged.moved() != built_at {
+                    cancel::check()?;
                     built_at = self.judged.moved();
                     hidden = Hidden::of(&rows, &self.judged);
                 }
@@ -953,15 +969,22 @@ impl Inner {
             });
             return Ok((hidden, revision));
         }
+        cancel::check()?;
         let (rows, revision) = Rows::read(replica)?;
+        cancel::check()?;
         let rows = Arc::new(rows);
         let mut built_at = self.judged.moved();
         let mut hidden = Hidden::of(&rows, &self.judged);
         let mut capped_at = None;
         if !hidden.unread.is_empty() {
+            cancel::check()?;
             let looked = self.read_here(server, domain, &hidden.unread);
+            if looked.cancelled {
+                return Err(cancel::too_long());
+            }
             capped_at = looked.capped.then(Instant::now);
             if looked.judged || self.judged.moved() != built_at {
+                cancel::check()?;
                 built_at = self.judged.moved();
                 hidden = Hidden::of(&rows, &self.judged);
             }
@@ -978,8 +1001,8 @@ impl Inner {
     }
 
     /// Judge what of `unread` is on this device, for a moment, persisting in
-    /// batches. Reports whether anything was judged and whether the scan stopped
-    /// early at [`LOOKS`].
+    /// batches. Reports whether anything was judged, whether the scan stopped
+    /// early at [`LOOKS`], and whether a thread deadline cancelled it.
     fn read_here(&self, server: &str, domain: &str, unread: &[Unread]) -> ReadHere {
         let started = Instant::now();
         let mut judged = false;
@@ -989,6 +1012,13 @@ impl Inner {
         let mut batch_bytes: usize = 0;
 
         for unread in unread {
+            if cancel::is_over() {
+                return ReadHere {
+                    judged,
+                    capped: false,
+                    cancelled: true,
+                };
+            }
             if started.elapsed() > LOOKS {
                 capped = true;
                 break;
@@ -1007,6 +1037,13 @@ impl Inner {
             };
             match self.texts.here(at, &unread.content, unread.max_bytes) {
                 Some(bytes) => {
+                    if cancel::is_over() {
+                        return ReadHere {
+                            judged,
+                            capped: false,
+                            cancelled: true,
+                        };
+                    }
                     batch_bytes = batch_bytes.saturating_add(bytes.len());
                     batch_seen.insert(unread.content.clone());
                     batch.push((unread.content.clone(), bytes));
@@ -1022,10 +1059,21 @@ impl Inner {
                 }
             }
         }
+        if cancel::is_over() {
+            return ReadHere {
+                judged,
+                capped: false,
+                cancelled: true,
+            };
+        }
         if !batch.is_empty() {
             judged |= self.judged.judge_batch(&batch).judged > 0;
         }
-        ReadHere { judged, capped }
+        ReadHere {
+            judged,
+            capped,
+            cancelled: false,
+        }
     }
 
     /// Judge up to `count` of `unread`, each brought from the server where it is
@@ -1049,7 +1097,7 @@ impl Inner {
             })
             .take(count);
         for unread in few {
-            if started.elapsed() > FETCH_LOOKS {
+            if cancel::is_over() || started.elapsed() > FETCH_LOOKS {
                 break;
             }
             let bound = most.min(unread.max_bytes);
@@ -1223,6 +1271,7 @@ fn hidden_among(
         if !hidden.meta.columns.contains_key(table) {
             continue;
         }
+        cancel::check()?;
         let rows = replica.query(
             &format!(
                 "SELECT id, {} FROM {table} WHERE id IN (SELECT value FROM json_each(?1))",
@@ -1273,6 +1322,9 @@ impl Told for Asked<'_> {
     }
 
     fn telling_nothing(&self, table: &str) -> Vec<String> {
+        if cancel::is_over() {
+            return Vec::new();
+        }
         let columns = if table == "jobs" {
             "id, input, result, note, error_sentence, effects"
         } else {
@@ -1320,13 +1372,17 @@ fn moves() -> ReplicaError {
 impl Lesser {
     /// `sql` over the lesser tables of `hidden`.
     fn over(&self, sql: &str, hidden: &Hidden) -> Result<String, ReplicaError> {
+        cancel::check()?;
         let asked = Asked {
             judged: &self.door.judged,
             hidden,
             replica: self.inner.as_ref(),
         };
-        sql::over(sql, hidden, &asked)
-            .ok_or_else(|| ReplicaError::Client("this statement is not one that reads".to_owned()))
+        let rewritten = sql::over(sql, hidden, &asked).ok_or_else(|| {
+            ReplicaError::Client("this statement is not one that reads".to_owned())
+        })?;
+        cancel::check()?;
+        Ok(rewritten)
     }
 
     /// Read `sql` through `read`, which answers with the revision its rows are
@@ -1336,20 +1392,29 @@ impl Lesser {
         sql: &str,
         read: impl Fn(&str) -> Result<(T, Option<String>), ReplicaError>,
     ) -> Result<T, ReplicaError> {
+        cancel::check()?;
         if !sql::concerns(sql) {
-            return read(sql).map(|(rows, _)| rows);
+            let (rows, _) = read(sql)?;
+            cancel::check()?;
+            return Ok(rows);
         }
         let mut moved = false;
         for _ in 0..AGAIN {
+            cancel::check()?;
             let (hidden, expected) =
                 self.door
                     .hidden(&self.server, &self.domain, self.inner.as_ref(), moved)?;
-            let (rows, revision) = read(&self.over(sql, &hidden)?)?;
+            cancel::check()?;
+            let rewritten = self.over(sql, &hidden)?;
+            cancel::check()?;
+            let (rows, revision) = read(&rewritten)?;
+            cancel::check()?;
             if revision.is_none() || revision == expected {
                 return Ok(rows);
             }
             moved = true;
         }
+        cancel::check()?;
         Err(moves())
     }
 
@@ -1408,6 +1473,10 @@ impl Lesser {
             let mut complete = false;
             let mut restarted = false;
             for _ in 0..HISTORY_PAGES {
+                if cancel::is_over() {
+                    replay.mark_incomplete();
+                    return (replay, None);
+                }
                 let params = json!({
                     "version": 1,
                     "after": after_seq,
@@ -1686,10 +1755,12 @@ impl Lesser {
                 // Always prove continuity against the live server head before
                 // reusing any cached replay so lagging replicas and restored
                 // servers never retain stale roles.
+                cancel::check()?;
                 let cached = lock(&self.door.history_roles)
                     .get(&(self.server.clone(), self.domain.clone(), eid.clone()))
                     .cloned();
                 let (replay, last_event) = self.fetch_entry_history(eid, cached);
+                cancel::check()?;
                 // Verify that every event touching `eid` in the caller's `rows`
                 // belongs to the exact same timeline (identical `(seq, id)` and
                 // ops) as the live `replay`; otherwise the server restored or
@@ -1778,11 +1849,15 @@ impl Lesser {
             }
         }
         if !to_warm.is_empty() {
+            cancel::check()?;
             let local_batch: Vec<Unread> = to_warm.iter().map(|(u, _)| u.clone()).collect();
-            let mut warmed = self
+            let looked = self
                 .door
-                .read_here(&self.server, &self.domain, &local_batch)
-                .judged;
+                .read_here(&self.server, &self.domain, &local_batch);
+            if looked.cancelled {
+                return Err(cancel::too_long());
+            }
+            let mut warmed = looked.judged;
             let still_unread: Vec<Unread> = to_warm
                 .into_iter()
                 .filter(|(u, roles)| {
@@ -1794,6 +1869,7 @@ impl Lesser {
                 .map(|(u, _)| u)
                 .collect();
             if !still_unread.is_empty() {
+                cancel::check()?;
                 warmed |= self.door.bring(
                     &self.server,
                     &self.domain,
@@ -1801,6 +1877,7 @@ impl Lesser {
                     FETCH_MOST,
                     FETCHES,
                 );
+                cancel::check()?;
             }
             if warmed {
                 hidden = self
@@ -1835,7 +1912,9 @@ impl Replica for Lesser {
         units: &[String],
     ) -> Result<Covered, ReplicaError> {
         self.steady(sql, |sql| {
+            cancel::check()?;
             let covered = self.inner.query_covered(sql, params, base, units)?;
+            cancel::check()?;
             // Revisions only rise: the same one after it is the same one in it.
             let (_, revision) = self
                 .inner
@@ -1946,18 +2025,22 @@ impl Replica for Lesser {
         operation_id: &str,
         params: Value,
     ) -> Result<Vec<Map<String, Value>>, ReplicaError> {
+        cancel::check()?;
         let rows = self.inner.remote_query(operation_id, params.clone())?;
+        cancel::check()?;
         if rows.is_empty() {
             return Ok(rows);
         }
         let hidden = self
             .door
             .current(&self.server, &self.domain, self.inner.as_ref())?;
+        cancel::check()?;
         let mut ids = HashSet::new();
         for value in rows.iter().flat_map(Map::values) {
             all_ids(value, &mut ids);
         }
         let also = hidden_among(self.inner.as_ref(), &hidden, &ids)?;
+        cancel::check()?;
         if operation_id == "context.evidence_snapshot" {
             return Ok(rows
                 .into_iter()
