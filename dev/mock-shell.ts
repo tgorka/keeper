@@ -12223,7 +12223,13 @@ const HANDLERS: Record<string, (payload: Record<string, unknown>) => unknown> = 
         };
       }),
     ].filter((row) => !removedRecordings.has(row.sessionId));
-    return { rows, total: rows.length } satisfies RecordingSearchVm;
+    // By where they lie, as the archive does: only the drives' talk is in a drive.
+    const { folders } = (payload.filter ?? {}) as { folders?: { stay: boolean; of: string[] } };
+    const kept = rows.filter((row) => {
+      const drive = talk.includes(row) ? RECORDING_MOCK_PROFILES[1].id : "";
+      return !folders || folders.of.includes(`${drive}/${row.relativePath}`) === folders.stay;
+    });
+    return { rows: kept, total: kept.length } satisfies RecordingSearchVm;
   },
   // Removing a recording: the plan the confirmation words, then the removal,
   // which the pane's next search reflects.

@@ -176,6 +176,38 @@ describe("what a feature's stone says", () => {
   });
 });
 
+describe("a choice that narrows the rows", () => {
+  it("stands with them, and not on the folder's strip, where they are not", () => {
+    const kinds = {
+      id: "kind",
+      label: "Kinds",
+      value: "all",
+      options: [
+        { id: "all", label: "All" },
+        { id: "talk", label: "Conversations" },
+      ],
+      choose: vi.fn(),
+    };
+    const face = (narrows: boolean) => ({
+      ...place("messages"),
+      face: { ...place("messages").face, choices: [{ ...kinds, narrows }] },
+    });
+    const strip = (narrows: boolean) => {
+      const { unmount } = render(
+        <PlaceStrip place={face(narrows)} pin={null} onTarget={() => {}} driveOf={driveOf} />,
+      );
+      const found = screen.queryByRole("radiogroup", { name: "Kinds" });
+      unmount();
+      return found;
+    };
+    expect(strip(false)).not.toBeNull();
+    expect(strip(true)).toBeNull();
+    stone(face(true));
+    fireEvent.click(screen.getByRole("radio", { name: "Conversations" }));
+    expect(kinds.choose).toHaveBeenCalledWith("talk");
+  });
+});
+
 describe("New and All", () => {
   it("shows what is new alone when asked, and asks the map to change it", () => {
     const { onOnlyFresh, redraw } = stone(place("messages"), { onlyFresh: true });

@@ -542,7 +542,7 @@ export function RecordingsPane() {
                 key={id}
                 type="button"
                 aria-pressed={of === kind}
-                className="h-7 rounded-md border border-input px-2 text-muted-foreground text-xs aria-pressed:border-foreground/40 aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+                className="h-7 rounded-md border border-input px-2 text-muted-foreground text-xs aria-pressed:border-primary aria-pressed:bg-secondary aria-pressed:text-primary"
                 onClick={() => askKind(of)}
               >
                 {label}

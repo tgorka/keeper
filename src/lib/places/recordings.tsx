@@ -401,6 +401,7 @@ export function recordingsVm(state: RecordingsState): PlaceVm | null {
             id: "kind",
             label: "Show",
             value: only ?? "all",
+            narrows: true,
             options: RECORDING_KINDS.map(({ id, label }) => ({ id, label })),
             choose: (id: string) =>
               state.do.only(RECORDING_KINDS.find((kind) => kind.id === id)?.of),
