@@ -564,6 +564,7 @@ fn unsent_changes_of_the_other_keeper_keep_their_file() {
         size: 0,
         mtime_ms: None,
         body: None,
+        source_id: None,
         conflict_of: None,
         recreates: false,
         refused: None,

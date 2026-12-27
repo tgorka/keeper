@@ -552,6 +552,7 @@ mod tests {
             size,
             mtime_ms: None,
             body,
+            source_id: None,
             conflict_of: None,
             recreates: false,
             refused: refused.map(str::to_owned),

@@ -38,6 +38,7 @@ fn copy_temp_name() -> OsString {
 /// a no-clobber rename or hard links (exFAT), a look at a copy before it
 /// takes its name, and which directories were flushed.
 #[cfg(test)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod seam {
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
@@ -1411,13 +1412,16 @@ impl<T> Descent<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{marker_name, write_marker, DirHandle, ItemKind, Marker};
+    #[cfg(unix)]
+    use super::ItemKind;
+    use super::{marker_name, write_marker, DirHandle, Marker};
     use keeper_folder::volume::MARKER_DIR;
 
     /// Where a volume cannot link (exFAT with `RENAME_NOREPLACE`), the copy is
     /// written beside its name and takes it only whole: a crash mid-copy never
     /// leaves a part of the file at the name, and a name taken meanwhile is
     /// never written over nor left with keeper's part beside it.
+    #[cfg(unix)]
     #[test]
     fn a_copy_reaches_its_name_only_whole() {
         use super::seam::{MID_COPY, NO_LINK};

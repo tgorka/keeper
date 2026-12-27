@@ -341,31 +341,18 @@ impl LocalStore {
             return Ok(());
         }
         if dev == 0 {
-            let prefix = self.held_id_prefix();
-            let upper = prefix
-                .strip_suffix(':')
-                .map_or_else(|| format!("{prefix}\u{10ffff}"), |head| format!("{head};"));
-            let mut stmt = tx
-                .prepare("SELECT key FROM meta WHERE key >= ?1 AND key < ?2")
-                .map_err(db_err)?;
-            let keys: Vec<String> = stmt
-                .query_map(params![prefix, upper], |r| r.get::<_, String>(0))
-                .map_err(db_err)?
-                .collect::<Result<_, _>>()
-                .map_err(db_err)?;
-            drop(stmt);
-            for key in keys {
-                let Some(rest) = key.strip_prefix(prefix.as_str()) else {
-                    continue;
-                };
-                let Some((_, k_ino, k_mtime, k_size)) = parse_held_id_suffix(rest) else {
-                    continue;
-                };
-                if k_ino == inode && (k_mtime == 0 || (k_mtime == mtime_ns && k_size == size)) {
-                    tx.execute("DELETE FROM meta WHERE key = ?1", [key])
-                        .map_err(db_err)?;
-                }
-            }
+            // Without a known device id, clear only unscoped (dev=0) and legacy 3-part
+            // records so a release never deletes entries scoped to another volume.
+            tx.execute(
+                "DELETE FROM meta WHERE key IN (?1, ?2, ?3, ?4)",
+                params![
+                    self.held_id_key(0, inode, mtime_ns, size),
+                    self.held_id_key(0, inode, 0, 0),
+                    self.legacy_held_id_key(inode, mtime_ns, size),
+                    self.legacy_held_id_key(inode, 0, 0),
+                ],
+            )
+            .map_err(db_err)?;
             return Ok(());
         }
         tx.execute(
@@ -557,17 +544,13 @@ impl LocalStore {
         verified_in_place: &[(u64, u64)],
     ) -> Result<(), FilesError> {
         for &(dev, inode) in verified_in_place {
-            if inode == 0 {
+            if dev == 0 || inode == 0 {
                 continue;
             }
-            tx.prepare_cached("DELETE FROM meta WHERE key IN (?1, ?2, ?3)")
-                .and_then(|mut row| {
-                    row.execute(params![
-                        self.held_id_key(dev, inode, 0, 0),
-                        self.held_id_key(0, inode, 0, 0),
-                        self.legacy_held_id_key(inode, 0, 0),
-                    ])
-                })
+            // Clear only the exact device-scoped wildcard for this volume; never touch
+            // unscoped (dev=0) or legacy entries that may belong to another volume.
+            tx.prepare_cached("DELETE FROM meta WHERE key = ?1")
+                .and_then(|mut row| row.execute(params![self.held_id_key(dev, inode, 0, 0)]))
                 .map_err(db_err)?;
         }
         for id in looked {

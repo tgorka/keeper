@@ -85,6 +85,7 @@ fn change_after_offline_replace() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn restore_unreadable() {
     use std::os::unix::fs::PermissionsExt;
@@ -170,6 +171,7 @@ fn hold_pending_never_on_server() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn unreadable_known() {
     use std::os::unix::fs::PermissionsExt;
@@ -620,6 +622,7 @@ fn case_only_rollback() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn stray_mine_with_unreadable_peer() {
     use std::os::unix::fs::PermissionsExt;
@@ -1068,6 +1071,7 @@ fn pending_new_gone() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn path_via_folder_alias() {
     let mut h = Here::new(false);
@@ -1503,6 +1507,7 @@ fn pull_only_keep_fetches_new_file_after_stop() {
     assert_eq!(h.world.server.events().len(), before);
 }
 
+#[cfg(unix)]
 #[test]
 fn recovery_publish_without_no_clobber_refuses_unsafe_overwrite() {
     let mut h = Here::new(false);
@@ -2732,11 +2737,11 @@ fn remembered_holds_are_scoped_by_device_and_clear_only_when_settled() {
     h.passes(2);
     let intact_inode = h.dev.files.local.seen(&sub_id).unwrap().unwrap().inode;
 
-    // 1. Unread on an unreadable parent folder records conservative dev=0 wildcard held_id:
-    // (since an unreadable subdir may be a nested mount), and verifying it intact in place
-    // once permissions return clears that wildcard automatically.
+    // 1. Unread on an unreadable file (whose parent is searchable so its own per-file dev is
+    // known) records a device-scoped wildcard held_id:, and verifying it intact in place once
+    // permissions return clears that device-scoped wildcard automatically.
     h.stop();
-    fs::set_permissions(h.path("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(h.path("sub/intact.md"), fs::Permissions::from_mode(0o000)).unwrap();
     h.passes(2);
     let real_dev = crate::local::held::dev_of(h.folder.path());
     assert!(
@@ -2746,10 +2751,10 @@ fn remembered_holds_are_scoped_by_device_and_clear_only_when_settled() {
             .remembered_holds()
             .unwrap()
             .iter()
-            .any(|rem| rem.inode == intact_inode && rem.dev == 0),
-        "Unread when parent cannot be stat'd must record conservative dev=0 held_id:"
+            .any(|rem| rem.inode == intact_inode && rem.dev == real_dev),
+        "Unread on a stat-able file must record its known per-file dev in held_id:"
     );
-    fs::set_permissions(h.path("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(h.path("sub/intact.md"), fs::Permissions::from_mode(0o644)).unwrap();
     h.passes(4);
     assert!(
         !h.dev
@@ -2759,7 +2764,7 @@ fn remembered_holds_are_scoped_by_device_and_clear_only_when_settled() {
             .unwrap()
             .iter()
             .any(|rem| rem.inode == intact_inode),
-        "verifying an Unread file intact in place must clear its wildcard held_id:"
+        "verifying an Unread file intact in place must clear its device-scoped wildcard held_id:"
     );
 
     // 2. Device scoping: a remembered held_id: on a different device must not falsely block a
@@ -3154,4 +3159,343 @@ fn nested_mount_holds_survive_move_and_direct_put() {
         "direct put of nested-mount held file must keep refusing after Back confirmation: {put_after_back:?}"
     );
     assert_eq!(live_with(&h.world, half), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn exdev_remote_delete_crash_and_failed_put_back_recover() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    // (a) When EXDEV isolation finds a same-size same-mtime edit and put_back fails because
+    // the parent dir is temporarily read-only, the journal must remain in .keeper-sync, the
+    // local isolated file must not match is_a_part (.keeper.<ULID>.tmp), and the next pass
+    // after restoring permissions must recover the edited bytes intact.
+    let mut h = Here::new(false);
+    let orig = b"0123456789abcdef";
+    let edited = b"FEDCBA9876543210";
+    let id = h.file("a.md", orig);
+    h.passes(2);
+    delete_on_server(&h.world, &id);
+    let a_path = h.path("a.md");
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(&a_path).unwrap();
+        let ts = rustix::fs::Timestamps {
+            last_access: rustix::fs::Timespec {
+                tv_sec: meta.atime(),
+                tv_nsec: meta.atime_nsec(),
+            },
+            last_modification: rustix::fs::Timespec {
+                tv_sec: meta.mtime(),
+                tv_nsec: meta.mtime_nsec(),
+            },
+        };
+        let mut f = fs::OpenOptions::new().write(true).open(&a_path).unwrap();
+        f.write_all(edited).unwrap();
+        f.sync_data().unwrap();
+        rustix::fs::futimens(&f, &ts).unwrap();
+    }
+    let marker = h.folder.path().join(keeper_folder::volume::MARKER_DIR);
+    let root_for_hook = h.folder.path().to_path_buf();
+    let locked_once = Arc::new(AtomicBool::new(false));
+    let locked_flag = Arc::clone(&locked_once);
+    h.dev.files.seam.before_exdev_unlink = Some(Box::new(move |_| {
+        if !locked_flag.swap(true, Ordering::SeqCst) {
+            fs::set_permissions(&root_for_hook, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    }));
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(marker.clone()));
+    h.passes(1);
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+    h.dev.files.seam.before_exdev_unlink = None;
+    fs::set_permissions(h.folder.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(locked_once.load(Ordering::SeqCst));
+
+    let journals: Vec<_> = fs::read_dir(&marker)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("deleted.") && n.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        journals.len(),
+        1,
+        "failed EXDEV put_back must keep its recovery journal in .keeper-sync: {journals:?}"
+    );
+    let locals: Vec<_> = fs::read_dir(h.folder.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".keeper."))
+        .collect();
+    assert!(
+        locals.iter().any(|n| n.starts_with(".keeper.rm.")),
+        "EXDEV isolated file must live outside is_a_part (.keeper.rm.<ULID>.tmp): {locals:?}"
+    );
+
+    // Next pass replays the journal, restores the edited file beside a.md under a conflict-copy
+    // name (matching non-EXDEV resolve_one semantics), and uploads the recovered bytes.
+    h.passes(4);
+    let restored: Vec<_> = fs::read_dir(h.folder.path())
+        .unwrap()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|e| fs::read(e.path()).ok())
+        .collect();
+    assert!(
+        restored.iter().any(|bytes| bytes.as_slice() == edited),
+        "replay must restore edited file beside its path after failed EXDEV put_back: {restored:?}"
+    );
+    assert_eq!(
+        live_with(&h.world, edited),
+        1,
+        "restored edited file must reach the drive"
+    );
+    let left_locals: Vec<_> = fs::read_dir(h.folder.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".keeper.rm."))
+        .collect();
+    assert!(
+        left_locals.is_empty(),
+        "isolated EXDEV file must not stay hidden after replay: {left_locals:?}"
+    );
+    let left_journals: Vec<_> = fs::read_dir(&marker)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("deleted."))
+        .collect();
+    assert!(
+        left_journals.is_empty(),
+        "journal must be removed after successful replay: {left_journals:?}"
+    );
+
+    // (b) Crash right after EXDEV isolation (crash_after_move = true) + restart recovery.
+    let mut h2 = Here::new(false);
+    let b_id = h2.file("b.md", WHOLE);
+    h2.passes(2);
+    delete_on_server(&h2.world, &b_id);
+    let marker2 = h2.folder.path().join(keeper_folder::volume::MARKER_DIR);
+    h2.dev
+        .files
+        .seam
+        .crash_after_move
+        .store(true, Ordering::SeqCst);
+    h2.dev._replica.pull();
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = Some(marker2.clone()));
+    h2.dev.files.follow_remote().expect("follow");
+    crate::folder::seam::CROSS_INTO.with(|cross| *cross.borrow_mut() = None);
+    h2.dev
+        .files
+        .seam
+        .crash_after_move
+        .store(false, Ordering::SeqCst);
+    assert!(!h2.path("b.md").exists());
+    let crashed_locals: Vec<_> = fs::read_dir(h2.folder.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".keeper.rm."))
+        .collect();
+    assert_eq!(
+        crashed_locals.len(),
+        1,
+        "crash right after EXDEV isolation must leave .keeper.rm.<id>.tmp on disk: {crashed_locals:?}"
+    );
+    let crashed_journals: Vec<_> = fs::read_dir(&marker2)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("deleted.") && n.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        crashed_journals.len(),
+        1,
+        "crash right after EXDEV isolation must leave recovery journal: {crashed_journals:?}"
+    );
+    h2.passes(3);
+    let remaining_locals: Vec<_> = fs::read_dir(h2.folder.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".keeper.rm."))
+        .collect();
+    assert!(
+        remaining_locals.is_empty(),
+        "restart replay must clean up intact isolated EXDEV file: {remaining_locals:?}"
+    );
+    let remaining_journals: Vec<_> = fs::read_dir(&marker2)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("deleted."))
+        .collect();
+    assert!(remaining_journals.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn put_refuses_absent_source_before_unmark_and_checks_queued_source_identity() {
+    use keeper_ports::written::{MarkStays, WrittenMarks};
+
+    let half = &WHOLE[..WHOLE.len() / 2];
+    let mut h = Here::new(false);
+    let target_id = h.file("target.md", WHOLE);
+    h.file("torn.md", WHOLE);
+    h.passes(2);
+    fs::write(h.path("torn.md"), half).unwrap();
+    h.stop();
+    h.passes(4);
+    assert!(h.to_check().iter().any(|p| p == "torn.md"));
+
+    // (a) An initially absent source path must fail BEFORE unmark, so a file created at that
+    // path during unmark can never reach stage_put.
+    let outside = TempDir::new().unwrap();
+    let late = outside.path().join("late.md");
+    let unmark_ran = Arc::new(AtomicBool::new(false));
+    struct CreateLateMark {
+        from: PathBuf,
+        late: PathBuf,
+        ran: Arc<AtomicBool>,
+    }
+    impl WrittenMarks for CreateLateMark {
+        fn take_away(&self, _entry_id: &str) -> Result<(), MarkStays> {
+            if !self.ran.swap(true, Ordering::SeqCst) {
+                fs::hard_link(&self.from, &self.late).unwrap();
+            }
+            Ok(())
+        }
+    }
+    let with_late = h.opened().with_marks(Arc::new(CreateLateMark {
+        from: h.path("torn.md"),
+        late: late.clone(),
+        ran: Arc::clone(&unmark_ran),
+    }));
+    let err = with_late
+        .put(&late, &crate::Target::Entry(target_id), &mut |_| {})
+        .unwrap_err();
+    assert!(
+        !unmark_ran.load(Ordering::SeqCst),
+        "absent source must fail before calling unmark: {err:?}"
+    );
+    assert_eq!(
+        live_with(&h.world, half),
+        0,
+        "absent source appearing during unmark must never upload held bytes"
+    );
+
+    // (b) A queued offline PendingBody::Source replaced by a different inode with identical
+    // bytes before flush must be dropped as SourceChanged rather than uploaded.
+    let queued_src = outside.path().join("queued.md");
+    let body = b"queued identical bytes";
+    fs::write(&queued_src, body).unwrap();
+    h.offline(true);
+    let queued = h
+        .dev
+        .files
+        .put(&queued_src, &at("queued_out.md"), &mut |_| {})
+        .unwrap();
+    assert_eq!(queued.outcome, crate::PutOutcome::Queued);
+    assert_eq!(h.dev.files.pending().unwrap().len(), 1);
+    save_by_rename(&queued_src, body);
+    h.offline(false);
+    let flushed = h.dev.files.flush().unwrap();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(
+        flushed[0].outcome,
+        crate::PutOutcome::Dropped(crate::Dropped::SourceChanged),
+        "queued source swapped to a different inode must be dropped: {flushed:?}"
+    );
+    assert_eq!(live_with(&h.world, body), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn cross_volume_same_inode_wildcard_and_dev_zero_release_do_not_bleed() {
+    struct ResetDev;
+    impl Drop for ResetDev {
+        fn drop(&mut self) {
+            crate::local::held::DEV_OVERRIDE.with(|ov| *ov.borrow_mut() = None);
+        }
+    }
+
+    let mut h = Here::new(false);
+    let a_id = h.file("a.md", WHOLE);
+    h.passes(2);
+    let seen_a = h.dev.files.local.seen(&a_id).unwrap().unwrap();
+    let shared_inode = seen_a.inode;
+    assert_ne!(shared_inode, 0);
+
+    let root_dev = crate::local::held::dev_of(h.folder.path());
+    let dev_b = root_dev ^ 0x2222_0002;
+    let folder_b = h.folder.path().to_path_buf();
+    let folder_b_real = folder_b.canonicalize().unwrap_or(folder_b.clone());
+    let _reset = ResetDev;
+    crate::local::held::DEV_OVERRIDE.with(|ov| {
+        *ov.borrow_mut() = Some(Box::new(move |p: &Path| {
+            let p_real = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+            (p.starts_with(&folder_b) || p_real.starts_with(&folder_b_real)).then_some(dev_b)
+        }));
+    });
+
+    // (a) Volume A recorded an unscoped wildcard (0, shared_inode, 0, 0) (e.g. from an
+    // unreadable directory). Verifying clean a.md with the same inode number on Volume B
+    // (dev_b) must NOT delete Volume A's (0, shared_inode, 0, 0) entry.
+    h.stop();
+    let server = h.dev.files.at.server.clone();
+    let domain = h.dev.files.at.domain.clone();
+    let store_path = h.dev._state.path().join("files.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                format!("held_id:{server}:{domain}:0:{shared_inode}:0:0"),
+                "sha256:volume-a-wild",
+            ],
+        )
+        .unwrap();
+    }
+    h.passes(4);
+    assert!(
+        h.dev
+            .files
+            .local
+            .remembered_holds()
+            .unwrap()
+            .iter()
+            .any(|rem| rem.dev == 0 && rem.inode == shared_inode),
+        "verifying clean inode N on volume B must not delete unscoped (0, N, 0, 0) from volume A"
+    );
+
+    // (b) Releasing a held note with unknown device (dev == 0) must NOT delete a known
+    // device-scoped entry (dev_b, shared_inode, ...) belonging to volume B.
+    {
+        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            rusqlite::params![
+                format!(
+                    "held_id:{server}:{domain}:{dev_b}:{shared_inode}:{}:{}",
+                    seen_a.mtime_ns, seen_a.size
+                ),
+                seen_a.content_id.as_str(),
+            ],
+        )
+        .unwrap();
+    }
+    h.dev.files.local.release_held_note(&seen_a, 0).unwrap();
+    assert!(
+        h.dev
+            .files
+            .local
+            .remembered_holds()
+            .unwrap()
+            .iter()
+            .any(|rem| rem.dev == dev_b && rem.inode == shared_inode),
+        "dev == 0 release must not delete known device-scoped held_id: on volume B"
+    );
 }

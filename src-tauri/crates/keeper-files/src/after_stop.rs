@@ -431,27 +431,29 @@ fn hold_matches_dev(
 }
 
 /// Reject final symbolic links and resolve `file` to its canonical regular-file path together
-/// with its real per-file `(dev, FileSample)`.
+/// with its real per-file `(dev, FileSample)`. Refuses absent or non-regular paths before any
+/// write-mark side effect runs.
 pub(crate) fn canonical_regular_file(
     file: &std::path::Path,
-) -> Result<Option<(std::path::PathBuf, u64, FileSample)>, FilesError> {
+) -> Result<(std::path::PathBuf, u64, FileSample), FilesError> {
     if std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink()) {
         return Err(FilesError::PathRefused(format!(
             "{} is a symbolic link",
             file.display()
         )));
     }
-    let target = file.canonicalize().unwrap_or_else(|_| file.to_owned());
-    match std::fs::metadata(&target) {
-        Ok(meta) if meta.is_file() => Ok(Some((
-            target.clone(),
-            crate::local::held::dev_of_metadata(&target, &meta),
-            FileSample::from_metadata(&meta),
-        ))),
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Ok(None),
+    let target = file
+        .canonicalize()
+        .map_err(|error| FilesError::storage("put", &error))?;
+    let meta = std::fs::metadata(&target).map_err(|error| FilesError::storage("put", &error))?;
+    if !meta.is_file() {
+        return Err(FilesError::PathRefused(format!(
+            "{} is not a regular file",
+            file.display()
+        )));
     }
+    let file_dev = crate::local::held::dev_of_metadata(&target, &meta);
+    Ok((target, file_dev, FileSample::from_metadata(&meta)))
 }
 
 impl Files {
@@ -642,7 +644,7 @@ impl Files {
                             was.content_id.clone(),
                             HeldWhy::Loose,
                         ));
-                    } else if !unknown && was.inode != 0 {
+                    } else if !unknown && was.inode != 0 && file_dev != 0 {
                         verified_in_place.push((file_dev, was.inode));
                     }
                 }
@@ -673,8 +675,8 @@ impl Files {
                     let abs = dir.path().join(leaf(&at));
                     match content_of(&abs, &sample) {
                         None => {
-                            if was.inode != 0 {
-                                displaced.push((0, was.inode, was.content_id.as_str()));
+                            if was.inode != 0 && sample.inode == was.inode {
+                                displaced.push((file_dev, was.inode, was.content_id.as_str()));
                             }
                             holds.push(unread(file_dev, &sample));
                         }
@@ -689,7 +691,7 @@ impl Files {
                             if unknown && self.server_has(was)? {
                                 holds.push(held_as(file_dev, &sample, content, HeldWhy::Loose));
                             } else if was.inode != 0 && !unknown {
-                                if sample.inode == was.inode {
+                                if sample.inode == was.inode && file_dev != 0 {
                                     verified_in_place.push((file_dev, sample.inode));
                                 }
                                 seen_updates.push(
@@ -2194,19 +2196,19 @@ impl Files {
 
     /// Whether the bytes of `file` may go to the store for `target` now. Asked before they
     /// do, for they go before the request that names them ([`Files::deliver`]). Returns the
-    /// canonical symlink-free path to read from.
+    /// canonical symlink-free path together with its verified `(dev, FileSample)`.
     pub(crate) fn may_leave(
         &self,
         file: &std::path::Path,
         target: UploadTarget<'_>,
-    ) -> Result<std::path::PathBuf, FilesError> {
+    ) -> Result<(std::path::PathBuf, u64, FileSample), FilesError> {
         let checked = self.refuse_held_file(file)?;
         let (UploadTarget::Create { parent_id: id, .. } | UploadTarget::Replace { entry_id: id }) =
             target;
         if let Some(waits) = self.still_looked_at(&json!({ "id": id }))? {
             return Err(waits);
         }
-        Ok(checked.map_or_else(|| file.to_owned(), |(path, _, _)| path))
+        Ok(checked)
     }
 
     /// Refuse to send `file` as it lies in a drive's folder while it is to check there, or
@@ -2214,19 +2216,19 @@ impl Files {
     pub(crate) fn refuse_held_file(
         &self,
         file: &std::path::Path,
-    ) -> Result<Option<(std::path::PathBuf, u64, FileSample)>, FilesError> {
+    ) -> Result<(std::path::PathBuf, u64, FileSample), FilesError> {
         self.refuse_held_file_for(file, None)
     }
 
     /// As [`Self::refuse_held_file`], allowing only the conflict-copy upload of a `Copy` hold
-    /// in place when `copy_of_entry` names that hold's own entry. Refuses final symbolic links
-    /// and returns the canonical target path plus its per-file `(dev, FileSample)` so callers
-    /// upload the exact verified regular file rather than re-traversing any symlink.
+    /// in place when `copy_of_entry` names that hold's own entry. Refuses absent paths,
+    /// non-regular files, and final symbolic links, returning the canonical target path plus
+    /// its per-file `(dev, FileSample)` so callers verify and upload the exact regular file.
     pub(crate) fn refuse_held_file_for(
         &self,
         file: &std::path::Path,
         copy_of_entry: Option<&str>,
-    ) -> Result<Option<(std::path::PathBuf, u64, FileSample)>, FilesError> {
+    ) -> Result<(std::path::PathBuf, u64, FileSample), FilesError> {
         let is_final_symlink =
             std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_symlink());
         // Resolve symlinks first and sample the actual target bytes so links to held/unsure
@@ -2245,28 +2247,19 @@ impl Files {
                         file.display()
                     )));
                 }
-                return Ok(None);
+                return Err(FilesError::PathRefused(format!(
+                    "{} is not a regular file",
+                    file.display()
+                )));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error) => {
                 if is_final_symlink {
                     return Err(FilesError::PathRefused(format!(
                         "{} is a symbolic link",
                         file.display()
                     )));
                 }
-                return Ok(None);
-            }
-            Err(_) => {
-                if is_final_symlink {
-                    return Err(FilesError::PathRefused(format!(
-                        "{} is a symbolic link",
-                        file.display()
-                    )));
-                }
-                match FileSample::of(file) {
-                    Ok(Some(sample)) => (sample, crate::local::held::dev_of(file)),
-                    _ => return Ok(None),
-                }
+                return Err(FilesError::storage("put", &error));
             }
         };
         let start = self.local.start()?;
@@ -2340,7 +2333,7 @@ impl Files {
                 file.display()
             )));
         }
-        Ok(Some((target, file_dev, sample)))
+        Ok((target, file_dev, sample))
     }
 
     fn refuse_held_at(&self, drive: &str, path: &str) -> Result<(), FilesError> {

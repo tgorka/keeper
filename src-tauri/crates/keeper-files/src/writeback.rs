@@ -1860,6 +1860,11 @@ struct AsideNote {
     /// Decimal: JSON numbers do not carry an `i128`.
     mtime_ns: String,
     inode: u64,
+    /// When moving into `.keeper-sync` crossed devices (`EXDEV`), the hidden
+    /// filename beside `path` (`.keeper.rm.<id>.tmp`) holding the isolated file
+    /// on its own volume so crashes and failed put-backs recover cleanly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_aside: Option<String>,
 }
 
 impl AsideNote {
@@ -1876,6 +1881,7 @@ impl AsideNote {
             size: seen.size,
             mtime_ns: seen.mtime_ns.to_string(),
             inode: seen.inode,
+            local_aside: None,
         }
     }
 
@@ -2698,15 +2704,43 @@ impl Files {
         match moved {
             Ok(()) => {}
             // keeper's own folder is on another volume than the file (one
-            // mounted inside the folder): isolate the file inside `dir` on
-            // the same volume first, verify its identity and content digest
-            // on the isolated name, and only unlink the isolated copy so a
-            // concurrent save at `leaf` is never unlinked.
+            // mounted inside the folder): persist the local isolated filename
+            // (`.keeper.rm.<id>.tmp`, excluded from sync and distinct from
+            // `after_stop::is_a_part`) in the journal BEFORE isolating the file
+            // inside `dir` on the same volume, keep the journal until either
+            // durable unlink or successful put-back, and replay it on restart.
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
-                forget();
-                let local_aside_name = format!(".keeper.{id}.tmp");
+                let local_aside_name = format!(".keeper.rm.{id}.tmp");
+                let mut exdev_note = AsideNote::of(seen, generation);
+                exdev_note.local_aside = Some(local_aside_name.clone());
+                let part_name = format!("deleted.{id}.json.tmp");
+                let part = OsStr::new(&part_name);
+                let updated = serde_json::to_vec(&exdev_note)
+                    .map_err(std::io::Error::other)
+                    .and_then(|bytes| sync.write_new(part, &bytes))
+                    .and_then(|()| sync.rename_over(part, sync, journal))
+                    .and_then(|()| sync.sync());
+                if let Err(error) = updated {
+                    let _ = sync.remove_file(part);
+                    forget();
+                    tracing::warn!(%error, "files: exdev delete journal could not be recorded");
+                    return false;
+                }
                 let local_aside = OsStr::new(&local_aside_name);
                 if dir.rename_no_clobber(leaf, dir, local_aside).is_err() {
+                    forget();
+                    return false;
+                }
+                #[cfg(test)]
+                if let Some(hook) = &self.seam.delete_moved {
+                    hook(self);
+                }
+                #[cfg(test)]
+                if self
+                    .seam
+                    .crash_after_move
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
                     return false;
                 }
                 let matches = matches!(dir.file(local_aside), Ok(Some((_, sample)))
@@ -2717,10 +2751,24 @@ impl Files {
                 if let Some(hook) = &self.seam.before_exdev_unlink {
                     hook(self);
                 }
-                if matches && dir.remove_file(local_aside).is_ok() {
-                    return true;
+                if matches {
+                    match dir.remove_file(local_aside) {
+                        Ok(()) => {
+                            forget();
+                            return true;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "files: an isolated exdev file goes back to its place"
+                            );
+                        }
+                    }
                 }
-                let _ = self.put_back(dir, local_aside, dir, leaf, true);
+                // Until it is back, its journal stays so a later pass puts it back.
+                if self.put_back(dir, local_aside, dir, leaf, true) {
+                    forget();
+                }
                 return false;
             }
             Err(error) => {
@@ -2864,29 +2912,82 @@ impl Files {
             let Some(id) = stem.strip_suffix(".json") else {
                 continue;
             };
-            let aside = format!("deleted.{id}.tmp");
-            let aside = OsStr::new(&aside);
-            // `Some(None)`: something that is not a regular file moved.
-            let moved = match sync.file(aside) {
-                Ok(found) => Some(found.map(|(_, sample)| sample)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                // Not readable now: left for a later pass.
-                Err(_) => continue,
-            };
-            let note = sync
+            let mut note = sync
                 .read_small(&item.name, AsideNote::LIMIT)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<AsideNote>(&bytes).ok());
             if leaving && note.as_ref().is_none_or(|note| note.drive != drive) {
                 continue;
             }
-            let done = match (moved, note) {
-                // Nothing was moved, or it was resolved before the note went.
-                (None, _) => true,
-                (Some(_), None) => self.put_back(sync, aside, bound, OsStr::new(LOST_NAME), false),
-                (Some(sample), Some(note)) => {
-                    let foreign = leaving || note.drive != drive || note.generation != generation;
-                    self.resolve_one(bound, sync, aside, &note.seen(), sample.as_ref(), foreign)?
+            let local_name = note.as_mut().and_then(|note| note.local_aside.take());
+            let done = match (local_name, note) {
+                (Some(local_name), Some(note)) => {
+                    let parent = parent_of(&note.path);
+                    let local_dir = match bound
+                        .descend(parent.split('/').filter(|name| !name.is_empty()), false)
+                    {
+                        Ok(dir) => Some(dir),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        // Parent directory unreadable right now: leave note for a later pass.
+                        Err(_) => continue,
+                    };
+                    match local_dir {
+                        None => true,
+                        Some(local_dir) => {
+                            let local_aside = OsStr::new(&local_name);
+                            let moved = match local_dir.file(local_aside) {
+                                Ok(found) => Some(found.map(|(_, sample)| sample)),
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                                Err(_) => continue,
+                            };
+                            match moved {
+                                None => true,
+                                Some(sample) => {
+                                    let foreign = leaving
+                                        || note.drive != drive
+                                        || note.generation != generation;
+                                    self.resolve_one(
+                                        bound,
+                                        &local_dir,
+                                        local_aside,
+                                        &note.seen(),
+                                        sample.as_ref(),
+                                        foreign,
+                                    )?
+                                }
+                            }
+                        }
+                    }
+                }
+                (_, note) => {
+                    let aside = format!("deleted.{id}.tmp");
+                    let aside = OsStr::new(&aside);
+                    // `Some(None)`: something that is not a regular file moved.
+                    let moved = match sync.file(aside) {
+                        Ok(found) => Some(found.map(|(_, sample)| sample)),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        // Not readable now: left for a later pass.
+                        Err(_) => continue,
+                    };
+                    match (moved, note) {
+                        // Nothing was moved, or it was resolved before the note went.
+                        (None, _) => true,
+                        (Some(_), None) => {
+                            self.put_back(sync, aside, bound, OsStr::new(LOST_NAME), false)
+                        }
+                        (Some(sample), Some(note)) => {
+                            let foreign =
+                                leaving || note.drive != drive || note.generation != generation;
+                            self.resolve_one(
+                                bound,
+                                sync,
+                                aside,
+                                &note.seen(),
+                                sample.as_ref(),
+                                foreign,
+                            )?
+                        }
+                    }
                 }
             };
             if done {

@@ -23,6 +23,7 @@ fn put(name: &str, refused: bool, sent: bool) -> Pending {
         size: 2_048,
         mtime_ms: None,
         body: (!sent).then(|| PendingBody::Source(PathBuf::from(PLACE))),
+        source_id: None,
         conflict_of: None,
         recreates: false,
         refused: refused.then(|| ANSWER.to_owned()),

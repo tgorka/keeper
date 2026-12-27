@@ -127,7 +127,8 @@ impl Files {
                     | Change::Move { target, .. }
                     | Change::Delete { target } => self.plan(target)?.1,
                 };
-                let upload_file = self.may_leave(file, op.upload_target())?;
+                let (upload_file, checked_dev, checked_sample) =
+                    self.may_leave(file, op.upload_target())?;
                 let transfer = self
                     .transfer
                     .as_ref()
@@ -147,6 +148,20 @@ impl Files {
                     }
                     Err(error) => return Err(error.into()),
                 };
+                if let Ok(meta) = std::fs::symlink_metadata(&upload_file) {
+                    let now_dev = crate::local::held::dev_of_metadata(&upload_file, &meta);
+                    let now_ino = keeper_folder::stability::FileSample::from_metadata(&meta).inode;
+                    if meta.file_type().is_symlink()
+                        || !meta.is_file()
+                        || now_dev != checked_dev
+                        || now_ino != checked_sample.inode
+                    {
+                        return Err(FilesError::PathRefused(format!(
+                            "{} changed during proposal upload",
+                            upload_file.display()
+                        )));
+                    }
+                }
                 let mtime = mtime_ms(&upload_file);
                 match op {
                     PendingOp::Create {
