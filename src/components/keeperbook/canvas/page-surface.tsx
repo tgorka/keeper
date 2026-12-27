@@ -90,6 +90,7 @@ export function PageSurface(
     onSay: props.onSay,
     onView: props.onView,
     onTouch: props.onTouch,
+    onComing: props.onComing,
     onPlaceText: props.onPlaceText,
   };
   const firstInput = useRef(input);
@@ -146,6 +147,7 @@ export function PageSurface(
       deleteSelection: () => stage.current?.deleteSelection(),
       recolourSelection: (ink) => stage.current?.recolourSelection(ink),
       changeRows: (rows) => (stage.current ? changeRows(stage.current, rows) : 0),
+      finishGesture: () => pointers.current?.finishAll(),
       cancelGesture: () => pointers.current?.abort() ?? false,
       penIsDown: () => {
         const holder = stage.current?.gesture?.holder;
