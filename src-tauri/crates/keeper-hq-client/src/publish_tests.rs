@@ -1839,6 +1839,57 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         );
         offline.shutdown().await;
 
+        // 21b. Round-27 P1: when a leaving replica becomes a dangling symlink
+        //      (where `Path::exists()` would return `false`!), waiting cleanup
+        //      succeeds (`drop_ok == true`), and `domains.json` fails to
+        //      persist, `waiting-stale.json` MUST remain set using
+        //      `unsent.keeps_copy()` + `symlink_metadata`, so repairing the
+        //      replica before an offline restart still keeps `crew` closed!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        let crew_replica = databases::replica(&world.data_dir(), &address, "crew", "ana");
+        let backup_dir = tempfile::tempdir().expect("backup dir");
+        let backup_replica = backup_dir.path().join("ana.sqlite.bak");
+        std::fs::copy(&crew_replica, &backup_replica).expect("backup real crew replica");
+        std::fs::remove_file(&crew_replica).expect("remove real replica before dangling symlink");
+        symlink(backup_dir.path().join("missing.sqlite"), &crew_replica)
+            .expect("replace crew replica with dangling symlink");
+        assert!(
+            !crew_replica.exists(),
+            "dangling symlink makes Path::exists() return false"
+        );
+        let domains_staged =
+            databases::server_dir(&world.data_dir(), &address).join("domains.json.new");
+        std::fs::create_dir(&domains_staged).expect("block domains.json.new");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("depart crew with dangling replica symlink and blocked domains.json");
+        assert!(
+            databases::WaitingStale::load(&world.data_dir(), &address)
+                .expect("loads")
+                .is_stale("crew", "ana"),
+            "waiting-stale.json must stay set when dangling-symlink replica kept copy and domains.json failed"
+        );
+        hq.shutdown().await;
+        std::fs::remove_dir(&domains_staged).expect("unblock domains.json.new");
+        std::fs::remove_file(&crew_replica).expect("remove dangling symlink");
+        std::fs::copy(&backup_replica, &crew_replica).expect("restore real crew replica");
+        server.online.store(false, Ordering::SeqCst);
+        let offline = device(&world, &server, None).await;
+        assert!(
+            !offline
+                .status()
+                .borrow()
+                .databases
+                .iter()
+                .any(|db| db.name == "crew"),
+            "offline restart must keep crew closed after repairing dangling-symlink replica when domains.json had failed"
+        );
+        offline.shutdown().await;
+
         // 22. Round-12 Blocker #3: starting with unreadable/corrupt
         //     `waiting-stale.json`, observing a departure of `crew` while
         //     `crew/ana.settings` is unreadable, then restoring readability
@@ -3720,6 +3771,63 @@ async fn left_domain_and_forget_preserve_sealed_or_corrupt_waiting_settings() {
         assert!(
             databases::unresolved_graph_intents(&crew_queue).is_err(),
             "unresolved_graph_intents itself refuses symlinked queue files"
+        );
+        hq.shutdown().await;
+
+        // 42c (part 2). Independently prove the departure loop skips
+        //      `unresolved_graph_intents` BEFORE reading SQLite whenever
+        //      `!path_safe`: keep `crew/ana.graph-queue` as a real regular
+        //      SQLite file with 2 unresolved intents (`Ok(2)`), while
+        //      symlinking `crew/ana.files` outside. Because `!path_safe` short-
+        //      circuits before `unresolved_graph_intents`, the recorded `left`
+        //      entry MUST report `kept == true` and `graph_intents == 0`
+        //      (instead of `2`)!
+        let world = World::new();
+        let server = Server::of(&["own", "crew", "makidrive"]);
+        world.paired("https://hq.example.org", &["own", "crew", "makidrive"]);
+        let hq = device(&world, &server, Some(hers())).await;
+        until("crew links", || linked(&hq, "crew")).await;
+        let crew_queue = databases::graph_queue(&world.data_dir(), &address, "crew", "ana");
+        {
+            let conn = rusqlite::Connection::open(&crew_queue).expect("open real crew queue");
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS graph_intents (state TEXT NOT NULL);
+                 DELETE FROM graph_intents;
+                 INSERT INTO graph_intents (state) VALUES ('pending'), ('pending');",
+            )
+            .expect("seed 2 unresolved graph intents");
+        }
+        assert_eq!(
+            databases::unresolved_graph_intents(&crew_queue),
+            Ok(2),
+            "regular graph-queue holds 2 unresolved intents when read directly"
+        );
+        let outside_files = tempfile::tempdir().expect("outside files dir");
+        let crew_files = databases::files_state(&world.data_dir(), &address, "crew", "ana");
+        if crew_files.exists() {
+            std::fs::remove_dir_all(&crew_files).expect("remove real crew files dir");
+        }
+        symlink(outside_files.path(), &crew_files).expect("symlink live crew files dir");
+        hq.apply_discovery(generation(&hq), Ok(described(&without_crew)))
+            .await
+            .expect("live departure with symlinked files dir skips queue read");
+        let domains = hq.domains().borrow().clone();
+        let left_crew = domains
+            .left
+            .iter()
+            .find(|entry| entry.name == "crew")
+            .expect("crew recorded in left");
+        assert!(
+            left_crew.kept,
+            "live departure with !path_safe must keep copy"
+        );
+        assert_eq!(
+            left_crew.graph_intents, 0,
+            "departure loop must skip unresolved_graph_intents when !path_safe (reading the queue would yield 2)"
+        );
+        assert!(
+            databases::replica(&world.data_dir(), &address, "crew", "ana").exists(),
+            "replica must remain on disk when !path_safe"
         );
         hq.shutdown().await;
 

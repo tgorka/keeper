@@ -2655,14 +2655,23 @@ impl Hq {
             }
             drop_results.push((name.clone(), drop_ok, replica_present_or_unreadable));
         }
-        for (name, _) in &left {
+        for (name, unsent) in &left {
             let drop_ok = self.drop_waiting_settings(
                 &data_dir,
                 &databases::settings_waiting(&data_dir, &server, name, &pairing.actor_id),
             );
-            let replica_exists =
-                databases::replica(&data_dir, &server, name, &pairing.actor_id).exists();
-            drop_results.push((name.clone(), drop_ok, replica_exists));
+            let replica_retained = unsent.keeps_copy()
+                || match std::fs::symlink_metadata(databases::replica(
+                    &data_dir,
+                    &server,
+                    name,
+                    &pairing.actor_id,
+                )) {
+                    Ok(_) => true,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                };
+            drop_results.push((name.clone(), drop_ok, replica_retained));
         }
         let any_retained = drop_results.iter().any(|(_, _, exists)| *exists);
         let domains_saved = if !left.is_empty() || crashed_domains_changed || any_retained {
