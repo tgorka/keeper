@@ -9,7 +9,12 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { desktopJourneyShell } from "@/lib/contributions/journey-shell";
+import {
+  desktopJourneyShell,
+  detachedJourneyShell,
+  phoneJourneyShell,
+  tabletJourneyShell,
+} from "@/lib/contributions/journey-shell";
 import {
   type CoreClient,
   type CoreError,
@@ -27,6 +32,7 @@ import type {
 import { filesReadonlyGet, filesReadonlyText, journeyOpenWindow } from "@/lib/ipc/client";
 import { openedLinkStore } from "@/lib/links/open-link";
 import { keepQuiet } from "@/lib/quiet";
+import { accountsStore } from "@/lib/stores/accounts";
 import { platformStore } from "@/lib/stores/platform";
 import {
   findNodes,
@@ -36,9 +42,11 @@ import {
   riverLeafText,
   riverViewNode,
 } from "../../../dev/river-fixture";
+import { docFixture, placesFixture, placesPort } from "../../../dev/river-places-fixture";
 import { resetAskAboutForTest } from "./ask-gate";
 import { resetAskHandoffForTest } from "./ask-handoff";
-import { ASK_HANDOFF, FACE_FILTER } from "./pressed";
+import type { PlaceVm } from "./places/contract";
+import { ASK_HANDOFF, FACE_FILTER, FEATURE_STONE } from "./pressed";
 import RiverView, { resetFollowedLinksForTest } from "./river-view";
 import type { JourneyShell } from "./shell-port";
 
@@ -1499,10 +1507,13 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     expect(askIdx).toBe(inspectIdx + 1);
     fireEvent.click(screen.getByRole("menuitem", { name: /Ask about this…/ }));
     await waitFor(() =>
-      expect(ask).toHaveBeenCalledWith({
-        title: "Harbor walk",
-        link: `keeper://d/tgdrive/node/${RIVER_IDS.harborWalk}`,
-      }),
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Harbor walk",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.harborWalk}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
     );
 
     // Stone context menu has immediate Ask right after Inspect.
@@ -1512,10 +1523,13 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     expect(stoneAsk).toHaveAttribute("aria-keyshortcuts", "Alt+A");
     fireEvent.click(stoneAsk);
     await waitFor(() =>
-      expect(ask).toHaveBeenCalledWith({
-        title: "2026",
-        link: `keeper://d/tgdrive/node/${RIVER_IDS.y2026}`,
-      }),
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "2026",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.y2026}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
     );
 
     // Crumb context menu has immediate Ask.
@@ -1524,10 +1538,13 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     fireEvent.contextMenu(journalCrumb, { clientX: 120, clientY: 40 });
     fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
     await waitFor(() =>
-      expect(ask).toHaveBeenCalledWith({
-        title: "Journal",
-        link: `keeper://d/tgdrive/node/${RIVER_IDS.journal}`,
-      }),
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Journal",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.journal}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
     );
   });
 
@@ -1593,10 +1610,13 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
     expect(ask).not.toHaveBeenCalled();
     act(() => releaseQueued?.());
     await waitFor(() =>
-      expect(ask).toHaveBeenCalledWith({
-        title: "Winter light",
-        link: `keeper://d/tgdrive/node/${RIVER_IDS.winterLight}`,
-      }),
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Winter light",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.winterLight}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
     );
 
     // Open DOM dialog blocks Alt+A.
@@ -1630,5 +1650,234 @@ describe("Ask about this across River, Preview, Stone, Menus, and Linux Alt+A (s
       await screen.findByText("This link could lead to more than one drive."),
     ).toBeInTheDocument();
     expect(ask).not.toHaveBeenCalled();
+  });
+
+  it("cancels cold ASK_HANDOFF loads on blur or account change and rejects rebound Alt+A focused elements (B1)", async () => {
+    let releaseQueued: (() => void) | null = null;
+    const afterKeysReleased = vi.fn((run: () => void) => {
+      releaseQueued = run;
+      return () => {
+        if (releaseQueued === run) releaseQueued = null;
+      };
+    });
+    const { ask, shell } = makeShell({ afterKeysReleased });
+    await opened(fakeClient(), shell);
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+
+    // 1. Alt+A captures immutable target at keydown; rebinding the focused DOM element's data-row
+    // to a different node before key release aborts cleanly with ZERO IPC!
+    const lightRow = document.querySelector<HTMLElement>(
+      `[data-row="${RIVER_IDS.winterLight}"]`,
+    ) as HTMLElement;
+    act(() => lightRow.focus());
+    const altA = new KeyboardEvent("keydown", {
+      key: "a",
+      code: "KeyA",
+      altKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    lightRow.dispatchEvent(altA);
+    expect(altA.defaultPrevented).toBe(true);
+    // Simulate a reused DOM row element now naming Harbor walk instead of Winter light!
+    lightRow.dataset.row = RIVER_IDS.harborWalk;
+    act(() => releaseQueued?.());
+    await Promise.resolve();
+    expect(ask).not.toHaveBeenCalled();
+    lightRow.dataset.row = RIVER_IDS.winterLight;
+
+    // 2. Delay cold ASK_HANDOFF.load() and change account (still usable!) before resolving -> ZERO IPC!
+    const realHandoff = ASK_HANDOFF.get();
+    let resolveCold!: () => void;
+    const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    const loadSpy = vi.spyOn(ASK_HANDOFF, "load").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveCold = () => {
+            getSpy.mockReturnValue(realHandoff);
+            resolve();
+          };
+        }),
+    );
+    try {
+      const walkRow = document.querySelector<HTMLElement>(
+        `[data-row="${RIVER_IDS.harborWalk}"]`,
+      ) as HTMLElement;
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
+      expect(loadSpy).toHaveBeenCalled();
+      // Account changes while ASK_HANDOFF is still loading!
+      act(() =>
+        accountsStore.getState().hydrateAll([
+          {
+            accountId: "acct-b1",
+            userId: "@b1:example.org",
+            homeserverUrl: "https://matrix.example.org",
+            displayName: "B1",
+            hueIndex: 0,
+            provider: "matrix",
+          } as unknown as Parameters<ReturnType<typeof accountsStore.getState>["addAccount"]>[0],
+        ]),
+      );
+      await act(async () => {
+        resolveCold();
+        await Promise.resolve();
+      });
+      expect(ask).not.toHaveBeenCalled();
+
+      // 3. Delay cold ASK_HANDOFF.load() and blur window before resolving -> ZERO IPC!
+      getSpy.mockReturnValue(null);
+      fireEvent.contextMenu(walkRow, { clientX: 200, clientY: 200 });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Ask about this…/ }));
+      window.dispatchEvent(new Event("blur"));
+      await act(async () => {
+        resolveCold();
+        await Promise.resolve();
+      });
+      expect(ask).not.toHaveBeenCalled();
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+      accountsStore.getState().clear();
+    }
+  });
+
+  it("dispatches Alt+A for a verified bank neighbour beside a drawn conversation face while ignoring native focus, PR buttons, and gone links (S11)", async () => {
+    await FEATURE_STONE.load();
+    const { ask, shell } = makeShell();
+    const conversationPlace: PlaceVm = {
+      id: "conversation",
+      title: "Conversation",
+      icon: "agent",
+      cloth: "jade",
+      folders: [],
+      reading: { tone: "quiet", text: "Ready" },
+      face: {
+        draw: async () =>
+          function MockDrawnFace() {
+            return (
+              <button type="button" data-testid="mock-drawn-face">
+                Native T3 host
+              </button>
+            );
+          },
+        acts: [],
+        rows: [],
+        empty: "",
+        links: [
+          {
+            id: "bank-node",
+            verb: "Saved in",
+            title: "Harbor walk",
+            icon: "file",
+            drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+            nodeRef: {
+              server: RIVER_DOMAIN.server,
+              domain: RIVER_DOMAIN.domain,
+              nodeId: RIVER_IDS.harborWalk,
+              title: "Harbor walk",
+            },
+            target: {
+              to: "node",
+              link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
+            },
+          },
+          {
+            id: "bank-pr",
+            verb: "Pull request",
+            title: "org/repo #99",
+            icon: "arrow",
+            target: { to: "elsewhere", run: () => {} },
+          },
+          {
+            id: "bank-gone",
+            verb: "Mentions",
+            title: "Deleted note",
+            icon: "file",
+            drive: { domain: RIVER_DOMAIN.domain, server: RIVER_DOMAIN.server },
+            target: { to: "node", link: `keeper://d/${RIVER_DOMAIN.domain}/node/n-does-not-exist` },
+          },
+        ],
+      },
+      ties: [],
+    };
+    const port = placesPort([...placesFixture(0), conversationPlace], docFixture(0));
+    await opened(fakeClient(), { ...shell, places: port });
+
+    // Open the drawn conversation stone via Options -> Conversation.
+    fireEvent.click(screen.getByRole("button", { name: "Options" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Conversation" }));
+    const drawnFace = await screen.findByTestId("mock-drawn-face");
+
+    const pressAltA = (el: HTMLElement) => {
+      act(() => el.focus());
+      const ev = new KeyboardEvent("keydown", {
+        key: "a",
+        code: "KeyA",
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      el.dispatchEvent(ev);
+      return ev;
+    };
+
+    // 1. Focus on drawn native face -> ignored.
+    expect(pressAltA(drawnFace).defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // 2. Focus on PR bank button -> ignored.
+    const prBtn = document.querySelector<HTMLElement>('[data-place-link="bank-pr"]') as HTMLElement;
+    expect(pressAltA(prBtn).defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // 3. Focus on unresolved/gone bank link -> ignored.
+    const goneBtn = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-gone"]',
+    ) as HTMLElement;
+    expect(pressAltA(goneBtn).defaultPrevented).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+
+    // 4. Focus on verified node bank neighbour beside drawn face -> dispatches Ask!
+    const nodeBtn = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-node"]',
+    ) as HTMLElement;
+    expect(pressAltA(nodeBtn).defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Harbor walk",
+          link: `keeper://d/${RIVER_DOMAIN.domain}/node/${RIVER_IDS.harborWalk}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
+    );
+  });
+
+  it("never invokes ASK_HANDOFF, aboutSection, openAboutRow, or ask under phone, tablet, or detached shells (S12)", async () => {
+    const loadSpy = vi.spyOn(ASK_HANDOFF, "load");
+    const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    try {
+      for (const [label, shell, detached] of [
+        ["phone", phoneJourneyShell, false],
+        ["tablet", tabletJourneyShell, false],
+        ["detached", detachedJourneyShell, true],
+      ] as const) {
+        await opened(fakeClient(), { ...shell, places: undefined });
+        expect(shell.conversation?.ask, `${label} ask`).toBeUndefined();
+        expect(shell.conversation?.aboutSection, `${label} aboutSection`).toBeUndefined();
+        expect(shell.conversation?.openAboutRow, `${label} openAboutRow`).toBeUndefined();
+        expect(loadSpy, `${label} must never load ASK_HANDOFF`).not.toHaveBeenCalled();
+        if (detached) {
+          expect(typeof shell.conversation?.openInT3).toBe("function");
+        }
+        document.body.innerHTML = "";
+      }
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+    }
   });
 });

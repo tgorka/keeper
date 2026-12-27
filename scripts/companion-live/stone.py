@@ -3,11 +3,21 @@ of the map to the stone, to the whole window and back by one key and by the
 buttons, what covers it, too little room, a step back, dictation, and a node
 asked about. The page and the person's hand are `joint.Whole`'s.
 """
+import hashlib
 import json
+import os
+import pathlib
+import re
+import select
+import signal
+import socket
+import subprocess
+import threading
 import time
+from urllib.request import ProxyHandler, Request, build_opener
 
-from inside import same, wait
-from joint import GARDEN, PICNIC, Whole
+from inside import free_port, same, wait
+from joint import ACTOR, DRIVE, GARDEN, PICNIC, Whole, drive_rows, node_id
 
 LONG = "SAY: " + " ".join(f"Line {n}: the boats lie at the north quay until spring.\n\n" for n in range(1, 90))
 SCROLLER = (
@@ -366,48 +376,503 @@ def stone_hears(world):
     same(world.windows(question), [], "it was asked once")
 
 
-def asked_about(world):
-    """Menu, Inspector, Alt+A and held Enter each begin a draft conversation with
-    one editable line naming the node: nothing is sent, thread counts stay
-    unchanged across waiting, form switches and shrinking, and the previous
-    conversation stays untouched."""
-    [first] = world.begin(PICNIC)
-    before_threads = world.operation("companion.threads") or {}
-    before_count = (before_threads.get("counts") or {}).get("active", 1)
+HARBOR_SERVER = "http://127.0.0.1:9"
+TIDE_NODE = node_id(21)
+TIDE_TITLE = "Tide tables for the winter"
+TIDE_LINK = f"keeper://d/{DRIVE}/node/{TIDE_NODE}"
+TIDE_CANARY = "CANARY_TIDE_CONTENT_NEVER_IN_DRAFT_9471"
+FILES_ROOT = node_id(5001)
+ALT_ROOT = node_id(5002)
+SESSIONS_DIR = node_id(5003)
+TIDE_ENTRY = node_id(5004)
+ALT_TIDE_ENTRY = node_id(5005)
+ALT_TIDE_NODE = node_id(22)
+ALT_TIDE_TITLE = "Alt harbor tide notes"
+SAVED_CHAT_ENTRY = node_id(5006)
+SAVED_CHAT_NODE = node_id(5007)
+LINKED_OTHERS_SWITCH = "Show conversations of my other machines"
 
-    def check_draft(how):
-        world.state("ready", within=40)
-        line = 'About "Tide tables for the winter" (keeper://d/harbor/node/'
-        wait(f"the line is in the composer ({how})", lambda: line in (world.draft() or ""), 25)
-        draft = world.draft() or ""
+
+class _LoopbackSpy:
+    """Loopback TCP forwarder in front of a linked synthetic T3 server that counts
+    any remote `/transcript` HTTP requests while passing HTTP and WebSocket frames."""
+
+    def __init__(self, target_port):
+        self.target_port = target_port
+        self.port = free_port()
+        self.origin = f"http://127.0.0.1:{self.port}"
+        self.transcript_calls = 0
+        self.requests = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._server.bind(("127.0.0.1", self.port))
+        self._server.listen(32)
+        self._server.settimeout(0.25)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _accept_loop(self):
+        while not self._stop.is_set():
+            try:
+                client, _ = self._server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._bridge, args=(client,), daemon=True).start()
+
+    def _inspect_client_bytes(self, data):
+        for match in re.finditer(rb"(?:GET|POST|PUT|DELETE|PATCH|HEAD)\s+(\S+)\s+HTTP/1\.", data):
+            path = match.group(1).decode("latin1", errors="replace")
+            with self._lock:
+                self.requests.append(path)
+                if "/transcript" in path:
+                    self.transcript_calls += 1
+
+    def _bridge(self, client):
+        upstream = None
+        try:
+            upstream = socket.create_connection(("127.0.0.1", self.target_port), timeout=5)
+            sockets = [client, upstream]
+            while not self._stop.is_set():
+                readable, _, _ = select.select(sockets, [], [], 0.25)
+                if not readable:
+                    continue
+                for sock in readable:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        return
+                    if sock is client:
+                        self._inspect_client_bytes(chunk)
+                        upstream.sendall(chunk)
+                    else:
+                        client.sendall(chunk)
+        except OSError:
+            pass
+        finally:
+            for sock in (client, upstream):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+    def stop(self):
+        self._stop.set()
+        try:
+            self._server.close()
+        except OSError:
+            pass
+
+
+def _parse_frontmatter(markdown_text):
+    """Minimal stdlib YAML frontmatter parser for consented keeper Chat Logs."""
+    lines = markdown_text.replace("\r\n", "\n").splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}
+    meta = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if ":" not in line or line.startswith(" "):
+            continue
+        key, raw_val = line.split(":", 1)
+        key = key.strip()
+        val = raw_val.strip()
+        if not val:
+            continue
+        if val[0] in ('"', "[", "{") or val in ("true", "false", "null") or val.lstrip("-").isdigit():
+            try:
+                meta[key] = json.loads(val)
+                continue
+            except ValueError:
+                pass
+        meta[key] = val.strip("'\"")
+    return meta
+
+
+def _file_entry_row(entry_id, drive_name, parent_id, name, kind, content_bytes=None, media_type=None):
+    content_id = None
+    size = None
+    if content_bytes is not None:
+        content_id = f"sha256:{hashlib.sha256(content_bytes).hexdigest()}"
+        size = len(content_bytes)
+    return [
+        "files_entries",
+        {
+            "id": entry_id,
+            "domain": DRIVE,
+            "drive_key": f"{DRIVE}/{drive_name}",
+            "parent_id": parent_id,
+            "name": name,
+            "name_fold": name.lower(),
+            "kind": kind,
+            "content_id": content_id,
+            "size": size,
+            "media_type": media_type,
+            "mtime_ms": 1,
+            "mode": "normal",
+            "revision": "1",
+            "lifecycle": "live",
+            "created_event_id": "e",
+            "updated_event_id": "e",
+            "updated_seq": "1",
+            "author_actor": "server",
+            "author_client": "server",
+        },
+    ]
+
+
+class AboutStone(Stone):
+    """Isolated synthetic drive with a file-backed Markdown note (carrying a content
+    canary), two drives (`files` and `alt`), a sessions folder, and independent
+    synthetic T3 server counter queries for `asked_about` and `about_node`."""
+
+    def __init__(self, options):
+        super().__init__(options)
+        self._read_tokens = {}
+        self._http = build_opener(ProxyHandler({}))
+        self.spy = None
+        self.far = None
+
+    def end(self):
+        if self.spy is not None:
+            self.spy.stop()
+            self.spy = None
+        super().end()
+
+    def _replica_path(self):
+        data = self.home / "data/dev.tgorka.keeper"
+        name = f"127.0.0.1_9-{hashlib.sha256(HARBOR_SERVER.encode()).hexdigest()[:32]}"
+        return data / "hq/servers" / name / DRIVE / f"{ACTOR}.sqlite"
+
+    def _seed_rows(self, rows):
+        assert self.seed, "the whole keeper's scenarios need --seed"
+        subprocess.run(
+            [self.seed, self._replica_path(), DRIVE, "c1"],
+            input=json.dumps(rows),
+            text=True,
+            check=True,
+            env=self.env,
+            timeout=60,
+        )
+
+    def settle_in(self):
+        super().settle_in()
+        self.drive_folder = self.home / "harbor-files"
+        self.alt_folder = self.home / "harbor-alt"
+        (self.drive_folder / "60-sessions").mkdir(parents=True, mode=0o700)
+        self.alt_folder.mkdir(parents=True, mode=0o700)
+        tide_bytes = f"# {TIDE_TITLE}\n\n{TIDE_CANARY}\n".encode()
+        (self.drive_folder / "tide-tables.md").write_bytes(tide_bytes)
+        alt_bytes = f"# {ALT_TIDE_TITLE}\n\nAlternate drive content.\n".encode()
+        (self.alt_folder / "alt-tide.md").write_bytes(alt_bytes)
+
+        who = {"author_actor": "server", "author_client": "server"}
+        at = {"created_event_id": "e", "updated_event_id": "e", "lifecycle": "active", "revision": "1"}
+        rows = []
+        for table, values in drive_rows():
+            if table == "kg_nodes" and values["id"] == TIDE_NODE:
+                values = values | {
+                    "description": TIDE_CANARY,
+                    "properties": json.dumps(
+                        {"$locator": {"kind": "internal", "locator": f"files:{DRIVE}/{TIDE_ENTRY}"}}
+                    ),
+                }
+            rows.append([table, values])
+
+        rows.extend(
+            [
+                [
+                    "actors",
+                    {
+                        "id": ACTOR,
+                        "kind": "person",
+                        "display_name": "Ada",
+                        "family": None,
+                        "dir": DRIVE,
+                        "created_at_ms": 1,
+                    }
+                    | who,
+                ],
+                [
+                    "files_head",
+                    {
+                        "id": DRIVE,
+                        "domain": DRIVE,
+                        "seq": "1",
+                        "event_id": "e",
+                        "digest": "d1",
+                        "drives": json.dumps(
+                            [
+                                {"name": "files", "root_id": FILES_ROOT},
+                                {"name": "alt", "root_id": ALT_ROOT},
+                            ]
+                        ),
+                    }
+                    | who,
+                ],
+                _file_entry_row(FILES_ROOT, "files", FILES_ROOT, "files", "dir"),
+                _file_entry_row(ALT_ROOT, "alt", ALT_ROOT, "alt", "dir"),
+                _file_entry_row(SESSIONS_DIR, "files", FILES_ROOT, "60-sessions", "dir"),
+                _file_entry_row(TIDE_ENTRY, "files", FILES_ROOT, "tide-tables.md", "file", tide_bytes, "text/markdown"),
+                _file_entry_row(ALT_TIDE_ENTRY, "alt", ALT_ROOT, "alt-tide.md", "file", alt_bytes, "text/markdown"),
+                [
+                    "kg_file_refs",
+                    {"entry_id": TIDE_ENTRY, "graph": DRIVE, "node_id": TIDE_NODE, "node_kind": "Resource"},
+                ],
+                [
+                    "kg_nodes",
+                    {
+                        "graph": DRIVE,
+                        "id": ALT_TIDE_NODE,
+                        "kind": "Resource",
+                        "title": ALT_TIDE_TITLE,
+                        "description": None,
+                        "description_source_id": None,
+                        "properties": json.dumps(
+                            {"$locator": {"kind": "internal", "locator": f"files:{DRIVE}/{ALT_TIDE_ENTRY}"}}
+                        ),
+                        "merged_into_id": None,
+                        "lifecycle_revision": "1",
+                    }
+                    | who
+                    | at,
+                ],
+                [
+                    "kg_edges",
+                    {
+                        "graph": DRIVE,
+                        "id": node_id(9901),
+                        "from_id": node_id(20),
+                        "to_id": ALT_TIDE_NODE,
+                        "type": "contains",
+                        "properties": "{}",
+                    }
+                    | who
+                    | at,
+                ],
+                [
+                    "kg_file_refs",
+                    {"entry_id": ALT_TIDE_ENTRY, "graph": DRIVE, "node_id": ALT_TIDE_NODE, "node_kind": "Resource"},
+                ],
+            ]
+        )
+        self._seed_rows(rows)
+
+    def bind_drives(self):
+        self.call("files_set_folder", domain=DRIVE, drive="files", folder=str(self.drive_folder))
+        self.call("files_pin", domain=DRIVE, drive="files", path="60-sessions")
+        self.call("files_set_folder", domain=DRIVE, drive="alt", folder=str(self.alt_folder))
+
+    def active_threads(self):
+        return self.call("core_call", operation="companion.threads", input={"shelf": "active"}) or {}
+
+    def about_node_query(self, target_id=TIDE_NODE, domain=DRIVE, server=HARBOR_SERVER):
+        return self.call(
+            "core_call",
+            operation="companion.about_node",
+            input={"server": server, "domain": domain, "nodeId": target_id},
+        )
+
+    def _t3_get_json(self, machine, path):
+        token = self._read_tokens.get(machine.origin)
+        if token is None:
+            token = machine.cli("auth", "session", "issue", "--scope", "orchestration:read", "--json")["token"]
+            self._read_tokens[machine.origin] = token
+        req = Request(
+            f"{machine.origin}{path}",
+            headers={"authorization": f"Bearer {token}", "x-t3-orchestration-protocol": "2"},
+        )
+        with self._http.open(req, timeout=20) as resp:
+            return json.loads(resp.read().decode())
+
+    def server_counters(self, machine=None):
+        """Independent synthetic T3 server counters: threads, messages, runs, and pending approvals."""
+        target = machine or self
+        shell = self._t3_get_json(target, "/api/orchestration/shell")
+        threads = [t for t in (shell.get("threads") or []) if t.get("deletedAt") is None]
+        thread_ids = sorted(t["id"] for t in threads)
+        messages = 0
+        run_ids = set()
+        pending_approvals = 0
+        for thread in threads:
+            if thread.get("pendingRuntimeRequest") is not None or thread.get("status") == "waiting":
+                pending_approvals += 1
+            if thread.get("latestRunId"):
+                run_ids.add(thread["latestRunId"])
+            if thread.get("activeRunId"):
+                run_ids.add(thread["activeRunId"])
+            transcript = self._t3_get_json(target, f"/api/orchestration/threads/{thread['id']}/transcript")
+            for entry in transcript.get("items") or []:
+                item = entry.get("item") or {}
+                if item.get("type") in ("user_message", "assistant_message"):
+                    messages += 1
+                if item.get("runId"):
+                    run_ids.add(item["runId"])
+                if item.get("type") in ("approval_request", "runtime_request") and item.get("status") == "pending":
+                    pending_approvals += 1
+        return {
+            "threads": len(threads),
+            "thread_ids": thread_ids,
+            "messages": messages,
+            "runs": len(run_ids),
+            "pending_approvals": pending_approvals,
+        }
+
+    def raw_draft(self):
+        raw = self.view(f"{self.COMPOSER}?.innerText ?? null")
+        return None if raw is None else raw.replace("\r\n", "\n")
+
+    def check_exact_draft(self, how, title=TIDE_TITLE, target_id=TIDE_NODE, canary=TIDE_CANARY):
+        self.state("ready", within=40)
+        expected_line = f'About "{title}" (keeper://d/{DRIVE}/node/{target_id}):'
+        expected_draft = f"{expected_line}\n\n"
+        wait(
+            f"the exact editable draft is in the composer ({how})",
+            lambda: (self.raw_draft() or "").rstrip("\n") == expected_line,
+            25,
+        )
+        draft = self.raw_draft() or ""
+        assert canary not in draft, f"content canary leaked into draft ({how}): {draft!r}"
         non_empty_lines = [part for part in draft.splitlines() if part.strip()]
-        same(len(non_empty_lines), 1, f"exactly one subject line ({how}): {draft!r}")
-        same(world.state()["threadId"], None, f"no conversation was made of it ({how})")
+        same(non_empty_lines, [expected_line], f"entire expected subject line ({how}): {draft!r}")
+        assert draft in (expected_draft, f"{expected_line}\n", f"{expected_draft}\n"), (
+            f"unexpected trailing draft layout ({how}): {draft!r}"
+        )
+        same(self.state()["threadId"], None, f"no conversation was made of it ({how})")
         return draft
+
+    def discard_draft(self):
+        if self.views() == "Companion":
+            self.key("shift+F11")
+            wait("returned to River from full-screen draft", lambda: self.views() in ("River", "Atlas"), 15)
+        if self.own(STANDS):
+            self.tap(self.one(AWAY))
+            self.hidden_now("put away discarded draft")
+
+    def open_file_ask_button(self):
+        """Press `Ask about this file` in the open file bar (or its More overflow menu)."""
+        direct = self.named("Ask about this file", "button")
+        if self.own(f"Boolean({direct})"):
+            self.tap(direct, within=15)
+            return
+        more = self.named("More", "button")
+        wait("file bar More button", lambda: self.own(f"Boolean({more})"), 15)
+        self.tap(more, within=15)
+        self.tap(self.named("Ask about this file", "[role=menuitem]"), within=15)
+
+    def ingest_saved_chat_file(self, saved_path, saved_node=SAVED_CHAT_NODE, saved_entry=SAVED_CHAT_ENTRY):
+        """Ingest a consented Chat Log markdown file written by `companion.save` into the
+        isolated replica while keeper is stopped, verifying its real `t3_about` frontmatter."""
+        file_path = pathlib.Path(saved_path)
+        content_bytes = file_path.read_bytes()
+        meta = _parse_frontmatter(content_bytes.decode("utf-8"))
+        about_uris = meta.get("t3_about")
+        assert isinstance(about_uris, list) and TIDE_LINK in about_uris, (
+            f"consented Chat Log missing t3_about link {TIDE_LINK!r}: {meta!r}"
+        )
+        who = {"author_actor": "server", "author_client": "server"}
+        at = {"created_event_id": "e", "updated_event_id": "e", "lifecycle": "active", "revision": "1"}
+        title = str(meta.get("title") or file_path.stem)
+        props = {
+            "$locator": {"kind": "internal", "locator": f"files:{DRIVE}/{saved_entry}"},
+            "okf:extra": meta,
+        }
+        self._seed_rows(
+            [
+                _file_entry_row(
+                    saved_entry,
+                    "files",
+                    SESSIONS_DIR,
+                    file_path.name,
+                    "file",
+                    content_bytes,
+                    "text/markdown",
+                ),
+                [
+                    "kg_nodes",
+                    {
+                        "graph": DRIVE,
+                        "id": saved_node,
+                        "kind": "Resource",
+                        "title": title,
+                        "description": None,
+                        "description_source_id": None,
+                        "properties": json.dumps(props),
+                        "merged_into_id": None,
+                        "lifecycle_revision": "1",
+                    }
+                    | who
+                    | at,
+                ],
+                [
+                    "kg_edges",
+                    {
+                        "graph": DRIVE,
+                        "id": node_id(9902),
+                        "from_id": node_id(20),
+                        "to_id": saved_node,
+                        "type": "contains",
+                        "properties": "{}",
+                    }
+                    | who
+                    | at,
+                ],
+                [
+                    "kg_file_refs",
+                    {"entry_id": saved_entry, "graph": DRIVE, "node_id": saved_node, "node_kind": "Resource"},
+                ],
+            ]
+        )
+
+
+def asked_about(world):
+    """Menu, Inspector (with held Enter), Alt+A and open file (`Ask about this file`)
+    each begin a draft conversation with the exact editable subject line and zero
+    content canary: nothing is sent, independent synthetic server counters (threads,
+    messages, runs, pending approvals) and active shelf counts stay unchanged across
+    waiting, stone <-> full screen switches, shrinking, returning and discarding,
+    and the previous conversation stays untouched."""
+    [first] = world.begin(PICNIC)
+    world.bind_drives()
+    before_threads = world.active_threads()
+    before_active = (before_threads.get("counts") or {}).get("active", 1)
+    before_counters = world.server_counters()
+
+    def assert_unchanged(stage):
+        same(world.server_counters(), before_counters, f"synthetic server counters unchanged ({stage})")
+        now_threads = world.active_threads()
+        same((now_threads.get("counts") or {}).get("active", 0), before_active, f"active shelf count unchanged ({stage})")
 
     # 1. Menu path: right click -> Ask about this…
     world.to_folder("Tides")
-    row = world.map_row("Tide tables for the winter")
+    row = world.map_row(TIDE_TITLE)
     x, y, width, height = world.at_rest(lambda: world.box(row))
     world.press(x + 60, y + height / 2, 3)
     world.tap(world.named("Ask about this…", "[role=menuitem]"), within=15)
-    draft = check_draft("menu")
+    draft = world.check_exact_draft("menu")
     print(f"  the draft: {draft!r}")
     world.still("asked")
     time.sleep(3)
     same(world.state()["threadId"], None, "still null draft after waiting")
+    assert_unchanged("after menu wait")
 
-    # Switch form (full screen -> shrink back) and verify still null draft and untouched counts.
+    # Switch form (stone -> full screen -> shrink back to River) and verify draft & counters stay untouched.
     world.key("shift+F11")
     wait("full screen draft", lambda: world.views() == "Companion", 15)
-    same(world.state()["threadId"], None, "still null draft in full screen")
+    world.check_exact_draft("full screen")
+    assert_unchanged("in full screen")
     world.key("shift+F11")
     wait("returned from full screen", lambda: world.views() in ("River", "Atlas"), 15)
     if world.own(STANDS):
-        world.tap(world.one(AWAY))
-        world.hidden_now("put away draft")
+        world.check_exact_draft("returned to stone")
+    world.discard_draft()
+    assert_unchanged("after menu discard")
 
-    # 2. Inspector path with held Enter: does not send or repeat into T3.
+    # 2. Inspector path with held Enter: waits for keyup and never sends or repeats into T3.
     world.tap(row)
     ask_btn = world.one('[data-testid="inspector-ask-about"]')
     wait("Inspector Ask button", lambda: world.own(f"Boolean({ask_btn})"), 15)
@@ -415,33 +880,63 @@ def asked_about(world):
     world.run("xdotool", "keydown", "Return")
     time.sleep(0.5)
     world.run("xdotool", "keyup", "Return")
-    check_draft("inspector held Enter")
-    if world.own(STANDS):
-        world.tap(world.one(AWAY))
-        world.hidden_now("put away inspector draft")
+    world.check_exact_draft("inspector held Enter")
+    world.discard_draft()
+    assert_unchanged("after inspector held Enter discard")
 
     # 3. Linux Alt+A on the selected row.
     world.tap(row)
     world.key("alt+a")
-    check_draft("Alt+A")
+    world.check_exact_draft("Alt+A")
+    world.discard_draft()
+    assert_unchanged("after Alt+A discard")
 
-    # Counts and previous conversation remain completely unchanged.
-    after_threads = world.operation("companion.threads") or {}
-    after_count = (after_threads.get("counts") or {}).get("active", 0)
-    same(after_count, before_count, "active thread count unchanged")
+    # 4. File path: open the file-backed node and activate `Ask about this file`.
+    world.twice(row)
+    wait(
+        "file viewer opened for Tide tables",
+        lambda: world.own(f"Boolean({world.named('Ask about this file', 'button')}) || Boolean({world.named('More', 'button')})"),
+        20,
+    )
+    world.open_file_ask_button()
+    world.check_exact_draft("Ask about this file")
+    world.discard_draft()
+    assert_unchanged("after file discard")
+
+    # Discarded drafts must create zero `about_node` rows and leave the previous conversation untouched.
+    about = world.about_node_query(TIDE_NODE)
+    same(about["rows"], [], "discarded drafts produce zero about_node rows")
     world.call("companion_inside_open", threadId=first)
     world.state("ready", threadId=first, within=20)
     world.shows("Pack the sandwiches.")
     same(world.view("document.body.innerText.includes('Tide tables')"), False, "nothing was sent")
+    assert_unchanged("final")
 
 
 def about_node(world):
-    """Conversations about this in the Inspector: empty before Send, appears once
-    a sent local conversation is observed, opens the exact thread without sending
-    anything else, and degrades to saved-only when disconnected."""
+    """Conversations about this in the Inspector: empty before Send (and after
+    discarding menu/Inspector/Alt+A/file/held-Enter drafts), appears once a sent
+    local conversation is deterministically observed, opens the exact thread with
+    unchanged server counters and keyboard return, rejects a same-ID linked decoy
+    with zero remote transcript calls, survives consented save + graph ingestion +
+    cold restart + offline saved-only degradation, and stays drive-scoped on a
+    changed drive."""
+    from linked import Far
+
     [first] = world.begin(PICNIC)
+    world.bind_drives()
+
+    # Link a second isolated synthetic server (`birch`) behind `_LoopbackSpy` so any
+    # remote `/transcript` call is deterministically detected.
+    world.far = Far(world)
+    world.far.server()
+    world.spy = _LoopbackSpy(world.far.port)
+    code_far = world.far.cli("auth", "pairing", "create", "--json")["credential"]
+    world.cli("environment", "link", world.spy.origin, "--pairing-code", code_far, "--access", "read-only")
+    world.call("core_call", operation="companion.other_machines", input={"on": True})
+
     world.to_folder("Tides")
-    row = world.map_row("Tide tables for the winter")
+    row = world.map_row(TIDE_TITLE)
     world.tap(row)
 
     # Collapsed Inspector shows the fact without querying; pressing it expands and focuses heading.
@@ -455,11 +950,33 @@ def about_node(world):
     )
     world.still("about-node-empty")
 
-    # Ask about the node, deliberately send in T3's composer, and wait for the verified local snapshot.
-    world.tap(world.one('[data-testid="inspector-ask-about"]'))
-    world.state("ready", within=40)
-    line = 'About "Tide tables for the winter" (keeper://d/harbor/node/'
-    wait("draft ready", lambda: line in (world.draft() or ""), 25)
+    # Exercise menu, Alt+A, open file, and held Enter briefly to confirm none creates evidence before Send.
+    world.key("alt+a")
+    world.check_exact_draft("about_node Alt+A before Send")
+    world.discard_draft()
+
+    world.twice(row)
+    wait(
+        "file viewer opened",
+        lambda: world.own(f"Boolean({world.named('Ask about this file', 'button')}) || Boolean({world.named('More', 'button')})"),
+        20,
+    )
+    world.open_file_ask_button()
+    world.check_exact_draft("about_node file before Send")
+    world.discard_draft()
+    back_btn = world.one(".journey-file-back")
+    if world.own(f"Boolean({back_btn})"):
+        world.tap(back_btn, within=15)
+
+    # Held Enter on Inspector Ask button, then deliberately send in T3's composer.
+    world.tap(row)
+    ask_btn = world.one('[data-testid="inspector-ask-about"]')
+    wait("Inspector Ask button", lambda: world.own(f"Boolean({ask_btn})"), 15)
+    world.own(f"({ask_btn}.focus(), 1)")
+    world.run("xdotool", "keydown", "Return")
+    time.sleep(0.5)
+    world.run("xdotool", "keyup", "Return")
+    world.check_exact_draft("about_node inspector held Enter")
     world.press_in(world.COMPOSER)
     world.type("SAY: Checked winter tides.")
     world.key("Return")
@@ -469,8 +986,34 @@ def about_node(world):
         40,
     )
     world.shows("Checked winter tides.", 40)
-    # Wait briefly for the local observation snapshot to settle, then return to the node.
-    time.sleep(2)
+
+    # Deterministic wait for the local observation (`companion.about_node`) instead of a blind sleep.
+    observed = wait(
+        "local observation records sent_thread in companion.about_node",
+        lambda: (
+            ans
+            if (ans := world.about_node_query(TIDE_NODE))
+            and len(ans.get("rows") or []) == 1
+            and ans["rows"][0].get("threadId") == sent_thread
+            else None
+        ),
+        30,
+        0.2,
+    )
+    same(len(observed["rows"]), 1, "exactly one observed result")
+    same(observed["rows"][0]["relation"], "about", "exact about relation")
+
+    # Seed a same-ID linked decoy on `birch` (referencing the same link) while linked machines are enabled.
+    world.far.conversation_of(
+        sent_thread,
+        "Linked decoy same ID",
+        f'About "{TIDE_TITLE}" ({TIDE_LINK}):\n\nSAY: Remote decoy should never be fetched.',
+    )
+    after_decoy = world.about_node_query(TIDE_NODE)
+    same(len(after_decoy["rows"]), 1, "same-ID linked decoy never adds a duplicate row")
+    same(after_decoy["rows"][0]["environmentId"], world.environment(), "row belongs strictly to local environment")
+    same(world.spy.transcript_calls, 0, "zero remote transcript calls after decoy")
+
     if world.own(STANDS):
         world.tap(world.one(AWAY))
         world.hidden_now("put away observed conversation")
@@ -481,7 +1024,12 @@ def about_node(world):
     if world.own("document.querySelector('.journey-water-inspector')?.dataset.expanded !== 'true'"):
         world.tap(toggle)
     row_btn = world.one('[data-testid="node-conversations"] [data-about-row]')
-    wait("about_node shows the observed conversation", lambda: world.own(f"Boolean({row_btn})"), 25)
+    wait("about_node UI shows the observed conversation", lambda: world.own(f"Boolean({row_btn})"), 25)
+    same(
+        world.own("document.querySelectorAll('[data-testid=\"node-conversations\"] [data-about-row]').length"),
+        1,
+        "Inspector renders exactly one row",
+    )
     same(
         "About this" in (world.text('[data-testid="node-conversations"]') or ""),
         True,
@@ -489,11 +1037,95 @@ def about_node(world):
     )
     world.still("about-node-live")
 
-    # Activating the row opens the exact thread without moving focus or sending again.
-    world.tap(row_btn)
+    # Reopen via keyboard (Enter) and assert unchanged server counters, same visit, and keyboard return.
+    counters_before_reopen = world.server_counters()
+    world.own(f"({row_btn}.focus(), 1)")
+    world.key("Return")
     world.state("ready", threadId=sent_thread, within=30)
     world.shows("Checked winter tides.")
     same(world.state()["threadId"], sent_thread, "opened exact thread")
+    same(world.server_counters(), counters_before_reopen, "server message/run/approval counts unchanged on reopen")
+    # Keyboard return: F6 to stone bar -> Escape returns to the same node visit with Inspector restored.
+    world.key("F6")
+    wait("stone bar focused", lambda: world.own(f"document.hasFocus() && document.activeElement?.closest('{BAR}') !== null"), 10)
+    world.key("Escape")
+    world.hidden_now("keyboard return off stone")
+    wait("returned to Tides folder visit", lambda: "Tides" in (world.own(MAP) or ""), 15)
+    wait(
+        "Inspector restored on keyboard return",
+        lambda: world.own("document.querySelector('[data-testid=\"node-conversations\"]') !== null"),
+        15,
+    )
+
+    # Consented save + real frontmatter verification + graph ingestion + cold restart.
+    settings = world.call("core_call", operation="companion.settings", input={})
+    harbor_drive = next(d for d in settings["drives"] if d["domain"] == DRIVE and d["name"] == "files")
+    readers_seen = [r["id"] for r in (harbor_drive.get("readers") or [])]
+    world.call(
+        "core_call",
+        operation="companion.keep",
+        input={"scope": "all", "drive": harbor_drive["id"], "readersSeen": readers_seen},
+    )
+    saved_res = world.call(
+        "core_call",
+        operation="companion.save",
+        input={"threadId": sent_thread, "environmentId": world.environment()},
+    )
+    saved_link = saved_res["saved"]
+    assert saved_link and saved_link.startswith(f"keeper://d/{DRIVE}/path/"), f"unexpected saved link: {saved_link!r}"
+    saved_rel = saved_link.split(f"keeper://d/{DRIVE}/path/", 1)[1]
+    saved_disk_path = world.drive_folder / saved_rel
+    wait("consented Chat Log written to disk", saved_disk_path.exists, 20)
+
+    # Stop keeper, ingest the saved Chat Log into the replica, and restart cold.
+    world.close("keeper")
+    world.app.wait(20)
+    world.pages.clear()
+    world.ingest_saved_chat_file(saved_disk_path)
+    world.keeper()
+    world.bind_drives()
+
+    # After cold restart (unsaved in-memory index forgotten), saved link still resolves!
+    after_restart = wait(
+        "about_node resolves saved Chat Log after cold restart",
+        lambda: (
+            ans
+            if (ans := world.about_node_query(TIDE_NODE))
+            and len(ans.get("rows") or []) == 1
+            and ans["rows"][0].get("savedNodeId") == SAVED_CHAT_NODE
+            else None
+        ),
+        30,
+        0.2,
+    )
+    same(after_restart["rows"][0]["relation"], "about", "saved row preserves About this relation")
+
+    # Disconnect Companion (and stop local T3) to verify offline/disconnected saved-only state.
+    world.call("core_call", operation="companion.disconnect", input={})
+    os.killpg(world.t3_process.pid, signal.SIGKILL)
+    world.t3_process.wait(10)
+    world.to_folder("Tides")
+    world.tap(world.map_row(TIDE_TITLE))
+    fact = world.one('[data-testid="inspector-conversations-fact"]')
+    if world.own(f"Boolean({fact})"):
+        world.tap(fact)
+    wait(
+        "offline disconnected saved-only notice and row",
+        lambda: "Showing saved links only." in (world.text('[data-testid="node-conversations"]') or "")
+        and world.own("document.querySelectorAll('[data-testid=\"node-conversations\"] [data-about-row]').length") == 1,
+        25,
+    )
+    same(
+        "Saved" in (world.text('[data-testid="node-conversations"]') or ""),
+        True,
+        "offline row shows Saved badge",
+    )
+    world.still("about-node-offline-saved-only")
+
+    # Changed drive: a node on the separate `alt` drive has zero cross-drive bleed from `files`.
+    alt_about = world.about_node_query(ALT_TIDE_NODE)
+    same(alt_about["rows"], [], "separate drive node has zero cross-drive saved rows")
+    same(world.spy.transcript_calls, 0, "zero remote transcript calls across full about_node flow")
 
 
 for one in (
@@ -504,10 +1136,10 @@ for one in (
     stone_small,
     stone_back,
     stone_hears,
-    asked_about,
-    about_node,
 ):
     one.world = Stone
+for one in (asked_about, about_node):
+    one.world = AboutStone
 SCENARIOS = [
     stone,
     stone_away,

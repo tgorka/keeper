@@ -1763,6 +1763,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
                     node_id: "n_note".to_owned(),
                 },
             }],
+            subjects: Vec::new(),
         },
         "",
         &not_cancelled,
@@ -1892,6 +1893,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
                 // 13: foreign/unheld domain -> rejected
                 note_node("other", "n_note"),
             ],
+            subjects: Vec::new(),
         },
         &stamp_mounted,
         &not_cancelled,
@@ -1966,6 +1968,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
     let single_query = NeighbourDriveQuery {
         files: vec![file_req(&repo_base_str, "CaseFile.rs")],
         notes: vec![note_node("work", "n_note")],
+        subjects: Vec::new(),
     };
     let mismatched = drives.resolve_neighbours(&single_query, "bound:stale", &not_cancelled);
     assert!(mismatched.stale);
@@ -1997,6 +2000,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
         &NeighbourDriveQuery {
             files: vec![file_req(&repo_base_str, "CaseFile.rs")],
             notes: Vec::new(),
+            subjects: Vec::new(),
         },
         &stamp_removed,
         &not_cancelled,
@@ -2020,6 +2024,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
         &NeighbourDriveQuery {
             files: vec![file_req(&repo_base_str, "CaseFile.rs")],
             notes: Vec::new(),
+            subjects: Vec::new(),
         },
         &stamp_mounted,
         &not_cancelled,
@@ -2065,6 +2070,7 @@ async fn neighbours_resolve_exact_files_notes_people_and_reject_hostile_or_ambig
                 file_req(&repo_base_str, "CaseFile.rs"),
             ],
             notes: Vec::new(),
+            subjects: Vec::new(),
         },
         &stamp_overlap,
         &not_cancelled,
@@ -2179,6 +2185,7 @@ async fn neighbours_missing_graph_tables_do_not_crash_or_mark_partial() {
                     },
                 },
             ],
+            subjects: Vec::new(),
         },
         "",
         &not_cancelled,
@@ -2230,6 +2237,7 @@ async fn neighbours_missing_graph_tables_do_not_crash_or_mark_partial() {
                     relative_path: "plain.md".to_owned(),
                 }],
                 notes: Vec::new(),
+                subjects: Vec::new(),
             },
             "",
             &not_cancelled,
@@ -2412,6 +2420,7 @@ async fn neighbours_does_not_adopt_or_mutate_incomplete_drive_binding() {
                 },
             },
         ],
+        subjects: Vec::new(),
     };
 
     // 1. Direct read-only helper, `neighbours_stamp()`, and ordinary `resolve_neighbours()`.
@@ -2890,6 +2899,7 @@ async fn neighbours_left_domain_excludes_notes_people_while_active_unmounted_res
                 },
             },
         ],
+        subjects: Vec::new(),
     };
 
     let stamp_before = drives
@@ -3210,6 +3220,7 @@ async fn neighbours_closed_wal_store_creates_zero_sidecars_and_fails_closed() {
                 },
             },
         ],
+        subjects: Vec::new(),
     };
 
     let stamp = drives.neighbours_stamp(&not_cancelled).expect("stamp");
@@ -3329,6 +3340,7 @@ async fn neighbours_rebind_during_final_marker_read_returns_stale() {
                 node_id: "n_note".to_owned(),
             },
         }],
+        subjects: Vec::new(),
     };
     let not_cancelled = AtomicBool::new(false);
 
@@ -5633,6 +5645,7 @@ async fn neighbours_clear_bindings_cache_fails_closed_with_zero_sidecars_and_upd
                 },
             },
         ],
+        subjects: Vec::new(),
     };
 
     let stamp_before = drives
@@ -5931,6 +5944,7 @@ async fn watch_drives_bumps_drives_revision_on_parent_lifecycle_and_ignores_unre
             relative_path: "CaseFile.rs".to_owned(),
         }],
         notes: Vec::new(),
+        subjects: Vec::new(),
     };
     let resolved = host
         .drives
@@ -6104,6 +6118,7 @@ async fn watch_drives_bumps_drives_revision_on_files_entry_sources_label_insert(
                 node_id: "n_note".to_owned(),
             },
         }],
+        subjects: Vec::new(),
     };
     let resolved = host
         .drives
@@ -6556,6 +6571,7 @@ async fn watch_drives_detects_same_length_position_3_rename_and_single_batch_lab
             },
         ],
         notes: Vec::new(),
+        subjects: Vec::new(),
     };
     let rename_resolved =
         host.drives
@@ -6587,6 +6603,7 @@ async fn watch_drives_detects_same_length_position_3_rename_and_single_batch_lab
             },
         ],
         notes: Vec::new(),
+        subjects: Vec::new(),
     };
     let before_swap =
         host.drives
@@ -7017,6 +7034,7 @@ async fn watch_drives_detects_physical_mount_removal_and_restoration_without_loo
             relative_path: "CaseFile.rs".to_owned(),
         }],
         notes: Vec::new(),
+        subjects: Vec::new(),
     };
 
     let slot = slot();
@@ -7484,6 +7502,7 @@ async fn watch_drives_invalidates_transient_foreground_mount_aba_and_pre_baselin
             relative_path: "CaseFile.rs".to_owned(),
         }],
         notes: Vec::new(),
+        subjects: Vec::new(),
     };
     let not_cancelled = AtomicBool::new(false);
 
@@ -9730,9 +9749,11 @@ async fn about_node_authority_servers_left_unmounted_incomplete_wal_and_edge_del
         );
     }
 
-    // 8. Duplicate-domain servers: a second server (`http://127.0.0.1:10`) holding
-    //    the SAME domain `"work"` and SAME `node_id` stays strictly isolated; rebinding
-    //    clears the prior server's cached map and refuses the old server!
+    // 8. Duplicate-domain servers (M1): FIRST hold BOTH servers simultaneously
+    //    (each holding domain `"work"` and the same `node_id`) and prove BOTH
+    //    `about_node` and `resolve_neighbours` refuse the ambiguous duplicate
+    //    domain; THEN switch cleanly to server B and verify strict isolation
+    //    and cached-map clearing!
     let server_b = "http://127.0.0.1:10";
     let dir_b = tempfile::tempdir().unwrap();
     let e_saved_b = about_ulid(102);
@@ -9783,6 +9804,55 @@ async fn about_node_authority_servers_left_unmounted_incomplete_wal_and_edge_del
         );
     })
     .await;
+
+    // 8a. Simultaneous duplicate-domain servers (`hq` + `hq_b` held at the same time!).
+    drives.set_extra_hqs(vec![Arc::clone(&hq_b)]);
+    assert_eq!(
+        drives.about_node(&target, &not_cancelled),
+        Err(AboutDriveError::Unavailable),
+        "simultaneous duplicate-domain servers must fail closed for server A"
+    );
+    assert_eq!(
+        drives.about_node(
+            &AboutDriveTarget {
+                server: server_b.to_owned(),
+                domain: "work".to_owned(),
+                node_id: n_target.clone(),
+            },
+            &not_cancelled,
+        ),
+        Err(AboutDriveError::Unavailable),
+        "simultaneous duplicate-domain servers must fail closed for server B"
+    );
+    let dup_stamp = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp with simultaneous duplicate servers");
+    let dup_reply = drives.resolve_neighbours(
+        &NeighbourDriveQuery {
+            files: Vec::new(),
+            notes: Vec::new(),
+            subjects: vec![keeper_ports::companion::AboutSubjectLink {
+                domain: "work".to_owned(),
+                node_id: n_target.clone(),
+                uri: target_uri.clone(),
+            }],
+        },
+        &dup_stamp,
+        &not_cancelled,
+    );
+    assert!(!dup_reply.stale);
+    assert!(
+        dup_reply.partial,
+        "simultaneous duplicate domain must set partial on resolve_neighbours"
+    );
+    assert_eq!(
+        dup_reply.subjects,
+        vec![keeper_ports::companion::ResolvedNeighbourSubject::Ambiguous],
+        "simultaneous duplicate domain must report Ambiguous"
+    );
+    drives.set_extra_hqs(Vec::new());
+
+    // 8b. Clean sequential rebind to server B clears cached map and refuses server A.
     let shell_b: Arc<dyn Shell> = Arc::new(DaemonPorts::new(
         Some(DaemonHq::started(Arc::clone(&hq_b), dir_b.path())),
         ShellLink::new(),
@@ -10708,8 +10778,10 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     assert_eq!(rebind_err.reason, "neighbours_busy");
     drives.set_about_after_scan_hook(None);
 
-    // 2f. Stale coalesced leader + waiter: pause leader inside blocking scan,
-    //     join identical waiter, trigger `neighbours_rebound` -> BOTH fail cleanly!
+    // 2f. Stale coalesced leader + waiter (M1): pause leader inside blocking
+    //     scan, deterministically wait for the identical waiter to join the
+    //     active flight (zero sleeps!), trigger `neighbours_rebound`, and
+    //     synchronize on actual worker exit before checking permit release!
     struct ReleaseGateOnDrop(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
     impl Drop for ReleaseGateOnDrop {
         fn drop(&mut self) {
@@ -10722,12 +10794,18 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     let entered_tx = Arc::new(std::sync::Mutex::new(
         None::<tokio::sync::oneshot::Sender<()>>,
     ));
+    let exited_tx = Arc::new(std::sync::Mutex::new(
+        None::<tokio::sync::oneshot::Sender<()>>,
+    ));
     let (tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (etx, exited_rx) = tokio::sync::oneshot::channel::<()>();
     *entered_tx.lock().unwrap() = Some(tx);
+    *exited_tx.lock().unwrap() = Some(etx);
     let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let _release_gate = ReleaseGateOnDrop(Arc::clone(&gate));
     {
         let entered_tx = Arc::clone(&entered_tx);
+        let exited_tx = Arc::clone(&exited_tx);
         let gate = Arc::clone(&gate);
         drives.set_about_after_scan_hook(Some(Arc::new(move || {
             if let Some(tx) = entered_tx.lock().unwrap().take() {
@@ -10745,6 +10823,9 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
                         .unwrap_or_else(PoisonError::into_inner);
                     released = next;
                 }
+                if let Some(etx) = exited_tx.lock().unwrap().take() {
+                    let _ = etx.send(());
+                }
             }
         })));
     }
@@ -10757,9 +10838,16 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
         .await
         .expect("leader paused in scan")
         .expect("entered");
+    let mut waiters_rx = companion
+        .about_node()
+        .in_flight_waiters_rx()
+        .expect("in-flight scan active");
     let waiter = tokio::spawn(async move { d2.call(keeper_companion_api::ABOUT_NODE, in2).await });
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    // Invalidate drives while BOTH leader and waiter are in flight!
+    tokio::time::timeout(Duration::from_secs(5), waiters_rx.wait_for(|&n| n >= 1))
+        .await
+        .expect("waiter deterministically joined active flight")
+        .expect("waiter count updated");
+    // Invalidate drives while BOTH leader and joined waiter are in flight!
     companion.neighbours_rebound();
     {
         let (lock, cvar) = &*gate;
@@ -10770,19 +10858,51 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
     let w_err = waiter.await.unwrap().expect_err("stale waiter fails");
     assert_eq!(l_err.reason, "neighbours_busy");
     assert_eq!(w_err.reason, "neighbours_busy");
+    // Synchronize on actual worker exit + blocking permit release (never a fake clock sleep!).
+    tokio::time::timeout(Duration::from_secs(5), exited_rx)
+        .await
+        .expect("blocking worker exited")
+        .expect("exited signal");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        companion.about_node().wait_blocking_idle(),
+    )
+    .await
+    .expect("single blocking permit released after worker exit");
+    assert!(companion.about_node().blocking_permit_available());
     drives.set_about_after_scan_hook(None);
 
-    // 2g. Deadline timeout -> `UNAVAILABLE/about_timeout`!
-    // Wait briefly for the previous blocking worker permit to be released.
+    // 2g. Deadline timeout -> `UNAVAILABLE/about_timeout`, single blocking
+    //     permit stays held while stalled worker runs (rejecting concurrent
+    //     retries without spawning a second worker), and releases cleanly once
+    //     the worker actually exits (M1)!
     clock.advance(500);
+    let timeout_entered_tx = Arc::new(std::sync::Mutex::new(
+        None::<tokio::sync::oneshot::Sender<()>>,
+    ));
+    let timeout_exited_tx = Arc::new(std::sync::Mutex::new(
+        None::<tokio::sync::oneshot::Sender<()>>,
+    ));
+    let (ttx, timeout_entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (tetx, timeout_exited_rx) = tokio::sync::oneshot::channel::<()>();
+    *timeout_entered_tx.lock().unwrap() = Some(ttx);
+    *timeout_exited_tx.lock().unwrap() = Some(tetx);
+    let timeout_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let timeout_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
     let _release_timeout = ReleaseGateOnDrop(Arc::clone(&timeout_gate));
     {
         let gate = Arc::clone(&timeout_gate);
+        let entered_tx = Arc::clone(&timeout_entered_tx);
+        let exited_tx = Arc::clone(&timeout_exited_tx);
+        let calls = Arc::clone(&timeout_calls);
         drives.set_about_after_scan_hook(Some(Arc::new(move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
             let (lock, cvar) = &*gate;
             let mut released = lock.lock().unwrap_or_else(PoisonError::into_inner);
-            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while !*released {
                 let rem = deadline.saturating_duration_since(std::time::Instant::now());
                 if rem.is_zero() {
@@ -10793,21 +10913,1513 @@ async fn about_node_end_to_end_races_cold_offline_zero_t3_calls_and_invalidation
                     .unwrap_or_else(PoisonError::into_inner);
                 released = next;
             }
+            if let Some(etx) = exited_tx.lock().unwrap().take() {
+                let _ = etx.send(());
+            }
         })));
     }
     let timeout_err = tokio::time::timeout(
         Duration::from_secs(5),
-        disp.call(keeper_companion_api::ABOUT_NODE, about_in),
+        disp.call(keeper_companion_api::ABOUT_NODE, about_in.clone()),
     )
     .await
     .expect("about_node enforced 2s deadline")
     .expect_err("timed out");
     assert_eq!(timeout_err.code, ErrorCode::Unavailable);
     assert_eq!(timeout_err.reason, keeper_companion_api::ABOUT_TIMEOUT);
+    tokio::time::timeout(Duration::from_secs(5), timeout_entered_rx)
+        .await
+        .expect("timeout worker entered")
+        .expect("entered");
+
+    // While stalled worker holds the single blocking permit, a retry after
+    // cooldown MUST be rejected with `neighbours_busy` and spawn ZERO second worker!
+    assert!(
+        !companion.about_node().blocking_permit_available(),
+        "single blocking permit must remain held while stalled worker is active"
+    );
+    clock.advance(500);
+    let busy_err = disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in.clone())
+        .await
+        .expect_err("stalled permit blocks second worker");
+    assert_eq!(busy_err.reason, "neighbours_busy");
+    assert_eq!(
+        timeout_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "must not spawn a second blocking worker while permit is held"
+    );
+
+    // Release stalled worker and synchronize deterministically on actual worker exit.
     {
         let (lock, cvar) = &*timeout_gate;
         *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
         cvar.notify_all();
     }
+    tokio::time::timeout(Duration::from_secs(5), timeout_exited_rx)
+        .await
+        .expect("stalled worker exited")
+        .expect("exited");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        companion.about_node().wait_blocking_idle(),
+    )
+    .await
+    .expect("blocking permit released after worker exit");
+    assert!(companion.about_node().blocking_permit_available());
     drives.set_about_after_scan_hook(None);
+
+    // Clean call succeeds immediately once permit is released and cooldown elapsed.
+    clock.advance(500);
+    let recovered = disp
+        .call(keeper_companion_api::ABOUT_NODE, about_in)
+        .await
+        .expect("recovered call succeeds after permit release");
+    assert_eq!(recovered["rows"].as_array().unwrap().len(), 1);
+}
+
+/// Story 3.4 (B5): Damaged file metadata (`$locator` missing `kind`, `kind: null`,
+/// wrong `kind` with `files:` value/uri/locator, bare string `"files:..."`,
+/// wrong `management`, wrong node kind, or missing/broken `kg_file_refs`) MUST
+/// return `Unavailable` and NEVER widen scope to graph-only across physical
+/// drives; clean graph-only and valid directory controls stay intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_b5_damaged_file_metadata_never_widens_to_graph_only() {
+    let server = crate::test_support::TEST_SERVER;
+    let not_cancelled = AtomicBool::new(false);
+
+    let root1 = about_ulid(10);
+    let root2 = about_ulid(11);
+    let dir_d1 = about_ulid(20);
+
+    let e_saved_d1 = about_ulid(100);
+    let n_saved_d1 = about_ulid(101);
+    let e_saved_d2 = about_ulid(102);
+    let n_saved_d2 = about_ulid(103);
+
+    let e_broken: Vec<String> = (110..122).map(about_ulid).collect();
+    let n_broken: Vec<String> = (210..222).map(about_ulid).collect();
+    let n_ctrl_concept = about_ulid(300);
+    let n_ctrl_unbound_coll = about_ulid(301);
+    let n_ctrl_external_loc = about_ulid(302);
+    let n_ctrl_valid_dir = about_ulid(303);
+
+    let mut all_uris: Vec<String> = n_broken
+        .iter()
+        .map(|id| keeper_link_api::node_link("work", id))
+        .collect();
+    for id in [
+        &n_ctrl_concept,
+        &n_ctrl_unbound_coll,
+        &n_ctrl_external_loc,
+        &n_ctrl_valid_dir,
+    ] {
+        all_uris.push(keeper_link_api::node_link("work", id));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("replica");
+        let drives_json = json!([
+            {"name": "files", "root_id": &root1},
+            {"name": "second", "root_id": &root2},
+        ])
+        .to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "work", "files", &root1, &root1, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "second", &root2, &root2, "second", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &dir_d1, &root1, "folder", "dir", "live",
+        );
+        for (idx, eid) in e_broken.iter().enumerate() {
+            seed_file_entry(
+                &conn,
+                "work",
+                "files",
+                eid,
+                &root1,
+                &format!("b{idx}.md"),
+                "file",
+                "live",
+            );
+        }
+
+        // Damaged file-target cases on drive `files`:
+        let cases: Vec<(&str, serde_json::Value, bool)> = vec![
+            // 0: missing `kind` with `files:` locator (no kg_file_refs)
+            (
+                "Resource",
+                json!({"$locator": {"locator": format!("files:work/{}", e_broken[0])}}),
+                false,
+            ),
+            // 1: missing `kind` with `files:` locator (with kg_file_refs)
+            (
+                "Resource",
+                json!({"$locator": {"locator": format!("files:work/{}", e_broken[1])}}),
+                true,
+            ),
+            // 2: `kind: null` with `files:` locator
+            (
+                "Resource",
+                json!({"$locator": {"kind": null, "locator": format!("files:work/{}", e_broken[2])}}),
+                true,
+            ),
+            // 3: wrong `kind: "https"` with `files:` locator
+            (
+                "Resource",
+                json!({"$locator": {"kind": "https", "locator": format!("files:work/{}", e_broken[3])}}),
+                true,
+            ),
+            // 4: wrong `kind: "external"` with `files:` in `value` field
+            (
+                "Resource",
+                json!({"$locator": {"kind": "external", "locator": "https://example.org", "value": format!("files:work/{}", e_broken[4])}}),
+                false,
+            ),
+            // 5: wrong `kind: "external"` with `files:` in `uri` field
+            (
+                "Resource",
+                json!({"$locator": {"kind": "external", "locator": "https://example.org", "uri": format!("FILES:work/{}", e_broken[5])}}),
+                false,
+            ),
+            // 6: bare string `$locator: "files:..."`
+            (
+                "Resource",
+                json!({"$locator": format!("files:work/{}", e_broken[6])}),
+                false,
+            ),
+            // 7: `kind: "internal"` with `management: "external"`
+            (
+                "Resource",
+                json!({"$locator": {"kind": "internal", "management": "external", "locator": format!("files:work/{}", e_broken[7])}}),
+                true,
+            ),
+            // 8: `kind: "internal"` with non-`files:` locator
+            (
+                "Resource",
+                json!({"$locator": {"kind": "internal", "locator": "https://example.org/not-files"}}),
+                false,
+            ),
+            // 9: `Concept` carrying internal `$locator` (wrong node kind)
+            (
+                "Concept",
+                json!({"$locator": {"kind": "internal", "locator": format!("files:work/{}", e_broken[9])}}),
+                false,
+            ),
+            // 10: valid internal `$locator` on `Resource` with absent `kg_file_refs`
+            (
+                "Resource",
+                json!({"$locator": {"kind": "internal", "locator": format!("files:work/{}", e_broken[10])}}),
+                false,
+            ),
+            // 11: valid internal `$locator` on `Resource` whose `kg_file_refs` points to another entry
+            (
+                "Resource",
+                json!({"$locator": {"kind": "internal", "locator": format!("files:work/{}", e_broken[11])}}),
+                false,
+            ),
+        ];
+        for (i, (kind, props, seed_ref)) in cases.into_iter().enumerate() {
+            seed_kg_node(
+                &conn,
+                "work",
+                &n_broken[i],
+                kind,
+                &format!("Broken {i}"),
+                &props.to_string(),
+                "active",
+                None,
+            );
+            if seed_ref {
+                seed_kg_file_ref(&conn, "work", &e_broken[i], &n_broken[i], kind);
+            }
+        }
+        // Broken reverse ref for case 11 (node points to e_broken[11], ref binds e_broken[0]).
+        seed_kg_file_ref(&conn, "work", &e_broken[0], &n_broken[11], "Resource");
+
+        // Positive controls:
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_ctrl_concept,
+            "Concept",
+            "Clean Concept",
+            "{}",
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_ctrl_unbound_coll,
+            "Collection",
+            "Unbound Collection",
+            "{}",
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_ctrl_external_loc,
+            "Resource",
+            "External HTTPS Doc",
+            &json!({"$locator": {"kind": "https", "locator": "https://example.org/spec"}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_ctrl_valid_dir,
+            "Collection",
+            "Valid Dir",
+            &json!({"okf:directory": format!("files:work/{dir_d1}")}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &dir_d1, &n_ctrl_valid_dir, "Collection");
+
+        // Saved chat on `files` referencing valid dir; saved chat on `second`
+        // referencing EVERY broken node AND every control node via edges!
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_saved_d1,
+            "d1-chat.md",
+            &n_saved_d1,
+            "Drive 1 Chat",
+            "env-1",
+            "p1",
+            "t-d1",
+            Some(1),
+            &[keeper_link_api::node_link("work", &n_ctrl_valid_dir)],
+        );
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "second",
+            &root2,
+            &e_saved_d2,
+            "d2-chat.md",
+            &n_saved_d2,
+            "Drive 2 Chat",
+            "env-1",
+            "p1",
+            "t-d2",
+            Some(1),
+            &[],
+        );
+        for (idx, nid) in n_broken
+            .iter()
+            .chain([
+                &n_ctrl_concept,
+                &n_ctrl_unbound_coll,
+                &n_ctrl_external_loc,
+                &n_ctrl_valid_dir,
+            ])
+            .enumerate()
+        {
+            seed_kg_edge(
+                &conn,
+                "work",
+                &format!("edge-b5-{idx}"),
+                &n_saved_d2,
+                nid,
+                "okf:links_to",
+                "active",
+            );
+        }
+    })
+    .await;
+
+    let drives = HqDrives::default();
+    drives.set_shell(Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    )));
+
+    // Every damaged target MUST return Unavailable (zero cross-drive rows!).
+    for (i, nid) in n_broken.iter().enumerate() {
+        let res = drives.about_node(
+            &AboutDriveTarget {
+                server: server.to_owned(),
+                domain: "work".to_owned(),
+                node_id: nid.clone(),
+            },
+            &not_cancelled,
+        );
+        assert_eq!(
+            res,
+            Err(AboutDriveError::Unavailable),
+            "damaged file target case {i} must return Unavailable, never widen to graph-only"
+        );
+    }
+
+    // Clean graph-only controls keep cross-drive visibility (`drive_id: None`).
+    for (label, nid) in [
+        ("Concept", &n_ctrl_concept),
+        ("unbound Collection", &n_ctrl_unbound_coll),
+        ("clean external $locator", &n_ctrl_external_loc),
+    ] {
+        let reply = drives
+            .about_node(
+                &AboutDriveTarget {
+                    server: server.to_owned(),
+                    domain: "work".to_owned(),
+                    node_id: nid.clone(),
+                },
+                &not_cancelled,
+            )
+            .unwrap_or_else(|e| panic!("{label} control must succeed: {e:?}"));
+        assert!(!reply.partial);
+        assert_eq!(reply.candidates.len(), 1, "{label} sees d2 row");
+        assert_eq!(reply.candidates[0].thread_id, "t-d2");
+    }
+
+    // Valid directory on `files` stays strictly scoped to `files` (excludes `second`).
+    let dir_reply = drives
+        .about_node(
+            &AboutDriveTarget {
+                server: server.to_owned(),
+                domain: "work".to_owned(),
+                node_id: n_ctrl_valid_dir,
+            },
+            &not_cancelled,
+        )
+        .expect("valid dir succeeds");
+    assert!(!dir_reply.partial);
+    assert_eq!(dir_reply.candidates.len(), 1);
+    assert_eq!(dir_reply.candidates[0].thread_id, "t-d1");
+    let _ = all_uris;
+}
+
+/// Story 3.4 (S1): `HqDrives::resolve_neighbours` verifies explicit subjects
+/// against the exact uniquely held server for each domain using the shared
+/// active-target verifier (supporting files, directories, and graph-only
+/// concepts), refuses duplicate domains as `Ambiguous`, returns `Absent` for
+/// missing targets without borrowing another domain's server, and keeps
+/// nonexistent nodes from consuming the 8-subject cap or materializing later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_s1_resolve_neighbours_verifies_explicit_subjects_across_servers() {
+    use keeper_ports::companion::{
+        AboutSubjectLink, NeighbourFacts, NeighbourNoteRequest, NeighbourNoteTarget,
+        ResolvedNeighbourSubject,
+    };
+    use keeper_testkit::companion::{FakeClock, ENVIRONMENT as FAKE_ENV};
+
+    let server_a = crate::test_support::TEST_SERVER;
+    let server_b = "http://127.0.0.1:10";
+    let not_cancelled = AtomicBool::new(false);
+
+    let root_a = about_ulid(10);
+    let root_b = about_ulid(11);
+    let dir_b = about_ulid(20);
+    let e_note_a = about_ulid(100);
+    let n_note_a = about_ulid(200);
+    let e_file_a = about_ulid(101);
+    let n_file_a = about_ulid(201);
+    let n_concept_b = about_ulid(202);
+    let n_dir_b = about_ulid(203);
+    let e_file_b = about_ulid(104);
+    let n_file_b = about_ulid(204);
+    let n_dup = about_ulid(205);
+    let n_missing_later = about_ulid(290);
+    let n_missing_other = about_ulid(291);
+    let n_nine: Vec<String> = (300..309).map(about_ulid).collect();
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let hq_a = holding_quiet_linked_at(server_a, dir_a.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("work replica");
+        let drives_json = json!([{"name": "files", "root_id": &root_a}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "work", "files", &root_a, &root_a, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &e_note_a, &root_a, "note.md", "file", "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_note_a,
+            "Resource",
+            "Unrelated Work Note",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_note_a}")}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_note_a, &n_note_a, "Resource");
+        seed_file_entry(
+            &conn, "work", "files", &e_file_a, &root_a, "code.rs", "file", "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_file_a,
+            "Resource",
+            "Work File",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_file_a}")}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_file_a, &n_file_a, "Resource");
+    })
+    .await;
+
+    let dir_b_tmp = tempfile::tempdir().unwrap();
+    let hq_b = holding_quiet_linked_at(server_b, dir_b_tmp.path(), "harbor", |path| {
+        let conn = rusqlite::Connection::open(path).expect("harbor replica");
+        let drives_json = json!([{"name": "files", "root_id": &root_b}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('harbor', 'harbor', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "harbor", "files", &root_b, &root_b, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "harbor", "files", &dir_b, &root_b, "docs", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "harbor", "files", &e_file_b, &dir_b, "spec.md", "file", "live",
+        );
+        seed_kg_node(
+            &conn,
+            "harbor",
+            &n_concept_b,
+            "Concept",
+            "Harbor Graph Concept",
+            "{}",
+            "active",
+            None,
+        );
+        seed_kg_node(
+            &conn,
+            "harbor",
+            &n_dir_b,
+            "Collection",
+            "Harbor Docs Dir",
+            &json!({"okf:directory": format!("files:harbor/{dir_b}")}).to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "harbor", &dir_b, &n_dir_b, "Collection");
+        seed_kg_node(
+            &conn,
+            "harbor",
+            &n_file_b,
+            "Resource",
+            "Harbor Spec",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:harbor/{e_file_b}")}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "harbor", &e_file_b, &n_file_b, "Resource");
+        for (i, nid) in n_nine.iter().enumerate() {
+            seed_kg_node(
+                &conn,
+                "harbor",
+                nid,
+                "Concept",
+                &format!("Nine {i}"),
+                "{}",
+                "active",
+                None,
+            );
+        }
+    })
+    .await;
+
+    // Duplicate domain `dup` held on BOTH server A and server B simultaneously.
+    let dir_dup_a = tempfile::tempdir().unwrap();
+    let hq_dup_a = holding_quiet_linked_at(server_a, dir_dup_a.path(), "dup", |path| {
+        let conn = rusqlite::Connection::open(path).expect("dup a");
+        seed_kg_node(
+            &conn, "dup", &n_dup, "Concept", "Dup A", "{}", "active", None,
+        );
+    })
+    .await;
+    let dir_dup_b = tempfile::tempdir().unwrap();
+    let hq_dup_b = holding_quiet_linked_at(server_b, dir_dup_b.path(), "dup", |path| {
+        let conn = rusqlite::Connection::open(path).expect("dup b");
+        seed_kg_node(
+            &conn, "dup", &n_dup, "Concept", "Dup B", "{}", "active", None,
+        );
+    })
+    .await;
+
+    let drives = Arc::new(HqDrives::default());
+    drives.set_shell(Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq_a), dir_a.path())),
+        ShellLink::new(),
+    )));
+    drives.set_extra_hqs(vec![
+        Arc::clone(&hq_b),
+        Arc::clone(&hq_dup_a),
+        Arc::clone(&hq_dup_b),
+    ]);
+
+    let link = |dom: &str, id: &str| AboutSubjectLink {
+        domain: dom.to_owned(),
+        node_id: id.to_owned(),
+        uri: keeper_link_api::node_link(dom, id),
+    };
+    let stamp = drives
+        .neighbours_stamp(&not_cancelled)
+        .expect("stamp across servers");
+    let query = NeighbourDriveQuery {
+        files: Vec::new(),
+        notes: vec![NeighbourNoteRequest {
+            domain: "work".to_owned(),
+            target: NeighbourNoteTarget::Node {
+                node_id: n_note_a.clone(),
+            },
+        }],
+        subjects: vec![
+            link("work", &n_file_a),
+            link("harbor", &n_concept_b),
+            link("harbor", &n_dir_b),
+            link("harbor", &n_file_b),
+            link("dup", &n_dup),
+            link("harbor", &n_missing_later),
+        ],
+    };
+    let reply = drives.resolve_neighbours(&query, &stamp, &not_cancelled);
+    assert!(!reply.stale);
+    assert!(reply.partial, "duplicate domain `dup` sets partial");
+    assert_eq!(reply.notes.len(), 1);
+    assert!(reply.notes[0].is_some(), "unrelated work note resolved");
+    assert_eq!(
+        reply.subjects,
+        vec![
+            ResolvedNeighbourSubject::Verified(AboutDriveTarget {
+                server: server_a.to_owned(),
+                domain: "work".to_owned(),
+                node_id: n_file_a.clone(),
+            }),
+            ResolvedNeighbourSubject::Verified(AboutDriveTarget {
+                server: server_b.to_owned(),
+                domain: "harbor".to_owned(),
+                node_id: n_concept_b.clone(),
+            }),
+            ResolvedNeighbourSubject::Verified(AboutDriveTarget {
+                server: server_b.to_owned(),
+                domain: "harbor".to_owned(),
+                node_id: n_dir_b.clone(),
+            }),
+            ResolvedNeighbourSubject::Verified(AboutDriveTarget {
+                server: server_b.to_owned(),
+                domain: "harbor".to_owned(),
+                node_id: n_file_b.clone(),
+            }),
+            ResolvedNeighbourSubject::Ambiguous,
+            ResolvedNeighbourSubject::Absent,
+        ]
+    );
+
+    // End-to-end through `Companion`: 2 missing + 9 verified subjects -> the 2
+    // missing take 0 slots, the 8 newest verified survive with exact `server_b`,
+    // and inserting `n_missing_later` into SQLite later does NOT create evidence!
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir_a.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    let clock = FakeClock::at(100_000);
+    let mut script = Script::connected();
+    script.projects = vec![ProjectRecord {
+        id: "p1".to_owned(),
+        title: "P1".to_owned(),
+        workspace_root: None,
+        pinned_at_ms: None,
+        archived: false,
+    }];
+    script.threads = vec![ThreadRecord {
+        id: "t-s1".to_owned(),
+        project_id: "p1".to_owned(),
+        title: "S1 Thread".to_owned(),
+        updated_at_ms: 500,
+        ..ThreadRecord::default()
+    }];
+    let mut nine_plus_missing = vec![
+        link("harbor", &n_missing_later),
+        link("harbor", &n_missing_other),
+    ];
+    for nid in &n_nine {
+        nine_plus_missing.push(link("harbor", nid));
+    }
+    script.neighbour_facts.insert(
+        "t-s1".to_owned(),
+        NeighbourFacts {
+            explicit_subjects: nine_plus_missing,
+            ..NeighbourFacts::default()
+        },
+    );
+    let fake = FakeCompanionServer::new(script);
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(fake.clone())),
+        switch: Arc::new(StateSwitch(Some(slot))),
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::new(clock.clone()),
+        history: Arc::new(StateHistory(Some(slot))),
+        drives: Arc::clone(&drives) as Arc<dyn Drives>,
+    });
+    companion.probe().await.expect("probe");
+    companion.listing(|l| {
+        l.replace(
+            keeper_ports::companion::Snapshot {
+                environment_id: FAKE_ENV.to_owned(),
+                sequence: 1,
+                projects: vec![ProjectRecord {
+                    id: "p1".to_owned(),
+                    title: "P1".to_owned(),
+                    workspace_root: None,
+                    pinned_at_ms: None,
+                    archived: false,
+                }],
+                threads: vec![ThreadRecord {
+                    id: "t-s1".to_owned(),
+                    project_id: "p1".to_owned(),
+                    title: "S1 Thread".to_owned(),
+                    updated_at_ms: 500,
+                    ..ThreadRecord::default()
+                }],
+                older_settled: 0,
+            },
+            100_000,
+        );
+        l.set_live(true, 100_000);
+    });
+
+    let _ = keeper_companion::neighbours::neighbours(
+        &companion,
+        keeper_companion_api::NeighboursInput {
+            environment_id: FAKE_ENV.to_owned(),
+            thread_id: "t-s1".to_owned(),
+        },
+    )
+    .await
+    .expect("neighbours ok");
+
+    // 1st..8th verified survive on `server_b`; 9th is cut by the 8-slot cap.
+    let first_vm = keeper_companion::about_node::about_node(
+        &companion,
+        keeper_companion_api::AboutNodeInput {
+            server: server_b.to_owned(),
+            domain: "harbor".to_owned(),
+            node_id: n_nine[0].clone(),
+        },
+    )
+    .await
+    .expect("first verified subject ok");
+    assert_eq!(first_vm.rows.len(), 1);
+    assert_eq!(first_vm.rows[0].thread_id, "t-s1");
+    assert!(first_vm.partial);
+
+    clock.advance(500);
+    let ninth_vm = keeper_companion::about_node::about_node(
+        &companion,
+        keeper_companion_api::AboutNodeInput {
+            server: server_b.to_owned(),
+            domain: "harbor".to_owned(),
+            node_id: n_nine[8].clone(),
+        },
+    )
+    .await
+    .expect("ninth subject resolves as node but has no live row");
+    assert!(
+        ninth_vm.rows.is_empty(),
+        "9th verified subject must be cut by the 8-subject cap"
+    );
+
+    // Wrong server (`server_a`) must NEVER match `harbor`!
+    clock.advance(500);
+    let wrong_srv_err = keeper_companion::about_node::about_node(
+        &companion,
+        keeper_companion_api::AboutNodeInput {
+            server: server_a.to_owned(),
+            domain: "harbor".to_owned(),
+            node_id: n_nine[0].clone(),
+        },
+    )
+    .await
+    .expect_err("wrong server must fail closed");
+    assert_eq!(wrong_srv_err, keeper_companion::Fault::AboutNodeUnavailable);
+
+    // Now create `n_missing_later` in `harbor` SQLite replica -> MUST NOT
+    // surface `t-s1` without another `neighbours` observation!
+    let harbor_source = hq_b
+        .sources()
+        .into_iter()
+        .find(|s| s.database == "harbor")
+        .expect("harbor source");
+    let upsert_values = json!({
+        "id": &n_missing_later,
+        "graph": "harbor",
+        "kind": "Concept",
+        "title": "Created Later",
+        "description": serde_json::Value::Null,
+        "description_source_id": serde_json::Value::Null,
+        "properties": "{}",
+        "lifecycle": "active",
+        "merged_into_id": serde_json::Value::Null,
+        "revision": "1",
+        "lifecycle_revision": "1",
+        "created_event_id": "e1",
+        "updated_event_id": "e1",
+        "author_actor": "ana",
+        "author_client": "dev1",
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    harbor_source
+        .replica
+        .mutate(vec![keeper_ports::RowOp::Upsert {
+            table: "kg_nodes".to_owned(),
+            values: upsert_values,
+            base_version: None,
+        }])
+        .expect("insert previously missing node");
+    clock.advance(500);
+    let later_vm = keeper_companion::about_node::about_node(
+        &companion,
+        keeper_companion_api::AboutNodeInput {
+            server: server_b.to_owned(),
+            domain: "harbor".to_owned(),
+            node_id: n_missing_later,
+        },
+    )
+    .await
+    .expect("newly created node resolves cleanly");
+    assert!(
+        later_vm.rows.is_empty(),
+        "creating a previously missing node later MUST NOT materialize live evidence without re-observation"
+    );
+}
+
+/// Story 3.4 (S2): `StateStore::switch_generation()` and `StateSwitch::generation()`
+/// track companion toggle changes synchronously without requiring SQLite reads
+/// under leaf locks.
+#[test]
+fn story_3_4_s2_state_switch_generation_tracks_toggles_without_sqlite_under_locks() {
+    let dir = tempfile::tempdir().unwrap();
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    let switch = StateSwitch(Some(slot));
+
+    let g0 = switch.generation();
+    assert!(!switch.on());
+
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    let g1 = switch.generation();
+    assert!(g1 > g0, "enabling companion must advance switch_generation");
+    assert!(switch.on());
+
+    store.remove(crate::state::COMPANION_ENABLED).unwrap();
+    let g2 = switch.generation();
+    assert!(
+        g2 > g1,
+        "disabling companion must advance switch_generation"
+    );
+    assert!(!switch.on());
+}
+
+/// Story 3.4 (S3): Actual port bytes stay strictly <= 4 MiB even on near-limit
+/// pages (including the final batch) and on candidates with oversized
+/// `properties` blobs; independently calculated retained allocations of the
+/// lazy `t3_about` map stay strictly <= 256 KiB even with maximal URIs and
+/// many 1-element URI buckets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_s3_port_byte_ceiling_and_retained_ram_ceilings() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReplica {
+        inner: Arc<dyn keeper_ports::Replica>,
+        bytes: Arc<AtomicUsize>,
+    }
+
+    impl keeper_ports::Replica for CountingReplica {
+        fn mutate(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.mutate(ops)
+        }
+        fn query(
+            &self,
+            sql: &str,
+            params: &[serde_json::Value],
+        ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, keeper_ports::ReplicaError>
+        {
+            let rows = self.inner.query(sql, params)?;
+            let encoded = serde_json::to_vec(&rows).unwrap().len();
+            self.bytes.fetch_add(encoded, Ordering::SeqCst);
+            Ok(rows)
+        }
+        fn query_covered(
+            &self,
+            sql: &str,
+            params: &[serde_json::Value],
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<keeper_ports::Covered, keeper_ports::ReplicaError> {
+            self.inner.query_covered(sql, params, base, units)
+        }
+        fn subscribe(&self, unit: keeper_ports::Unit) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.subscribe(unit)
+        }
+        fn set_window(
+            &self,
+            base: &keeper_ports::WindowBase,
+            units: &[String],
+        ) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.set_window(base, units)
+        }
+        fn window_state(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<keeper_ports::WindowState, keeper_ports::ReplicaError> {
+            self.inner.window_state(base)
+        }
+        fn set_presence(
+            &self,
+            scope_key: &str,
+            doc: Option<serde_json::Value>,
+        ) -> Result<(), keeper_ports::ReplicaError> {
+            self.inner.set_presence(scope_key, doc)
+        }
+        fn presence(
+            &self,
+            scope_key: &str,
+        ) -> Result<Vec<keeper_ports::Peer>, keeper_ports::ReplicaError> {
+            self.inner.presence(scope_key)
+        }
+        fn commit_with_blobs(
+            &self,
+            blobs: Vec<keeper_ports::BlobBody>,
+            ops: Vec<keeper_ports::RowOp>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.commit_with_blobs(blobs, ops)
+        }
+        fn fetch_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+            self.inner.fetch_blob(blob)
+        }
+        fn cached_blob(&self, blob: &str) -> Result<Vec<u8>, keeper_ports::ReplicaError> {
+            self.inner.cached_blob(blob)
+        }
+        fn delivery(
+            &self,
+            commit_id: &str,
+        ) -> Result<keeper_ports::Delivery, keeper_ports::ReplicaError> {
+            self.inner.delivery(commit_id)
+        }
+        fn row_writes(
+            &self,
+            table: &str,
+            row_id: &str,
+            field: Option<&str>,
+        ) -> Result<keeper_ports::RowWrites, keeper_ports::ReplicaError> {
+            self.inner.row_writes(table, row_id, field)
+        }
+        fn refused_commits(
+            &self,
+            table: &str,
+        ) -> Result<Vec<keeper_ports::RefusedCommit>, keeper_ports::ReplicaError> {
+            self.inner.refused_commits(table)
+        }
+        fn granted(
+            &self,
+            table: &str,
+            variable: &str,
+        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+            self.inner.granted(table, variable)
+        }
+        fn revoked_units(
+            &self,
+            base: &keeper_ports::WindowBase,
+        ) -> Result<Vec<String>, keeper_ports::ReplicaError> {
+            self.inner.revoked_units(base)
+        }
+        fn upload_refusals(&self) -> Vec<keeper_ports::UploadRefusal> {
+            self.inner.upload_refusals()
+        }
+        fn blob_cache_bytes(&self) -> Result<u64, keeper_ports::ReplicaError> {
+            self.inner.blob_cache_bytes()
+        }
+        fn mutate_superseding(
+            &self,
+            ops: Vec<keeper_ports::RowOp>,
+            earlier: Vec<String>,
+        ) -> Result<String, keeper_ports::ReplicaError> {
+            self.inner.mutate_superseding(ops, earlier)
+        }
+        fn remote_query(
+            &self,
+            operation_id: &str,
+            params: serde_json::Value,
+        ) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, keeper_ports::ReplicaError>
+        {
+            self.inner.remote_query(operation_id, params)
+        }
+        fn remote_command(
+            &self,
+            operation_id: &str,
+            request_id: &str,
+            params: serde_json::Value,
+        ) -> Result<keeper_ports::CommandResult, keeper_ports::ReplicaError> {
+            self.inner.remote_command(operation_id, request_id, params)
+        }
+        fn sync_now(&self) {
+            self.inner.sync_now();
+        }
+        fn state(&self) -> keeper_ports::ReplicaState {
+            self.inner.state()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<keeper_ports::ReplicaState> {
+            self.inner.watch()
+        }
+        fn close(&self) {
+            self.inner.close();
+        }
+        fn join(&self) -> bool {
+            self.inner.join()
+        }
+    }
+
+    let not_cancelled = AtomicBool::new(false);
+    let drives = HqDrives::default();
+
+    // Case 1: 600 rows of ~8,050-byte `t3_about` arrays -> dynamic batch LIMIT
+    // MUST keep actual JSON bytes crossing the replica port <= 4 MiB even on
+    // the final page!
+    let dir1 = tempfile::tempdir().unwrap();
+    // Construct a ~8,060-byte valid JSON array of invalid-domain strings so the
+    // RAM map stays empty and ONLY the 4 MiB port-byte ceiling triggers!
+    let filler_item = format!("not-a-uri-{}", "x".repeat(80));
+    let filler_arr: Vec<String> = (0..87).map(|_| filler_item.clone()).collect();
+    let filler_json = serde_json::to_string(&filler_arr).unwrap();
+    assert!(
+        filler_json.len() > 8_000 && filler_json.len() <= 8_192,
+        "near-limit array size: {}",
+        filler_json.len()
+    );
+    let props_near_limit = json!({"okf:extra": {"t3_about": filler_arr}}).to_string();
+
+    let hq1 = holding_quiet_linked(dir1.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("replica 1");
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 1..=600_u64 {
+            seed_kg_node(
+                &conn,
+                "work",
+                &about_ulid(i),
+                "Resource",
+                "Near Limit",
+                &props_near_limit,
+                "active",
+                None,
+            );
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    })
+    .await;
+    let src1 = hq1.sources().into_iter().next().expect("work source");
+    let counted_bytes_1 = Arc::new(AtomicUsize::new(0));
+    let wrapped1: Arc<dyn keeper_ports::Replica> = Arc::new(CountingReplica {
+        inner: src1.replica,
+        bytes: Arc::clone(&counted_bytes_1),
+    });
+    let (_map1, partial1, retained1) = drives
+        .test_build_about_metadata_map(wrapped1, "work", &not_cancelled)
+        .expect("near-limit scan ok");
+    let actual_port_bytes_1 = counted_bytes_1.load(Ordering::SeqCst);
+    assert!(partial1, "hitting 4 MiB port cap must set partial");
+    assert!(
+        actual_port_bytes_1 <= ABOUT_MAP_MAX_PROJECTED_BYTES,
+        "actual port bytes ({actual_port_bytes_1}) exceeded 4 MiB ceiling ({ABOUT_MAP_MAX_PROJECTED_BYTES})"
+    );
+    assert!(retained1 <= ABOUT_MAP_MAX_RAM_BYTES);
+
+    // Case 2: Candidate with 512 KiB junk `properties` blob + 64 KiB `t3_about`
+    // -> `verify_about_candidates` MUST project only bounded fields (tiny port
+    // bytes) and mark `partial = true` for cut `t3_about`!
+    let dir2 = tempfile::tempdir().unwrap();
+    let root2 = about_ulid(10);
+    let e_target2 = about_ulid(100);
+    let n_target2 = about_ulid(200);
+    let e_big = about_ulid(101);
+    let n_big = about_ulid(201);
+    let big_uri = keeper_link_api::node_link("work", &n_target2);
+    let hq2 = holding_quiet_linked(dir2.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("replica 2");
+        let drives_json = json!([{"name": "files", "root_id": &root2}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "work", "files", &root2, &root2, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn, "work", "files", &e_target2, &root2, "t.md", "file", "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target2,
+            "Resource",
+            "Target",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target2}")}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_target2, &n_target2, "Resource");
+
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_big,
+            &root2,
+            "big-chat.md",
+            "file",
+            "live",
+        );
+        let big_about: Vec<String> = (0..1_200).map(|_| big_uri.clone()).collect();
+        let big_props = json!({
+            "$locator": {"kind": "internal", "locator": format!("files:work/{e_big}")},
+            "okf:extra": {
+                "t3_environment": "env-1",
+                "t3_project": "p1",
+                "t3_thread": "t-big",
+                "part": 1,
+                "t3_about": big_about,
+                "huge_junk_payload": "J".repeat(512 * 1024),
+            }
+        })
+        .to_string();
+        seed_kg_node(
+            &conn, "work", &n_big, "Resource", "Big Chat", &big_props, "active", None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_big, &n_big, "Resource");
+        seed_kg_edge(
+            &conn,
+            "work",
+            "edge-big",
+            &n_big,
+            &n_target2,
+            "okf:links_to",
+            "active",
+        );
+    })
+    .await;
+    let src2 = hq2.sources().into_iter().next().expect("work source 2");
+    let counted_bytes_2 = Arc::new(AtomicUsize::new(0));
+    let wrapped2: Arc<dyn keeper_ports::Replica> = Arc::new(CountingReplica {
+        inner: src2.replica,
+        bytes: Arc::clone(&counted_bytes_2),
+    });
+    let (cands2, partial2) = HqDrives::test_verify_about_candidates(
+        wrapped2,
+        crate::test_support::TEST_SERVER,
+        "work",
+        &n_target2,
+        &big_uri,
+        Some("work/files"),
+        &[],
+        std::slice::from_ref(&n_big),
+        &not_cancelled,
+    )
+    .expect("bounded candidate verify ok");
+    let actual_port_bytes_2 = counted_bytes_2.load(Ordering::SeqCst);
+    assert!(
+        actual_port_bytes_2 < 32 * 1024,
+        "candidate verify must project bounded fields only, got {actual_port_bytes_2} bytes"
+    );
+    assert!(partial2, "oversized t3_about (>8 KiB) must mark partial");
+    assert_eq!(cands2.len(), 1);
+    assert_eq!(cands2[0].relation, AboutDriveRelation::LinksHere);
+
+    // Case 3: Maximal 56-char domain name + many 1-element URI buckets ->
+    // independently calculated retained allocation stays <= 256 KiB!
+    let max_domain = format!("a{}", "b".repeat(55));
+    let dir3 = tempfile::tempdir().unwrap();
+    let hq3 = holding_quiet_linked(dir3.path(), &max_domain, |path| {
+        let conn = rusqlite::Connection::open(path).expect("replica 3");
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 1..=900_u64 {
+            let row_id = about_ulid(10_000 + i);
+            let target_id = about_ulid(20_000 + i);
+            let uri = keeper_link_api::node_link(&max_domain, &target_id);
+            let props = json!({"okf:extra": {"t3_about": [uri]}}).to_string();
+            seed_kg_node(
+                &conn,
+                &max_domain,
+                &row_id,
+                "Resource",
+                "Max URI",
+                &props,
+                "active",
+                None,
+            );
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    })
+    .await;
+    let src3 = hq3.sources().into_iter().next().expect("max_domain source");
+    let (map3, partial3, retained3) = drives
+        .test_build_about_metadata_map(src3.replica, &max_domain, &not_cancelled)
+        .expect("max-uri RAM scan ok");
+    let independent_retained = {
+        let table = about_hashmap_table_bytes::<String, Vec<String>>(map3.capacity());
+        let mut heap = std::mem::size_of::<HashMap<String, Vec<String>>>() + table;
+        for (k, v) in &map3 {
+            heap += k.capacity() + ABOUT_ALLOC_OVERHEAD;
+            heap += v.capacity() * std::mem::size_of::<String>() + ABOUT_ALLOC_OVERHEAD;
+            for id in v {
+                heap += id.capacity() + ABOUT_ALLOC_OVERHEAD;
+            }
+        }
+        heap
+    };
+    assert!(partial3, "exceeding 256 KiB retained RAM must set partial");
+    assert_eq!(retained3, independent_retained);
+    assert!(
+        independent_retained <= ABOUT_MAP_MAX_RAM_BYTES,
+        "independent retained RAM ({independent_retained}) exceeded 256 KiB ({ABOUT_MAP_MAX_RAM_BYTES})"
+    );
+    assert!(map3.len() < 900);
+}
+
+/// Story 3.4 (S4): `verify_about_candidates` never trusts the earlier candidate
+/// relation: stale candidate IDs with intact files and triples MUST independently
+/// re-prove `t3_about` membership and active incoming `okf:links_to` edges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_s4_candidate_verification_reproves_t3_about_and_incoming_edge() {
+    let server = crate::test_support::TEST_SERVER;
+    let not_cancelled = AtomicBool::new(false);
+
+    let root1 = about_ulid(10);
+    let e_target = about_ulid(100);
+    let n_target = about_ulid(200);
+    let target_uri = keeper_link_api::node_link("work", &n_target);
+    let other_uri = keeper_link_api::node_link("work", &about_ulid(999));
+
+    let e_removed = about_ulid(101);
+    let n_removed = about_ulid(201);
+    let e_reversed = about_ulid(102);
+    let n_reversed = about_ulid(202);
+    let e_archived_edge = about_ulid(103);
+    let n_archived_edge = about_ulid(203);
+    let e_fallback_edge = about_ulid(104);
+    let n_fallback_edge = about_ulid(204);
+    let e_true_about = about_ulid(105);
+    let n_true_about = about_ulid(205);
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("replica");
+        let drives_json = json!([{"name": "files", "root_id": &root1}]).to_string();
+        conn.execute(
+            "INSERT INTO files_head (id, domain, seq, event_id, digest, drives, author_actor, \
+             author_client, _syncular_version) VALUES ('work', 'work', '1', 'e1', 'd1', ?1, \
+             'ana', 'dev1', 1)",
+            [&drives_json],
+        )
+        .unwrap();
+        seed_file_entry(
+            &conn, "work", "files", &root1, &root1, "files", "dir", "live",
+        );
+        seed_file_entry(
+            &conn,
+            "work",
+            "files",
+            &e_target,
+            &root1,
+            "target.md",
+            "file",
+            "live",
+        );
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_target,
+            "Resource",
+            "Target",
+            &json!({"$locator": {"kind": "internal", "locator": format!("files:work/{e_target}")}})
+                .to_string(),
+            "active",
+            None,
+        );
+        seed_kg_file_ref(&conn, "work", &e_target, &n_target, "Resource");
+
+        // 1. Stale `about_ids`: URI removed from `t3_about`, no edge -> MUST omit!
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_removed,
+            "removed.md",
+            &n_removed,
+            "Removed URI",
+            "env-1",
+            "p1",
+            "t-removed",
+            Some(1),
+            std::slice::from_ref(&other_uri),
+        );
+
+        // 2. Stale `edge_ids`: only outgoing edge (`target -> candidate`) -> MUST omit!
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_reversed,
+            "reversed.md",
+            &n_reversed,
+            "Reversed Edge",
+            "env-1",
+            "p1",
+            "t-reversed",
+            Some(1),
+            &[],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            "edge-out",
+            &n_target,
+            &n_reversed,
+            "okf:links_to",
+            "active",
+        );
+
+        // 3. Stale `edge_ids`: archived incoming edge -> MUST omit!
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_archived_edge,
+            "arch.md",
+            &n_archived_edge,
+            "Archived Edge",
+            "env-1",
+            "p1",
+            "t-arch-edge",
+            Some(1),
+            &[],
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            "edge-arch",
+            &n_archived_edge,
+            &n_target,
+            "okf:links_to",
+            "archived",
+        );
+
+        // 4. Stale `about_ids` (URI removed), BUT true active incoming edge exists ->
+        //    MUST be independently proven as `LinksHere` (NOT `About`)!
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_fallback_edge,
+            "fallback.md",
+            &n_fallback_edge,
+            "Fallback Edge",
+            "env-1",
+            "p1",
+            "t-fallback",
+            Some(1),
+            std::slice::from_ref(&other_uri),
+        );
+        seed_kg_edge(
+            &conn,
+            "work",
+            "edge-in-true",
+            &n_fallback_edge,
+            &n_target,
+            "okf:links_to",
+            "active",
+        );
+
+        // 5. Passed via `edge_ids` with no edge, BUT `t3_about` genuinely contains
+        //    `target_uri` -> proven as `About`!
+        seed_saved_chat_node(
+            &conn,
+            "work",
+            "files",
+            &root1,
+            &e_true_about,
+            "true-about.md",
+            &n_true_about,
+            "True About",
+            "env-1",
+            "p1",
+            "t-true-about",
+            Some(1),
+            std::slice::from_ref(&target_uri),
+        );
+    })
+    .await;
+
+    let src = hq.sources().into_iter().next().expect("work source");
+    let (candidates, partial) = HqDrives::test_verify_about_candidates(
+        src.replica,
+        server,
+        "work",
+        &n_target,
+        &target_uri,
+        Some("work/files"),
+        &[n_removed, n_fallback_edge],
+        &[n_reversed, n_archived_edge, n_true_about],
+        &not_cancelled,
+    )
+    .expect("candidate verification ok");
+
+    assert!(!partial);
+    let summary: Vec<(&str, AboutDriveRelation)> = candidates
+        .iter()
+        .map(|c| (c.thread_id.as_str(), c.relation))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("t-fallback", AboutDriveRelation::LinksHere),
+            ("t-true-about", AboutDriveRelation::About),
+        ],
+        "stale candidates without current proof must be omitted; stale `about_ids` with true edge must downgrade to `LinksHere`"
+    );
+}
+
+/// Story 3.4 (S9): Through the real runtime dispatcher, malformed graph node IDs
+/// (`"abc"`, non-Crockford ULID `"01JNODE0000000000000000001"`) return
+/// `INVALID_ARGUMENT / nodeId`, valid-ULID-but-absent returns
+/// `NOT_FOUND / about_node_unavailable`, and a valid present node succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn story_3_4_s9_dispatcher_distinguishes_malformed_absent_and_valid_node_ids() {
+    use keeper_runtime::Runtime;
+    use keeper_runtime_api::ErrorCode;
+    use keeper_testkit::companion::FakeClock;
+
+    let server = crate::test_support::TEST_SERVER;
+    let n_present = about_ulid(500);
+    let n_absent = about_ulid(599);
+
+    let dir = tempfile::tempdir().unwrap();
+    let hq = holding_quiet_linked(dir.path(), "work", |path| {
+        let conn = rusqlite::Connection::open(path).expect("replica");
+        seed_kg_node(
+            &conn,
+            "work",
+            &n_present,
+            "Concept",
+            "Present Node",
+            "{}",
+            "active",
+            None,
+        );
+    })
+    .await;
+
+    let slot = slot();
+    let (store, _lock) = fill(slot, dir.path());
+    store.set(crate::state::COMPANION_ENABLED, "1").unwrap();
+    let clock = FakeClock::at(100_000);
+    let drives = Arc::new(HqDrives::default());
+    drives.set_shell(Arc::new(DaemonPorts::new(
+        Some(DaemonHq::started(Arc::clone(&hq), dir.path())),
+        ShellLink::new(),
+    )));
+    let companion = Companion::new(Lent {
+        server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+        switch: Arc::new(StateSwitch(Some(slot))),
+        redactor: Arc::new(KeeperRedactor),
+        clock: Arc::new(clock.clone()),
+        history: Arc::new(StateHistory(Some(slot))),
+        drives: Arc::clone(&drives) as Arc<dyn Drives>,
+    });
+    let (_, disp) = Runtime::build(
+        crate::info("test-build".to_owned(), Vec::new(), Vec::new()),
+        vec![
+            keeper_runtime::app_module(),
+            Arc::new(CompanionModule::new(Arc::clone(&companion))),
+        ],
+    )
+    .expect("runtime");
+
+    for bad in [
+        "abc",
+        "01JNODE0000000000000000001",
+        "80000000000000000000000000",
+    ] {
+        let err = disp
+            .call(
+                keeper_companion_api::ABOUT_NODE,
+                json!({"server": server, "domain": "work", "nodeId": bad}),
+            )
+            .await
+            .expect_err("malformed nodeId must be rejected as INVALID_ARGUMENT");
+        assert_eq!(err.code, ErrorCode::InvalidArgument, "bad={bad}");
+        assert_eq!(err.reason, "nodeId", "bad={bad}");
+    }
+
+    let absent_err = disp
+        .call(
+            keeper_companion_api::ABOUT_NODE,
+            json!({"server": server, "domain": "work", "nodeId": n_absent}),
+        )
+        .await
+        .expect_err("valid ULID absent from replica must be NOT_FOUND");
+    assert_eq!(absent_err.code, ErrorCode::NotFound);
+    assert_eq!(
+        absent_err.reason,
+        keeper_companion_api::ABOUT_NODE_UNAVAILABLE
+    );
+
+    clock.advance(500);
+    let ok = disp
+        .call(
+            keeper_companion_api::ABOUT_NODE,
+            json!({"server": server, "domain": "work", "nodeId": n_present}),
+        )
+        .await
+        .expect("valid present node succeeds");
+    assert_eq!(ok["rows"].as_array().unwrap().len(), 0);
+    assert_eq!(ok["partial"], false);
 }

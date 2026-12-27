@@ -741,6 +741,13 @@ fn verified_entry_subject(
     if !about_subject_is_unredacted(subject, companion.lent.redactor.as_ref()) {
         return None;
     }
+    // Check BOTH raw unnormalized message text (so `\r`, single `\n`, `\r\n`,
+    // or mixed separators cannot be laundered by `render::body` normalization)
+    // AND the shaped/redacted text (so redaction cannot mutate the subject line).
+    let parsed_raw = parse_about_subject_line(&message.text)?;
+    if parsed_raw.raw_uri != subject.uri {
+        return None;
+    }
     let parsed = parse_about_subject_line(shaped_text)?;
     if parsed.raw_uri != subject.uri {
         return None;

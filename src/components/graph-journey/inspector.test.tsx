@@ -5,13 +5,16 @@
  * elsewhere, a stone's View, Show incoming on the map, markup as text (INV-12), the breadcrumb in
  * every state (INV-14) and axe while editing over a search (E02-REQ-44).
  */
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import type {
+  DomainVm,
   GraphEditInput,
   GraphRiverInput,
+  GraphRiverNodeVm,
   GraphViewNodeOutput,
   ViewNode,
 } from "@/lib/core/gen/operations";
@@ -23,10 +26,17 @@ import {
   riverTransport,
 } from "../../../dev/river-transport";
 import { resetAskAboutForTest } from "./ask-gate";
-import { resetAskHandoffForTest } from "./ask-handoff";
+import {
+  type AskDispatchHost,
+  type AskLiveContext,
+  openSavedAboutNode,
+  prepareAboutLiveOpen,
+  resetAskHandoffForTest,
+} from "./ask-handoff";
+import type { Atlas, Place } from "./atlas";
 import { ASK_HANDOFF, FACE_FILTER } from "./pressed";
 import RiverView from "./river-view";
-import type { JourneyShell } from "./shell-port";
+import type { AboutOpenContext, AboutSectionProps, JourneyShell } from "./shell-port";
 
 beforeAll(async () => {
   await Promise.all([FACE_FILTER.load(), ASK_HANDOFF.load()]);
@@ -43,7 +53,12 @@ function rig(options: RiverTransportOptions = {}): RiverTransport {
 const stoneOf = (id: string) => document.querySelector<HTMLElement>(`[data-stone="${id}"]`);
 const button = (id: string) => {
   const el = document.querySelector<HTMLElement>(`[data-stone-button="${id}"]`);
-  if (el === null) throw new Error(`no stone button ${id}`);
+  if (el === null) {
+    const have = Array.from(document.querySelectorAll<HTMLElement>("[data-stone-button]")).map(
+      (n) => n.dataset.stoneButton,
+    );
+    throw new Error(`no stone button ${id} (have: ${have.join(", ")})`);
+  }
   return el;
 };
 const rowOf = (id: string) => {
@@ -65,6 +80,7 @@ const called = (t: RiverTransport, operation: string) =>
   t.calls.filter((c) => c.operation === operation).map((c) => c.input);
 
 async function travel(id: string) {
+  await waitFor(() => expect(button(id)).toBeInTheDocument());
   fireEvent.click(button(id));
   await waitFor(() => expect(stoneOf(id)?.dataset.place).toBe("river"));
 }
@@ -895,10 +911,13 @@ describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () =>
     // Asking from expanded Inspector remembers expansion and restores Inspector on return from Companion.
     fireEvent.click(askBtnAfter);
     await waitFor(() =>
-      expect(ask).toHaveBeenCalledWith({
-        title: "Harbor walk",
-        link: `keeper://d/tgdrive/node/${RIVER_IDS.harborWalk}`,
-      }),
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Harbor walk",
+          link: `keeper://d/tgdrive/node/${RIVER_IDS.harborWalk}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
     );
     // Simulate closing Inspector while away (as ordinary navigation would), then returning to River.
     fireEvent.click(within(panel()).getByRole("button", { name: "Close inspector" }));
@@ -906,11 +925,76 @@ describe("Inspector Ask reactivity & return token (story 3.4, A3-REQ-05)", () =>
     act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
     await waitFor(() => expect(panel()).toHaveAttribute("data-expanded", "true"));
   });
+
+  it("expires Inspector return token immediately on separate-window Ask or refusal so a later ordinary Companion visit never restores a closed Inspector (S6)", async () => {
+    rig();
+    // Separate-window Ask resolves true WITHOUT changing primaryViewStore or departing River!
+    const ask = vi.fn(async () => true);
+    const shell: JourneyShell = {
+      LeafViewer: () => null,
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        linuxShortcuts: () => true,
+        openInT3: vi.fn(async () => true),
+        ask,
+      },
+    };
+    render(<RiverView shell={shell} />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    await screen.findByRole("list", { name: "2026 entries" });
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    await allProperties();
+
+    // 1. Successful separate-window Ask from Inspector -> return token expires immediately.
+    fireEvent.click(await screen.findByTestId("inspector-ask-about"));
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    fireEvent.click(within(panel()).getByRole("button", { name: "Close inspector" }));
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+
+    // Later ordinary Companion visit and return to River MUST keep Inspector closed!
+    act(() => primaryViewStore.setState({ view: COMPANION_VIEW }));
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await Promise.resolve();
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+
+    // 2. Refused Ask from Inspector also expires return token before a later ordinary visit.
+    ask.mockResolvedValueOnce(false);
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    fireEvent.click(await screen.findByTestId("inspector-ask-about"));
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(2));
+    fireEvent.click(within(panel()).getByRole("button", { name: "Close inspector" }));
+    act(() => primaryViewStore.setState({ view: COMPANION_VIEW }));
+    act(() => primaryViewStore.setState({ view: RIVER_VIEW }));
+    await Promise.resolve();
+    expect(screen.queryByRole("complementary", { name: "Inspector" })).toBeNull();
+  });
 });
 
 describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", () => {
   it("loads lazily only on expansion, focuses heading from collapsed fact, hides in edit mode, and wires graphTick including watch loss", async () => {
-    const t = rig();
+    const t = rig({
+      answer: (operation, input) => {
+        if (operation === "link.resolve") {
+          const link = (input as { link?: string }).link ?? "";
+          const match = /^keeper:\/\/d\/([^/]+)\/node\/([^/]+)$/.exec(link);
+          if (match !== null) {
+            return {
+              kind: "node",
+              server: RIVER_DOMAIN.server,
+              domain: match[1],
+              node: match[2],
+            };
+          }
+        }
+        return undefined;
+      },
+    });
     const seenTicks: number[] = [];
     const seenFocusTokens: number[] = [];
     const aboutSection = vi.fn(async () => {
@@ -919,16 +1003,7 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
         graphTick,
         focusHeadingToken,
         onOpenSavedNode,
-      }: {
-        target: { server: string; domain: string; nodeId: string };
-        graphTick?: number;
-        focusHeadingToken?: number;
-        onOpenSavedNode: (target: {
-          server: string;
-          domain: string;
-          nodeId: string;
-        }) => void | Promise<void>;
-      }) {
+      }: AboutSectionProps) {
         if (graphTick !== undefined) seenTicks.push(graphTick);
         if (focusHeadingToken !== undefined) seenFocusTokens.push(focusHeadingToken);
         return (
@@ -943,11 +1018,14 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
             <button
               type="button"
               onClick={() =>
-                void onOpenSavedNode({
-                  server: target.server,
-                  domain: target.domain,
-                  nodeId: RIVER_IDS.winterLight,
-                })
+                void onOpenSavedNode(
+                  {
+                    server: target.server,
+                    domain: target.domain,
+                    nodeId: RIVER_IDS.winterLight,
+                  },
+                  { keyboard: false, isCurrent: () => true },
+                )
               }
             >
               Open saved chat
@@ -1016,7 +1094,450 @@ describe("Inspector Conversations about this section (story 3.4, A3-REQ-06)", ()
 
     // Opening a verified saved node uses `openViewer(..., "inside")`, NEVER `openWindow`!
     fireEvent.click(screen.getByRole("button", { name: "Open saved chat" }));
-    await waitFor(() => expect(openWindow).not.toHaveBeenCalled());
+    await waitFor(() => expect(openedLeaves).toContain(RIVER_IDS.winterLight));
+    expect(openWindow).not.toHaveBeenCalled();
+  });
+
+  it("enforces fresh resolution, exact matching second place, live file binding, and cancellation across ASK_HANDOFF load, link read, and dirty-file approval (B2)", async () => {
+    const DRIVE_A: DomainVm = { server: "https://hq-a.example", domain: "alpha" };
+    const DRIVE_B: DomainVm = { server: "https://hq-b.example", domain: "beta" };
+    const savedNode: GraphRiverNodeVm = {
+      id: "joined-saved",
+      link: "keeper://d/beta/node/n-saved",
+      kind: "Resource",
+      title: "Saved conversation",
+      priority: "normal",
+      priority_number: null,
+      importance: null,
+      module: null,
+      tag: null,
+      date: null,
+      stands_for: "file",
+    };
+    const wrongPlace: Place = { drive: DRIVE_A, id: "n-wrong" };
+    const rightPlace: Place = { drive: DRIVE_B, id: "n-saved" };
+
+    // Put the matching place SECOND in atlas.placesOf(...) to prove places[0] is NEVER chosen!
+    const fakeAtlas = {
+      drives: [DRIVE_A, DRIVE_B],
+      placesOf: (id: string) => (id === savedNode.id ? [wrongPlace, rightPlace] : []),
+    } as unknown as Atlas;
+
+    let ticket = 10;
+    const authority = 1;
+    const inspectorOpen = true;
+    let viewResponse: GraphViewNodeOutput = {
+      ...viewNode({ target: TARGET, node: RIVER_IDS.winterLight }),
+      ok: true,
+      lifecycle: "active",
+      node: { ...savedNode, id: "n-saved" },
+      locator: {
+        kind: "internal",
+        management: "drive",
+        locator: "files:beta/e-saved",
+        entry_id: "e-saved",
+        format: "markdown",
+      },
+    };
+    const readLink = vi.fn(async (_link: string, _opts?: { fresh?: boolean; server?: string }) => ({
+      drive: DRIVE_B,
+      hit: { node: savedNode, incoming: 0, collection: null, path: [] },
+      stone: null,
+    }));
+    const openViewer = vi.fn();
+    const refuse = vi.fn();
+
+    const makeHost = (): AskDispatchHost => ({
+      mounted: { current: true },
+      refuse: vi.fn(),
+      live: {
+        current: {
+          client: {
+            call: vi.fn(async (op: string) => {
+              if (op === "graph.view_node") return viewResponse;
+              throw new Error(`unexpected ${op}`);
+            }),
+          },
+          atlas: fakeAtlas,
+          frame: {
+            focus: "f",
+            stones: [],
+            path: [],
+            revision: "1",
+          } as unknown as AskLiveContext["frame"],
+          ticket: () => ticket,
+          press: () => {
+            ticket += 1;
+            return ticket;
+          },
+          authorityGen: () => authority,
+          readLink,
+          openViewer,
+          inspectorOpen,
+          inspectedAt: { drive: DRIVE_B, id: "n-parent" },
+          inspected: "n-parent",
+          inspectorFull: true,
+          inspector: { current: null },
+          onPlace: null,
+          standing: false,
+          filed: false,
+          openLeaf: null,
+          rawFile: {
+            modal: false,
+            door: { current: null },
+          } as unknown as AskLiveContext["rawFile"],
+          covered: false,
+          mapModal: false,
+          room: null,
+          hasRooms: false,
+        } as unknown as AskLiveContext,
+      },
+    });
+
+    // 1. Happy path with matching place SECOND in places: passes exact rightPlace and fresh: true!
+    const host = makeHost();
+    const ok = await openSavedAboutNode(
+      { server: DRIVE_B.server, domain: DRIVE_B.domain, nodeId: "n-saved" },
+      host,
+      refuse,
+      { originTicket: ticket, originAuthorityGen: authority, isCurrent: () => true },
+    );
+    expect(ok).toBe(true);
+    expect(readLink).toHaveBeenCalledWith("keeper://d/beta/node/n-saved", {
+      fresh: true,
+      server: DRIVE_B.server,
+      codeOnlyLog: true,
+    });
+    expect(openViewer).toHaveBeenCalledWith(
+      savedNode,
+      [],
+      "inside",
+      null,
+      expect.objectContaining({ place: rightPlace, guard: expect.any(Function) }),
+    );
+    // Deferred dirty-file leave callback guard returns false once visit or authority shifts!
+    const guard = openViewer.mock.calls[0]?.[4]?.guard as () => boolean;
+    expect(guard()).toBe(true);
+    ticket += 1;
+    expect(guard()).toBe(false);
+
+    // 1b. Real useLinks fresh read NEVER returns a cached prior positive hit when refresh fails/goes gone!
+    const { renderHook } = await import("@testing-library/react");
+    const { useLinks } = await import("./places/links");
+    let linkCalls = 0;
+    const linkClient = {
+      call: vi.fn(async (op: string) => {
+        if (op === "link.resolve") {
+          linkCalls += 1;
+          if (linkCalls === 1) {
+            return {
+              kind: "node",
+              server: DRIVE_B.server,
+              domain: DRIVE_B.domain,
+              node: "n-saved",
+            };
+          }
+          throw { code: "NOT_FOUND", reason: "not_found", message: "gone", retryable: false };
+        }
+        if (op === "graph.river") {
+          return {
+            selected: { ...savedNode, id: "n-saved" },
+            path: [{ ...savedNode, id: "n-saved" }],
+            stones: [],
+          };
+        }
+        throw new Error(`unexpected ${op}`);
+      }),
+    };
+    const linksAtlas = {
+      drives: [DRIVE_A, DRIVE_B],
+      missing: [],
+      pathOf: () => [],
+      idOf: (_drive: DomainVm, id: string) => id,
+    } as unknown as Atlas;
+    const savedLink = "keeper://d/beta/node/n-saved";
+    const { result: linksHook, unmount: unmountLinks } = renderHook(() =>
+      useLinks(linkClient as never, linksAtlas, [savedLink], { seq: 0, event: null, recent: [] }),
+    );
+    await waitFor(() => expect(typeof linksHook.current.get(savedLink)).toBe("object"));
+    // Non-fresh read returns cached hit; fresh read bypasses cache and observes gone!
+    expect(typeof (await linksHook.current.read(savedLink))).toBe("object");
+    expect(await linksHook.current.read(savedLink, { fresh: true, server: DRIVE_B.server })).toBe(
+      "gone",
+    );
+    unmountLinks();
+
+    // 2. Replace saved node with a graph-only Resource (no live file binding) -> refused inline, ZERO openViewer!
+    openViewer.mockClear();
+    refuse.mockClear();
+    viewResponse = {
+      ...viewResponse,
+      node: { ...savedNode, id: "n-saved", stands_for: "graph" },
+      locator: null,
+    };
+    const graphOnlyOk = await openSavedAboutNode(
+      { server: DRIVE_B.server, domain: DRIVE_B.domain, nodeId: "n-saved" },
+      host,
+      refuse,
+      { originTicket: ticket, originAuthorityGen: authority, isCurrent: () => true },
+    );
+    expect(graphOnlyOk).toBe(false);
+    expect(openViewer).not.toHaveBeenCalled();
+    expect(refuse).toHaveBeenCalledWith("This saved conversation could not be verified.");
+
+    // 3. Pause link read and cancel / revoke / switch visit before resolution -> ZERO openViewer!
+    openViewer.mockClear();
+    refuse.mockClear();
+    viewResponse = {
+      ...viewResponse,
+      node: { ...savedNode, id: "n-saved", stands_for: "file" },
+      locator: {
+        kind: "internal",
+        management: "drive",
+        locator: "files:beta/e-saved",
+        entry_id: "e-saved",
+        format: "markdown",
+      },
+    };
+    let resolveLink!: (value: Awaited<ReturnType<typeof readLink>>) => void;
+    readLink.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveLink = resolve;
+        }),
+    );
+    let current = true;
+    const staleOpen = openSavedAboutNode(
+      { server: DRIVE_B.server, domain: DRIVE_B.domain, nodeId: "n-saved" },
+      host,
+      refuse,
+      { originTicket: ticket, originAuthorityGen: authority, isCurrent: () => current },
+    );
+    current = false;
+    resolveLink({
+      drive: DRIVE_B,
+      hit: { node: savedNode, incoming: 0, collection: null, path: [] },
+      stone: null,
+    });
+    expect(await staleOpen).toBe(false);
+    expect(openViewer).not.toHaveBeenCalled();
+    expect(refuse).not.toHaveBeenCalled();
+
+    // 4. Blur during keyboard live-open key-release wait cancels prepareAboutLiveOpen (B2).
+    const releaseKeysRef: { current: (() => void) | null } = { current: null };
+    const hostLive = makeHost();
+    hostLive.live.current.shell = {
+      LeafViewer: () => null,
+      conversation: {
+        localEnvironment: () => "env-1",
+        canChat: () => true,
+        openInT3: vi.fn(async () => true),
+        afterKeysReleased: (run) => {
+          releaseKeysRef.current = run;
+          return () => {
+            if (releaseKeysRef.current === run) releaseKeysRef.current = null;
+          };
+        },
+      },
+    };
+    const livePending = prepareAboutLiveOpen(
+      { server: DRIVE_B.server, domain: DRIVE_B.domain, nodeId: "n-parent" },
+      hostLive,
+      {
+        keyboard: true,
+        originTicket: ticket,
+        originAuthorityGen: authority,
+        isCurrent: () => true,
+      },
+    );
+    window.dispatchEvent(new Event("blur"));
+    releaseKeysRef.current?.();
+    expect(await livePending).toBe(false);
+
+    // 5. Pause ASK_HANDOFF.load() inside WaterInspector and close Inspector before it resolves -> ZERO navigation!
+    rig();
+    const triggerSavedRef: {
+      current:
+        | ((t: { server: string; domain: string; nodeId: string }, c?: AboutOpenContext) => unknown)
+        | null;
+    } = { current: null };
+    const aboutSection = vi.fn(async () => {
+      return function PauseTestSection({ onOpenSavedNode }: AboutSectionProps) {
+        triggerSavedRef.current = onOpenSavedNode;
+        return <section data-testid="pause-about-section" />;
+      };
+    });
+    const openedLeaves2: string[] = [];
+    const shell2: JourneyShell = {
+      LeafViewer: ({ node }) => {
+        openedLeaves2.push(node.id);
+        return <div data-testid="opened-leaf-2">{node.title}</div>;
+      },
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        openInT3: vi.fn(async () => true),
+        aboutSection,
+      },
+    };
+    const view = render(<RiverView shell={shell2} />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    await screen.findByRole("list", { name: "2026 entries" });
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("inspector-conversations-fact"));
+    await screen.findByTestId("pause-about-section");
+
+    const realHandoff = ASK_HANDOFF.get();
+    let resolveHandoff!: () => void;
+    const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    const loadSpy = vi.spyOn(ASK_HANDOFF, "load").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveHandoff = () => {
+            getSpy.mockReturnValue(realHandoff);
+            resolve();
+          };
+        }),
+    );
+    try {
+      const pendingSaved = triggerSavedRef.current?.(
+        { server: RIVER_DOMAIN.server, domain: RIVER_DOMAIN.domain, nodeId: RIVER_IDS.winterLight },
+        { keyboard: false, isCurrent: () => true },
+      );
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      // Close Inspector while ASK_HANDOFF is still loading!
+      fireEvent.click(within(panel()).getByRole("button", { name: "Close inspector" }));
+      resolveHandoff();
+      expect(await pendingSaved).toBe(false);
+      expect(openedLeaves2).toEqual([]);
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+      view.unmount();
+    }
+  });
+
+  it("logs fixed allowlisted codes only when aboutSection or ASK_HANDOFF dynamic imports fail with path canaries (S7)", async () => {
+    rig();
+    const reported: unknown[] = [];
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    mockIPC((command, payload) => {
+      if (command === "frontend_error_report") {
+        reported.push(payload);
+        return Promise.resolve(null);
+      }
+      return Promise.resolve(null);
+    });
+
+    const sectionErr = new Error(
+      "Failed to fetch dynamically imported module: https://localhost/CANARY_SECTION_PATH/node-conversations.tsx",
+    );
+    sectionErr.stack = "Error: CANARY_SECTION_STACK at /Users/secret/node-conversations.tsx:9";
+    const failingAboutSection = vi.fn(async () => {
+      throw sectionErr;
+    });
+
+    const triggerSavedRef: {
+      current:
+        | ((t: { server: string; domain: string; nodeId: string }, c?: AboutOpenContext) => unknown)
+        | null;
+    } = { current: null };
+    const triggerBeforeRef: {
+      current: ((c?: AboutOpenContext) => Promise<boolean>) | null;
+    } = { current: null };
+    const shell: JourneyShell = {
+      LeafViewer: () => null,
+      conversation: {
+        localEnvironment: () => "env-local",
+        canChat: () => true,
+        openInT3: vi.fn(async () => true),
+        aboutSection: failingAboutSection,
+      },
+    };
+    const view1 = render(<RiverView shell={shell} />);
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    await screen.findByRole("list", { name: "2026 entries" });
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("inspector-conversations-fact"));
+    expect(await screen.findByText("Some conversations could not be checked.")).toBeInTheDocument();
+    view1.unmount();
+    rig();
+
+    // Now test ASK_HANDOFF.load() rejection in both openSavedAbout and beforeAboutLiveOpen.
+    const handoffErr = new Error("CANARY_HANDOFF_PATH /private/ask-handoff.tsx failed");
+    handoffErr.stack = "Error: CANARY_HANDOFF_STACK at /private/ask-handoff.tsx:3";
+    const workingAboutSection = vi.fn(async () => {
+      return function ProbeSection({ onOpenSavedNode, onBeforeOpen }: AboutSectionProps) {
+        triggerSavedRef.current = onOpenSavedNode;
+        triggerBeforeRef.current = onBeforeOpen ?? null;
+        return <section data-testid="probe-about-section" />;
+      };
+    });
+    const view2 = render(
+      <RiverView
+        shell={{
+          LeafViewer: () => null,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            openInT3: vi.fn(async () => true),
+            aboutSection: workingAboutSection,
+          },
+        }}
+      />,
+    );
+    await waitFor(() => expect(button(RIVER_IDS.root)).toBeInTheDocument());
+    await travel(RIVER_IDS.notes);
+    await travel(RIVER_IDS.journal);
+    await travel(RIVER_IDS.y2026);
+    await screen.findByRole("list", { name: "2026 entries" });
+    fireEvent.click(rowOf(RIVER_IDS.harborWalk));
+    await waitFor(() => expect(within(panel()).getByText("Harbor walk")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("inspector-conversations-fact"));
+    await screen.findByTestId("probe-about-section");
+
+    const getSpy = vi.spyOn(ASK_HANDOFF, "get").mockReturnValue(null);
+    const loadSpy = vi.spyOn(ASK_HANDOFF, "load").mockRejectedValue(handoffErr);
+    try {
+      expect(
+        await triggerSavedRef.current?.(
+          {
+            server: RIVER_DOMAIN.server,
+            domain: RIVER_DOMAIN.domain,
+            nodeId: RIVER_IDS.winterLight,
+          },
+          { isCurrent: () => true },
+        ),
+      ).toBe(false);
+      expect(await triggerBeforeRef.current?.({ isCurrent: () => true })).toBe(false);
+
+      const serialized = JSON.stringify({
+        body: document.body.textContent,
+        reported,
+        consoleErr: errorSpy.mock.calls,
+        consoleWarn: warnSpy.mock.calls,
+      });
+      expect(serialized).not.toContain("CANARY_SECTION_");
+      expect(serialized).not.toContain("CANARY_HANDOFF_");
+      expect(serialized).not.toContain("/Users/secret");
+      expect(serialized).not.toContain("/private/ask-handoff");
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+      errorSpy.mockRestore();
+      warnSpy.mockRestore();
+      clearMocks();
+      view2.unmount();
+    }
   });
 
   it("omits Conversations about this in detached/mobile shells without aboutSection", async () => {

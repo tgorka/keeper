@@ -31,20 +31,38 @@ export const linksOf = (atlas: Atlas, id: string): string[] =>
 
 const logLink = logFailure("journey.placeLink");
 
+export interface ReadLinkOptions {
+  /** Bypass any cached prior positive link hit and resolve live against the current graph. */
+  fresh?: boolean;
+  /** Require resolution against this exact server when matching a domain. */
+  server?: string;
+  /** Log only a fixed allowlisted error code on failure (never raw error messages or paths). */
+  codeOnlyLog?: boolean;
+}
+
 export async function locateLink(
   client: Pick<CoreClient, "call">,
   atlas: Atlas,
   link: string,
+  options?: ReadLinkOptions,
 ): Promise<LinkState> {
   try {
     const target = await client.call("link.resolve", { link });
     if (target.kind !== "node" || target.domain === undefined || target.node === undefined) {
       return "gone";
     }
+    if (
+      options?.server !== undefined &&
+      target.server !== undefined &&
+      target.server !== options.server
+    ) {
+      return "gone";
+    }
+    const requiredServer = options?.server ?? target.server;
     const drive = atlas.drives.find(
       (one) =>
         one.domain === target.domain &&
-        (target.server === undefined || one.server === target.server),
+        (requiredServer === undefined || one.server === requiredServer),
     );
     if (drive === undefined || atlas.missing.includes(drive)) return "away";
     const frame = await client.call("graph.river", {
@@ -79,7 +97,11 @@ export async function locateLink(
     };
   } catch (error) {
     if (isGone(error)) return "gone";
-    logLink(error);
+    if (options?.codeOnlyLog) {
+      logLink(Object.assign(new Error("link_read_failed"), { stack: undefined }));
+    } else {
+      logLink(error);
+    }
     return "failed";
   }
 }
@@ -90,8 +112,8 @@ const SETTLE_MS = 1_500;
 export interface Links {
   /** `undefined` until it was read once. */
   get(link: string): LinkState | undefined;
-  /** Read it now, or as it was read last. */
-  read(link: string): Promise<LinkState>;
+  /** Read it now, or as it was read last unless `options.fresh` is set. */
+  read(link: string, options?: ReadLinkOptions): Promise<LinkState>;
 }
 
 /** The state of every link of `wanted`, read in the background and again as the drives move. */
@@ -147,10 +169,12 @@ export function useLinks(
   return useMemo(
     () => ({
       get: (link) => known.get(link),
-      read: async (link) => {
-        const held = latest.current.get(link);
-        if (held !== undefined && typeof held !== "string") return held;
-        return atlas === null ? "away" : locateLink(client, atlas, link);
+      read: async (link, options) => {
+        if (options?.fresh !== true && options?.server === undefined) {
+          const held = latest.current.get(link);
+          if (held !== undefined && typeof held !== "string") return held;
+        }
+        return atlas === null ? "away" : locateLink(client, atlas, link, options);
       },
     }),
     [known, client, atlas],

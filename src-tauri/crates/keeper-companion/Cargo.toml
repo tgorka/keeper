@@ -18,8 +18,9 @@ workspace = true
 [dependencies]
 keeper-companion-api = { path = "../keeper-companion-api" }
 keeper-ports = { path = "../keeper-ports" }
-# A saved conversation's drive reference and `keeper://` link.
+# A saved conversation's drive reference, `keeper://` link, and canonical graph node id.
 keeper-files-api = { path = "../keeper-files-api" }
+keeper-graph-protocol = { path = "../keeper-graph-protocol" }
 keeper-link-api = { path = "../keeper-link-api" }
 tokio = { workspace = true }
 tracing = { workspace = true }

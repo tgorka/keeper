@@ -19,7 +19,7 @@ import {
   useRef,
   useState,
 } from "react";
-import type { AboutSectionProps } from "@/components/graph-journey/shell-port";
+import type { AboutOpenContext, AboutSectionProps } from "@/components/graph-journey/shell-port";
 import { isCoreError } from "@/lib/core";
 import { logFailure } from "@/lib/failure";
 import {
@@ -29,8 +29,10 @@ import {
 } from "@/lib/places/conversation-neighbours";
 import {
   type AboutNodeVm,
+  aboutAuthoritySignature,
   canOpenVerifiedLiveRow,
   fetchAboutNode,
+  isAboutVmReconciled,
   type PreparedAboutRow,
   prepareAboutRows,
   readAboutCompanionSnapshot,
@@ -141,6 +143,7 @@ function findByDataset(
 }
 
 interface LoadedState {
+  readonly gen: number;
   readonly key: string;
   readonly kind: "ready" | "partial_error" | "off";
   readonly vm: AboutNodeVm | null;
@@ -164,12 +167,16 @@ export function NodeConversations({
   const sectionRef = useRef<HTMLElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const mountedRef = useRef(true);
-  const generationRef = useRef(0);
+  const renderGenRef = useRef(0);
+  const lastRequestKeyRef = useRef<string | null>(null);
+  const activationSeqRef = useRef(0);
   const lastQueryStartedAtMsRef = useRef(0);
   const prevTargetKeyRef = useRef<string | null>(null);
   const prevRetryTickRef = useRef(0);
+  const prevDocHiddenRef = useRef(false);
   const activatingRef = useRef<string | null>(null);
   const activationCancelRef = useRef<(() => void) | null>(null);
+  const cancelPendingReadRef = useRef<(() => void) | null>(null);
 
   // Focus preservation tracking across reorders & disappearances (survives synchronous mask while reloading).
   const focusedRef = useRef<{ key: string; kind: "row" | "saved" } | null>(null);
@@ -178,17 +185,22 @@ export function NodeConversations({
   const on = useCompanion((s) => s.on);
   const status = useCompanion((s) => s.status);
   const active = useCompanion((s) => s.active);
-  const otherShelf = useCompanion((s) => s.other?.shelf ?? null);
-  const otherPage = useCompanion((s) => s.other?.page ?? null);
+  const other = useCompanion((s) => s.other);
+  const otherShelf = other?.shelf ?? null;
+  const otherPage = other?.page ?? null;
   const connectionEpoch = useCompanionConnectionEpoch();
   const envVersion = useNeighboursEnvVersion();
   const localObservationRev = useLocalObservationRevision();
+  const localEnv = companionLocalEnvironment();
 
+  const [docHidden, setDocHidden] = useState(
+    () => typeof document !== "undefined" && document.visibilityState === "hidden",
+  );
   const [visibilityTick, setVisibilityTick] = useState(0);
   const [retryTick, setRetryTick] = useState(0);
   const [loaded, setLoaded] = useState<LoadedState | null>(null);
   const [activatingKey, setActivatingKey] = useState<string | null>(null);
-  const [inlineRefusal, setInlineRefusal] = useState<{ key: string; text: string } | null>(null);
+  const [inlineRefusal, setInlineRefusal] = useState<{ gen: number; text: string } | null>(null);
 
   const isOff = on === false || status?.enabled === false || status?.reason === "off";
   const isDisconnected = !isOff && status !== null && !status.connected;
@@ -198,12 +210,18 @@ export function NodeConversations({
   const otherDrivesRevision = otherPage?.drivesRevision ?? null;
   const targetKey = `${target.server}\0${target.domain}\0${target.nodeId}`;
 
+  const authoritySig = useMemo(
+    () => aboutAuthoritySignature({ on, status, active, other }, localEnv),
+    [on, status, active, other, localEnv],
+  );
+
   const requestKey = useMemo(
     () =>
       JSON.stringify([
         target.server,
         target.domain,
         target.nodeId,
+        authoritySig,
         connectionEpoch,
         envVersion,
         graphTick ?? 0,
@@ -216,11 +234,13 @@ export function NodeConversations({
         localObservationRev,
         visibilityTick,
         retryTick,
+        docHidden,
       ]),
     [
       target.server,
       target.domain,
       target.nodeId,
+      authoritySig,
       connectionEpoch,
       envVersion,
       graphTick,
@@ -233,31 +253,50 @@ export function NodeConversations({
       localObservationRev,
       visibilityTick,
       retryTick,
+      docHidden,
     ],
   );
+
+  // Monotonic render generation: synchronously invalidates previous completed state (including
+  // completed-A -> B -> pending-A) on the exact render an invalidation occurs.
+  if (lastRequestKeyRef.current !== requestKey) {
+    lastRequestKeyRef.current = requestKey;
+    renderGenRef.current += 1;
+  }
+  const currentGen = renderGenRef.current;
 
   // Track mount lifetime.
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      generationRef.current += 1;
+      renderGenRef.current += 1;
+      activationSeqRef.current += 1;
+      cancelPendingReadRef.current?.();
+      cancelPendingReadRef.current = null;
       activationCancelRef.current?.();
       activationCancelRef.current = null;
       activatingRef.current = null;
     };
   }, []);
 
-  // Revalidate on visibility return while mounted.
+  // Cancel pending delayed reads immediately when hidden, and revalidate on visibility return.
   useEffect(() => {
     if (typeof document === "undefined" || typeof window === "undefined") return;
     let wasHidden = document.visibilityState === "hidden";
     const onVisibility = () => {
-      if (document.visibilityState === "hidden") {
+      const hidden = document.visibilityState === "hidden";
+      if (hidden) {
         wasHidden = true;
-      } else if (wasHidden) {
-        wasHidden = false;
-        setVisibilityTick((n) => n + 1);
+        cancelPendingReadRef.current?.();
+        cancelPendingReadRef.current = null;
+        setDocHidden(true);
+      } else {
+        setDocHidden(false);
+        if (wasHidden) {
+          wasHidden = false;
+          setVisibilityTick((n) => n + 1);
+        }
       }
     };
     const onFocus = () => {
@@ -286,10 +325,9 @@ export function NodeConversations({
     }
   }, [focusHeadingToken]);
 
-  // Bounded query effect: cancels timers and drops late responses on every key change.
+  // Bounded query effect: cancels timers and drops late/unreconciled/mixed responses on every generation.
   useEffect(() => {
-    generationRef.current += 1;
-    const gen = generationRef.current;
+    const gen = currentGen;
     activationCancelRef.current?.();
     activationCancelRef.current = null;
     activatingRef.current = null;
@@ -298,11 +336,19 @@ export function NodeConversations({
 
     const isNewTarget = prevTargetKeyRef.current !== targetKey;
     const isManualRetry = prevRetryTickRef.current !== retryTick;
+    const returnedFromHidden = prevDocHiddenRef.current && !docHidden;
     prevTargetKeyRef.current = targetKey;
     prevRetryTickRef.current = retryTick;
+    prevDocHiddenRef.current = docHidden;
+
+    if (docHidden) {
+      setLoaded(null);
+      return;
+    }
 
     if (isOff) {
       setLoaded({
+        gen,
         key: requestKey,
         kind: "off",
         vm: null,
@@ -315,6 +361,7 @@ export function NodeConversations({
 
     let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
     let busyTimer: ReturnType<typeof setTimeout> | null = null;
+    let reauthTimer: ReturnType<typeof setTimeout> | null = null;
     let cancelled = false;
 
     const clearTimers = () => {
@@ -326,10 +373,22 @@ export function NodeConversations({
         clearTimeout(busyTimer);
         busyTimer = null;
       }
+      if (reauthTimer !== null) {
+        clearTimeout(reauthTimer);
+        reauthTimer = null;
+      }
     };
 
-    const runQuery = (retriedBusy: boolean) => {
-      if (cancelled || !mountedRef.current || gen !== generationRef.current) return;
+    const cancelThisEffect = () => {
+      cancelled = true;
+      clearTimers();
+    };
+    cancelPendingReadRef.current = cancelThisEffect;
+
+    const runQuery = (retriedBusy: boolean, retriedReauth: boolean) => {
+      if (cancelled || !mountedRef.current || gen !== renderGenRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      const capturedAuthoritySig = authoritySig;
       lastQueryStartedAtMsRef.current = Date.now();
       void fetchAboutNode({
         server: target.server,
@@ -337,11 +396,14 @@ export function NodeConversations({
         nodeId: target.nodeId,
       }).then(
         (vm) => {
-          if (cancelled || !mountedRef.current || gen !== generationRef.current) return;
+          if (cancelled || !mountedRef.current || gen !== renderGenRef.current) return;
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
           const storeNow = companionStore.getState();
-          const snap = readAboutCompanionSnapshot(storeNow, companionLocalEnvironment());
+          const localNow = companionLocalEnvironment();
+          const snap = readAboutCompanionSnapshot(storeNow, localNow);
           if (!snap.enabled) {
             setLoaded({
+              gen,
               key: requestKey,
               kind: "off",
               vm: null,
@@ -351,8 +413,35 @@ export function NodeConversations({
             });
             return;
           }
+          const authorityMoved =
+            aboutAuthoritySignature(storeNow, localNow) !== capturedAuthoritySig;
+          const revisionsOk = isAboutVmReconciled(vm, snap, drivesRevision);
           const prepared = prepareAboutRows(vm.rows, vm.partial, snap);
+          if (authorityMoved || !revisionsOk || prepared.droppedMixed) {
+            if (!retriedReauth) {
+              const delayMs = Math.max(
+                0,
+                ABOUT_COOLDOWN_MS - (Date.now() - lastQueryStartedAtMsRef.current),
+              );
+              reauthTimer = setTimeout(() => {
+                reauthTimer = null;
+                runQuery(retriedBusy, true);
+              }, delayMs);
+              return;
+            }
+            setLoaded({
+              gen,
+              key: requestKey,
+              kind: "partial_error",
+              vm: null,
+              rows: [],
+              partial: true,
+              disconnected: !snap.connected,
+            });
+            return;
+          }
           setLoaded({
+            gen,
             key: requestKey,
             kind: "ready",
             vm,
@@ -362,9 +451,11 @@ export function NodeConversations({
           });
         },
         (raw: unknown) => {
-          if (cancelled || !mountedRef.current || gen !== generationRef.current) return;
+          if (cancelled || !mountedRef.current || gen !== renderGenRef.current) return;
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
           if (isOffError(raw)) {
             setLoaded({
+              gen,
               key: requestKey,
               kind: "off",
               vm: null,
@@ -377,7 +468,7 @@ export function NodeConversations({
           if (isBusyError(raw) && !retriedBusy) {
             busyTimer = setTimeout(() => {
               busyTimer = null;
-              runQuery(true);
+              runQuery(true, retriedReauth);
             }, ABOUT_BUSY_RETRY_MS);
             return;
           }
@@ -385,6 +476,7 @@ export function NodeConversations({
           const storeNow = companionStore.getState();
           const snap = readAboutCompanionSnapshot(storeNow, companionLocalEnvironment());
           setLoaded({
+            gen,
             key: requestKey,
             kind: "partial_error",
             vm: null,
@@ -396,27 +488,48 @@ export function NodeConversations({
       );
     };
 
-    if (isNewTarget || isManualRetry) {
-      runQuery(false);
+    if (isNewTarget || isManualRetry || returnedFromHidden) {
+      runQuery(false, false);
     } else {
       coalesceTimer = setTimeout(() => {
         coalesceTimer = null;
-        runQuery(false);
+        runQuery(false, false);
       }, ABOUT_COALESCE_MS);
     }
 
     return () => {
-      cancelled = true;
-      clearTimers();
+      cancelThisEffect();
+      if (cancelPendingReadRef.current === cancelThisEffect) {
+        cancelPendingReadRef.current = null;
+      }
     };
-  }, [requestKey, targetKey, target.server, target.domain, target.nodeId, isOff, retryTick]);
+  }, [
+    currentGen,
+    requestKey,
+    targetKey,
+    target.server,
+    target.domain,
+    target.nodeId,
+    authoritySig,
+    drivesRevision,
+    isOff,
+    docHidden,
+    retryTick,
+  ]);
 
   // Synchronous masking: previous rows and actions disappear on the exact render an invalidation occurs.
-  const current = !isOff && loaded !== null && loaded.key === requestKey ? loaded : null;
+  const current =
+    !isOff &&
+    !docHidden &&
+    loaded !== null &&
+    loaded.gen === currentGen &&
+    loaded.key === requestKey
+      ? loaded
+      : null;
   const rows = current !== null && current.kind === "ready" ? current.rows : [];
   const showDisconnected = !isOff && (current !== null ? current.disconnected : isDisconnected);
   const refusal =
-    inlineRefusal !== null && inlineRefusal.key === requestKey ? inlineRefusal.text : null;
+    inlineRefusal !== null && inlineRefusal.gen === currentGen ? inlineRefusal.text : null;
 
   // Preserve focused row identity across reorders (including across synchronous mask while loading);
   // if the focused row is absent once settled, keep focus on the section heading.
@@ -473,79 +586,190 @@ export function NodeConversations({
   }, [rowKeysSignature, requestKey, current, isOff]);
 
   const reportRefusal = useCallback(
-    (sentence: string, forKey: string) => {
-      setInlineRefusal({ key: forKey, text: sentence });
+    (sentence: string, forGen: number) => {
+      setInlineRefusal({ gen: forGen, text: sentence });
       onRefuse(sentence);
     },
     [onRefuse],
   );
 
-  const waitCooldown = useCallback((gen: number): Promise<boolean> => {
-    const remaining = ABOUT_COOLDOWN_MS - (Date.now() - lastQueryStartedAtMsRef.current);
-    if (remaining <= 0) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      let settled = false;
-      const done = (ok: boolean) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (activationCancelRef.current === cancel) activationCancelRef.current = null;
-        resolve(ok);
-      };
-      const cancel = () => done(false);
-      activationCancelRef.current = cancel;
-      const timer = setTimeout(() => {
-        done(mountedRef.current && gen === generationRef.current);
-      }, remaining);
-    });
-  }, []);
-
-  const waitKeysReleased = useCallback(
-    (gen: number): Promise<boolean> => {
-      const waiter = afterKeysReleased ?? defaultAfterKeysReleased;
-      return new Promise<boolean>((resolve) => {
-        let settled = false;
-        let cancelWait = () => {};
-        const done = (ok: boolean) => {
-          if (settled) return;
-          settled = true;
-          if (typeof window !== "undefined") window.removeEventListener("blur", onBlur);
-          cancelWait();
-          if (activationCancelRef.current === cancel) activationCancelRef.current = null;
-          resolve(ok && mountedRef.current && gen === generationRef.current);
-        };
-        const onBlur = () => done(false);
-        const cancel = () => done(false);
-        activationCancelRef.current = cancel;
-        if (typeof window !== "undefined") window.addEventListener("blur", onBlur);
-        cancelWait = waiter(() => done(true));
-      });
-    },
-    [afterKeysReleased],
-  );
-
   const activate = useCallback(
-    async (row: PreparedAboutRow, destination: "live" | "saved", keyboard: boolean) => {
+    async (
+      row: PreparedAboutRow,
+      destination: "live" | "saved",
+      keyboard: boolean,
+      pressedElement: HTMLElement | null,
+    ) => {
       if (activatingRef.current !== null) return;
-      const gen = generationRef.current;
+      const gen = renderGenRef.current;
+      const actSeq = ++activationSeqRef.current;
       const capturedKey = requestKey;
       const capturedTarget = target;
+      const capturedAuthoritySig = authoritySig;
       const actId = `${row.key}:${destination}`;
       activatingRef.current = actId;
       setActivatingKey(actId);
       setInlineRefusal(null);
 
-      const stillCurrent = () => mountedRef.current && gen === generationRef.current;
-      const finish = () => {
-        if (activatingRef.current === actId) {
-          activatingRef.current = null;
-          if (mountedRef.current) setActivatingKey(null);
+      let invalidated = false;
+      let phase: "pre_handoff" | "handoff" | "opening_live" | "done" = "pre_handoff";
+      let activeWaitCancel: (() => void) | null = null;
+
+      const invalidate = () => {
+        if (invalidated) return;
+        invalidated = true;
+        const cancel = activeWaitCancel;
+        activeWaitCancel = null;
+        cancel?.();
+      };
+
+      const onWindowBlur = () => {
+        if (keyboard && (phase === "pre_handoff" || phase === "handoff")) {
+          invalidate();
+        }
+      };
+      const onVisibilityChange = () => {
+        if (
+          typeof document !== "undefined" &&
+          document.visibilityState === "hidden" &&
+          (phase === "pre_handoff" || phase === "handoff")
+        ) {
+          invalidate();
+        }
+      };
+      const onFocusIn = (event: FocusEvent) => {
+        if (!keyboard || phase !== "pre_handoff") return;
+        const nextTarget = event.target as Node | null;
+        if (nextTarget === null) {
+          invalidate();
+          return;
+        }
+        if (
+          pressedElement !== null &&
+          sectionRef.current?.contains(pressedElement) === true &&
+          nextTarget !== pressedElement
+        ) {
+          invalidate();
+          return;
+        }
+        if (!sectionRef.current?.contains(nextTarget)) {
+          invalidate();
+        }
+      };
+      const onSectionFocusOut = (event: FocusEvent) => {
+        if (!keyboard || phase !== "pre_handoff") return;
+        const nextTarget = event.relatedTarget as Node | null;
+        if (nextTarget === null || !sectionRef.current?.contains(nextTarget)) {
+          invalidate();
         }
       };
 
+      const sectionNode = sectionRef.current;
+      if (typeof window !== "undefined") {
+        window.addEventListener("blur", onWindowBlur);
+      }
+      if (typeof document !== "undefined") {
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        document.addEventListener("focusin", onFocusIn, true);
+      }
+      sectionNode?.addEventListener("focusout", onSectionFocusOut);
+      activationCancelRef.current = invalidate;
+
+      const detachPreHandoffFocus = () => {
+        if (typeof document !== "undefined") {
+          document.removeEventListener("focusin", onFocusIn, true);
+        }
+        sectionNode?.removeEventListener("focusout", onSectionFocusOut);
+      };
+      const detachAllListeners = () => {
+        detachPreHandoffFocus();
+        if (typeof window !== "undefined") {
+          window.removeEventListener("blur", onWindowBlur);
+        }
+        if (typeof document !== "undefined") {
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+        }
+      };
+
+      const context: AboutOpenContext = {
+        keyboard,
+        isCurrent: () => {
+          if (invalidated) return false;
+          if (!mountedRef.current) return false;
+          if (gen !== renderGenRef.current) return false;
+          if (actSeq !== activationSeqRef.current) return false;
+          if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+            return false;
+          }
+          const storeNow = companionStore.getState();
+          const localNow = companionLocalEnvironment();
+          if (aboutAuthoritySignature(storeNow, localNow) !== capturedAuthoritySig) {
+            return false;
+          }
+          const snapNow = readAboutCompanionSnapshot(storeNow, localNow);
+          if (!snapNow.enabled) return false;
+          if (destination === "live" && (!snapNow.connected || !snapNow.activeLive)) {
+            return false;
+          }
+          return true;
+        },
+      };
+
+      const waitCooldown = (): Promise<boolean> => {
+        if (!context.isCurrent()) return Promise.resolve(false);
+        const remaining = ABOUT_COOLDOWN_MS - (Date.now() - lastQueryStartedAtMsRef.current);
+        if (remaining <= 0) return Promise.resolve(true);
+        return new Promise<boolean>((resolve) => {
+          let settled = false;
+          const done = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (activeWaitCancel === cancel) activeWaitCancel = null;
+            resolve(ok && context.isCurrent());
+          };
+          const cancel = () => done(false);
+          activeWaitCancel = cancel;
+          const timer = setTimeout(() => done(true), remaining);
+        });
+      };
+
+      const waitKeysReleased = (): Promise<boolean> => {
+        if (!context.isCurrent()) return Promise.resolve(false);
+        const waiter = afterKeysReleased ?? defaultAfterKeysReleased;
+        return new Promise<boolean>((resolve) => {
+          let settled = false;
+          let cancelWait = () => {};
+          const done = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            cancelWait();
+            if (activeWaitCancel === cancel) activeWaitCancel = null;
+            resolve(ok && context.isCurrent());
+          };
+          const cancel = () => done(false);
+          activeWaitCancel = cancel;
+          cancelWait = waiter(() => done(true));
+        });
+      };
+
+      const keepFocusSafely = () => {
+        if (!mountedRef.current) return;
+        const activeEl = document.activeElement;
+        const detached = activeEl === null || activeEl === document.body;
+        if (!detached && sectionRef.current?.contains(activeEl) !== true) return;
+        if (pressedElement?.isConnected && sectionRef.current?.contains(pressedElement) === true) {
+          if (document.activeElement !== pressedElement) {
+            pressedElement.focus({ preventScroll: true });
+          }
+          return;
+        }
+        headingRef.current?.focus({ preventScroll: true });
+      };
+
       try {
-        const cooled = await waitCooldown(gen);
-        if (!cooled || !stillCurrent()) return;
+        const cooled = await waitCooldown();
+        if (!cooled || !context.isCurrent()) return;
 
         lastQueryStartedAtMsRef.current = Date.now();
         let freshVm: AboutNodeVm;
@@ -556,17 +780,19 @@ export function NodeConversations({
             nodeId: capturedTarget.nodeId,
           });
         } catch (raw: unknown) {
-          if (!stillCurrent()) return;
           logAboutCode("journey.aboutNode.activate", raw);
-          reportRefusal(ABOUT_VERIFY_REFUSAL, capturedKey);
+          if (!context.isCurrent()) return;
+          reportRefusal(ABOUT_VERIFY_REFUSAL, gen);
           return;
         }
-        if (!stillCurrent()) return;
+        if (!context.isCurrent()) return;
 
         const storeNow = companionStore.getState();
-        const snap = readAboutCompanionSnapshot(storeNow, companionLocalEnvironment());
+        const localNow = companionLocalEnvironment();
+        const snap = readAboutCompanionSnapshot(storeNow, localNow);
         if (!snap.enabled) {
           setLoaded({
+            gen,
             key: capturedKey,
             kind: "off",
             vm: null,
@@ -574,10 +800,15 @@ export function NodeConversations({
             partial: false,
             disconnected: false,
           });
-          reportRefusal(ABOUT_OFF_NOTE, capturedKey);
+          reportRefusal(ABOUT_OFF_NOTE, gen);
           return;
         }
         const prepared = prepareAboutRows(freshVm.rows, freshVm.partial, snap);
+        if (!isAboutVmReconciled(freshVm, snap, drivesRevision) || prepared.droppedMixed) {
+          reportRefusal(ABOUT_VERIFY_REFUSAL, gen);
+          return;
+        }
+
         const matched = prepared.rows.find(
           (one) =>
             one.environmentId === row.environmentId &&
@@ -594,6 +825,7 @@ export function NodeConversations({
 
         if (!destinationMatches || matched === undefined) {
           setLoaded({
+            gen,
             key: capturedKey,
             kind: "ready",
             vm: freshVm,
@@ -601,7 +833,7 @@ export function NodeConversations({
             partial: prepared.partial,
             disconnected: !snap.connected,
           });
-          reportRefusal(ABOUT_STALE_REFUSAL, capturedKey);
+          reportRefusal(ABOUT_STALE_REFUSAL, gen);
           return;
         }
 
@@ -610,6 +842,7 @@ export function NodeConversations({
             !canOpenVerifiedLiveRow(matched, companionStore.getState(), companionLocalEnvironment())
           ) {
             setLoaded({
+              gen,
               key: capturedKey,
               kind: "ready",
               vm: freshVm,
@@ -617,25 +850,39 @@ export function NodeConversations({
               partial: prepared.partial,
               disconnected: !snap.connected,
             });
-            reportRefusal(ABOUT_STALE_REFUSAL, capturedKey);
+            reportRefusal(ABOUT_STALE_REFUSAL, gen);
             return;
           }
 
           if (onBeforeOpen !== undefined) {
-            const allowed = await onBeforeOpen({ keyboard });
-            if (!allowed || !stillCurrent()) return;
+            phase = "handoff";
+            detachPreHandoffFocus();
+            try {
+              const allowed = await onBeforeOpen(context);
+              if (!allowed || !context.isCurrent()) return;
+            } catch (raw: unknown) {
+              logAboutCode("journey.aboutNode.beforeOpen", raw);
+              if (!context.isCurrent()) return;
+              reportRefusal(ABOUT_OPEN_REFUSAL, gen);
+              return;
+            }
           } else if (keyboard) {
-            const released = await waitKeysReleased(gen);
-            if (!released || !stillCurrent()) return;
+            const released = await waitKeysReleased();
+            if (!released || !context.isCurrent()) return;
           }
+
+          if (!context.isCurrent()) return;
 
           // Final immediate membership & linked-access check right before opening T3.
           if (
             !canOpenVerifiedLiveRow(matched, companionStore.getState(), companionLocalEnvironment())
           ) {
-            reportRefusal(ABOUT_STALE_REFUSAL, capturedKey);
+            reportRefusal(ABOUT_STALE_REFUSAL, gen);
             return;
           }
+
+          phase = "opening_live";
+          detachAllListeners();
 
           const opener =
             openAboutRow ??
@@ -646,45 +893,65 @@ export function NodeConversations({
               environmentId: matched.environmentId,
               threadId: matched.threadId,
             });
-            if (!stillCurrent()) return;
-            if (!opened) reportRefusal(ABOUT_OPEN_REFUSAL, capturedKey);
+            if (!context.isCurrent()) return;
+            if (!opened) reportRefusal(ABOUT_OPEN_REFUSAL, gen);
           } catch (raw: unknown) {
-            if (!stillCurrent()) return;
             logAboutCode("journey.aboutNode.open", raw);
-            reportRefusal(ABOUT_OPEN_REFUSAL, capturedKey);
+            if (!context.isCurrent()) return;
+            reportRefusal(ABOUT_OPEN_REFUSAL, gen);
           }
           return;
         }
 
         // Verified saved-only row or "Open saved copy".
         if (keyboard) {
-          const released = await waitKeysReleased(gen);
-          if (!released || !stillCurrent()) return;
+          const released = await waitKeysReleased();
+          if (!released || !context.isCurrent()) return;
         }
         if (matched.savedNodeId === null) {
-          reportRefusal(ABOUT_STALE_REFUSAL, capturedKey);
+          reportRefusal(ABOUT_STALE_REFUSAL, gen);
           return;
         }
+        phase = "handoff";
+        detachPreHandoffFocus();
         try {
-          await onOpenSavedNode({
-            server: capturedTarget.server,
-            domain: capturedTarget.domain,
-            nodeId: matched.savedNodeId,
-          });
+          const opened = await onOpenSavedNode(
+            {
+              server: capturedTarget.server,
+              domain: capturedTarget.domain,
+              nodeId: matched.savedNodeId,
+            },
+            context,
+          );
+          if (!context.isCurrent()) return;
+          if (opened === false) {
+            setInlineRefusal({ gen, text: ABOUT_OPEN_REFUSAL });
+            keepFocusSafely();
+          }
         } catch (raw: unknown) {
-          if (!stillCurrent()) return;
           logAboutCode("journey.aboutNode.openSaved", raw);
-          reportRefusal(ABOUT_VERIFY_REFUSAL, capturedKey);
+          if (!context.isCurrent()) return;
+          reportRefusal(ABOUT_VERIFY_REFUSAL, gen);
+          keepFocusSafely();
         }
       } finally {
-        finish();
+        phase = "done";
+        detachAllListeners();
+        if (activationCancelRef.current === invalidate) {
+          activationCancelRef.current = null;
+        }
+        if (activatingRef.current === actId) {
+          activatingRef.current = null;
+          if (mountedRef.current) setActivatingKey(null);
+        }
       }
     },
     [
       requestKey,
       target,
-      waitCooldown,
-      waitKeysReleased,
+      authoritySig,
+      drivesRevision,
+      afterKeysReleased,
       onBeforeOpen,
       openAboutRow,
       onOpenSavedNode,
@@ -790,7 +1057,7 @@ export function NodeConversations({
                   type="button"
                   className="node-conv-row"
                   data-about-row={row.key}
-                  disabled={busy}
+                  aria-disabled={busy || undefined}
                   aria-busy={
                     activatingKey === `${row.key}:${isLive ? "live" : "saved"}` || undefined
                   }
@@ -798,7 +1065,12 @@ export function NodeConversations({
                     focusedRef.current = { key: row.key, kind: "row" };
                   }}
                   onClick={(event) => {
-                    void activate(row, isLive ? "live" : "saved", event.detail === 0);
+                    void activate(
+                      row,
+                      isLive ? "live" : "saved",
+                      event.detail === 0,
+                      event.currentTarget,
+                    );
                   }}
                 >
                   {row.live !== null ? (
@@ -847,14 +1119,14 @@ export function NodeConversations({
                     type="button"
                     className="node-conv-saved-btn"
                     data-about-saved={row.key}
-                    disabled={busy}
+                    aria-disabled={busy || undefined}
                     aria-label={`Open saved copy of ${row.title}`}
                     aria-busy={activatingKey === `${row.key}:saved` || undefined}
                     onFocus={() => {
                       focusedRef.current = { key: row.key, kind: "saved" };
                     }}
                     onClick={(event) => {
-                      void activate(row, "saved", event.detail === 0);
+                      void activate(row, "saved", event.detail === 0, event.currentTarget);
                     }}
                   >
                     <FileText aria-hidden="true" className="size-3.5 shrink-0" />

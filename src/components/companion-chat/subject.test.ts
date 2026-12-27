@@ -3,9 +3,11 @@ import {
   aboutSubject,
   formatAboutSubject,
   MAX_SUBJECT_LINK_BYTES,
+  MAX_SUBJECT_TITLE_BYTES,
   NEUTRAL_NODE_LABEL,
   parseSubjectNodeLink,
   readSubject,
+  TITLE_MAX,
   withSubject,
 } from "./subject";
 
@@ -94,6 +96,9 @@ describe("what a message is about", () => {
     ["encoded NUL", "keeper://d/tgdrive/node/a%00b"],
     ["replacement char in node", "keeper://d/tgdrive/node/%EF%BF%BD"],
     ["bidi control in node", "keeper://d/tgdrive/node/%E2%80%AEabc"],
+    ["raw backslash in link", "keeper://d/tgdrive/node/a\\b"],
+    ["ZWJ in node id", "keeper://d/tgdrive/node/%F0%9F%8C%8A%E2%80%8D%F0%9F%8C%8A"],
+    ["VS16 in node id", "keeper://d/tgdrive/node/%F0%9F%8C%8A%EF%B8%8F"],
     ["over 1,024 UTF-8 bytes", `keeper://d/tgdrive/node/${"a".repeat(MAX_SUBJECT_LINK_BYTES)}`],
   ])("rejects invalid subject link (%s)", (_label, link) => {
     expect(parseSubjectNodeLink(link)).toBeNull();
@@ -111,6 +116,20 @@ describe("what a message is about", () => {
       "single newline without blank separator",
       'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\nHello',
     ],
+    ["single trailing LF", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\n'],
+    ["single trailing CR", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\r'],
+    ["single trailing CRLF", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\r\n'],
+    ["lone CR before body", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\rHello'],
+    [
+      "mixed CRLF then LF separator",
+      'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\r\n\nHello',
+    ],
+    [
+      "mixed LF then CRLF separator",
+      'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\n\r\nHello',
+    ],
+    ["mixed CRLF then LF at EOF", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\r\n\n'],
+    ["mixed LF then CRLF at EOF", 'About "Harbor walk" (keeper://d/tgdrive/node/f-1):\n\r\n'],
     [
       "arbitrary suffix after colon",
       'About "Harbor walk" (keeper://d/tgdrive/node/f-1): extra\n\nHello',
@@ -123,19 +142,73 @@ describe("what a message is about", () => {
     ["second line match", 'Intro\nAbout "Harbor walk" (keeper://d/tgdrive/node/f-1):\n\nHello'],
     ["multiline title", 'About "Harbor\nwalk" (keeper://d/tgdrive/node/f-1):\n\nHello'],
     ["empty title", 'About "" (keeper://d/tgdrive/node/f-1):\n\nHello'],
-    ["whitespace-only title", 'About "   " (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    ["whitespace-only title (spaces)", 'About "   " (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    ["whitespace-only title (tab)", 'About "\t" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    [
+      "title over 120 Unicode scalars",
+      `About "${"a".repeat(TITLE_MAX + 1)}" (keeper://d/tgdrive/node/f-1):\n\nHello`,
+    ],
+    [
+      "title over 480 UTF-8 bytes",
+      `About "${"🌊".repeat(121)}" (keeper://d/tgdrive/node/f-1):\n\nHello`,
+    ],
     [
       "nested keeper URI in title",
       'About "See keeper://d/a/node/2" (keeper://d/tgdrive/node/f-1):\n\nHello',
     ],
     [
+      "nested dev.tgorka.keeper URI in title",
+      'About "See dev.tgorka.keeper:notes" (keeper://d/tgdrive/node/f-1):\n\nHello',
+    ],
+    [
       "invisible zero-width mark in title",
       'About "Harbor\u200bwalk" (keeper://d/tgdrive/node/f-1):\n\nHello',
     ],
+    ["soft hyphen in title", 'About "Harbor\u00adwalk" (keeper://d/tgdrive/node/f-1):\n\nHello'],
+    [
+      "interlinear annotation in title",
+      'About "Harbor\ufff9walk" (keeper://d/tgdrive/node/f-1):\n\nHello',
+    ],
+    ["standalone ZWJ in title", 'About "Harbor\u200dwalk" (keeper://d/tgdrive/node/f-1):\n\nHello'],
     ["bidi override in title", 'About "Harbor\u202ewalk" (keeper://d/tgdrive/node/f-1):\n\nHello'],
     ["BOM in title", 'About "\uFEFFHarbor" (keeper://d/tgdrive/node/f-1):\n\nHello'],
   ])("readSubject rejects %s", (_label, text) => {
     expect(readSubject(text)).toEqual({ subject: null, text });
+  });
+
+  it("accepts boundary-valid titles (120 scalars / 480 UTF-8 bytes) and round-trips every formatted subject", () => {
+    const exactAscii = "a".repeat(TITLE_MAX);
+    const exactEmoji = "🌊".repeat(TITLE_MAX);
+    expect(new TextEncoder().encode(exactEmoji).length).toBe(MAX_SUBJECT_TITLE_BYTES);
+
+    for (const title of [exactAscii, exactEmoji, "x", "Plan 2026"]) {
+      const formatted = aboutSubject({ ...WALK, title });
+      expect(readSubject(formatted)).toEqual({
+        subject: { title, link: WALK.link },
+        text: "",
+      });
+      const withCrlf = `About "${title}" (${WALK.link}):\r\n\r\nBody`;
+      expect(readSubject(withCrlf)).toEqual({
+        subject: { title, link: WALK.link },
+        text: "Body",
+      });
+      const eofOnly = `About "${title}" (${WALK.link}):`;
+      expect(readSubject(eofOnly)).toEqual({
+        subject: { title, link: WALK.link },
+        text: "",
+      });
+    }
+
+    // Over-long multi-byte title is clamped within BOTH 120 scalars and 480 UTF-8 bytes and round-trips.
+    const overEmoji = "🌊".repeat(200);
+    const clamped = aboutSubject({ ...WALK, title: overEmoji });
+    const reparsed = readSubject(clamped);
+    expect(reparsed.subject).not.toBeNull();
+    const reparsedTitle = reparsed.subject?.title ?? "";
+    expect(Array.from(reparsedTitle).length).toBeLessThanOrEqual(TITLE_MAX);
+    expect(new TextEncoder().encode(reparsedTitle).length).toBeLessThanOrEqual(
+      MAX_SUBJECT_TITLE_BYTES,
+    );
   });
 
   it("accepts encoded valid characters in canonical node links", () => {

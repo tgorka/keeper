@@ -29,8 +29,8 @@ pub use history::{
     AboutDriveCandidate, AboutDriveError, AboutDriveRelation, AboutDriveReply, AboutDriveTarget,
     AboutSavedSelf, Consent, ConsentScope, DriveError, DriveFacts, Drives, History,
     NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
-    NeighbourNoteTarget, Reader, ResolvedNeighbourKind, ResolvedNeighbourNode, SessionFile,
-    StoreError, Written,
+    NeighbourNoteTarget, Reader, ResolvedNeighbourKind, ResolvedNeighbourNode,
+    ResolvedNeighbourSubject, SessionFile, StoreError, Written,
 };
 pub use lent::{Clock, Redacted, Redactor, SecretError, Secrets, Switch};
 
@@ -353,9 +353,17 @@ pub enum Role {
     Model,
 }
 
-/// Maximum UTF-8 bytes allowed for an explicit subject URI, decoded node id,
-/// or quoted subject title (Story 3.4).
+/// Maximum UTF-8 bytes allowed for an explicit subject URI or decoded node id
+/// (Story 3.4).
 pub const ABOUT_SUBJECT_MAX_BYTES: usize = 1_024;
+
+/// Maximum Unicode scalar characters allowed in a quoted subject title
+/// (matches TypeScript `TITLE_MAX`, Story 3.4).
+pub const ABOUT_SUBJECT_TITLE_MAX_CHARS: usize = 120;
+
+/// Maximum UTF-8 bytes allowed in a quoted subject title (`120 * 4` bytes,
+/// Story 3.4).
+pub const ABOUT_SUBJECT_TITLE_MAX_BYTES: usize = 480;
 
 /// One validated canonical `keeper://d/<domain>/node/<id>` subject link parsed
 /// from line 1 of a completed local direct-user message (Story 3.4).
@@ -450,15 +458,18 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
 }
 
 /// Strictly parse ONLY line 1 at byte 0 using the quoted `readSubject` grammar
-/// (Story 3.4):
+/// shared with TypeScript `subject.ts` (Story 3.4):
 ///
 /// - Starts at byte 0 with `About "`
-/// - Quoted title: single line (no `\n`, `\r`, `"`), bounded to
-///   [`ABOUT_SUBJECT_MAX_BYTES`] UTF-8 bytes, no control/bidi/invisible chars,
-///   no embedded `keeper://` or `dev.tgorka.keeper:` URI
+/// - Quoted title: non-empty, non-whitespace-only single line (no `\n`, `\r`,
+///   `"`), `1..=120` Unicode scalars ([`ABOUT_SUBJECT_TITLE_MAX_CHARS`]) and
+///   `<= 480` UTF-8 bytes ([`ABOUT_SUBJECT_TITLE_MAX_BYTES`]), no
+///   control/bidi/invisible chars, no embedded `keeper://` or
+///   `dev.tgorka.keeper:` URI
 /// - Followed by `" (` + non-empty URI token with no whitespace/`(`/`)`/`"` + `):`
-/// - Followed by either `\n\n` or `\r\n\r\n` (blank separator line), or
-///   optional single trailing `\r`/`\n`/`\r\n` to end of text after `:`
+/// - Followed ONLY by exact `\n\n` (LF blank separator), exact `\r\n\r\n`
+///   (CRLF blank separator), or immediate EOF (`rest.is_empty()`). Lone `\r`,
+///   single trailing `\n` or `\r\n`, and mixed line endings are rejected.
 ///
 /// Callers MUST additionally validate `raw_uri` with `keeper_link_api::parse`,
 /// `Resource::Node`, exact `keeper_link_api::node_link` re-encoding equality,
@@ -471,19 +482,16 @@ pub fn parse_about_subject_line(text: &str) -> Option<ParsedSubjectLine<'_>> {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, ""),
     };
-    let valid_tail = tail.is_empty()
-        || tail == "\n"
-        || tail == "\r"
-        || tail == "\r\n"
-        || tail.starts_with("\n\n")
-        || tail.starts_with("\r\n\r\n");
+    let valid_tail = tail.is_empty() || tail.starts_with("\n\n") || tail.starts_with("\r\n\r\n");
     if !valid_tail {
         return None;
     }
 
     let before_close = line_rest.strip_suffix("):")?;
     let (title, after_quote) = before_close.split_once('"')?;
-    if title.len() > ABOUT_SUBJECT_MAX_BYTES
+    if title.trim().is_empty()
+        || title.len() > ABOUT_SUBJECT_TITLE_MAX_BYTES
+        || title.chars().count() > ABOUT_SUBJECT_TITLE_MAX_CHARS
         || title_has_forbidden_char(title)
         || contains_ascii_case_insensitive(title, "keeper://")
         || contains_ascii_case_insensitive(title, "dev.tgorka.keeper:")
@@ -527,14 +535,15 @@ pub fn is_forbidden_subject_escape(raw_uri: &str) -> bool {
 
 /// Whether a decoded graph node id passes operand hygiene for an explicit
 /// subject: non-empty, bounded to [`ABOUT_SUBJECT_MAX_BYTES`], not `.` or `..`,
-/// and free of path separators, control characters, and invisible/bidi marks.
+/// and free of path separators, replacement characters, control characters, and
+/// invisible/bidi marks.
 #[must_use]
 pub fn is_valid_subject_node_id(node_id: &str) -> bool {
     !node_id.is_empty()
         && node_id.len() <= ABOUT_SUBJECT_MAX_BYTES
         && node_id != "."
         && node_id != ".."
-        && !node_id.contains(['/', '\\'])
+        && !node_id.contains(['/', '\\', '\u{fffd}'])
         && !node_id.chars().any(|c| {
             c.is_control() || forbidden_invisible_always(c) || is_conditional_joiner_or_vs(c)
         })
@@ -572,14 +581,12 @@ pub struct Message {
 impl std::fmt::Debug for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Message")
-            .field("id", &self.id)
             .field("role", &self.role)
-            .field("at_ms", &self.at_ms)
-            .field("text", &self.text)
             .field("inherited", &self.inherited)
-            .field("tool_calls", &self.tool_calls)
-            .field("attachments", &self.attachments)
-            .finish()
+            .field("text_bytes", &self.text.len())
+            .field("attachments", &self.attachments.len())
+            .field("has_about_subject", &self.about_subject.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -1463,13 +1470,13 @@ mod tests {
         assert!(!subject_printed.contains("SENTINEL"), "{subject_printed}");
 
         let msg = Message {
-            id: "m1".to_owned(),
+            id: "SENTINEL-MSG-ID".to_owned(),
             role: Role::Person,
             at_ms: 1,
-            text: "plain text".to_owned(),
+            text: "About \"SENTINEL-TITLE\" (keeper://d/SENTINEL-MSG-DOMAIN/node/SENTINEL-MSG-NODE):\n\nSENTINEL-BODY".to_owned(),
             inherited: false,
             tool_calls: 0,
-            attachments: Vec::new(),
+            attachments: vec!["SENTINEL-ATTACHMENT.pdf".to_owned()],
             about_subject: Some(AboutSubjectLink {
                 domain: "SENTINEL-MSG-DOMAIN".to_owned(),
                 node_id: "SENTINEL-MSG-NODE".to_owned(),
@@ -1477,14 +1484,28 @@ mod tests {
             }),
         };
         let msg_printed = format!("{msg:?}");
-        assert!(!msg_printed.contains("SENTINEL"), "{msg_printed}");
-        assert!(!msg_printed.contains("about_subject"), "{msg_printed}");
+        for canary in [
+            "SENTINEL-MSG-ID",
+            "SENTINEL-TITLE",
+            "SENTINEL-MSG-DOMAIN",
+            "SENTINEL-MSG-NODE",
+            "SENTINEL-BODY",
+            "SENTINEL-ATTACHMENT",
+        ] {
+            assert!(!msg_printed.contains(canary), "{msg_printed}");
+        }
+        assert!(
+            msg_printed.contains("has_about_subject: true"),
+            "{msg_printed}"
+        );
+        assert!(msg_printed.contains("attachments: 1"), "{msg_printed}");
 
         let target = AboutDriveTarget {
             server: "https://SENTINEL-SERVER.example".to_owned(),
             domain: "SENTINEL-DOMAIN".to_owned(),
             node_id: "SENTINEL-NODE".to_owned(),
         };
+        let resolved_subj = ResolvedNeighbourSubject::Verified(target.clone());
         let cand = AboutDriveCandidate {
             saved_node_id: "SENTINEL-SAVED".to_owned(),
             drive_id: "SENTINEL-DRIVE".to_owned(),
@@ -1508,6 +1529,7 @@ mod tests {
         };
         for printed in [
             format!("{target:?}"),
+            format!("{resolved_subj:?}"),
             format!("{cand:?}"),
             format!("{saved_self:?}"),
             format!("{reply:?}"),
@@ -1517,6 +1539,55 @@ mod tests {
         assert_eq!(format!("{:?}", AboutDriveError::Unavailable), "Unavailable");
         assert_eq!(format!("{:?}", AboutDriveError::Stale), "Stale");
         assert_eq!(format!("{:?}", AboutDriveError::Cancelled), "Cancelled");
+    }
+
+    /// Story 3.4 (S5): `parse_about_subject_line` enforces byte-0 grammar,
+    /// non-empty/non-blank title (`1..=120` scalars, `<= 480` UTF-8 bytes),
+    /// and ONLY exact `\n\n`, exact `\r\n\r\n`, or immediate EOF after `:`.
+    #[test]
+    fn parse_about_subject_line_enforces_strict_grammar_parity() {
+        let max_ascii_title = "a".repeat(ABOUT_SUBJECT_TITLE_MAX_CHARS);
+        let max_utf8_title = "🌊".repeat(ABOUT_SUBJECT_TITLE_MAX_CHARS);
+        assert_eq!(max_utf8_title.len(), ABOUT_SUBJECT_TITLE_MAX_BYTES);
+        let max_ascii = format!("About \"{max_ascii_title}\" (keeper://d/work/node/n1):\n\nHi");
+        let max_utf8 = format!("About \"{max_utf8_title}\" (keeper://d/work/node/n1):\r\n\r\nHi");
+        assert_eq!(
+            parse_about_subject_line(&max_ascii).map(|p| p.raw_uri),
+            Some("keeper://d/work/node/n1")
+        );
+        assert_eq!(
+            parse_about_subject_line(&max_utf8).map(|p| p.raw_uri),
+            Some("keeper://d/work/node/n1")
+        );
+        assert_eq!(
+            parse_about_subject_line("About \"Title\" (keeper://d/work/node/n1):")
+                .map(|p| p.raw_uri),
+            Some("keeper://d/work/node/n1")
+        );
+
+        let over_scalars = format!(
+            "About \"{}\" (keeper://d/work/node/n1):\n\nHi",
+            "a".repeat(ABOUT_SUBJECT_TITLE_MAX_CHARS + 1)
+        );
+        let over_bytes = format!(
+            "About \"{}\" (keeper://d/work/node/n1):\n\nHi",
+            "🌊".repeat(ABOUT_SUBJECT_TITLE_MAX_CHARS + 1)
+        );
+        for bad in [
+            "About \"\" (keeper://d/work/node/n1):\n\nHi",
+            "About \"   \" (keeper://d/work/node/n1):\n\nHi",
+            "About \"Title\" (keeper://d/work/node/n1):\n",
+            "About \"Title\" (keeper://d/work/node/n1):\r",
+            "About \"Title\" (keeper://d/work/node/n1):\r\n",
+            "About \"Title\" (keeper://d/work/node/n1):\r\n\nHi",
+            "About \"Title\" (keeper://d/work/node/n1):\n\r\nHi",
+            "About \"Title\" (keeper://d/work/node/n1):\r\rHi",
+            over_scalars.as_str(),
+            over_bytes.as_str(),
+        ] {
+            assert_eq!(parse_about_subject_line(bad), None, "must reject {bad:?}");
+        }
+        assert!(!is_valid_subject_node_id("bad\u{fffd}id"));
     }
 
     /// Default `Drives::about_node` fails closed with `AboutDriveError::Unavailable`.

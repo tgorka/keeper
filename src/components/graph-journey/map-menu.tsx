@@ -43,20 +43,24 @@ import {
 } from "./atlas";
 import type { RiverMenuEntry, RiverMenuState } from "./context-menu";
 import { DriveMark } from "./drive-marks";
+import type { JourneyActionRequest } from "./journey-action-dialog";
 import { pathTo } from "./layout";
 import { openNodeWindow } from "./new-window";
 import { type FileOpenMode, fileOpenMenuItems } from "./open-file-mode";
 import type { Flag } from "./places/flags";
 import { PlaceGlyph } from "./places/icons";
 import type { Pinning, Places, usePinning } from "./places/use-places";
+import { NODE_COMPANION_ENTRIES, TOPIC_ENTRIES, VARIANT_ENTRIES } from "./pressed";
 import { RiverContextMenu } from "./river-menu";
 import { hitTitle } from "./search-found";
 import type { SearchQuestion } from "./search-question";
 import type { JourneyShell } from "./shell-port";
 import type { StonePlace } from "./stone";
 import type { TalkState } from "./talk/talk-host";
+import type { TopicAsk } from "./topics";
 import type { Ambience } from "./use-ambience";
 import type { River } from "./use-river";
+import type { VariantActs } from "./variant-entries";
 
 const logRiverFailure = logFailure("journey.river");
 
@@ -100,8 +104,9 @@ interface MenuTools {
   pinOf(node: GraphRiverNodeVm): Pinning;
   pinning: ReturnType<typeof usePinning>;
   goFlag(slot: number): void;
-  topicEntry(node: GraphRiverNodeVm): RiverMenuEntry;
-  laterEntry(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): RiverMenuEntry;
+  openActionDialog(req: JourneyActionRequest): void;
+  refuse(sentence: string | null): void;
+  askTopic(asked: TopicAsk): void;
   setInspector(open: boolean): void;
   inspectorOpen: boolean;
   ambience: Ambience;
@@ -116,7 +121,6 @@ interface MenuTools {
   showOnMap(hit: FinderHit, drive: DomainVm): void;
   pickFound(id: string): void;
   askAgain(part: Partial<SearchQuestion>): void;
-  variantsOf(node: GraphRiverNodeVm, path?: readonly GraphRiverNodeVm[]): Promise<RiverMenuEntry[]>;
   askNode(resolution: AskNodeResolution, options?: { keyboard?: boolean }): void;
   inspectorChoice: { nodeId: string | null; at: Place | null; open: boolean };
   linuxAskShortcuts: boolean;
@@ -148,8 +152,9 @@ function menuFor({
   pinOf,
   pinning,
   goFlag,
-  topicEntry,
-  laterEntry,
+  openActionDialog,
+  refuse,
+  askTopic,
   setInspector,
   inspectorOpen,
   ambience,
@@ -163,7 +168,6 @@ function menuFor({
   showOnMap,
   pickFound,
   askAgain,
-  variantsOf,
   openSearch,
   inspectStone,
   filterStone,
@@ -175,6 +179,78 @@ function menuFor({
   const { shown } = river;
   // Where the map is only read, no menu has a way to change it (`lib/viewers/may-change.ts`).
   const mayChange = shell?.changes !== false;
+  const topicsOf = async (
+    node: GraphRiverNodeVm,
+    asking: CoreClient = client,
+  ): Promise<RiverMenuEntry[]> => {
+    if (!mayChange) return [];
+    await TOPIC_ENTRIES.load();
+    const at = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
+    return (await TOPIC_ENTRIES.get()?.(asking, at, node, askTopic)) ?? [];
+  };
+  const companionNodeOf = async (
+    node: GraphRiverNodeVm,
+    asking: CoreClient = client,
+  ): Promise<RiverMenuEntry[]> => {
+    if (shell?.conversation === undefined && shell?.promote === undefined) return [];
+    await NODE_COMPANION_ENTRIES.load();
+    const at = atlas === null || atlas.isRoot(node.id) ? [] : onMap(atlas.placesOf(node.id));
+    return (
+      (await NODE_COMPANION_ENTRIES.get()?.(asking, at, node, shell?.conversation, shell?.promote, {
+        openChat: (req) => openActionDialog({ kind: "chat", ...req }),
+        openPromote: (req) => openActionDialog({ kind: "promote", ...req }),
+        refuse,
+      })) ?? []
+    );
+  };
+  const topicEntry = (node: GraphRiverNodeVm): RiverMenuEntry => ({
+    kind: "later",
+    id: "topics",
+    load: async () => {
+      const all = await Promise.allSettled([companionNodeOf(node), topicsOf(node)]);
+      return all.flatMap((one) => (one.status === "fulfilled" ? one.value : []));
+    },
+  });
+  const variantsOf = async (
+    node: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+    asking: CoreClient = client,
+  ): Promise<RiverMenuEntry[]> => {
+    await VARIANT_ENTRIES.load();
+    if (atlas === null) return [];
+    const acts: VariantActs = {
+      open: (one, { drive }) => openViewer({ ...one, id: atlas.idOf(drive, one.id) }, path),
+      ...(shell === undefined || !mayChange
+        ? {}
+        : {
+            make: (at: readonly Place[]) => openActionDialog({ kind: "variant", node, places: at }),
+          }),
+    };
+    return (
+      (await VARIANT_ENTRIES.get()?.variantEntries(asking, onMap(atlas.placesOf(node.id)), acts)) ??
+      []
+    );
+  };
+  const laterEntry = (
+    node: GraphRiverNodeVm,
+    path?: readonly GraphRiverNodeVm[],
+  ): RiverMenuEntry => {
+    if (node.kind === "Collection" || node.source !== undefined) return topicEntry(node);
+    return {
+      kind: "later",
+      id: "file",
+      load: async () => {
+        await VARIANT_ENTRIES.load().catch(logRiverFailure);
+        const asking = VARIANT_ENTRIES.get()?.askingOnce(client) ?? client;
+        const all = await Promise.allSettled([
+          companionNodeOf(node, asking),
+          variantsOf(node, path, asking),
+          topicsOf(node, asking),
+        ]);
+        return all.flatMap((one) => (one.status === "fulfilled" ? one.value : []));
+      },
+    };
+  };
   const askAvailable = canAskAbout(shell?.conversation);
   const askEntry = (resolution: AskNodeResolution, id = "ask-about"): RiverMenuEntry[] => {
     if (!askAvailable || resolution.kind === "none") return [];

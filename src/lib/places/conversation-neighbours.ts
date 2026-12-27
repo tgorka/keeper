@@ -46,6 +46,8 @@ export const NEIGHBOURS_WATCH_REENUM_MS = 2_000;
 const NEIGHBOURS_WATCH_REENUM_MAX_MS = 30_000;
 /** Minimum absence before a window focus triggers a fresh neighbour read when not partial. */
 export const NEIGHBOURS_RETURN_MS = 10_000;
+/** Maximum lifetime of an ownerless stone <-> full-screen handoff before automatic cleanup. */
+export const NEIGHBOURS_HANDOFF_TTL_MS = 5_000;
 /** Browser event fired when local drive folder bindings change (`filesSetFolder`). */
 export const DRIVES_CHANGED_EVENT = "keeper:drives-changed";
 
@@ -332,6 +334,7 @@ function connectionSignature(state: CompanionState): string {
     state.status?.reason ?? null,
     state.told,
     localEnv,
+    state.active?.live ?? null,
   ]);
 }
 
@@ -345,7 +348,7 @@ function observeCompanionConnection(state: CompanionState, fire: boolean): void 
     lastConnectionSig = sig;
     connectionEpoch += 1;
     clearHandoff();
-    if (state.on !== true || state.status?.connected !== true) {
+    if (state.on !== true || state.status?.connected !== true || state.active?.live === false) {
       clearPendingPulls();
     }
     if (fire) {
@@ -684,16 +687,22 @@ interface CoordinatorRunner {
   enriched: CompanionNeighboursVm | null;
   lastFreshness: RowFreshnessStamp;
   coalesceTimer: ReturnType<typeof setTimeout> | null;
+  coalesceDeadlineMs: number | null;
   busyTimer: ReturnType<typeof setTimeout> | null;
+  busyDeadlineMs: number | null;
+  busyNextStep: 1 | 2 | null;
   unsubSessions: (() => void) | null;
   stopDrives: (() => void) | null;
   onFocus: (() => void) | null;
   scheduleRefresh(options?: RefreshOptions): void;
+  resumePending(freshnessChanged: boolean): void;
 }
 
 interface PresentationHandoff {
   readonly fromSurface: ObserverSurface;
   readonly runner: CoordinatorRunner;
+  readonly expiresAtMs: number;
+  readonly ttlTimer: ReturnType<typeof setTimeout>;
 }
 
 let nextRunnerId = 1;
@@ -703,7 +712,8 @@ let handoff: PresentationHandoff | null = null;
 
 function clearHandoff(): void {
   if (handoff !== null) {
-    handoff.runner.live = false;
+    clearTimeout(handoff.ttlTimer);
+    destroyRunner(handoff.runner);
     handoff = null;
   }
 }
@@ -717,6 +727,12 @@ function clearRunnerTimers(runner: CoordinatorRunner): void {
     clearTimeout(runner.busyTimer);
     runner.busyTimer = null;
   }
+}
+
+function clearRunnerDeadlines(runner: CoordinatorRunner): void {
+  runner.coalesceDeadlineMs = null;
+  runner.busyDeadlineMs = null;
+  runner.busyNextStep = null;
 }
 
 function stopStoneSideEffects(runner: CoordinatorRunner): void {
@@ -740,8 +756,18 @@ function stopFocusListener(runner: CoordinatorRunner): void {
 function destroyRunner(runner: CoordinatorRunner): void {
   runner.live = false;
   clearRunnerTimers(runner);
+  clearRunnerDeadlines(runner);
   stopStoneSideEffects(runner);
   stopFocusListener(runner);
+}
+
+function hasOutstandingRefresh(runner: CoordinatorRunner): boolean {
+  return (
+    runner.dirty ||
+    runner.fetchRev > runner.satisfiedRev ||
+    runner.coalesceDeadlineMs !== null ||
+    runner.busyDeadlineMs !== null
+  );
 }
 
 function activeStoneOwnerFor(runner: CoordinatorRunner): OwnerRecord | null {
@@ -827,22 +853,31 @@ function createManagedRunner(owner: OwnerRecord): {
     enriched: null,
     lastFreshness: owner.freshness,
     coalesceTimer: null,
+    coalesceDeadlineMs: null,
     busyTimer: null,
+    busyDeadlineMs: null,
+    busyNextStep: null,
     unsubSessions: null,
     stopDrives: null,
     onFocus: null,
     scheduleRefresh: () => {},
+    resumePending: () => {},
   };
 
   const scheduleBusyRetry = (nextStep: 1 | 2, delayMs: number) => {
     if (!runner.live || currentRunner !== runner || runner.busyTimer !== null) return;
+    const clamped = Math.max(0, delayMs);
+    runner.busyNextStep = nextStep;
+    runner.busyDeadlineMs = Date.now() + clamped;
     runner.busyTimer = setTimeout(() => {
       runner.busyTimer = null;
+      runner.busyDeadlineMs = null;
+      runner.busyNextStep = null;
       runFetch(nextStep);
-    }, delayMs);
+    }, clamped);
   };
 
-  const armCoalesce = () => {
+  const armCoalesce = (delayMs = NEIGHBOURS_COALESCE_MS) => {
     if (
       !runner.live ||
       currentRunner !== runner ||
@@ -852,10 +887,13 @@ function createManagedRunner(owner: OwnerRecord): {
     ) {
       return;
     }
+    const clamped = Math.max(0, delayMs);
+    runner.coalesceDeadlineMs = Date.now() + clamped;
     runner.coalesceTimer = setTimeout(() => {
       runner.coalesceTimer = null;
+      runner.coalesceDeadlineMs = null;
       runFetch(0);
-    }, NEIGHBOURS_COALESCE_MS);
+    }, clamped);
   };
 
   const scheduleRefresh = ({ invalidateDisplayed = false }: RefreshOptions = {}) => {
@@ -873,6 +911,28 @@ function createManagedRunner(owner: OwnerRecord): {
     armCoalesce();
   };
 
+  const resumePending = (freshnessChanged: boolean) => {
+    if (!runner.live || currentRunner !== runner) return;
+    if (freshnessChanged) {
+      runner.fetchRev += 1;
+      runner.dirty = true;
+    }
+    if (runner.inFlight) return;
+    if (runner.busyDeadlineMs !== null && runner.busyNextStep !== null) {
+      const remaining = Math.max(0, runner.busyDeadlineMs - Date.now());
+      scheduleBusyRetry(runner.busyNextStep, remaining);
+      return;
+    }
+    if (runner.coalesceDeadlineMs !== null) {
+      const remaining = Math.max(0, runner.coalesceDeadlineMs - Date.now());
+      armCoalesce(remaining);
+      return;
+    }
+    if (freshnessChanged || hasOutstandingRefresh(runner) || runner.partialNow) {
+      armCoalesce(NEIGHBOURS_COALESCE_MS);
+    }
+  };
+
   const runFetch = (retryStep: 0 | 1 | 2) => {
     if (
       !runner.live ||
@@ -886,6 +946,7 @@ function createManagedRunner(owner: OwnerRecord): {
       runner.dirty = true;
       return;
     }
+    clearRunnerDeadlines(runner);
     runner.inFlight = true;
     runner.dirty = false;
     const capturedRev = runner.fetchRev;
@@ -896,48 +957,112 @@ function createManagedRunner(owner: OwnerRecord): {
       (answer) => {
         runner.inFlight = false;
         const stillSameGeneration = capturedEnv === envVersion && capturedEpoch === connectionEpoch;
-        if (stillSameGeneration) {
+        if (!stillSameGeneration) return;
+
+        // Reject superseded completions BEFORE notifying, caching, or registering PR effects.
+        const superseded = capturedRev !== runner.fetchRev || runner.dirty;
+        if (!superseded) {
           notifyLocalObservation();
         }
-        if (!stillSameGeneration) return;
-        if (!runner.live) {
-          if (handoff?.runner === runner) {
-            runner.satisfiedRev = capturedRev;
-            runner.partialNow = answer.partial;
-            runner.enriched = answer;
+
+        const isCurrent = runner.live && currentRunner === runner;
+        const isHandoff = !runner.live && handoff?.runner === runner;
+        if (!isCurrent && !isHandoff) return;
+
+        if (superseded) {
+          runner.dirty = true;
+          if (isCurrent) {
+            armCoalesce();
+          } else if (runner.coalesceDeadlineMs === null && runner.busyDeadlineMs === null) {
+            runner.coalesceDeadlineMs = Date.now() + NEIGHBOURS_COALESCE_MS;
           }
           return;
         }
-        if (currentRunner !== runner) return;
-        if (capturedRev !== runner.fetchRev) {
-          armCoalesce();
-          return;
-        }
+
         runner.satisfiedRev = capturedRev;
         runner.partialNow = answer.partial;
         runner.enriched = answer;
-        deliverToStone(runner, {
-          of: runner.identity,
-          env: runner.env,
-          enriched: answer,
-          partial: answer.partial,
-        });
+        clearRunnerDeadlines(runner);
+
+        if (isCurrent) {
+          deliverToStone(runner, {
+            of: runner.identity,
+            env: runner.env,
+            enriched: answer,
+            partial: answer.partial,
+          });
+        }
       },
       (raw: unknown) => {
         runner.inFlight = false;
-        if (
-          !runner.live ||
-          currentRunner !== runner ||
-          capturedEnv !== envVersion ||
-          capturedEpoch !== connectionEpoch
-        ) {
-          if (isAuthorityLossError(raw) && handoff?.runner === runner) {
+        const stillSameGeneration = capturedEnv === envVersion && capturedEpoch === connectionEpoch;
+        if (!stillSameGeneration) return;
+        const isCurrent = runner.live && currentRunner === runner;
+        const isHandoff = !runner.live && handoff?.runner === runner;
+        if (!isCurrent && !isHandoff) return;
+
+        if (isAuthorityLossError(raw)) {
+          clearRunnerTimers(runner);
+          clearRunnerDeadlines(runner);
+          runner.dirty = false;
+          runner.partialNow = false;
+          runner.enriched = null;
+          runner.satisfiedRev = runner.fetchRev;
+          if (isHandoff) {
             clearHandoff();
+          } else {
+            deliverToStone(runner, null);
           }
           return;
         }
         if (isBusyRefusal(raw)) {
           runner.partialNow = true;
+          const superseded = runner.dirty || capturedRev !== runner.fetchRev;
+          const shouldRetry =
+            retryStep === 0 ||
+            retryStep === 1 ||
+            superseded ||
+            runner.fetchRev > runner.satisfiedRev;
+          const nextStep: 1 | 2 = retryStep === 0 ? 1 : retryStep === 1 ? 2 : superseded ? 1 : 2;
+          const nextDelay =
+            retryStep === 0
+              ? NEIGHBOURS_BUSY_RETRY_MS
+              : retryStep === 1
+                ? NEIGHBOURS_IDENTITY_RETRY_MS
+                : superseded
+                  ? NEIGHBOURS_BUSY_RETRY_MS
+                  : NEIGHBOURS_SUSTAINED_RETRY_MS;
+          if (isCurrent) {
+            const stone = activeStoneOwnerFor(runner);
+            stone?.setStoneState?.({
+              of: runner.identity,
+              env: runner.env,
+              enriched: runner.enriched,
+              partial: true,
+            });
+            if (shouldRetry) {
+              if (retryStep === 2 && superseded) runner.dirty = false;
+              scheduleBusyRetry(nextStep, nextDelay);
+            }
+          } else if (shouldRetry) {
+            runner.busyNextStep = nextStep;
+            runner.busyDeadlineMs = Date.now() + nextDelay;
+          }
+          return;
+        }
+        logCodeOnly("places.conversation.neighbours", raw);
+        if (capturedRev !== runner.fetchRev || runner.dirty) {
+          runner.dirty = true;
+          if (isCurrent) {
+            armCoalesce();
+          } else if (runner.coalesceDeadlineMs === null && runner.busyDeadlineMs === null) {
+            runner.coalesceDeadlineMs = Date.now() + NEIGHBOURS_COALESCE_MS;
+          }
+          return;
+        }
+        runner.satisfiedRev = capturedRev;
+        runner.partialNow = true;
+        if (isCurrent) {
           const stone = activeStoneOwnerFor(runner);
           stone?.setStoneState?.({
             of: runner.identity,
@@ -945,47 +1070,13 @@ function createManagedRunner(owner: OwnerRecord): {
             enriched: runner.enriched,
             partial: true,
           });
-          if (retryStep === 0) {
-            scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
-          } else if (retryStep === 1) {
-            scheduleBusyRetry(2, NEIGHBOURS_IDENTITY_RETRY_MS);
-          } else if (runner.dirty || capturedRev !== runner.fetchRev) {
-            runner.dirty = false;
-            scheduleBusyRetry(1, NEIGHBOURS_BUSY_RETRY_MS);
-          } else if (runner.fetchRev > runner.satisfiedRev) {
-            scheduleBusyRetry(2, NEIGHBOURS_SUSTAINED_RETRY_MS);
-          }
-          return;
         }
-        logCodeOnly("places.conversation.neighbours", raw);
-        if (isAuthorityLossError(raw)) {
-          clearRunnerTimers(runner);
-          clearHandoff();
-          runner.dirty = false;
-          runner.partialNow = false;
-          runner.enriched = null;
-          runner.satisfiedRev = runner.fetchRev;
-          deliverToStone(runner, null);
-          return;
-        }
-        if (capturedRev !== runner.fetchRev) {
-          armCoalesce();
-          return;
-        }
-        runner.satisfiedRev = capturedRev;
-        runner.partialNow = true;
-        const stone = activeStoneOwnerFor(runner);
-        stone?.setStoneState?.({
-          of: runner.identity,
-          env: runner.env,
-          enriched: runner.enriched,
-          partial: true,
-        });
       },
     );
   };
 
   runner.scheduleRefresh = scheduleRefresh;
+  runner.resumePending = resumePending;
   return { runner, startNow: () => runFetch(0) };
 }
 
@@ -1055,14 +1146,25 @@ function reconcileCoordinator(departingSurface?: ObserverSurface): void {
     if (currentRunner !== null) {
       const departing = currentRunner;
       currentRunner = null;
+      // Clear active JS timers without discarding pending refresh debt or cooldown deadlines.
       clearRunnerTimers(departing);
       stopStoneSideEffects(departing);
       stopFocusListener(departing);
       departing.live = false;
+      clearHandoff();
       if (departingSurface !== undefined) {
-        handoff = { fromSurface: departingSurface, runner: departing };
+        const expiresAtMs = Date.now() + NEIGHBOURS_HANDOFF_TTL_MS;
+        const ttlTimer = setTimeout(() => {
+          if (handoff?.runner === departing) clearHandoff();
+        }, NEIGHBOURS_HANDOFF_TTL_MS);
+        handoff = {
+          fromSurface: departingSurface,
+          runner: departing,
+          expiresAtMs,
+          ttlTimer,
+        };
       } else {
-        clearHandoff();
+        destroyRunner(departing);
       }
     }
     return;
@@ -1077,8 +1179,12 @@ function reconcileCoordinator(departingSurface?: ObserverSurface): void {
   ) {
     ensureFocusListener(currentRunner);
     ensureStoneSideEffects(currentRunner);
+    const changed = freshnessMoved(currentRunner.lastFreshness, owner.freshness);
+    currentRunner.lastFreshness = owner.freshness;
+    const upToDate = !changed && !hasOutstandingRefresh(currentRunner);
     if (
       owner.surface === "stone" &&
+      upToDate &&
       (currentRunner.enriched !== null || currentRunner.partialNow)
     ) {
       deliverToStone(currentRunner, {
@@ -1088,11 +1194,8 @@ function reconcileCoordinator(departingSurface?: ObserverSurface): void {
         partial: currentRunner.partialNow,
       });
     }
-    if (freshnessMoved(currentRunner.lastFreshness, owner.freshness)) {
-      currentRunner.lastFreshness = owner.freshness;
+    if (changed) {
       currentRunner.scheduleRefresh({ invalidateDisplayed: false });
-    } else {
-      currentRunner.lastFreshness = owner.freshness;
     }
     return;
   }
@@ -1105,30 +1208,36 @@ function reconcileCoordinator(departingSurface?: ObserverSurface): void {
   // Case 2: Cross-surface presentation handoff (`stone <-> fullscreen`) for the exact same conversation.
   if (
     handoff !== null &&
+    Date.now() <= handoff.expiresAtMs &&
     handoff.fromSurface !== owner.surface &&
     handoff.runner.identity === owner.identity &&
     handoff.runner.env === owner.env &&
     handoff.runner.epoch === owner.epoch
   ) {
     const adopted = handoff.runner;
+    clearTimeout(handoff.ttlTimer);
     handoff = null;
     adopted.live = true;
     currentRunner = adopted;
     ensureFocusListener(adopted);
     ensureStoneSideEffects(adopted);
-    if (owner.surface === "stone" && (adopted.enriched !== null || adopted.partialNow)) {
-      deliverToStone(adopted, {
-        of: adopted.identity,
-        env: adopted.env,
-        enriched: adopted.enriched,
-        partial: adopted.partialNow,
-      });
-    }
     const changed = freshnessMoved(adopted.lastFreshness, owner.freshness);
     adopted.lastFreshness = owner.freshness;
-    if (changed || (!adopted.inFlight && adopted.partialNow)) {
-      adopted.scheduleRefresh({ invalidateDisplayed: false });
+    const upToDate = !changed && !hasOutstandingRefresh(adopted);
+    if (owner.surface === "stone") {
+      if (upToDate && (adopted.enriched !== null || adopted.partialNow)) {
+        deliverToStone(adopted, {
+          of: adopted.identity,
+          env: adopted.env,
+          enriched: adopted.enriched,
+          partial: adopted.partialNow,
+        });
+      } else {
+        // Pending refresh debt or superseded state: never reinstall obsolete PRs before fresh read lands.
+        clearPendingPulls();
+      }
     }
+    adopted.resumePending(changed);
     return;
   }
 

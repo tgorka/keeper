@@ -42,6 +42,7 @@ import {
   lookupPendingPull,
   NEIGHBOURS_BUSY_RETRY_MS,
   NEIGHBOURS_COALESCE_MS,
+  NEIGHBOURS_HANDOFF_TTL_MS,
   NEIGHBOURS_IDENTITY_RETRY_MS,
   NEIGHBOURS_SUSTAINED_RETRY_MS,
   NEIGHBOURS_WATCH_REENUM_MS,
@@ -2151,6 +2152,337 @@ describe("the feed", () => {
       "https://github.com/tgorka/keeper/pull/91",
     );
 
+    stone.unmount();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+  });
+
+  it("S8: preserves pending refresh debt and cooldown across stone <-> full-screen switches in both directions without stale PRs or shelf bumps", async () => {
+    vi.useFakeTimers();
+
+    function FullScreenHost() {
+      useFullScreenConversationObserver();
+      return null;
+    }
+
+    const oldPayload: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-old",
+          title: "old.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 10 }],
+      partial: false,
+    };
+    const freshAfterStoneToFull: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-fresh-1",
+          title: "fresh1.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 20 }],
+      partial: false,
+    };
+    const freshAfterFullToStone: CompanionNeighboursVm = {
+      nodes: [
+        {
+          server: "https://hq.example",
+          domain: "harbor",
+          nodeId: "n-fresh-2",
+          title: "fresh2.ts",
+          kind: "changed",
+        },
+      ],
+      pulls: [{ repository: "tgorka/keeper", number: 30 }],
+      partial: false,
+    };
+
+    neighboursCall
+      .mockResolvedValueOnce(oldPayload)
+      .mockResolvedValueOnce(freshAfterStoneToFull)
+      .mockResolvedValueOnce(freshAfterFullToStone);
+
+    companionStore.setState({
+      active: companionPage([row("t-a", { updatedAtMs: 100 })], { revision: 1 }),
+    });
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const stone = render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(1);
+    expect(lookupPendingPull("pr:tgorka/keeper#10")?.url).toBe(
+      "https://github.com/tgorka/keeper/pull/10",
+    );
+
+    // Direction 1: Stone -> Full screen DURING cooldown after updatedAtMs bump (same revision).
+    const revBefore = companionStore.getState().active?.revision;
+    const obsBefore = getLocalObservationRevision();
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { updatedAtMs: 200 })], { revision: 1 }),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      showPlaces([]);
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+    });
+    const fullScreen = render(<FullScreenHost />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS - 101);
+    });
+    // Cooldown deadline preserved: still 1 fetch 1 ms before deadline, zero PRs in full screen!
+    expect(neighboursCall).toHaveBeenCalledTimes(1);
+    expect(lookupPendingPull("pr:tgorka/keeper#10")).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    // Exactly 1 trailing fetch fires at the preserved cooldown deadline!
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+    expect(getLocalObservationRevision()).toBe(obsBefore + 1);
+    expect(companionStore.getState().active?.revision).toBe(revBefore);
+    expect(lookupPendingPull("pr:tgorka/keeper#10")).toBeNull();
+    expect(lookupPendingPull("pr:tgorka/keeper#20")).toBeNull();
+
+    // Direction 2: Full screen -> Stone DURING cooldown after updatedAtMs bump (same revision).
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { updatedAtMs: 300 })], { revision: 1 }),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+
+    fullScreen.unmount();
+    act(() => {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      showPlaces(["conversation"]);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // Refresh debt is pending: old PR #20 MUST NOT be installed on the stone before trailing read lands!
+    expect(lookupPendingPull("pr:tgorka/keeper#20")).toBeNull();
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS - 101);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(3);
+    expect(companionStore.getState().active?.revision).toBe(revBefore);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-fresh-2")).toBe(true);
+    expect(lookupPendingPull("pr:tgorka/keeper#20")).toBeNull();
+    expect(lookupPendingPull("pr:tgorka/keeper#30")?.url).toBe(
+      "https://github.com/tgorka/keeper/pull/30",
+    );
+
+    stone.unmount();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+  });
+
+  it("S8: rejects older in-flight completions during handoff before caching or registering PRs, and bounds ownerless handoff TTL", async () => {
+    vi.useFakeTimers();
+
+    function FullScreenHost() {
+      useFullScreenConversationObserver();
+      return null;
+    }
+
+    let resolveOlderFirst!: (vm: CompanionNeighboursVm) => void;
+    let resolveOlderSecond!: (vm: CompanionNeighboursVm) => void;
+    neighboursCall
+      .mockImplementationOnce(
+        () =>
+          new Promise<CompanionNeighboursVm>((resolve) => {
+            resolveOlderFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        nodes: [
+          {
+            server: "https://hq.example",
+            domain: "harbor",
+            nodeId: "n-fresh-fs",
+            title: "fresh-fs.ts",
+            kind: "changed",
+          },
+        ],
+        pulls: [{ repository: "tgorka/keeper", number: 52 }],
+        partial: false,
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise<CompanionNeighboursVm>((resolve) => {
+            resolveOlderSecond = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        nodes: [
+          {
+            server: "https://hq.example",
+            domain: "harbor",
+            nodeId: "n-fresh-stone",
+            title: "fresh-stone.ts",
+            kind: "changed",
+          },
+        ],
+        pulls: [{ repository: "tgorka/keeper", number: 62 }],
+        partial: false,
+      });
+
+    companionStore.setState({
+      active: companionPage([row("t-a", { updatedAtMs: 100 })], { revision: 1 }),
+    });
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    const stone = render(<ConversationPlace />);
+    act(() => {
+      showPlaces(["conversation"]);
+      lives("t-a");
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(1);
+
+    // Bump updatedAtMs while Fetch #1 is in flight, then depart stone into handoff.
+    const revBefore = companionStore.getState().active?.revision;
+    const obsBefore = getLocalObservationRevision();
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { updatedAtMs: 200 })], { revision: 1 }),
+      });
+    });
+    act(() => {
+      showPlaces([]);
+    });
+
+    // Older Fetch #1 completes DURING the ownerless handoff gap -> must be rejected BEFORE caching!
+    await act(async () => {
+      resolveOlderFirst({
+        nodes: [
+          {
+            server: "https://hq.example",
+            domain: "harbor",
+            nodeId: "n-stale-1",
+            title: "stale1.ts",
+            kind: "changed",
+          },
+        ],
+        pulls: [{ repository: "tgorka/keeper", number: 51 }],
+        partial: false,
+      });
+      await Promise.resolve();
+    });
+    expect(getLocalObservationRevision()).toBe(obsBefore);
+    expect(lookupPendingPull("pr:tgorka/keeper#51")).toBeNull();
+
+    // Full screen adopts handoff -> runs 1 trailing fetch, registers ZERO PRs, no shelf bump!
+    act(() => {
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+    });
+    const fullScreen = render(<FullScreenHost />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(2);
+    expect(getLocalObservationRevision()).toBe(obsBefore + 1);
+    expect(companionStore.getState().active?.revision).toBe(revBefore);
+    expect(lookupPendingPull("pr:tgorka/keeper#51")).toBeNull();
+    expect(lookupPendingPull("pr:tgorka/keeper#52")).toBeNull();
+
+    // Now test reverse: trigger Fetch #3 in full screen, supersede it, depart to handoff,
+    // resolve older Fetch #3 in gap, mount stone -> stale PR #61 NEVER registered, trailing Fetch #4 delivers PR #62!
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { updatedAtMs: 300 })], { revision: 1 }),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(3);
+
+    act(() => {
+      companionStore.setState({
+        active: companionPage([row("t-a", { updatedAtMs: 400 })], { revision: 1 }),
+      });
+    });
+    fullScreen.unmount();
+
+    await act(async () => {
+      resolveOlderSecond({
+        nodes: [],
+        pulls: [{ repository: "tgorka/keeper", number: 61 }],
+        partial: false,
+      });
+      await Promise.resolve();
+    });
+    expect(lookupPendingPull("pr:tgorka/keeper#61")).toBeNull();
+
+    act(() => {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      showPlaces(["conversation"]);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(lookupPendingPull("pr:tgorka/keeper#61")).toBeNull();
+    expect(lookupPendingPull("pr:tgorka/keeper#52")).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_COALESCE_MS);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(4);
+    expect(companionStore.getState().active?.revision).toBe(revBefore);
+    expect(place()?.face.links.some(({ id }) => id === "changed:harbor:n-fresh-stone")).toBe(true);
+    expect(lookupPendingPull("pr:tgorka/keeper#61")).toBeNull();
+    expect(lookupPendingPull("pr:tgorka/keeper#62")?.url).toBe(
+      "https://github.com/tgorka/keeper/pull/62",
+    );
+
+    // Ownerless handoff TTL expiry: unmounting stone and waiting past TTL cleans up handoff,
+    // so mounting full screen later starts a fresh fetch (count -> 5).
+    neighboursCall.mockResolvedValueOnce(EMPTY_NEIGHBOURS);
+    act(() => {
+      showPlaces([]);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(NEIGHBOURS_HANDOFF_TTL_MS + 10);
+    });
+    act(() => {
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+    });
+    const freshFullScreen = render(<FullScreenHost />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(neighboursCall).toHaveBeenCalledTimes(5);
+
+    freshFullScreen.unmount();
     stone.unmount();
     primaryViewStore.setState({ view: RIVER_VIEW });
   });

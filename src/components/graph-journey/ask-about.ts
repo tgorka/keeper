@@ -7,13 +7,16 @@
  */
 import { logFailure } from "@/lib/failure";
 import {
+  ABOUT_SECTION_TITLE,
   ASK_ABOUT,
   ASK_ABOUT_FILE,
+  ASK_HANDOFF_NAME,
   ASKS_WITHIN_MS,
   askAboutHint,
   canAskAbout,
   claimAskToken,
   isAskingAbout,
+  nextAskActionId,
   ownsAskToken,
   releaseAskToken,
   resetAskAboutForTest,
@@ -22,8 +25,10 @@ import {
 import type { JourneyConversationShell, TalkSubject } from "./shell-port";
 
 export {
+  ABOUT_SECTION_TITLE,
   ASK_ABOUT,
   ASK_ABOUT_FILE,
+  ASK_HANDOFF_NAME,
   ASKS_WITHIN_MS,
   askAboutHint,
   canAskAbout,
@@ -90,7 +95,9 @@ function logAskCode(raw: unknown): void {
     record !== null && typeof record.reason === "string" && ALLOWED_REASONS.has(record.reason)
       ? `/${record.reason}`
       : "";
-  logAskFailure(new Error(`${code}${reason}`));
+  const err = new Error(`${code}${reason}`);
+  err.stack = undefined;
+  logAskFailure(err);
 }
 
 function fixedAskRefusal(raw: unknown): string {
@@ -101,14 +108,25 @@ function fixedAskRefusal(raw: unknown): string {
   return typeof reason === "string" && reason in REASON_COPY ? REASON_COPY[reason] : ASK_NOT_OPENED;
 }
 
+export type AskSettledOutcome = "opened" | "failed" | "timed_out" | "cancelled";
+
 export interface AskAboutOptions {
   /** Pre-claimed single-flight token (e.g. held across lazy chunk load). */
   token?: symbol;
+  /** Monotonic action id scoped to this single Ask attempt. */
+  actionId?: number;
+  /**
+   * Returns `false` if this Ask was superseded, blurred, lost focus/ownership, changed visit,
+   * changed authority generation, lost target validity, or had an intervening file edit.
+   */
+  isCurrent?(): boolean;
   /**
    * Optional async pre-flight check (e.g. open-file leave guard + post-guard validation) run under
    * the shared single-flight token before native IPC. Returning `false` aborts without refusal.
    */
   beforeAsk?(): Promise<boolean>;
+  /** Called once when the attempt settles so caller-scoped transition state can clean up. */
+  onSettled?(outcome: AskSettledOutcome): void;
 }
 
 /**
@@ -126,21 +144,30 @@ export function askAbout(
   const mine =
     borrowed !== undefined ? (ownsAskToken(borrowed) ? borrowed : null) : claimAskToken();
   if (mine === null) return false;
+  const actionId = options?.actionId ?? nextAskActionId();
+  if (options?.isCurrent?.() === false) {
+    releaseAskToken(mine);
+    options.onSettled?.("cancelled");
+    return false;
+  }
   if (!canAskAbout(conversation)) {
     releaseAskToken(mine);
+    options?.onSettled?.("failed");
     if (conversation?.ask !== undefined) refuse(ASK_UNAVAILABLE);
     return false;
   }
   const askFn = conversation?.ask;
   if (askFn === undefined) {
     releaseAskToken(mine);
+    options?.onSettled?.("cancelled");
     return false;
   }
 
   let expired = false;
   let finished = false;
+  let cancelledBeforeIpc = false;
   let late: ReturnType<typeof setTimeout> | null = null;
-  const finish = () => {
+  const finish = (outcome: AskSettledOutcome) => {
     if (finished) return;
     finished = true;
     if (late !== null) {
@@ -148,46 +175,61 @@ export function askAbout(
       late = null;
     }
     releaseAskToken(mine);
+    options?.onSettled?.(outcome);
+  };
+  const checkCurrent = () => {
+    const ok = !expired && !finished && ownsAskToken(mine) && options?.isCurrent?.() !== false;
+    if (!ok) cancelledBeforeIpc = true;
+    return ok;
   };
   const fail = (raw: unknown) => {
     const active = !expired && ownsAskToken(mine);
-    finish();
+    const stillCurrent = active && !cancelledBeforeIpc;
+    finish(stillCurrent ? "failed" : "cancelled");
     if (!active) return;
-    conversation?.discardPendingDraft?.();
+    conversation?.discardPendingDraft?.(actionId);
     logAskCode(raw);
-    refuse(fixedAskRefusal(raw));
+    if (stillCurrent) refuse(fixedAskRefusal(raw));
   };
 
   const invokeAsk = () => {
-    if (expired || !ownsAskToken(mine)) {
-      finish();
+    if (!checkCurrent()) {
+      finish("cancelled");
       return;
     }
     if (!canAskAbout(conversation)) {
-      finish();
+      finish("failed");
       refuse(ASK_UNAVAILABLE);
       return;
     }
     late = setTimeout(() => {
       if (finished || !ownsAskToken(mine)) return;
       expired = true;
-      finish();
-      conversation?.discardPendingDraft?.();
+      finish("timed_out");
+      conversation?.discardPendingDraft?.(actionId);
       refuse(ASK_TIMED_OUT);
     }, ASKS_WITHIN_MS);
     let promise: Promise<boolean>;
     try {
-      promise = Promise.resolve(askFn(subject));
+      promise = Promise.resolve(askFn(subject, { actionId, isCurrent: checkCurrent }));
     } catch (raw: unknown) {
       fail(raw);
       return;
     }
     promise.then((opened) => {
       const active = !expired && ownsAskToken(mine);
-      finish();
-      if (!active || opened) return;
-      conversation?.discardPendingDraft?.();
-      refuse(ASK_NOT_OPENED);
+      if (!active) {
+        finish("cancelled");
+        return;
+      }
+      if (opened) {
+        finish("opened");
+        return;
+      }
+      const stillCurrent = !cancelledBeforeIpc;
+      finish(stillCurrent ? "failed" : "cancelled");
+      conversation?.discardPendingDraft?.(actionId);
+      if (stillCurrent) refuse(ASK_NOT_OPENED);
     }, fail);
   };
 
@@ -203,8 +245,8 @@ export function askAbout(
     return true;
   }
   guard.then((allowed) => {
-    if (expired || !ownsAskToken(mine) || !allowed) {
-      finish();
+    if (!checkCurrent() || !allowed) {
+      finish("cancelled");
       return;
     }
     invokeAsk();

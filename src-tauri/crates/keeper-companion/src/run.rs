@@ -73,6 +73,7 @@ impl Companion {
     pub async fn stop(&self, running: Running) {
         let Running { stop, tasks } = running;
         stop.send_replace(true);
+        self.bump_switch_generation();
         let _hold = self.neighbours.hold_fence_and_clear(CompanionReason::Off);
         self.about_node.cancel_off();
         neighbours::stopped(self);

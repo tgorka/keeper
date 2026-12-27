@@ -30,11 +30,12 @@ use keeper_hq_client::Hq;
 use keeper_link_api::{Link, Resource};
 use keeper_ports::companion::{
     is_forbidden_subject_escape, AboutDriveCandidate, AboutDriveError, AboutDriveRelation,
-    AboutDriveReply, AboutDriveTarget, AboutSavedSelf, BoxFuture, Clock, CompanionServer, Consent,
-    ConsentScope, DriveError, DriveFacts, Drives, History, NeighbourDriveQuery,
-    NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest, NeighbourNoteTarget, Redacted,
-    Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode, SecretError, Secrets, SessionFile,
-    StoreError, Switch, Written, ABOUT_SUBJECT_MAX_BYTES,
+    AboutDriveReply, AboutDriveTarget, AboutSavedSelf, AboutSubjectLink, BoxFuture, Clock,
+    CompanionServer, Consent, ConsentScope, DriveError, DriveFacts, Drives, History,
+    NeighbourDriveQuery, NeighbourDriveReply, NeighbourFileRequest, NeighbourNoteRequest,
+    NeighbourNoteTarget, Redacted, Redactor, ResolvedNeighbourKind, ResolvedNeighbourNode,
+    ResolvedNeighbourSubject, SecretError, Secrets, SessionFile, StoreError, Switch, Written,
+    ABOUT_SUBJECT_MAX_BYTES,
 };
 use keeper_ports::{Replica, ReplicaError, Source};
 use keeper_runtime_api::Module;
@@ -560,6 +561,12 @@ impl Switch for StateSwitch {
             }
         })
     }
+
+    fn generation(&self) -> u64 {
+        self.0
+            .and_then(StateSlot::get)
+            .map_or(0, |store| store.switch_generation())
+    }
 }
 
 #[must_use]
@@ -829,6 +836,9 @@ impl History for StateHistory {
 type BoundHq = (Arc<dyn Shell>, Arc<Hq>);
 
 #[cfg(test)]
+type TestAboutMapResult = Result<(HashMap<String, Vec<String>>, bool, usize), AboutDriveError>;
+
+#[cfg(test)]
 type AfterMarkerHook = Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(test)]
@@ -850,6 +860,25 @@ const ABOUT_MAP_MAX_ASSOCIATIONS: usize = 1_024;
 const ABOUT_MAP_MAX_RAM_BYTES: usize = 256 * 1024;
 /// Maximum total projected bytes read across one cold `t3_about` map pass (4 MiB).
 const ABOUT_MAP_MAX_PROJECTED_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum projected UTF-8 byte length of `id` crossing the replica port in a
+/// `t3_about` scan batch (every valid ULID is 26 bytes; S3).
+const ABOUT_MAX_PROJECTED_ID_BYTES: usize = 128;
+/// Maximum projected UTF-8 byte length of a `t3_about` JSON array crossing the
+/// replica port (8 KiB; S3).
+const ABOUT_MAX_PROJECTED_ARRAY_BYTES: usize = 8_192;
+/// Conservative per-row port framing overhead charged alongside JSON-encoded
+/// `id` and `t3_about` bytes so batch `LIMIT` never allows a page to overshoot
+/// 4 MiB (S3).
+const ABOUT_ROW_OVERHEAD_BYTES: usize = 64;
+/// Worst-case JSON-encoded port bytes of a single row in `build_about_metadata_map`:
+/// `id` (`<= 128` bytes, worst-case 6x control escaping = 768) + `t3_about`
+/// (`<= 8,192` bytes of valid SQLite JSON text, worst-case 2x quote/backslash
+/// escaping = 16,384) + framing overhead (`64`) = `17,216` bytes (S3).
+const ABOUT_MAX_PER_ROW_PROJECTED_BYTES: usize = ABOUT_MAX_PROJECTED_ID_BYTES * 6
+    + ABOUT_MAX_PROJECTED_ARRAY_BYTES * 2
+    + ABOUT_ROW_OVERHEAD_BYTES;
+/// Conservative per-heap-allocation overhead charged for retained RAM accounting (S3).
+const ABOUT_ALLOC_OVERHEAD: usize = 16;
 /// Minimum cooldown between `t3_about` map rebuilds for the same source during
 /// churn (5 seconds): during cooldown return verified edges/live with `partial = true`,
 /// never stale metadata.
@@ -965,6 +994,8 @@ struct HqDrives {
     /// per-source rebuild cooldown; never held across replica or disk I/O.
     about_map: std::sync::Mutex<AboutMapCache>,
     #[cfg(test)]
+    extra_hqs: RwLock<Vec<Arc<Hq>>>,
+    #[cfg(test)]
     after_marker_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
     #[cfg(test)]
     before_record_mount_hook: std::sync::Mutex<Option<AfterMarkerHook>>,
@@ -988,6 +1019,8 @@ impl Default for HqDrives {
             last_keyed_gen: AtomicU64::new(keeper_keyed::generation()),
             mount_obs: std::sync::Mutex::new(MountObservationState::default()),
             about_map: std::sync::Mutex::new(AboutMapCache::default()),
+            #[cfg(test)]
+            extra_hqs: RwLock::new(Vec::new()),
             #[cfg(test)]
             after_marker_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1013,6 +1046,86 @@ impl HqDrives {
         self.binding_gen.fetch_add(1, Ordering::SeqCst);
         drop(guard);
         self.clear_about_map_all();
+    }
+
+    #[cfg(test)]
+    fn set_extra_hqs(&self, extra: Vec<Arc<Hq>>) {
+        *self
+            .extra_hqs
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = extra;
+        self.binding_gen.fetch_add(1, Ordering::SeqCst);
+        self.clear_about_map_all();
+    }
+
+    #[cfg(test)]
+    fn test_build_about_metadata_map(
+        &self,
+        replica: Arc<dyn Replica>,
+        domain: &str,
+        cancelled: &AtomicBool,
+    ) -> TestAboutMapResult {
+        let source = Source {
+            database: domain.to_owned(),
+            actor: "test-actor".to_owned(),
+            client: "test-client".to_owned(),
+            replica,
+        };
+        let (by_uri, partial) = self.build_about_metadata_map(&source, cancelled)?;
+        let retained = about_map_retained_bytes(&by_uri);
+        Ok((by_uri, partial, retained))
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn test_verify_about_candidates(
+        replica: Arc<dyn Replica>,
+        server: &str,
+        domain: &str,
+        target_node_id: &str,
+        target_uri: &str,
+        target_drive_id: Option<&str>,
+        about_ids: &[String],
+        edge_ids: &[String],
+        cancelled: &AtomicBool,
+    ) -> Result<(Vec<AboutDriveCandidate>, bool), AboutDriveError> {
+        let source = Source {
+            database: domain.to_owned(),
+            actor: "test-actor".to_owned(),
+            client: "test-client".to_owned(),
+            replica,
+        };
+        let manifest = ManifestView::new(source.clone()).without_logs();
+        let labelled = manifest
+            .labelled_entries()
+            .map_err(|_| AboutDriveError::Unavailable)?;
+        let drives: Vec<String> = manifest
+            .person_drives()
+            .map_err(|_| AboutDriveError::Unavailable)?
+            .into_iter()
+            .filter(|name| !is_reserved_drive(name))
+            .collect();
+        let open = OpenDomain {
+            server: server.to_owned(),
+            domain: domain.to_owned(),
+            source,
+            manifest,
+            labelled,
+            drives,
+            held_mounts: Vec::new(),
+        };
+        let mut partial = false;
+        let candidates = verify_about_candidates(
+            &open,
+            target_node_id,
+            target_uri,
+            target_drive_id,
+            about_ids,
+            edge_ids,
+            cancelled,
+            &mut partial,
+        )?;
+        Ok((candidates, partial))
     }
 
     fn about_now_ms(&self) -> u64 {
@@ -1320,13 +1433,37 @@ impl HqDrives {
         let mut mount_hasher = Sha256::new();
         mount_hasher.update(b"MOUNT");
         feed_bytes(&mut mount_hasher, b"S", server.as_bytes());
-        let mut sources = hq_before.sources();
-        sources.sort_by(|a, b| {
-            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
-        });
-        let mut domains = Vec::with_capacity(sources.len());
-        let mut captured_states = Vec::with_capacity(sources.len());
-        for source in sources {
+
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut hq_list: Vec<(Arc<Hq>, String)> = vec![(Arc::clone(&hq_before), server.clone())];
+        #[cfg(test)]
+        {
+            let extras = self
+                .extra_hqs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            for extra in extras {
+                let extra_srv = extra.status().borrow().server.clone().unwrap_or_default();
+                feed(&mut hasher, b"X", extra_srv.as_bytes());
+                hq_list.push((extra, extra_srv));
+            }
+        }
+
+        let mut all_sources: Vec<(Arc<Hq>, String, Source)> = Vec::new();
+        for (hq_ref, hq_srv) in &hq_list {
+            let mut sources = hq_ref.sources();
+            sources.sort_by(|a, b| {
+                (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+            });
+            for source in sources {
+                all_sources.push((Arc::clone(hq_ref), hq_srv.clone(), source));
+            }
+        }
+
+        let mut domains = Vec::with_capacity(all_sources.len());
+        let mut captured_states = Vec::with_capacity(all_sources.len());
+        for (hq_ref, hq_srv, source) in all_sources {
             if keeper_keyed::generation() != keyed_gen_before {
                 let _ = self.sync_keyed_generation();
                 return None;
@@ -1338,7 +1475,14 @@ impl HqDrives {
                 return None;
             }
             let state = source.replica.state();
-            captured_states.push((source.clone(), state.rows, state.outbox));
+            captured_states.push((
+                Arc::clone(&hq_ref),
+                hq_srv.clone(),
+                source.clone(),
+                state.rows,
+                state.outbox,
+            ));
+            feed(&mut hasher, b"V", hq_srv.as_bytes());
             feed(&mut hasher, b"D", source.database.as_bytes());
             feed(&mut hasher, b"A", source.actor.as_bytes());
             feed(&mut hasher, b"C", source.client.as_bytes());
@@ -1349,7 +1493,7 @@ impl HqDrives {
                     .unwrap_or(u64::MAX)
                     .to_le_bytes(),
             );
-            let drives_state = match hq_before.files_state(&source.database) {
+            let drives_state = match hq_ref.files_state(&source.database) {
                 Some((files_server, state_dir)) => {
                     let layout = Layout::under(&state_dir);
                     if keeper_keyed::is_dir_shut(&state_dir) {
@@ -1436,6 +1580,8 @@ impl HqDrives {
                 }
             };
             domains.push(DomainSnapshot {
+                hq: hq_ref,
+                server: hq_srv,
                 source,
                 drives_state,
             });
@@ -1482,23 +1628,47 @@ impl HqDrives {
         if server_after != server {
             return None;
         }
-        let mut sources_after = hq_after.sources();
-        sources_after.sort_by(|a, b| {
-            (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
-        });
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut hq_list_after: Vec<(Arc<Hq>, String)> = vec![(Arc::clone(&hq_after), server_after)];
+        #[cfg(test)]
+        {
+            let extras = self
+                .extra_hqs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            for extra in extras {
+                let extra_srv = extra.status().borrow().server.clone().unwrap_or_default();
+                hq_list_after.push((extra, extra_srv));
+            }
+        }
+        let mut sources_after: Vec<(Arc<Hq>, String, Source)> = Vec::new();
+        for (hq_ref, hq_srv) in &hq_list_after {
+            let mut sources = hq_ref.sources();
+            sources.sort_by(|a, b| {
+                (&a.database, &a.actor, &a.client).cmp(&(&b.database, &b.actor, &b.client))
+            });
+            for source in sources {
+                sources_after.push((Arc::clone(hq_ref), hq_srv.clone(), source));
+            }
+        }
         if sources_after.len() != captured_states.len() {
             return None;
         }
-        for (source_after, (source_before, rows_before, outbox_before)) in
-            sources_after.iter().zip(&captured_states)
+        for (
+            (hq_ref_after, srv_after, source_after),
+            (hq_ref_before, srv_before, source_before, rows_before, outbox_before),
+        ) in sources_after.iter().zip(&captured_states)
         {
-            if source_after.database != source_before.database
+            if !Arc::ptr_eq(hq_ref_after, hq_ref_before)
+                || srv_after != srv_before
+                || source_after.database != source_before.database
                 || source_after.actor != source_before.actor
                 || source_after.client != source_before.client
             {
                 return None;
             }
-            if let Some((_, state_dir)) = hq_after
+            if let Some((_, state_dir)) = hq_ref_after
                 .files_state(&source_after.database)
                 .filter(|(_, state_dir)| keeper_keyed::is_dir_shut(state_dir))
             {
@@ -1667,7 +1837,8 @@ impl HqDrives {
         source: &Source,
         cancelled: &AtomicBool,
     ) -> Result<(HashMap<String, Vec<String>>, bool), AboutDriveError> {
-        const FIRST_SQL: &str = "SELECT id, \
+        const FIRST_SQL: &str = "SELECT \
+             CASE WHEN length(CAST(id AS BLOB)) > 128 THEN '__cut__' ELSE id END AS id, \
              CASE \
                WHEN kind != 'Resource' OR lifecycle != 'active' \
                     OR (merged_into_id IS NOT NULL AND merged_into_id != '') THEN NULL \
@@ -1681,7 +1852,8 @@ impl HqDrives {
              WHERE graph = ?1 \
              ORDER BY id ASC \
              LIMIT ?2";
-        const NEXT_SQL: &str = "SELECT id, \
+        const NEXT_SQL: &str = "SELECT \
+             CASE WHEN length(CAST(id AS BLOB)) > 128 THEN '__cut__' ELSE id END AS id, \
              CASE \
                WHEN kind != 'Resource' OR lifecycle != 'active' \
                     OR (merged_into_id IS NOT NULL AND merged_into_id != '') THEN NULL \
@@ -1701,7 +1873,7 @@ impl HqDrives {
         let mut visited_rows: usize = 0;
         let mut projected_bytes: usize = 0;
         let mut associations: usize = 0;
-        let mut ram_bytes: usize = 0;
+        let mut items_heap_bytes: usize = 0;
         let mut map_partial = false;
         let mut batch_index: usize = 0;
 
@@ -1709,10 +1881,24 @@ impl HqDrives {
             if cancelled.load(Ordering::Acquire) {
                 return Err(AboutDriveError::Cancelled);
             }
+            // Dynamically cap each SQL batch LIMIT BEFORE crossing the replica
+            // port so even a full worst-case page cannot push total projected
+            // port bytes past `ABOUT_MAP_MAX_PROJECTED_BYTES` (4 MiB; S3).
+            let remaining_bytes = ABOUT_MAP_MAX_PROJECTED_BYTES
+                .saturating_sub(projected_bytes)
+                .saturating_sub(2);
+            let max_rows_by_bytes = remaining_bytes / ABOUT_MAX_PER_ROW_PROJECTED_BYTES;
+            if max_rows_by_bytes == 0 {
+                map_partial = true;
+                break 'scan;
+            }
             let remaining_plus_one = ABOUT_MAP_MAX_ROWS
                 .saturating_sub(visited_rows)
                 .saturating_add(1);
-            let limit = ABOUT_MAP_BATCH_SIZE.min(remaining_plus_one);
+            let limit = ABOUT_MAP_BATCH_SIZE
+                .min(remaining_plus_one)
+                .min(max_rows_by_bytes);
+            projected_bytes = projected_bytes.saturating_add(2);
             let rows = match &cursor {
                 None => source
                     .replica
@@ -1757,7 +1943,7 @@ impl HqDrives {
                 visited_rows += 1;
 
                 let row_id = row_text(&row, "id");
-                if row_id.is_empty() {
+                if row_id.is_empty() || row_id == ABOUT_SENTINEL_CUT {
                     map_partial = true;
                     break 'scan;
                 }
@@ -1766,10 +1952,10 @@ impl HqDrives {
                     Some(Value::String(text)) => Some(text.as_str()),
                     Some(_) => Some(ABOUT_SENTINEL_MALFORMED),
                 };
-                let raw_bytes = about_raw.map_or(0, str::len);
-                projected_bytes = projected_bytes
-                    .saturating_add(row_id.len())
-                    .saturating_add(raw_bytes);
+                let row_encoded_bytes = json_str_encoded_len(&row_id)
+                    .saturating_add(about_raw.map_or(4, json_str_encoded_len))
+                    .saturating_add(ABOUT_ROW_OVERHEAD_BYTES);
+                projected_bytes = projected_bytes.saturating_add(row_encoded_bytes);
                 if projected_bytes > ABOUT_MAP_MAX_PROJECTED_BYTES {
                     map_partial = true;
                     break 'scan;
@@ -1810,25 +1996,70 @@ impl HqDrives {
                         map_partial = true;
                         break 'scan;
                     }
-                    let delta = if by_uri.contains_key(uri) {
-                        row_id.len().saturating_add(std::mem::size_of::<String>())
+                    let mut id_owned = row_id.clone();
+                    id_owned.shrink_to_fit();
+                    let id_heap = about_string_heap_bytes(&id_owned);
+
+                    let cur_table =
+                        about_hashmap_table_bytes::<String, Vec<String>>(by_uri.capacity());
+                    if let Some(existing_vec) = by_uri.get_mut(uri) {
+                        let cur_vec_cap = existing_vec.capacity();
+                        let next_vec_cap = if existing_vec.len() < cur_vec_cap {
+                            cur_vec_cap
+                        } else {
+                            cur_vec_cap.saturating_mul(2).max(4)
+                        };
+                        let cur_vec_heap = about_vec_heap_bytes(cur_vec_cap);
+                        let next_vec_heap = about_vec_heap_bytes(next_vec_cap);
+                        let delta_heap = next_vec_heap
+                            .saturating_sub(cur_vec_heap)
+                            .saturating_add(id_heap);
+                        let predicted_total = std::mem::size_of::<HashMap<String, Vec<String>>>()
+                            .saturating_add(cur_table)
+                            .saturating_add(items_heap_bytes)
+                            .saturating_add(delta_heap);
+                        if predicted_total > ABOUT_MAP_MAX_RAM_BYTES {
+                            map_partial = true;
+                            break 'scan;
+                        }
+                        existing_vec.push(id_owned);
+                        let actual_vec_heap = about_vec_heap_bytes(existing_vec.capacity());
+                        items_heap_bytes = items_heap_bytes
+                            .saturating_sub(cur_vec_heap)
+                            .saturating_add(actual_vec_heap)
+                            .saturating_add(id_heap);
+                        associations += 1;
                     } else {
-                        uri.len()
-                            .saturating_add(std::mem::size_of::<String>())
-                            .saturating_add(std::mem::size_of::<Vec<String>>())
-                            .saturating_add(row_id.len())
-                            .saturating_add(std::mem::size_of::<String>())
-                    };
-                    if ram_bytes.saturating_add(delta) > ABOUT_MAP_MAX_RAM_BYTES {
-                        map_partial = true;
-                        break 'scan;
+                        let mut uri_owned = uri.to_owned();
+                        uri_owned.shrink_to_fit();
+                        let uri_heap = about_string_heap_bytes(&uri_owned);
+                        // Exact capacity 1 avoids 4x Vec over-allocation on
+                        // 1-element URI buckets (S3).
+                        let mut bucket = Vec::with_capacity(1);
+                        let bucket_heap = about_vec_heap_bytes(bucket.capacity());
+                        let next_table = about_predicted_hashmap_table_bytes::<String, Vec<String>>(
+                            by_uri.len().saturating_add(1),
+                            by_uri.capacity(),
+                        );
+                        let delta_heap =
+                            uri_heap.saturating_add(bucket_heap).saturating_add(id_heap);
+                        let predicted_total = std::mem::size_of::<HashMap<String, Vec<String>>>()
+                            .saturating_add(next_table)
+                            .saturating_add(items_heap_bytes)
+                            .saturating_add(delta_heap);
+                        if predicted_total > ABOUT_MAP_MAX_RAM_BYTES {
+                            map_partial = true;
+                            break 'scan;
+                        }
+                        bucket.push(id_owned);
+                        let actual_bucket_heap = about_vec_heap_bytes(bucket.capacity());
+                        by_uri.insert(uri_owned, bucket);
+                        items_heap_bytes = items_heap_bytes
+                            .saturating_add(uri_heap)
+                            .saturating_add(actual_bucket_heap)
+                            .saturating_add(id_heap);
+                        associations += 1;
                     }
-                    ram_bytes = ram_bytes.saturating_add(delta);
-                    associations += 1;
-                    by_uri
-                        .entry(uri.to_owned())
-                        .or_default()
-                        .push(row_id.clone());
                 }
             }
 
@@ -1965,6 +2196,7 @@ impl Drives for HqDrives {
                 return NeighbourDriveReply {
                     files: vec![None; query.files.len()],
                     notes: vec![None; query.notes.len()],
+                    subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
                     partial: true,
                     stale,
                     stamp_after,
@@ -1979,13 +2211,14 @@ impl Drives for HqDrives {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
+                subjects: vec![ResolvedNeighbourSubject::Ambiguous; query.subjects.len()],
                 partial: true,
                 stale: false,
                 stamp_after: snap_start.stamp,
             };
         }
         let mut partial = false;
-        let Some((domains, held_domain_counts)) =
+        let Some((domains, held_domain_counts, subject_domain_states)) =
             open_domains_for_neighbours(snap_start.domains, cancelled, &mut partial)
         else {
             return stale_neighbour_reply(query, false, String::new());
@@ -1995,12 +2228,7 @@ impl Drives for HqDrives {
             if cancelled.load(Ordering::Acquire) {
                 return stale_neighbour_reply(query, false, String::new());
             }
-            files.push(resolve_file_request(
-                &snap_start.server,
-                &domains,
-                req,
-                &mut partial,
-            ));
+            files.push(resolve_file_request(&domains, req, &mut partial));
         }
         let mut notes = Vec::with_capacity(query.notes.len());
         for req in &query.notes {
@@ -2008,9 +2236,20 @@ impl Drives for HqDrives {
                 return stale_neighbour_reply(query, false, String::new());
             }
             notes.push(resolve_note_request(
-                &snap_start.server,
                 &domains,
                 &held_domain_counts,
+                req,
+                &mut partial,
+            ));
+        }
+        let mut subjects = Vec::with_capacity(query.subjects.len());
+        for req in &query.subjects {
+            if cancelled.load(Ordering::Acquire) {
+                return stale_neighbour_reply(query, false, String::new());
+            }
+            subjects.push(resolve_subject_request(
+                &domains,
+                &subject_domain_states,
                 req,
                 &mut partial,
             ));
@@ -2034,6 +2273,7 @@ impl Drives for HqDrives {
         NeighbourDriveReply {
             files,
             notes,
+            subjects,
             partial,
             stale: false,
             stamp_after: snap_after.stamp,
@@ -2097,10 +2337,6 @@ impl Drives for HqDrives {
             }
         };
 
-        if snap_start.server.is_empty() || snap_start.server != target.server {
-            return Err(AboutDriveError::Unavailable);
-        }
-
         let matching: Vec<&DomainSnapshot> = snap_start
             .domains
             .iter()
@@ -2110,6 +2346,9 @@ impl Drives for HqDrives {
             return Err(AboutDriveError::Unavailable);
         }
         let domain_snap = matching[0];
+        if domain_snap.server.is_empty() || domain_snap.server != target.server {
+            return Err(AboutDriveError::Unavailable);
+        }
         let verified_drives = match &domain_snap.drives_state {
             DomainDrivesState::Ready(ro) if !ro.incomplete => &ro.drives,
             DomainDrivesState::Ready(_)
@@ -2117,7 +2356,7 @@ impl Drives for HqDrives {
             | DomainDrivesState::MissingState
             | DomainDrivesState::ReadError => return Err(AboutDriveError::Unavailable),
         };
-        let Some((files_server, state_dir)) = snap_start.hq.files_state(&target.domain) else {
+        let Some((files_server, state_dir)) = domain_snap.hq.files_state(&target.domain) else {
             return Err(AboutDriveError::Unavailable);
         };
         if files_server != target.server || keeper_keyed::is_dir_shut(&state_dir) {
@@ -2129,6 +2368,7 @@ impl Drives for HqDrives {
         }
 
         let source = domain_snap.source.clone();
+        let target_hq = Arc::clone(&domain_snap.hq);
         let manifest = ManifestView::new(source.clone()).without_logs();
         let labelled = manifest
             .labelled_entries()
@@ -2147,6 +2387,7 @@ impl Drives for HqDrives {
             .map(|row| (row.drive.clone(), row.folder.clone()))
             .collect();
         let open_domain = OpenDomain {
+            server: domain_snap.server.clone(),
             domain: target.domain.clone(),
             source: source.clone(),
             manifest,
@@ -2179,10 +2420,13 @@ impl Drives for HqDrives {
 
         let mut partial = edges_partial || about_partial;
 
-        // 4. Batched re-verification & merge (prefer `About` when in both).
+        // 4. Batched re-verification & merge: independently verifies current
+        //    `t3_about` membership AND active incoming `okf:links_to` edge (S4)
+        //    using strictly bounded SQL field projections (S3).
         let candidates = verify_about_candidates(
             &open_domain,
             &target.node_id,
+            &target_uri,
             verified_target.drive_id.as_deref(),
             &about_ids,
             &edge_ids,
@@ -2228,7 +2472,7 @@ impl Drives for HqDrives {
                 return Err(AboutDriveError::Stale);
             }
         };
-        let state_still_open = snap_after.hq.files_state(&target.domain).is_some_and(
+        let state_still_open = target_hq.files_state(&target.domain).is_some_and(
             |(files_server_after, state_dir_after)| {
                 files_server_after == target.server && !keeper_keyed::is_dir_shut(&state_dir_after)
             },
@@ -3002,6 +3246,91 @@ fn compute_visibility_fingerprint(
     })
 }
 
+fn json_str_encoded_len(s: &str) -> usize {
+    let mut len = 2_usize.saturating_add(s.len());
+    for b in s.bytes() {
+        match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => {
+                len = len.saturating_add(1);
+            }
+            0x00..=0x1f => {
+                len = len.saturating_add(5);
+            }
+            _ => {}
+        }
+    }
+    len
+}
+
+fn about_string_heap_bytes(s: &String) -> usize {
+    if s.capacity() == 0 {
+        0
+    } else {
+        s.capacity().saturating_add(ABOUT_ALLOC_OVERHEAD)
+    }
+}
+
+fn about_vec_heap_bytes(cap: usize) -> usize {
+    if cap == 0 {
+        0
+    } else {
+        cap.saturating_mul(std::mem::size_of::<String>())
+            .saturating_add(ABOUT_ALLOC_OVERHEAD)
+    }
+}
+
+/// Conservative retained byte cost of a `HashMap<K, V>` table for `cap` entries
+/// (hashbrown SwissTable: power-of-two bucket count at 7/8 load factor, entry
+/// slots, control bytes, alignment padding, and allocator header; S3).
+fn about_hashmap_table_bytes<K, V>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let min_buckets = cap.saturating_mul(8).div_ceil(7).max(4);
+    let buckets = min_buckets
+        .checked_next_power_of_two()
+        .unwrap_or(usize::MAX);
+    buckets
+        .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
+        .saturating_add(16)
+        .saturating_add(64)
+}
+
+fn about_predicted_hashmap_table_bytes<K, V>(next_len: usize, cur_cap: usize) -> usize {
+    if next_len == 0 && cur_cap == 0 {
+        return 0;
+    }
+    let cap = if next_len > cur_cap {
+        if cur_cap == 0 {
+            4
+        } else {
+            cur_cap.saturating_mul(2).max(next_len)
+        }
+    } else {
+        cur_cap
+    };
+    about_hashmap_table_bytes::<K, V>(cap)
+}
+
+/// Conservative retained allocation footprint of the lazy `t3_about` map
+/// (`HashMap<String, Vec<String>>`), accounting for table buckets, key/value
+/// `String` capacities, `Vec` spare capacities, and per-allocation overhead (S3).
+#[cfg(test)]
+fn about_map_retained_bytes(by_uri: &HashMap<String, Vec<String>>) -> usize {
+    let mut total = std::mem::size_of::<HashMap<String, Vec<String>>>().saturating_add(
+        about_hashmap_table_bytes::<String, Vec<String>>(by_uri.capacity()),
+    );
+    for (uri, ids) in by_uri {
+        total = total
+            .saturating_add(about_string_heap_bytes(uri))
+            .saturating_add(about_vec_heap_bytes(ids.capacity()));
+        for id in ids {
+            total = total.saturating_add(about_string_heap_bytes(id));
+        }
+    }
+    total
+}
+
 enum DomainDrivesState {
     Ready(ReadOnlyDrives),
     Left,
@@ -3010,6 +3339,8 @@ enum DomainDrivesState {
 }
 
 struct DomainSnapshot {
+    hq: Arc<Hq>,
+    server: String,
     source: Source,
     drives_state: DomainDrivesState,
 }
@@ -3038,6 +3369,7 @@ fn stale_neighbour_reply(
     NeighbourDriveReply {
         files: vec![None; query.files.len()],
         notes: vec![None; query.notes.len()],
+        subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
         partial,
         stale: true,
         stamp_after,
@@ -3046,6 +3378,7 @@ fn stale_neighbour_reply(
 
 /// One held domain opened read-only for a single [`HqDrives::resolve_neighbours`] pass.
 struct OpenDomain {
+    server: String,
     domain: String,
     source: Source,
     manifest: ManifestView,
@@ -3054,6 +3387,18 @@ struct OpenDomain {
     drives: Vec<String>,
     /// Currently mounted, verified local drive roots `(drive_name, root_path)`.
     held_mounts: Vec<(String, PathBuf)>,
+}
+
+/// Per-domain eligibility status for explicit subject resolution (S1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubjectDomainStatus {
+    /// Uniquely held, non-incomplete, manifest opened; index into `domains`.
+    Ready(usize),
+    /// Explicitly left on this device (subjects resolve to `Absent`).
+    Left,
+    /// Duplicate across servers/sources, incomplete binding, missing state,
+    /// shut, or unreadable manifest (subjects resolve to `Ambiguous`).
+    Ambiguous,
 }
 
 /// Active, unmerged `Resource` node read from `kg_nodes`.
@@ -3203,24 +3548,46 @@ fn join_drive_relative(suffix: &Path, relative_path: &str) -> Option<String> {
     clean_relative_path(&rel, false)
 }
 
+type OpenedNeighbourDomains = (
+    Vec<OpenDomain>,
+    HashMap<String, usize>,
+    HashMap<String, SubjectDomainStatus>,
+);
+
 fn open_domains_for_neighbours(
     snapshots: Vec<DomainSnapshot>,
     cancelled: &AtomicBool,
     partial: &mut bool,
-) -> Option<(Vec<OpenDomain>, HashMap<String, usize>)> {
+) -> Option<OpenedNeighbourDomains> {
+    let mut raw_domain_counts: HashMap<String, usize> = HashMap::with_capacity(snapshots.len());
+    for snap in &snapshots {
+        *raw_domain_counts
+            .entry(snap.source.database.clone())
+            .or_insert(0) += 1;
+    }
     let mut held_domain_counts: HashMap<String, usize> = HashMap::with_capacity(snapshots.len());
+    let mut subject_states: HashMap<String, SubjectDomainStatus> =
+        HashMap::with_capacity(snapshots.len());
     let mut domains = Vec::with_capacity(snapshots.len());
     for snap in snapshots {
         if cancelled.load(Ordering::Acquire) {
             return None;
         }
         let domain = snap.source.database.clone();
+        let is_duplicate = raw_domain_counts.get(&domain).copied().unwrap_or(0) > 1;
+        if is_duplicate {
+            subject_states.insert(domain.clone(), SubjectDomainStatus::Ambiguous);
+        }
+        let mut domain_incomplete = false;
         let verified = match snap.drives_state {
             DomainDrivesState::Left => {
                 tracing::debug!(
                     code = "neighbours_domain_left",
                     "companion: neighbour read skipped"
                 );
+                if !is_duplicate {
+                    subject_states.insert(domain, SubjectDomainStatus::Left);
+                }
                 continue;
             }
             DomainDrivesState::MissingState => {
@@ -3229,6 +3596,7 @@ fn open_domains_for_neighbours(
                     "companion: neighbour read skipped"
                 );
                 *partial = true;
+                subject_states.insert(domain, SubjectDomainStatus::Ambiguous);
                 continue;
             }
             DomainDrivesState::ReadError => {
@@ -3237,6 +3605,7 @@ fn open_domains_for_neighbours(
                     "companion: neighbour read skipped"
                 );
                 *partial = true;
+                subject_states.insert(domain, SubjectDomainStatus::Ambiguous);
                 continue;
             }
             DomainDrivesState::Ready(ro) => {
@@ -3246,6 +3615,7 @@ fn open_domains_for_neighbours(
                         "companion: neighbour read skipped"
                     );
                     *partial = true;
+                    domain_incomplete = true;
                 }
                 ro.drives
             }
@@ -3260,6 +3630,7 @@ fn open_domains_for_neighbours(
                     "companion: neighbour read skipped"
                 );
                 *partial = true;
+                subject_states.insert(domain, SubjectDomainStatus::Ambiguous);
                 continue;
             }
         };
@@ -3274,6 +3645,7 @@ fn open_domains_for_neighbours(
                     "companion: neighbour read skipped"
                 );
                 *partial = true;
+                subject_states.insert(domain, SubjectDomainStatus::Ambiguous);
                 continue;
             }
         };
@@ -3284,16 +3656,31 @@ fn open_domains_for_neighbours(
             })
             .map(|row| (row.drive, row.folder))
             .collect();
+        let server_matches_state =
+            snap.hq
+                .files_state(&domain)
+                .is_some_and(|(files_server, state_dir)| {
+                    !snap.server.is_empty()
+                        && files_server == snap.server
+                        && !keeper_keyed::is_dir_shut(&state_dir)
+                });
+        let idx = domains.len();
         domains.push(OpenDomain {
-            domain,
+            server: snap.server,
+            domain: domain.clone(),
             source: snap.source,
             manifest,
             labelled,
             drives,
             held_mounts,
         });
+        if !is_duplicate && !domain_incomplete && server_matches_state {
+            subject_states.insert(domain, SubjectDomainStatus::Ready(idx));
+        } else {
+            subject_states.insert(domain, SubjectDomainStatus::Ambiguous);
+        }
     }
-    Some((domains, held_domain_counts))
+    Some((domains, held_domain_counts, subject_states))
 }
 
 fn active_resource_node(source: &Source, node_id: &str) -> GraphLookup<ActiveResourceNode> {
@@ -3561,14 +3948,24 @@ fn collect_uri_candidates(
     (out, hit_cap)
 }
 
-fn parse_node_properties(raw: Option<&Value>) -> Option<Cow<'_, Map<String, Value>>> {
-    match raw {
-        Some(Value::Object(map)) => Some(Cow::Borrowed(map)),
-        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(map)) => Some(Cow::Owned(map)),
-            _ => None,
-        },
-        _ => None,
+/// Whether `s` begins with `files:` (trimmed, ASCII case-insensitive),
+/// detecting evidence of a file locator independently of `$locator.kind` (B5).
+fn starts_with_file_prefix(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.len() >= file_ref::PREFIX.len()
+        && trimmed.as_bytes()[..file_ref::PREFIX.len()]
+            .eq_ignore_ascii_case(file_ref::PREFIX.as_bytes())
+}
+
+/// Detect ANY evidence of a `files:` locator anywhere inside `$locator`
+/// (whether in `locator`, `value`, `uri`, nested arrays/objects, or a bare
+/// string), independently of `"kind"` (Story 3.4, B5).
+fn value_has_file_locator_evidence(v: &Value) -> bool {
+    match v {
+        Value::String(s) => starts_with_file_prefix(s),
+        Value::Array(items) => items.iter().any(value_has_file_locator_evidence),
+        Value::Object(map) => map.values().any(value_has_file_locator_evidence),
+        _ => false,
     }
 }
 
@@ -3602,29 +3999,49 @@ fn classify_entry_locator(
 
     let mut file_entry: Option<String> = None;
     if let Some(loc_val) = props.get(locator::MEMBER) {
+        if kind != "Resource" {
+            return EntryLocatorBinding::Broken;
+        }
         let Some(loc_obj) = loc_val.as_object() else {
             return EntryLocatorBinding::Broken;
         };
-        if loc_obj.get("kind").and_then(Value::as_str) == Some("internal") {
-            let Some(text) = loc_obj
-                .get("locator")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            else {
+        let has_file_evidence = value_has_file_locator_evidence(loc_val);
+        // Require non-empty string `kind` and non-empty string `locator` on
+        // EVERY `$locator` envelope so missing, null, or malformed metadata
+        // can NEVER widen scope to graph-only (B5).
+        let Some(loc_kind) = loc_obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return EntryLocatorBinding::Broken;
+        };
+        let Some(loc_text) = loc_obj
+            .get("locator")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return EntryLocatorBinding::Broken;
+        };
+        if has_file_evidence || loc_kind == "internal" {
+            if loc_kind != "internal" {
+                return EntryLocatorBinding::Broken;
+            }
+            if let Some(mgmt) = loc_obj.get("management") {
+                if mgmt.as_str() != Some("managed") {
+                    return EntryLocatorBinding::Broken;
+                }
+            }
+            if !loc_text.starts_with(file_ref::PREFIX) {
+                return EntryLocatorBinding::Broken;
+            }
+            let Some(target) = file_ref::parse(loc_text) else {
                 return EntryLocatorBinding::Broken;
             };
-            if text.starts_with(file_ref::PREFIX) {
-                if kind != "Resource" {
-                    return EntryLocatorBinding::Broken;
-                }
-                let Some(target) = file_ref::parse(text) else {
-                    return EntryLocatorBinding::Broken;
-                };
-                if target.domain != domain {
-                    return EntryLocatorBinding::Broken;
-                }
-                file_entry = Some(target.entry_id);
+            if target.domain != domain {
+                return EntryLocatorBinding::Broken;
             }
+            file_entry = Some(target.entry_id);
         }
     }
 
@@ -3642,6 +4059,101 @@ fn classify_entry_locator(
     }
 }
 
+/// Strictly bounded SQL projection of `kg_nodes` verification fields (NEVER
+/// selects raw `properties` across the replica port; Story 3.4, S3).
+const BOUNDED_NODE_VERIFY_COLS: &str = "\
+    id, \
+    CASE WHEN length(CAST(kind AS BLOB)) > 64 THEN '__cut__' ELSE kind END AS kind, \
+    CASE WHEN title IS NULL THEN '' WHEN length(CAST(title AS BLOB)) > 4096 THEN substr(title, 1, 512) ELSE title END AS title, \
+    CASE WHEN length(CAST(lifecycle AS BLOB)) > 32 THEN '__cut__' ELSE lifecycle END AS lifecycle, \
+    CASE WHEN merged_into_id IS NULL OR merged_into_id = '' THEN '' ELSE '__merged__' END AS merged_into_id, \
+    CASE WHEN json_valid(properties) AND json_type(properties) = 'object' THEN 1 ELSE 0 END AS props_valid, \
+    CASE WHEN json_valid(properties) AND json_type(properties, '$.\"okf:directory\"') IS NOT NULL THEN 1 ELSE 0 END AS has_dir, \
+    CASE \
+      WHEN NOT json_valid(properties) OR json_type(properties, '$.\"okf:directory\"') IS NULL THEN NULL \
+      WHEN json_type(properties, '$.\"okf:directory\"') != 'text' THEN '__malformed__' \
+      WHEN length(CAST(json_extract(properties, '$.\"okf:directory\"') AS BLOB)) > 256 THEN '__cut__' \
+      ELSE json_extract(properties, '$.\"okf:directory\"') \
+    END AS dir_prop, \
+    CASE WHEN json_valid(properties) AND json_type(properties, '$.\"okf:profile_version\"') IS NOT NULL THEN 1 ELSE 0 END AS has_profile_version, \
+    CASE WHEN json_valid(properties) AND json_type(properties, '$.\"$locator\"') IS NOT NULL THEN 1 ELSE 0 END AS has_locator, \
+    CASE WHEN json_valid(properties) THEN json_type(properties, '$.\"$locator\"') ELSE NULL END AS locator_type, \
+    CASE \
+      WHEN NOT json_valid(properties) OR json_type(properties, '$.\"$locator\"') IS NULL THEN NULL \
+      WHEN length(CAST(json_extract(properties, '$.\"$locator\"') AS BLOB)) > 16384 THEN '__cut__' \
+      ELSE json_extract(properties, '$.\"$locator\"') \
+    END AS locator_json, \
+    CASE \
+      WHEN json_valid(properties) \
+           AND json_type(properties, '$.\"okf:extra\".\"t3_environment\"') = 'text' \
+           AND length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_environment\"') AS BLOB)) <= 256 \
+        THEN json_extract(properties, '$.\"okf:extra\".\"t3_environment\"') \
+      ELSE NULL \
+    END AS t3_environment, \
+    CASE \
+      WHEN json_valid(properties) \
+           AND json_type(properties, '$.\"okf:extra\".\"t3_project\"') = 'text' \
+           AND length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_project\"') AS BLOB)) <= 2048 \
+        THEN json_extract(properties, '$.\"okf:extra\".\"t3_project\"') \
+      ELSE NULL \
+    END AS t3_project, \
+    CASE \
+      WHEN json_valid(properties) \
+           AND json_type(properties, '$.\"okf:extra\".\"t3_thread\"') = 'text' \
+           AND length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_thread\"') AS BLOB)) <= 2048 \
+        THEN json_extract(properties, '$.\"okf:extra\".\"t3_thread\"') \
+      ELSE NULL \
+    END AS t3_thread, \
+    CASE WHEN json_valid(properties) THEN json_type(properties, '$.\"okf:extra\".\"part\"') ELSE NULL END AS part_type, \
+    CASE \
+      WHEN NOT json_valid(properties) OR json_type(properties, '$.\"okf:extra\".\"part\"') IS NULL THEN NULL \
+      WHEN length(CAST(json_extract(properties, '$.\"okf:extra\".\"part\"') AS BLOB)) > 32 THEN '__malformed__' \
+      ELSE CAST(json_extract(properties, '$.\"okf:extra\".\"part\"') AS TEXT) \
+    END AS part_text";
+
+fn row_flag(row: &Map<String, Value>, key: &str) -> bool {
+    row.get(key).and_then(Value::as_i64) == Some(1)
+}
+
+/// Reconstruct the minimal bounded properties map (`okf:directory`,
+/// `okf:profile_version`, `$locator`) from a bounded SQL projection row so
+/// [`classify_entry_locator`] runs identically without pulling unbounded
+/// `properties` blobs across the replica port (B5 + S3).
+fn reconstruct_bounded_locator_props(row: &Map<String, Value>) -> Option<Map<String, Value>> {
+    if !row_flag(row, "props_valid") {
+        return None;
+    }
+    let mut props = Map::new();
+    if row_flag(row, "has_profile_version") {
+        props.insert(file_ref::PROFILE_VERSION.to_owned(), Value::Bool(true));
+    }
+    if row_flag(row, "has_dir") {
+        let val = match row.get("dir_prop").and_then(Value::as_str) {
+            Some(s) if s != ABOUT_SENTINEL_CUT && s != ABOUT_SENTINEL_MALFORMED => {
+                Value::String(s.to_owned())
+            }
+            _ => Value::Null,
+        };
+        props.insert(file_ref::DIRECTORY.to_owned(), val);
+    }
+    if row_flag(row, "has_locator") {
+        let loc_type = row.get("locator_type").and_then(Value::as_str);
+        let loc_raw = row.get("locator_json");
+        let val = match (loc_type, loc_raw) {
+            (Some("object"), Some(Value::String(text))) if text != ABOUT_SENTINEL_CUT => {
+                serde_json::from_str::<Value>(text).unwrap_or(Value::Null)
+            }
+            (Some("object"), Some(Value::Object(map))) => Value::Object(map.clone()),
+            (Some("text"), Some(Value::String(text))) if text != ABOUT_SENTINEL_CUT => {
+                Value::String(text.clone())
+            }
+            _ => Value::Null,
+        };
+        props.insert(locator::MEMBER.to_owned(), val);
+    }
+    Some(props)
+}
+
 struct SavedExtraMeta {
     environment_id: String,
     project_id: String,
@@ -3650,36 +4162,39 @@ struct SavedExtraMeta {
     malformed_part: bool,
 }
 
-fn extract_saved_meta(props: &Map<String, Value>) -> Option<SavedExtraMeta> {
-    let extra = props.get("okf:extra")?.as_object()?;
+fn extract_bounded_saved_meta(row: &Map<String, Value>) -> Option<SavedExtraMeta> {
     let str_field = |key: &str| -> Option<String> {
-        let raw = extra.get(key)?.as_str()?;
+        let raw = row.get(key)?.as_str()?;
         (!raw.trim().is_empty()).then(|| raw.to_owned())
     };
     let environment_id = str_field("t3_environment")?;
     let project_id = str_field("t3_project")?;
     let thread_id = str_field("t3_thread")?;
-    let (part, malformed_part) = match extra.get("part") {
-        None | Some(Value::Null) => (None, false),
-        Some(Value::Number(n)) => match n
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
+    let part_type = row.get("part_type").and_then(Value::as_str);
+    let part_text = row.get("part_text").and_then(Value::as_str);
+    let (part, malformed_part) = match part_type {
+        None | Some("null") => (None, false),
+        Some("integer") => match part_text
+            .and_then(|s| s.parse::<u32>().ok())
             .filter(|v| *v >= 1)
         {
             Some(p) => (Some(p), false),
             None => (None, true),
         },
-        Some(Value::String(raw)) => {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                match trimmed.parse::<u32>().ok().filter(|v| *v >= 1) {
-                    Some(p) => (Some(p), false),
-                    None => (None, true),
+        Some("text") => match part_text {
+            Some(raw) if raw != ABOUT_SENTINEL_MALFORMED => {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                    match trimmed.parse::<u32>().ok().filter(|v| *v >= 1) {
+                        Some(p) => (Some(p), false),
+                        None => (None, true),
+                    }
+                } else {
+                    (None, true)
                 }
-            } else {
-                (None, true)
             }
-        }
+            _ => (None, true),
+        },
         Some(_) => (None, true),
     };
     Some(SavedExtraMeta {
@@ -3696,21 +4211,35 @@ struct VerifiedAboutTarget {
     target_saved: Option<AboutSavedSelf>,
 }
 
+enum TargetVerifyError {
+    AbsentOrInvalid,
+    ReadError,
+}
+
 fn verify_about_target(
     domain: &OpenDomain,
     target_node_id: &str,
 ) -> Result<VerifiedAboutTarget, AboutDriveError> {
-    let rows = domain
+    verify_about_target_inner(domain, target_node_id).map_err(|_| AboutDriveError::Unavailable)
+}
+
+fn verify_about_target_inner(
+    domain: &OpenDomain,
+    target_node_id: &str,
+) -> Result<VerifiedAboutTarget, TargetVerifyError> {
+    let sql =
+        format!("SELECT {BOUNDED_NODE_VERIFY_COLS} FROM kg_nodes WHERE graph = ?1 AND id = ?2");
+    let rows = match domain
         .source
         .replica
-        .query(
-            "SELECT id, kind, title, lifecycle, merged_into_id, properties \
-             FROM kg_nodes WHERE graph = ?1 AND id = ?2",
-            &[json!(&domain.domain), json!(target_node_id)],
-        )
-        .map_err(|_| AboutDriveError::Unavailable)?;
+        .query(&sql, &[json!(&domain.domain), json!(target_node_id)])
+    {
+        Ok(rows) => rows,
+        Err(error) if absent_graph_table(&error) => return Err(TargetVerifyError::AbsentOrInvalid),
+        Err(_) => return Err(TargetVerifyError::ReadError),
+    };
     if rows.len() != 1 {
-        return Err(AboutDriveError::Unavailable);
+        return Err(TargetVerifyError::AbsentOrInvalid);
     }
     let row = &rows[0];
     let id = row_text(row, "id");
@@ -3718,15 +4247,15 @@ fn verify_about_target(
     let lifecycle = row_text(row, "lifecycle");
     let merged_into = row_text(row, "merged_into_id");
     if id != target_node_id || lifecycle != "active" || !merged_into.is_empty() {
-        return Err(AboutDriveError::Unavailable);
+        return Err(TargetVerifyError::AbsentOrInvalid);
     }
-    let Some(props) = parse_node_properties(row.get("properties")) else {
-        return Err(AboutDriveError::Unavailable);
+    let Some(props) = reconstruct_bounded_locator_props(row) else {
+        return Err(TargetVerifyError::AbsentOrInvalid);
     };
 
     let locator_binding = classify_entry_locator(&domain.domain, &kind, &props);
     if matches!(locator_binding, EntryLocatorBinding::Broken) {
-        return Err(AboutDriveError::Unavailable);
+        return Err(TargetVerifyError::AbsentOrInvalid);
     }
 
     let by_node = match domain.source.replica.query(
@@ -3735,10 +4264,10 @@ fn verify_about_target(
     ) {
         Ok(rows) => rows,
         Err(error) if absent_graph_table(&error) => Vec::new(),
-        Err(_) => return Err(AboutDriveError::Unavailable),
+        Err(_) => return Err(TargetVerifyError::ReadError),
     };
     if by_node.len() > 1 {
-        return Err(AboutDriveError::Unavailable);
+        return Err(TargetVerifyError::AbsentOrInvalid);
     }
 
     match (locator_binding, by_node.first()) {
@@ -3754,7 +4283,7 @@ fn verify_about_target(
             Some(ref_row),
         ) => {
             if row_text(ref_row, "entry_id") != entry_id || row_text(ref_row, "node_kind") != kind {
-                return Err(AboutDriveError::Unavailable);
+                return Err(TargetVerifyError::AbsentOrInvalid);
             }
             let by_entry = domain
                 .source
@@ -3764,23 +4293,23 @@ fn verify_about_target(
                      WHERE graph = ?1 AND entry_id = ?2",
                     &[json!(&domain.domain), json!(&entry_id)],
                 )
-                .map_err(|_| AboutDriveError::Unavailable)?;
+                .map_err(|_| TargetVerifyError::ReadError)?;
             if by_entry.len() != 1
                 || row_text(&by_entry[0], "node_id") != target_node_id
                 || row_text(&by_entry[0], "node_kind") != kind
             {
-                return Err(AboutDriveError::Unavailable);
+                return Err(TargetVerifyError::AbsentOrInvalid);
             }
             let entry = domain
                 .manifest
                 .entry(&entry_id)
-                .map_err(|_| AboutDriveError::Unavailable)?
-                .ok_or(AboutDriveError::Unavailable)?;
+                .map_err(|_| TargetVerifyError::ReadError)?
+                .ok_or(TargetVerifyError::AbsentOrInvalid)?;
             let drive_id = live_visible_entry_drive(domain, &entry, entry_kind)
-                .map_err(|_| AboutDriveError::Unavailable)?
-                .ok_or(AboutDriveError::Unavailable)?;
+                .map_err(|_| TargetVerifyError::ReadError)?
+                .ok_or(TargetVerifyError::AbsentOrInvalid)?;
             let target_saved = (entry_kind == EntryKind::File && is_markdown_name(&entry.name))
-                .then(|| extract_saved_meta(&props))
+                .then(|| extract_bounded_saved_meta(row))
                 .flatten()
                 .map(|saved| AboutSavedSelf {
                     environment_id: saved.environment_id,
@@ -3792,10 +4321,10 @@ fn verify_about_target(
                 target_saved,
             })
         }
-        // Broken file/folder binding: NEVER downgrade to graph-only.
+        // Broken file/folder binding: NEVER downgrade to graph-only (B5).
         (EntryLocatorBinding::Valid { .. }, None)
         | (EntryLocatorBinding::None, Some(_))
-        | (EntryLocatorBinding::Broken, _) => Err(AboutDriveError::Unavailable),
+        | (EntryLocatorBinding::Broken, _) => Err(TargetVerifyError::AbsentOrInvalid),
     }
 }
 
@@ -3855,34 +4384,66 @@ fn query_about_edge_candidates(
     Ok((ids, partial))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_about_candidates(
     domain: &OpenDomain,
     target_node_id: &str,
+    target_uri: &str,
     target_drive_id: Option<&str>,
     about_ids: &[String],
     edge_ids: &[String],
     cancelled: &AtomicBool,
     partial: &mut bool,
 ) -> Result<Vec<AboutDriveCandidate>, AboutDriveError> {
-    let mut relations: BTreeMap<&str, AboutDriveRelation> = BTreeMap::new();
+    // Collect unique candidate IDs from both sources without trusting the
+    // earlier relation enum; each candidate's current `t3_about` membership and
+    // active incoming `okf:links_to` edge are verified independently below (S4).
+    let mut candidate_set: BTreeMap<&str, bool> = BTreeMap::new();
     for id in edge_ids {
         if id != target_node_id {
-            relations.insert(id.as_str(), AboutDriveRelation::LinksHere);
+            candidate_set.entry(id.as_str()).or_insert(false);
         }
     }
-    // Prefer `About` when a saved node appears in both `t3_about` and `okf:links_to`.
     for id in about_ids {
         if id != target_node_id {
-            relations.insert(id.as_str(), AboutDriveRelation::About);
+            candidate_set.insert(id.as_str(), true);
         }
     }
-    if relations.is_empty() {
+    if candidate_set.is_empty() {
         return Ok(Vec::new());
     }
 
-    let ordered_ids: Vec<&str> = relations.keys().copied().collect();
+    let ordered_ids: Vec<&str> = candidate_set.keys().copied().collect();
 
-    // Batch-fetch current `kg_nodes` rows.
+    // Batch-fetch ONLY strictly bounded verification fields + exact `t3_about`
+    // membership status (NEVER `SELECT ... properties`; S3 & S4).
+    let candidate_sql = format!(
+        "SELECT {BOUNDED_NODE_VERIFY_COLS}, \
+         CASE \
+           WHEN NOT json_valid(properties) OR json_type(properties) != 'object' THEN 'malformed' \
+           WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') IS NULL THEN 'absent' \
+           WHEN json_type(properties, '$.\"okf:extra\".\"t3_about\"') != 'array' THEN 'malformed' \
+           WHEN length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_about\"') AS BLOB)) > 8192 THEN 'cut' \
+           WHEN EXISTS ( \
+             SELECT 1 FROM json_each(properties, '$.\"okf:extra\".\"t3_about\"') \
+             WHERE type = 'text' AND value = ?3 \
+           ) THEN 'match' \
+           ELSE 'no_match' \
+         END AS about_match, \
+         CASE \
+           WHEN json_valid(properties) \
+                AND json_type(properties, '$.\"okf:extra\".\"t3_about\"') = 'array' \
+                AND length(CAST(json_extract(properties, '$.\"okf:extra\".\"t3_about\"') AS BLOB)) <= 8192 \
+                AND EXISTS ( \
+                  SELECT 1 FROM json_each(properties, '$.\"okf:extra\".\"t3_about\"') \
+                  WHERE type != 'text' \
+                ) \
+             THEN 1 \
+           ELSE 0 \
+         END AS about_has_non_text \
+         FROM kg_nodes \
+         WHERE graph = ?1 AND id IN (SELECT value FROM json_each(?2))"
+    );
     let mut node_rows: HashMap<String, Map<String, Value>> =
         HashMap::with_capacity(ordered_ids.len());
     for chunk in ordered_ids.chunks(ABOUT_SQL_BATCH_SIZE) {
@@ -3894,16 +4455,44 @@ fn verify_about_candidates(
             .source
             .replica
             .query(
-                "SELECT id, kind, title, lifecycle, merged_into_id, properties \
-                 FROM kg_nodes \
-                 WHERE graph = ?1 AND id IN (SELECT value FROM json_each(?2))",
-                &[json!(&domain.domain), json!(encoded)],
+                &candidate_sql,
+                &[json!(&domain.domain), json!(encoded), json!(target_uri)],
             )
             .map_err(|_| AboutDriveError::Unavailable)?;
         for row in rows {
             let id = row_text(&row, "id");
             if !id.is_empty() {
                 node_rows.insert(id, row);
+            }
+        }
+    }
+
+    // Batch-verify active same-graph directed incoming `okf:links_to` edges
+    // (`e.from_id = candidate.id AND e.to_id = target_node_id`; S4).
+    let mut verified_edge_from_ids: HashSet<String> = HashSet::with_capacity(ordered_ids.len());
+    for chunk in ordered_ids.chunks(ABOUT_SQL_BATCH_SIZE) {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(AboutDriveError::Cancelled);
+        }
+        let encoded = json!(chunk).to_string();
+        let rows = match domain.source.replica.query(
+            "SELECT DISTINCT from_id \
+             FROM kg_edges \
+             WHERE to_id = ?1 \
+               AND type = 'okf:links_to' \
+               AND graph = ?2 \
+               AND lifecycle = 'active' \
+               AND from_id IN (SELECT value FROM json_each(?3))",
+            &[json!(target_node_id), json!(&domain.domain), json!(encoded)],
+        ) {
+            Ok(rows) => rows,
+            Err(error) if absent_graph_table(&error) => Vec::new(),
+            Err(_) => return Err(AboutDriveError::Unavailable),
+        };
+        for row in rows {
+            let from_id = row_text(&row, "from_id");
+            if !from_id.is_empty() && from_id != target_node_id {
+                verified_edge_from_ids.insert(from_id);
             }
         }
     }
@@ -3952,9 +4541,7 @@ fn verify_about_candidates(
     let mut seen_entries: HashSet<String> = HashSet::new();
 
     for id in &ordered_ids {
-        let Some(&relation) = relations.get(id) else {
-            continue;
-        };
+        let from_about_source = candidate_set.get(id).copied().unwrap_or(false);
         if !is_ulid(id) {
             *partial = true;
             continue;
@@ -3968,8 +4555,33 @@ fn verify_about_candidates(
         if kind != "Resource" || lifecycle != "active" || !merged_into.is_empty() {
             continue;
         }
-        let Some(props) = parse_node_properties(row.get("properties")) else {
-            if relation == AboutDriveRelation::About {
+        let about_status = row_text(row, "about_match");
+        let has_about = match about_status.as_str() {
+            "match" => true,
+            "cut" | "malformed" => {
+                *partial = true;
+                false
+            }
+            "absent" | "no_match" => false,
+            _ => {
+                *partial = true;
+                false
+            }
+        };
+        if row_flag(row, "about_has_non_text") {
+            *partial = true;
+        }
+        let has_edge = verified_edge_from_ids.contains(*id);
+        // Derive relation STRICTLY from currently verified facts; discard
+        // unproven/stale candidates (S4).
+        let relation = match (has_about, has_edge) {
+            (true, _) => AboutDriveRelation::About,
+            (false, true) => AboutDriveRelation::LinksHere,
+            (false, false) => continue,
+        };
+
+        let Some(props) = reconstruct_bounded_locator_props(row) else {
+            if from_about_source || relation == AboutDriveRelation::About {
                 *partial = true;
             }
             continue;
@@ -3987,8 +4599,8 @@ fn verify_about_candidates(
         if fwd.len() != 1 || fwd[0].0 != entry_id || fwd[0].1 != "Resource" {
             continue;
         }
-        let Some(saved) = extract_saved_meta(&props) else {
-            if relation == AboutDriveRelation::About {
+        let Some(saved) = extract_bounded_saved_meta(row) else {
+            if from_about_source || relation == AboutDriveRelation::About {
                 *partial = true;
             }
             continue;
@@ -4090,7 +4702,6 @@ fn verify_about_candidates(
 }
 
 fn resolve_file_request(
-    server: &str,
     domains: &[OpenDomain],
     req: &NeighbourFileRequest,
     partial: &mut bool,
@@ -4159,7 +4770,7 @@ fn resolve_file_request(
         }
     };
     Some(ResolvedNeighbourNode {
-        server: server.to_owned(),
+        server: domain.server.clone(),
         domain: domain.domain.clone(),
         node_id: node.id,
         title: node_title_or_name(&node.title, &entry.name),
@@ -4168,7 +4779,6 @@ fn resolve_file_request(
 }
 
 fn resolve_note_request(
-    server: &str,
     domains: &[OpenDomain],
     held_domain_counts: &HashMap<String, usize>,
     req: &NeighbourNoteRequest,
@@ -4220,7 +4830,7 @@ fn resolve_note_request(
                 }
             }
             Some(ResolvedNeighbourNode {
-                server: server.to_owned(),
+                server: domain.server.clone(),
                 domain: domain.domain.clone(),
                 node_id: node.id,
                 title: node_title_or_name(&node.title, &entry.name),
@@ -4298,12 +4908,61 @@ fn resolve_note_request(
                 }
             };
             Some(ResolvedNeighbourNode {
-                server: server.to_owned(),
+                server: domain.server.clone(),
                 domain: domain.domain.clone(),
                 node_id: node.id,
                 title: node_title_or_name(&node.title, &entry.name),
                 kind: note_kind(node.properties.as_ref()),
             })
+        }
+    }
+}
+
+/// Resolve one bounded explicit subject operand against EXACTLY ONE held
+/// server/domain using the SAME active-target verifier as `Drives::about_node`
+/// (supporting files, notes, directories/collections, and genuine graph-only
+/// nodes; Story 3.4, S1).
+fn resolve_subject_request(
+    domains: &[OpenDomain],
+    subject_states: &HashMap<String, SubjectDomainStatus>,
+    subject: &AboutSubjectLink,
+    partial: &mut bool,
+) -> ResolvedNeighbourSubject {
+    if !keeper_files_api::agent_write::is_domain_name(&subject.domain) || !is_ulid(&subject.node_id)
+    {
+        return ResolvedNeighbourSubject::Absent;
+    }
+    let canonical = keeper_link_api::node_link(&subject.domain, &subject.node_id);
+    if canonical != subject.uri {
+        return ResolvedNeighbourSubject::Absent;
+    }
+    match subject_states.get(&subject.domain).copied() {
+        None | Some(SubjectDomainStatus::Left) => ResolvedNeighbourSubject::Absent,
+        Some(SubjectDomainStatus::Ambiguous) => {
+            *partial = true;
+            ResolvedNeighbourSubject::Ambiguous
+        }
+        Some(SubjectDomainStatus::Ready(idx)) => {
+            let Some(domain) = domains.get(idx) else {
+                *partial = true;
+                return ResolvedNeighbourSubject::Ambiguous;
+            };
+            if domain.server.is_empty() {
+                *partial = true;
+                return ResolvedNeighbourSubject::Ambiguous;
+            }
+            match verify_about_target_inner(domain, &subject.node_id) {
+                Ok(_) => ResolvedNeighbourSubject::Verified(AboutDriveTarget {
+                    server: domain.server.clone(),
+                    domain: domain.domain.clone(),
+                    node_id: subject.node_id.clone(),
+                }),
+                Err(TargetVerifyError::AbsentOrInvalid) => ResolvedNeighbourSubject::Absent,
+                Err(TargetVerifyError::ReadError) => {
+                    *partial = true;
+                    ResolvedNeighbourSubject::Ambiguous
+                }
+            }
         }
     }
 }

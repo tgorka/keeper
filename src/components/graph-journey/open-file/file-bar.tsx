@@ -21,6 +21,11 @@ import { RiverContextMenu } from "../river-menu";
 import { fitControls, isPress, shownPress, TITLE_ROOM } from "./fit-controls";
 import type { FrameStore } from "./frame-store";
 
+export interface FrameFileControl extends FileControl {
+  /** Optional activation handler preserving keyboard vs pointer origin (story 3.4 S11). */
+  runWithMeta?(button: HTMLElement, meta: { keyboard: boolean }): void;
+}
+
 export interface FileBarProps {
   store: FrameStore;
   room: FileRoom;
@@ -38,15 +43,16 @@ export interface FileBarProps {
   /** Where the views of a text go. */
   onViews(slot: HTMLElement | null): void;
   /** Optional frame-supplied controls (e.g. "Ask about this file") fitted alongside viewer controls. */
-  frameControls?: readonly FileControl[];
+  frameControls?: readonly FrameFileControl[];
   className?: string;
 }
 
 /** A press in the bar leaves the caret where it is, in the text. */
 const keepCaret = (event: { preventDefault(): void }) => event.preventDefault();
 
-function BarControl({ control }: { control: FileControl }) {
-  const { label, icon, text, hint, strong, disabled, pressed, opens, keys, run } = control;
+function BarControl({ control }: { control: FrameFileControl }) {
+  const { label, icon, text, hint, strong, disabled, pressed, opens, keys, run, runWithMeta } =
+    control;
   const word = text ?? (icon === undefined ? label : undefined);
   return (
     <button
@@ -61,7 +67,13 @@ function BarControl({ control }: { control: FileControl }) {
       aria-keyshortcuts={keys}
       disabled={disabled}
       onMouseDown={keepCaret}
-      onClick={(event) => run(event.currentTarget)}
+      onClick={(event) => {
+        if (runWithMeta !== undefined) {
+          runWithMeta(event.currentTarget, { keyboard: event.detail === 0 });
+        } else {
+          run(event.currentTarget);
+        }
+      }}
     >
       {icon}
       {word !== undefined && <span>{word}</span>}
@@ -69,10 +81,14 @@ function BarControl({ control }: { control: FileControl }) {
   );
 }
 
-function entriesOf(controls: readonly FileControl[], more: () => HTMLElement): RiverMenuEntry[] {
+function entriesOf(
+  controls: readonly FrameFileControl[],
+  more: () => HTMLElement,
+): RiverMenuEntry[] {
   const out: RiverMenuEntry[] = [];
   controls.forEach((control, at) => {
-    const { id, label, icon, keys, disabled, pressed, opens, hint, group, run } = control;
+    const { id, label, icon, keys, disabled, pressed, opens, hint, group, run, runWithMeta } =
+      control;
     if (at > 0 && group !== controls[at - 1].group)
       out.push({ kind: "separator", id: `${id}-sep` });
     const frameAsk = id === "ask-about-file";
@@ -87,7 +103,13 @@ function entriesOf(controls: readonly FileControl[], more: () => HTMLElement): R
       keyShortcuts: frameAsk ? keys : undefined,
       // What opens something is no switch: the menu goes, and that comes from More.
       ...(opens === undefined && pressed !== undefined ? { checked: pressed, stays: true } : {}),
-      onSelect: () => run(more()),
+      onSelect: (meta) => {
+        if (runWithMeta !== undefined) {
+          runWithMeta(more(), { keyboard: meta?.keyboard === true });
+        } else {
+          run(more());
+        }
+      },
     });
   });
   return out;

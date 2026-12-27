@@ -341,20 +341,20 @@ fn a_windows_answers_print_nothing() {
     }
     let about_input = AboutNodeInput {
         server: "https://SENTINEL-SERVER.example".to_owned(),
-        domain: "work".to_owned(),
-        node_id: "01JNODE0000000000000000001".to_owned(),
+        domain: "SENTINEL-DOMAIN".to_owned(),
+        node_id: "SENTINEL-NODE".to_owned(),
     };
-    assert!(
-        !format!("{about_input:?}").contains("SENTINEL-SERVER"),
-        "{about_input:?}"
-    );
+    let input_debug = format!("{about_input:?}");
+    for canary in ["SENTINEL-SERVER", "SENTINEL-DOMAIN", "SENTINEL-NODE"] {
+        assert!(!input_debug.contains(canary), "{input_debug}");
+    }
     let about_row = AboutRowVm {
-        environment_id: "env-1".to_owned(),
-        project_id: "proj-1".to_owned(),
-        thread_id: "thread-1".to_owned(),
+        environment_id: "SENTINEL-ENV".to_owned(),
+        project_id: "SENTINEL-PROJECT".to_owned(),
+        thread_id: "SENTINEL-THREAD".to_owned(),
         title: "SENTINEL-ABOUT-TITLE".to_owned(),
         relation: AboutRelation::About,
-        saved_node_id: Some("01JSAVED000000000000000001".to_owned()),
+        saved_node_id: Some("SENTINEL-SAVED-NODE".to_owned()),
         live: Some(AboutLiveVm {
             state: ThreadState::NeedsYou,
             needs: Some(ThreadNeeds::Approval),
@@ -368,7 +368,15 @@ fn a_windows_answers_print_nothing() {
         drives_revision: 3,
     };
     for printed in [format!("{about_row:?}"), format!("{about_vm:?}")] {
-        assert!(!printed.contains("SENTINEL-ABOUT-TITLE"), "{printed}");
+        for canary in [
+            "SENTINEL-ENV",
+            "SENTINEL-PROJECT",
+            "SENTINEL-THREAD",
+            "SENTINEL-ABOUT-TITLE",
+            "SENTINEL-SAVED-NODE",
+        ] {
+            assert!(!printed.contains(canary), "{printed}");
+        }
     }
 }
 

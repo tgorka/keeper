@@ -22,6 +22,9 @@ export interface SubjectNodeLink {
 /** A name comes from a drive, where others write too: one line of it, and no longer than it needs. */
 export const TITLE_MAX = 120;
 
+/** Maximum UTF-8 byte length of a single subject title (matches Rust `ABOUT_SUBJECT_TITLE_MAX_BYTES`). */
+export const MAX_SUBJECT_TITLE_BYTES = 480;
+
 /** Maximum UTF-8 byte length of a single subject node link (matches Rust `MAX_OPERAND_BYTES`). */
 export const MAX_SUBJECT_LINK_BYTES = 1_024;
 
@@ -48,17 +51,40 @@ function isUnsafeScalar(code: number): boolean {
     code < 0x20 ||
     (code >= 0x7f && code <= 0x9f) ||
     (code >= 0xd800 && code <= 0xdfff) ||
-    code === 0x2028 ||
-    code === 0x2029 ||
-    (code >= 0x202a && code <= 0x202e) ||
-    (code >= 0x2066 && code <= 0x2069) ||
-    code === 0xfeff
+    code === 0x00ad ||
+    code === 0x034f ||
+    code === 0x061c ||
+    code === 0x115f ||
+    code === 0x1160 ||
+    code === 0x17b4 ||
+    code === 0x17b5 ||
+    (code >= 0x180b && code <= 0x180f) ||
+    code === 0x200b ||
+    code === 0x200e ||
+    code === 0x200f ||
+    (code >= 0x2028 && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x206f) ||
+    code === 0x2800 ||
+    code === 0x3164 ||
+    (code >= 0xfe00 && code <= 0xfe0d) ||
+    code === 0xfeff ||
+    code === 0xffa0 ||
+    (code >= 0xfff0 && code <= 0xfffb) ||
+    (code >= 0x1bca0 && code <= 0x1bca3) ||
+    (code >= 0x1d173 && code <= 0x1d17a) ||
+    (code >= 0xe0000 && code <= 0xe0fff)
   );
 }
 
-function hasUnsafeControlOrInvisible(text: string): boolean {
+function isConditionalJoinerOrVs(code: number): boolean {
+  return code === 0x200c || code === 0x200d || code === 0xfe0e || code === 0xfe0f;
+}
+
+function hasUnsafeControlOrInvisible(text: string, allowConditionalJoiners = true): boolean {
   for (const ch of text) {
-    if (isUnsafeScalar(ch.codePointAt(0) ?? 0)) return true;
+    const code = ch.codePointAt(0) ?? 0;
+    if (isUnsafeScalar(code)) return true;
+    if (!allowConditionalJoiners && isConditionalJoinerOrVs(code)) return true;
   }
   return plain(text) !== text;
 }
@@ -70,7 +96,7 @@ function hasUnsafeControlOrInvisible(text: string): boolean {
  */
 export function parseSubjectNodeLink(link: string): SubjectNodeLink | null {
   if (link.length === 0 || utf8ByteLength(link) > MAX_SUBJECT_LINK_BYTES) return null;
-  if (FORBIDDEN_LINK_ESCAPE.test(link)) return null;
+  if (link.includes("\\") || FORBIDDEN_LINK_ESCAPE.test(link)) return null;
   const parsed = parseKeeperLink(link);
   if (
     parsed === null ||
@@ -89,7 +115,7 @@ export function parseSubjectNodeLink(link: string): SubjectNodeLink | null {
     node.includes("\\") ||
     node.includes("\uFFFD") ||
     hasRefusedChar(node) ||
-    hasUnsafeControlOrInvisible(node)
+    hasUnsafeControlOrInvisible(node, false)
   ) {
     return null;
   }
@@ -97,12 +123,25 @@ export function parseSubjectNodeLink(link: string): SubjectNodeLink | null {
   return { domain, node, link };
 }
 
+function isWhitespaceOrLineControl(code: number): boolean {
+  return (
+    code < 0x20 ||
+    (code >= 0x7f && code <= 0x9f) ||
+    (code >= 0xd800 && code <= 0xdfff) ||
+    code === 0x2028 ||
+    code === 0x2029 ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069) ||
+    code === 0xfeff
+  );
+}
+
 function oneLine(title: string): string {
   let line = "";
   for (const ch of title) {
     const at = ch.codePointAt(0) ?? 0;
     // Controls, line ends, lone surrogates, and the marks that turn the direction of writing.
-    line += isUnsafeScalar(at) ? " " : ch === '"' ? "'" : ch;
+    line += isWhitespaceOrLineControl(at) ? " " : ch === '"' ? "'" : ch;
   }
   // What else is not seen is drawn as a sign: nobody sends a mark they do not know of.
   const cleaned = plain(line.replace(/\s+/g, " ").trim());
@@ -110,11 +149,20 @@ function oneLine(title: string): string {
     return NEUTRAL_NODE_LABEL;
   }
   const scalars = Array.from(cleaned);
-  if (scalars.length <= TITLE_MAX) return cleaned;
-  const truncated = scalars
-    .slice(0, TITLE_MAX - 1)
-    .join("")
-    .trimEnd();
+  if (scalars.length <= TITLE_MAX && utf8ByteLength(cleaned) <= MAX_SUBJECT_TITLE_BYTES) {
+    return cleaned;
+  }
+  const ellipsisBytes = utf8ByteLength("…");
+  const kept: string[] = [];
+  let bytes = 0;
+  for (const scalar of scalars) {
+    if (kept.length >= TITLE_MAX - 1) break;
+    const scalarBytes = utf8ByteLength(scalar);
+    if (bytes + scalarBytes + ellipsisBytes > MAX_SUBJECT_TITLE_BYTES) break;
+    kept.push(scalar);
+    bytes += scalarBytes;
+  }
+  const truncated = kept.join("").trimEnd();
   return truncated === "" ? NEUTRAL_NODE_LABEL : `${truncated}…`;
 }
 
@@ -146,19 +194,26 @@ export function withSubject(text: string, subject: ChatSubject | null | undefine
   return formatted === null ? text : `${formatted}${text}`;
 }
 
-const SAID = /^About "([^"\r\n]+)" \(([^()\s\r\n]+)\):(?:\r?\n\r?\n|$)/;
+const SAID = /^About "([^"\r\n]+)" \(([^()\s\r\n]+)\):(?:\r\n\r\n|\n\n|$)/;
 
 /**
  * A sent message taken apart again, so a conversation shows its subject as a line of its own.
- * Matches only line 1 at byte 0, requiring a canonical node link, a clean single-line title without
- * invisible controls or nested Keeper URIs, and either a blank separator (LF or CRLF) or end of
- * text right after the colon.
+ * Matches only line 1 at byte 0, requiring a canonical node link, a clean single-line title
+ * (`1..=120` Unicode scalars and `<= 480` UTF-8 bytes, without invisible controls or nested
+ * Keeper URIs), and either an exact LF (`\n\n`) or CRLF (`\r\n\r\n`) blank separator or immediate
+ * end of text right after the colon.
  */
 export function readSubject(text: string): { subject: ChatSubject | null; text: string } {
   const found = SAID.exec(text);
   if (found === null) return { subject: null, text };
   const [, title, link] = found;
-  if (title.trim() === "" || NESTED_KEEPER_URI.test(title) || hasUnsafeControlOrInvisible(title)) {
+  if (
+    title.trim() === "" ||
+    Array.from(title).length > TITLE_MAX ||
+    utf8ByteLength(title) > MAX_SUBJECT_TITLE_BYTES ||
+    NESTED_KEEPER_URI.test(title) ||
+    hasUnsafeControlOrInvisible(title)
+  ) {
     return { subject: null, text };
   }
   const valid = parseSubjectNodeLink(link);

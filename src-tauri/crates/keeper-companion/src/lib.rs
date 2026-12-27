@@ -160,6 +160,9 @@ pub struct Companion {
     neighbours: Arc<neighbours::Slot>,
     about_node: Arc<about_node::Slot>,
     connection_gen: Arc<AtomicU64>,
+    /// Monotonic local switch/off fence bumped synchronously on stop/off and
+    /// when an authoritative switch read observes off (Story 3.4, S2).
+    switch_gen: Arc<AtomicU64>,
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -183,13 +186,90 @@ impl Companion {
             neighbours: Arc::new(neighbours::Slot::default()),
             about_node: Arc::new(about_node::Slot::default()),
             connection_gen: Arc::new(AtomicU64::new(0)),
+            switch_gen: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Whether a companion server provider is composed in this build.
+    #[must_use]
+    pub fn has_server(&self) -> bool {
+        self.lent.server.is_some()
     }
 
     /// Whether the device switch is on now.
     #[must_use]
     pub fn switched_on(&self) -> bool {
         self.lent.switch.on()
+    }
+
+    /// Cheap, non-blocking monotonic switch generation combining this
+    /// companion's local off-fence counter with the lent [`Switch`]'s own
+    /// synchronized generation. Never locks a database or performs blocking
+    /// I/O (Story 3.4, S2).
+    #[must_use]
+    pub(crate) fn switch_generation(&self) -> (u64, u64) {
+        (
+            self.switch_gen.load(Ordering::SeqCst),
+            self.lent.switch.generation(),
+        )
+    }
+
+    /// Bump the local synchronized switch fence counter without touching any
+    /// settings database (Story 3.4, S2).
+    pub(crate) fn bump_switch_generation(&self) {
+        self.switch_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Read the authoritative device switch OUTSIDE flight/evidence/listing
+    /// locks using deadline-aware `spawn_blocking`, returning the synchronized
+    /// switch generation observed when the switch was confirmed ON (Story 3.4,
+    /// S2). Never holds any companion mutex across the settings read.
+    pub(crate) async fn check_switched_on_before_deadline(
+        &self,
+        deadline: tokio::time::Instant,
+        timeout_fault: Fault,
+    ) -> Result<(u64, u64), Fault> {
+        if self.lent.server.is_none() {
+            return Err(Fault::Unavailable(CompanionReason::Unavailable));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(timeout_fault);
+        }
+        let gen_before = self.switch_generation();
+        let switch = Arc::clone(&self.lent.switch);
+        let handle = tokio::task::spawn_blocking(move || switch.on());
+        let on = match tokio::time::timeout_at(deadline, handle).await {
+            Err(_) => return Err(timeout_fault),
+            Ok(Err(_)) => return Err(Fault::Unavailable(CompanionReason::Off)),
+            Ok(Ok(on)) => on,
+        };
+        if !on {
+            self.bump_switch_generation();
+            return Err(Fault::Unavailable(CompanionReason::Off));
+        }
+        let gen_after = self.switch_generation();
+        if gen_after != gen_before {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(timeout_fault);
+            }
+            let switch2 = Arc::clone(&self.lent.switch);
+            let handle2 = tokio::task::spawn_blocking(move || switch2.on());
+            let on2 = match tokio::time::timeout_at(deadline, handle2).await {
+                Err(_) => return Err(timeout_fault),
+                Ok(Err(_)) => return Err(Fault::Unavailable(CompanionReason::Off)),
+                Ok(Ok(on)) => on,
+            };
+            if !on2 {
+                self.bump_switch_generation();
+                return Err(Fault::Unavailable(CompanionReason::Off));
+            }
+            let gen_final = self.switch_generation();
+            if gen_final != gen_after {
+                return Err(Fault::Busy);
+            }
+            return Ok(gen_final);
+        }
+        Ok(gen_after)
     }
 
     /// Resolves the next time this device's companion switch changes.

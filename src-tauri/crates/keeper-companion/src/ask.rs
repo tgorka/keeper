@@ -39,6 +39,15 @@ impl Companion {
             .map_err(|error| self.fault(error))
     }
 
+    /// Read the device switch off the async worker thread so a slow settings
+    /// reader can never stall an async deadline or other tasks (Story 3.4, S2).
+    pub(crate) async fn switched_on_async(&self) -> bool {
+        let switch = Arc::clone(&self.lent.switch);
+        tokio::task::spawn_blocking(move || switch.on())
+            .await
+            .unwrap_or(false)
+    }
+
     /// `work`, dropped unfinished the moment the switch goes off.
     pub async fn until_off<T>(&self, work: impl Future<Output = T>) -> Result<T, CompanionReason> {
         let mut work = pin!(work);
@@ -46,14 +55,20 @@ impl Companion {
             // Asked for before the switch is read: a write between the two
             // wakes this.
             let changed = self.lent.switch.changed();
-            if !self.switched_on() {
+            if !self.switched_on_async().await {
+                self.bump_switch_generation();
                 return Err(CompanionReason::Off);
             }
             tokio::select! {
                 biased;
                 () = changed => {}
                 done = &mut work => {
-                    return if self.switched_on() { Ok(done) } else { Err(CompanionReason::Off) };
+                    return if self.switched_on_async().await {
+                        Ok(done)
+                    } else {
+                        self.bump_switch_generation();
+                        Err(CompanionReason::Off)
+                    };
                 }
             }
         }

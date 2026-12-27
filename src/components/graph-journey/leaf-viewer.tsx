@@ -2437,6 +2437,7 @@ export function LeafViewer({
                 live={liveBridge}
                 liveReadOnly={liveReadOnly}
                 onChange={(next) => {
+                  frame?.markEdited?.();
                   const held = heldRef.current;
                   if (liveBridge === null && held !== null) held.wrote = true;
                   if (liveRoleLost) localAfterRoleLostRef.current = true;

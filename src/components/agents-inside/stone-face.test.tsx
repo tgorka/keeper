@@ -18,14 +18,18 @@ import type {
 } from "@/components/graph-journey/places/contract";
 import { PlaceGlyph } from "@/components/graph-journey/places/icons";
 import { useCompanionInsideHere } from "@/hooks/use-companion-inside";
+import { createCoreClient, resetCoreClientForTest } from "@/lib/core";
 import * as crashReport from "@/lib/crash-report";
+import { ConversationPlace } from "@/lib/places/conversation";
 import {
   clearPendingPulls,
+  lookupPendingPull,
   requestPullConfirm,
   resetConversationNeighboursForTest,
   setPendingPulls,
 } from "@/lib/places/conversation-neighbours";
 import { keptPlaces } from "@/lib/places/kept";
+import { showPlaces } from "@/lib/places/published";
 import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
 import { companionStore, resetCompanionForTest } from "@/lib/stores/companion";
@@ -37,7 +41,7 @@ import {
   riverMeasured,
 } from "@/lib/stores/companion-inside";
 import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
-import { companionStatus } from "../../../dev/companion-fixture";
+import { companionPage, companionStatus, companionThread } from "../../../dev/companion-fixture";
 import { type InsideFake, insideFake } from "../../../dev/companion-inside-fixture";
 import { StoneFace } from "./stone-face";
 
@@ -185,7 +189,9 @@ afterEach(() => {
   cleanup();
   document.body.innerHTML = "";
   clearMocks();
+  resetCoreClientForTest();
   resetConversationNeighboursForTest();
+  showPlaces([]);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -700,20 +706,25 @@ describe("pull request confirmation", () => {
     act(() => requestPullConfirm(PR_ID));
     expect(screen.queryByRole("alertdialog")).toBeNull();
 
-    // Unknown status refuses and clears an open confirmation.
+    // Unknown status refuses and clears an open confirmation AND clears pending pulls.
     act(() => inside.say({ state: "ready" }));
     await waitFor(() => expect(companionInsideStore.getState().vm.state).toBe("ready"));
     act(() => requestPullConfirm(PR_ID));
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => companionStore.setState({ status: null }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(lookupPendingPull(PR_ID)).toBeNull();
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    // Restoring status alone MUST NOT resurrect the pull cleared by authority loss.
+    act(() => companionStore.setState({ status: companionStatus(null) }));
+    expect(lookupPendingPull(PR_ID)).toBeNull();
     act(() => requestPullConfirm(PR_ID));
     expect(screen.queryByRole("alertdialog")).toBeNull();
 
     // Pending switch (`opening !== null`) refuses and clears an open confirmation.
-    // Losing status above cleared stale pending pulls; re-seed after recovery.
     act(() => {
-      companionStore.setState({ status: companionStatus(null) });
       setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
         { repository: "tgorka/keeper", number: 42 },
       ]);
@@ -732,18 +743,23 @@ describe("pull request confirmation", () => {
     act(() => inside.say({ threadId: "t-b" }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
 
-    // Losing access clears open confirmation.
+    // Losing access clears open confirmation AND clears pending pulls.
     act(() => inside.say({ threadId: "t-a" }));
     await waitFor(() => expect(companionInsideStore.getState().vm.threadId).toBe("t-a"));
     act(() => requestPullConfirm(PR_ID));
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
     act(() => companionStore.setState({ status: companionStatus("revoked") }));
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(lookupPendingPull(PR_ID)).toBeNull();
+
+    // Restoring status alone still refuses without fresh registration.
+    act(() => companionStore.setState({ status: companionStatus(null) }));
+    expect(lookupPendingPull(PR_ID)).toBeNull();
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
 
     // Clearing pending pulls clears open confirmation.
-    // Revocation above cleared stale pending pulls; re-seed after recovery.
     act(() => {
-      companionStore.setState({ status: companionStatus(null) });
       setPendingPulls({ environmentId: "env-fixture", threadId: "t-a" }, [
         { repository: "tgorka/keeper", number: 42 },
       ]);
@@ -760,6 +776,64 @@ describe("pull request confirmation", () => {
     unmount();
     expect(() => requestPullConfirm(PR_ID)).not.toThrow();
     expect(openUrl).not.toHaveBeenCalled();
+  });
+
+  it("M1: clears pending pulls on authority loss and re-registers through the real coordinator on recovery without manual seeding", async () => {
+    const neighboursCall = vi.fn(async () => ({
+      nodes: [],
+      pulls: [{ repository: "tgorka/keeper", number: 42 }],
+      partial: false,
+    }));
+    resetCoreClientForTest(
+      createCoreClient({
+        call: async (operation) => {
+          if (operation === "companion.neighbours") return await neighboursCall();
+          if (operation === "app.domains") return { domains: [] };
+          return { of: {}, unread: [] };
+        },
+        watch: async () => 1,
+        cancel: async () => {},
+        describe: async () => ({
+          appVersion: "test",
+          catalogueDigest: "",
+          moduleDigests: {},
+          operations: [],
+        }),
+      }),
+    );
+    companionStore.setState({
+      on: true,
+      status: companionStatus(null),
+      active: companionPage([companionThread("t-a", { title: "Restore map position" })]),
+    });
+
+    await inside.handlers.companion_inside_open({ threadId: "t-a" });
+    const feed = render(<ConversationPlace />);
+    act(() => showPlaces(["conversation"]));
+    await stand({ links: [...LINKS, PR_LINK], onTarget: dispatchTarget });
+    await waitFor(() => expect(shown()).toBe(true));
+
+    // Coordinator fetches and registers PR #42 automatically (zero manual setPendingPulls).
+    await waitFor(() => expect(neighboursCall).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(lookupPendingPull(PR_ID)?.url).toBe(PR_URL));
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+
+    // Authority loss (revoked) closes confirmation and clears pending pulls.
+    act(() => companionStore.setState({ status: companionStatus("revoked") }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(lookupPendingPull(PR_ID)).toBeNull();
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+
+    // Authority recovery automatically re-runs the coordinator and re-registers PR #42.
+    act(() => companionStore.setState({ status: companionStatus(null) }));
+    await waitFor(() => expect(neighboursCall).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(lookupPendingPull(PR_ID)?.url).toBe(PR_URL));
+    act(() => requestPullConfirm(PR_ID));
+    expect(screen.getByRole("alertdialog")).toBeInTheDocument();
+
+    feed.unmount();
   });
 });
 

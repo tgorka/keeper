@@ -67,7 +67,13 @@ import type { SourcesPort } from "@/lib/sources/port";
 import { JOURNEY_INSPECTOR_AGENT_SLOT } from "@/lib/stores/a2ui-slots";
 import { cn } from "@/lib/utils";
 import { AgentSlot } from "./agent-slot";
-import { ASK_ABOUT, askAbout, askAboutHint, useCanAskAbout } from "./ask-about";
+import {
+  ABOUT_SECTION_TITLE,
+  ASK_ABOUT,
+  askAbout,
+  askAboutHint,
+  useCanAskAbout,
+} from "./ask-about";
 import type { AskDispatchHost } from "./ask-handoff";
 import { type AskNodeResolution, resolveInspectorTarget } from "./ask-target";
 import { driveKey, type FinderHit } from "./atlas";
@@ -84,6 +90,7 @@ import { LINKS_TO } from "./river-edges";
 import { SaidMark } from "./said";
 import type {
   AboutNodeTarget,
+  AboutOpenContext,
   AboutSectionProps,
   JourneyConversationShell,
   JourneyPromoteShell,
@@ -505,7 +512,7 @@ export interface WaterInspectorProps extends PressedRowProps {
   /** Shared River handoff host for Ask and saved/live "Conversations about this" activation. */
   askHost?: AskDispatchHost;
   /** Optional direct saved-node opener when rendered outside RiverView (tests). */
-  onOpenSavedNode?(target: AboutNodeTarget): void | Promise<void>;
+  onOpenSavedNode?: AboutSectionProps["onOpenSavedNode"];
   expanded: boolean;
   onSetExpanded(open: boolean): void;
   onClose(): void;
@@ -661,8 +668,10 @@ export function WaterInspector(props: WaterInspectorProps) {
         loadedAboutSections.set(aboutLoader, component);
         if (live) setAboutLoadState({ loader: aboutLoader, component, failed: false });
       },
-      (raw: unknown) => {
-        logFailure("journey.aboutSection")(raw);
+      () => {
+        const err = new Error("section_load_failed");
+        err.stack = undefined;
+        logFailure("journey.aboutSection")(err);
         if (live) setAboutLoadState({ loader: aboutLoader, component: null, failed: true });
       },
     );
@@ -676,45 +685,186 @@ export function WaterInspector(props: WaterInspectorProps) {
   const AboutSection = cachedAboutComponent ?? matchedAboutLoad?.component ?? null;
   const aboutLoadFailed = cachedAboutComponent === null && matchedAboutLoad?.failed === true;
 
+  const inspectorLiveRef = useRef({
+    mounted: true,
+    target: aboutTarget,
+    editing: inspector.editing,
+  });
+  inspectorLiveRef.current = {
+    mounted: true,
+    target: aboutTarget,
+    editing: inspector.editing,
+  };
+  useEffect(() => {
+    inspectorLiveRef.current.mounted = true;
+    return () => {
+      inspectorLiveRef.current.mounted = false;
+    };
+  }, []);
+
   const { askHost, onOpenSavedNode: directOpenSaved, onRefuse } = props;
   const openSavedAbout = useCallback(
-    async (savedTarget: AboutNodeTarget) => {
+    async (savedTarget: AboutNodeTarget, context?: AboutOpenContext): Promise<boolean> => {
       if (askHost === undefined) {
-        await directOpenSaved?.(savedTarget);
-        return;
+        const result = await directOpenSaved?.(savedTarget, context);
+        return result !== false;
       }
-      if (ASK_HANDOFF.get() === null) {
-        try {
-          await ASK_HANDOFF.load();
-        } catch (raw: unknown) {
-          logFailure("journey.aboutNode.handoff")(raw);
-          onRefuse?.("keeper could not open this saved conversation right now.");
-          return;
+      const originTarget = inspectorLiveRef.current.target;
+      const originTicket = askHost.live.current.ticket();
+      const originAuthorityGen = askHost.live.current.authorityGen();
+      let blurred = false;
+      const onBlur = () => {
+        blurred = true;
+      };
+      if (context?.keyboard === true) {
+        window.addEventListener("blur", onBlur);
+      }
+      const isCurrent = (): boolean => {
+        if (blurred) return false;
+        if (context !== undefined && !context.isCurrent()) return false;
+        const insp = inspectorLiveRef.current;
+        if (!insp.mounted || insp.editing) return false;
+        if (
+          originTarget !== null &&
+          (insp.target === null ||
+            insp.target.server !== originTarget.server ||
+            insp.target.domain !== originTarget.domain ||
+            insp.target.nodeId !== originTarget.nodeId)
+        ) {
+          return false;
+        }
+        const live = askHost.live.current;
+        if (!askHost.mounted.current) return false;
+        if (live.ticket() !== originTicket || live.authorityGen() !== originAuthorityGen) {
+          return false;
+        }
+        if (!live.inspectorOpen || live.inspectedAt === null) return false;
+        if (
+          originTarget !== null &&
+          (live.inspectedAt.drive.server !== originTarget.server ||
+            live.inspectedAt.drive.domain !== originTarget.domain ||
+            live.inspectedAt.id !== originTarget.nodeId)
+        ) {
+          return false;
+        }
+        return true;
+      };
+      try {
+        if (!isCurrent()) return false;
+        if (ASK_HANDOFF.get() === null) {
+          try {
+            await ASK_HANDOFF.load();
+          } catch {
+            const err = new Error("handoff_load_failed");
+            err.stack = undefined;
+            logFailure("journey.aboutNode.handoff")(err);
+            if (isCurrent()) onRefuse?.("keeper could not open this saved conversation right now.");
+            return false;
+          }
+        }
+        if (!isCurrent()) return false;
+        return (
+          (await ASK_HANDOFF.get()?.openSavedAboutNode(
+            savedTarget,
+            askHost,
+            (sentence) => onRefuse?.(sentence),
+            { originTicket, originAuthorityGen, isCurrent },
+          )) ?? false
+        );
+      } finally {
+        if (context?.keyboard === true) {
+          window.removeEventListener("blur", onBlur);
         }
       }
-      await ASK_HANDOFF.get()?.openSavedAboutNode(savedTarget, askHost, (sentence) =>
-        onRefuse?.(sentence),
-      );
     },
     [askHost, directOpenSaved, onRefuse],
   );
   const beforeAboutLiveOpen = useCallback(
-    async (options?: { keyboard?: boolean }) => {
+    async (context?: AboutOpenContext): Promise<boolean> => {
       if (askHost === undefined || aboutTarget === null) return true;
-      if (ASK_HANDOFF.get() === null) {
-        try {
-          await ASK_HANDOFF.load();
-        } catch (raw: unknown) {
-          logFailure("journey.aboutNode.handoff")(raw);
+      const originTarget = aboutTarget;
+      const originTicket = askHost.live.current.ticket();
+      const originAuthorityGen = askHost.live.current.authorityGen();
+      let blurred = false;
+      const onBlur = () => {
+        blurred = true;
+      };
+      if (context?.keyboard === true) {
+        window.addEventListener("blur", onBlur);
+      }
+      const isCurrent = (): boolean => {
+        if (blurred) return false;
+        if (context !== undefined && !context.isCurrent()) return false;
+        const insp = inspectorLiveRef.current;
+        if (!insp.mounted || insp.editing) return false;
+        if (
+          insp.target === null ||
+          insp.target.server !== originTarget.server ||
+          insp.target.domain !== originTarget.domain ||
+          insp.target.nodeId !== originTarget.nodeId
+        ) {
           return false;
         }
+        const live = askHost.live.current;
+        if (!askHost.mounted.current) return false;
+        if (live.ticket() !== originTicket || live.authorityGen() !== originAuthorityGen) {
+          return false;
+        }
+        if (
+          !live.inspectorOpen ||
+          live.inspectedAt === null ||
+          live.inspectedAt.drive.server !== originTarget.server ||
+          live.inspectedAt.drive.domain !== originTarget.domain ||
+          live.inspectedAt.id !== originTarget.nodeId
+        ) {
+          return false;
+        }
+        return true;
+      };
+      try {
+        if (!isCurrent()) return false;
+        if (ASK_HANDOFF.get() === null) {
+          try {
+            await ASK_HANDOFF.load();
+          } catch {
+            const err = new Error("handoff_load_failed");
+            err.stack = undefined;
+            logFailure("journey.aboutNode.handoff")(err);
+            return false;
+          }
+        }
+        if (!isCurrent()) return false;
+        return (
+          (await ASK_HANDOFF.get()?.prepareAboutLiveOpen(originTarget, askHost, {
+            keyboard: context?.keyboard,
+            originTicket,
+            originAuthorityGen,
+            isCurrent,
+          })) ?? false
+        );
+      } finally {
+        if (context?.keyboard === true) {
+          window.removeEventListener("blur", onBlur);
+        }
       }
-      return (
-        (await ASK_HANDOFF.get()?.prepareAboutLiveOpen(aboutTarget, askHost, options)) ?? false
-      );
     },
     [askHost, aboutTarget],
   );
+  const openAboutRow = useMemo(() => {
+    const base = props.conversation?.openAboutRow;
+    if (base === undefined) return undefined;
+    if (askHost === undefined) return base;
+    return async (rowTarget: { environmentId: string; threadId: string }): Promise<boolean> => {
+      try {
+        const opened = await base(rowTarget);
+        ASK_HANDOFF.get()?.settleAboutOpen(opened);
+        return opened;
+      } catch (err) {
+        ASK_HANDOFF.get()?.settleAboutOpen(false);
+        throw err;
+      }
+    };
+  }, [props.conversation?.openAboutRow, askHost]);
   const handleAboutRefuse = useCallback(
     (sentence: string) => {
       ASK_HANDOFF.get()?.clearAboutOpenFailure();
@@ -1197,7 +1347,7 @@ export function WaterInspector(props: WaterInspectorProps) {
                           }}
                         >
                           <MessageSquare className="size-3.5" aria-hidden />
-                          Conversations about this
+                          {ABOUT_SECTION_TITLE}
                         </button>
                       </span>
                     </div>
@@ -1538,17 +1688,17 @@ export function WaterInspector(props: WaterInspectorProps) {
                     onOpenSavedNode={openSavedAbout}
                     onRefuse={handleAboutRefuse}
                     onBeforeOpen={askHost !== undefined ? beforeAboutLiveOpen : undefined}
-                    openAboutRow={props.conversation?.openAboutRow}
+                    openAboutRow={openAboutRow}
                     afterKeysReleased={props.conversation?.afterKeysReleased}
                     focusHeadingToken={aboutFocusToken}
                   />
                 ) : (
                   <section
                     className="journey-water-subsec"
-                    aria-label="Conversations about this"
+                    aria-label={ABOUT_SECTION_TITLE}
                     data-testid="node-conversations-loading"
                   >
-                    <h4>Conversations about this</h4>
+                    <h4>{ABOUT_SECTION_TITLE}</h4>
                     {aboutLoadFailed ? (
                       <div className="journey-water-subsec-head">
                         <p className="journey-water-quiet" role="status" aria-live="polite">

@@ -21,6 +21,7 @@ import {
 import { rowOf } from "./layout";
 import type { OpenLeaf } from "./open-file/use-open-file";
 import type { PlaceLink, PlaceNodeRef, PlaceRow, PlaceVm } from "./places/contract";
+import type { LinkState } from "./places/links";
 import { SEARCH_STONE } from "./search-found";
 import type { Inspector } from "./use-inspector";
 
@@ -167,33 +168,100 @@ export const resolveSearchHit = (
         explicitDrive: hit.drive,
       });
 
-/** Resolve a typed `PlaceNodeRef` or a node-link target on a feature row / bank neighbour. */
+export interface PlaceNodeResolverContext {
+  atlas?: Atlas | null;
+  /** Currently resolved live link state (e.g. `places.links.get`); never accepts gone/unresolved links. */
+  getLink?: (link: string) => LinkState | undefined;
+}
+
+/**
+ * Resolve a typed `PlaceNodeRef` or a currently resolved live node-link target on a feature row
+ * or bank neighbour. Never accepts an arbitrary parsable `keeper://` string whose node is gone or
+ * unresolved in the Atlas/place model (story 3.4 S11).
+ */
 export function resolvePlaceNode(
   source:
-    | Pick<PlaceRow, "title" | "nodeRef" | "target">
-    | Pick<PlaceLink, "title" | "nodeRef" | "target">,
+    | Pick<PlaceRow, "title" | "drive" | "nodeRef" | "target">
+    | Pick<PlaceLink, "title" | "drive" | "nodeRef" | "target">,
   drives: readonly DomainVm[],
+  context?: PlaceNodeResolverContext,
 ): AskNodeResolution {
-  if (source.nodeRef !== undefined) return validateAskTarget(source.nodeRef, drives);
   const t = source.target;
-  if (t === undefined || (t.to !== "node" && t.to !== "file")) return NONE;
-  const parsed = parseKeeperLink(t.link);
+  const targetLink = t !== undefined && (t.to === "node" || t.to === "file") ? t.link : null;
+  const linkState = targetLink === null ? undefined : context?.getLink?.(targetLink);
+  if (typeof linkState === "string") return NONE;
+
+  if (source.nodeRef !== undefined) return validateAskTarget(source.nodeRef, drives);
+
+  if (targetLink === null) return NONE;
+  const parsed = parseKeeperLink(targetLink);
   if (
     parsed?.kind !== "node" ||
     typeof parsed.domain !== "string" ||
-    typeof parsed.node !== "string"
+    typeof parsed.node !== "string" ||
+    nodeLink(parsed.domain, parsed.node) !== targetLink
   ) {
     return NONE;
   }
   if (hasDuplicateDomain(drives, parsed.domain))
     return { kind: "refuse", sentence: DUPLICATE_DOMAIN_REFUSAL };
-  const drive = drives.find((d) => d.domain === parsed.domain);
-  return drive === undefined
-    ? NONE
-    : validateAskTarget(
+
+  const expectedServer =
+    typeof source.drive?.server === "string" && source.drive.server !== ""
+      ? source.drive.server
+      : null;
+
+  // 1. Live resolved entry from `places.links.get(link)` with exact verified drive and node.
+  if (linkState !== undefined) {
+    if (linkState.drive.domain !== parsed.domain) return NONE;
+    if (expectedServer !== null && linkState.drive.server !== expectedServer) return NONE;
+    if (context?.atlas != null) {
+      const hasExactPlace = context.atlas
+        .placesOf(linkState.hit.node.id)
+        .some(
+          (place) =>
+            place.drive.server === linkState.drive.server &&
+            place.drive.domain === parsed.domain &&
+            place.id === parsed.node,
+        );
+      if (!hasExactPlace) return NONE;
+    }
+    return validateAskTarget(
+      {
+        server: linkState.drive.server,
+        domain: linkState.drive.domain,
+        nodeId: parsed.node,
+        title: linkState.hit.node.title || source.title,
+      },
+      drives,
+    );
+  }
+
+  // 2. Currently resolved live place already held by Atlas for this exact drive and local node ID.
+  if (context?.atlas != null) {
+    const drive = drives.find(
+      (d) => d.domain === parsed.domain && (expectedServer === null || d.server === expectedServer),
+    );
+    if (drive === undefined) return NONE;
+    const candidates = [
+      ...context.atlas.placesOf(parsed.node),
+      ...context.atlas.placesOf(`${parsed.node}@${drive.domain}@${drive.server}`),
+    ];
+    const matched = candidates.find(
+      (place) =>
+        place.drive.server === drive.server &&
+        place.drive.domain === drive.domain &&
+        place.id === parsed.node,
+    );
+    if (matched !== undefined) {
+      return validateAskTarget(
         { server: drive.server, domain: drive.domain, nodeId: parsed.node, title: source.title },
         drives,
       );
+    }
+  }
+
+  return NONE;
 }
 
 /** Resolve a loaded, non-editing Inspector model matching `inspectedAt`. */
@@ -272,6 +340,7 @@ export interface RiverFocusContext {
   filed: boolean;
   openLeaf: OpenLeaf | null;
   fileOwnsEvent: boolean;
+  getLink?: (link: string) => LinkState | undefined;
 }
 
 const rowAtEl = (el: Element | null): HTMLElement | null =>
@@ -323,7 +392,14 @@ export function resolveRiverFocusTarget(ctx: RiverFocusContext): AskNodeResoluti
       ? resolveInspectorTarget(ctx.inspector, ctx.inspectedAt, drives)
       : NONE;
   }
-  if (ctx.placeHere?.face.draw !== undefined && ctx.found === null) return NONE;
+  if (ctx.placeHere?.face.draw !== undefined && ctx.found === null) {
+    const pLink = active?.closest<HTMLElement>("[data-place-link]") ?? null;
+    if (pLink === null) return NONE;
+    const link = ctx.placeHere.face.links.find((l) => l.id === pLink.dataset.placeLink);
+    return link === undefined
+      ? NONE
+      : resolvePlaceNode(link, drives, { atlas, getLink: ctx.getLink });
+  }
 
   const ground =
     active === null ||
@@ -349,14 +425,18 @@ export function resolveRiverFocusTarget(ctx: RiverFocusContext): AskNodeResoluti
       const row = (ctx.placeHere ?? ctx.inFolder)?.face.rows.find(
         (r) => r.id === pRow.dataset.placeRow,
       );
-      return row === undefined ? NONE : resolvePlaceNode(row, drives);
+      return row === undefined
+        ? NONE
+        : resolvePlaceNode(row, drives, { atlas, getLink: ctx.getLink });
     }
     const pLink = active.closest<HTMLElement>("[data-place-link]");
     if (pLink !== null) {
       const link = (ctx.placeHere ?? ctx.inFolder)?.face.links.find(
         (l) => l.id === pLink.dataset.placeLink,
       );
-      return link === undefined ? NONE : resolvePlaceNode(link, drives);
+      return link === undefined
+        ? NONE
+        : resolvePlaceNode(link, drives, { atlas, getLink: ctx.getLink });
     }
     if (active.closest("[data-place-strip]") !== null) return NONE;
     const preview = active.closest<HTMLElement>("[data-preview]");

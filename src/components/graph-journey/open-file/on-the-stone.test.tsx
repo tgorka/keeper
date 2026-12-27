@@ -21,7 +21,7 @@ import { resetAskAboutForTest } from "../ask-gate";
 import { resetAskHandoffForTest } from "../ask-handoff";
 import { LeafViewer, type LeafViewerProps } from "../leaf-viewer";
 import type { PlaceVm } from "../places/contract";
-import { ASK_HANDOFF } from "../pressed";
+import { ASK_HANDOFF, FEATURE_STONE } from "../pressed";
 import RiverView from "../river-view";
 import type { JourneyShell } from "../shell-port";
 
@@ -998,13 +998,327 @@ describe("Ask about an open file & dirty-file leave guard (story 3.4, A3-REQ-05)
       within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
     );
     await waitFor(() =>
-      expect(ask).toHaveBeenCalledWith({
-        title: "Harbor walk",
-        link: `keeper://d/tgdrive/node/${WALK}`,
-      }),
+      expect(ask).toHaveBeenCalledWith(
+        {
+          title: "Harbor walk",
+          link: `keeper://d/tgdrive/node/${WALK}`,
+        },
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      ),
     );
     await waitFor(() => expect(box()).toBeNull());
     // No second Unsaved changes dialog!
     expect(question()).toBeNull();
+  });
+
+  it("cancels held-Enter keyboard Ask on focus change from direct FileBar button (S11)", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let releaseQueued: (() => void) | null = null;
+    const afterKeysReleased = vi.fn((run: () => void) => {
+      releaseQueued = run;
+      return () => {
+        if (releaseQueued === run) releaseQueued = null;
+      };
+    });
+    const ask = vi.fn(async () => true);
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+    const renderView = () =>
+      render(
+        <RiverView
+          shell={{
+            ...shellWith(port),
+            LeafViewer,
+            conversation: {
+              localEnvironment: () => "env-local",
+              canChat: () => true,
+              linuxShortcuts: () => true,
+              afterKeysReleased,
+              openInT3: vi.fn(async () => true),
+              ask,
+            },
+          }}
+        />,
+      );
+
+    // 1. Direct FileBar button: held Enter + focus shift to Back button cancels before release.
+    const view1 = renderView();
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      const stone = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+        );
+        if (el === null) throw new Error(`no way to ${id}`);
+        return el;
+      });
+      if (stone.dataset.row === undefined) fireEvent.click(stone);
+      else fireEvent.doubleClick(stone);
+      if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+      await waitFor(() => expect(river()).toBe(id));
+    }
+    await screen.findByRole("list", { name: "2026 entries" });
+    await open();
+
+    const askFileBtn = inBar("Ask about this file");
+    const backBtn = within(box() as HTMLElement).getByRole("button", { name: /Back to/ });
+    askFileBtn.focus();
+    fireEvent.click(askFileBtn, { detail: 0 });
+    expect(afterKeysReleased).toHaveBeenCalledTimes(1);
+    expect(ask).not.toHaveBeenCalled();
+    // Focus changes while Enter is still held -> cancels queued release!
+    act(() => backBtn.focus());
+    act(() => releaseQueued?.());
+    await Promise.resolve();
+    expect(ask).not.toHaveBeenCalled();
+
+    // Without focus change, releasing Enter dispatches cleanly.
+    askFileBtn.focus();
+    fireEvent.click(askFileBtn, { detail: 0 });
+    act(() => releaseQueued?.());
+    await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    view1.unmount();
+  });
+
+  it("cancels held-Enter keyboard Ask on focus change from More overflow (S11)", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    let releaseQueued: (() => void) | null = null;
+    const afterKeysReleased = vi.fn((run: () => void) => {
+      releaseQueued = run;
+      return () => {
+        if (releaseQueued === run) releaseQueued = null;
+      };
+    });
+    const ask = vi.fn(async () => true);
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION], docFixture(0));
+
+    // Narrow stone moves Ask into More overflow: held Enter + focus change ALSO cancels!
+    wide = 960;
+    const scrollSpy = vi
+      .spyOn(Element.prototype, "scrollWidth", "get")
+      .mockImplementation(function (this: Element) {
+        return this.classList.contains("journey-file-title") ? 900 : 0;
+      });
+    const clientSpy = vi
+      .spyOn(Element.prototype, "clientWidth", "get")
+      .mockImplementation(function (this: Element) {
+        if (this.classList.contains("journey-plane")) return wide;
+        if (this.classList.contains("journey-file-title")) return 100;
+        return 0;
+      });
+    const view2 = render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            afterKeysReleased,
+            openInT3: vi.fn(async () => true),
+            ask,
+          },
+        }}
+      />,
+    );
+    try {
+      await screen.findByRole("list", { name: "All drives entries" });
+      for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+        const stone = await waitFor(() => {
+          const el = document.querySelector<HTMLElement>(
+            `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+          );
+          if (el === null) throw new Error(`no way to ${id}`);
+          return el;
+        });
+        if (stone.dataset.row === undefined) fireEvent.click(stone);
+        else fireEvent.doubleClick(stone);
+        if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+        await waitFor(() => expect(river()).toBe(id));
+      }
+      await screen.findByRole("list", { name: "2026 entries" });
+      await open();
+
+      const moreBtn = inBar("More");
+      fireEvent.click(moreBtn);
+      const overflowAsk = await screen.findByRole("menuitem", { name: /Ask about this file/ });
+      overflowAsk.focus();
+      fireEvent.click(overflowAsk, { detail: 0 });
+      expect(afterKeysReleased).toHaveBeenCalledTimes(1);
+      // Focus changes to Back while Enter is still held -> cancels queued release!
+      const backBtn2 = within(box() as HTMLElement).getByRole("button", { name: /Back to/ });
+      act(() => backBtn2.focus());
+      act(() => releaseQueued?.());
+      await Promise.resolve();
+      expect(ask).not.toHaveBeenCalled();
+
+      // Without focus change, releasing Enter dispatches cleanly from More overflow!
+      fireEvent.click(moreBtn);
+      const overflowAsk2 = await screen.findByRole("menuitem", { name: /Ask about this file/ });
+      overflowAsk2.focus();
+      fireEvent.click(overflowAsk2, { detail: 0 });
+      act(() => releaseQueued?.());
+      await waitFor(() => expect(ask).toHaveBeenCalledTimes(1));
+    } finally {
+      scrollSpy.mockRestore();
+      clientSpy.mockRestore();
+      view2.unmount();
+    }
+  });
+
+  it("handles edit-after-approval, delayed stone load + rerender with single leave dialog, and refusal followed by manual navigation (B1, S6)", async () => {
+    await ASK_HANDOFF.load();
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const conversationPlace: PlaceVm = {
+      id: "conversation",
+      title: "Conversation",
+      icon: "agent",
+      cloth: "jade",
+      folders: [],
+      reading: { tone: "quiet", text: "Ready" },
+      face: { acts: [], rows: [], links: [], empty: "Conversation stone" },
+      ties: [],
+    };
+    let askImpl: NonNullable<NonNullable<JourneyShell["conversation"]>["ask"]> = async () => true;
+    const ask = vi.fn((subject, opts) => askImpl(subject, opts));
+    rig({});
+    const port = placesPort([...placesFixture(0), COMPANION, conversationPlace], docFixture(0));
+    render(
+      <RiverView
+        shell={{
+          ...shellWith(port),
+          LeafViewer,
+          conversation: {
+            localEnvironment: () => "env-local",
+            canChat: () => true,
+            linuxShortcuts: () => true,
+            openInT3: vi.fn(async () => true),
+            ask,
+          },
+        }}
+      />,
+    );
+    await screen.findByRole("list", { name: "All drives entries" });
+    for (const id of [RIVER_IDS.notes, RIVER_IDS.journal, RIVER_IDS.y2026]) {
+      const stone = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(
+          `[data-stone="${id}"] [data-stone-button], .journey-face [data-row="${id}"]`,
+        );
+        if (el === null) throw new Error(`no way to ${id}`);
+        return el;
+      });
+      if (stone.dataset.row === undefined) fireEvent.click(stone);
+      else fireEvent.doubleClick(stone);
+      if (river() !== id) fireEvent.keyDown(stone, { key: "Enter" });
+      await waitFor(() => expect(river()).toBe(id));
+    }
+    await screen.findByRole("list", { name: "2026 entries" });
+    await open();
+
+    // 1. Edit after approval invalidates `isCurrent()` before IPC and preserves dirty edits (B1).
+    write("Draft v1.");
+    let releaseAsk!: (ok: boolean) => void;
+    let capturedIsCurrent: (() => boolean) | undefined;
+    askImpl = (_subj, opts) => {
+      capturedIsCurrent = opts?.isCurrent;
+      return new Promise<boolean>((resolve) => {
+        releaseAsk = resolve;
+      });
+    };
+    fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    await waitFor(() => expect(capturedIsCurrent).toBeDefined());
+    expect(capturedIsCurrent?.()).toBe(true);
+    // User edits the file AFTER leave approval!
+    write(" Extra unsaved edit.");
+    expect(capturedIsCurrent?.()).toBe(false);
+    releaseAsk(false);
+    await Promise.resolve();
+    expect(box()?.querySelector(".cm-content")).toHaveTextContent("Extra unsaved edit.");
+
+    // 2. Refusal on Ask clears approval so subsequent manual navigation STILL prompts `file.leave` (S6).
+    askImpl = async () => false;
+    fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.click(
+      within(question() as HTMLElement).getByRole("button", { name: /Discard|Don't save|Leave/i }),
+    );
+    await waitFor(() => expect(question()).toBeNull());
+    // Now manually request the conversation stone -> must STILL open leave confirmation!
+    act(() => requestRiverPlace("conversation"));
+    await waitFor(() => expect(question()).not.toBeNull());
+    fireEvent.keyDown(question() as Element, { key: "Escape" });
+    await waitFor(() => expect(question()).toBeNull());
+    expect(box()).not.toBeNull();
+
+    // 3. Delayed FEATURE_STONE load + rerender during transition keeps approval alive across its
+    // own walk.press() ticket and produces ONLY ONE leave dialog (S6), while an intervening edit
+    // during stone load invalidates approval so dirty edits are never silently lost!
+    let resolveStoneLoad!: () => void;
+    const realFeature = FEATURE_STONE.get();
+    const getSpy = vi.spyOn(FEATURE_STONE, "get").mockReturnValue(null);
+    const loadSpy = vi.spyOn(FEATURE_STONE, "load").mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveStoneLoad = () => {
+            getSpy.mockReturnValue(realFeature);
+            resolve();
+          };
+        }),
+    );
+    try {
+      askImpl = async () => {
+        requestRiverPlace("conversation");
+        return true;
+      };
+      // 3a. Intervening edit while FEATURE_STONE is loading invalidates approval and re-prompts!
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      await waitFor(() => expect(question()).not.toBeNull());
+      fireEvent.click(
+        within(question() as HTMLElement).getByRole("button", {
+          name: /Discard|Don't save|Leave/i,
+        }),
+      );
+      await waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(1));
+      write(" Edited mid-stone-load!");
+      await act(async () => {
+        resolveStoneLoad();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(question()).not.toBeNull());
+      fireEvent.keyDown(question() as Element, { key: "Escape" });
+      await waitFor(() => expect(question()).toBeNull());
+      expect(box()?.querySelector(".cm-content")).toHaveTextContent("Edited mid-stone-load!");
+
+      // 3b. Delayed FEATURE_STONE load + rerender WITHOUT intervening edit -> single leave dialog!
+      getSpy.mockReturnValue(null);
+      fireEvent.click(inBar("Ask about this file"), { detail: 1 });
+      await waitFor(() => expect(question()).not.toBeNull());
+      fireEvent.click(
+        within(question() as HTMLElement).getByRole("button", {
+          name: /Discard|Don't save|Leave/i,
+        }),
+      );
+      await waitFor(() => expect(loadSpy).toHaveBeenCalledTimes(2));
+      // Trigger a rerender while FEATURE_STONE is still loading (e.g. light toggle).
+      fireEvent.click(screen.getByRole("button", { name: /Change light at the house/ }));
+      await act(async () => {
+        resolveStoneLoad();
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(box()).toBeNull());
+      // ZERO second Unsaved changes dialog!
+      expect(question()).toBeNull();
+    } finally {
+      getSpy.mockRestore();
+      loadSpy.mockRestore();
+    }
   });
 });

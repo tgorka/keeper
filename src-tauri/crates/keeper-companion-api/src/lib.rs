@@ -1656,10 +1656,7 @@ pub struct AboutNodeInput {
 
 impl std::fmt::Debug for AboutNodeInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AboutNodeInput")
-            .field("domain", &self.domain)
-            .field("node_id", &self.node_id)
-            .finish_non_exhaustive()
+        f.debug_struct("AboutNodeInput").finish_non_exhaustive()
     }
 }
 
@@ -1704,11 +1701,8 @@ pub struct AboutRowVm {
 impl std::fmt::Debug for AboutRowVm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AboutRowVm")
-            .field("environment_id", &self.environment_id)
-            .field("project_id", &self.project_id)
-            .field("thread_id", &self.thread_id)
             .field("relation", &self.relation)
-            .field("saved_node_id", &self.saved_node_id)
+            .field("has_saved_node", &self.saved_node_id.is_some())
             .field("live", &self.live)
             .finish_non_exhaustive()
     }

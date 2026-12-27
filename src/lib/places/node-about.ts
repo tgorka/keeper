@@ -53,14 +53,32 @@ function statusTier(live: AboutLiveVm | null): number {
   return 2;
 }
 
+function readFiniteRevision(value: number | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function maxFiniteRevision(...values: readonly (number | null | undefined)[]): number | null {
+  let best: number | null = null;
+  for (const value of values) {
+    if (typeof value === "number" && Number.isFinite(value)) {
+      best = best === null ? value : Math.max(best, value);
+    }
+  }
+  return best;
+}
+
 export interface AboutCompanionSnapshot {
   enabled: boolean;
   connected: boolean;
   localEnvironmentId: string | null;
   activeLive: boolean;
   linkedAccessOn: boolean;
+  activeRevision: number | null;
+  activeDrivesRevision: number | null;
   activeRows: readonly ThreadRowVm[] | undefined;
   otherLive: boolean;
+  otherRevision: number | null;
+  otherDrivesRevision: number | null;
   otherRows: readonly ThreadRowVm[] | undefined;
 }
 
@@ -75,16 +93,104 @@ export function readAboutCompanionSnapshot(
   const activeLive = connected && state.active?.live === true;
   const linkedAccessOn = activeLive && state.active?.others.access === "on";
   const otherLive = connected && state.other?.page?.live === true;
+  const resolvedLocalEnv =
+    connected && localEnvironmentId !== null && validId(localEnvironmentId)
+      ? localEnvironmentId
+      : null;
   return {
     enabled,
     connected,
-    localEnvironmentId: connected ? localEnvironmentId : null,
+    localEnvironmentId: resolvedLocalEnv,
     activeLive,
     linkedAccessOn,
+    activeRevision: readFiniteRevision(state.active?.revision),
+    activeDrivesRevision: readFiniteRevision(state.active?.drivesRevision),
     activeRows: activeLive ? state.active?.rows : undefined,
     otherLive,
+    otherRevision: readFiniteRevision(state.other?.page?.revision),
+    otherDrivesRevision: readFiniteRevision(state.other?.page?.drivesRevision),
     otherRows: otherLive ? state.other?.page?.rows : undefined,
   };
+}
+
+function rowMembershipEntries(rows: readonly ThreadRowVm[] | undefined) {
+  if (rows === undefined || rows.length === 0) return null;
+  return rows.map((one) => [
+    one.machine.environmentId,
+    one.machine.here,
+    one.machine.oldMs !== null,
+    one.machine.label,
+    one.project.id,
+    one.project.key,
+    one.id,
+    one.title,
+    one.state,
+    one.needs,
+    one.updatedAtMs,
+  ]);
+}
+
+/**
+ * Reactive authority & live-membership signature covering every companion flag and fresh listing
+ * entry that can change without bumping `active.revision` or `other.page.revision`.
+ */
+export function aboutAuthoritySignature(
+  state: Pick<CompanionState, "on" | "status" | "active" | "other">,
+  localEnvironmentId: string | null,
+): string {
+  const snap = readAboutCompanionSnapshot(state, localEnvironmentId);
+  return JSON.stringify([
+    state.on,
+    state.status?.enabled ?? null,
+    state.status?.connected ?? null,
+    state.status?.reason ?? null,
+    snap.localEnvironmentId,
+    state.active?.live ?? null,
+    state.active?.others.access ?? null,
+    state.other?.shelf ?? null,
+    state.other?.page?.live ?? null,
+    rowMembershipEntries(snap.activeRows),
+    rowMembershipEntries(snap.otherRows),
+  ]);
+}
+
+/**
+ * Reconcile a returned `AboutNodeVm`'s shelf and drives revisions against currently observed
+ * companion/drive revisions so an older in-flight reply is never accepted after newer state lands.
+ */
+export function isAboutVmReconciled(
+  vm: Pick<AboutNodeVm, "revision" | "drivesRevision">,
+  snap: Pick<
+    AboutCompanionSnapshot,
+    | "connected"
+    | "activeLive"
+    | "otherLive"
+    | "activeRevision"
+    | "otherRevision"
+    | "activeDrivesRevision"
+    | "otherDrivesRevision"
+  >,
+  propDrivesRevision?: number,
+): boolean {
+  if (!Number.isFinite(vm.revision) || !Number.isFinite(vm.drivesRevision)) return false;
+  const observedDrives = maxFiniteRevision(
+    propDrivesRevision,
+    snap.activeDrivesRevision,
+    snap.otherDrivesRevision,
+  );
+  if (observedDrives !== null && vm.drivesRevision < observedDrives) {
+    return false;
+  }
+  if (snap.connected && snap.activeLive) {
+    const observedShelf = maxFiniteRevision(
+      snap.activeRevision,
+      snap.otherLive ? snap.otherRevision : null,
+    );
+    if (observedShelf !== null && vm.revision < observedShelf) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export interface PreparedAboutRow {
@@ -105,6 +211,8 @@ export interface PreparedAboutRow {
 export interface PreparedAboutList {
   readonly rows: readonly PreparedAboutRow[];
   readonly partial: boolean;
+  /** True when live/mixed rows arrived while the UI lacked live companion authority. */
+  readonly droppedMixed: boolean;
 }
 
 interface GroupedEntry {
@@ -127,12 +235,23 @@ interface GroupedEntry {
 
 const cleanTitle = (raw: string): string => plain(raw).trim() || "Untitled conversation";
 
+function provenMachineLabel(
+  environmentId: string,
+  localEnvironmentId: string | null,
+): string | null {
+  if (localEnvironmentId === null) return null;
+  return environmentId === localEnvironmentId ? "This device" : "Another machine";
+}
+
 /**
  * Validate, merge by `(environmentId, threadId)`, enrich matching saved triples from fresh current
- * listed rows (local or already-visible fresh linked rows with linked access enabled), and sort.
+ * listed rows (local or already-visible fresh linked rows with linked access enabled and
+ * affirmative local environment proof), and sort.
  *
- * Offline (`!connected`): drops live-only rows and never copies stale live labels onto saved rows.
- * Never infers local from a null environment and never initiates any remote read.
+ * Offline / unknown status / stale shelf (`!connected || !activeLive`): drops live and mixed rows
+ * (`raw.live !== null`) completely so a daemon's live-preferred title is never copied into a saved
+ * label; callers obtain an independently authorized saved-only read. Never infers `"This device"`
+ * from a null local environment and never initiates any remote read.
  */
 export function prepareAboutRows(
   rawRows: readonly AboutRowVm[],
@@ -140,6 +259,8 @@ export function prepareAboutRows(
   snap: AboutCompanionSnapshot,
 ): PreparedAboutList {
   let partial = initialPartial;
+  let droppedMixed = false;
+  const liveAuthorized = snap.connected && snap.activeLive;
   const groups = new Map<string, GroupedEntry>();
 
   for (const raw of rawRows) {
@@ -149,12 +270,18 @@ export function prepareAboutRows(
     }
     const savedNodeId =
       raw.savedNodeId !== null && validId(raw.savedNodeId) ? raw.savedNodeId : null;
-    const live = snap.connected ? raw.live : null;
-    if (live === null && savedNodeId === null) {
-      // Offline live-only row (expected when disconnected) or row without any valid destination.
-      if (snap.connected) partial = true;
+    if (!liveAuthorized && raw.live !== null) {
+      // Never copy a daemon's live-preferred title into an offline/stale saved label.
+      droppedMixed = true;
+      partial = true;
       continue;
     }
+    const live = liveAuthorized ? raw.live : null;
+    if (live === null && savedNodeId === null) {
+      partial = true;
+      continue;
+    }
+    const savedOnlyTitle = live === null && savedNodeId !== null ? raw.title : null;
     const key = aboutRowKey(raw.environmentId, raw.threadId);
     const existing = groups.get(key);
     if (existing === undefined) {
@@ -166,7 +293,7 @@ export function prepareAboutRows(
         savedNodeId,
         live,
         liveTitle: live !== null ? raw.title : null,
-        savedTitle: savedNodeId !== null ? raw.title : null,
+        savedTitle: savedOnlyTitle,
         conflict: false,
         independentLive:
           live !== null && savedNodeId === null
@@ -190,7 +317,7 @@ export function prepareAboutRows(
     if (savedNodeId !== null) {
       if (existing.savedNodeId === null) {
         existing.savedNodeId = savedNodeId;
-        existing.savedTitle = raw.title;
+        if (savedOnlyTitle !== null) existing.savedTitle = savedOnlyTitle;
       } else if (existing.savedNodeId !== savedNodeId) {
         existing.savedNodeId = null;
         partial = true;
@@ -213,12 +340,19 @@ export function prepareAboutRows(
   }
 
   // Index fresh listed rows from already-visible companion shelves (zero remote reads).
+  // Requires affirmative local environment proof and live shelf authority.
   const freshListed = new Map<string, ThreadRowVm>();
-  if (snap.connected) {
-    if (snap.activeLive && snap.activeRows !== undefined) {
+  if (liveAuthorized && snap.localEnvironmentId !== null) {
+    if (snap.activeRows !== undefined) {
       for (const row of snap.activeRows) {
         if (row.machine.oldMs !== null || !validId(row.machine.environmentId)) continue;
-        if (!row.machine.here && !snap.linkedAccessOn) continue;
+        if (row.machine.here) {
+          if (row.machine.environmentId !== snap.localEnvironmentId) continue;
+        } else {
+          if (!snap.linkedAccessOn || row.machine.environmentId === snap.localEnvironmentId) {
+            continue;
+          }
+        }
         const key = aboutRowKey(row.machine.environmentId, row.id);
         if (!freshListed.has(key)) freshListed.set(key, row);
       }
@@ -228,7 +362,8 @@ export function prepareAboutRows(
         if (
           !row.machine.here ||
           row.machine.oldMs !== null ||
-          !validId(row.machine.environmentId)
+          !validId(row.machine.environmentId) ||
+          row.machine.environmentId !== snap.localEnvironmentId
         ) {
           continue;
         }
@@ -241,7 +376,7 @@ export function prepareAboutRows(
   const prepared: PreparedAboutRow[] = [];
   for (const [key, group] of groups) {
     if (group.conflict) {
-      if (group.independentLive !== null && snap.connected) {
+      if (group.independentLive !== null && liveAuthorized) {
         const ind = group.independentLive;
         prepared.push({
           key,
@@ -254,17 +389,14 @@ export function prepareAboutRows(
           live: ind.live,
           listedRow: null,
           isLinked: false,
-          machineLabel:
-            snap.localEnvironmentId === null || group.environmentId === snap.localEnvironmentId
-              ? "This device"
-              : "Another machine",
+          machineLabel: provenMachineLabel(group.environmentId, snap.localEnvironmentId),
           machineUntrusted: false,
         });
       }
       continue;
     }
 
-    const listed = snap.connected ? (freshListed.get(key) ?? null) : null;
+    const listed = liveAuthorized ? (freshListed.get(key) ?? null) : null;
     const listedProjectEnv = listed === null ? null : environmentOfProject(listed.project);
     const listedMatchesProject =
       listed !== null &&
@@ -305,11 +437,7 @@ export function prepareAboutRows(
       continue;
     }
 
-    if (snap.connected && group.live !== null) {
-      const machineLabel =
-        snap.localEnvironmentId === null || group.environmentId === snap.localEnvironmentId
-          ? "This device"
-          : "Another machine";
+    if (liveAuthorized && group.live !== null) {
       prepared.push({
         key,
         environmentId: group.environmentId,
@@ -321,35 +449,29 @@ export function prepareAboutRows(
         live: group.live,
         listedRow: null,
         isLinked: false,
-        machineLabel,
+        machineLabel: provenMachineLabel(group.environmentId, snap.localEnvironmentId),
         machineUntrusted: false,
       });
       continue;
     }
 
-    if (group.savedNodeId === null) {
+    if (group.savedNodeId === null || group.savedTitle === null) {
       partial = true;
       continue;
     }
 
-    const machineLabel =
-      snap.localEnvironmentId === null
-        ? null
-        : group.environmentId === snap.localEnvironmentId
-          ? "This device"
-          : "Another machine";
     prepared.push({
       key,
       environmentId: group.environmentId,
       projectId: group.projectId,
       threadId: group.threadId,
-      title: cleanTitle(group.savedTitle ?? ""),
+      title: cleanTitle(group.savedTitle),
       relation: group.relation,
       savedNodeId: group.savedNodeId,
       live: null,
       listedRow: null,
       isLinked: false,
-      machineLabel,
+      machineLabel: provenMachineLabel(group.environmentId, snap.localEnvironmentId),
       machineUntrusted: false,
     });
   }
@@ -370,12 +492,13 @@ export function prepareAboutRows(
     );
   });
 
-  return { rows: prepared, partial };
+  return { rows: prepared, partial, droppedMixed };
 }
 
 /**
- * Immediate pre-open check for a verified live row: confirms companion access, linked-machine
- * opt-in, and exact fresh membership before invoking `openAboutRow`.
+ * Immediate pre-open check for a verified live row: confirms live companion access, affirmative
+ * local environment proof, linked-machine opt-in, and exact fresh membership in the current live
+ * listing before invoking `openAboutRow`.
  */
 export function canOpenVerifiedLiveRow(
   row: Pick<PreparedAboutRow, "environmentId" | "projectId" | "threadId" | "isLinked">,
@@ -383,9 +506,10 @@ export function canOpenVerifiedLiveRow(
   localEnvironmentId: string | null,
 ): boolean {
   const snap = readAboutCompanionSnapshot(state, localEnvironmentId);
-  if (!snap.connected) return false;
+  if (!snap.connected || !snap.activeLive || snap.localEnvironmentId === null) return false;
   if (row.isLinked) {
-    if (!snap.activeLive || !snap.linkedAccessOn || snap.activeRows === undefined) return false;
+    if (!snap.linkedAccessOn || snap.activeRows === undefined) return false;
+    if (row.environmentId === snap.localEnvironmentId) return false;
     return snap.activeRows.some(
       (one) =>
         !one.machine.here &&
@@ -397,19 +521,25 @@ export function canOpenVerifiedLiveRow(
           environmentOfProject(one.project) === row.environmentId),
     );
   }
-  if (snap.localEnvironmentId !== null && row.environmentId !== snap.localEnvironmentId) {
+  if (row.environmentId !== snap.localEnvironmentId) {
     return false;
   }
-  // If the thread is present in any live listing, verify its project matches and it is fresh.
+  let matchedFresh = false;
   for (const rows of [snap.activeRows, snap.otherRows]) {
     if (rows === undefined) continue;
-    const hit = rows.find(
-      (one) => one.machine.environmentId === row.environmentId && one.id === row.threadId,
-    );
-    if (hit !== undefined) {
-      if (!hit.machine.here || hit.machine.oldMs !== null) return false;
-      if (hit.project.id !== row.projectId) return false;
+    for (const one of rows) {
+      if (one.machine.environmentId !== row.environmentId || one.id !== row.threadId) continue;
+      if (
+        !one.machine.here ||
+        one.machine.oldMs !== null ||
+        one.project.id !== row.projectId ||
+        (environmentOfProject(one.project) !== null &&
+          environmentOfProject(one.project) !== row.environmentId)
+      ) {
+        return false;
+      }
+      matchedFresh = true;
     }
   }
-  return true;
+  return matchedFresh;
 }

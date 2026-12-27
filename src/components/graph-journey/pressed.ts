@@ -11,6 +11,7 @@
  */
 import { type ComponentType, useEffect, useRef, useSyncExternalStore } from "react";
 import { logFailure } from "@/lib/failure";
+import { ASK_HANDOFF_NAME } from "./ask-gate";
 import { isTyping } from "./layout";
 import type { Opened } from "./places/contract";
 import type { JourneyShell, NodeOpenProps } from "./shell-port";
@@ -84,7 +85,7 @@ export const CONVERSATION_CHAT_DIALOG = pressedPart("the conversation", () =>
 export const NODE_COMPANION_ENTRIES = pressedPart("conversation actions", () =>
   import("./node-companion-entries").then((module) => module.nodeCompanionEntries),
 );
-export const ASK_HANDOFF = pressedPart("Ask about this", () => import("./ask-handoff"));
+export const ASK_HANDOFF = pressedPart(ASK_HANDOFF_NAME, () => import("./ask-handoff"));
 /** The frame of an open file, in either of its rooms (D-115). */
 export const OPEN_FILE = pressedPart("this file", () =>
   import("./open-file/open-file").then((module) => module.OpenFile),
@@ -95,6 +96,9 @@ export const OPEN_MADE = pressedPart("this file", () =>
 );
 export const RELATION_NOTE = pressedPart("the note on this relationship", () =>
   import("./places/relation").then((module) => module.RelationNote),
+);
+export const REPLACE_FLAG = pressedPart("the flags", () =>
+  import("./places/replace-flag").then((module) => module.ReplaceFlag),
 );
 
 /** A feature's own stone, its neighbours on the bank, and its strip on its folder's stone. */

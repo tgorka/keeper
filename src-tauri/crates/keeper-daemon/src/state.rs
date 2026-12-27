@@ -13,6 +13,7 @@
 //! `keeper.lock`, so both modes read the same switches.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use keeper_daemon_api::DaemonMode;
@@ -116,6 +117,10 @@ pub struct StateStore {
     /// Bumped after every write this store makes: what `keeperd`'s switch
     /// follower wakes on instead of polling the file.
     changes: tokio::sync::watch::Sender<u64>,
+    /// Lock-free monotonic switch generation (starts at 1 so `StateSlot`
+    /// transitioning from `None` -> `Some` always advances from 0) bumped
+    /// synchronously on every settings write (Story 3.4, S2).
+    switch_gen: AtomicU64,
 }
 
 /// The wire's switch.
@@ -378,6 +383,7 @@ impl StateStore {
             conn: Mutex::new(conn),
             path,
             changes: tokio::sync::watch::Sender::new(0),
+            switch_gen: AtomicU64::new(1),
         };
         this.migrate(data_dir)?;
         this.migrate_agents(data_dir)?;
@@ -502,7 +508,15 @@ impl StateStore {
         self.changes.subscribe()
     }
 
+    /// Lock-free monotonic generation bumped synchronously after every
+    /// settings write (Story 3.4, S2). Never touches SQLite or acquires `conn`.
+    #[must_use]
+    pub fn switch_generation(&self) -> u64 {
+        self.switch_gen.load(Ordering::SeqCst)
+    }
+
     fn changed(&self) {
+        self.switch_gen.fetch_add(1, Ordering::SeqCst);
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 

@@ -86,8 +86,7 @@ pictures you had not sent; a dictation or a download that is going on ends.
   this session. Opening the Inspector makes **zero T3 Code requests**. After a restart, unsaved associations are forgotten until you open
   the conversation again; older saved copies without a recorded subject or backlink cannot establish one offline. When disconnected from
   T3 Code, the section shows saved links only.
-- **Shrink** (Shift+F11) goes back to exactly where you came from: to the stone, or to the view you were in. The map stands at the same stone, row, file or search; an open
-  Inspector is closed, and another view opens as it does from the menu. The agents work on, and the conversation, its scroll and its draft
+- **Shrink** (Shift+F11) goes back to exactly where you came from: to the stone, or to the view you were in. The map stands at the same stone, row, file or search; an ordinary visit closes an open Inspector, whereas **Ask about this…** or opening a conversation from a node's Inspector restores that same Inspector (drive, expansion, and focus) on return provided the node is still selected and eligible on that drive (with no duplicate domain); if it was removed or is no longer eligible, the Inspector stays closed. Another view opens as it does from the menu. The agents work on, and the conversation, its scroll and its draft
   stay: nothing is loaded again. Shift+F11, Companion in the menu or its flag bring it back.
 - **A dialog, the search or a menu of keeper's** that needs the room hides T3 Code for as long as it is open.
 - **A narrow window** (below 1316 px) shows the list in the conversation's place while you pick from it.

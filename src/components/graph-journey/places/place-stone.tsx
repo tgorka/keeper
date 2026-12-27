@@ -42,7 +42,14 @@ import { syncErrorMessage } from "@/lib/stores/sync";
 import { cn } from "@/lib/utils";
 import { artSources } from "../art";
 import { DriveMark } from "../drive-marks";
-import { edgeMiddle, edgePath, type Point, type Rect, uprightPath } from "../layout";
+import {
+  edgeMiddle,
+  edgePath,
+  type KeyAction,
+  type Point,
+  type Rect,
+  uprightPath,
+} from "../layout";
 import type { DrawnEdge } from "../river-edges";
 import type { PlacedRoomStone, WritingLayout } from "../writing-layout";
 import { PlaceClothArt } from "./cloth";
@@ -1676,4 +1683,53 @@ export function bankEdges(
       middle: edgeMiddle(start, end),
     };
   });
+}
+
+export interface PlaceStoneKeyHost {
+  map: HTMLElement | null;
+  inspectorOpen: boolean;
+  hasSaved: boolean;
+  filed: boolean;
+  setInspector(open: boolean): void;
+  fileBack(): void;
+  toUnder(): void;
+}
+
+/** A key on the map while a feature's stone is in the river; whether it was that stone's. */
+export function onPlaceStoneKey(
+  event: KeyboardEvent<HTMLElement>,
+  key: KeyAction["type"],
+  target: HTMLElement,
+  host: PlaceStoneKeyHost,
+): boolean {
+  switch (key) {
+    case "open":
+      // On the stone the person came from; everything else here presses itself.
+      return target.dataset.stoneButton === undefined;
+    case "parent":
+    case "deselect":
+      event.preventDefault();
+      // An open inspector closes first, as on the map.
+      if (key === "deselect" && host.inspectorOpen && host.hasSaved) host.setInspector(false);
+      else if (host.filed) host.fileBack();
+      else host.toUnder();
+      return true;
+    case "first-child":
+      event.preventDefault();
+      host.map?.querySelector<HTMLElement>("[data-place-link]")?.focus();
+      return true;
+    case "move":
+      event.preventDefault();
+      host.map?.querySelector<HTMLElement>("[data-place-row]")?.focus();
+      return true;
+    case "inspector":
+      if (!host.hasSaved) return true;
+      event.preventDefault();
+      host.setInspector(!host.inspectorOpen);
+      return true;
+    case "new-window":
+      return true;
+    default:
+      return false;
+  }
 }

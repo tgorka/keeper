@@ -19,6 +19,7 @@ import {
   type AboutNodeInput,
   type AboutNodeVm,
   type AboutRowVm,
+  canOpenVerifiedLiveRow,
   prepareAboutRows,
   readAboutCompanionSnapshot,
 } from "@/lib/places/node-about";
@@ -41,6 +42,7 @@ import {
   ABOUT_EMPTY_LIMITS,
   ABOUT_EMPTY_TITLE,
   ABOUT_OFF_NOTE,
+  ABOUT_OPEN_REFUSAL,
   ABOUT_PARTIAL_NOTE,
   ABOUT_STALE_REFUSAL,
   ABOUT_VERIFY_REFUSAL,
@@ -306,31 +308,87 @@ describe("prepareAboutRows (enrichment, merging, sorting, offline safety)", () =
     });
   });
 
-  it("drops live-only rows when offline and never infers This device from a null local environment", () => {
+  it("drops live-only and mixed rows when offline, keeps genuine saved-only rows, and never infers This device or allows open from null local environment", () => {
     companionStore.setState({
       on: true,
       status: companionStatus("not_running"),
     });
-    const snap = readAboutCompanionSnapshot(companionStore.getState(), null);
-    const out = prepareAboutRows(
+    const offlineSnap = readAboutCompanionSnapshot(companionStore.getState(), null);
+    const offlineOut = prepareAboutRows(
       [
         aboutRow("t-live-only", { live: { state: "working", needs: null, updatedAtMs: 5_000 } }),
+        aboutRow("t-mixed", {
+          title: "LIVE_TITLE_CANARY_NEVER_SAVED",
+          savedNodeId: "n-mixed",
+          live: { state: "working", needs: null, updatedAtMs: 5_000 },
+        }),
         aboutRow("t-saved", {
           title: "Kept chat",
           savedNodeId: "n-kept",
-          live: { state: "working", needs: null, updatedAtMs: 5_000 },
+          live: null,
         }),
       ],
       false,
-      snap,
+      offlineSnap,
     );
-    expect(out.rows).toHaveLength(1);
-    expect(out.rows[0]).toMatchObject({
+    expect(offlineOut.droppedMixed).toBe(true);
+    expect(offlineOut.partial).toBe(true);
+    expect(offlineOut.rows).toHaveLength(1);
+    expect(offlineOut.rows[0]).toMatchObject({
       threadId: "t-saved",
+      title: "Kept chat",
       live: null,
       savedNodeId: "n-kept",
       machineLabel: null,
     });
+    expect(JSON.stringify(offlineOut.rows)).not.toContain("LIVE_TITLE_CANARY_NEVER_SAVED");
+
+    // Connected with unknown localEnvironmentId === null: never labels "This device" and refuses open.
+    companionStore.setState({
+      on: true,
+      status: companionStatus(null),
+      active: {
+        ...companionPage([
+          companionThread("t-local", {
+            title: "Live tide review",
+            project: GUIDE,
+            state: "working",
+            updatedAtMs: 5_000,
+          }),
+        ]),
+        environmentId: undefined,
+      },
+    });
+    const unknownEnvSnap = readAboutCompanionSnapshot(companionStore.getState(), null);
+    const unknownEnvOut = prepareAboutRows(
+      [
+        aboutRow("t-local", {
+          title: "Unproven env live",
+          live: { state: "working", needs: null, updatedAtMs: 5_000 },
+        }),
+      ],
+      false,
+      unknownEnvSnap,
+    );
+    expect(unknownEnvOut.rows).toHaveLength(1);
+    expect(unknownEnvOut.rows[0].machineLabel).toBeNull();
+    expect(canOpenVerifiedLiveRow(unknownEnvOut.rows[0], companionStore.getState(), null)).toBe(
+      false,
+    );
+
+    // Connected with known localEnvironmentId, but thread absent from current live listing -> refused open.
+    expect(
+      canOpenVerifiedLiveRow(
+        {
+          environmentId: "env-fixture",
+          projectId: "p-guide",
+          threadId: "t-not-in-listing",
+          isLinked: false,
+        },
+        companionStore.getState(),
+        "env-fixture",
+      ),
+    ).toBe(false);
   });
 
   it("refuses to attach a saved file when projectId conflicts and marks partial", () => {
@@ -543,7 +601,7 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
   it("waits out 250 ms cooldown on press, revalidates full tuple/destination, rejects stale without navigation, and opens verified live & saved rows", async () => {
     vi.useFakeTimers();
     const openAboutRow = vi.fn(async () => true);
-    const onOpenSavedNode = vi.fn(async () => {});
+    const onOpenSavedNode = vi.fn(async () => true);
     const onBeforeOpen = vi.fn(async () => true);
     const onRefuse = vi.fn();
 
@@ -612,7 +670,9 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(aboutCall).toHaveBeenCalledTimes(4);
-    expect(onBeforeOpen).toHaveBeenCalledWith({ keyboard: false });
+    expect(onBeforeOpen).toHaveBeenCalledWith(
+      expect.objectContaining({ keyboard: false, isCurrent: expect.any(Function) }),
+    );
     expect(openAboutRow).toHaveBeenCalledWith({
       environmentId: "env-fixture",
       threadId: "t-local",
@@ -624,16 +684,19 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
       await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
     });
     const savedCopyBtn = screen.getByRole("button", { name: /Open saved copy/ });
-    fireEvent.click(savedCopyBtn);
+    fireEvent.click(savedCopyBtn, { detail: 1 });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
     expect(aboutCall).toHaveBeenCalledTimes(5);
-    expect(onOpenSavedNode).toHaveBeenCalledWith({
-      server: TARGET_A.server,
-      domain: TARGET_A.domain,
-      nodeId: "n-saved-chat",
-    });
+    expect(onOpenSavedNode).toHaveBeenCalledWith(
+      {
+        server: TARGET_A.server,
+        domain: TARGET_A.domain,
+        nodeId: "n-saved-chat",
+      },
+      expect.objectContaining({ keyboard: false, isCurrent: expect.any(Function) }),
+    );
   });
 
   it("never auto-retries an open when revalidation returns busy, and refuses without navigating", async () => {
@@ -866,5 +929,645 @@ describe("NodeConversations UI, freshness, revalidation & keyboard", () => {
 
     // Unused helper reference check keeps strict TS happy.
     expect(typeof fetchConversationNeighbours).toBe("function");
+  });
+
+  it("B2: cancels both live and saved keyboard activations when blurred and refocused during cooldown or revalidation, or when focus leaves the section", async () => {
+    vi.useFakeTimers();
+    const liveAndSaved = aboutRow("t-local", {
+      title: "Live tide review",
+      relation: "about",
+      savedNodeId: "n-saved-chat",
+      live: { state: "working", needs: null, updatedAtMs: 5_000 },
+    });
+    const openAboutRow = vi.fn(async () => true);
+    const onBeforeOpen = vi.fn(async () => true);
+    const onOpenSavedNode = vi.fn(async () => true);
+    const onRefuse = vi.fn();
+
+    aboutCall.mockResolvedValue(aboutVm([liveAndSaved]));
+
+    render(
+      <div>
+        <button type="button">Outside control</button>
+        <NodeConversations
+          target={TARGET_A}
+          onOpenSavedNode={onOpenSavedNode}
+          onRefuse={onRefuse}
+          onBeforeOpen={onBeforeOpen}
+          openAboutRow={openAboutRow}
+        />
+      </div>,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(1);
+
+    // 1. Live keyboard activation: blur + refocus DURING 250 ms cooldown -> ZERO opens.
+    const rowBtn = screen.getByRole("button", { name: /^Live tide review/ });
+    rowBtn.focus();
+    fireEvent.click(rowBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS - 100);
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS + ABOUT_COALESCE_MS);
+    });
+    expect(onBeforeOpen).not.toHaveBeenCalled();
+    expect(openAboutRow).not.toHaveBeenCalled();
+    expect(onOpenSavedNode).not.toHaveBeenCalled();
+
+    // 2. Saved keyboard activation: blur + refocus DURING 250 ms cooldown -> ZERO opens.
+    // Force a fresh query timestamp right before pressing so cooldown is active.
+    await act(async () => {
+      window.dispatchEvent(new Event(DRIVES_CHANGED_EVENT));
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    const savedBtn = screen.getByRole("button", { name: /Open saved copy/ });
+    savedBtn.focus();
+    fireEvent.click(savedBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS - 100);
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS + ABOUT_COALESCE_MS);
+    });
+    expect(onOpenSavedNode).not.toHaveBeenCalled();
+    expect(openAboutRow).not.toHaveBeenCalled();
+
+    // 3. Blur + refocus DURING revalidation query -> BOTH live and saved cancel with ZERO opens.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    let resolveLiveQuery!: (vm: AboutNodeVm) => void;
+    aboutCall.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveLiveQuery = r;
+        }),
+    );
+    const liveBtn2 = screen.getByRole("button", { name: /^Live tide review/ });
+    liveBtn2.focus();
+    fireEvent.click(liveBtn2, { detail: 0 });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+      resolveLiveQuery(aboutVm([liveAndSaved]));
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    expect(onBeforeOpen).not.toHaveBeenCalled();
+    expect(openAboutRow).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    let resolveSavedQuery!: (vm: AboutNodeVm) => void;
+    aboutCall.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveSavedQuery = r;
+        }),
+    );
+    const savedBtn2 = screen.getByRole("button", { name: /Open saved copy/ });
+    savedBtn2.focus();
+    fireEvent.click(savedBtn2, { detail: 0 });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      window.dispatchEvent(new Event("focus"));
+      resolveSavedQuery(aboutVm([liveAndSaved]));
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    expect(onOpenSavedNode).not.toHaveBeenCalled();
+
+    // 4. Focus moves outside section during revalidation query -> cancels keyboard activation.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    let resolveFocusLossQuery!: (vm: AboutNodeVm) => void;
+    aboutCall.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveFocusLossQuery = r;
+        }),
+    );
+    const liveBtn3 = screen.getByRole("button", { name: /^Live tide review/ });
+    liveBtn3.focus();
+    fireEvent.click(liveBtn3, { detail: 0 });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      screen.getByRole("button", { name: "Outside control" }).focus();
+      resolveFocusLossQuery(aboutVm([liveAndSaved]));
+      await Promise.resolve();
+    });
+    expect(onBeforeOpen).not.toHaveBeenCalled();
+    expect(openAboutRow).not.toHaveBeenCalled();
+  });
+
+  it("B2: keeps focus safely, shows local fixed refusal without stale state, and logs allowlisted code when onOpenSavedNode returns false or throws", async () => {
+    vi.useFakeTimers();
+    const reportSpy = vi.spyOn(crashReport, "reportFrontendError");
+    const liveAndSaved = aboutRow("t-local", {
+      title: "Live tide review",
+      relation: "about",
+      savedNodeId: "n-saved-chat",
+      live: { state: "working", needs: null, updatedAtMs: 5_000 },
+    });
+    aboutCall.mockResolvedValue(aboutVm([liveAndSaved]));
+
+    const captured: { isCurrent?: () => boolean } = {};
+    const onOpenSavedNode = vi
+      .fn()
+      .mockImplementationOnce(async (_target, ctx) => {
+        captured.isCurrent = ctx?.isCurrent;
+        expect(captured.isCurrent?.()).toBe(true);
+        return false;
+      })
+      .mockRejectedValueOnce(new Error("RAW_SECRET_PATH_CANARY_9911"));
+    const onRefuse = vi.fn();
+
+    const { rerender } = render(
+      <NodeConversations target={TARGET_A} onOpenSavedNode={onOpenSavedNode} onRefuse={onRefuse} />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+
+    const savedBtn = screen.getByRole("button", { name: /Open saved copy/ });
+    savedBtn.focus();
+    fireEvent.click(savedBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("node-conversations-refusal")).toHaveTextContent(ABOUT_OPEN_REFUSAL);
+    expect(savedBtn).toHaveFocus();
+    expect(savedBtn).not.toHaveAttribute("aria-disabled");
+
+    // Throw path: logs allowlisted code only (no raw canary), shows fixed refusal, keeps focus.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    savedBtn.focus();
+    fireEvent.click(savedBtn, { detail: 0 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByTestId("node-conversations-refusal")).toHaveTextContent(
+      ABOUT_VERIFY_REFUSAL,
+    );
+    expect(onRefuse).toHaveBeenCalledWith(ABOUT_VERIFY_REFUSAL);
+    expect(savedBtn).toHaveFocus();
+    const logged = reportSpy.mock.calls.map((c) => JSON.stringify(c)).join(" ");
+    expect(logged).not.toContain("RAW_SECRET_PATH_CANARY_9911");
+
+    // Captured AboutOpenContext.isCurrent() turns false as soon as the target changes.
+    rerender(
+      <NodeConversations target={TARGET_B} onOpenSavedNode={onOpenSavedNode} onRefuse={onRefuse} />,
+    );
+    expect(captured.isCurrent?.()).toBe(false);
+  });
+
+  it("B4 #1: cancels pending 300 ms busy retry immediately when hidden and revalidates cleanly on visibility return", async () => {
+    vi.useFakeTimers();
+    let visibility: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visibility,
+    });
+
+    aboutCall
+      .mockResolvedValueOnce(aboutVm([aboutRow("t-local", { title: "CANARY_BEFORE_HIDE" })]))
+      .mockRejectedValueOnce({
+        code: "REFUSED",
+        reason: "neighbours_busy",
+        message: "Busy",
+        retryable: true,
+      })
+      .mockResolvedValueOnce(aboutVm([aboutRow("t-local", { title: "FRESH_AFTER_RETURN" })]));
+
+    const { rerender } = render(
+      <NodeConversations
+        target={TARGET_A}
+        graphTick={1}
+        onOpenSavedNode={vi.fn()}
+        onRefuse={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Live tide review")).toBeInTheDocument();
+
+    // Trigger invalidation -> hits busy -> arms 300 ms busy retry timer.
+    rerender(
+      <NodeConversations
+        target={TARGET_A}
+        graphTick={2}
+        onOpenSavedNode={vi.fn()}
+        onRefuse={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(2);
+
+    // Hide document BEFORE 300 ms busy retry fires -> cancels timer, zero fetches while hidden!
+    act(() => {
+      visibility = "hidden";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_BUSY_RETRY_MS * 5);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("Live tide review")).toBeNull();
+
+    // Return to visible -> immediate fresh read lands.
+    companionStore.setState({
+      active: {
+        ...companionPage([
+          companionThread("t-local", {
+            title: "FRESH_AFTER_RETURN",
+            project: GUIDE,
+            state: "working",
+            updatedAtMs: 8_000,
+          }),
+        ]),
+        environmentId: "env-fixture",
+        drivesRevision: 1,
+      },
+    });
+    act(() => {
+      visibility = "visible";
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("FRESH_AFTER_RETURN")).toBeInTheDocument();
+
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+  });
+
+  it("B4 #2-#5: synchronously masks stale live title canaries on equal-revision active.live=false, linked access off, aged linked row, and cleared local identity, refusing stale opens", async () => {
+    vi.useFakeTimers();
+    const birch = companionMachine("env-birch", { label: "Birch" });
+    const freshLinked = linkedThread(birch, "t-linked", {
+      title: "LINKED_LIVE_CANARY",
+      project: { ...GUIDE, key: "env-birch/p-guide" },
+      state: "working",
+      updatedAtMs: 9_000,
+    });
+    const localRow = companionThread("t-local", {
+      title: "LOCAL_LIVE_CANARY",
+      project: GUIDE,
+      state: "working",
+      updatedAtMs: 5_000,
+    });
+
+    companionStore.setState({
+      on: true,
+      status: companionStatus(null),
+      active: {
+        ...companionPage([localRow, freshLinked], { revision: 1 }),
+        environmentId: "env-fixture",
+        drivesRevision: 1,
+        others: { access: "on", sentence: null },
+      },
+    });
+
+    const savedLinkedAbout = aboutRow("t-linked", {
+      environmentId: "env-birch",
+      title: "Saved Birch title",
+      live: null,
+      savedNodeId: "n-saved-birch",
+    });
+    const localAbout = aboutRow("t-local", {
+      title: "LOCAL_LIVE_CANARY",
+      live: { state: "working", needs: null, updatedAtMs: 5_000 },
+    });
+
+    const openAboutRow = vi.fn(async () => true);
+    const onRefuse = vi.fn();
+    aboutCall.mockResolvedValue(aboutVm([localAbout, savedLinkedAbout]));
+
+    render(
+      <NodeConversations
+        target={TARGET_A}
+        onOpenSavedNode={vi.fn()}
+        onRefuse={onRefuse}
+        openAboutRow={openAboutRow}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("LOCAL_LIVE_CANARY")).toBeInTheDocument();
+    expect(screen.getByText("LINKED_LIVE_CANARY")).toBeInTheDocument();
+    expect(screen.getByText("This device")).toBeInTheDocument();
+
+    // #2: active.live flips false WITHOUT a revision bump -> synchronous immediate masking!
+    act(() => {
+      const prev = companionStore.getState().active;
+      if (prev === null) throw new Error("expected active");
+      companionStore.setState({ active: { ...prev, live: false } });
+    });
+    expect(screen.queryByText("LOCAL_LIVE_CANARY")).toBeNull();
+    expect(screen.queryByText("LINKED_LIVE_CANARY")).toBeNull();
+    expect(screen.getByText("Checking linked conversations…")).toBeInTheDocument();
+
+    // Restore live listing and settle again.
+    act(() => {
+      const prev = companionStore.getState().active;
+      if (prev === null) throw new Error("expected active");
+      companionStore.setState({ active: { ...prev, live: true } });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    expect(screen.getByText("LINKED_LIVE_CANARY")).toBeInTheDocument();
+
+    // #3: Revoke linked access (others.access off) WITHOUT revision bump -> immediate masking!
+    act(() => {
+      const prev = companionStore.getState().active;
+      if (prev === null) throw new Error("expected active");
+      companionStore.setState({
+        active: { ...prev, others: { access: "off", sentence: "Hidden." } },
+      });
+    });
+    expect(screen.queryByText("LINKED_LIVE_CANARY")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    expect(screen.queryByText("LINKED_LIVE_CANARY")).toBeNull();
+    expect(screen.getByText("Saved Birch title")).toBeInTheDocument();
+
+    // Restore linked access and settle again.
+    act(() => {
+      const prev = companionStore.getState().active;
+      if (prev === null) throw new Error("expected active");
+      companionStore.setState({
+        active: { ...prev, others: { access: "on", sentence: null } },
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    expect(screen.getByText("LINKED_LIVE_CANARY")).toBeInTheDocument();
+
+    // #4: Age linked row (oldMs: 5000) WITHOUT revision bump -> immediate masking & refused open!
+    const agedLinked = {
+      ...freshLinked,
+      machine: { ...freshLinked.machine, oldMs: 5_000 },
+    };
+    act(() => {
+      const prev = companionStore.getState().active;
+      if (prev === null) throw new Error("expected active");
+      companionStore.setState({ active: { ...prev, rows: [localRow, agedLinked] } });
+    });
+    expect(screen.queryByText("LINKED_LIVE_CANARY")).toBeNull();
+    expect(
+      canOpenVerifiedLiveRow(
+        {
+          environmentId: "env-birch",
+          projectId: "p-guide",
+          threadId: "t-linked",
+          isLinked: true,
+        },
+        companionStore.getState(),
+        "env-fixture",
+      ),
+    ).toBe(false);
+
+    // #5: Clear local identity (`companionLocalEnvironment() -> null`) without revision bump!
+    // Remove `environmentId` and use a project key with no env prefix so localEnvironment() === null.
+    const unenvLocalRow = companionThread("t-local", {
+      title: "LOCAL_LIVE_CANARY",
+      project: { ...GUIDE, key: "p-guide" },
+      state: "working",
+      updatedAtMs: 5_000,
+    });
+    aboutCall.mockResolvedValue(aboutVm([localAbout]));
+    act(() => {
+      const prev = companionStore.getState().active;
+      if (prev === null) throw new Error("expected active");
+      companionStore.setState({
+        active: { ...prev, environmentId: undefined, rows: [unenvLocalRow] },
+      });
+    });
+    expect(screen.queryByText("This device")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS + ABOUT_COOLDOWN_MS);
+    });
+    // Rendered daemon row must NEVER be labeled "This device", and clicking it refuses open!
+    expect(screen.queryByText("This device")).toBeNull();
+    const unprovenBtn = screen.getByRole("button", { name: /^LOCAL_LIVE_CANARY/ });
+    fireEvent.click(unprovenBtn, { detail: 1 });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    expect(openAboutRow).not.toHaveBeenCalled();
+    expect(onRefuse).toHaveBeenCalledWith(ABOUT_STALE_REFUSAL);
+  });
+
+  it("B4 #6: never renders mixed live title canary while disconnected or unknown status, and triggers independent saved-only read", async () => {
+    vi.useFakeTimers();
+
+    // Subcase A: Disconnected (`not_running`) receives mixed daemon response first, then saved-only.
+    companionStore.setState({
+      on: true,
+      status: companionStatus("not_running"),
+    });
+    aboutCall
+      .mockResolvedValueOnce(
+        aboutVm([
+          aboutRow("t-saved", {
+            title: "MIXED_LIVE_CANARY_OFFLINE",
+            savedNodeId: "n-saved-1",
+            live: { state: "working", needs: null, updatedAtMs: 5_000 },
+          }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        aboutVm([
+          aboutRow("t-saved", {
+            title: "Genuine saved title",
+            savedNodeId: "n-saved-1",
+            live: null,
+          }),
+        ]),
+      );
+
+    const { rerender } = render(
+      <NodeConversations target={TARGET_A} onOpenSavedNode={vi.fn()} onRefuse={vi.fn()} />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("MIXED_LIVE_CANARY_OFFLINE")).toBeNull();
+    expect(screen.getByText("Checking linked conversations…")).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    expect(aboutCall).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText("MIXED_LIVE_CANARY_OFFLINE")).toBeNull();
+    expect(screen.getByText("Genuine saved title")).toBeInTheDocument();
+    expect(screen.getByText(ABOUT_DISCONNECTED_NOTE)).toBeInTheDocument();
+
+    // Subcase B: Unknown status (`status: null`) receives mixed daemon response -> NEVER leaks canary!
+    companionStore.setState({ on: true, status: null });
+    aboutCall
+      .mockResolvedValueOnce(
+        aboutVm([
+          aboutRow("t-saved-2", {
+            title: "MIXED_LIVE_CANARY_UNKNOWN",
+            savedNodeId: "n-saved-2",
+            live: { state: "working", needs: null, updatedAtMs: 9_000 },
+          }),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        aboutVm([
+          aboutRow("t-saved-2", {
+            title: "Saved title after unknown",
+            savedNodeId: "n-saved-2",
+            live: null,
+          }),
+        ]),
+      );
+
+    rerender(<NodeConversations target={TARGET_B} onOpenSavedNode={vi.fn()} onRefuse={vi.fn()} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.queryByText("MIXED_LIVE_CANARY_UNKNOWN")).toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COOLDOWN_MS);
+    });
+    expect(screen.queryByText("MIXED_LIVE_CANARY_UNKNOWN")).toBeNull();
+    expect(screen.getByText("Saved title after unknown")).toBeInTheDocument();
+  });
+
+  it("B4 #7 & M1: completed-A -> B -> pending-A never re-shows stale completed-A, and rejects unreconciled older revisions", async () => {
+    vi.useFakeTimers();
+    let resolveB!: (vm: AboutNodeVm) => void;
+    let resolveSecondA!: (vm: AboutNodeVm) => void;
+    aboutCall
+      .mockResolvedValueOnce(aboutVm([aboutRow("t-a1", { title: "COMPLETED_A_STALE_CANARY" })]))
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveB = r;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveSecondA = r;
+          }),
+      );
+
+    const { rerender } = render(
+      <NodeConversations
+        target={TARGET_A}
+        graphTick={1}
+        drivesRevision={2}
+        onOpenSavedNode={vi.fn()}
+        onRefuse={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    // Wait: drivesRevision prop is 2 while aboutVm defaulted drivesRevision to 1 -> test reconciliation first!
+    // Re-mock cleanly with matching drivesRevision = 2 for the completed-A -> B -> pending-A check.
+    expect(screen.queryByText("COMPLETED_A_STALE_CANARY")).toBeNull();
+
+    aboutCall.mockReset();
+    aboutCall
+      .mockResolvedValueOnce(
+        aboutVm([aboutRow("t-a1", { title: "COMPLETED_A_STALE_CANARY" })], false, 1, 2),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveB = r;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((r) => {
+            resolveSecondA = r;
+          }),
+      );
+
+    rerender(
+      <NodeConversations
+        target={TARGET_A}
+        graphTick={2}
+        drivesRevision={2}
+        onOpenSavedNode={vi.fn()}
+        onRefuse={vi.fn()}
+      />,
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ABOUT_COALESCE_MS);
+    });
+    expect(screen.getByText("COMPLETED_A_STALE_CANARY")).toBeInTheDocument();
+
+    // Switch to B (pending) -> completed-A masked immediately.
+    rerender(
+      <NodeConversations
+        target={TARGET_B}
+        graphTick={2}
+        drivesRevision={2}
+        onOpenSavedNode={vi.fn()}
+        onRefuse={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("COMPLETED_A_STALE_CANARY")).toBeNull();
+
+    // Switch BACK to A while second A is still pending -> completed-A MUST NEVER reappear!
+    rerender(
+      <NodeConversations
+        target={TARGET_A}
+        graphTick={2}
+        drivesRevision={2}
+        onOpenSavedNode={vi.fn()}
+        onRefuse={vi.fn()}
+      />,
+    );
+    expect(screen.queryByText("COMPLETED_A_STALE_CANARY")).toBeNull();
+    expect(screen.getByText("Checking linked conversations…")).toBeInTheDocument();
+
+    // Late B completion is dropped; second A completion renders cleanly.
+    await act(async () => {
+      resolveB(aboutVm([aboutRow("t-b1", { title: "STALE_B_ROW" })], false, 1, 2));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("STALE_B_ROW")).toBeNull();
+    expect(screen.queryByText("COMPLETED_A_STALE_CANARY")).toBeNull();
+
+    await act(async () => {
+      resolveSecondA(aboutVm([aboutRow("t-a2", { title: "SECOND_A_FRESH" })], false, 1, 2));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("SECOND_A_FRESH")).toBeInTheDocument();
   });
 });

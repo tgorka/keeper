@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+use super::AboutSubjectLink;
+
 /// Whose conversations a choice covers.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ConsentScope {
@@ -169,6 +171,7 @@ pub trait Drives: Send + Sync {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
+                subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
                 partial: false,
                 stale: true,
                 stamp_after: String::new(),
@@ -177,6 +180,7 @@ pub trait Drives: Send + Sync {
         NeighbourDriveReply {
             files: vec![None; query.files.len()],
             notes: vec![None; query.notes.len()],
+            subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
             partial: false,
             stale: false,
             stamp_after,
@@ -253,11 +257,41 @@ pub struct NeighbourNoteRequest {
     pub target: NeighbourNoteTarget,
 }
 
-/// Batch read-only lookup for one conversation's changed files and named notes/people.
+/// Batch read-only lookup for one conversation's changed files, named
+/// notes/people, and bounded explicit subject operands (Stories 3.3 & 3.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NeighbourDriveQuery {
     pub files: Vec<NeighbourFileRequest>,
     pub notes: Vec<NeighbourNoteRequest>,
+    /// Bounded explicit canonical subject links verified against the same
+    /// active-target rules as [`Drives::about_node`] before applying the
+    /// per-thread subject cap (Story 3.4).
+    pub subjects: Vec<AboutSubjectLink>,
+}
+
+/// Outcome of verifying one bounded explicit subject operand in
+/// [`Drives::resolve_neighbours`] against a uniquely held server/domain
+/// (Story 3.4). Redacted in [`std::fmt::Debug`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum ResolvedNeighbourSubject {
+    /// Active target verified on this exact uniquely held `(server, domain)`.
+    Verified(AboutDriveTarget),
+    /// Target is absent, inactive, left, or broken on held drives (never
+    /// retained and never consumes a subject slot).
+    Absent,
+    /// Domain is duplicated across sources, unreadable, or incomplete so the
+    /// subject could not be resolved uniquely (marks partial; never retained).
+    Ambiguous,
+}
+
+impl std::fmt::Debug for ResolvedNeighbourSubject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Verified(_) => f.write_str("Verified(..)"),
+            Self::Absent => f.write_str("Absent"),
+            Self::Ambiguous => f.write_str("Ambiguous"),
+        }
+    }
 }
 
 /// Which kind of neighbour node a drive lookup resolved.
@@ -294,6 +328,8 @@ impl std::fmt::Debug for ResolvedNeighbourNode {
 pub struct NeighbourDriveReply {
     pub files: Vec<Option<ResolvedNeighbourNode>>,
     pub notes: Vec<Option<ResolvedNeighbourNode>>,
+    /// Positional verification results for [`NeighbourDriveQuery::subjects`].
+    pub subjects: Vec<ResolvedNeighbourSubject>,
     /// `true` when drives were not bound yet, any binding was incomplete, or any
     /// held domain/drive could not be read.
     pub partial: bool,

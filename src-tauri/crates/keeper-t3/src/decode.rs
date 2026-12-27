@@ -389,8 +389,30 @@ fn attachment_names(item: &Value) -> Vec<String> {
 
 /// A conversation's transcript, whole: the person's and the model's
 /// messages in order, each with the tool calls made since the one before.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn transcript(value: &Value) -> Result<Transcript, CompanionError> {
-    let thread_id = owned(value, "threadId").ok_or(CompanionError::Protocol)?;
+    let thread_id = owned(value, "threadId")
+        .filter(|id| !id.is_empty())
+        .ok_or(CompanionError::Protocol)?;
+    transcript_for(&thread_id, value)
+}
+
+/// Decode a transcript response and enforce that its enclosing envelope
+/// `threadId` matches `expected_thread_id` (non-empty) before checking each
+/// message wrapper's direct-user provenance (Story 3.4, S5).
+pub(crate) fn transcript_for(
+    expected_thread_id: &str,
+    value: &Value,
+) -> Result<Transcript, CompanionError> {
+    if expected_thread_id.is_empty() {
+        return Err(CompanionError::Protocol);
+    }
+    let thread_id = owned(value, "threadId")
+        .filter(|id| !id.is_empty())
+        .ok_or(CompanionError::Protocol)?;
+    if thread_id != expected_thread_id {
+        return Err(CompanionError::Protocol);
+    }
     let mut items: Vec<&Value> = rows(value, "items").collect();
     items.sort_by_key(|entry| {
         entry
@@ -421,7 +443,7 @@ pub(crate) fn transcript(value: &Value) -> Result<Transcript, CompanionError> {
         };
         let inherited = text(entry, "sourceThreadId").is_some_and(|source| source != thread_id);
         let about_subject = if !inherited {
-            match crate::neighbours::direct_user_message(&thread_id, entry) {
+            match crate::neighbours::direct_user_message(expected_thread_id, &thread_id, entry) {
                 crate::neighbours::DirectUserMessage::Text { text: msg_text, .. } => {
                     crate::subject::parse_about_subject(msg_text)
                 }

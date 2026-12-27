@@ -328,6 +328,204 @@ describe("resolveAtlasNode, resolveSearchHit, resolvePlaceNode, resolveInspector
     ).toEqual({ kind: "none" });
   });
 
+  it("rejects unresolved or gone feature/bank links and requires typed nodeRef or live resolution (S11)", () => {
+    const atlas = fakeAtlas({
+      places: {
+        "n-live": [{ drive: D_ALPHA, id: "n-live" }],
+      },
+    });
+    const linkLive = "keeper://d/alpha/node/n-live";
+    const linkGone = "keeper://d/alpha/node/n-gone";
+    const linkUnresolved = "keeper://d/alpha/node/n-missing";
+
+    // Arbitrary parsable link with no nodeRef and no live Atlas/link resolution is rejected.
+    expect(
+      resolvePlaceNode(
+        { title: "Missing", target: { to: "node", link: linkUnresolved } },
+        [D_ALPHA],
+        { atlas, getLink: () => undefined },
+      ),
+    ).toEqual({ kind: "none" });
+
+    // Explicitly gone/away/failed link is rejected even if parsable (and even if nodeRef was stale).
+    for (const badState of ["gone", "away", "failed"] as const) {
+      expect(
+        resolvePlaceNode({ title: "Gone", target: { to: "node", link: linkGone } }, [D_ALPHA], {
+          atlas,
+          getLink: () => badState,
+        }),
+      ).toEqual({ kind: "none" });
+      expect(
+        resolvePlaceNode(
+          {
+            title: "Gone with stale ref",
+            nodeRef: { server: D_ALPHA.server, domain: "alpha", nodeId: "n-gone", title: "Gone" },
+            target: { to: "node", link: linkGone },
+          },
+          [D_ALPHA],
+          { atlas, getLink: () => badState },
+        ),
+      ).toEqual({ kind: "none" });
+    }
+
+    // Live link resolved via places.links.get with exact drive + node succeeds.
+    expect(
+      resolvePlaceNode(
+        {
+          title: "Stale title",
+          drive: { domain: "alpha", server: D_ALPHA.server },
+          target: { to: "node", link: linkLive },
+        },
+        [D_ALPHA],
+        {
+          atlas,
+          getLink: (link) =>
+            link === linkLive
+              ? {
+                  drive: D_ALPHA,
+                  hit: {
+                    node: nodeVm({ id: "n-live", title: "Live note" }),
+                    incoming: 0,
+                    collection: null,
+                    path: [],
+                  },
+                  stone: null,
+                }
+              : undefined,
+        },
+      ),
+    ).toMatchObject({
+      kind: "target",
+      target: { server: D_ALPHA.server, domain: "alpha", nodeId: "n-live", title: "Live note" },
+    });
+
+    // Live link whose node is held in Atlas (without places.links cache) succeeds for exact drive+node.
+    expect(
+      resolvePlaceNode(
+        {
+          title: "Atlas note",
+          drive: { domain: "alpha", server: D_ALPHA.server },
+          target: { to: "node", link: linkLive },
+        },
+        [D_ALPHA],
+        { atlas, getLink: () => undefined },
+      ),
+    ).toMatchObject({
+      kind: "target",
+      target: { server: D_ALPHA.server, domain: "alpha", nodeId: "n-live", title: "Atlas note" },
+    });
+
+    // Server mismatch on link is rejected.
+    expect(
+      resolvePlaceNode(
+        {
+          title: "Wrong server",
+          drive: { domain: "alpha", server: D_ALPHA_DUP.server },
+          target: { to: "node", link: linkLive },
+        },
+        [D_ALPHA],
+        { atlas, getLink: () => undefined },
+      ),
+    ).toEqual({ kind: "none" });
+  });
+
+  it("resolves verified bank neighbour beside drawn conversation face while ignoring native/PR/gone links (S11)", () => {
+    document.body.innerHTML = `
+      <div class="drawn-face" tabindex="0">Native view host</div>
+      <button data-place-link="bank-verified">Verified note</button>
+      <button data-place-link="bank-pr">org/repo #42</button>
+      <button data-place-link="bank-gone">Deleted note</button>
+    `;
+    const drawnFace = document.querySelector<HTMLElement>(".drawn-face") as HTMLElement;
+    const bankVerified = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-verified"]',
+    ) as HTMLElement;
+    const bankPr = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-pr"]',
+    ) as HTMLElement;
+    const bankGone = document.querySelector<HTMLElement>(
+      '[data-place-link="bank-gone"]',
+    ) as HTMLElement;
+
+    const drawnConversation = {
+      id: "conversation",
+      title: "Conversation",
+      face: {
+        draw: async () => () => null,
+        acts: [],
+        rows: [],
+        empty: "",
+        links: [
+          {
+            id: "bank-verified",
+            verb: "Saved in",
+            title: "Harbor walk",
+            icon: "file",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            nodeRef: {
+              server: D_ALPHA.server,
+              domain: "alpha",
+              nodeId: "n-1",
+              title: "Harbor walk",
+            },
+            target: { to: "node", link: "keeper://d/alpha/node/n-1" },
+          },
+          {
+            id: "bank-pr",
+            verb: "Pull request",
+            title: "org/repo #42",
+            icon: "arrow",
+            target: { to: "elsewhere", run: () => {} },
+          },
+          {
+            id: "bank-gone",
+            verb: "Mentions",
+            title: "Deleted note",
+            icon: "file",
+            drive: { domain: "alpha", server: D_ALPHA.server },
+            target: { to: "node", link: "keeper://d/alpha/node/n-deleted" },
+          },
+        ],
+      },
+    } as unknown as PlaceVm;
+
+    // Verified bank neighbour resolves!
+    expect(
+      resolveRiverFocusTarget(
+        baseCtx({ activeElement: bankVerified, placeHere: drawnConversation }),
+      ),
+    ).toMatchObject({
+      kind: "target",
+      target: { server: D_ALPHA.server, domain: "alpha", nodeId: "n-1", title: "Harbor walk" },
+    });
+
+    // Drawn face / body focus is ignored (no fallback to map selection!).
+    expect(
+      resolveRiverFocusTarget(baseCtx({ activeElement: drawnFace, placeHere: drawnConversation })),
+    ).toEqual({ kind: "none" });
+    expect(
+      resolveRiverFocusTarget(
+        baseCtx({ activeElement: document.body, placeHere: drawnConversation }),
+      ),
+    ).toEqual({ kind: "none" });
+
+    // PR button is ignored!
+    expect(
+      resolveRiverFocusTarget(baseCtx({ activeElement: bankPr, placeHere: drawnConversation })),
+    ).toEqual({ kind: "none" });
+
+    // Unresolved/gone link is ignored!
+    expect(
+      resolveRiverFocusTarget(
+        baseCtx({
+          activeElement: bankGone,
+          placeHere: drawnConversation,
+          getLink: () => "gone",
+        }),
+      ),
+    ).toEqual({ kind: "none" });
+  });
+
   it("resolves only loaded, non-editing, matching Inspector models and open leaves", () => {
     const at: Place = { drive: D_ALPHA, id: "n-1" };
     const ready = {

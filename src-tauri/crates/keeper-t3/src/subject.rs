@@ -17,11 +17,12 @@ use crate::limits;
 /// Parse an explicit canonical graph-node subject from byte 0 of `text`.
 ///
 /// Accepts ONLY a single-line quoted `About "<title>" (<uri>):` prefix at byte
-/// 0 followed by `\n\n` / `\r\n\r\n` or optional trailing `\r`/`\n`/`\r\n` to
-/// end of text, where `<uri>` parses as [`Resource::Node`], matches exact
-/// [`keeper_link_api::node_link`] re-encoding, fits within 1,024 UTF-8 bytes,
-/// and carries no forbidden percent escapes, dot segments, path separators, or
-/// control/invisible characters.
+/// 0 (non-empty, non-whitespace-only title of 1..=120 Unicode scalars and
+/// <= 480 UTF-8 bytes) followed ONLY by exact `\n\n`, exact `\r\n\r\n`, or
+/// immediate EOF after `:`, where `<uri>` parses as [`Resource::Node`],
+/// matches exact [`keeper_link_api::node_link`] re-encoding, fits within 1,024
+/// UTF-8 bytes, and carries no forbidden percent escapes, dot segments, path
+/// separators, replacement chars, or control/invisible characters.
 #[must_use]
 pub fn parse_about_subject(text: &str) -> Option<AboutSubjectLink> {
     let parsed = parse_about_subject_line(text)?;

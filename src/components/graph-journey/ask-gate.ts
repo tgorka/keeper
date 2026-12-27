@@ -6,6 +6,8 @@ import type { JourneyConversationShell } from "./shell-port";
 
 export const ASK_ABOUT = "Ask about this…";
 export const ASK_ABOUT_FILE = "Ask about this file";
+export const ABOUT_SECTION_TITLE = "Conversations about this";
+export const ASK_HANDOFF_NAME = "Ask about this";
 export const ASKS_WITHIN_MS = 60_000;
 
 export const canAskAbout = (conversation: JourneyConversationShell | undefined): boolean =>
@@ -37,6 +39,13 @@ export const askAboutHint = ({
   `Begins a new conversation about this${merged && domain ? ` (${domain})` : ""}. Only the name and link go into the draft. Nothing is sent.${linux ? " · Alt+A" : ""}`;
 
 let activeToken: symbol | null = null;
+let nextActionId = 0;
+
+export function nextAskActionId(): number {
+  nextActionId += 1;
+  return nextActionId;
+}
+
 export const isAskingAbout = (): boolean => activeToken !== null;
 export const ownsAskToken = (token: symbol): boolean => activeToken === token;
 export function claimAskToken(): symbol | null {
@@ -49,4 +58,5 @@ export function releaseAskToken(token: symbol): void {
 }
 export function resetAskAboutForTest(): void {
   activeToken = null;
+  nextActionId = 0;
 }

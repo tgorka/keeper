@@ -27,7 +27,7 @@ import { coreClient } from "@/lib/core";
 import type { GraphRiverNodeVm } from "@/lib/core/gen/operations";
 import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
-import type { FileControl, FilePlace, FileRoom } from "@/lib/viewers/file-frame";
+import type { FilePlace, FileRoom } from "@/lib/viewers/file-frame";
 import { MayChange } from "@/lib/viewers/may-change";
 import { ASK_ABOUT_FILE } from "../ask-gate";
 import type { JourneyActionOutcome } from "../journey-action-dialog";
@@ -37,7 +37,7 @@ import type { LinkState } from "../places/links";
 import type { JourneyShell } from "../shell-port";
 import type { TalkState } from "../talk/talk-host";
 import type { RiverFocus } from "../use-river";
-import { FileBar } from "./file-bar";
+import { FileBar, type FrameFileControl } from "./file-bar";
 import { createFrameStore } from "./frame-store";
 import { openMade } from "./open-made";
 import type { FileDoor, OpenFileState, OpenLeaf } from "./use-open-file";
@@ -180,6 +180,9 @@ function Frame(props: OpenFileProps) {
       requestRoom: (room) => latest.current.file.want(room),
       openFile: (at) => void openFile(at).catch(logFile),
       ask: (go) => ask.current(go),
+      markEdited: () => {
+        editVersionRef.current += 1;
+      },
       ...(props.detached && props.shell.closeWindow !== undefined
         ? { closeWindow: () => void latest.current.shell.closeWindow?.().catch(logFile) }
         : {}),
@@ -205,6 +208,7 @@ function Frame(props: OpenFileProps) {
           clearTimeout(late);
           const taken = way.current;
           way.current = null;
+          askingRef.current = false;
           if (mounted.current) setAsking(false);
           if (!mounted.current || !may || taken === null) {
             taken?.not?.();
@@ -339,7 +343,7 @@ function Frame(props: OpenFileProps) {
   );
   const bar = onStone || speaks;
   const { onAskAboutFile, askHint, linuxAskShortcuts = false } = props;
-  const frameControls = useMemo<readonly FileControl[]>(() => {
+  const frameControls = useMemo<readonly FrameFileControl[]>(() => {
     if (onAskAboutFile === undefined) return [];
     return [
       {
@@ -350,7 +354,8 @@ function Frame(props: OpenFileProps) {
         keys: linuxAskShortcuts ? "Alt+A" : undefined,
         spare: true,
         group: "frame-ask",
-        run: () => onAskAboutFile(),
+        run: () => onAskAboutFile({ keyboard: false }),
+        runWithMeta: (_button, meta) => onAskAboutFile(meta),
       },
     ];
   }, [onAskAboutFile, askHint, linuxAskShortcuts]);

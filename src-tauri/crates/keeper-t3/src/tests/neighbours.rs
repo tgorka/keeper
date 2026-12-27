@@ -3055,7 +3055,14 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
     // Positive vectors: LF, CRLF, trimmed EOF, single trailing newline, empty body,
     // canonical percent-encoded colon, Unicode/emoji/replacement-char titles,
     // and spoofed/renamed titles (equality is by canonical URI alone).
-    let positives = [
+    let max_ascii_title = "a".repeat(120);
+    let max_utf8_title = "🌊".repeat(120);
+    let max_ascii_vec =
+        format!("About \"{max_ascii_title}\" (keeper://d/work/node/n-max-a):\n\nHi");
+    let max_utf8_vec =
+        format!("About \"{max_utf8_title}\" (keeper://d/work/node/n-max-u):\r\n\r\nHi");
+
+    let positives: Vec<(&str, AboutSubjectLink)> = vec![
         (
             "About \"Harbor walk\" (keeper://d/harbor/node/01JNOTE0000000000000000001):\n\nIs the tide right?",
             expected(
@@ -3071,18 +3078,6 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
         (
             "About \"Trimmed by T3\" (keeper://d/harbor/node/col-1):",
             expected("harbor", "col-1", "keeper://d/harbor/node/col-1"),
-        ),
-        (
-            "About \"Single trailing LF\" (keeper://d/harbor/node/n1):\n",
-            expected("harbor", "n1", "keeper://d/harbor/node/n1"),
-        ),
-        (
-            "About \"Single trailing CRLF\" (keeper://d/harbor/node/n2):\r\n",
-            expected("harbor", "n2", "keeper://d/harbor/node/n2"),
-        ),
-        (
-            "About \"Single trailing CR\" (keeper://d/harbor/node/n3):\r",
-            expected("harbor", "n3", "keeper://d/harbor/node/n3"),
         ),
         (
             "About \"Blank line empty body\" (keeper://d/harbor/node/n4):\n\n",
@@ -3105,28 +3100,49 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
             expected("work", "01JSPOOF", "keeper://d/work/node/01JSPOOF"),
         ),
         (
-            "About \"\" (keeper://d/work/node/empty-title):\n\nHi",
-            expected("work", "empty-title", "keeper://d/work/node/empty-title"),
+            max_ascii_vec.as_str(),
+            expected("work", "n-max-a", "keeper://d/work/node/n-max-a"),
+        ),
+        (
+            max_utf8_vec.as_str(),
+            expected("work", "n-max-u", "keeper://d/work/node/n-max-u"),
         ),
     ];
-    for (input, want) in positives {
+    for (input, want) in &positives {
+        assert!(
+            keeper_ports::companion::parse_about_subject_line(input).is_some(),
+            "positive line vector failed: {input:?}"
+        );
         assert_eq!(
             crate::parse_about_subject(input),
-            Some(want),
+            Some(want.clone()),
             "positive vector failed: {input:?}"
         );
     }
 
-    // Negative vectors.
+    // Negative vectors (shared corpus with TypeScript `subject.ts`, S5).
     let over_uri = format!(
         "About \"Over URI\" (keeper://d/work/node/{}):\n\nHi",
         "a".repeat(1024)
     );
-    let over_title = format!(
+    let over_title_scalars = format!(
         "About \"{}\" (keeper://d/work/node/n1):\n\nHi",
-        "t".repeat(1025)
+        "t".repeat(121)
+    );
+    let over_title_bytes = format!(
+        "About \"{}\" (keeper://d/work/node/n1):\n\nHi",
+        "🌊".repeat(121)
     );
     let negatives = [
+        // Empty or whitespace-only titles (S5 parity with TS `subject.ts`).
+        "About \"\" (keeper://d/work/node/empty-title):\n\nHi",
+        "About \"   \" (keeper://d/work/node/blank-title):\n\nHi",
+        "About \"\t\" (keeper://d/work/node/tab-title):\n\nHi",
+        // Single trailing line endings / lone CR / mixed line endings (S5).
+        "About \"Single trailing LF\" (keeper://d/harbor/node/n1):\n",
+        "About \"Single trailing CRLF\" (keeper://d/harbor/node/n2):\r\n",
+        "About \"Single trailing CR\" (keeper://d/harbor/node/n3):\r",
+        "About \"Double CR\" (keeper://d/work/node/n1):\r\rHi",
         // Line 1 arbitrary suffix / missing blank line / whitespace separator.
         "About \"Plan\" (keeper://d/work/node/n1): extra\n\nHi",
         "About \"Plan\" (keeper://d/work/node/n1):   \n\nHi",
@@ -3175,7 +3191,7 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
         "About \"Lower hex\" (keeper://d/work/node/node%3a123):\n\nHi",
         "About \"Raw colon\" (keeper://d/work/node/node:123):\n\nHi",
         "About \"Over-encoded unreserved\" (keeper://d/work/node/%61):\n\nHi",
-        // Dot segments, encoded separators, double encoding, controls, invalid UTF-8.
+        // Dot segments, encoded separators, double encoding, controls, invalid UTF-8, U+FFFD.
         "About \"Dot\" (keeper://d/work/node/.):\n\nHi",
         "About \"DotDot\" (keeper://d/work/node/..):\n\nHi",
         "About \"EncDot\" (keeper://d/work/node/%2E%2E):\n\nHi",
@@ -3185,6 +3201,7 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
         "About \"Nul\" (keeper://d/work/node/a%00b):\n\nHi",
         "About \"C1\" (keeper://d/work/node/a%C2%85b):\n\nHi",
         "About \"BadUtf8\" (keeper://d/work/node/a%FFb):\n\nHi",
+        "About \"Replacement\" (keeper://d/work/node/a%EF%BF%BDb):\n\nHi",
         // Query, fragment, extra segment, invalid domain, empty id.
         "About \"Query\" (keeper://d/work/node/n1?x=1):\n\nHi",
         "About \"Frag\" (keeper://d/work/node/n1#top):\n\nHi",
@@ -3193,13 +3210,41 @@ fn story_3_4_subject_parser_positive_and_negative_vectors() {
         "About \"EmptyId\" (keeper://d/work/node/):\n\nHi",
         // Oversized URI or title.
         over_uri.as_str(),
-        over_title.as_str(),
+        over_title_scalars.as_str(),
+        over_title_bytes.as_str(),
     ];
     for input in negatives {
         assert_eq!(
             crate::parse_about_subject(input),
             None,
             "negative vector must be rejected: {input:?}"
+        );
+        // Also verify rejected vector produces zero subjects through BOTH snapshot AND HTTP decoder!
+        let snap_facts = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [synthetic_user_item(0, THREAD_ID, "web", input, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("snapshot decode");
+        assert!(
+            snap_facts.explicit_subjects.is_empty(),
+            "snapshot must reject negative vector: {input:?}"
+        );
+        let http_tx = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({
+                "threadId": THREAD_ID,
+                "title": "Neg corpus",
+                "items": [synthetic_user_item(0, THREAD_ID, "web", input, "2026-12-22T10:00:00.000Z")]
+            }),
+        )
+        .expect("http decode");
+        assert_eq!(
+            http_tx.messages[0].about_subject, None,
+            "HTTP decoder must reject negative vector: {input:?}"
         );
     }
 
@@ -3635,7 +3680,219 @@ fn story_3_4_http_transcript_decoder_subject_and_provenance() {
         );
     }
 
-    // `Message` Debug omits `about_subject` completely.
-    let printed = format!("{:?}", transcript.messages[0]);
-    assert!(!printed.contains("about_subject"), "{printed}");
+    // `Message` Debug redacts text, attachments, id, title, and URI canaries (S7).
+    let mut canary_entry = user_entry(
+        0,
+        "web",
+        "About \"CANARY-TITLE\" (keeper://d/work/node/CANARY-NODE):\n\nCANARY-BODY",
+    );
+    canary_entry["item"]["id"] = json!("CANARY-ITEM-ID");
+    canary_entry["item"]["attachments"] = json!([{ "name": "CANARY-ATTACH.png" }]);
+    let canary_tx = crate::decode::transcript_for(
+        THREAD_ID,
+        &json!({
+            "threadId": THREAD_ID,
+            "title": "Canary",
+            "items": [canary_entry],
+        }),
+    )
+    .expect("canary transcript");
+    assert!(canary_tx.messages[0].about_subject.is_some());
+    let printed = format!("{:?}", canary_tx.messages[0]);
+    for canary in [
+        "CANARY-TITLE",
+        "CANARY-NODE",
+        "CANARY-BODY",
+        "CANARY-ITEM-ID",
+        "CANARY-ATTACH",
+    ] {
+        assert!(
+            !printed.contains(canary),
+            "Debug leaked {canary}: {printed}"
+        );
+    }
+    assert!(printed.contains("has_about_subject: true"), "{printed}");
+
+    // Story 3.4 (S5): Wrapper identity & provenance matrix across BOTH snapshot
+    // and HTTP transcript decoders:
+    // - Envelope threadId absent/null/empty/malformed/mismatched -> Protocol error
+    // - Entry-level `threadId` absent (T3 0.1.17) or matching -> accepted;
+    //   `null`, empty, numeric, or mismatched -> rejected!
+    // - `sourceThreadId` and `item.threadId` absent/null/empty/numeric/mismatched -> rejected!
+    // - All 5 provenance markers on BOTH entry and item -> rejected in BOTH decoders!
+    let msg_text = "About \"Matrix\" (keeper://d/work/node/m-1):\n\nhi";
+    let base_entry =
+        || synthetic_user_item(0, THREAD_ID, "web", msg_text, "2026-12-22T10:00:00.000Z");
+
+    // 1. Envelope-level threadId rejections.
+    for bad_env_tid in [
+        None,
+        Some(json!(null)),
+        Some(json!("")),
+        Some(json!(42)),
+        Some(json!(other_thread)),
+    ] {
+        let mut snap_thread = json!({ "projectId": PROJECT_ID });
+        let mut http_body = json!({ "title": "Bad", "items": [base_entry()] });
+        if let Some(val) = bad_env_tid {
+            snap_thread["id"] = val.clone();
+            http_body["threadId"] = val;
+        }
+        assert_eq!(
+            decode_projection(
+                THREAD_ID,
+                PROJECT_ID,
+                &json!({ "thread": snap_thread, "visibleTurnItems": [base_entry()] }),
+            ),
+            Err(CompanionError::Protocol)
+        );
+        assert_eq!(
+            crate::decode::transcript_for(THREAD_ID, &http_body),
+            Err(CompanionError::Protocol)
+        );
+    }
+
+    // 2. Entry-level `threadId`: matching string is accepted; absent (0.1.17) is accepted;
+    //    null / empty / non-string / mismatched MUST be rejected!
+    {
+        let mut explicit_match = base_entry();
+        explicit_match["threadId"] = json!(THREAD_ID);
+        let snap_ok = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [explicit_match.clone()]
+            }),
+        )
+        .expect("explicit matching entry.threadId ok");
+        assert_eq!(snap_ok.explicit_subjects.len(), 1);
+        let http_ok = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({ "threadId": THREAD_ID, "title": "ok", "items": [explicit_match] }),
+        )
+        .expect("http matching entry.threadId ok");
+        assert!(http_ok.messages[0].about_subject.is_some());
+    }
+    for bad_entry_tid in [
+        json!(null),
+        json!(""),
+        json!(123),
+        json!(true),
+        json!(other_thread),
+    ] {
+        let mut bad = base_entry();
+        bad["threadId"] = bad_entry_tid.clone();
+        let snap = decode_projection(
+            THREAD_ID,
+            PROJECT_ID,
+            &json!({
+                "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                "visibleTurnItems": [bad.clone()]
+            }),
+        )
+        .expect("bad entry.threadId");
+        assert!(
+            snap.explicit_subjects.is_empty(),
+            "snapshot must reject entry.threadId={bad_entry_tid:?}"
+        );
+        let http = crate::decode::transcript_for(
+            THREAD_ID,
+            &json!({ "threadId": THREAD_ID, "title": "bad", "items": [bad] }),
+        )
+        .expect("http bad entry.threadId");
+        assert_eq!(
+            http.messages[0].about_subject, None,
+            "http must reject entry.threadId={bad_entry_tid:?}"
+        );
+    }
+
+    // 3. `sourceThreadId` and `item.threadId`: absent / null / empty / non-string / mismatched.
+    for (layer, field) in [("entry", "sourceThreadId"), ("item", "threadId")] {
+        for bad_val in [
+            None,
+            Some(json!(null)),
+            Some(json!("")),
+            Some(json!(7)),
+            Some(json!(other_thread)),
+        ] {
+            let mut bad = base_entry();
+            let obj = if layer == "entry" {
+                bad.as_object_mut().expect("entry")
+            } else {
+                bad["item"].as_object_mut().expect("item")
+            };
+            match bad_val.clone() {
+                None => {
+                    obj.remove(field);
+                }
+                Some(v) => {
+                    obj.insert(field.to_owned(), v);
+                }
+            }
+            let snap = decode_projection(
+                THREAD_ID,
+                PROJECT_ID,
+                &json!({
+                    "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                    "visibleTurnItems": [bad.clone()]
+                }),
+            )
+            .expect("bad id");
+            assert!(
+                snap.explicit_subjects.is_empty(),
+                "snapshot must reject {layer}.{field}={bad_val:?}"
+            );
+            let http = crate::decode::transcript_for(
+                THREAD_ID,
+                &json!({ "threadId": THREAD_ID, "title": "bad", "items": [bad] }),
+            )
+            .expect("http bad id");
+            assert_eq!(
+                http.messages[0].about_subject, None,
+                "http must reject {layer}.{field}={bad_val:?}"
+            );
+        }
+    }
+
+    // 4. All 5 provenance markers on BOTH entry and item in BOTH snapshot and HTTP decoder.
+    let markers = [
+        ("senderThreadId", json!("sender-1")),
+        ("linkedSender", json!({"environmentId": "env-2"})),
+        ("scheduledTaskId", json!("sched-1")),
+        ("idleCompaction", json!(true)),
+        ("workflowScript", json!("wf-1")),
+    ];
+    for (marker, value) in markers {
+        for layer in ["entry", "item"] {
+            let mut bad = base_entry();
+            if layer == "entry" {
+                bad[marker] = value.clone();
+            } else {
+                bad["item"][marker] = value.clone();
+            }
+            let snap = decode_projection(
+                THREAD_ID,
+                PROJECT_ID,
+                &json!({
+                    "thread": { "id": THREAD_ID, "projectId": PROJECT_ID },
+                    "visibleTurnItems": [bad.clone()]
+                }),
+            )
+            .expect("marker snap");
+            assert!(
+                snap.explicit_subjects.is_empty(),
+                "snapshot must reject {layer}.{marker}"
+            );
+            let http = crate::decode::transcript_for(
+                THREAD_ID,
+                &json!({ "threadId": THREAD_ID, "title": "m", "items": [bad] }),
+            )
+            .expect("marker http");
+            assert_eq!(
+                http.messages[0].about_subject, None,
+                "http must reject {layer}.{marker}"
+            );
+        }
+    }
 }

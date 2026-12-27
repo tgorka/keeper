@@ -60,6 +60,8 @@ import { companionElsewhere } from "@/lib/places/companion-elsewhere";
 import { keptHistory } from "@/lib/places/history";
 import { keptPlaces } from "@/lib/places/kept";
 import { createsStore, publishedPlaces, showPlaces } from "@/lib/places/published";
+import { accountStore } from "@/lib/stores/account";
+import { accountsStore } from "@/lib/stores/accounts";
 import {
   type CompanionState,
   companionLocalEnvironment,
@@ -77,6 +79,7 @@ import { ensurePinnedCompanion } from "@/lib/stores/pinned-companion";
 import { platformStore } from "@/lib/stores/platform";
 import { primaryViewStore } from "@/lib/stores/primary-view";
 import { settingsUiStore } from "@/lib/stores/settings-ui";
+import { shellRegistryStore } from "@/lib/stores/shell-registry";
 
 const LeafViewer = lazy(() =>
   import("@/components/graph-journey/leaf-viewer").then((module) => ({
@@ -257,34 +260,95 @@ function isCompanionUsable({ on, status }: Pick<CompanionState, "on" | "status">
   return status.reason === null || !UNUSABLE_COMPANION_REASONS.has(status.reason);
 }
 
+type SubjectModuleLoader = () => Promise<typeof import("@/components/companion-chat/subject")>;
+const defaultSubjectLoader: SubjectModuleLoader = () =>
+  import("@/components/companion-chat/subject");
+let loadSubjectModule: SubjectModuleLoader = defaultSubjectLoader;
+
+/** Test-only hook to delay or intercept the lazy subject formatter import (story 3.4 B1). */
+export function setSubjectLoaderForTest(loader: SubjectModuleLoader | null): void {
+  loadSubjectModule = loader ?? defaultSubjectLoader;
+}
+
+let desktopAuthorityGen = 0;
+let lastCompanionAuthoritySig = "";
+const desktopAuthorityListeners = new Set<() => void>();
+
+function companionAuthoritySig(state: CompanionState): string {
+  return JSON.stringify([
+    state.on,
+    state.status?.enabled ?? null,
+    state.status?.connected ?? null,
+    state.status?.available ?? null,
+    state.status?.reason ?? null,
+    state.told,
+    companionLocalEnvironment() ?? "",
+  ]);
+}
+
+function bumpDesktopAuthority(): void {
+  desktopAuthorityGen += 1;
+  for (const listener of desktopAuthorityListeners) listener();
+}
+
+lastCompanionAuthoritySig = companionAuthoritySig(companionStore.getState());
+companionStore.subscribe((state) => {
+  const sig = companionAuthoritySig(state);
+  if (sig !== lastCompanionAuthoritySig) {
+    lastCompanionAuthoritySig = sig;
+    bumpDesktopAuthority();
+  }
+});
+accountsStore.subscribe((now, before) => {
+  if (now.accounts !== before.accounts) bumpDesktopAuthority();
+});
+accountStore.subscribe((now, before) => {
+  if (now.vm !== before.vm) bumpDesktopAuthority();
+});
+shellRegistryStore.subscribe((now, before) => {
+  if (now.registry !== before.registry) bumpDesktopAuthority();
+});
+if (typeof window !== "undefined") {
+  window.addEventListener("keeper:drives-changed", bumpDesktopAuthority);
+}
+
 /** A node and the conversations: those saved in it, and a new one about it. */
 const desktopConversation: JourneyConversationShell = {
   localEnvironment: companionLocalEnvironment,
   canChat: () => isCompanionUsable(companionStore.getState()),
   subscribeAvailability: (listener) => {
-    let previous = isCompanionUsable(companionStore.getState());
-    return companionStore.subscribe((state) => {
-      const next = isCompanionUsable(state);
-      if (next !== previous) {
-        previous = next;
-        listener();
-      }
-    });
+    desktopAuthorityListeners.add(listener);
+    return () => {
+      desktopAuthorityListeners.delete(listener);
+    };
   },
   linuxShortcuts: () => linuxChords(),
   afterKeysReleased,
   discardPendingDraft: discardPendingCompanionDraft,
-  ask: async (subject) => {
-    if (!isCompanionUsable(companionStore.getState())) return false;
-    const { formatAboutSubject } = await import("@/components/companion-chat/subject");
-    if (!isCompanionUsable(companionStore.getState())) return false;
+  ask: async (subject, options) => {
+    const startGen = desktopAuthorityGen;
+    const stillCurrent = () =>
+      options?.isCurrent?.() !== false &&
+      desktopAuthorityGen === startGen &&
+      isCompanionUsable(companionStore.getState());
+    if (!stillCurrent()) return false;
+    const { formatAboutSubject } = await loadSubjectModule();
+    if (!stillCurrent()) return false;
     const prompt = formatAboutSubject(subject);
     if (prompt === null) return false;
-    return await openCompanion({ prompt }, { enters: false, oneShotDraft: true });
+    return await openCompanion(
+      { prompt },
+      {
+        enters: false,
+        oneShotDraft: true,
+        actionId: options?.actionId,
+        isCurrent: stillCurrent,
+      },
+    );
   },
   openInT3: ({ threadId, environmentId }) => openCompanion({ threadId, environmentId }),
   openAboutRow: ({ environmentId, threadId }) =>
-    openCompanion({ threadId, environmentId }, { enters: false }),
+    openCompanion({ threadId, environmentId }, { enters: false, aboutRow: true }),
   aboutSection: async () =>
     (await import("@/components/agents-inside/node-conversations")).NodeConversations,
   elsewhere: companionElsewhere,
@@ -401,7 +465,7 @@ const onPhone = () => platformStore.getState().disclosure !== null;
  * the export and the replica's listing to the app window, which alone has a Files view to show a file in. No
  * feature stands in a detached one, so nothing of a module's is opened there either (D-77).
  */
-const detachedJourneyShell: JourneyShell = {
+export const detachedJourneyShell: JourneyShell = {
   ...desktopJourneyShell,
   files: undefined,
   connections: undefined,

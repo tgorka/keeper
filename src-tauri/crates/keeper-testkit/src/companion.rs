@@ -23,11 +23,12 @@ use keeper_ports::companion::{
     Clock, CompanionError, CompanionServer, Consent, ConsentScope, Cursor, DriveError, DriveFacts,
     Drives, Grant, GrantState, History, LinkState, LinkedThreads, ListAccess, NeighbourDriveQuery,
     NeighbourDriveReply, NeighbourFacts, NeighbourFileRequest, NeighbourNoteRequest, Organize,
-    Page, ProjectRecord, Refusal, ResolvedNeighbourNode, RunPhase, SecretError, Secrets,
-    ServerFacts, ServerLink, SessionFile, Snapshot, SpeechFault, SpeechRequest, SpeechStatus,
-    StoreError, Switch, ThreadDelta, ThreadItem, ThreadRecord, ThreadSnapshot, ThreadWatchEvent,
-    Transcript, WatchEvent, WindowCode, WindowPlace, WindowSession, WindowTarget,
-    WorkflowRunRecord, WorkflowsSnapshot, WorkflowsWatchEvent, Written,
+    Page, ProjectRecord, Refusal, ResolvedNeighbourNode, ResolvedNeighbourSubject, RunPhase,
+    SecretError, Secrets, ServerFacts, ServerLink, SessionFile, Snapshot, SpeechFault,
+    SpeechRequest, SpeechStatus, StoreError, Switch, ThreadDelta, ThreadItem, ThreadRecord,
+    ThreadSnapshot, ThreadWatchEvent, Transcript, WatchEvent, WindowCode, WindowPlace,
+    WindowSession, WindowTarget, WorkflowRunRecord, WorkflowsSnapshot, WorkflowsWatchEvent,
+    Written,
 };
 use tokio::sync::{watch, Notify};
 
@@ -1588,18 +1589,23 @@ fn offset(cursor: Option<&Cursor>) -> Result<usize, CompanionError> {
 
 /// The device switch, turned by a test.
 #[derive(Clone)]
-pub struct FakeSwitch(Arc<(AtomicBool, watch::Sender<u64>)>);
+pub struct FakeSwitch(Arc<(AtomicBool, AtomicU64, watch::Sender<u64>)>);
 
 impl FakeSwitch {
     #[must_use]
     pub fn new(on: bool) -> Self {
-        Self(Arc::new((AtomicBool::new(on), watch::Sender::new(0))))
+        Self(Arc::new((
+            AtomicBool::new(on),
+            AtomicU64::new(1),
+            watch::Sender::new(0),
+        )))
     }
 
     /// Turn it on or off and wake whoever waits for a change.
     pub fn turn(&self, on: bool) {
         self.0 .0.store(on, Ordering::SeqCst);
-        self.0 .1.send_modify(|n| *n += 1);
+        self.0 .1.fetch_add(1, Ordering::SeqCst);
+        self.0 .2.send_modify(|n| *n += 1);
     }
 }
 
@@ -1609,12 +1615,16 @@ impl Switch for FakeSwitch {
     }
 
     fn changed(&self) -> BoxFuture<'static, ()> {
-        let mut writes = self.0 .1.subscribe();
+        let mut writes = self.0 .2.subscribe();
         Box::pin(async move {
             if writes.changed().await.is_err() {
                 std::future::pending::<()>().await;
             }
         })
+    }
+
+    fn generation(&self) -> u64 {
+        self.0 .1.load(Ordering::SeqCst)
     }
 }
 
@@ -1795,6 +1805,7 @@ pub struct FixedDrives {
     opening: AtomicBool,
     neighbour_files: Mutex<HashMap<NeighbourFileRequest, ResolvedNeighbourNode>>,
     neighbour_notes: Mutex<HashMap<NeighbourNoteRequest, ResolvedNeighbourNode>>,
+    neighbour_subjects: Mutex<HashMap<(String, String), ResolvedNeighbourSubject>>,
     neighbours_partial: AtomicBool,
     neighbours_stamp: Mutex<String>,
     binding_rev: std::sync::atomic::AtomicU64,
@@ -1837,6 +1848,49 @@ impl FixedDrives {
     /// Map one `(domain, target)` lookup to `node` for `resolve_neighbours`.
     pub fn resolve_note(&self, request: NeighbourNoteRequest, node: ResolvedNeighbourNode) {
         lock(&self.neighbour_notes).insert(request, node);
+    }
+
+    /// Script the explicit subject verification outcome for `(domain, node_id)`
+    /// in `resolve_neighbours` (Story 3.4, S1).
+    pub fn resolve_subject(
+        &self,
+        domain: impl Into<String>,
+        node_id: impl Into<String>,
+        outcome: ResolvedNeighbourSubject,
+    ) {
+        lock(&self.neighbour_subjects).insert((domain.into(), node_id.into()), outcome);
+    }
+
+    /// Script `(domain, node_id)` as a verified active subject on `server`
+    /// for `resolve_neighbours` (Story 3.4, S1).
+    pub fn verify_subject(
+        &self,
+        server: impl Into<String>,
+        domain: impl Into<String>,
+        node_id: impl Into<String>,
+    ) {
+        let domain = domain.into();
+        let node_id = node_id.into();
+        self.resolve_subject(
+            domain.clone(),
+            node_id.clone(),
+            ResolvedNeighbourSubject::Verified(AboutDriveTarget {
+                server: server.into(),
+                domain,
+                node_id,
+            }),
+        );
+    }
+
+    /// Script `(domain, node_id)` as ambiguous (e.g. duplicate domain) for
+    /// `resolve_neighbours` (Story 3.4, S1).
+    pub fn ambiguous_subject(&self, domain: impl Into<String>, node_id: impl Into<String>) {
+        self.resolve_subject(domain, node_id, ResolvedNeighbourSubject::Ambiguous);
+    }
+
+    /// Remove any previously scripted subject outcome for `(domain, node_id)`.
+    pub fn clear_subject(&self, domain: &str, node_id: &str) {
+        lock(&self.neighbour_subjects).remove(&(domain.to_owned(), node_id.to_owned()));
     }
 
     /// Whether `resolve_neighbours` reports `partial: true`.
@@ -1972,6 +2026,7 @@ impl Drives for FixedDrives {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
+                subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
                 partial: false,
                 stale: true,
                 stamp_after: String::new(),
@@ -1981,6 +2036,7 @@ impl Drives for FixedDrives {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
+                subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
                 partial: false,
                 stale: true,
                 stamp_after: stamp_before,
@@ -2005,6 +2061,7 @@ impl Drives for FixedDrives {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
+                subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
                 partial: false,
                 stale: true,
                 stamp_after: String::new(),
@@ -2012,6 +2069,7 @@ impl Drives for FixedDrives {
         }
         let files_map = lock(&self.neighbour_files);
         let notes_map = lock(&self.neighbour_notes);
+        let subjects_map = lock(&self.neighbour_subjects);
         let files = query
             .files
             .iter()
@@ -2022,12 +2080,24 @@ impl Drives for FixedDrives {
             .iter()
             .map(|req| notes_map.get(req).cloned())
             .collect();
+        let subjects = query
+            .subjects
+            .iter()
+            .map(|subj| {
+                subjects_map
+                    .get(&(subj.domain.clone(), subj.node_id.clone()))
+                    .cloned()
+                    .unwrap_or(ResolvedNeighbourSubject::Absent)
+            })
+            .collect();
         drop(files_map);
         drop(notes_map);
+        drop(subjects_map);
         let Some(stamp_after) = self.neighbours_stamp(cancelled) else {
             return NeighbourDriveReply {
                 files: vec![None; query.files.len()],
                 notes: vec![None; query.notes.len()],
+                subjects: vec![ResolvedNeighbourSubject::Absent; query.subjects.len()],
                 partial: false,
                 stale: true,
                 stamp_after: String::new(),
@@ -2037,6 +2107,7 @@ impl Drives for FixedDrives {
         NeighbourDriveReply {
             files,
             notes,
+            subjects,
             partial: self.neighbours_partial.load(Ordering::SeqCst),
             stale,
             stamp_after,

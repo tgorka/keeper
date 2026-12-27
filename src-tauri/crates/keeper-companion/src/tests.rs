@@ -82,7 +82,7 @@ async fn every_other(companion: &Companion) -> Vec<(&'static str, Result<(), Fau
     let about = AboutNodeInput {
         server: "https://hq.example".to_owned(),
         domain: "work".to_owned(),
-        node_id: "01JNODE0000000000000000001".to_owned(),
+        node_id: "01JN0000000000000000000001".to_owned(),
     };
     vec![
         (

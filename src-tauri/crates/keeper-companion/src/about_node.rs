@@ -30,7 +30,7 @@ use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::history::render;
 use crate::index::state::{needs_of, state as thread_state};
-use crate::neighbours::SubjectThreadFreshness;
+use crate::neighbours::{AboutLeafConnectedCheck, SubjectThreadFreshness};
 use crate::{lock, Companion, Connection, Fault};
 
 /// Total wall-clock deadline for one `companion.about_node` invocation
@@ -56,7 +56,7 @@ const MAX_ENV_ID_BYTES: usize = 128;
 /// Maximum Unicode scalar characters of a T3 project or thread identifier.
 const MAX_ENTITY_ID_CHARS: usize = THREAD_ID_MAX;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum ReadMode {
     /// Enabled AND connected with every Story 3.3 authority check satisfied.
     Connected {
@@ -69,17 +69,30 @@ enum ReadMode {
     SavedOnly { conn_gen: u64 },
 }
 
+impl std::fmt::Debug for ReadMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connected {
+                conn_gen,
+                refusal_seq,
+                ..
+            } => f
+                .debug_struct("Connected")
+                .field("conn_gen", conn_gen)
+                .field("refusal_seq", refusal_seq)
+                .finish_non_exhaustive(),
+            Self::SavedOnly { conn_gen } => f
+                .debug_struct("SavedOnly")
+                .field("conn_gen", conn_gen)
+                .finish(),
+        }
+    }
+}
+
 impl ReadMode {
     fn conn_gen(&self) -> u64 {
         match *self {
             Self::Connected { conn_gen, .. } | Self::SavedOnly { conn_gen } => conn_gen,
-        }
-    }
-
-    fn connected_refusal_seq(&self) -> Option<u64> {
-        match *self {
-            Self::Connected { refusal_seq, .. } => Some(refusal_seq),
-            Self::SavedOnly { .. } => None,
         }
     }
 }
@@ -87,6 +100,7 @@ impl ReadMode {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct FlightKey {
     target: AboutDriveTarget,
+    switch_gen: (u64, u64),
     drives_gen: u64,
     binding_rev: u64,
     drives_revision: u64,
@@ -95,12 +109,14 @@ struct FlightKey {
 
 type SharedReply = Result<AboutDriveReply, Fault>;
 
+#[cfg(test)]
+type AfterCaptureHook = Arc<dyn Fn() + Send + Sync>;
+
 struct AboutFlight {
     key: FlightKey,
     done: watch::Sender<Option<SharedReply>>,
     cancelled: Arc<AtomicBool>,
-    #[cfg(test)]
-    waiters: std::sync::atomic::AtomicUsize,
+    waiters: watch::Sender<usize>,
 }
 
 #[derive(Default)]
@@ -117,6 +133,8 @@ struct AboutState {
 pub struct Slot {
     state: Mutex<AboutState>,
     blocking_permit: Arc<Semaphore>,
+    #[cfg(test)]
+    after_capture_hook: Mutex<Option<AfterCaptureHook>>,
 }
 
 impl Default for Slot {
@@ -124,6 +142,8 @@ impl Default for Slot {
         Self {
             state: Mutex::new(AboutState::default()),
             blocking_permit: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            after_capture_hook: Mutex::new(None),
         }
     }
 }
@@ -180,20 +200,25 @@ impl Slot {
         }
     }
 
+    /// Acquire the single-flight slot WITHOUT calling `companion.switched_on()`
+    /// (SQLite) or acquiring any other lock while holding `self.state`
+    /// (Story 3.4, S2).
     fn acquire(
         &self,
         companion: &Companion,
         key: &FlightKey,
         now_ms: u64,
     ) -> Result<AboutPlan, Fault> {
-        let mut state = lock(&self.state);
-        if !companion.switched_on() {
+        if companion.neighbours().fenced_reason() == Some(CompanionReason::Off) {
             return Err(Fault::Unavailable(CompanionReason::Off));
+        }
+        let mut state = lock(&self.state);
+        if companion.switch_generation() != key.switch_gen {
+            return Err(Fault::Busy);
         }
         if let Some(active) = &state.in_flight {
             if active.key == *key {
-                #[cfg(test)]
-                active.waiters.fetch_add(1, Ordering::SeqCst);
+                active.waiters.send_modify(|n| *n = n.saturating_add(1));
                 return Ok(AboutPlan::Wait(active.done.subscribe()));
             }
             return Err(Fault::Busy);
@@ -212,11 +237,34 @@ impl Slot {
             key: key.clone(),
             done: watch::Sender::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
-            #[cfg(test)]
-            waiters: std::sync::atomic::AtomicUsize::new(0),
+            waiters: watch::Sender::new(0),
         });
         state.in_flight = Some(Arc::clone(&flight));
         Ok(AboutPlan::Lead(flight, permit))
+    }
+
+    /// Watch receiver for the current in-flight reverse lookup's coalesced
+    /// waiter count, allowing deterministic synchronization without sleeps.
+    #[must_use]
+    pub fn in_flight_waiters_rx(&self) -> Option<watch::Receiver<usize>> {
+        lock(&self.state)
+            .in_flight
+            .as_ref()
+            .map(|f| f.waiters.subscribe())
+    }
+
+    /// Whether the single blocking worker permit is currently free.
+    #[must_use]
+    pub fn blocking_permit_available(&self) -> bool {
+        self.blocking_permit.available_permits() > 0
+    }
+
+    /// Wait until any currently running blocking worker has exited and released
+    /// the single blocking permit.
+    pub async fn wait_blocking_idle(&self) {
+        if let Ok(permit) = Arc::clone(&self.blocking_permit).acquire_owned().await {
+            drop(permit);
+        }
     }
 
     #[cfg(test)]
@@ -224,12 +272,25 @@ impl Slot {
         lock(&self.state)
             .in_flight
             .as_ref()
-            .map(|f| f.waiters.load(Ordering::SeqCst))
+            .map(|f| *f.waiters.borrow())
     }
 
     #[cfg(test)]
     pub(crate) fn reset_cooldown(&self) {
         lock(&self.state).last_start_ms = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_capture_hook(&self, hook: Option<AfterCaptureHook>) {
+        *lock(&self.after_capture_hook) = hook;
+    }
+
+    #[cfg(test)]
+    fn invoke_after_capture_hook(&self) {
+        let hook = lock(&self.after_capture_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -287,6 +348,7 @@ impl Drop for AboutFlightGuard<'_> {
 
 struct CallContext {
     target: AboutDriveTarget,
+    switch_gen: (u64, u64),
     drives_gen_before: u64,
     binding_rev_before: u64,
     drives_revision_before: u64,
@@ -312,7 +374,11 @@ async fn about_node_inner(
     input: AboutNodeInput,
 ) -> Result<AboutNodeVm, Fault> {
     let deadline = tokio::time::Instant::now() + DEADLINE;
-    companion.server().map_err(Fault::Unavailable)?;
+    // Read authoritative switch OUTSIDE all flight/evidence/listing locks via
+    // deadline-aware `spawn_blocking` (Story 3.4, S2).
+    let switch_gen = companion
+        .check_switched_on_before_deadline(deadline, Fault::AboutTimeout)
+        .await?;
     if companion.neighbours().fenced_reason() == Some(CompanionReason::Off) {
         return Err(Fault::Unavailable(CompanionReason::Off));
     }
@@ -322,11 +388,12 @@ async fn about_node_inner(
     let mut invalidated = companion.neighbours().subscribe_invalidated();
     let mut drives_rev_rx = companion.notices().subscribe_drives_revision();
 
-    let ctx = capture_call_context(companion, target, deadline)?;
+    let ctx = capture_call_context(companion, target, switch_gen, deadline)?;
     recheck_call_valid(companion, &ctx)?;
 
     let key = FlightKey {
         target: ctx.target.clone(),
+        switch_gen: ctx.switch_gen,
         drives_gen: ctx.drives_gen_before,
         binding_rev: ctx.binding_rev_before,
         drives_revision: ctx.drives_revision_before,
@@ -334,7 +401,18 @@ async fn about_node_inner(
     };
     let now_ms = companion.now_ms();
 
-    let reply = match companion.about_node().acquire(companion, &key, now_ms)? {
+    let plan = match companion.about_node().acquire(companion, &key, now_ms) {
+        Ok(plan) => plan,
+        Err(Fault::Busy) if companion.switch_generation() != ctx.switch_gen => {
+            let _ = companion
+                .check_switched_on_before_deadline(deadline, Fault::AboutTimeout)
+                .await?;
+            return Err(Fault::Busy);
+        }
+        Err(fault) => return Err(fault),
+    };
+
+    let reply = match plan {
         AboutPlan::Lead(flight, permit) => {
             let guard = AboutFlightGuard {
                 slot: companion.about_node(),
@@ -358,19 +436,30 @@ async fn about_node_inner(
         }
     };
 
-    finalize_about_node(companion, &ctx, &reply)
+    finalize_about_node(
+        companion,
+        &ctx,
+        &reply,
+        &mut invalidated,
+        &mut drives_rev_rx,
+    )
+    .await
 }
 
 fn capture_call_context(
     companion: &Companion,
     target: AboutDriveTarget,
+    switch_gen: (u64, u64),
     deadline: tokio::time::Instant,
 ) -> Result<CallContext, Fault> {
     let conn_gen = companion.connection_generation();
     let refusal_seq = companion.neighbours().refusal_seq();
     let fenced = companion.neighbours().fenced_reason();
-    if !companion.switched_on() || fenced == Some(CompanionReason::Off) {
+    if fenced == Some(CompanionReason::Off) {
         return Err(Fault::Unavailable(CompanionReason::Off));
+    }
+    if companion.switch_generation() != switch_gen {
+        return Err(Fault::Busy);
     }
     let drives_gen_before = companion.neighbours().drives_gen();
     let binding_rev_before = companion.drives().binding_revision();
@@ -396,7 +485,8 @@ fn capture_call_context(
         && probe_env.as_deref() == Some(listed_env.as_str())
         && companion.connection_generation() == conn_gen
         && companion.neighbours().refusal_seq() == refusal_seq
-        && companion.neighbours().fenced_reason().is_none();
+        && companion.neighbours().fenced_reason().is_none()
+        && companion.switch_generation() == switch_gen;
 
     let mode = if live_ready {
         ReadMode::Connected {
@@ -410,6 +500,7 @@ fn capture_call_context(
 
     Ok(CallContext {
         target,
+        switch_gen,
         drives_gen_before,
         binding_rev_before,
         drives_revision_before,
@@ -418,8 +509,10 @@ fn capture_call_context(
     })
 }
 
-fn is_live_authority_ready(companion: &Companion) -> bool {
-    if !companion.switched_on() || companion.neighbours().fenced_reason().is_some() {
+fn is_live_authority_ready(companion: &Companion, expected_switch_gen: (u64, u64)) -> bool {
+    if companion.switch_generation() != expected_switch_gen
+        || companion.neighbours().fenced_reason().is_some()
+    {
         return false;
     }
     if *companion.notices().connection().borrow() == Connection::Disconnected {
@@ -440,9 +533,14 @@ fn is_live_authority_ready(companion: &Companion) -> bool {
 }
 
 fn recheck_call_valid(companion: &Companion, ctx: &CallContext) -> Result<(), Fault> {
-    companion.server().map_err(Fault::Unavailable)?;
+    if !companion.has_server() {
+        return Err(Fault::Unavailable(CompanionReason::Unavailable));
+    }
     let fenced = companion.neighbours().fenced_reason();
     if fenced == Some(CompanionReason::Off) {
+        return Err(Fault::Unavailable(CompanionReason::Off));
+    }
+    if companion.switch_generation() != ctx.switch_gen {
         return Err(Fault::Unavailable(CompanionReason::Off));
     }
 
@@ -490,7 +588,8 @@ fn recheck_call_valid(companion: &Companion, ctx: &CallContext) -> Result<(), Fa
             }
         }
         ReadMode::SavedOnly { conn_gen } => {
-            if companion.connection_generation() != *conn_gen || is_live_authority_ready(companion)
+            if companion.connection_generation() != *conn_gen
+                || is_live_authority_ready(companion, ctx.switch_gen)
             {
                 return Err(Fault::Busy);
             }
@@ -641,7 +740,11 @@ async fn run_wait(
     let rx_peek = rx.clone();
     let wait_fut = tokio::time::timeout_at(
         ctx.deadline,
-        companion.until_off(rx.wait_for(Option::is_some)),
+        companion.until_off(async {
+            rx.wait_for(Option::is_some)
+                .await
+                .map(|guard| guard.as_ref().cloned())
+        }),
     );
     tokio::pin!(wait_fut);
 
@@ -682,10 +785,7 @@ async fn run_wait(
                 return match res {
                     Err(_) => Err(Fault::AboutTimeout),
                     Ok(Err(reason)) => Err(Fault::Unavailable(reason)),
-                    Ok(Ok(Ok(guard))) => guard
-                        .as_ref()
-                        .cloned()
-                        .unwrap_or(Err(Fault::Busy)),
+                    Ok(Ok(Ok(value))) => value.unwrap_or(Err(Fault::Busy)),
                     Ok(Ok(Err(_))) => {
                         recheck_call_valid(companion, ctx)?;
                         Err(Fault::Busy)
@@ -732,10 +832,149 @@ struct ConversationGroup {
     saved: Vec<AboutDriveCandidate>,
 }
 
-fn finalize_about_node(
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Recipient-side drive source freshness check (Story 3.4, B3): acquires the
+/// single owned blocking permit cooperatively within `ctx.deadline`, reads
+/// `Drives::neighbours_stamp`, and requires it to still match `expected_stamp`
+/// so an incoming-edge or replica mutation after the scan (even without a
+/// `drives_revision` bump) rejects stale evidence for BOTH leader and joined
+/// waiters independently.
+async fn verify_recipient_drive_stamp(
+    companion: &Companion,
+    ctx: &CallContext,
+    expected_stamp: &str,
+    invalidated: &mut watch::Receiver<u64>,
+    drives_rev_rx: &mut watch::Receiver<u64>,
+) -> Result<(), Fault> {
+    if tokio::time::Instant::now() >= ctx.deadline {
+        return Err(Fault::AboutTimeout);
+    }
+    recheck_call_valid(companion, ctx)?;
+
+    let permit = {
+        let acquire_fut = tokio::time::timeout_at(
+            ctx.deadline,
+            companion
+                .until_off(Arc::clone(&companion.about_node().blocking_permit).acquire_owned()),
+        );
+        tokio::pin!(acquire_fut);
+        loop {
+            tokio::select! {
+                biased;
+                changed = invalidated.changed() => {
+                    if changed.is_err() {
+                        return Err(recheck_call_valid(companion, ctx).err().unwrap_or(Fault::Busy));
+                    }
+                    recheck_call_valid(companion, ctx)?;
+                }
+                changed = drives_rev_rx.changed() => {
+                    if changed.is_err() {
+                        return Err(Fault::Busy);
+                    }
+                    recheck_call_valid(companion, ctx)?;
+                }
+                res = &mut acquire_fut => {
+                    break match res {
+                        Err(_) => return Err(Fault::AboutTimeout),
+                        Ok(Err(reason)) => return Err(Fault::Unavailable(reason)),
+                        Ok(Ok(Ok(permit))) => permit,
+                        Ok(Ok(Err(_))) => return Err(Fault::Busy),
+                    };
+                }
+            }
+        }
+    };
+
+    if tokio::time::Instant::now() >= ctx.deadline {
+        drop(permit);
+        return Err(Fault::AboutTimeout);
+    }
+    recheck_call_valid(companion, ctx)?;
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
+    let drives = companion.drives();
+    let worker_cancel = Arc::clone(&cancel_flag);
+    let handle = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let stamp = drives.neighbours_stamp(&worker_cancel);
+        drop(_permit);
+        stamp
+    });
+    let work = tokio::time::timeout_at(ctx.deadline, companion.until_off(handle));
+    tokio::pin!(work);
+
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            changed = invalidated.changed() => {
+                if changed.is_err() {
+                    cancel_flag.store(true, Ordering::Release);
+                    return Err(recheck_call_valid(companion, ctx).err().unwrap_or(Fault::Busy));
+                }
+                if let Err(fault) = recheck_call_valid(companion, ctx) {
+                    cancel_flag.store(true, Ordering::Release);
+                    return Err(fault);
+                }
+            }
+            changed = drives_rev_rx.changed() => {
+                if changed.is_err() {
+                    cancel_flag.store(true, Ordering::Release);
+                    return Err(Fault::Busy);
+                }
+                if let Err(fault) = recheck_call_valid(companion, ctx) {
+                    cancel_flag.store(true, Ordering::Release);
+                    return Err(fault);
+                }
+            }
+            res = &mut work => break res,
+        }
+    };
+
+    match outcome {
+        Err(_) => {
+            cancel_flag.store(true, Ordering::Release);
+            Err(Fault::AboutTimeout)
+        }
+        Ok(Err(reason)) => {
+            cancel_flag.store(true, Ordering::Release);
+            Err(Fault::Unavailable(reason))
+        }
+        Ok(Ok(Ok(Some(fresh_stamp)))) => {
+            recheck_call_valid(companion, ctx)?;
+            if fresh_stamp != expected_stamp {
+                return Err(Fault::Busy);
+            }
+            Ok(())
+        }
+        Ok(Ok(Ok(None))) => {
+            if tokio::time::Instant::now() >= ctx.deadline {
+                return Err(Fault::AboutTimeout);
+            }
+            recheck_call_valid(companion, ctx)?;
+            Err(Fault::Busy)
+        }
+        Ok(Ok(Err(_))) => {
+            cancel_flag.store(true, Ordering::Release);
+            recheck_call_valid(companion, ctx)?;
+            Err(Fault::Busy)
+        }
+    }
+}
+
+async fn finalize_about_node(
     companion: &Companion,
     ctx: &CallContext,
     reply: &AboutDriveReply,
+    invalidated: &mut watch::Receiver<u64>,
+    drives_rev_rx: &mut watch::Receiver<u64>,
 ) -> Result<AboutNodeVm, Fault> {
     if tokio::time::Instant::now() >= ctx.deadline {
         return Err(Fault::AboutTimeout);
@@ -747,12 +986,24 @@ fn finalize_about_node(
 
     let mut live_subjects: HashMap<String, LiveRowInfo> = HashMap::new();
     let mut live_by_thread: HashMap<String, LiveRowInfo> = HashMap::new();
-    let revision: u64;
+    // Tracks EVERY local-env saved candidate's observed listing state
+    // (`Some((freshness, from_archive))` or `None` if absent) so a newly listed
+    // conflicting (or matching) local row for a previously saved-only row is
+    // rejected after work (B3).
+    let mut local_saved_checked: HashMap<String, Option<(SubjectThreadFreshness, bool)>> =
+        HashMap::new();
+    let shelf_rev: u64;
+    let mut subject_mutation_gen: Option<u64> = None;
 
     match &ctx.mode {
         ReadMode::Connected { env, conn_gen, .. } => {
-            // 1. Copy local subject evidence under the neighbours leaf lock and
-            //    release IMMEDIATELY before locking `listing`.
+            // 1. Capture shelf revision BEFORE evidence capture so the listing
+            //    snapshot is strictly bracketed by `shelf_rev` (B3).
+            let shelf_rev_before = companion.notices().revision();
+
+            // 2. Copy local subject evidence and `subject_mutation_gen` under
+            //    the neighbours leaf lock and release IMMEDIATELY before
+            //    locking `listing`.
             let subject_snap = companion.neighbours().snapshot_subjects_for_target(
                 &ctx.target,
                 env,
@@ -765,9 +1016,9 @@ fn finalize_about_node(
                 partial = true;
             }
 
-            // 2. Lock `listing` -> `index.cached` to validate subject matches
-            //    and independently look up current local rows for all local-env
-            //    saved candidates (even those with no cached subject).
+            // 3. Lock `listing` -> `index.cached` to validate subject matches
+            //    and independently look up current local rows for ALL local-env
+            //    saved candidates (recording both present and absent rows!).
             let mut stale_threads = Vec::new();
             let listed_ok = companion.listing(|listing| {
                 if !listing.live() || listing.as_of_ms().is_none() || listing.environment() != env {
@@ -794,16 +1045,26 @@ fn finalize_about_node(
                     }
                 }
                 for cand in &reply.candidates {
-                    if cand.environment_id == *env && !live_by_thread.contains_key(&cand.thread_id)
+                    if cand.environment_id == *env
+                        && !local_saved_checked.contains_key(&cand.thread_id)
                     {
-                        if let Some((row, _, from_archive)) = companion
+                        if let Some(existing) = live_by_thread.get(&cand.thread_id) {
+                            local_saved_checked.insert(
+                                cand.thread_id.clone(),
+                                Some((existing.freshness.clone(), existing.from_archive)),
+                            );
+                        } else if let Some((row, _, from_archive)) = companion
                             .index()
                             .lookup_local_state(listing, &cand.thread_id)
                         {
-                            live_by_thread.insert(
+                            let info = LiveRowInfo::from_record(&row, from_archive, now_ms);
+                            local_saved_checked.insert(
                                 cand.thread_id.clone(),
-                                LiveRowInfo::from_record(&row, from_archive, now_ms),
+                                Some((info.freshness.clone(), from_archive)),
                             );
+                            live_by_thread.insert(cand.thread_id.clone(), info);
+                        } else {
+                            local_saved_checked.insert(cand.thread_id.clone(), None);
                         }
                     }
                 }
@@ -817,17 +1078,29 @@ fn finalize_about_node(
                     .unwrap_or(CompanionReason::NotConnected);
                 return Err(Fault::Unavailable(reason));
             }
-            revision = companion.notices().revision();
+            let shelf_rev_after = companion.notices().revision();
+            if shelf_rev_after != shelf_rev_before {
+                return Err(Fault::Busy);
+            }
+            shelf_rev = shelf_rev_before;
 
-            // 3. Evict any stale subjects discovered above AFTER releasing `listing`.
-            companion
-                .neighbours()
-                .evict_stale_subjects(env, &stale_threads);
+            // 4. Evict any stale subjects discovered above AFTER releasing
+            //    `listing`, confirming `subject_mutation_gen` has not moved
+            //    concurrently (B3).
+            let gen_after_evict = companion.neighbours().evict_stale_subjects_checked(
+                env,
+                &stale_threads,
+                subject_snap.mutation_gen,
+            )?;
+            subject_mutation_gen = Some(gen_after_evict);
         }
         ReadMode::SavedOnly { .. } => {
-            revision = companion.notices().revision();
+            shelf_rev = companion.notices().revision();
         }
     }
+
+    #[cfg(test)]
+    companion.about_node().invoke_after_capture_hook();
 
     // Determine self-exclusion pair from `reply.target_saved`.
     let excluded_self: Option<(String, String)> = reply.target_saved.as_ref().and_then(|saved| {
@@ -896,6 +1169,7 @@ fn finalize_about_node(
 
     let mut rows: Vec<AboutRowVm> = Vec::with_capacity(groups.len());
     let mut live_checked: HashMap<String, (SubjectThreadFreshness, bool)> = HashMap::new();
+    let mut live_subject_checked: HashMap<String, (SubjectThreadFreshness, bool)> = HashMap::new();
 
     for ((env_id, thread_id), group) in groups {
         let local_live_row = (local_env == Some(env_id.as_str()))
@@ -925,6 +1199,10 @@ fn finalize_about_node(
             if let Some(live_info) = group.live_subject {
                 let title = clean_title(companion, &live_info.title);
                 live_checked.insert(
+                    thread_id.clone(),
+                    (live_info.freshness.clone(), live_info.from_archive),
+                );
+                live_subject_checked.insert(
                     thread_id.clone(),
                     (live_info.freshness.clone(), live_info.from_archive),
                 );
@@ -984,6 +1262,13 @@ fn finalize_about_node(
         };
         let title = clean_title(companion, raw_title);
 
+        if let Some(subj_live) = &group.live_subject {
+            live_subject_checked.insert(
+                thread_id.clone(),
+                (subj_live.freshness.clone(), subj_live.from_archive),
+            );
+        }
+
         let live = live_info.map(|info| {
             live_checked.insert(
                 thread_id.clone(),
@@ -1017,16 +1302,39 @@ fn finalize_about_node(
     let mut vm = AboutNodeVm {
         rows,
         partial,
-        revision,
+        revision: shelf_rev,
         drives_revision: ctx.drives_revision_before,
     };
     enforce_encoded_ceiling(&mut vm);
 
-    // Final recheck BEFORE publishing for EVERY recipient (leader and coalesced
-    // waiters): authority, row freshness, both revisions, binding, and leaf-lock
-    // generation check.
+    // Final recheck BEFORE publishing for EVERY recipient (both leader and
+    // coalesced waiters) AFTER redaction and drive work (Story 3.4, B3 & S2):
+    // 1. Authoritative switch check OUTSIDE all locks.
+    let post_switch_gen = companion
+        .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+        .await?;
+    if post_switch_gen != ctx.switch_gen {
+        return Err(Fault::Busy);
+    }
+
+    // 2. Recipient-side drive source freshness check (`reply.stamp` vs fresh
+    //    `neighbours_stamp`), catching edge-only or replica changes after scan.
+    verify_recipient_drive_stamp(companion, ctx, &reply.stamp, invalidated, drives_rev_rx).await?;
+
+    // 3. Authority, revisions, binding, listing rows, and saved-pair conflict
+    //    recheck under `listing` -> `index.cached`, bracketed by `shelf_rev`.
     recheck_call_valid(companion, ctx)?;
+    if companion.notices().revision() != shelf_rev {
+        return Err(Fault::Busy);
+    }
+
+    let mut live_subject_checks: Vec<(String, SubjectThreadFreshness, bool)> = Vec::new();
     if let ReadMode::Connected { env, .. } = &ctx.mode {
+        for row in &vm.rows {
+            if let Some((freshness, from_archive)) = live_subject_checked.get(&row.thread_id) {
+                live_subject_checks.push((row.thread_id.clone(), freshness.clone(), *from_archive));
+            }
+        }
         let rows_still_valid = companion.listing(|listing| {
             if !listing.live() || listing.as_of_ms().is_none() || listing.environment() != env {
                 return Err(());
@@ -1051,6 +1359,22 @@ fn finalize_about_node(
                     }
                 }
             }
+            // Recheck saved-pair conflict decisions for EVERY local-env saved
+            // candidate (including previously saved-only rows with no local
+            // listing row at capture time!).
+            for (tid, expected_local) in &local_saved_checked {
+                let current = companion.index().lookup_local_state(listing, tid).map(
+                    |(rec, _, from_archive)| {
+                        (
+                            SubjectThreadFreshness::from_record(&rec, from_archive),
+                            from_archive,
+                        )
+                    },
+                );
+                if current != *expected_local {
+                    return Ok(false);
+                }
+            }
             Ok(true)
         });
         match rows_still_valid {
@@ -1065,18 +1389,57 @@ fn finalize_about_node(
             Ok(false) => return Err(Fault::Busy),
             Ok(true) => {}
         }
+        if companion.notices().revision() != shelf_rev {
+            return Err(Fault::Busy);
+        }
     }
 
-    // Strict leaf-lock check last (never acquires `listing` from this lock).
-    companion.neighbours().verify_about_leaf(
+    // 4. Strict leaf-lock check LAST (never acquires `listing` or `index`,
+    //    never calls SQLite `switched_on()`): verifies `switch_gen`, authority,
+    //    `subject_mutation_gen`, and live subject presence.
+    let connected_check = match (&ctx.mode, subject_mutation_gen) {
+        (
+            ReadMode::Connected {
+                env, refusal_seq, ..
+            },
+            Some(mut_gen),
+        ) => Some(AboutLeafConnectedCheck {
+            target: &ctx.target,
+            env,
+            refusal_seq: *refusal_seq,
+            subject_mutation_gen: mut_gen,
+            live_subject_checks: &live_subject_checks,
+        }),
+        _ => None,
+    };
+    let leaf_res = companion.neighbours().verify_about_leaf(
         companion,
+        ctx.switch_gen,
         ctx.mode.conn_gen(),
         ctx.drives_gen_before,
         ctx.binding_rev_before,
         ctx.drives_revision_before,
-        ctx.mode.connected_refusal_seq(),
-    )?;
+        connected_check,
+    );
+    if let Err(fault) = leaf_res {
+        if fault == Fault::Busy && companion.switch_generation() != ctx.switch_gen {
+            let _ = companion
+                .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+                .await?;
+        }
+        return Err(fault);
+    }
 
+    // 5. Final post-leaf shelf revision, authoritative switch, and deadline checks.
+    if companion.notices().revision() != shelf_rev {
+        return Err(Fault::Busy);
+    }
+    let final_switch_gen = companion
+        .check_switched_on_before_deadline(ctx.deadline, Fault::AboutTimeout)
+        .await?;
+    if final_switch_gen != ctx.switch_gen {
+        return Err(Fault::Busy);
+    }
     if tokio::time::Instant::now() >= ctx.deadline {
         return Err(Fault::AboutTimeout);
     }
@@ -1160,13 +1523,18 @@ fn coalesce_saved_candidates(
     }
 
     // Multiple distinct saved files: must all live on ONE drive, each carrying
-    // a distinct valid part >= 1, with part == Some(1) verified.
+    // a distinct valid part >= 1 forming a CONTIGUOUS sequential series
+    // `1..=files.len()` (e.g. `[1, 2]` -> pick part 1; gapped `[1, 3]` is
+    // ambiguous because part 2 is unverified, S9).
     let first_drive = files[0].drive_id;
     let same_drive = files.iter().all(|f| f.drive_id == first_drive);
     if !same_drive {
         return (None, None, overall_relation, true);
     }
 
+    let Ok(expected_len) = u32::try_from(files.len()) else {
+        return (None, None, overall_relation, true);
+    };
     let mut seen_parts: HashSet<u32> = HashSet::with_capacity(files.len());
     let mut part_one: Option<&UniqueFile<'_>> = None;
     for file in &files {
@@ -1179,6 +1547,10 @@ fn coalesce_saved_candidates(
         if p == 1 {
             part_one = Some(file);
         }
+    }
+    let contiguous = (1..=expected_len).all(|expected| seen_parts.contains(&expected));
+    if !contiguous {
+        return (None, None, overall_relation, true);
     }
 
     match part_one {
@@ -1234,7 +1606,10 @@ fn validate_input(input: AboutNodeInput) -> Result<AboutDriveTarget, Fault> {
             detail: "must be a valid domain name".to_owned(),
         });
     }
-    if !is_valid_subject_node_id(&input.node_id) || input.node_id.chars().any(char::is_whitespace) {
+    if !keeper_graph_protocol::is_ulid(&input.node_id)
+        || !is_valid_subject_node_id(&input.node_id)
+        || input.node_id.chars().any(char::is_whitespace)
+    {
         return Err(Fault::Invalid {
             field: "nodeId",
             detail: "must be a valid graph node identifier".to_owned(),
@@ -1377,7 +1752,9 @@ mod tests {
 
     const SERVER: &str = "https://hq.example";
     const DOMAIN: &str = "work";
-    const NODE_ID: &str = "01JNODE0000000000000000001";
+    const NODE_ID: &str = "01JN0000000000000000000001";
+    const OTHER_NODE_ID: &str = "01JN0000000000000000000002";
+    const MISSING_NODE_ID: &str = "01JN0000000000000000000099";
 
     fn target() -> AboutDriveTarget {
         AboutDriveTarget {
@@ -1485,6 +1862,19 @@ mod tests {
             (input(SERVER, "ab", NODE_ID), "domain"),
             (input(SERVER, "work/bad", NODE_ID), "domain"),
             (input(SERVER, DOMAIN, ""), "nodeId"),
+            (input(SERVER, DOMAIN, "abc"), "nodeId"),
+            (
+                input(SERVER, DOMAIN, "01JNODE0000000000000000001"),
+                "nodeId",
+            ),
+            (
+                input(SERVER, DOMAIN, "81JN0000000000000000000001"),
+                "nodeId",
+            ),
+            (
+                input(SERVER, DOMAIN, "01jn0000000000000000000001"),
+                "nodeId",
+            ),
             (input(SERVER, DOMAIN, "."), "nodeId"),
             (input(SERVER, DOMAIN, ".."), "nodeId"),
             (input(SERVER, DOMAIN, "a/b"), "nodeId"),
@@ -1609,6 +1999,7 @@ mod tests {
         }
 
         let bench = connected_bench(script, vec!["SECRET-VAL"]).await;
+        bench.drives.verify_subject(SERVER, DOMAIN, NODE_ID);
 
         // Populate local subject index via forward `companion.neighbours`.
         for tid in ["t-live-subj", "t-conflict-live", "t-self"] {
@@ -1908,7 +2299,7 @@ mod tests {
 
         // 3. Different target while in flight gets REFUSED / neighbours_busy!
         assert_eq!(
-            about_node(&bench.companion, input(SERVER, DOMAIN, "other-node")).await,
+            about_node(&bench.companion, input(SERVER, DOMAIN, OTHER_NODE_ID)).await,
             Err(Fault::Busy)
         );
 
@@ -2019,6 +2410,9 @@ mod tests {
             }
             fn session_template(&self, _: &str, _: &str, _: &str) -> Vec<SessionFile> {
                 Vec::new()
+            }
+            fn neighbours_stamp(&self, cancelled: &AtomicBool) -> Option<String> {
+                (!cancelled.load(Ordering::Acquire)).then(|| "ok".to_owned())
             }
             fn about_node(
                 &self,
@@ -2240,7 +2634,7 @@ mod tests {
         let sentinel_target = AboutDriveTarget {
             server: "https://SENTINEL-SERVER.example".to_owned(),
             domain: "work".to_owned(),
-            node_id: "SENTINEL-NODE-ID".to_owned(),
+            node_id: NODE_ID.to_owned(),
         };
         bench.drives.set_about_node(
             sentinel_target.clone(),
@@ -2289,7 +2683,7 @@ mod tests {
         assert_eq!(
             about_node(
                 &bench.companion,
-                input(&sentinel_target.server, "work", "SENTINEL-MISSING"),
+                input(&sentinel_target.server, "work", MISSING_NODE_ID),
             )
             .await,
             Err(Fault::AboutNodeUnavailable)
@@ -2343,6 +2737,7 @@ mod tests {
             },
         );
         let bench = connected_bench(script, Vec::new()).await;
+        bench.drives.verify_subject(SERVER, DOMAIN, NODE_ID);
         let _ = neighbours::neighbours(
             &bench.companion,
             NeighboursInput {
@@ -2353,7 +2748,7 @@ mod tests {
         .await
         .expect("neighbours");
 
-        // 1. Clean self-exclusion + clean part coalescing ([1, 3] on one drive) -> partial = false!
+        // 1. Clean self-exclusion + contiguous part coalescing ([1, 2] on one drive) -> partial = false!
         bench.drives.set_about_node(
             target(),
             Ok(AboutDriveReply {
@@ -2369,13 +2764,13 @@ mod tests {
                         AboutDriveRelation::About,
                     ),
                     saved_cand(
-                        "ok-p3",
+                        "ok-p2",
                         "d1",
                         ENVIRONMENT,
                         "p1",
                         "t-needs-old",
                         "Saved",
-                        Some(3),
+                        Some(2),
                         AboutDriveRelation::About,
                     ),
                     saved_cand(
@@ -2623,5 +3018,692 @@ mod tests {
             about_node(&bench.companion, valid_input()).await,
             Err(Fault::Busy)
         );
+    }
+
+    /// Story 3.4 (S9): Multipart saved-file coalescing matrix:
+    /// - `[1, 2]` on one drive -> picks part 1, `partial = false`
+    /// - `[1, 3]` on one drive (gapped, missing part 2!) -> ambiguous (`saved_node_id = None`, `partial = true`)
+    /// - `[3]` sole referencing part -> picks part 3, `partial = false`
+    /// - duplicates (`[1, 1]`) and mixed drives (`[1]` on d1, `[2]` on d2) -> ambiguous
+    /// Covers both saved-only (omitted when ambiguous) and verified live destination (kept with `saved_node_id = None`).
+    #[tokio::test]
+    async fn story_3_4_s9_gapped_multipart_coalescing_matrix() {
+        let mut script = Script::connected();
+        script.projects = vec![project("p1")];
+        script.threads = vec![
+            thread("t-live-12", "p1", 500),
+            thread("t-live-13", "p1", 400),
+            thread("t-live-3", "p1", 300),
+            thread("t-live-dup", "p1", 200),
+            thread("t-live-mix", "p1", 100),
+        ];
+        let bench = connected_bench(script, Vec::new()).await;
+
+        // Clean cases: [1, 2] and sole [3], both live and saved-only -> partial == false.
+        bench.drives.set_about_node(
+            target(),
+            Ok(AboutDriveReply {
+                candidates: vec![
+                    saved_cand(
+                        "l12-p2",
+                        "d1",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-12",
+                        "L12",
+                        Some(2),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "l12-p1",
+                        "d1",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-12",
+                        "L12",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "l3-p3",
+                        "d1",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-3",
+                        "L3",
+                        Some(3),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "s12-p2",
+                        "d1",
+                        "env-other",
+                        "p1",
+                        "t-saved-12",
+                        "S12",
+                        Some(2),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "s12-p1",
+                        "d1",
+                        "env-other",
+                        "p1",
+                        "t-saved-12",
+                        "S12",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "s3-p3",
+                        "d1",
+                        "env-other",
+                        "p1",
+                        "t-saved-3",
+                        "S3",
+                        Some(3),
+                        AboutDriveRelation::About,
+                    ),
+                ],
+                target_saved: None,
+                stamp: "stamp-1".to_owned(),
+                partial: false,
+            }),
+        );
+        let clean = about_node(&bench.companion, valid_input())
+            .await
+            .expect("clean multipart");
+        assert!(
+            !clean.partial,
+            "contiguous [1,2] and sole [3] must not be partial"
+        );
+        fn by_tid<'a>(vm: &'a AboutNodeVm, tid: &str) -> Option<&'a AboutRowVm> {
+            vm.rows.iter().find(|r| r.thread_id == tid)
+        }
+        assert_eq!(
+            by_tid(&clean, "t-live-12").and_then(|r| r.saved_node_id.as_deref()),
+            Some("l12-p1")
+        );
+        assert_eq!(
+            by_tid(&clean, "t-live-3").and_then(|r| r.saved_node_id.as_deref()),
+            Some("l3-p3")
+        );
+        assert_eq!(
+            by_tid(&clean, "t-saved-12").and_then(|r| r.saved_node_id.as_deref()),
+            Some("s12-p1")
+        );
+        assert_eq!(
+            by_tid(&clean, "t-saved-3").and_then(|r| r.saved_node_id.as_deref()),
+            Some("s3-p3")
+        );
+
+        // Ambiguous cases: gapped [1, 3], duplicate [1, 1], and mixed drives [1 on d1, 2 on d2],
+        // each tested with BOTH a verified live destination AND saved-only.
+        bench.clock.advance(COOLDOWN_MS + 1);
+        bench.drives.set_about_node(
+            target(),
+            Ok(AboutDriveReply {
+                candidates: vec![
+                    // Gapped [1, 3] on live thread -> keeps live with saved_node_id = None
+                    saved_cand(
+                        "l13-p1",
+                        "d1",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-13",
+                        "L13",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "l13-p3",
+                        "d1",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-13",
+                        "L13",
+                        Some(3),
+                        AboutDriveRelation::About,
+                    ),
+                    // Gapped [1, 3] on saved-only thread -> omitted!
+                    saved_cand(
+                        "s13-p1",
+                        "d1",
+                        "env-other",
+                        "p1",
+                        "t-saved-13",
+                        "S13",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "s13-p3",
+                        "d1",
+                        "env-other",
+                        "p1",
+                        "t-saved-13",
+                        "S13",
+                        Some(3),
+                        AboutDriveRelation::About,
+                    ),
+                    // Duplicate [1, 1] on live & saved-only
+                    saved_cand(
+                        "ldup-a",
+                        "d1",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-dup",
+                        "LD",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "ldup-b",
+                        "d1",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-dup",
+                        "LD",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "sdup-a",
+                        "d1",
+                        "env-other",
+                        "p1",
+                        "t-saved-dup",
+                        "SD",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "sdup-b",
+                        "d1",
+                        "env-other",
+                        "p1",
+                        "t-saved-dup",
+                        "SD",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    // Mixed drives [1 on d1, 2 on d2] on live & saved-only
+                    saved_cand(
+                        "lmix-1",
+                        "d1",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-mix",
+                        "LM",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "lmix-2",
+                        "d2",
+                        ENVIRONMENT,
+                        "p1",
+                        "t-live-mix",
+                        "LM",
+                        Some(2),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "smix-1",
+                        "d1",
+                        "env-other",
+                        "p1",
+                        "t-saved-mix",
+                        "SM",
+                        Some(1),
+                        AboutDriveRelation::About,
+                    ),
+                    saved_cand(
+                        "smix-2",
+                        "d2",
+                        "env-other",
+                        "p1",
+                        "t-saved-mix",
+                        "SM",
+                        Some(2),
+                        AboutDriveRelation::About,
+                    ),
+                ],
+                target_saved: None,
+                stamp: "stamp-1".to_owned(),
+                partial: false,
+            }),
+        );
+        let amb = about_node(&bench.companion, valid_input())
+            .await
+            .expect("ambiguous multipart");
+        assert!(
+            amb.partial,
+            "gapped/duplicate/mixed multipart must set partial"
+        );
+        for live_tid in ["t-live-13", "t-live-dup", "t-live-mix"] {
+            let row = by_tid(&amb, live_tid).expect("verified live row preserved");
+            assert!(row.live.is_some());
+            assert_eq!(
+                row.saved_node_id, None,
+                "{live_tid} must drop ambiguous saved id"
+            );
+        }
+        for saved_tid in ["t-saved-13", "t-saved-dup", "t-saved-mix"] {
+            assert!(
+                by_tid(&amb, saved_tid).is_none(),
+                "{saved_tid} with no live destination and ambiguous saved parts must be omitted"
+            );
+        }
+    }
+
+    /// Story 3.4 (B3): Barriers AFTER evidence capture AND DURING redaction for
+    /// BOTH leader AND joined waiter independently:
+    /// 1. Clear index (`invalidate_and_clear` + `notices().moved()`, like `Change::Project`)
+    /// 2. Replace with empty subjects keeping the EXACT SAME thread freshness
+    /// 3. Introduce a conflicting local row for a previously saved-only row
+    /// 4. Change ONLY an incoming edge / drive stamp after scan (without bumping `drives_revision`)
+    /// Neither leader nor joined waiter may publish the old row!
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn story_3_4_b3_barriers_after_capture_and_during_redaction_reject_stale_leader_and_waiter(
+    ) {
+        use keeper_ports::companion::{Redacted, Redactor};
+
+        #[derive(Clone, Copy, Debug)]
+        enum BarrierStage {
+            AfterCapture,
+            DuringRedaction,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum MutationKind {
+            ClearIndex,
+            ReplaceWithEmptySameFreshness,
+            IntroduceConflictingLocalRow,
+            ChangeOnlyEdgeStamp,
+        }
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let (m, cv) = &*self.0;
+                *lock(m) = true;
+                cv.notify_all();
+            }
+        }
+
+        struct TwoPartyRedactor {
+            trigger: String,
+            armed: AtomicBool,
+            arrived: Arc<AtomicUsize>,
+            both_arrived: Arc<tokio::sync::Notify>,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        }
+
+        impl Redactor for TwoPartyRedactor {
+            fn redact(&self, text: &str) -> Redacted {
+                if self.armed.load(Ordering::SeqCst) && text.contains(&self.trigger) {
+                    tokio::task::block_in_place(|| {
+                        if self.arrived.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                            self.both_arrived.notify_waiters();
+                        }
+                        let (m, cv) = &*self.gate;
+                        let mut released = lock(m);
+                        while !*released {
+                            released = cv
+                                .wait(released)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    });
+                }
+                Redacted {
+                    text: text.to_owned(),
+                    count: 0,
+                }
+            }
+        }
+
+        for stage in [BarrierStage::AfterCapture, BarrierStage::DuringRedaction] {
+            for kind in [
+                MutationKind::ClearIndex,
+                MutationKind::ReplaceWithEmptySameFreshness,
+                MutationKind::IntroduceConflictingLocalRow,
+                MutationKind::ChangeOnlyEdgeStamp,
+            ] {
+                let mut script = Script::connected();
+                script.projects = vec![project("p1"), project("p-conflict")];
+                script.threads = vec![thread("t-live", "p1", 500)];
+                let subj = AboutSubjectLink {
+                    domain: DOMAIN.to_owned(),
+                    node_id: NODE_ID.to_owned(),
+                    uri: keeper_link_api::node_link(DOMAIN, NODE_ID),
+                };
+                script.neighbour_facts.insert(
+                    "t-live".to_owned(),
+                    NeighbourFacts {
+                        explicit_subjects: vec![subj],
+                        ..NeighbourFacts::default()
+                    },
+                );
+
+                let arrived = Arc::new(AtomicUsize::new(0));
+                let both_ready = Arc::new(tokio::sync::Notify::new());
+                let release_both_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+                let _release_guard = ReleaseOnDrop(Arc::clone(&release_both_gate));
+                let redactor = Arc::new(TwoPartyRedactor {
+                    trigger: "Live t-live".to_owned(),
+                    armed: AtomicBool::new(false),
+                    arrived: Arc::clone(&arrived),
+                    both_arrived: Arc::clone(&both_ready),
+                    gate: Arc::clone(&release_both_gate),
+                });
+
+                let bench_run =
+                    Bench::redacting(script, Arc::clone(&redactor) as Arc<dyn Redactor>);
+                bench_run.clock.set(100_000);
+                bench_run.companion.probe().await.expect("probe");
+                let snap = Snapshot {
+                    environment_id: ENVIRONMENT.to_owned(),
+                    sequence: 1,
+                    projects: vec![project("p1"), project("p-conflict")],
+                    threads: vec![thread("t-live", "p1", 500)],
+                    older_settled: 0,
+                };
+                bench_run.companion.listing(|listing| {
+                    listing.replace(snap, 100_000);
+                    listing.set_live(true, 100_000);
+                });
+                bench_run.drives.set_neighbours_stamp("stamp-initial");
+                bench_run.drives.verify_subject(SERVER, DOMAIN, NODE_ID);
+
+                // Seed live subject evidence for `t-live`.
+                let _ = neighbours::neighbours(
+                    &bench_run.companion,
+                    NeighboursInput {
+                        environment_id: ENVIRONMENT.to_owned(),
+                        thread_id: "t-live".to_owned(),
+                    },
+                )
+                .await
+                .expect("seed live subject");
+
+                // Seed a saved-only local-env candidate `t-saved-only` (absent from listing)
+                // AND an edge-linked saved candidate `t-edge-only`.
+                bench_run.drives.set_about_node(
+                    target(),
+                    Ok(AboutDriveReply {
+                        candidates: vec![
+                            saved_cand(
+                                "saved-conflict-cand",
+                                "d1",
+                                ENVIRONMENT,
+                                "p1",
+                                "t-saved-only",
+                                "Saved only row",
+                                Some(1),
+                                AboutDriveRelation::About,
+                            ),
+                            saved_cand(
+                                "saved-edge-cand",
+                                "d1",
+                                "env-remote",
+                                "p1",
+                                "t-edge-only",
+                                "Edge only row",
+                                Some(1),
+                                AboutDriveRelation::LinksHere,
+                            ),
+                        ],
+                        target_saved: None,
+                        stamp: "stamp-initial".to_owned(),
+                        partial: false,
+                    }),
+                );
+
+                match stage {
+                    BarrierStage::AfterCapture => {
+                        let count = Arc::clone(&arrived);
+                        let notify = Arc::clone(&both_ready);
+                        let gate = Arc::clone(&release_both_gate);
+                        bench_run
+                            .companion
+                            .about_node()
+                            .set_after_capture_hook(Some(Arc::new(move || {
+                                tokio::task::block_in_place(|| {
+                                    if count.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                                        notify.notify_waiters();
+                                    }
+                                    let (m, cv) = &*gate;
+                                    let mut released = lock(m);
+                                    while !*released {
+                                        released = cv
+                                            .wait(released)
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    }
+                                });
+                            })));
+                    }
+                    BarrierStage::DuringRedaction => {
+                        redactor.armed.store(true, Ordering::SeqCst);
+                    }
+                }
+
+                let (scan_entered2, release_scan2) = bench_run.drives.hold_about_node();
+                let mut scan_wait2 = Box::pin(scan_entered2.notified());
+                scan_wait2.as_mut().enable();
+
+                let mut both_ready_wait = Box::pin(both_ready.notified());
+                both_ready_wait.as_mut().enable();
+
+                let c1 = Arc::clone(&bench_run.companion);
+                let c2 = Arc::clone(&bench_run.companion);
+                let leader = tokio::spawn(async move { about_node(&c1, valid_input()).await });
+                tokio::time::timeout(Duration::from_secs(2), scan_wait2)
+                    .await
+                    .unwrap_or_else(|_| panic!("scan entered ({stage:?}, {kind:?})"));
+
+                // Deterministically wait for waiter to join the exact in-flight scan!
+                let mut waiters_rx = bench_run
+                    .companion
+                    .about_node()
+                    .in_flight_waiters_rx()
+                    .expect("in-flight active");
+                let waiter = tokio::spawn(async move { about_node(&c2, valid_input()).await });
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    waiters_rx
+                        .wait_for(|&n| n >= 1)
+                        .await
+                        .expect("waiter joined");
+                })
+                .await
+                .unwrap_or_else(|_| panic!("waiter joined ({stage:?}, {kind:?})"));
+
+                // Release scan -> BOTH leader and waiter enter finalize and pause at barrier!
+                release_scan2();
+                if tokio::time::timeout(Duration::from_secs(2), both_ready_wait)
+                    .await
+                    .is_err()
+                {
+                    let (m, cv) = &*release_both_gate;
+                    *lock(m) = true;
+                    cv.notify_all();
+                    let l = leader.await.ok();
+                    let w = waiter.await.ok();
+                    panic!(
+                        "both arrived ({stage:?}, {kind:?}), arrived={}, leader={l:?}, waiter={w:?}",
+                        arrived.load(Ordering::SeqCst)
+                    );
+                }
+
+                // Apply the race mutation while BOTH recipients hold captured evidence!
+                match kind {
+                    MutationKind::ClearIndex => {
+                        bench_run.companion.neighbours().invalidate_and_clear();
+                        bench_run.companion.notices().moved();
+                    }
+                    MutationKind::ReplaceWithEmptySameFreshness => {
+                        bench_run.fake.script(|s| {
+                            s.neighbour_facts
+                                .insert("t-live".to_owned(), NeighbourFacts::default());
+                        });
+                        bench_run
+                            .clock
+                            .advance(neighbours::IDENTITY_COOLDOWN_MS + 1);
+                        let _ = neighbours::neighbours(
+                            &bench_run.companion,
+                            NeighboursInput {
+                                environment_id: ENVIRONMENT.to_owned(),
+                                thread_id: "t-live".to_owned(),
+                            },
+                        )
+                        .await
+                        .expect("empty same-freshness refresh");
+                    }
+                    MutationKind::IntroduceConflictingLocalRow => {
+                        let now_ms = bench_run.companion.now_ms();
+                        bench_run.companion.listing(|listing| {
+                            let _ = listing.apply(
+                                2,
+                                keeper_ports::companion::Change::Row(Box::new(thread(
+                                    "t-saved-only",
+                                    "p-conflict",
+                                    900,
+                                ))),
+                                now_ms,
+                            );
+                        });
+                    }
+                    MutationKind::ChangeOnlyEdgeStamp => {
+                        // Incoming edge changed in replica -> source stamp changes WITHOUT
+                        // bumping `drives_revision` or `binding_revision`!
+                        bench_run.drives.set_neighbours_stamp("stamp-edge-changed");
+                    }
+                }
+
+                // Release both paused recipients!
+                {
+                    let (m, cv) = &*release_both_gate;
+                    *lock(m) = true;
+                    cv.notify_all();
+                }
+
+                let l_res = soon(leader).await.expect("leader join");
+                let w_res = soon(waiter).await.expect("waiter join");
+                assert_eq!(
+                    l_res,
+                    Err(Fault::Busy),
+                    "leader must reject stale evidence after mutation"
+                );
+                assert_eq!(
+                    w_res,
+                    Err(Fault::Busy),
+                    "joined waiter must reject stale evidence after mutation"
+                );
+            }
+        }
+    }
+
+    /// Story 3.4 (S2): A stalled settings database reader (`Switch::on`) never
+    /// blocks `about_node.state` or `neighbours.state`; concurrent `rebound()`
+    /// obtains both leaf locks immediately, and releasing after deadline
+    /// produces zero late success.
+    #[tokio::test(start_paused = true)]
+    async fn story_3_4_s2_stalled_settings_reader_never_blocks_leaf_lock_or_returns_late() {
+        struct BarrierSwitch {
+            on: AtomicBool,
+            gen: std::sync::atomic::AtomicU64,
+            block: AtomicBool,
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+            changed: watch::Sender<u64>,
+        }
+        impl keeper_ports::companion::Switch for BarrierSwitch {
+            fn on(&self) -> bool {
+                if self.block.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    let (m, cv) = &*self.gate;
+                    let mut released = lock(m);
+                    while !*released {
+                        released = cv
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+                self.on.load(Ordering::SeqCst)
+            }
+            fn changed(&self) -> keeper_ports::companion::BoxFuture<'static, ()> {
+                let mut rx = self.changed.subscribe();
+                Box::pin(async move {
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                })
+            }
+            fn generation(&self) -> u64 {
+                self.gen.load(Ordering::SeqCst)
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let switch = Arc::new(BarrierSwitch {
+            on: AtomicBool::new(true),
+            gen: std::sync::atomic::AtomicU64::new(1),
+            block: AtomicBool::new(true),
+            entered: Arc::clone(&entered),
+            gate: Arc::clone(&gate),
+            changed: watch::Sender::new(0),
+        });
+        let drives = Arc::new(keeper_testkit::companion::FixedDrives::default());
+        drives.set_neighbours_stamp("stamp-s2");
+        drives.set_about_node(
+            target(),
+            Ok(AboutDriveReply {
+                candidates: vec![saved_cand(
+                    "s1",
+                    "d1",
+                    "env-other",
+                    "p1",
+                    "t1",
+                    "Title",
+                    Some(1),
+                    AboutDriveRelation::About,
+                )],
+                target_saved: None,
+                stamp: "stamp-s2".to_owned(),
+                partial: false,
+            }),
+        );
+        let companion = Companion::new(Lent {
+            server: Some(Arc::new(FakeCompanionServer::new(Script::connected()))),
+            switch: Arc::clone(&switch) as Arc<dyn keeper_ports::companion::Switch>,
+            redactor: Arc::new(Planted(Vec::new())),
+            clock: Arc::new(FakeClock::at(100_000)),
+            history: Arc::new(MemoryHistory::default()),
+            drives: Arc::clone(&drives) as Arc<dyn Drives>,
+        });
+
+        let mut entered_wait = Box::pin(entered.notified());
+        entered_wait.as_mut().enable();
+        let c = Arc::clone(&companion);
+        let call = tokio::spawn(async move { about_node(&c, valid_input()).await });
+        entered_wait.await;
+
+        // Concurrent cancellation & rebind MUST obtain both leaf locks promptly!
+        companion.neighbours_rebound();
+        companion.about_node().cancel_off();
+
+        tokio::time::advance(DEADLINE + Duration::from_millis(50)).await;
+        settle().await;
+        assert_eq!(call.await.expect("join"), Err(Fault::AboutTimeout));
+        assert!(drives.about_calls().is_empty());
+
+        // Release stalled reader after deadline -> zero late drive work.
+        {
+            let (m, cv) = &*gate;
+            *lock(m) = true;
+            cv.notify_all();
+        }
+        assert!(drives.about_calls().is_empty());
     }
 }

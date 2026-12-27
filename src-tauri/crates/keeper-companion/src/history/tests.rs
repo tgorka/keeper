@@ -2747,3 +2747,107 @@ async fn legacy_file_without_t3_about_is_not_rewritten_until_genuine_change() {
         r#"["keeper://d/work/node/node-part2"]"#
     );
 }
+
+/// Story 3.4 (S5): Shaped-save path (`verified_entry_subject`) enforces exact
+/// parity with the shared TS/Rust subject grammar: rejected lines (empty or
+/// whitespace-only title, >120 scalars, single trailing LF/CR/CRLF, mixed
+/// separators) NEVER emit `t3_about`, even if `Message::about_subject` was set!
+#[tokio::test(start_paused = true)]
+async fn story_3_4_s5_shaped_save_rejects_nonconforming_subject_vectors() {
+    use keeper_ports::companion::AboutSubjectLink;
+
+    let drive = Drive::new();
+    drive.choose(ConsentScope::All, SINCE);
+
+    let subj = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-s5".to_owned(),
+        uri: "keeper://d/work/node/node-s5".to_owned(),
+    };
+    let over_title = format!("About \"{}\" ({}):\n\nBody", "a".repeat(121), subj.uri);
+    let over_bytes = format!("About \"{}\" ({}):\n\nBody", "🌊".repeat(121), subj.uri);
+    let negatives = [
+        format!("About \"\" ({}):\n\nBody", subj.uri),
+        format!("About \"   \" ({}):\n\nBody", subj.uri),
+        format!("About \"Single LF\" ({}):\n", subj.uri),
+        format!("About \"Single CR\" ({}):\r", subj.uri),
+        format!("About \"Single CRLF\" ({}):\r\n", subj.uri),
+        format!("About \"Mixed\" ({}):\r\n\nBody", subj.uri),
+        format!("About \"Mixed2\" ({}):\n\r\nBody", subj.uri),
+        format!("About \"Extra\" ({}): extra\n\nBody", subj.uri),
+        over_title,
+        over_bytes,
+    ];
+
+    let mut t1 = thread("t-s5-neg");
+    drive.list(drive.companion(), std::slice::from_ref(&t1));
+    let neg_msgs: Vec<Message> = negatives
+        .iter()
+        .enumerate()
+        .map(|(i, text)| Message {
+            about_subject: Some(subj.clone()),
+            ..message(&format!("m-neg-{i}"), Role::Person, text)
+        })
+        .collect();
+    drive.say(&t1.id, &neg_msgs);
+    drive
+        .save(drive.companion(), &t1.id)
+        .await
+        .expect("saved neg");
+    let files = drive.conversations();
+    assert_eq!(files.len(), 1);
+    let saved_neg = drive.read(&files[0]);
+    assert!(
+        !saved_neg.contains("t3_about:"),
+        "rejected subject vectors must NEVER produce t3_about:\n{saved_neg}"
+    );
+
+    // Positive vector (exact EOF, exact LF blank, exact CRLF blank) DOES emit `t3_about`.
+    let mut t2 = thread("t-s5-pos");
+    t1.updated_at_ms += 1;
+    drive.list(drive.companion(), &[t1, t2.clone()]);
+    let subj_eof = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-eof".to_owned(),
+        uri: "keeper://d/work/node/node-eof".to_owned(),
+    };
+    let subj_crlf = AboutSubjectLink {
+        domain: "work".to_owned(),
+        node_id: "node-crlf".to_owned(),
+        uri: "keeper://d/work/node/node-crlf".to_owned(),
+    };
+    let pos_msgs = vec![
+        Message {
+            about_subject: Some(subj_eof.clone()),
+            ..message(
+                "m-pos-1",
+                Role::Person,
+                &format!("About \"Trimmed\" ({}):", subj_eof.uri),
+            )
+        },
+        Message {
+            about_subject: Some(subj_crlf.clone()),
+            ..message(
+                "m-pos-2",
+                Role::Person,
+                &format!("About \"CRLF\" ({}):\r\n\r\nQuestion", subj_crlf.uri),
+            )
+        },
+    ];
+    t2.updated_at_ms += 1;
+    drive.say(&t2.id, &pos_msgs);
+    drive
+        .save(drive.companion(), &t2.id)
+        .await
+        .expect("saved pos");
+    let pos_file = drive
+        .conversations()
+        .into_iter()
+        .find(|f| f != &files[0])
+        .expect("pos file");
+    let saved_pos = drive.read(&pos_file);
+    assert_eq!(
+        field(&saved_pos, "t3_about"),
+        r#"["keeper://d/work/node/node-eof", "keeper://d/work/node/node-crlf"]"#
+    );
+}

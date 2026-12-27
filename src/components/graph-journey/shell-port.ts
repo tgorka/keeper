@@ -122,6 +122,14 @@ export interface AboutNodeTarget {
   nodeId: string;
 }
 
+/** Action context carried across async handoff, revalidation and leave checks (story 3.4). */
+export interface AboutOpenContext {
+  /** Whether the activation came from keyboard (tracks blur/release from the original press). */
+  keyboard?: boolean;
+  /** Returns `false` once the originating section, visit, press or authority is no longer current. */
+  isCurrent(): boolean;
+}
+
 /**
  * Props for the lazy desktop "Conversations about this" Inspector section (story 3.4, A3-REQ-06).
  * Loaded through `JourneyConversationShell.aboutSection` on desktop main windows only; omitted in
@@ -134,21 +142,32 @@ export interface AboutSectionProps {
   graphTick?: number;
   /** Drives revision observed by the River view, if tracked. */
   drivesRevision?: number;
-  /** Open a verified saved Chat Log node inside River (uses River's leave guard and visit ticket). */
-  onOpenSavedNode: (target: AboutNodeTarget) => void | Promise<void>;
+  /** Open a verified saved Chat Log node inside River (uses River's leave guard and originating visit). */
+  onOpenSavedNode: (
+    target: AboutNodeTarget,
+    context?: AboutOpenContext,
+  ) => boolean | undefined | Promise<boolean | undefined>;
   /** Surface an inline/River refusal sentence without navigating. */
   onRefuse: (sentence: string) => void;
   /**
    * Optional pre-open guard (e.g. River open-file leave check and Inspector return token) run
    * immediately before opening a verified live conversation row. Returns `false` to abort.
    */
-  onBeforeOpen?: (options?: { keyboard?: boolean }) => Promise<boolean>;
+  onBeforeOpen?: (context?: AboutOpenContext) => Promise<boolean>;
   /** Open a verified live conversation row without moving keyboard focus into T3. */
   openAboutRow?: (target: { environmentId: string; threadId: string }) => Promise<boolean>;
   /** Queue a callback until held keys release via `keyup` (window blur cancels). */
   afterKeysReleased?: (run: () => void) => () => void;
   /** Increments when the collapsed Inspector facts bar directly activates this section. */
   focusHeadingToken?: number;
+}
+
+/** Options scoping a single Ask attempt across lazy imports and store turns (story 3.4). */
+export interface AskAttemptOptions {
+  /** Monotonic action id scoped to this single Ask attempt. */
+  actionId?: number;
+  /** Returns `false` if this Ask timed out, was superseded, blurred, or lost authority/target. */
+  isCurrent?: () => boolean;
 }
 
 /** Bridge from a saved conversation's node back to its conversation (story 2.6, C2-REQ-17; story 3.4). */
@@ -166,13 +185,13 @@ export interface JourneyConversationShell {
    * Returns a cancel function; window blur cancels queued waiters rather than firing them.
    */
   afterKeysReleased?(run: () => void): () => void;
-  /** Fence off and discard any pending one-shot Ask draft (e.g. on watchdog expiry). */
-  discardPendingDraft?(): void;
+  /** Fence off and discard a specific (or active) pending one-shot Ask draft without touching unrelated drafts. */
+  discardPendingDraft?(actionId?: number): void;
   /**
    * Begin a new conversation with one line in its draft that names `subject`, by title and link and nothing
    * more; the person writes on and sends it. Absent where there is no new one to begin.
    */
-  ask?(subject: TalkSubject): Promise<boolean>;
+  ask?(subject: TalkSubject, options?: AskAttemptOptions): Promise<boolean>;
   /** Open a local or linked conversation in T3's window (`companion_open`). */
   openInT3(target: { threadId: string; environmentId?: string }): Promise<boolean>;
   /** Open a verified "Conversations about this" live row without moving keyboard focus into T3. */

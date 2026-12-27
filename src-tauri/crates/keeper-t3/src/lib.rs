@@ -631,7 +631,7 @@ impl T3Server {
                 None,
             )
             .await?;
-        decode::transcript(&value)
+        decode::transcript_for(thread_id, &value)
     }
 
     /// Dispatch `payload` once over `orchestration.dispatchCommand`, retrying on

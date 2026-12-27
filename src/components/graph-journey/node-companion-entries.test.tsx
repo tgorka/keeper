@@ -14,7 +14,12 @@ import {
   type NodeCompanionActs,
   nodeCompanionEntries,
 } from "./node-companion-entries";
-import type { JourneyConversationShell, JourneyPromoteShell, TalkSubject } from "./shell-port";
+import type {
+  AskAttemptOptions,
+  JourneyConversationShell,
+  JourneyPromoteShell,
+  TalkSubject,
+} from "./shell-port";
 
 vi.mock("@/lib/ipc/client", async (original) => ({
   ...(await original<typeof import("@/lib/ipc/client")>()),
@@ -337,7 +342,7 @@ describe("nodeCompanionEntries (story 2.6) & askAbout (story 3.4)", () => {
       const refuse = vi.fn();
       let resolveAsk!: (ok: boolean) => void;
       const ask = vi.fn(
-        (_: TalkSubject) =>
+        (_: TalkSubject, _opts?: AskAttemptOptions) =>
           new Promise<boolean>((resolve) => {
             resolveAsk = resolve;
           }),
@@ -356,11 +361,17 @@ describe("nodeCompanionEntries (story 2.6) & askAbout (story 3.4)", () => {
       expect(askAbout(about, conversation, refuse)).toBe(true);
       expect(askAbout(about, conversation, refuse)).toBe(false);
       expect(ask).toHaveBeenCalledTimes(1);
-      expect(ask).toHaveBeenCalledWith(about);
+      expect(ask).toHaveBeenCalledWith(
+        about,
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      );
+      const firstOpts = ask.mock.calls[0]?.[1];
+      expect(firstOpts?.isCurrent?.()).toBe(true);
 
-      // Watchdog expires at 60s, discards pending draft, shows fixed timeout copy, and ignores late resolve.
+      // Watchdog expires at 60s, invalidates isCurrent, discards scoped actionId, shows fixed timeout copy, and ignores late resolve.
       vi.advanceTimersByTime(ASKS_WITHIN_MS);
-      expect(discardPendingDraft).toHaveBeenCalledTimes(1);
+      expect(firstOpts?.isCurrent?.()).toBe(false);
+      expect(discardPendingDraft).toHaveBeenCalledExactlyOnceWith(firstOpts?.actionId);
       expect(refuse).toHaveBeenCalledExactlyOnceWith(ASK_TIMED_OUT);
       resolveAsk(false);
       await Promise.resolve();
@@ -435,7 +446,45 @@ describe("nodeCompanionEntries (story 2.6) & askAbout (story 3.4)", () => {
       resolveGuard(true);
       await Promise.resolve();
       await Promise.resolve();
-      expect(ask).toHaveBeenLastCalledWith(about);
+      expect(ask).toHaveBeenLastCalledWith(
+        about,
+        expect.objectContaining({ actionId: expect.any(Number), isCurrent: expect.any(Function) }),
+      );
+      expect(refuse).not.toHaveBeenCalled();
+
+      // Watchdog expiry followed by a second Ask releasing old work last: old work stays invalid
+      // and never discards or refuses the second Ask (B1).
+      refuse.mockClear();
+      discardPendingDraft.mockClear();
+      const resolvers: Array<(ok: boolean) => void> = [];
+      const seenOpts: Array<{ actionId?: number; isCurrent?: () => boolean } | undefined> = [];
+      ask.mockImplementation((_subj, opts) => {
+        seenOpts.push(opts);
+        return new Promise<boolean>((resolve) => {
+          resolvers.push(resolve);
+        });
+      });
+      const aboutSecond: TalkSubject = { title: "Second", link: "keeper://d/alpha/node/n-2" };
+      expect(askAbout(about, conversation, refuse)).toBe(true);
+      vi.advanceTimersByTime(ASKS_WITHIN_MS);
+      expect(seenOpts[0]?.isCurrent?.()).toBe(false);
+      expect(discardPendingDraft).toHaveBeenCalledExactlyOnceWith(seenOpts[0]?.actionId);
+
+      // Start second Ask while first is still unresolved.
+      refuse.mockClear();
+      discardPendingDraft.mockClear();
+      expect(askAbout(aboutSecond, conversation, refuse)).toBe(true);
+      expect(seenOpts[1]?.actionId).not.toBe(seenOpts[0]?.actionId);
+      expect(seenOpts[1]?.isCurrent?.()).toBe(true);
+
+      // Release old Ask last -> must NOT invalidate, discard, or refuse the second Ask!
+      resolvers[0](false);
+      await Promise.resolve();
+      expect(seenOpts[1]?.isCurrent?.()).toBe(true);
+      expect(discardPendingDraft).not.toHaveBeenCalled();
+      expect(refuse).not.toHaveBeenCalled();
+      resolvers[1](true);
+      await Promise.resolve();
       expect(refuse).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();

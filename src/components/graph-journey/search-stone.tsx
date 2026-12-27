@@ -10,6 +10,7 @@
 import { ArrowUpRight, ChevronDown, File as FileIcon, Info, X } from "lucide-react";
 import {
   type ComponentType,
+  type KeyboardEvent,
   lazy,
   type MouseEvent,
   type ReactNode,
@@ -19,19 +20,23 @@ import {
   useMemo,
   useState,
 } from "react";
-import type { DomainVm, GraphSearchPartVm } from "@/lib/core/gen/operations";
+import type { DomainVm, GraphRiverNodeVm, GraphSearchPartVm } from "@/lib/core/gen/operations";
+import { logFailure } from "@/lib/failure";
 import { cn } from "@/lib/utils";
 import type { AnswerCopyProps, AnswerTools } from "./answer-table";
-import { type CypherApart, domainOf, type SearchHit } from "./atlas";
+import { type CypherApart, domainOf, type FinderHit, type SearchHit } from "./atlas";
 import type { RiverMenuEntry } from "./context-menu";
 import { DriveMark, NodeDrives, useNodeDrives } from "./drive-marks";
 import { Chip } from "./finder";
-import type { Rect } from "./layout";
+import type { KeyAction, Rect } from "./layout";
+import { openNodeWindow } from "./new-window";
+import type { FileOpenMode } from "./open-file-mode";
 import { type PressedRowProps, usePressedRow } from "./pressed-row";
 import { ReferenceMark, type Referring } from "./reference";
 import { awaited, counted, namedFilters, nothingFound, quoted, whereFound } from "./search-bar";
 import { answerTitle, hitTitle, SEARCH_STONE } from "./search-found";
 import type { SearchQuestion } from "./search-question";
+import type { JourneyShell } from "./shell-port";
 import { Lantern } from "./stone";
 import { Boulder, FaceList, FaceRow, fileType } from "./stone-face";
 import {
@@ -44,6 +49,7 @@ import {
 } from "./use-search";
 
 /** What keeps the answer under a name stands on this stone alone: it comes with it. */
+export { FreshSwitch } from "./places/fresh-switch";
 export { KeepSearch } from "./places/keep-search";
 
 const ORDERS: { id: SearchOrder; label: string }[] = [
@@ -713,4 +719,127 @@ export function FileInspector({
       </div>
     </aside>
   );
+}
+
+const logFoundOpen = logFailure("journey.river");
+
+export interface FoundOpenHost {
+  frameFocus: string;
+  shell: JourneyShell | undefined;
+  leaveFilter(): void;
+  uncover(drives: readonly DomainVm[]): void;
+  offAnswer(id: string): void;
+  pick(hit: FinderHit): void;
+  pickFound(id: string): void;
+  openViewer(
+    target?: GraphRiverNodeVm,
+    leafPath?: readonly GraphRiverNodeVm[],
+    mode?: FileOpenMode,
+  ): void;
+  setRefusal(sentence: string | null): void;
+}
+
+export function openFoundHit(hit: SearchHit, host: FoundOpenHost): void {
+  if (hit.placed?.node.kind === "Collection") {
+    host.leaveFilter();
+    host.uncover([hit.drive]);
+    // The search ends when its stone is reached.
+    if (hit.placed.node.id === host.frameFocus) host.offAnswer(hit.id);
+    else host.pick(hit.placed);
+  } else if (hit.placed !== null) {
+    host.pickFound(hit.id);
+    host.openViewer(hit.placed.node, hit.placed.path);
+  } else if (hit.file !== null) {
+    host.pickFound(hit.id);
+    const title = hitTitle(hit);
+    const refused = `keeper could not open ${title} here.`;
+    void host.shell?.openLink?.(hit.file.link).then(
+      (opened) => host.setRefusal(opened ? null : refused),
+      (error: unknown) => {
+        logFoundOpen(error);
+        host.setRefusal(refused);
+      },
+    );
+  }
+}
+
+export interface FoundKeyHost {
+  picked: SearchHit | null;
+  windowsOpen: boolean;
+  inspectorOpen: boolean;
+  frameFocus: string | undefined;
+  openWindow: JourneyShell["openWindow"];
+  canOpen(node: GraphRiverNodeVm | null | undefined): boolean;
+  canOpenFound(hit: SearchHit): boolean;
+  openFound(hit: SearchHit): void;
+  setPickedId(id: string): void;
+  openViewer(
+    target?: GraphRiverNodeVm,
+    leafPath?: readonly GraphRiverNodeVm[],
+    mode?: FileOpenMode,
+  ): void;
+  newWindow(id?: string): void;
+  inspectFound(hit: SearchHit): void;
+  endSearch(): void;
+  focusFound(): void;
+  setInspector(open: boolean): void;
+}
+
+/** A key on the map while an answer stands; whether it was the search's. */
+export function onFoundKey(
+  event: KeyboardEvent<HTMLElement>,
+  key: KeyAction["type"],
+  target: HTMLElement,
+  hit: SearchHit | undefined,
+  host: FoundKeyHost,
+): boolean {
+  switch (key) {
+    case "open":
+      // On a stone or the arrow at a row's end, Enter presses it.
+      if (hit === undefined || target.dataset.row === undefined) return true;
+      event.preventDefault();
+      if (hit.placed?.node.kind === "Collection" || host.canOpenFound(hit)) host.openFound(hit);
+      else host.setPickedId(hit.id);
+      return true;
+    case "new-window": {
+      event.preventDefault();
+      const on = target.dataset.stoneButton;
+      const one = hit ?? (on === undefined ? host.picked : null);
+      if (one == null) {
+        // The stone it is on, or nothing: what is selected on the map is not seen now.
+        if (on !== undefined && host.windowsOpen) host.newWindow(on);
+      } else if (one.placed?.node.kind !== "Collection") {
+        if (
+          one.placed != null &&
+          one.placed.node.source === undefined &&
+          host.canOpen(one.placed.node)
+        ) {
+          host.setPickedId(one.id);
+          host.openViewer(one.placed.node, one.placed.path, "window");
+        } else if (host.canOpenFound(one)) host.openFound(one);
+      } else if (host.windowsOpen) void openNodeWindow(one.placed.node, host.openWindow ?? null);
+      return true;
+    }
+    case "inspector":
+      if (hit === undefined || (host.inspectorOpen && hit.id === host.picked?.id)) return false;
+      event.preventDefault();
+      host.inspectFound(hit);
+      return true;
+    case "parent":
+      event.preventDefault();
+      host.endSearch();
+      return true;
+    case "move":
+      if (target.dataset.stoneButton !== host.frameFocus) return false;
+      event.preventDefault();
+      host.focusFound();
+      return true;
+    case "deselect":
+      event.preventDefault();
+      if (host.inspectorOpen) host.setInspector(false);
+      else host.endSearch();
+      return true;
+    default:
+      return false;
+  }
 }

@@ -384,19 +384,105 @@ function withoutDraft(target: CompanionTarget | null): CompanionTarget | null {
   return names(rest) ? rest : null;
 }
 
+const ALLOWED_CODE_ONLY_CODES = new Set([
+  "UNAVAILABLE",
+  "REFUSED",
+  "INVALID_ARGUMENT",
+  "NOT_FOUND",
+  "PERMISSION_DENIED",
+  "TIMEOUT",
+  "CONFLICT",
+  "INTERNAL",
+  "unsupported",
+]);
+
+const ALLOWED_CODE_ONLY_REASONS = new Set([
+  "unavailable",
+  "off",
+  "no_cli",
+  "not_running",
+  "not_yours",
+  "wrong_version",
+  "not_connected",
+  "revoked",
+  "no_consent",
+  "readers_changed",
+  "zone_not_kept",
+  "disk",
+  "asleep",
+  "busy",
+  "timeout",
+  "peer_unreachable",
+  "about_node_unavailable",
+  "about_timeout",
+  "neighbours_busy",
+]);
+
+const CODE_ONLY_REFUSAL: Readonly<Record<string, string>> = {
+  off: "Companion is switched off on this device.",
+  unavailable: "Companion is not available right now.",
+  no_cli: "Companion is not available right now.",
+  not_running: "Companion is not running on this device.",
+  not_yours: "Companion is not available right now.",
+  wrong_version: "Companion is not available right now.",
+  not_connected: "Keeper is not connected to Companion.",
+  revoked: "Companion access was revoked. Connect again in Settings.",
+};
+
+function sanitizeCodeOnlyError(raw: unknown): {
+  logError: Error;
+  refusal: string;
+  thrown: { code: string; reason?: string; message: string; retryable: boolean };
+} {
+  const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : null;
+  const code =
+    record !== null && typeof record.code === "string" && ALLOWED_CODE_ONLY_CODES.has(record.code)
+      ? record.code
+      : "open_refused";
+  const reason =
+    record !== null &&
+    typeof record.reason === "string" &&
+    ALLOWED_CODE_ONLY_REASONS.has(record.reason)
+      ? record.reason
+      : undefined;
+  const logError = new Error(reason === undefined ? code : `${code}/${reason}`);
+  logError.stack = undefined;
+  const refusal = (reason !== undefined ? CODE_ONLY_REFUSAL[reason] : undefined) ?? NOT_OPENED;
+  const retryable = record !== null && record.retryable === true;
+  return {
+    logError,
+    refusal,
+    thrown: {
+      code,
+      ...(reason === undefined ? {} : { reason }),
+      message: refusal,
+      retryable,
+    },
+  };
+}
+
 let turn = 0;
-let openingOneShot = false;
+let activeOneShot: { turn: number; actionId: number | null } | null = null;
 
 /**
  * Discard an in-flight one-shot Ask draft on watchdog expiry, failure, or companion disconnect:
  * advances the store turn fence so late native responses are ignored and clears pending opening
- * state without affecting unrelated draft workflows.
+ * state without affecting unrelated draft workflows or newer Ask actions.
  */
-export function discardPendingCompanionDraft(): void {
-  if (!openingOneShot) return;
+export function discardPendingCompanionDraft(actionId?: number): void {
+  if (activeOneShot === null) return;
+  if (actionId !== undefined && activeOneShot.actionId !== actionId) return;
   turn += 1;
-  openingOneShot = false;
-  setState({ opening: null, enters: false, last: withoutDraft(getState().last) });
+  activeOneShot = null;
+  // One-shot Ask drafts are never inserted into `last`, so never strip an unrelated draft in `last`.
+  setState({ opening: null, enters: false });
+}
+
+interface GoInsideOptions {
+  oneShotDraft?: boolean;
+  aboutRow?: boolean;
+  actionId?: number;
+  isCurrent?: () => boolean;
 }
 
 /** `where` is `null` where the view is on the screen already. */
@@ -404,11 +490,13 @@ async function goInside(
   target: CompanionTarget,
   enters: boolean,
   where: "stone" | "here" | null,
-  oneShotDraft = false,
+  { oneShotDraft = false, aboutRow = false, actionId, isCurrent }: GoInsideOptions = {},
 ): Promise<boolean> {
+  if (isCurrent?.() === false) return false;
+  const codeOnly = oneShotDraft || aboutRow;
   turn += 1;
   const mine = turn;
-  openingOneShot = oneShotDraft;
+  activeOneShot = oneShotDraft ? { turn: mine, actionId: actionId ?? null } : null;
   const named = names(target);
   const { last: before } = getState();
   setState({
@@ -424,20 +512,31 @@ async function goInside(
   try {
     const opened = await companionInsideOpen(target);
     if (mine === turn) {
-      openingOneShot = false;
-      if (opened) setState({ opening: null, last: withoutDraft(getState().last) });
-      else refuse(NOT_OPENED, oneShotDraft ? withoutDraft(before) : before, oneShotDraft);
+      if (activeOneShot?.turn === mine) activeOneShot = null;
+      if (opened) {
+        setState({
+          opening: null,
+          ...(oneShotDraft ? {} : { last: withoutDraft(getState().last) }),
+        });
+      } else {
+        refuse(NOT_OPENED, before, oneShotDraft);
+      }
     }
     return opened;
   } catch (raw: unknown) {
+    if (codeOnly) {
+      const safe = sanitizeCodeOnlyError(raw);
+      logFailure("companion.inside.open")(safe.logError);
+      if (mine === turn) {
+        if (activeOneShot?.turn === mine) activeOneShot = null;
+        refuse(safe.refusal, before, oneShotDraft);
+      }
+      throw safe.thrown;
+    }
     logFailure("companion.inside.open")(raw);
     if (mine === turn) {
-      openingOneShot = false;
-      refuse(
-        syncErrorMessage(raw, NOT_OPENED),
-        oneShotDraft ? withoutDraft(before) : before,
-        oneShotDraft,
-      );
+      if (activeOneShot?.turn === mine) activeOneShot = null;
+      refuse(syncErrorMessage(raw, NOT_OPENED), before, oneShotDraft);
     }
     throw raw;
   }
@@ -465,9 +564,34 @@ export interface CompanionOpening {
   enters?: boolean;
   /**
    * `true` for one-shot Ask-about-node drafts: never stored in `last` (excluded from `bringBack`,
-   * `detachCompanion`, and history replay) and discarded on failure, timeout, or disconnect.
+   * `detachCompanion`, and history replay), discarded by `actionId` on failure/timeout/disconnect,
+   * and logged with allowlisted codes only.
    */
   oneShotDraft?: boolean;
+  /** `true` for opening a verified live row from "Conversations about this" (code-only logging). */
+  aboutRow?: boolean;
+  /** Monotonic action id scoping a single one-shot Ask attempt. */
+  actionId?: number;
+  /** Checked immediately before invoking native IPC; returning `false` aborts without IPC or store turn. */
+  isCurrent?: () => boolean;
+}
+
+async function openSeparateWindow(
+  target: CompanionTarget,
+  codeOnly: boolean,
+  isCurrent?: () => boolean,
+): Promise<boolean> {
+  if (isCurrent?.() === false) return false;
+  try {
+    return await companionOpen(target);
+  } catch (raw: unknown) {
+    if (codeOnly) {
+      const safe = sanitizeCodeOnlyError(raw);
+      logFailure("companion.window.open")(safe.logError);
+      throw safe.thrown;
+    }
+    throw raw;
+  }
 }
 
 /**
@@ -476,16 +600,25 @@ export interface CompanionOpening {
  */
 export async function openCompanion(
   target: CompanionTarget = {},
-  { where, enters = true, oneShotDraft = false }: CompanionOpening = {},
+  {
+    where,
+    enters = true,
+    oneShotDraft = false,
+    aboutRow = false,
+    actionId,
+    isCurrent,
+  }: CompanionOpening = {},
 ): Promise<boolean> {
-  if (!opensHere()) return await companionOpen(target);
+  if (isCurrent?.() === false) return false;
+  const codeOnly = oneShotDraft || aboutRow;
+  if (!opensHere()) return await openSeparateWindow(target, codeOnly, isCurrent);
   // The companion itself, with its list, is the whole window's; the stone is for a conversation.
   const by = companionWhere();
   const at = where ?? (by === "stone" && !names(target) ? "here" : by);
   if (at === "window") {
     return where === undefined
-      ? await companionOpen(target)
-      : await chooseWindow(() => companionOpen(target));
+      ? await openSeparateWindow(target, codeOnly, isCurrent)
+      : await chooseWindow(() => openSeparateWindow(target, codeOnly, isCurrent));
   }
   if (where !== undefined) chooseInside(at, names(target));
   // Shown again as it was: the view stands there still, and nothing is loaded.
@@ -494,7 +627,7 @@ export async function openCompanion(
     goTo(at);
     return true;
   }
-  return await goInside(target, enters, at, oneShotDraft);
+  return await goInside(target, enters, at, { oneShotDraft, aboutRow, actionId, isCurrent });
 }
 
 /** A step back to a stone brings the conversation that stood on it: asked for once, and no draft with it. */
@@ -797,7 +930,7 @@ export function followCompanionInside(): () => void {
 /** Test-only: as a window that has heard nothing. */
 export function resetCompanionInsideForTest(state: Partial<CompanionInsideStore> = {}): void {
   turn += 1;
-  openingOneShot = false;
+  activeOneShot = null;
   anew = null;
   asked.clear();
   releaseWaiters.clear();

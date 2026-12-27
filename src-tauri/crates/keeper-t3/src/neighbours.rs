@@ -161,7 +161,9 @@ pub(crate) fn decode_projection(
         .get("thread")
         .filter(|value| value.is_object())
         .ok_or(CompanionError::Protocol)?;
-    let actual_thread_id = decode::text(thread_obj, "id").ok_or(CompanionError::Protocol)?;
+    let actual_thread_id = decode::text(thread_obj, "id")
+        .filter(|id| !id.is_empty())
+        .ok_or(CompanionError::Protocol)?;
     let actual_project_id =
         decode::text(thread_obj, "projectId").ok_or(CompanionError::Protocol)?;
     if actual_thread_id != expected_thread_id || actual_project_id != expected_project_id {
@@ -182,8 +184,12 @@ pub(crate) fn decode_projection(
             &mut partial,
         )
     };
-    let (note_tokens, explicit_subjects) =
-        extract_note_tokens_and_subjects(expected_thread_id, &recent_visible, &mut partial);
+    let (note_tokens, explicit_subjects) = extract_note_tokens_and_subjects(
+        expected_thread_id,
+        actual_thread_id,
+        &recent_visible,
+        &mut partial,
+    );
 
     Ok(NeighbourFacts {
         worktree,
@@ -728,26 +734,48 @@ pub(crate) enum DirectUserMessage<'a> {
 /// snapshot extractor (`neighbours.rs`) and the HTTP transcript decoder
 /// (`decode::transcript`).
 ///
-/// Requires matching envelope/source/item thread IDs, `visibility == "local"`,
-/// completed `user_message`, `createdBy == "user"`, `creationSource` in
-/// `{"web", "mobile"}`, present non-omitted `text`, and none of the five
-/// disqualifying provenance markers on envelope or item.
-pub(crate) fn direct_user_message<'a>(thread_id: &str, entry: &'a Value) -> DirectUserMessage<'a> {
-    if thread_id.is_empty() || !entry.is_object() {
+/// T3 protocol-2 wrapper schema contract (verified against recorded 0.1.17
+/// `http-transcript.json` and `ws-subscribe-thread-neighbours-populated.json`):
+/// - The enclosing envelope carries the thread identity (`envelope_thread_id`:
+///   `projection.thread.id` for snapshots, outer `threadId` for HTTP
+///   transcripts), which MUST be non-empty and equal to `expected_thread_id`.
+/// - Each `visibleTurnItems[]` / `items[]` wrapper carries `visibility`,
+///   `sourceThreadId`, and `item` (with `item.threadId`), and genuinely omits
+///   an entry-level `threadId` key in T3 0.1.17.
+/// - If an entry object DOES carry a `"threadId"` key (including `null` or any
+///   non-string), it MUST be a string matching `expected_thread_id`; null,
+///   malformed, or mismatched entry-level `threadId` values are rejected.
+/// - Requires `visibility == "local"`, `sourceThreadId == expected_thread_id`,
+///   `item.threadId == expected_thread_id`, completed `user_message`,
+///   `createdBy == "user"`, `creationSource` in `{"web", "mobile"}`, present
+///   non-omitted `text`, and none of the five disqualifying provenance markers
+///   on envelope or item.
+pub(crate) fn direct_user_message<'a>(
+    expected_thread_id: &str,
+    envelope_thread_id: &str,
+    entry: &'a Value,
+) -> DirectUserMessage<'a> {
+    if expected_thread_id.is_empty()
+        || envelope_thread_id.is_empty()
+        || envelope_thread_id != expected_thread_id
+        || !entry.is_object()
+    {
         return DirectUserMessage::NotDirectUser;
     }
     if decode::text(entry, "visibility") != Some("local")
-        || decode::text(entry, "sourceThreadId") != Some(thread_id)
-        || !entry
-            .get("threadId")
-            .is_none_or(|value| value.is_null() || value.as_str() == Some(thread_id))
+        || decode::text(entry, "sourceThreadId") != Some(expected_thread_id)
     {
         return DirectUserMessage::NotDirectUser;
+    }
+    if let Some(entry_tid) = entry.get("threadId") {
+        if entry_tid.as_str() != Some(expected_thread_id) {
+            return DirectUserMessage::NotDirectUser;
+        }
     }
     let Some(item) = entry.get("item").filter(|value| value.is_object()) else {
         return DirectUserMessage::NotDirectUser;
     };
-    if decode::text(item, "threadId") != Some(thread_id)
+    if decode::text(item, "threadId") != Some(expected_thread_id)
         || decode::text(item, "type") != Some("user_message")
         || decode::text(item, "status") != Some("completed")
         || decode::text(item, "createdBy") != Some("user")
@@ -770,7 +798,8 @@ pub(crate) fn direct_user_message<'a>(thread_id: &str, entry: &'a Value) -> Dire
 }
 
 fn extract_note_tokens_and_subjects(
-    thread_id: &str,
+    expected_thread_id: &str,
+    envelope_thread_id: &str,
     recent_visible: &[&Value],
     partial: &mut bool,
 ) -> (Vec<NeighbourNoteToken>, Vec<AboutSubjectLink>) {
@@ -784,14 +813,15 @@ fn extract_note_tokens_and_subjects(
         if examined_candidates >= limits::NEIGHBOUR_NOTE_TOKENS && *partial {
             break;
         }
-        let (item, msg_text) = match direct_user_message(thread_id, entry) {
-            DirectUserMessage::Text { item, text } => (item, text),
-            DirectUserMessage::OmittedOrMissingText => {
-                *partial = true;
-                continue;
-            }
-            DirectUserMessage::NotDirectUser => continue,
-        };
+        let (item, msg_text) =
+            match direct_user_message(expected_thread_id, envelope_thread_id, entry) {
+                DirectUserMessage::Text { item, text } => (item, text),
+                DirectUserMessage::OmittedOrMissingText => {
+                    *partial = true;
+                    continue;
+                }
+                DirectUserMessage::NotDirectUser => continue,
+            };
         if msg_text.len() > limits::NEIGHBOUR_USER_MESSAGE_BYTES {
             *partial = true;
             continue;

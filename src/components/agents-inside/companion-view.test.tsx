@@ -515,15 +515,43 @@ describe("when there is no conversation to show", () => {
 });
 
 describe("shared single-thread local observation in full-screen CompanionView (story 3.4)", () => {
-  it("excludes draft routes, observes a proven local conversation without registering PRs or raising shelf revision, and ignores linked rows", async () => {
+  it("excludes draft routes, observes a real PR without registering it in full screen, restores it cleanly on stone handoff, and ignores linked rows", async () => {
+    const { coreClient, resetCoreClientForTest } = await import("@/lib/core");
+    const { ConversationPlace } = await import("@/lib/places/conversation");
     const { getLocalObservationRevision, lookupPendingPull } = await import(
       "@/lib/places/conversation-neighbours"
     );
+    const { showPlaces } = await import("@/lib/places/published");
     const { companionStore } = await import("@/lib/stores/companion");
     const { companionLinked } = await import("../../../dev/companion-fixture");
 
-    await draw({ linked: companionLinked(Date.now()), others: true });
+    showPlaces([]);
+    await draw({
+      linked: companionLinked(Date.now()),
+      others: true,
+      children: <ConversationPlace />,
+    });
     await ready();
+
+    // Wrap the fixture Core client so `companion.neighbours` returns a REAL pull request payload.
+    const baseClient = coreClient();
+    const returnedPulls: Array<{ repository: string; number: number }> = [];
+    resetCoreClientForTest({
+      ...baseClient,
+      call: async (operation: string, input: unknown) => {
+        if (operation === "companion.neighbours") {
+          asked.push({ operation, input: (input ?? {}) as Record<string, unknown> });
+          const payload = {
+            nodes: [],
+            pulls: [{ repository: "tgorka/keeper", number: 42 }],
+            partial: false,
+          };
+          returnedPulls.push(...payload.pulls);
+          return payload;
+        }
+        return await baseClient.call(operation as never, input as never);
+      },
+    } as typeof baseClient);
 
     // Draft route (`threadId === null`): zero `companion.neighbours` calls!
     expect(inside.vm().threadId).toBeNull();
@@ -532,7 +560,8 @@ describe("shared single-thread local observation in full-screen CompanionView (s
     const revBefore = companionStore.getState().active?.revision;
     const obsBefore = getLocalObservationRevision();
 
-    // Opening a proven local thread observes it once without registering PRs or raising shelf revision.
+    // Opening a proven local thread observes it once with a real PR, registers ZERO PRs in full
+    // screen, and does not raise shelf revision.
     press(row(/^Offline tiles, /));
     await waitFor(() =>
       expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1),
@@ -542,13 +571,53 @@ describe("shared single-thread local observation in full-screen CompanionView (s
       threadId: "t-tiles",
     });
     await waitFor(() => expect(getLocalObservationRevision()).toBeGreaterThan(obsBefore));
+    expect(returnedPulls).toEqual([{ repository: "tgorka/keeper", number: 42 }]);
     expect(companionStore.getState().active?.revision).toBe(revBefore);
-    expect(lookupPendingPull("pr:tgorka/keeper#1")).toBeNull();
+    expect(lookupPendingPull("pr:tgorka/keeper#42")).toBeNull();
 
-    // Opening a linked-machine thread makes ZERO additional `companion.neighbours` calls.
+    // Switch full screen -> stone: adopts handoff with ZERO extra fetches and restores the real PR!
+    act(() => {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      showPlaces(["conversation"]);
+    });
+    await waitFor(() =>
+      expect(lookupPendingPull("pr:tgorka/keeper#42")?.url).toBe(
+        "https://github.com/tgorka/keeper/pull/42",
+      ),
+    );
+    expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1);
+
+    // Switch stone -> full screen: clears PR cleanly with ZERO extra fetches!
+    act(() => {
+      showPlaces([]);
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+    });
+    await ready();
+    expect(lookupPendingPull("pr:tgorka/keeper#42")).toBeNull();
+    expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1);
+
+    // Switch full screen -> stone again: restores the real PR cleanly!
+    act(() => {
+      primaryViewStore.setState({ view: RIVER_VIEW });
+      showPlaces(["conversation"]);
+    });
+    await waitFor(() =>
+      expect(lookupPendingPull("pr:tgorka/keeper#42")?.url).toBe(
+        "https://github.com/tgorka/keeper/pull/42",
+      ),
+    );
+    expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1);
+
+    // Return to full screen and open a linked-machine thread: ZERO additional calls!
+    act(() => {
+      showPlaces([]);
+      primaryViewStore.setState({ view: COMPANION_VIEW });
+    });
+    await ready();
     press(row(/^Graft the old pear trees, /));
     await waitFor(() => expect(inside.vm().threadId).toBe("t-graft"));
     await act(() => new Promise((done) => setTimeout(done, 40)));
     expect(asked.filter((c) => c.operation === "companion.neighbours")).toHaveLength(1);
+    expect(lookupPendingPull("pr:tgorka/keeper#42")).toBeNull();
   });
 });
