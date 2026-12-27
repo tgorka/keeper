@@ -164,6 +164,48 @@ pub fn can_get_token(
     }
 }
 
+/// Read-only equivalent of [`can_get_token`]: never validates or mutates the
+/// account session keychain item (uses caller-supplied in-memory
+/// `account_signed_in` instead of calling `session::identity` / `session::bound`,
+/// which can delete a mismatched keychain item).
+fn can_get_token_readonly(
+    platform: &dyn Platform,
+    source: &ForgeSource,
+    account_signed_in: bool,
+) -> bool {
+    match source.via {
+        TokenVia::DeviceFlow => has_connection(platform, source),
+        TokenVia::Broker => {
+            account_signed_in
+                || (source.own_via() == Some(TokenVia::DeviceFlow)
+                    && has_connection(platform, source))
+        }
+        TokenVia::AccountForge => false,
+    }
+}
+
+/// Strictly read-only equivalent of [`token_origins`] for live settings preview
+/// (Story S2): uses the caller's in-memory `account_signed_in` state and never
+/// invokes `session::identity` or deletes any keychain item.
+pub fn token_origins_readonly(
+    platform: &dyn Platform,
+    descriptor: Option<&AccountDescriptor>,
+    account_signed_in: bool,
+    builtin_github_client_id: Option<&str>,
+) -> Vec<(String, String)> {
+    sources(descriptor, builtin_github_client_id)
+        .into_iter()
+        .filter(|source| {
+            source.via != TokenVia::AccountForge
+                && can_get_token_readonly(platform, source, account_signed_in)
+        })
+        .filter_map(|source| {
+            let origin = source.origin()?;
+            Some((source.id, origin))
+        })
+        .collect()
+}
+
 /// `(source id, web_base origin)` of every source a pulled `forge:<id>` may
 /// bind a drive to here (`settings_sync::Catalog::forge_origins`): one this
 /// device can get a token from. A value naming any other stays unapplied,
@@ -224,6 +266,34 @@ mod tests {
         assert_eq!(
             token_origins(&signed_in, Some(&d), None),
             [("github".to_owned(), "https://github.com".to_owned())]
+        );
+    }
+
+    #[test]
+    fn token_origins_readonly_never_deletes_mismatched_keychain_session() {
+        let extra = r#", "github_broker": { "url": "https://b.acme.dev" }"#;
+        let platform = testing::FakePlatform::default();
+        let d = testing::signed_in_account(&platform, extra);
+        // Replace the stored session with a mismatched account_id/issuer that
+        // `session::identity` -> `session::bound` would delete.
+        let session_key = crate::org_account::session::session_key(&d.id);
+        let mismatched = r#"{"account_id":"other-account","issuer":"https://other.example","sub":"u1","access_token":"tok"}"#;
+        platform
+            .keychain_set(&session_key, mismatched)
+            .expect("seed mismatched");
+
+        assert!(token_origins_readonly(&platform, Some(&d), false, None).is_empty());
+        assert_eq!(
+            token_origins_readonly(&platform, Some(&d), true, None),
+            [("github".to_owned(), "https://github.com".to_owned())]
+        );
+        assert_eq!(
+            platform
+                .keychain_get(&session_key)
+                .expect("read keychain")
+                .as_deref(),
+            Some(mismatched),
+            "token_origins_readonly must never delete or mutate keychain sessions"
         );
     }
 }

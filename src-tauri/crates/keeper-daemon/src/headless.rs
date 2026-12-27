@@ -1389,6 +1389,7 @@ impl Headless {
                     hq.hq(),
                     Arc::clone(&store),
                     data_dir.clone(),
+                    Arc::clone(&window_host.opt_in_gate),
                     inner_quit.subscribe(),
                 ),
             ));

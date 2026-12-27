@@ -156,9 +156,78 @@ fn content_id(bytes: &[u8]) -> String {
 
 /// This device's id among the person's; `None` without an account, or before the
 /// account has a record of it.
+///
+/// In daemon mode, asks `keeperd` via window-only `account_settings_bound_device`
+/// so fresh daemon installs bound by `keeperd` (with no `account.<id>.device_id`
+/// row in `keeper.db`) and adopted bindings work immediately. In embedded mode,
+/// prefers the live `settings_devices` binding on the open personal domain
+/// replica before falling back to `keeper.db`'s cached binding.
 fn this_device(dir: &Path) -> Option<String> {
     let account = crate::account_ipc::descriptor()?.id;
-    crate::account_move::bound_id(dir, &account)
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if crate::hq_ipc::in_daemon_mode() {
+        return match crate::relay::call_blocking_as::<Option<String>>(
+            "account_settings_bound_device",
+            serde_json::json!({}),
+        ) {
+            Ok(Some(id)) if !id.trim().is_empty() => Some(id),
+            _ => None,
+        };
+    }
+    if let Some(hq) = crate::hq_ipc::service() {
+        let personal = hq
+            .domains()
+            .borrow()
+            .domains
+            .iter()
+            .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+            .map(|entry| entry.name.clone());
+        if let Some(link) = personal.and_then(|d| hq.domain_link(&d).or_else(|| hq.domain_here(&d)))
+        {
+            let granted = link
+                .source
+                .replica
+                .granted(keeper_settings::records::VALUES, "settings_owner")
+                .unwrap_or_default();
+            if granted.iter().any(|owner| owner == &link.source.actor) {
+                return keeper_settings::device::devices(
+                    link.source.replica.as_ref(),
+                    &link.source.actor,
+                )
+                .ok()
+                .and_then(|rows| {
+                    rows.into_iter()
+                        .find(|row| row.client_id == link.source.client)
+                        .map(|row| row.device_id)
+                });
+            }
+        }
+    }
+    if let Some(id) = crate::account_move::bound_id(dir, &account) {
+        return Some(id);
+    }
+    keeper_core::org_account::settings_sync::read_keeper_db_readonly(
+        dir,
+        &[
+            "account.settings_preview_opt_in",
+            "account.settings_bound_device_id",
+        ],
+    )
+    .ok()
+    .and_then(|snap| {
+        let opted_in = snap
+            .settings
+            .get("account.settings_preview_opt_in")
+            .is_some_and(|v| v.trim() == "1");
+        if opted_in {
+            snap.settings
+                .get("account.settings_bound_device_id")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        }
+    })
 }
 
 /// One drive as it was read: [`keeper_daemon::window::arrivals::ArrivalsDrive`], which
@@ -184,6 +253,7 @@ mod drives {
     /// The person's own drives on this Mac; with `recordings`, what arrived in those
     /// it is named for, and what each of `folders` holds.
     pub(super) fn read(
+        dir: Option<&std::path::Path>,
         device: &str,
         recordings: bool,
         folders: Vec<(String, String)>,
@@ -193,7 +263,7 @@ mod drives {
             recordings,
             folders,
         };
-        let read = asked(&ask)?.into_iter().map(|of| Drive {
+        let read = asked(dir, &ask)?.into_iter().map(|of| Drive {
             id: of.id,
             name: of.name,
             folder: of.folder,
@@ -205,7 +275,10 @@ mod drives {
         Ok(read.collect())
     }
 
-    fn asked(ask: &ArrivalsAsk) -> Result<Vec<ArrivalsDrive>, String> {
+    fn asked(
+        dir: Option<&std::path::Path>,
+        ask: &ArrivalsAsk,
+    ) -> Result<Vec<ArrivalsDrive>, String> {
         if crate::hq_ipc::in_daemon_mode() {
             let args = serde_json::to_value(ask).map_err(|error| error.to_string())?;
             return crate::relay::call_blocking_as("arrivals_read", args)
@@ -214,10 +287,12 @@ mod drives {
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
-        arrivals::read(&service, open, ask)
+        let allow_subscribe = dir.is_some_and(|d| !crate::account_move::preview_opted_out(d));
+        arrivals::read_with_subscribe(&service, open, ask, allow_subscribe)
     }
 
     pub(super) fn say(
+        dir: &std::path::Path,
         device: &str,
         drive: &str,
         transcribes: bool,
@@ -234,7 +309,16 @@ mod drives {
         let service = crate::hq_ipc::service()
             .ok_or_else(|| crate::hq_ipc::unavailable_sentence().to_owned())?;
         let open = |domain: &str| crate::files_readonly_ipc::read_here(&service, domain);
-        arrivals::say(&service, open, device, drive, transcribes, now_ms)
+        let allow_subscribe = !crate::account_move::preview_opted_out(dir);
+        arrivals::say_with_subscribe(
+            &service,
+            open,
+            device,
+            drive,
+            transcribes,
+            now_ms,
+            allow_subscribe,
+        )
     }
 }
 
@@ -244,6 +328,7 @@ mod drives {
     use super::Drive;
 
     pub(super) fn read(
+        _dir: Option<&std::path::Path>,
         _device: &str,
         _recordings: bool,
         _folders: Vec<(String, String)>,
@@ -252,6 +337,7 @@ mod drives {
     }
 
     pub(super) fn say(
+        _dir: &std::path::Path,
         _device: &str,
         _drive: &str,
         _transcribes: bool,
@@ -336,7 +422,7 @@ fn power() -> Option<bool> {
 
 /// Whether the drive is still named for this Mac.
 pub(crate) fn is_still_ours(of: &Arriving) -> bool {
-    match drives::read(&of.device, false, Vec::new()) {
+    match drives::read(None, &of.device, false, Vec::new()) {
         Ok(drives) => drives.iter().any(|drive| {
             drive.id == of.drive && transcriber::named(&drive.words) == Some(of.device.as_str())
         }),
@@ -370,7 +456,7 @@ fn round(app: &AppHandle) -> Result<(), String> {
             .map(|wrote| (wrote.drive.clone(), wrote.folder.clone()))
             .collect()
     });
-    let mut drives = drives::read(&device, true, folders)?;
+    let mut drives = drives::read(Some(&dir), &device, true, folders)?;
     take_away(&dir, &drives);
 
     let free = || {
@@ -425,7 +511,7 @@ fn round(app: &AppHandle) -> Result<(), String> {
                 return Ok(());
             }
             // Its rows may have moved on while it came: only what they name is heard.
-            let whole = drives::read(&device, true, Vec::new())?
+            let whole = drives::read(Some(&dir), &device, true, Vec::new())?
                 .into_iter()
                 .filter(|one| one.id == drive)
                 .flat_map(|one| one.arrivals.unwrap_or_default())
@@ -606,7 +692,7 @@ fn settings_vm(dir: &Path) -> ArrivalsVm {
     let Some(device) = this_device(dir) else {
         return refused(NOT_BOUND);
     };
-    match drives::read(&device, false, Vec::new()) {
+    match drives::read(Some(dir), &device, false, Vec::new()) {
         Ok(drives) => ArrivalsVm {
             drives: drives
                 .into_iter()
@@ -645,7 +731,7 @@ pub async fn transcription_arrivals_set(
     jobs::off_main(move || {
         let dir = jobs::data_dir(platform.as_ref())?;
         let device = this_device(&dir).ok_or_else(|| jobs::refused(NOT_BOUND))?;
-        drives::say(&device, &profile_id, here, now_ms()).map_err(jobs::refused)?;
+        drives::say(&dir, &device, &profile_id, here, now_ms()).map_err(jobs::refused)?;
         if here {
             come_back(Duration::from_secs(2));
         } else {

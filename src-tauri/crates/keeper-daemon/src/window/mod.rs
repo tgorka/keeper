@@ -69,6 +69,9 @@ pub struct WindowHost {
     /// The latest resolved `settings/keeper.toml` layer from `keeperd`'s `Hq`,
     /// streamed to the window over `drive_settings`.
     pub(crate) drive_settings: tokio::sync::watch::Sender<Option<keeper_core::config::DriveLayers>>,
+    /// Serializes Story S2 opt-in, opt-out, and background follower binding
+    /// so `set_opt_in` and `follow_opt_in` never interleave or race opt-out.
+    pub(crate) opt_in_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The window's uploads in keeperd (the security review): each runs on a
@@ -213,6 +216,7 @@ impl WindowHost {
             uploads: Uploads::default(),
             held_moved: tokio::sync::watch::channel(0).0,
             drive_settings: tokio::sync::watch::channel(keeper_core::config::drive_layers()).0,
+            opt_in_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 

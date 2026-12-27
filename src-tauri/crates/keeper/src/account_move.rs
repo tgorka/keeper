@@ -97,12 +97,47 @@ pub(crate) fn clear_seeded(data_dir: &Path, account_id: &str) {
     }
 }
 
+/// Whether Story S2 preview/opt-out control (`account.settings_preview_opt_in`
+/// set to `"1"` or `"0"`) is active on this device. While active, the legacy
+/// embedded `account_move` watcher and converge paths MUST neither subscribe
+/// `settings_owner` nor apply `settings_values` behind the S2 gate.
+pub(crate) fn preview_gate_active(data_dir: &Path) -> bool {
+    match keeper_core::org_account::settings_sync::read_keeper_db_readonly(
+        data_dir,
+        &["account.settings_preview_opt_in"],
+    ) {
+        Ok(snap) => snap
+            .settings
+            .get("account.settings_preview_opt_in")
+            .is_some_and(|v| matches!(v.trim(), "0" | "1")),
+        Err(_) => true,
+    }
+}
+
+/// Whether the user explicitly opted out of `settings_owner` pull on this
+/// device (`account.settings_preview_opt_in == "0"`).
+pub(crate) fn preview_opted_out(data_dir: &Path) -> bool {
+    match keeper_core::org_account::settings_sync::read_keeper_db_readonly(
+        data_dir,
+        &["account.settings_preview_opt_in"],
+    ) {
+        Ok(snap) => snap
+            .settings
+            .get("account.settings_preview_opt_in")
+            .is_some_and(|v| v.trim() == "0"),
+        Err(_) => true,
+    }
+}
+
 /// Cheap readiness check for the `Hq::changes()` watcher: returns `true` only
 /// when `account_id` still needs either its initial move or its one-time
 /// template seeding AND the required replica grants have arrived. When no
 /// general domain exists yet, returns `false` once moved so unrelated replica
 /// ticks never trigger redundant syncs.
 pub(crate) fn seed_work_ready(hq: &Hq, data_dir: &Path, account_id: &str) -> bool {
+    if preview_gate_active(data_dir) {
+        return false;
+    }
     if has_seeded(data_dir, account_id) {
         return false;
     }
@@ -364,6 +399,9 @@ pub(crate) fn records(
     sub: &str,
     slug: &str,
 ) {
+    if preview_gate_active(data_dir) {
+        return;
+    }
     let Some(hq) = crate::hq_ipc::service() else {
         return;
     };
@@ -630,6 +668,8 @@ pub(crate) fn forget(data_dir: &Path, account_id: &str) {
         bridge::base_key(account_id),
         bound_key(account_id),
         seed::marker(account_id),
+        "account.settings_bound_device_id".to_owned(),
+        "account.settings_preview_machine".to_owned(),
     ] {
         if let Err(error) = registry::delete_setting(data_dir, &key) {
             tracing::warn!(%error, %key, "account: the previous person's move state stayed");
@@ -654,6 +694,9 @@ pub(crate) fn step(
     account_id: &str,
     sub: &str,
 ) -> Option<MovedFacts> {
+    if preview_gate_active(data_dir) {
+        return None;
+    }
     let hq = crate::hq_ipc::service()?;
     let linked = link(&hq, data_dir, account_id, sub, slug)?;
     let catalog = catalog_of(platform, data_dir, account_id, None)?;

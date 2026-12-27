@@ -1081,6 +1081,7 @@ enum Command {
     /// Commit, then set the refusals of the earlier commits aside by it.
     Mutate(Vec<Mutation>, Vec<String>, Reply<String>),
     Subscribe(Unit, Reply<()>),
+    Unsubscribe(Unit, Reply<()>),
     SetWindow(WindowBase, Vec<String>, Reply<()>),
     WindowState(WindowBase, Reply<WindowState>),
     SetPresence {
@@ -1402,6 +1403,25 @@ impl Owner {
                     .subscribe(unit.scopes)
                     .map(|_| ())
                     .map_err(ReplicaError::Client);
+                let _ = reply.send(outcome);
+            }
+            Command::Unsubscribe(unit, reply) => {
+                let outcome = (|| -> Result<(), ReplicaError> {
+                    let units = self.client.units().map_err(ReplicaError::Client)?;
+                    let mut removed = false;
+                    for record in units {
+                        if record.scopes == unit.scopes && record.explicit {
+                            self.client
+                                .unsubscribe(&record.id)
+                                .map_err(ReplicaError::Client)?;
+                            removed = true;
+                        }
+                    }
+                    if removed {
+                        self.dirty = true;
+                    }
+                    Ok(())
+                })();
                 let _ = reply.send(outcome);
             }
             Command::SetWindow(base, units, reply) => {
@@ -2493,6 +2513,10 @@ impl Replica for SyncularReplica {
 
     fn subscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
         self.ask(|reply| Command::Subscribe(unit, reply))
+    }
+
+    fn unsubscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+        self.ask(|reply| Command::Unsubscribe(unit, reply))
     }
 
     fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
@@ -4987,5 +5011,57 @@ pub(crate) mod tests {
         owner.absorb_changes();
         assert_eq!(owner.rows, base_rows + 4);
         owner.stop();
+    }
+
+    #[test]
+    fn unsubscribe_releases_explicit_unit_persisted_across_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = linked(dir.path(), 9);
+        let unit = Unit::of("settings_owner", "ana");
+
+        let (wake, _woken) = mpsc::channel();
+        let mut owner = Owner::open(&spec, Arc::new(AtomicBool::new(true)), wake).expect("open");
+        ask(&mut owner, |reply| Command::Subscribe(unit.clone(), reply));
+        assert!(
+            owner
+                .client
+                .units()
+                .expect("units after subscribe")
+                .iter()
+                .any(|u| u.scopes == unit.scopes && u.explicit),
+            "subscribed unit should be registered explicitly"
+        );
+        ask(&mut owner, |reply| {
+            Command::Unsubscribe(unit.clone(), reply)
+        });
+        assert!(
+            !owner
+                .client
+                .units()
+                .expect("units after unsubscribe")
+                .iter()
+                .any(|u| u.scopes == unit.scopes),
+            "unsubscribed unit must leave _syncular_units"
+        );
+        // Unsubscribing an absent unit is idempotent.
+        ask(&mut owner, |reply| {
+            Command::Unsubscribe(unit.clone(), reply)
+        });
+        owner.stop();
+
+        // Reopen the SQLite replica and verify the unit stays absent across restarts.
+        let (wake2, _woken2) = mpsc::channel();
+        let mut reopened =
+            Owner::open(&spec, Arc::new(AtomicBool::new(true)), wake2).expect("reopen");
+        assert!(
+            !reopened
+                .client
+                .units()
+                .expect("units after reopen")
+                .iter()
+                .any(|u| u.scopes == unit.scopes),
+            "unsubscribed unit must stay absent across replica reopen"
+        );
+        reopened.stop();
     }
 }

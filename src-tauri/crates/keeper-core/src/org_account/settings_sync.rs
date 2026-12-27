@@ -956,6 +956,153 @@ pub fn listening_off(device_file: &Values, stored_wake: Option<&str>) -> bool {
         && stored_wake != Some("1")
 }
 
+/// Strictly read-only snapshot of `keeper.db`'s `settings` and `bot_providers`
+/// rows for live preview (Story S2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadOnlyKeeperDb {
+    /// Stored values for every synced key, the two credential-source families,
+    /// and any caller-requested `extra_keys`.
+    pub settings: BTreeMap<String, String>,
+    /// Readable `(provider_id, ProviderRef)` pairs from `bot_providers`, in
+    /// deterministic `(created_ms, id)` order (unknown kinds skipped).
+    pub providers: Vec<(String, ProviderRef)>,
+}
+
+/// Reads synced settings, requested `extra_keys`, and `bot_providers` directly
+/// from `data_dir/keeper.db` using `SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_NOFOLLOW`
+/// with **zero** directory creation, **zero** WAL pragmas, and **zero** DDL or
+/// schema migrations.
+///
+/// Returns an empty [`ReadOnlyKeeperDb`] when `keeper.db` does not exist yet
+/// or when a table has not been created yet.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Internal`] if `keeper.db` is a symbolic link or
+/// non-regular file, or if opening/querying it read-only fails.
+pub fn read_keeper_db_readonly(
+    data_dir: &Path,
+    extra_keys: &[&str],
+) -> Result<ReadOnlyKeeperDb, CoreError> {
+    use rusqlite::{Connection, OpenFlags};
+
+    let db_path = data_dir.join("keeper.db");
+    match std::fs::symlink_metadata(&db_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadOnlyKeeperDb::default());
+        }
+        Err(error) => {
+            return Err(CoreError::Internal(format!(
+                "could not inspect {}: {error}",
+                db_path.display()
+            )));
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            return Err(CoreError::Internal(format!(
+                "{}: symbolic link or non-regular file refused",
+                db_path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+
+    let conn = Connection::open_with_flags(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| CoreError::Internal(format!("could not open keeper.db read-only: {error}")))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|error| {
+            CoreError::Internal(format!("could not set keeper.db busy timeout: {error}"))
+        })?;
+
+    let table_exists = |name: &str| -> Result<bool, CoreError> {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+            rusqlite::params![name],
+            |row| row.get(0),
+        )
+        .map_err(|error| CoreError::Internal(format!("could not read keeper.db schema: {error}")))
+    };
+
+    let mut out = ReadOnlyKeeperDb::default();
+
+    if table_exists("settings")? {
+        let mut stmt = conn
+            .prepare("SELECT value FROM settings WHERE key = ?1")
+            .map_err(|error| {
+                CoreError::Internal(format!("could not prepare settings read: {error}"))
+            })?;
+        let mut keys: Vec<&str> = synced_keys(SyncedFile::Shared)
+            .chain(synced_keys(SyncedFile::Device))
+            .collect();
+        keys.extend_from_slice(extra_keys);
+        for key in keys {
+            if out.settings.contains_key(key) {
+                continue;
+            }
+            let value = stmt
+                .query_row(rusqlite::params![key], |row| row.get::<_, String>(0))
+                .map(Some)
+                .or_else(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(CoreError::Internal(format!(
+                        "could not read setting: {other}"
+                    ))),
+                })?;
+            if let Some(value) = value {
+                out.settings.insert(key.to_owned(), value);
+            }
+        }
+        let mut prefix_stmt = conn
+            .prepare("SELECT key, value FROM settings WHERE substr(key, 1, length(?1)) = ?1")
+            .map_err(|error| {
+                CoreError::Internal(format!("could not prepare prefix settings read: {error}"))
+            })?;
+        for prefix in [SYNC_CREDENTIAL_PREFIX, BOTS_CREDENTIAL_PREFIX] {
+            let rows: Vec<(String, String)> = prefix_stmt
+                .query_map(rusqlite::params![prefix], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .and_then(Iterator::collect)
+                .map_err(|error| {
+                    CoreError::Internal(format!("could not read prefix settings: {error}"))
+                })?;
+            out.settings.extend(rows);
+        }
+    }
+
+    if table_exists("bot_providers")? {
+        let mut stmt = conn
+            .prepare("SELECT id, kind, base_url FROM bot_providers ORDER BY created_ms ASC, id ASC")
+            .map_err(|error| {
+                CoreError::Internal(format!("could not prepare provider read: {error}"))
+            })?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .and_then(Iterator::collect)
+            .map_err(|error| {
+                CoreError::Internal(format!("could not read bot_providers: {error}"))
+            })?;
+        for (id, kind_text, base_url) in rows {
+            if let Some(kind) = providers::ProviderKind::from_registry_str(&kind_text) {
+                out.providers
+                    .push((id, ProviderRef::new(kind.as_registry_str(), &base_url)));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
 /// The `settings` table's own rows for every synced key, both files, the
 /// credential-source families included — the snapshot a merge's local side
 /// is read from, keyed as the table keys them.
@@ -2499,5 +2646,86 @@ mod move_sides_tests {
 
         assert!(got_local.is_empty());
         assert_eq!(got_base, base_map);
+    }
+
+    #[test]
+    fn read_keeper_db_readonly_creates_nothing_and_does_not_modify_existing_db() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let missing = root.path().join("does-not-exist-yet");
+        let empty = read_keeper_db_readonly(&missing, &["account.settings_preview_opt_in"])
+            .expect("missing dir reads empty");
+        assert!(empty.settings.is_empty());
+        assert!(empty.providers.is_empty());
+        assert!(
+            !missing.exists(),
+            "read_keeper_db_readonly must never create missing directories or files"
+        );
+
+        let dir = tempfile::tempdir().expect("populated dir");
+        registry::set_setting(dir.path(), "favorites_collapsed", "true").expect("set synced");
+        registry::set_setting(dir.path(), "account.settings_preview_opt_in", "1")
+            .expect("set extra");
+        registry::set_setting(dir.path(), "bots.provider_credential_source.p1", "account")
+            .expect("set cred");
+        store::insert_provider(
+            dir.path(),
+            &providers::Provider {
+                id: "p1".to_owned(),
+                kind: providers::ProviderKind::OpenAi,
+                name: "Primary".to_owned(),
+                base_url: "https://api.example.test/v1".to_owned(),
+                created_ms: 100,
+            },
+        )
+        .expect("insert provider");
+
+        let db_path = dir.path().join("keeper.db");
+        let bytes_before = std::fs::read(&db_path).expect("bytes before");
+        let snap = read_keeper_db_readonly(dir.path(), &["account.settings_preview_opt_in"])
+            .expect("readonly snapshot");
+        assert_eq!(
+            snap.settings.get("favorites_collapsed").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            snap.settings
+                .get("account.settings_preview_opt_in")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            snap.settings
+                .get("bots.provider_credential_source.p1")
+                .map(String::as_str),
+            Some("account")
+        );
+        assert_eq!(snap.providers.len(), 1);
+        assert_eq!(snap.providers[0].0, "p1");
+        assert_eq!(
+            snap.providers[0].1.reference(),
+            "provider:openai:https://api.example.test/v1"
+        );
+        assert_eq!(
+            std::fs::read(&db_path).expect("bytes after"),
+            bytes_before,
+            "keeper.db bytes must remain untouched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_keeper_db_readonly_refuses_symlinked_db() {
+        let dir = tempfile::tempdir().expect("dir");
+        let outside = tempfile::tempdir().expect("outside");
+        registry::set_setting(outside.path(), "favorites_collapsed", "true").expect("seed");
+        std::os::unix::fs::symlink(
+            outside.path().join("keeper.db"),
+            dir.path().join("keeper.db"),
+        )
+        .expect("symlink");
+        assert!(
+            read_keeper_db_readonly(dir.path(), &[]).is_err(),
+            "symlinked keeper.db must be refused"
+        );
     }
 }

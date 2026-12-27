@@ -1658,6 +1658,15 @@ fn evaluate_preference(inp: EvalInput<'_>) -> (DiffOutcome, String) {
                 );
             }
             if inp.in_pending_set {
+                if is_catalog_translated(inp.bare)
+                    && (!inp.catalog_translated || inp.untranslated_local)
+                {
+                    return (
+                        DiffOutcome::RequiresApproval,
+                        "Pending local catalog reference could not be translated to a portable account reference; stays local and would not push."
+                            .to_owned(),
+                    );
+                }
                 if let Err(refusal) = validate_outbound(inp.bare, local) {
                     return refusal;
                 }
@@ -2967,5 +2976,55 @@ mod tests {
             .find(|e| e.key == "notes.active_vault")
             .expect("notes.active_vault entry");
         assert_eq!(notes_entry.outcome, DiffOutcome::RequiresApproval);
+
+        // Pending local-only catalog key whose local translation failed (no
+        // remote record yet) must NOT predict WouldPushToAccount — records.rs
+        // returns Written::StaysHere when translation fails.
+        let mut pending_untranslated = LocalSnapshot {
+            keeper_settings: BTreeMap::from([(
+                "notes.active_vault".to_owned(),
+                "files-deadbeef".to_owned(),
+            )]),
+            pending_changed: BTreeSet::from(["notes.active_vault".to_owned()]),
+            catalog_translated: true,
+            untranslated_local_keys: BTreeSet::from(["notes.active_vault".to_owned()]),
+            device_id: Some("dev-1".to_owned()),
+            ..LocalSnapshot::default()
+        };
+        let pending_report = diff(
+            &pending_untranslated,
+            &[],
+            FirstSyncPolicy::AccountWinsDefault,
+            RedactionMode::Strict,
+        );
+        let pending_entry = pending_report
+            .entries
+            .iter()
+            .find(|e| e.key == "notes.active_vault")
+            .expect("pending notes.active_vault entry");
+        assert_eq!(pending_entry.outcome, DiffOutcome::RequiresApproval);
+        assert!(
+            pending_report
+                .entries
+                .iter()
+                .all(|e| e.outcome != DiffOutcome::WouldPushToAccount),
+            "untranslated local catalog key must never predict WouldPushToAccount"
+        );
+        // Same if catalog was not translated at all (offline preview).
+        pending_untranslated.catalog_translated = false;
+        pending_untranslated.untranslated_local_keys.clear();
+        let offline_pending = diff(
+            &pending_untranslated,
+            &[],
+            FirstSyncPolicy::AccountWinsDefault,
+            RedactionMode::Strict,
+        );
+        assert!(
+            offline_pending
+                .entries
+                .iter()
+                .all(|e| e.outcome != DiffOutcome::WouldPushToAccount),
+            "untranslated offline pending catalog key must never predict WouldPushToAccount"
+        );
     }
 }

@@ -362,8 +362,8 @@ async fn daemon_mode_does_not_apply_account_settings_from_device_a_to_device_b()
         "PROVEN GAP: B's replica holds 0 settings_values before arrivals_read"
     );
 
-    // 2. First `arrivals_read` subscribes `settings_owner` opportunistically
-    //    (`arrivals.rs:73`) and refuses because the grant hasn't pulled yet.
+    // 2. Unopted `arrivals_read` MUST refuse WITHOUT subscribing `settings_owner`
+    //    (Story S2: unopted daemon never pulls `settings_owner` opportunistically).
     let ask = serde_json::to_value(crate::window::arrivals::ArrivalsAsk {
         device: DEVICE_B_ID.to_owned(),
         recordings: false,
@@ -372,17 +372,46 @@ async fn daemon_mode_does_not_apply_account_settings_from_device_a_to_device_b()
     .expect("ask json");
     let refused_first = call(&channel_b, "arrivals_read", ask.clone())
         .await
-        .expect_err("first arrivals_read refuses before grant pulls");
+        .expect_err("unopted arrivals_read refuses without subscribing");
     assert!(
         refused_first["detail"]
             .as_str()
             .unwrap_or_default()
             .contains("which of your devices transcribes"),
-        "expected NOT_KNOWN on first call, got {refused_first}"
+        "expected NOT_KNOWN on unopted call, got {refused_first}"
     );
 
-    // 3. POSITIVE CONTROL: sync B's replica now that `arrivals_read` subscribed
-    //    `settings_owner` -> all 7 rows DO arrive over the same Hub!
+    // Syncing after unopted `arrivals_read` MUST STILL pull 0 settings rows!
+    sync_b();
+    assert!(
+        link_b
+            .source
+            .replica
+            .granted(VALUES, "settings_owner")
+            .expect("granted after unopted arrivals_read")
+            .is_empty(),
+        "unopted arrivals_read must NOT subscribe settings_owner"
+    );
+    let rows_unopted = link_b
+        .source
+        .replica
+        .query(
+            "SELECT id FROM settings_values WHERE owner_actor = ?1",
+            &[json!(ACTOR)],
+        )
+        .expect("query settings_values after unopted arrivals");
+    assert!(
+        rows_unopted.is_empty(),
+        "unopted device must pull 0 settings_values rows even after arrivals_read + sync"
+    );
+
+    // 3. POSITIVE CONTROL: once `settings_owner` is explicitly subscribed on
+    //    B's replica and synced, all 7 rows DO arrive over the same Hub!
+    link_b
+        .source
+        .replica
+        .subscribe(keeper_ports::Unit::of("settings_owner", ACTOR))
+        .expect("explicit test subscribe");
     sync_b();
     let granted_after = link_b
         .source
@@ -392,7 +421,7 @@ async fn daemon_mode_does_not_apply_account_settings_from_device_a_to_device_b()
     assert_eq!(
         granted_after,
         vec![ACTOR.to_owned()],
-        "positive control: settings_owner is now granted after arrivals_read + sync"
+        "positive control: settings_owner is now granted after explicit subscribe + sync"
     );
     let rows_after = link_b
         .source
@@ -725,12 +754,32 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
     keeper_core::registry::set_setting(dir_b.path(), "sync.list_folded", "5")
         .expect("seed sync.list_folded");
 
-    let (headless_b, _hq_b, opened_b) =
+    let (headless_b, hq_b, opened_b) =
         start_keeperd_for_alpha(dir_b.path(), hub.clone(), &[]).await;
     let channel_b = attach(&headless_b, report()).await;
 
+    // Seed a replica-listed `files_head` drive `"notes"` on the Hub with NO
+    // local folder on disk so daemon catalog resolution proves it reads
+    // `files_head` read-only (matching embedded `files_drives::references_in`)
+    // without ever opening `Files::new` or `local.db`.
+    let mut files_head = serde_json::Map::new();
+    files_head.insert("id".into(), Value::String(DOMAIN.into()));
+    files_head.insert("domain".into(), Value::String(DOMAIN.into()));
+    files_head.insert(
+        "drives".into(),
+        json!([{"name": "notes", "root_id": "root-notes-1"}]),
+    );
+    hub.put("files_head", files_head);
+
     // 1. Default (unopted) live preview MUST NOT subscribe, bind, copy files,
     //    or mutate `keeper.db` / `wire/state.db`.
+    let bound_before = call(&channel_b, "account_settings_bound_device", json!({}))
+        .await
+        .expect("bound_device before opt-in");
+    assert!(
+        bound_before.is_null(),
+        "unopted device must report null bound device, got {bound_before}"
+    );
     let keeper_db_before =
         std::fs::read(dir_b.path().join("keeper.db")).expect("read keeper.db before");
     let unopted_val = call(
@@ -784,9 +833,10 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
         keeper_runtime_api::ErrorCode::InvalidArgument
     );
 
-    // 3. Explicit opt-in subscribes `settings_owner`, then after pull binds
-    //    `settings_devices` with the provided machine fingerprint while
-    //    applying ZERO `settings_values`.
+    // 3. Explicit opt-in subscribes `settings_owner` and returns
+    //    `WaitingForGrant`; then after `sync_now()`, the background
+    //    `follow_opt_in` task MUST AUTONOMOUSLY bind `settings_devices`
+    //    (NO second opt-in call!) while applying ZERO `settings_values`.
     let fp = "a".repeat(64);
     let opt_in_val = call(
         &channel_b,
@@ -799,48 +849,45 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
     assert!(opt_in.opted_in);
     assert!(matches!(
         opt_in.status,
-        OptInBindStatus::WaitingForGrant { .. } | OptInBindStatus::Bound { .. }
+        OptInBindStatus::WaitingForGrant { .. }
     ));
 
-    // Sync B's replica so the Hub delivers the `settings_owner` grant + rows.
-    for rep in opened_b
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    {
-        rep.sync_now();
-    }
+    // Also subscribe `domain` on B's replica so `files_head` pulls into B.
+    let link_b = hq_b.domain_link(DOMAIN).expect("link b");
+    link_b
+        .source
+        .replica
+        .subscribe(keeper_ports::Unit::of("domain", DOMAIN))
+        .expect("subscribe domain for files_head");
 
-    // Complete binding (either via follower wake or direct idempotent opt-in call).
-    let bound_val = call(
-        &channel_b,
-        "account_settings_preview_opt_in",
-        json!({"enabled": true}),
-    )
-    .await
-    .expect("opt-in bind after grant");
-    let bound: OptInAnswer = serde_json::from_value(bound_val).expect("decode bound");
-    assert!(bound.opted_in);
-    let (bound_device_id, bound_client_id) = match bound.status {
-        OptInBindStatus::Bound {
-            device_id,
-            client_id,
-            ..
-        } => (device_id, client_id),
-        other => panic!("expected Bound after settings_owner pull, got {other:?}"),
+    let sync_all_b = || {
+        for rep in opened_b
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        {
+            rep.sync_now();
+        }
     };
-    assert_eq!(bound_client_id, "dev1");
-    assert_eq!(
-        bound.bound_device_id.as_deref(),
-        Some(bound_device_id.as_str())
-    );
-    for rep in opened_b
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    {
-        rep.sync_now();
+    sync_all_b();
+
+    // Wait for `follow_opt_in` to AUTONOMOUSLY bind `settings_devices` (no
+    // second `account_settings_preview_opt_in` call!).
+    let mut bound_device_id: Option<String> = None;
+    for _ in 0..100 {
+        if let Ok(Value::String(id)) =
+            call(&channel_b, "account_settings_bound_device", json!({})).await
+        {
+            if !id.is_empty() {
+                bound_device_id = Some(id);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    let bound_device_id = bound_device_id
+        .expect("follow_opt_in must autonomously bind settings_devices after settings_owner pull");
+    sync_all_b();
 
     // Verify `settings_devices` row carries `(bound_device_id, dev1, machine == Some(fp))`.
     let dev_b_row = hub
@@ -857,18 +904,40 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
         Some(fp.as_str())
     );
 
+    // Fingerprint preservation: calling opt-in again with a DIFFERENT machine
+    // fingerprint while already bound must NOT overwrite the existing bound
+    // row's fingerprint.
+    let other_fp = "b".repeat(64);
+    call(
+        &channel_b,
+        "account_settings_preview_opt_in",
+        json!({"enabled": true, "machine": other_fp}),
+    )
+    .await
+    .expect("idempotent opt-in succeeds");
+    sync_all_b();
+    let dev_b_row_after = hub
+        .rows("settings_devices")
+        .into_iter()
+        .find(|row| row.get("device_id").and_then(Value::as_str) == Some(bound_device_id.as_str()))
+        .expect("Device B still bound");
+    assert_eq!(
+        dev_b_row_after.get("machine").and_then(Value::as_str),
+        Some(fp.as_str()),
+        "existing bound row's machine fingerprint must be preserved"
+    );
+
     // Seed two `ThisDevice` catalog-translated records for Device B on the Hub
     // (simulating prior records for this device ID) and pull them into B's
     // replica before running the live preview.
+    let notes_drive_ref = format!("files:{TEST_SERVER}/{DOMAIN}/notes");
+    let notes_drive_id =
+        keeper_files_api::roles::FilesRef::new(TEST_SERVER, DOMAIN, "notes").drive_id();
     for (key, val, ts) in [
-        (
-            "notes.active_vault",
-            "files:https://hq.example/alpha/notes",
-            205,
-        ),
+        ("notes.active_vault", notes_drive_ref.as_str(), 205),
         (
             "tasks.ledger_vault",
-            "files:https://hq.example/alpha/missing",
+            &format!("files:{TEST_SERVER}/{DOMAIN}/missing"),
             206,
         ),
     ] {
@@ -880,28 +949,36 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
         row.insert("owner_actor".into(), Value::String(ACTOR.into()));
         row.insert("device".into(), Value::String(bound_device_id.clone()));
         row.insert("key".into(), Value::String(key.into()));
-        row.insert("value".into(), Value::String(val.into()));
+        row.insert("value".into(), Value::String(val.to_owned()));
         row.insert("value_blob".into(), Value::Null);
         row.insert("revision".into(), json!(1));
         row.insert("updated_by_client".into(), Value::String("dev1".into()));
         row.insert("updated_at_ms".into(), json!(ts));
         hub.put(VALUES, row);
     }
-    for rep in opened_b
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone()
-    {
-        rep.sync_now();
-    }
+    sync_all_b();
 
-    // `arrivals_read` NOW succeeds because Device B has pulled `settings_owner`
-    // AND is bound in `settings_devices`!
+    // Real arrivals workflow: with ZERO `account.<id>.device_id` in `keeper.db`,
+    // the window fetches the bound ID via `account_settings_bound_device` and
+    // `arrivals_read` succeeds end-to-end!
+    assert!(
+        keeper_core::registry::stored_settings(
+            dir_b.path(),
+            &[&format!("account.{ACCOUNT}.device_id")]
+        )
+        .expect("check keeper.db")
+        .is_empty(),
+        "fresh daemon install has no account.<id>.device_id in keeper.db"
+    );
+    let fetched_device = call(&channel_b, "account_settings_bound_device", json!({}))
+        .await
+        .expect("fetch bound device for arrivals");
+    assert_eq!(fetched_device.as_str(), Some(bound_device_id.as_str()));
     let arrivals_res = call(
         &channel_b,
         "arrivals_read",
         json!({
-            "device": bound_device_id,
+            "device": fetched_device.as_str().expect("device str"),
             "recordings": false,
             "folders": []
         }),
@@ -942,9 +1019,14 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
     );
     assert!(!keeper_b.contains_key("notes.embedding_model"));
 
-    // 4. Live in-process preview over open handles with live file-layer pins
-    //    and live catalog translation returns `AccountState::Synced` +
-    //    `BoundVerified`, accurately classifies every key, and mutates nothing.
+    // 4. Live in-process preview over open handles:
+    //    - passes a STALE `local.device_id` to prove verified live
+    //      `bound_for_client` ALWAYS wins when synced (Finding #5),
+    //    - passes `files_drives: null` & `catalog_translated: false` with a
+    //      machine-local `notes_drive_id` so `keeperd` resolves it directly
+    //      from open `files_head` rows with ZERO `Files::new` / `local.db`
+    //      (Finding #4),
+    //    - accurately classifies every key and mutates nothing.
     let preview_val = call(
         &channel_b,
         "account_settings_preview",
@@ -954,20 +1036,21 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
                     "agents.view_mode": "normal",
                     "favorites_collapsed": "false",
                     "sync.list_folded": "5",
-                    "notes.active_vault": "files:https://hq.example/alpha/notes"
+                    "notes.active_vault": notes_drive_id
                 },
                 "file_layer_pins": {
                     "favorites_collapsed": "user, this machine"
                 },
                 "file_layers_inspected": true,
-                "catalog_translated": true,
+                "catalog_translated": false,
                 "catalog": {
                     "providers": [],
-                    "files_drives": ["files:https://hq.example/alpha/notes"],
+                    "files_drives": null,
                     "account_id": ACCOUNT,
                     "trusted_origins": [],
                     "forge_origins": []
                 },
+                "device_id": "01JSTALEWINDOWID0000000000",
                 "moved": false,
                 "restored": false
             },
@@ -983,6 +1066,11 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
     assert_eq!(
         preview.bound_device_id.as_deref(),
         Some(bound_device_id.as_str())
+    );
+    assert_eq!(
+        preview.report.device_id.as_deref(),
+        Some(bound_device_id.as_str()),
+        "verified live binding MUST override stale cached window device_id"
     );
     assert_eq!(preview.report.account_state, AccountState::Synced);
     assert_eq!(
@@ -1008,7 +1096,7 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
     assert_eq!(
         by_key["notes.active_vault"].outcome,
         DiffOutcome::Unchanged,
-        "live catalog translation matches portable active vault"
+        "daemon replica_files_references from files_head matches portable active vault without local folder"
     );
     assert_eq!(
         by_key["tasks.ledger_vault"].outcome,
@@ -1038,7 +1126,35 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
         "protection.* value must NEVER appear in rendered live preview"
     );
 
-    // 5. Opt-out clears `account.settings_preview_opt_in` & machine fingerprint.
+    // 5. Follower detects binding reassignment/loss on `hq_changes` and re-binds!
+    //    Reassign Device B's `settings_devices` row on the Hub to another client
+    //    (keeping an adoptable fingerprint matching B's cached machine) and sync.
+    let mut stolen = dev_b_row_after.clone();
+    stolen.insert("client_id".into(), Value::String("reassigned.99".into()));
+    stolen.insert("machine".into(), Value::String(other_fp.clone()));
+    hub.put("settings_devices", stolen);
+    sync_all_b();
+    let mut rebound = false;
+    for _ in 0..100 {
+        sync_all_b();
+        if hub
+            .rows("settings_devices")
+            .iter()
+            .any(|row| row.get("client_id").and_then(Value::as_str) == Some("dev1"))
+        {
+            rebound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        rebound,
+        "follow_opt_in must detect binding loss on hq_changes and re-bind this client"
+    );
+
+    // 6. Opt-out clears `account.settings_preview_opt_in` & machine fingerprint
+    //    AND unsubscribes `settings_owner` so subsequent records written on
+    //    Device A are NEVER pulled onto Device B!
     let off_val = call(
         &channel_b,
         "account_settings_preview_opt_in",
@@ -1054,6 +1170,46 @@ async fn s2_live_preview_opt_in_binds_device_fixes_arrivals_and_applies_zero_val
         .store()
         .account_settings_preview_machine()
         .is_none());
+    assert!(
+        link_b
+            .source
+            .replica
+            .granted(VALUES, "settings_owner")
+            .expect("granted after opt-out")
+            .is_empty(),
+        "opt-out must release settings_owner immediately"
+    );
+    let mut after_opt_out = serde_json::Map::new();
+    after_opt_out.insert("id".into(), Value::String("*/post_opt_out_key".into()));
+    after_opt_out.insert("owner_actor".into(), Value::String(ACTOR.into()));
+    after_opt_out.insert("device".into(), Value::String("*".into()));
+    after_opt_out.insert("key".into(), Value::String("post_opt_out_key".into()));
+    after_opt_out.insert("value".into(), Value::String("never-pull".into()));
+    after_opt_out.insert("value_blob".into(), Value::Null);
+    after_opt_out.insert("revision".into(), json!(1));
+    after_opt_out.insert("updated_by_client".into(), Value::String("desk-a.1".into()));
+    after_opt_out.insert("updated_at_ms".into(), json!(999));
+    hub.put(VALUES, after_opt_out);
+    sync_all_b();
+    let pulled_after_opt_out = link_b
+        .source
+        .replica
+        .query(
+            "SELECT id FROM settings_values WHERE id = ?1",
+            &[json!("*/post_opt_out_key")],
+        )
+        .expect("query after opt-out");
+    assert!(
+        pulled_after_opt_out.is_empty(),
+        "opted-out replica must NOT pull new settings_values rows"
+    );
+    let bound_after_opt_out = call(&channel_b, "account_settings_bound_device", json!({}))
+        .await
+        .expect("bound_device after opt-out");
+    assert!(
+        bound_after_opt_out.is_null(),
+        "opted-out unsynced device must report null bound device"
+    );
 
     drop(channel_b);
     drop(headless_b.stop().await);
@@ -1099,6 +1255,22 @@ async fn s2_lock_gate_refuses_preview_and_opt_in_fail_closed() {
             !headless_b.store().account_settings_preview_opted_in(),
             "locked opt-in must not mutate wire/state.db"
         );
+
+        let bound_err = call(&channel_b, "account_settings_bound_device", json!({}))
+            .await
+            .expect_err("locked bound_device must fail closed");
+        assert_eq!(bound_err["reason"], "locked");
+        assert_eq!(bound_err["detail"], crate::state::locked_sentence());
+
+        let arrivals_err = call(
+            &channel_b,
+            "arrivals_read",
+            json!({"device": DEVICE_B_ID, "recordings": false, "folders": []}),
+        )
+        .await
+        .expect_err("locked arrivals_read must fail closed");
+        assert_eq!(arrivals_err["reason"], "locked");
+        assert_eq!(arrivals_err["detail"], crate::state::locked_sentence());
     }
 
     assert!(crate::state::may_work_now(dir_b.path()));
@@ -1133,8 +1305,13 @@ async fn s2_wire_socket_refuses_preview_and_opt_in_with_not_found() {
                 "window.call",
                 json!({"command": "account_settings_preview_opt_in", "args": {"enabled": true}}),
             ),
+            (
+                "window.call",
+                json!({"command": "account_settings_bound_device", "args": {}}),
+            ),
             ("account_settings_preview", json!({})),
             ("account_settings_preview_opt_in", json!({"enabled": true})),
+            ("account_settings_bound_device", json!({})),
         ] {
             let err = wire
                 .call(door, "call-s2-wire-check", op, input)
@@ -1209,6 +1386,26 @@ async fn s2_preview_live_never_creates_device_id_and_refuses_symlinked_identity(
         assert!(
             err.contains("symbolic link"),
             "expected symlink refusal, got: {err}"
+        );
+        // Opt-in MUST also refuse a symlinked identity file before persisting opt-in.
+        let opt_err = crate::window::settings_preview::set_opt_in(
+            &hq,
+            &store,
+            dir.path(),
+            crate::window::settings_preview::OptInAsk {
+                enabled: true,
+                machine: None,
+            },
+            100,
+        )
+        .expect_err("symlinked settings-device-id must fail opt-in");
+        assert!(
+            opt_err.contains("symbolic link"),
+            "expected symlink refusal on opt-in, got: {opt_err}"
+        );
+        assert!(
+            !store.account_settings_preview_opted_in(),
+            "refused opt-in must not persist opt-in flag"
         );
         std::fs::remove_file(&id_path).expect("cleanup symlink");
     }

@@ -375,6 +375,9 @@ mod tests {
             self.subscribes.fetch_add(1, Ordering::SeqCst);
             self.inner.subscribe(unit)
         }
+        fn unsubscribe(&self, unit: Unit) -> Result<(), ReplicaError> {
+            self.inner.unsubscribe(unit)
+        }
         fn set_window(&self, base: &WindowBase, units: &[String]) -> Result<(), ReplicaError> {
             self.set_windows.fetch_add(1, Ordering::SeqCst);
             self.inner.set_window(base, units)

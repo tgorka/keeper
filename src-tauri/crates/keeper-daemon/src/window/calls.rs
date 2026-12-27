@@ -129,6 +129,7 @@ pub const COMMANDS: &[&str] = &[
     "recordings_in_drives",
     "arrivals_read",
     "arrivals_say",
+    "account_settings_bound_device",
     "account_settings_preview",
     "account_settings_preview_opt_in",
     "files_readonly_get",
@@ -1242,8 +1243,20 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
         }
         "arrivals_read" => {
             let ask: arrivals::ArrivalsAsk = read_args(args)?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
             blocking_with(host, move |hq| {
-                arrivals::read(&hq, |domain| read_here(&hq, domain), &ask).map_err(retry)
+                if !crate::state::may_work_now(&data_dir) {
+                    return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                let allow_subscribe = store.account_settings_preview_opted_in();
+                arrivals::read_with_subscribe(
+                    &hq,
+                    |domain| read_here(&hq, domain),
+                    &ask,
+                    allow_subscribe,
+                )
+                .map_err(retry)
             })
             .await
         }
@@ -1253,10 +1266,38 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 drive,
                 transcribes,
             } = read_args(args)?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
             blocking_with(host, move |hq| {
+                if !crate::state::may_work_now(&data_dir) {
+                    return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                let allow_subscribe = store.account_settings_preview_opted_in();
                 let now = i64::try_from(keeper_runtime::system_now_ms()).unwrap_or(i64::MAX);
                 let open = |domain: &str| read_here(&hq, domain);
-                arrivals::say(&hq, open, &device, &drive, transcribes, now).map_err(retry)
+                arrivals::say_with_subscribe(
+                    &hq,
+                    open,
+                    &device,
+                    &drive,
+                    transcribes,
+                    now,
+                    allow_subscribe,
+                )
+                .map_err(retry)
+            })
+            .await
+        }
+        "account_settings_bound_device" => {
+            read_args::<NoArgs>(args)?;
+            let store = Arc::clone(&host.store);
+            let data_dir = host.data_dir.clone();
+            blocking_with(host, move |hq| {
+                if !crate::state::may_work_now(&data_dir) {
+                    return Err(refusal("locked", crate::state::locked_sentence(), false));
+                }
+                settings_preview::bound_device_id(&hq, &store, &data_dir)
+                    .map_err(|detail| refusal("settings_bound_device", detail, false))
             })
             .await
         }
@@ -1279,7 +1320,9 @@ async fn files(host: &Arc<WindowHost>, command: &str, args: Value) -> Result<Ans
                 .map_err(|detail| OpError::invalid_argument("machine", detail))?;
             let store = Arc::clone(&host.store);
             let data_dir = host.data_dir.clone();
+            let gate = Arc::clone(&host.opt_in_gate).lock_owned().await;
             blocking_with(host, move |hq| {
+                let _held = gate;
                 if !crate::state::may_work_now(&data_dir) {
                     return Err(refusal("locked", crate::state::locked_sentence(), false));
                 }

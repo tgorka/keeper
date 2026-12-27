@@ -1061,6 +1061,32 @@ fn watch_hq(app: &AppHandle) {
         let Some(hq) = crate::hq_ipc::wait_service().await else {
             return;
         };
+        if let Ok(data_dir) = app.state::<AppState>().platform.data_dir() {
+            let dir_boot = data_dir.clone();
+            let hq_boot = Arc::clone(&hq);
+            let opt_in_state = tokio::task::spawn_blocking(move || {
+                if !crate::ipc::state::may_work_now(&dir_boot) {
+                    return None;
+                }
+                settings_sync::read_keeper_db_readonly(&dir_boot, &[PREVIEW_OPT_IN_KEY])
+                    .ok()
+                    .and_then(|snap| snap.settings.get(PREVIEW_OPT_IN_KEY).cloned())
+            })
+            .await
+            .ok()
+            .flatten();
+            match opt_in_state.as_deref().map(str::trim) {
+                Some("1") => ensure_embedded_opt_in_follower(data_dir),
+                Some("0") => {
+                    let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = embedded_unsubscribe_settings_owner(&hq_boot);
+                    })
+                    .await;
+                }
+                _ => {}
+            }
+        }
         let changes = hq.changes();
         let last_attempt = Arc::new(Mutex::new(None::<Instant>));
         drive_hq_seed_watch(changes, Duration::from_millis(150), || {
@@ -1071,6 +1097,24 @@ fn watch_hq(app: &AppHandle) {
                 let Some((data_dir, account_id)) = signed_in_account(&app) else {
                     return;
                 };
+                let hq_unsub = Arc::clone(&hq);
+                let dir_unsub = data_dir.clone();
+                let opted_out = tokio::task::spawn_blocking(move || {
+                    if !crate::ipc::state::may_work_now(&dir_unsub) {
+                        return false;
+                    }
+                    crate::account_move::preview_opted_out(&dir_unsub)
+                })
+                .await
+                .unwrap_or(false);
+                if opted_out {
+                    let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = embedded_unsubscribe_settings_owner(&hq_unsub);
+                    })
+                    .await;
+                    return;
+                }
                 let ready = tokio::task::spawn_blocking(move || {
                     crate::account_move::seed_work_ready(&hq, &data_dir, &account_id)
                 })
@@ -3107,13 +3151,383 @@ pub fn account_offer_add_provider(state: State<'_, AppState>, key: String) -> Re
     Ok(())
 }
 
+const PREVIEW_OPT_IN_KEY: &str = "account.settings_preview_opt_in";
+const PREVIEW_MACHINE_KEY: &str = "account.settings_preview_machine";
+const PREVIEW_BOUND_DEVICE_KEY: &str = "account.settings_bound_device_id";
+
+/// Serializes embedded/mobile Story S2 opt-in, opt-out, and background
+/// follower binding so they never interleave or race each other.
+static EMBEDDED_OPT_IN_GATE: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Cancellation handle `(generation, quit_tx)` for the single deduplicated
+/// embedded/mobile S2 opt-in follower (binds `settings_devices` only; writes
+/// ZERO `settings_values`).
+type EmbeddedOptInFollowerSlot = Option<(u64, tokio::sync::watch::Sender<bool>)>;
+
+static EMBEDDED_OPT_IN_FOLLOWER: LazyLock<Mutex<EmbeddedOptInFollowerSlot>> =
+    LazyLock::new(|| Mutex::new(None));
+static EMBEDDED_OPT_IN_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Reads replica-listed `keeper-files` drive references directly from open
+/// `files_head` rows on `hq` without opening `Files::new` or any local DB.
+fn open_replica_files_references(
+    hq: &keeper_hq_client::Hq,
+) -> Option<Vec<keeper_files_api::roles::FilesRef>> {
+    let names: Vec<String> = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .map(|entry| entry.name.clone())
+        .collect();
+    let mut links = Vec::with_capacity(names.len());
+    for domain in &names {
+        let link = hq.domain_link(domain).or_else(|| hq.domain_here(domain))?;
+        links.push(link);
+    }
+    let pairs: Vec<(&str, &keeper_ports::Source)> = links
+        .iter()
+        .map(|link| (link.server.as_str(), &link.source))
+        .collect();
+    keeper_settings::live_preview::replica_files_references(&pairs)
+}
+
+fn embedded_unsubscribe_settings_owner(hq: &keeper_hq_client::Hq) -> Result<(), IpcError> {
+    let personal = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+        .map(|entry| entry.name.clone());
+    let Some(link) = personal.and_then(|d| hq.domain_link(&d).or_else(|| hq.domain_here(&d)))
+    else {
+        return Ok(());
+    };
+    link.source
+        .replica
+        .unsubscribe(keeper_ports::Unit::of("settings_owner", &link.source.actor))
+        .map_err(|error| refusal(error.to_string()))
+}
+
+fn embedded_live_binding_matches(
+    hq: &keeper_hq_client::Hq,
+    domain: &str,
+    expected_actor: &str,
+    expected_client: &str,
+    expected_device_id: &str,
+) -> bool {
+    let Some(link) = hq.domain_link(domain) else {
+        return false;
+    };
+    if link.source.actor != expected_actor || link.source.client != expected_client {
+        return false;
+    }
+    let Ok(granted) = link
+        .source
+        .replica
+        .granted(keeper_settings::records::VALUES, "settings_owner")
+    else {
+        return false;
+    };
+    if !granted.iter().any(|owner| owner == expected_actor) {
+        return false;
+    }
+    keeper_settings::device::devices(link.source.replica.as_ref(), expected_actor)
+        .ok()
+        .is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.client_id == expected_client && row.device_id == expected_device_id)
+        })
+}
+
+/// Runs one embedded/mobile Story S2 opt-in subscribe + `settings_devices` bind
+/// step (writes ZERO `settings_values`). Caller must hold `EMBEDDED_OPT_IN_GATE`.
+fn try_embedded_opt_in_bind(
+    data_dir: &Path,
+    explicit_machine: Option<&str>,
+    nudge_sync: bool,
+) -> Result<keeper_settings::live_preview::OptInBindStatus, IpcError> {
+    if !crate::ipc::state::may_work_now(data_dir) {
+        return Err(refusal(crate::ipc::state::locked_sentence()));
+    }
+    let snap = settings_sync::read_keeper_db_readonly(
+        data_dir,
+        &[PREVIEW_OPT_IN_KEY, PREVIEW_MACHINE_KEY],
+    )
+    .map_err(to_ipc_error)?;
+    let opted_in = snap
+        .settings
+        .get(PREVIEW_OPT_IN_KEY)
+        .is_some_and(|v| v.trim() == "1");
+    if !opted_in {
+        return Ok(keeper_settings::live_preview::OptInBindStatus::NotOptedIn);
+    }
+    let Some(hq) = crate::hq_ipc::service() else {
+        return Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain);
+    };
+    let domain = hq
+        .domains()
+        .borrow()
+        .domains
+        .iter()
+        .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+        .map(|entry| entry.name.clone());
+    let Some(domain) = domain else {
+        return Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain);
+    };
+    let Some(link) = hq.domain_link(&domain) else {
+        return Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain);
+    };
+    let _ = keeper_settings::identity::read_device_id_nofollow(data_dir)
+        .map_err(|error| refusal(error.to_string()))?;
+    link.source
+        .replica
+        .subscribe(keeper_ports::Unit::of("settings_owner", &link.source.actor))
+        .map_err(|error| refusal(error.to_string()))?;
+    let granted = link
+        .source
+        .replica
+        .granted(keeper_settings::records::VALUES, "settings_owner")
+        .map_err(|error| refusal(error.to_string()))?;
+    if !granted.iter().any(|owner| owner == &link.source.actor) {
+        if nudge_sync {
+            link.source.replica.sync_now();
+        }
+        return Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForGrant { domain });
+    }
+    let install_id = keeper_settings::identity::device_id(data_dir)
+        .map_err(|error| refusal(error.to_string()))?;
+    let label = keeper_core::config::read_host_label();
+    let system = if label == "unknown-host" {
+        String::new()
+    } else {
+        label
+    };
+    let name = device_name::read(data_dir, &system)
+        .map(|vm| vm.name)
+        .unwrap_or_else(|_| system.clone());
+    let name = if name.trim().is_empty() {
+        "keeper".to_owned()
+    } else {
+        name
+    };
+    let existing_machine =
+        keeper_settings::device::devices(link.source.replica.as_ref(), &link.source.actor)
+            .map_err(|error| refusal(error.to_string()))?
+            .into_iter()
+            .find(|row| row.client_id == link.source.client)
+            .and_then(|row| row.machine);
+    let cached_machine = snap
+        .settings
+        .get(PREVIEW_MACHINE_KEY)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let live_machine = explicit_machine.map(str::to_owned).or(cached_machine);
+    let this = keeper_settings::device::ThisDevice {
+        device_id: install_id,
+        name,
+        class: device_class().as_str().to_owned(),
+        platform: std::env::consts::OS.to_owned(),
+        version: KEEPER_VERSION.to_owned(),
+        machine: existing_machine.or(live_machine),
+    };
+    match keeper_settings::moved::link(link.source.clone(), &this, now_ms())
+        .map_err(|error| refusal(error.to_string()))?
+    {
+        None => {
+            if nudge_sync {
+                link.source.replica.sync_now();
+            }
+            Ok(keeper_settings::live_preview::OptInBindStatus::WaitingForGrant { domain })
+        }
+        Some((_, bound)) => {
+            if let Err(error) =
+                registry::set_setting(data_dir, PREVIEW_BOUND_DEVICE_KEY, &bound.device_id)
+            {
+                tracing::warn!(
+                    %error,
+                    "settings preview: bound device id could not be cached in keeper.db"
+                );
+            }
+            Ok(keeper_settings::live_preview::OptInBindStatus::Bound {
+                domain,
+                device_id: bound.device_id,
+                client_id: link.source.client,
+                adopted_from: bound.adopted_from,
+                created: bound.created,
+            })
+        }
+    }
+}
+
+fn stop_embedded_opt_in_follower() {
+    if let Some((_, quit_tx)) = lock(&EMBEDDED_OPT_IN_FOLLOWER).take() {
+        let _ = quit_tx.send(true);
+    }
+}
+
+fn clear_embedded_opt_in_follower_if_gen(my_gen: u64) {
+    let mut slot = lock(&EMBEDDED_OPT_IN_FOLLOWER);
+    if slot.as_ref().is_some_and(|(g, _)| *g == my_gen) {
+        slot.take();
+    }
+}
+
+fn ensure_embedded_opt_in_follower(data_dir: PathBuf) {
+    let mut slot = lock(&EMBEDDED_OPT_IN_FOLLOWER);
+    if slot.is_some() {
+        return;
+    }
+    let my_gen = EMBEDDED_OPT_IN_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let (quit_tx, mut quit_rx) = tokio::sync::watch::channel(false);
+    *slot = Some((my_gen, quit_tx));
+    drop(slot);
+
+    tauri::async_runtime::spawn(async move {
+        let hq = tokio::select! {
+            _ = quit_rx.wait_for(|done| *done) => return,
+            svc = crate::hq_ipc::wait_service() => match svc {
+                Some(hq) => hq,
+                None => {
+                    clear_embedded_opt_in_follower_if_gen(my_gen);
+                    return;
+                }
+            }
+        };
+        let mut domains = hq.domains();
+        let mut hq_changes = hq.changes();
+        let mut nudged: Option<(String, String, String)> = None;
+        let mut bound_ok: Option<(String, String, String, String)> = None;
+
+        loop {
+            domains.borrow_and_update();
+            hq_changes.borrow_and_update();
+            if *quit_rx.borrow() {
+                return;
+            }
+            let guard = EMBEDDED_OPT_IN_GATE.lock().await;
+            let personal = hq
+                .domains()
+                .borrow()
+                .domains
+                .iter()
+                .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
+                .map(|entry| entry.name.clone());
+            let link_key = personal.and_then(|d| {
+                hq.domain_link(&d)
+                    .map(|link| (d, link.source.actor, link.source.client))
+            });
+            if let Some(key) = link_key {
+                let prev_bound = bound_ok.clone();
+                let should_nudge_if_unbound = nudged.as_ref() != Some(&key);
+                let hq_step = Arc::clone(&hq);
+                let dir_step = data_dir.clone();
+                let key_step = key.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    if !crate::ipc::state::may_work_now(&dir_step) {
+                        return Ok(None);
+                    }
+                    let opted_in =
+                        settings_sync::read_keeper_db_readonly(&dir_step, &[PREVIEW_OPT_IN_KEY])
+                            .map_err(to_ipc_error)?
+                            .settings
+                            .get(PREVIEW_OPT_IN_KEY)
+                            .is_some_and(|v| v.trim() == "1");
+                    if !opted_in {
+                        return Ok(Some(
+                            keeper_settings::live_preview::OptInBindStatus::NotOptedIn,
+                        ));
+                    }
+                    let still_bound = prev_bound.as_ref().is_some_and(|(d, a, c, dev_id)| {
+                        *d == key_step.0
+                            && *a == key_step.1
+                            && *c == key_step.2
+                            && embedded_live_binding_matches(&hq_step, d, a, c, dev_id)
+                    });
+                    if still_bound {
+                        return Ok(None);
+                    }
+                    let should_nudge = should_nudge_if_unbound || prev_bound.is_some();
+                    try_embedded_opt_in_bind(&dir_step, None, should_nudge).map(Some)
+                })
+                .await;
+                drop(guard);
+                match res {
+                    Ok(Ok(None)) => {}
+                    Ok(Ok(Some(
+                        keeper_settings::live_preview::OptInBindStatus::WaitingForGrant { .. },
+                    ))) => {
+                        nudged = Some(key);
+                        bound_ok = None;
+                    }
+                    Ok(Ok(Some(keeper_settings::live_preview::OptInBindStatus::Bound {
+                        device_id,
+                        ..
+                    }))) => {
+                        nudged = Some(key.clone());
+                        bound_ok = Some((key.0, key.1, key.2, device_id));
+                    }
+                    Ok(Ok(Some(keeper_settings::live_preview::OptInBindStatus::NotOptedIn))) => {
+                        clear_embedded_opt_in_follower_if_gen(my_gen);
+                        return;
+                    }
+                    Ok(Ok(Some(
+                        keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain,
+                    ))) => {
+                        nudged = None;
+                        bound_ok = None;
+                    }
+                    Ok(Err(error)) => {
+                        bound_ok = None;
+                        tracing::warn!(
+                            error = %error.message,
+                            "settings preview: embedded opt-in bind step did not finish"
+                        );
+                    }
+                    Err(join) => {
+                        bound_ok = None;
+                        tracing::warn!(
+                            %join,
+                            "settings preview: embedded opt-in bind task aborted"
+                        );
+                    }
+                }
+            } else {
+                nudged = None;
+                bound_ok = None;
+                drop(guard);
+            }
+
+            tokio::select! {
+                _ = quit_rx.wait_for(|done| *done) => return,
+                changed = domains.changed() => {
+                    if changed.is_err() {
+                        clear_embedded_opt_in_follower_if_gen(my_gen);
+                        return;
+                    }
+                    bound_ok = None;
+                }
+                changed = hq_changes.changed() => {
+                    if changed.is_err() {
+                        clear_embedded_opt_in_follower_if_gen(my_gen);
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// Explicit per-device opt-in for Story S2 (`settings_owner` pull and
 /// `settings_devices` binding without applying `settings_values`).
 ///
 /// In daemon mode this calls `keeperd`'s window-only
 /// `window.call("account_settings_preview_opt_in")` (never exposed on
-/// `wire.sock`). In embedded/mobile mode it binds `settings_devices` on the
-/// shell's own already-open personal domain replica when `enabled` is `true`,
+/// `wire.sock`). In embedded/mobile mode it persists opt-in/opt-out in
+/// `keeper.db`, unsubscribes `settings_owner` on opt-out, and runs/spawns an
+/// S2-only binder over the shell's own already-open personal domain replica
 /// writing zero `settings_values`.
 #[tauri::command]
 pub async fn account_settings_preview_opt_in(
@@ -3141,121 +3555,77 @@ pub async fn account_settings_preview_opt_in(
         .await;
     }
 
+    let _guard = EMBEDDED_OPT_IN_GATE.lock().await;
     if !enabled {
-        return Ok(keeper_settings::live_preview::OptInAnswer {
-            opted_in: false,
-            bound_device_id: None,
-            status: keeper_settings::live_preview::OptInBindStatus::NotOptedIn,
-        });
+        stop_embedded_opt_in_follower();
+        let dir_off = data_dir.clone();
+        return tokio::task::spawn_blocking(move || {
+            if !crate::ipc::state::may_work_now(&dir_off) {
+                return Err(refusal(crate::ipc::state::locked_sentence()));
+            }
+            registry::set_setting(&dir_off, PREVIEW_OPT_IN_KEY, "0").map_err(to_ipc_error)?;
+            let _ = registry::delete_setting(&dir_off, PREVIEW_MACHINE_KEY);
+            if let Some(hq) = crate::hq_ipc::service() {
+                embedded_unsubscribe_settings_owner(&hq)?;
+            }
+            let bound_device_id =
+                settings_sync::read_keeper_db_readonly(&dir_off, &[PREVIEW_BOUND_DEVICE_KEY])
+                    .ok()
+                    .and_then(|snap| snap.settings.get(PREVIEW_BOUND_DEVICE_KEY).cloned())
+                    .filter(|v| !v.trim().is_empty());
+            Ok(keeper_settings::live_preview::OptInAnswer {
+                opted_in: false,
+                bound_device_id,
+                status: keeper_settings::live_preview::OptInBindStatus::NotOptedIn,
+            })
+        })
+        .await
+        .map_err(|error| refusal(format!("account settings preview opt-out failed: {error}")))?;
     }
 
-    let sub = lock(&RUNTIME.inner)
-        .identity
-        .as_ref()
-        .map(|id| id.sub.clone());
-    let res = tokio::task::spawn_blocking(move || {
-        if !crate::ipc::state::may_work_now(&data_dir) {
+    let dir_on = data_dir.clone();
+    let machine_on = machine.clone();
+    let answer = tokio::task::spawn_blocking(move || {
+        if !crate::ipc::state::may_work_now(&dir_on) {
             return Err(refusal(crate::ipc::state::locked_sentence()));
         }
-        let Some(hq) = crate::hq_ipc::service() else {
-            return Ok(keeper_settings::live_preview::OptInAnswer {
-                opted_in: true,
-                bound_device_id: None,
-                status: keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain,
-            });
-        };
-        let domain = hq
-            .domains()
-            .borrow()
-            .domains
-            .iter()
-            .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
-            .map(|entry| entry.name.clone());
-        let Some(domain) = domain else {
-            return Ok(keeper_settings::live_preview::OptInAnswer {
-                opted_in: true,
-                bound_device_id: None,
-                status: keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain,
-            });
-        };
-        let Some(link) = hq.domain_link(&domain) else {
-            return Ok(keeper_settings::live_preview::OptInAnswer {
-                opted_in: true,
-                bound_device_id: None,
-                status: keeper_settings::live_preview::OptInBindStatus::WaitingForPersonalDomain,
-            });
-        };
-        let install_id = keeper_settings::identity::device_id(&data_dir)
+        // Validate identity path (atomic O_NOFOLLOW) before persisting opt-in.
+        let _ = keeper_settings::identity::read_device_id_nofollow(&dir_on)
             .map_err(|error| refusal(error.to_string()))?;
-        let label = keeper_core::config::read_host_label();
-        let system = if label == "unknown-host" {
-            String::new()
-        } else {
-            label
-        };
-        let name = device_name::read(&data_dir, &system)
-            .map(|vm| vm.name)
-            .unwrap_or_else(|_| system.clone());
-        let name = if name.trim().is_empty() {
-            "keeper".to_owned()
-        } else {
-            name
-        };
-        let existing_machine =
-            keeper_settings::device::devices(link.source.replica.as_ref(), &link.source.actor)
-                .ok()
-                .and_then(|rows| {
-                    rows.into_iter()
-                        .find(|row| row.client_id == link.source.client)
-                        .and_then(|row| row.machine)
-                });
-        let this = keeper_settings::device::ThisDevice {
-            device_id: install_id,
-            name,
-            class: device_class().as_str().to_owned(),
-            platform: std::env::consts::OS.to_owned(),
-            version: KEEPER_VERSION.to_owned(),
-            machine: machine
-                .or_else(|| sub.as_deref().and_then(machine_fingerprint))
-                .or(existing_machine),
-        };
-        match keeper_settings::moved::link(link.source.clone(), &this, now_ms())
-            .map_err(|error| refusal(error.to_string()))?
-        {
-            None => {
-                link.source.replica.sync_now();
-                Ok(keeper_settings::live_preview::OptInAnswer {
-                    opted_in: true,
-                    bound_device_id: None,
-                    status: keeper_settings::live_preview::OptInBindStatus::WaitingForGrant {
-                        domain,
-                    },
-                })
-            }
-            Some((_, bound)) => Ok(keeper_settings::live_preview::OptInAnswer {
-                opted_in: true,
-                bound_device_id: Some(bound.device_id.clone()),
-                status: keeper_settings::live_preview::OptInBindStatus::Bound {
-                    domain,
-                    device_id: bound.device_id,
-                    client_id: link.source.client,
-                    adopted_from: bound.adopted_from,
-                    created: bound.created,
-                },
-            }),
+        registry::set_setting(&dir_on, PREVIEW_OPT_IN_KEY, "1").map_err(to_ipc_error)?;
+        if let Some(fp) = machine_on.as_deref() {
+            registry::set_setting(&dir_on, PREVIEW_MACHINE_KEY, fp).map_err(to_ipc_error)?;
         }
+        let status = try_embedded_opt_in_bind(&dir_on, machine_on.as_deref(), true)?;
+        let bound_device_id = match &status {
+            keeper_settings::live_preview::OptInBindStatus::Bound { device_id, .. } => {
+                Some(device_id.clone())
+            }
+            _ => settings_sync::read_keeper_db_readonly(&dir_on, &[PREVIEW_BOUND_DEVICE_KEY])
+                .ok()
+                .and_then(|snap| snap.settings.get(PREVIEW_BOUND_DEVICE_KEY).cloned())
+                .filter(|v| !v.trim().is_empty()),
+        };
+        Ok(keeper_settings::live_preview::OptInAnswer {
+            opted_in: true,
+            bound_device_id,
+            status,
+        })
     })
     .await
-    .map_err(|error| refusal(format!("account settings preview opt-in failed: {error}")))?;
-    res
+    .map_err(|error| refusal(format!("account settings preview opt-in failed: {error}")))??;
+    ensure_embedded_opt_in_follower(data_dir);
+    Ok(answer)
 }
 
 /// Live in-process account settings preview (Story S2).
 ///
-/// Reads directly from already-open `keeper.db`, live
-/// `keeper_core::config::overrides()`, live `RecordCatalog`, and (in daemon
-/// mode) `keeperd`'s already-open `StateStore` and personal domain `Replica`
-/// over window-only `window.call("account_settings_preview")`, or (in
+/// Reads strictly read-only from `keeper.db` (`SQLITE_OPEN_READ_ONLY |
+/// SQLITE_OPEN_NOFOLLOW`, zero directory creation, zero WAL/DDL mutations),
+/// live `keeper_core::config::overrides()`, read-only forge token origins,
+/// already-open replica `files_head` drive lists, and (in daemon mode)
+/// `keeperd`'s already-open `StateStore` and personal domain `Replica` over
+/// window-only `window.call("account_settings_preview")`, or (in
 /// embedded/mobile mode) the shell's own already-open `Replica`. Performs
 /// **zero** file copies, **zero** local mutations, and applies **zero**
 /// `settings_values`.
@@ -3274,108 +3644,152 @@ pub async fn account_settings_preview(
     let platform = Arc::clone(&state.platform);
     let policy = policy.unwrap_or_default();
     let redaction = redaction.unwrap_or_default();
-    let account_id = descriptor().map(|d| d.id);
+    let (account_descriptor, account_signed_in) = {
+        let inner = lock(&RUNTIME.inner);
+        (inner.descriptor.clone(), inner.identity.is_some())
+    };
+    let account_id = account_descriptor.as_ref().map(|d| d.id.clone());
 
     // Collect window-owned local state strictly read-only on a blocking thread.
-    let (local_snapshot, catalog) = tokio::task::spawn_blocking(move || {
-        if !crate::ipc::state::may_work_now(&data_dir) {
-            return Err(refusal(crate::ipc::state::locked_sentence()));
-        }
-        let mut keeper_settings = settings_sync::stored_rows(&data_dir).map_err(to_ipc_error)?;
-        // Also capture any raw `DAEMON_AGENT_KEYS` rows held in `keeper.db`
-        // (including non-travelling `device.name` / chooser flag) without
-        // consulting layer overrides.
-        let agent_rows =
-            registry::stored_settings(&data_dir, keeper_settings::policy::DAEMON_AGENT_KEYS)
-                .map_err(to_ipc_error)?;
-        for (k, v) in agent_rows {
-            keeper_settings.entry(k).or_insert(v);
-        }
+    let (local_snapshot, catalog, embedded_opted_in, embedded_cached_bound_id) =
+        tokio::task::spawn_blocking(move || {
+            if !crate::ipc::state::may_work_now(&data_dir) {
+                return Err(refusal(crate::ipc::state::locked_sentence()));
+            }
+            let moved_key = account_id.as_deref().map(|id| format!("account.{id}.moved"));
+            let restored_key = account_id
+                .as_deref()
+                .map(|id| format!("account.{id}.restored"));
+            let changed_key = account_id
+                .as_deref()
+                .map(keeper_settings::moved::changed_key);
+            let device_id_key = account_id
+                .as_deref()
+                .map(|id| format!("account.{id}.device_id"));
 
-        let mut moved = false;
-        let mut restored = false;
-        let mut pending_changed = BTreeSet::new();
-        let mut bound_device_id = None;
-        if let Some(id) = account_id.as_deref() {
-            let moved_key = format!("account.{id}.moved");
-            let restored_key = format!("account.{id}.restored");
-            let changed_key = keeper_settings::moved::changed_key(id);
-            let device_id_key = format!("account.{id}.device_id");
-            let markers = registry::stored_settings(
-                &data_dir,
-                &[
-                    moved_key.as_str(),
-                    restored_key.as_str(),
-                    changed_key.as_str(),
-                    device_id_key.as_str(),
-                ],
-            )
-            .map_err(to_ipc_error)?;
-            moved = markers.get(&moved_key).is_some_and(|v| v.trim() == "1");
-            restored = markers.get(&restored_key).is_some_and(|v| v.trim() == "1");
-            bound_device_id = markers
-                .get(&device_id_key)
+            let mut extra_keys: Vec<&str> =
+                Vec::with_capacity(keeper_settings::policy::DAEMON_AGENT_KEYS.len() + 6);
+            extra_keys.extend_from_slice(keeper_settings::policy::DAEMON_AGENT_KEYS);
+            extra_keys.push(PREVIEW_OPT_IN_KEY);
+            extra_keys.push(PREVIEW_BOUND_DEVICE_KEY);
+            if let Some(k) = moved_key.as_deref() {
+                extra_keys.push(k);
+            }
+            if let Some(k) = restored_key.as_deref() {
+                extra_keys.push(k);
+            }
+            if let Some(k) = changed_key.as_deref() {
+                extra_keys.push(k);
+            }
+            if let Some(k) = device_id_key.as_deref() {
+                extra_keys.push(k);
+            }
+
+            let db_snap = settings_sync::read_keeper_db_readonly(&data_dir, &extra_keys)
+                .map_err(to_ipc_error)?;
+
+            let mut keeper_settings = db_snap.settings;
+            let embedded_opted_in = keeper_settings
+                .remove(PREVIEW_OPT_IN_KEY)
+                .is_some_and(|v| v.trim() == "1");
+            let embedded_cached_bound_id = keeper_settings
+                .remove(PREVIEW_BOUND_DEVICE_KEY)
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty());
-            if let Some(raw_changed) = markers.get(&changed_key) {
+
+            let moved = moved_key
+                .as_deref()
+                .and_then(|k| keeper_settings.remove(k))
+                .is_some_and(|v| v.trim() == "1");
+            let restored = restored_key
+                .as_deref()
+                .and_then(|k| keeper_settings.remove(k))
+                .is_some_and(|v| v.trim() == "1");
+            let bound_device_id = device_id_key
+                .as_deref()
+                .and_then(|k| keeper_settings.remove(k))
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
+            let mut pending_changed = BTreeSet::new();
+            if let Some(raw_changed) = changed_key
+                .as_deref()
+                .and_then(|k| keeper_settings.remove(k))
+            {
                 if !raw_changed.trim().is_empty() {
+                    let key_label = changed_key.as_deref().unwrap_or("account.changed");
                     pending_changed =
-                        serde_json::from_str::<BTreeSet<String>>(raw_changed).map_err(|error| {
-                            refusal(format!(
-                                "Local pending-changes list `{changed_key}` is malformed JSON: {error}"
-                            ))
-                        })?;
+                        serde_json::from_str::<BTreeSet<String>>(&raw_changed).map_err(
+                            |error| {
+                                refusal(format!(
+                                    "Local pending-changes list `{key_label}` is malformed JSON: {error}"
+                                ))
+                            },
+                        )?;
                 }
             }
-        }
 
-        let file_layer_pins: BTreeMap<String, String> = layers::overrides()
-            .into_iter()
-            .map(|(k, source)| (k, source.tier.label().to_owned()))
-            .collect();
+            let file_layer_pins: BTreeMap<String, String> = layers::overrides()
+                .into_iter()
+                .map(|(k, source)| (k, source.tier.label().to_owned()))
+                .collect();
 
-        let catalog = match account_id.as_deref() {
-            Some(id) => account_settings::catalog(platform.as_ref(), &data_dir, id)
-                .map_err(to_ipc_error)?,
-            None => {
-                let mut c = settings_sync::Catalog::with_providers(&data_dir, Some(Vec::new()))
-                    .map_err(to_ipc_error)?;
-                c.files_drives = crate::files_drives::held_references();
-                c
+            let files_drives = if crate::hq_ipc::in_daemon_mode() {
+                None
+            } else {
+                crate::hq_ipc::service().and_then(|hq| open_replica_files_references(&hq))
+            };
+            let trusted_origins = account_descriptor
+                .as_ref()
+                .map(AccountDescriptor::trusted_origins)
+                .unwrap_or_default();
+            let forge_origins = keeper_core::forges::token_origins_readonly(
+                platform.as_ref(),
+                account_descriptor.as_ref(),
+                account_signed_in,
+                keeper_core::forges::BUILTIN_GITHUB_CLIENT_ID,
+            );
+            let catalog = settings_sync::Catalog {
+                drives: Vec::new(),
+                drives_known: true,
+                providers: db_snap.providers,
+                account_id: account_id.clone(),
+                trusted_origins,
+                forge_origins,
+                files_drives,
+            };
+
+            let mut local = keeper_settings::policy::LocalSnapshot {
+                keeper_settings,
+                daemon_settings: BTreeMap::new(),
+                daemon_agents_migrated: false,
+                pending_changed,
+                synced_base: BTreeMap::new(),
+                file_layer_pins,
+                file_layers_inspected: true,
+                catalog_translated: false,
+                untranslated_local_keys: BTreeSet::new(),
+                untranslated_remote_keys: BTreeSet::new(),
+                device_id: bound_device_id,
+                client_id: None,
+                moved,
+                restored,
+                store_divergences: BTreeMap::new(),
+            };
+            // In daemon mode the window does not hold `Hq`, so
+            // `catalog.files_drives` is `None`; leave `catalog_translated =
+            // false` so `keeperd` fills `files_drives` from its own `Hq` and
+            // runs full local + remote catalog translation over the complete
+            // catalog. In embedded/mobile mode the window owns `Hq` directly
+            // and translates locally right here.
+            if !crate::hq_ipc::in_daemon_mode() {
+                let tr = account_settings::RecordCatalog(&catalog);
+                keeper_settings::live_preview::translate_local_with_catalog(&mut local, &tr);
             }
-        };
 
-        let mut local = keeper_settings::policy::LocalSnapshot {
-            keeper_settings,
-            daemon_settings: BTreeMap::new(),
-            daemon_agents_migrated: false,
-            pending_changed,
-            synced_base: BTreeMap::new(),
-            file_layer_pins,
-            file_layers_inspected: true,
-            catalog_translated: false,
-            untranslated_local_keys: BTreeSet::new(),
-            untranslated_remote_keys: BTreeSet::new(),
-            device_id: bound_device_id,
-            client_id: None,
-            moved,
-            restored,
-            store_divergences: BTreeMap::new(),
-        };
-        // In daemon mode the window does not hold `Hq`, so `catalog.files_drives`
-        // is `None`; leave `catalog_translated = false` so `keeperd` fills
-        // `files_drives` from its own `Hq` and runs full local + remote catalog
-        // translation over the complete catalog. In embedded/mobile mode the
-        // window owns `Hq` directly and translates locally right here.
-        if !crate::hq_ipc::in_daemon_mode() {
-            let tr = account_settings::RecordCatalog(&catalog);
-            keeper_settings::live_preview::translate_local_with_catalog(&mut local, &tr);
-        }
-
-        Ok((local, catalog))
-    })
-    .await
-    .map_err(|error| refusal(format!("account settings preview task failed: {error}")))??;
+            Ok((local, catalog, embedded_opted_in, embedded_cached_bound_id))
+        })
+        .await
+        .map_err(|error| refusal(format!("account settings preview task failed: {error}")))??;
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if crate::hq_ipc::in_daemon_mode() {
@@ -3438,7 +3852,7 @@ pub async fn account_settings_preview(
                 .iter()
                 .find(|entry| entry.kind == keeper_accounts_api::DomainKind::Personal)
                 .map(|entry| entry.name.clone())?;
-            hq.domain_link(&domain)
+            hq.domain_link(&domain).or_else(|| hq.domain_here(&domain))
         }) {
             Some(link) => {
                 local.client_id = Some(link.source.client.clone());
@@ -3454,28 +3868,31 @@ pub async fn account_settings_preview(
             },
         };
 
+        // Always validate and read `settings-device-id` atomically without
+        // following symlinks — even when a cached device ID already exists.
+        let read_only_file_id = keeper_settings::identity::read_device_id_nofollow(&data_dir)
+            .map_err(|error| refusal(error.to_string()))?;
         let bound_for_client = local.client_id.as_deref().and_then(|cid| {
             replica_snapshot
                 .bound_devices
                 .iter()
                 .find_map(|(did, row_cid)| (row_cid == cid).then(|| did.clone()))
         });
-        if local.device_id.is_none() {
-            let id_path = data_dir.join(keeper_settings::identity::IDENTITY_FILE);
-            let read_only_file_id = match std::fs::symlink_metadata(&id_path) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(refusal(format!("{}: {error}", id_path.display()))),
-                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
-                    return Err(refusal(format!(
-                        "{}: device identity file is a symbolic link or not a regular file",
-                        id_path.display()
-                    )));
-                }
-                Ok(_) => keeper_paths::identity::read_device_id(&data_dir)
-                    .map_err(|error| refusal(error.to_string()))?,
-            };
-            local.device_id = bound_for_client.clone().or(read_only_file_id);
-        }
+        let cached_window_id = local.device_id.take().filter(|id| !id.trim().is_empty());
+        local.device_id = if matches!(
+            replica_snapshot.account_state,
+            keeper_settings::policy::AccountState::Synced
+        ) {
+            bound_for_client
+                .clone()
+                .or(read_only_file_id)
+                .or(cached_window_id)
+                .or_else(|| embedded_cached_bound_id.clone())
+        } else {
+            cached_window_id
+                .or_else(|| embedded_cached_bound_id.clone())
+                .or(read_only_file_id)
+        };
 
         let tr = account_settings::RecordCatalog(&catalog);
         keeper_settings::live_preview::mark_unresolved_remote_with_catalog(
@@ -3487,11 +3904,17 @@ pub async fn account_settings_preview(
         let report =
             keeper_settings::policy::diff_snapshot(&local, &replica_snapshot, policy, redaction);
         let table = report.render_table(false);
-        let opted_in = matches!(
+        let opted_in = embedded_opted_in;
+        let bound_device_id = if matches!(
             replica_snapshot.account_state,
             keeper_settings::policy::AccountState::Synced
-        );
-        let bound_device_id = if opted_in { bound_for_client } else { None };
+        ) {
+            bound_for_client
+        } else if opted_in {
+            embedded_cached_bound_id
+        } else {
+            None
+        };
         Ok(
             keeper_settings::live_preview::AccountSettingsPreviewAnswer {
                 opted_in,

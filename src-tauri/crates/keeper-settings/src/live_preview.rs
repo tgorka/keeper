@@ -9,6 +9,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use keeper_files_api::roles::FilesRef;
+use keeper_files_api::rows::Drive;
 use keeper_ports::Source;
 use keeper_settings_api::record::{parse_id, Device};
 use serde::{Deserialize, Serialize};
@@ -260,6 +262,47 @@ pub fn mark_unresolved_remote_with_catalog(
     }
 }
 
+/// Reads replica-listed `keeper-files` drive references
+/// (`files:<server>/<domain>/<drive>`) directly from already-open `files_head`
+/// rows on each `(server, source)` pair, matching `Files::drives()` /
+/// `files_drives::references_in()` with ZERO `Files::new`, ZERO local DB opens,
+/// and ZERO side effects.
+///
+/// Returns `None` if any domain's `files_head` query fails or cannot be parsed
+/// (preserving unknown-list semantics so no `files:` reference is
+/// mis-classified).
+#[must_use]
+pub fn replica_files_references(links: &[(&str, &Source)]) -> Option<Vec<FilesRef>> {
+    let mut out = Vec::new();
+    for &(server, source) in links {
+        let rows = source
+            .replica
+            .query(
+                "SELECT drives FROM files_head WHERE id = ?",
+                &[json!(source.database)],
+            )
+            .ok()?;
+        let Some(row) = rows.first() else {
+            continue;
+        };
+        let drives_val = match row.get("drives") {
+            Some(Value::String(text)) => serde_json::from_str::<Value>(text).ok()?,
+            Some(value) => value.clone(),
+            None => Value::Null,
+        };
+        let drives = match drives_val {
+            Value::Null => Vec::new(),
+            value => Vec::<Drive>::deserialize(value).ok()?,
+        };
+        let mut names: Vec<String> = drives.into_iter().map(|d| d.name).collect();
+        names.sort();
+        for name in names {
+            out.push(FilesRef::new(server, &source.database, &name));
+        }
+    }
+    Some(out)
+}
+
 fn int_col(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Number(n) => n.as_i64(),
@@ -495,6 +538,36 @@ mod tests {
                 .untranslated_remote_keys
                 .contains("bots.provider_credential_source.openai:https://api.example.test"),
             "valid 'own' credential choice for an existing provider must resolve"
+        );
+    }
+
+    #[test]
+    fn replica_files_references_lists_drives_from_open_files_head_readonly() {
+        let hub = Hub::new();
+        let (src, rep) = hub.source("alpha", "ana", "desk.1");
+        let mut head = serde_json::Map::new();
+        head.insert("id".into(), Value::String("alpha".into()));
+        head.insert("domain".into(), Value::String("alpha".into()));
+        head.insert(
+            "drives".into(),
+            json!([
+                {"name": "notes", "root_id": "root-1"},
+                {"name": "archive", "root_id": "root-2"}
+            ]),
+        );
+        hub.put("files_head", head);
+        rep.subscribe(keeper_ports::Unit::of("domain", "alpha"))
+            .expect("sub domain");
+        rep.sync_now();
+
+        let refs = replica_files_references(&[("https://hq.example", &src)])
+            .expect("replica_files_references succeeds");
+        assert_eq!(
+            refs,
+            vec![
+                FilesRef::new("https://hq.example", "alpha", "archive"),
+                FilesRef::new("https://hq.example", "alpha", "notes"),
+            ]
         );
     }
 }

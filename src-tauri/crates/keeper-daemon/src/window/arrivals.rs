@@ -57,7 +57,10 @@ pub struct ArrivalsDrive {
 }
 
 /// The person's personal domain and their records in it, as `device` reads them.
-fn records(hq: &Hq, device: &str) -> Result<(String, Settings), String> {
+///
+/// Only subscribes `settings_owner` when `allow_subscribe` is `true` so
+/// unopted devices never pull `settings_owner` opportunistically.
+fn records(hq: &Hq, device: &str, allow_subscribe: bool) -> Result<(String, Settings), String> {
     let domain = hq
         .domains()
         .borrow()
@@ -67,11 +70,13 @@ fn records(hq: &Hq, device: &str) -> Result<(String, Settings), String> {
         .map(|entry| entry.name.clone())
         .ok_or(NOT_KNOWN)?;
     let source: Source = hq.domain_link(&domain).ok_or(NOT_KNOWN)?.source;
-    // The replica keeps the unit; asking again changes nothing.
-    source
-        .replica
-        .subscribe(Unit::of("settings_owner", &source.actor))
-        .map_err(|error| error.to_string())?;
+    if allow_subscribe {
+        // The replica keeps the unit; asking again changes nothing.
+        source
+            .replica
+            .subscribe(Unit::of("settings_owner", &source.actor))
+            .map_err(|error| error.to_string())?;
+    }
     let settings = Settings::linked(source, device.to_owned());
     if !transcriber::known(&settings).map_err(|error| error.to_string())? {
         return Err(NOT_KNOWN.to_owned());
@@ -108,7 +113,22 @@ pub fn read(
     open: impl Fn(&str) -> Result<Files, String>,
     ask: &ArrivalsAsk,
 ) -> Result<Vec<ArrivalsDrive>, String> {
-    let (domain, settings) = records(hq, &ask.device)?;
+    read_with_subscribe(hq, open, ask, true)
+}
+
+/// [`read`] with explicit control over whether `settings_owner` may be
+/// subscribed (`false` on unopted daemon/preview-gated devices).
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_with_subscribe(
+    hq: &Hq,
+    open: impl Fn(&str) -> Result<Files, String>,
+    ask: &ArrivalsAsk,
+    allow_subscribe: bool,
+) -> Result<Vec<ArrivalsDrive>, String> {
+    let (domain, settings) = records(hq, &ask.device, allow_subscribe)?;
     read_in(&open(&domain)?, &settings, ask)
 }
 
@@ -178,7 +198,25 @@ pub fn say(
     transcribes: bool,
     now_ms: i64,
 ) -> Result<(), String> {
-    let (domain, settings) = records(hq, device)?;
+    say_with_subscribe(hq, open, device, drive, transcribes, now_ms, true)
+}
+
+/// [`say`] with explicit control over whether `settings_owner` may be
+/// subscribed (`false` on unopted daemon/preview-gated devices).
+///
+/// # Errors
+///
+/// As [`say`].
+pub fn say_with_subscribe(
+    hq: &Hq,
+    open: impl Fn(&str) -> Result<Files, String>,
+    device: &str,
+    drive: &str,
+    transcribes: bool,
+    now_ms: i64,
+    allow_subscribe: bool,
+) -> Result<(), String> {
+    let (domain, settings) = records(hq, device, allow_subscribe)?;
     say_in(
         &open(&domain)?,
         &settings,
