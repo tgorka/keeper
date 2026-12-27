@@ -8,6 +8,10 @@ import axe from "axe-core";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { resetCoreClientForTest } from "@/lib/core";
 import { nodeLink } from "@/lib/links/keeper-link";
+import { openProposedTexts } from "@/lib/open-setting";
+import { resetRequestedPlaceForTest } from "@/lib/places/requested-place";
+import { primaryViewStore, RIVER_VIEW } from "@/lib/stores/primary-view";
+import { resetProposedTextsStoneForTest } from "@/lib/stores/proposed-texts";
 import {
   back,
   crumbs,
@@ -25,6 +29,7 @@ import {
 } from "@/test/river-map-rig";
 import {
   growRiver,
+  HOME_DOMAIN,
   HOME_IDS,
   MODULE_IDS,
   RIVER_IDS,
@@ -649,6 +654,34 @@ describe("what is really related (E06-REQ-13, 32)", () => {
     await enter("Notes");
     expect(within(river()).getByRole("button", { name: other })).toBeInTheDocument();
     expect(within(river()).queryAllByRole("button", { name: says })).toHaveLength(lines);
+  });
+
+  it("leaves a place's stone for the texts of a drive's own folder, which is the root here", async () => {
+    resetRequestedPlaceForTest();
+    primaryViewStore.setState({ view: RIVER_VIEW });
+    rig();
+    try {
+      const folderTexts = async () => () => <p>The texts of the drive</p>;
+      await opened({ shell: { folderTexts } });
+      goTo("Messages");
+      await screen.findByRole("heading", { name: "Messages" });
+      act(() => {
+        openProposedTexts({
+          ...HOME_DOMAIN,
+          folder: HOME_IDS.folder,
+          link: nodeLink(HOME_DOMAIN.domain, HOME_IDS.folder),
+          title: "makidrive",
+        });
+      });
+      expect(await screen.findByText("The texts of the drive")).toBeInTheDocument();
+      expect(screen.queryByRole("heading", { name: "Messages" })).toBeNull();
+      expect(crumbs()).toEqual(["All drives"]);
+      // They were on that stone: Back leads to it.
+      expect(back()).toHaveAttribute("title", "Back to Messages");
+    } finally {
+      resetRequestedPlaceForTest();
+      resetProposedTextsStoneForTest();
+    }
   });
 
   it("goes to the window that shows a stone or a row, from its menu (E06-REQ-19)", async () => {
