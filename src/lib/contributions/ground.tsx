@@ -34,6 +34,13 @@ import {
   roomOnStoneStore,
 } from "@/lib/room/ground";
 import { findOpener, type Opener, openerNow } from "@/lib/room/opener";
+import {
+  type RoomPlaceIds,
+  sanitizeRoomPlace,
+  setWindowMapPlace,
+  setWindowRoom,
+  setWindowRoomPlace,
+} from "@/lib/room/place-of-window";
 import type { Rect, RoomSize } from "@/lib/room/room";
 import {
   isRoomView,
@@ -149,7 +156,7 @@ function Standing({
   const ground = useRef<HTMLDivElement>(null);
   const room = useRef<RoomHandle>(null);
   const walkHandlers = useRef<RoomWalkHandlers | null>(null);
-  const roomPlaces = useRef(new Map<string, unknown>());
+  const roomPlaces = useRef(new Map<string, RoomPlaceIds>());
   const [face, setFace] = useState<Rect | null | undefined>(undefined);
   const [makesWay, setMakesWay] = useState(false);
   const [size, setSize] = useState<RoomSize | null>(null);
@@ -335,6 +342,7 @@ function Standing({
       connect: (handlers) => {
         walkHandlers.current = handlers;
       },
+      reportMapPlace: (snapshot) => setWindowMapPlace(snapshot),
     }),
     [pass],
   );
@@ -344,6 +352,28 @@ function Standing({
   const onForward = useCallback(() => {
     walkHandlers.current?.forward();
   }, []);
+  const onPlace = useCallback((ids: unknown) => {
+    const current = roomIdRef.current;
+    if (current === null) return;
+    const clean = sanitizeRoomPlace(ids);
+    if (clean === undefined) roomPlaces.current.delete(current);
+    else roomPlaces.current.set(current, clean);
+    setWindowRoomPlace(current, clean);
+  }, []);
+  // Keep in-memory window place aligned with active room after RiverView captures any leaving room's place.
+  useEffect(() => {
+    for (const key of roomPlaces.current.keys()) {
+      if (key !== id) roomPlaces.current.delete(key);
+    }
+    setWindowRoom(id, id === null ? undefined : roomPlaces.current.get(id));
+  }, [id]);
+  useEffect(
+    () => () => {
+      roomPlaces.current.clear();
+      setWindowRoom(null);
+    },
+    [],
+  );
 
   // ── The map under it ──
 
@@ -406,6 +436,7 @@ function Standing({
               onLeave={onLeave}
               onBack={onBack}
               onForward={onForward}
+              onPlace={onPlace}
               onSize={setSize}
               onNeed={(px) =>
                 setNeed((was) => (was?.of === view.id && was.px === px ? was : { of: view.id, px }))

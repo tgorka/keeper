@@ -33,6 +33,21 @@ export interface RoomWalkHandlers {
   forward(): void;
 }
 
+/** What stands on the map beneath any room, as ids alone (for `place-of-window.ts`). */
+export type MapStandSnapshot =
+  | { readonly at: "map" }
+  | { readonly at: "place"; readonly id: string; readonly onlyFresh?: boolean }
+  | { readonly at: "answer"; readonly savedId: string | null };
+
+/** Id-only map state reported by the River to the shell for D-118's in-memory `windowPlaceStore`. */
+export interface MapPlaceSnapshot {
+  readonly focus: string | null;
+  readonly stand: MapStandSnapshot;
+  readonly openFile: { readonly domain: string; readonly node: string } | null;
+  readonly tops: { readonly entries: number; readonly matches: number };
+  readonly bankOffset: number;
+}
+
 /**
  * What the shell gives the map for stepping into and out of rooms, even while none stands over it
  * (D-123). Stable for the life of the Ground mount.
@@ -52,6 +67,8 @@ export interface RoomGround {
   placeOf(view: string): unknown;
   /** Connect the map's Back/Forward walk handlers so keys and mouse buttons inside a Room use them. */
   connect(handlers: RoomWalkHandlers | null): void;
+  /** Report the map's current id-only place for D-118's in-memory `windowPlaceStore`. */
+  reportMapPlace?(snapshot: MapPlaceSnapshot): void;
 }
 
 /** What the map is told of a room: the same object for as long as nothing of it changed. */

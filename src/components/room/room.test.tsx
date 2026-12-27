@@ -401,10 +401,13 @@ describe("focus, and whose a key is", () => {
 });
 
 describe("what a view may ask", () => {
-  it("passes on how wide the view has to be", () => {
-    const { onNeed } = drawn();
+  it("passes on how wide the view has to be and forwards id-only room.place(ids)", () => {
+    const onPlace = vi.fn();
+    const { onNeed } = drawn({ onPlace });
     act(() => room.need(900));
     expect(onNeed).toHaveBeenCalledWith(900);
+    act(() => room.place({ section: "sync", scrollTop: 120 }));
+    expect(onPlace).toHaveBeenCalledWith({ section: "sync", scrollTop: 120 });
   });
 
   it("leads to a file that is open below, by node or entryId, and to no other", () => {

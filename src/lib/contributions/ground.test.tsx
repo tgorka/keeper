@@ -28,6 +28,7 @@ import {
 } from "@/lib/places/requested-place";
 import { isQuiet } from "@/lib/quiet";
 import type { RoomGround, RoomOnRiver } from "@/lib/room/ground";
+import { clearWindowPlace, readWindowPlace } from "@/lib/room/place-of-window";
 import { type Room, useRoom } from "@/lib/room/room";
 import { ROOM_SIZE_COOKIE, readRoomSizesForTest } from "@/lib/room/rooms";
 import { capabilitiesStore, DEFAULT_CAPABILITIES } from "@/lib/stores/capabilities";
@@ -139,6 +140,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   clearMocks();
+  clearWindowPlace();
   homeStore.getState().reset();
   resetPanelsStoreForTest();
   primaryViewStore.setState({ view: "inbox" });
@@ -765,5 +767,46 @@ describe("RoomGround bridge for Back and Forward", () => {
     fireEvent.keyDown(heading, { key: "ArrowLeft", altKey: true });
     expect(backStep).toHaveBeenCalledTimes(3);
     expect(view()).toBe("journey");
+  });
+
+  it("wires room.place(ids) and reportMapPlace into in-memory windowPlaceStore, stripping titles and resetting on view switch", async () => {
+    await opened();
+    act(() =>
+      map.rooms?.reportMapPlace?.({
+        focus: "node-work",
+        stand: { at: "map" },
+        openFile: { domain: "harbor", node: "leaf-9" },
+        tops: { entries: 48, matches: 0 },
+        bankOffset: 1,
+      }),
+    );
+    act(() =>
+      room.place({
+        section: "drives",
+        scrollTop: 64,
+        title: "Private title must be stripped",
+        draft: "Private draft must be stripped",
+      }),
+    );
+
+    expect(map.rooms?.placeOf("sync")).toEqual({ section: "drives", scrollTop: 64 });
+    expect(readWindowPlace()).toEqual({
+      version: 1,
+      focus: "node-work",
+      stand: { at: "map" },
+      openFile: { domain: "harbor", node: "leaf-9" },
+      tops: { entries: 48, matches: 0 },
+      bankOffset: 1,
+      room: { view: "sync", place: { section: "drives", scrollTop: 64 } },
+    });
+
+    // Switching to Files clears Sync's inner place; leaving to River sets room to null.
+    go("files");
+    expect(await screen.findByRole("region", { name: "Files" })).toBeInTheDocument();
+    expect(map.rooms?.placeOf("sync")).toBeUndefined();
+    expect(readWindowPlace().room).toEqual({ view: "files" });
+
+    go("journey");
+    expect(readWindowPlace().room).toBeNull();
   });
 });

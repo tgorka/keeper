@@ -71,6 +71,8 @@ export interface RoomProps {
   onBack?(): void;
   /** One history step forward from this room. */
   onForward?(): void;
+  /** Id-only inner place reported by the view via `room.place(ids)`. */
+  onPlace?(ids: unknown): void;
   /** The size it is drawn in now; `null` as it goes. */
   onSize(size: RoomSize | null): void;
   onNeed(px: number): void;
@@ -364,7 +366,7 @@ export default function RoomOverRiver(props: RoomProps) {
         };
       },
       bar: () => {},
-      place: () => {},
+      place: (ids: unknown) => latest.current.onPlace?.(ids),
       leadToOpen: ({ domain, node, entryId }: EntryRef) => {
         const open = leafDraftsStore.getState().openLeaf;
         if (open?.place.drive.domain !== domain) return false;

@@ -2358,6 +2358,40 @@ export default function RiverView({
     });
     return () => rooms.connect(null);
   }, [rooms]);
+  const mapFocus = frame?.focus ?? null;
+  const mapStandId = walk.standing?.id ?? null;
+  const mapOnlyFresh = walk.standing?.onlyFresh ?? false;
+  const mapSavedId = found === null ? null : (keptHere?.id ?? null);
+  const mapHasAnswer = found !== null;
+  const openFileDomain = openLeaf?.place.drive.domain ?? null;
+  const openFileNode = openLeaf?.node.id ?? null;
+  const bankOffset = river.bankOffset;
+  useEffect(() => {
+    rooms?.reportMapPlace?.({
+      focus: mapFocus,
+      stand: mapHasAnswer
+        ? { at: "answer", savedId: mapSavedId }
+        : mapStandId !== null
+          ? { at: "place", id: mapStandId, ...(mapOnlyFresh ? { onlyFresh: true } : {}) }
+          : { at: "map" },
+      openFile:
+        openFileDomain !== null && openFileNode !== null
+          ? { domain: openFileDomain, node: openFileNode }
+          : null,
+      tops: { entries: tops.current.entries.top, matches: tops.current.matches.top },
+      bankOffset,
+    });
+  }, [
+    rooms,
+    mapFocus,
+    mapHasAnswer,
+    mapSavedId,
+    mapStandId,
+    mapOnlyFresh,
+    openFileDomain,
+    openFileNode,
+    bankOffset,
+  ]);
 
   const focusedId = frame?.focus ?? null;
   const onPlace = walk.standing?.id ?? null;
